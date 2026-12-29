@@ -5,6 +5,7 @@ mod aggregate;
 mod filter;
 mod grouped;
 mod init;
+mod reduction;
 mod serde;
 #[cfg(test)]
 mod tests;
@@ -16,14 +17,14 @@ pub use self::filter::pushdown_complex_filter;
 pub use self::filter::pushdown_projection_expression;
 pub use self::grouped::GroupedAggregatePushdown;
 pub use self::grouped::GroupedMeasure;
+pub(crate) use self::grouped::duckdb_type_matches;
 pub use self::grouped::pushdown_grouped_aggregates;
-pub use self::init::build_partials;
-pub use self::init::convert_result;
-pub use self::init::finalize_scan;
-pub use self::init::init_scan;
-pub(crate) use self::init::init_scan_with_projection;
+pub(crate) use self::init::{accepts_parallel, bind_output, write_aggregates};
+#[cfg(feature = "_extension")]
+pub use self::init::{build_partials, convert_result, finalize_scan, init_scan};
 pub use self::serde::deserialize;
 pub use self::serde::serialize;
+pub(crate) use self::serde::{Ranking, SortKey};
 #[cfg(feature = "_extension")]
 pub use self::unnest::pushdown_unnest;
 #[cfg(feature = "_extension")]
@@ -33,15 +34,18 @@ pub use self::unnest::set_unnest_projected_subfields;
 
 use std::fmt;
 use std::fmt::Formatter;
+#[cfg(feature = "_extension")]
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 
 use itertools::Itertools;
 use num_traits::AsPrimitive;
+#[cfg(feature = "_extension")]
 use parking_lot::Mutex;
 pub use scandal::operator::scan::Cardinality;
-use scandal::operator::scan::ColumnFacts;
-use scandal::operator::scan::{AccumulatorSet, ScanRequest};
+use scandal::operator::scan::{ColumnFacts, ScanEstimate};
 use static_assertions::assert_impl_all;
+#[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
@@ -55,8 +59,8 @@ use crate::convert::FilterConjuncts;
 use crate::convert::PushedAggregate;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DuckdbStringMapRef;
-use crate::native_io::DuckDbIo;
 use crate::projection::DuckdbField;
+#[cfg(feature = "_extension")]
 use crate::projection::Filter;
 use crate::projection::extract_schema_from_dtype;
 
@@ -93,40 +97,74 @@ pub struct BindState {
     pub dtype: DType,
     pub first_cardinality: Cardinality,
     pub session: VortexSession,
+    pub(crate) revision: Vec<u8>,
     pub filters: FilterConjuncts,
+    scan_estimate: OnceLock<(Cardinality, Arc<ScanEstimate>)>,
     pub columns: Vec<DuckdbField>,
-    // Non-empty iff this scan is scalar aggregate
-    pub aggregates: Vec<ColumnAggregate>,
-    // Non-None iff this scan emits streaming partial grouped aggregates / DISTINCT.
-    pub grouped_agg: Option<GroupedAggregatePushdown>,
+    reduction: Option<reduction::BoundReduction>,
     // Whether the bound scan targets remote object storage / HTTP URLs.
     pub is_remote: bool,
     // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
     pub multi_file: bool,
+    pub(crate) pinned_reader: bool,
+    pub(crate) positions: Option<scandal::kernel::RowSet>,
     // Optional extension-owned executor choice, preserved across bind copies and replay.
     pub extension_mode: Option<u32>,
-    // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
+    // Non-None iff `TryPushdownUnnest` rewrote a `LOGICAL_UNNEST` into this scan.
     pub unnest: Option<UnnestPushdown>,
-    // Advisory `(column, descending, nulls_first)` hint from a `LOGICAL_TOP_N` above the scan.
-    pub topk_zone_order: Option<(String, bool, bool)>,
+    pub(crate) top_n: Option<Ranking>,
 }
 assert_impl_all!(BindState: Send, Clone);
 
 impl BindState {
+    // The join search revisits a binding. Compute selectivity (including
+    // normalization of literal sets) only once per set of owned filters.
+    fn required_mut(&mut self) -> &mut Vec<Expression> {
+        self.scan_estimate.take();
+        &mut self.filters.required
+    }
+
+    // Both callbacks describe the same relation, after the filters removed
+    // from DuckDB's tree. MultiFileReader can ask about another population.
+    pub(crate) fn estimate(
+        &self,
+        input: Cardinality,
+        mut facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
+    ) -> Arc<ScanEstimate> {
+        let mut estimate =
+            || Arc::new(input.estimate(&self.dtype, &self.filters.required, &mut facts));
+        let (population, cached) = self.scan_estimate.get_or_init(|| (input, estimate()));
+        if *population == input {
+            Arc::clone(cached)
+        } else {
+            estimate()
+        }
+    }
+
+    pub(crate) fn needs_survivor_limit(&self) -> bool {
+        !self.pinned_reader
+            || self.positions.is_some()
+            || self.first_cardinality.exact_rows().is_none()
+            || !self.filters.required.is_empty()
+    }
+
     pub fn empty() -> Self {
         Self {
             dtype: DType::Struct(StructFields::empty(), Nullability::NonNullable),
             first_cardinality: Cardinality::Estimate(1),
             session: crate::SESSION.clone(),
             filters: FilterConjuncts::default(),
+            scan_estimate: OnceLock::new(),
             columns: vec![],
-            aggregates: vec![],
-            grouped_agg: None,
+            reduction: None,
             is_remote: false,
             multi_file: false,
+            revision: Vec::new(),
+            pinned_reader: false,
+            positions: None,
             extension_mode: None,
             unnest: None,
-            topk_zone_order: None,
+            top_n: None,
         }
     }
 
@@ -147,14 +185,17 @@ impl BindState {
             first_cardinality,
             session,
             filters: FilterConjuncts::default(),
+            scan_estimate: OnceLock::new(),
             columns,
-            aggregates: vec![],
-            grouped_agg: None,
+            reduction: None,
             is_remote,
             multi_file: false,
+            revision: Vec::new(),
+            pinned_reader: false,
+            positions: None,
             extension_mode: None,
             unnest: None,
-            topk_zone_order: None,
+            top_n: None,
         })
     }
 }
@@ -172,42 +213,37 @@ impl fmt::Debug for BindState {
                     .collect::<Vec<String>>(),
             )
             .field("unnest", &self.unnest)
-            .field("grouped_agg", &self.grouped_agg)
+            .field("grouped_agg", &self.grouped_agg())
             .finish()
     }
 }
 
+#[cfg(feature = "_extension")]
 pub struct GlobalState {
-    #[cfg(feature = "_extension")]
     pub projection: BoundExpression,
     pub filter: Filter,
     pub file_row_number_column_pos: Option<usize>,
-    /// Query-wide DuckDB FileSystem + async-task I/O driver shared across every file in a V3 scan.
-    pub native_io: Option<DuckDbIo>,
-    /// The query's projection, filter and emit, compiled once per query in `init_global` and
-    /// planned against each file through its format.
-    pub base_request: Option<ScanRequest>,
     /// Configured DuckDB worker thread count for this query.
     pub max_threads: usize,
     // Following fields are used only in aggregate scans.
-    #[cfg(feature = "_extension")]
     pub aggregate_schema: Option<DType>,
     pub aggregate_state: Mutex<AggregateState>,
     pub aggregates: Vec<ColumnAggregate>,
-    #[cfg(feature = "_extension")]
     pub has_count_star: bool,
     pub row_count: AtomicU64,
 }
 
+#[cfg(feature = "_extension")]
 #[derive(Default)]
 pub struct AggregateState {
     pub active_threads: usize,
     pub output_row_written: bool,
     pub partials: Vec<Partials>,
-    pub v3_accumulators: Option<AccumulatorSet>,
 }
+#[cfg(feature = "_extension")]
 assert_impl_all!(GlobalState: Send, Sync);
 
+#[cfg(feature = "_extension")]
 /// field position, accumulator
 pub type Partials = Vec<(usize, Box<dyn DynAccumulator>)>;
 
@@ -232,11 +268,11 @@ pub(crate) fn cardinality(
     facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
 ) -> Cardinality {
     let input = bind.first_cardinality.extrapolate(files);
-    if !bind.aggregates.is_empty() || bind.grouped_agg.is_some() {
+    if bind.has_reduction() {
         // DuckDB sizes parallel partial aggregation from the input weight.
         return Cardinality::Estimate(input.rows().max(1));
     }
-    let rows = input.filtered(&bind.dtype, &bind.filters.required, facts);
+    let rows = bind.estimate(input, facts).cardinality();
     if bind.unnest.is_some() {
         // Parent selectivity is useful for planning but never bounds the
         // number of emitted elements. Element filters have a different domain.
@@ -270,7 +306,7 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         }
     }
 
-    if let Some(grouped) = &bind_data.grouped_agg {
+    if let Some(grouped) = bind_data.grouped_agg() {
         let keys = grouped.keys.iter().map(|k| format!("{k}")).join(", ");
         map.push("Grouped Keys", &keys);
         if !grouped.measures.is_empty() {
@@ -287,9 +323,9 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         return;
     }
 
-    if !bind_data.aggregates.is_empty() {
+    if !bind_data.aggregates().is_empty() {
         let aggregations = bind_data
-            .aggregates
+            .aggregates()
             .iter()
             .map(|agg| match agg {
                 ColumnAggregate::Real {
@@ -312,14 +348,11 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         return;
     }
 
-    if let Some((col, descending, nulls_first)) = &bind_data.topk_zone_order {
-        let dir = if *descending { "DESC" } else { "ASC" };
-        let nulls = if *nulls_first {
-            "NULLS FIRST"
-        } else {
-            "NULLS LAST"
-        };
-        map.push("Zone Order", &format!("{col} {dir} {nulls}"));
+    if let Some(top) = &bind_data.top_n {
+        map.push(
+            "Top N",
+            &format!("{} + {}, {} keys", top.limit, top.offset, top.keys.len()),
+        );
     }
     let projections = bind_data
         .columns

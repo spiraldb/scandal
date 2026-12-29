@@ -41,8 +41,7 @@ LogicalGet *GetChildGet(const LogicalAggregate &agg) {
     }
     LogicalGet &get = op->Cast<LogicalGet>();
     if (!is_scandal_scan(get.function) || !get.bind_data || get.dynamic_filters ||
-        get.ordinality_idx.IsValid() ||
-        get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
+        has_ordinality(get)) {
         return nullptr;
     }
     return &get;

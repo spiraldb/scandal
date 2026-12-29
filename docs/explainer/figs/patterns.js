@@ -1,232 +1,204 @@
-// patterns.html figures: F8.1 fig-gallop, F8.2 fig-merge-overlap.
-// Ports of kernel/gallop.rs (ZoneGallop::partition_point_from, probe_key) and of the passthrough and
-// cluster rules in merge/cluster.rs (try_pop_passthrough, pop_connected_overlap_cluster), so the
-// counts drawn here come from the rule the engine applies, not from a hand-set number.
+// patterns.html figures:
+// F8.1 fig-topn-visit (Top-N best-bound visit order vs physical order)
+// F8.2 fig-gather-share (Gather sharing reads & blocks across shuffled batches with deletes)
 (function () {
   "use strict";
-  // ------------------------------------------------------------------ pure ports (testable in node)
 
-  // kernel/gallop.rs:54. First index in [start, len) where pred is false; exponential steps, then binary
-  // search. `seen` (optional) receives every index whose predicate was evaluated.
-  function partitionPointFrom(start, len, pred, seen) {
-    function p(i) { if (seen) seen.push(i); return pred(i); }
-    if (start >= len || !p(start)) return Math.min(start, len);
-    var lo = start, step = 1, hi = lo + step;
-    while (hi < len && p(hi)) { lo = hi; step *= 2; hi = lo + step; }
-    hi = Math.min(hi, len);
-    var left = lo + 1, right = hi;
-    while (left < right) {
-      var mid = left + Math.floor((right - left) / 2);
-      if (p(mid)) left = mid + 1; else right = mid;
-    }
-    return left;
-  }
+  // ------------------------------------------------------------------ F8.1 fig-topn-visit
+  // 12 zones with score ranges [min, max] and concrete top scores inside each zone.
+  // Compares visiting zones by descending upper bound vs physical order for ORDER BY score DESC LIMIT K.
+  Fig.mount("fig-topn-visit", function (ctx) {
+    var ZONES = [
+      { id: 0, lo: 10, hi: 38, scores: [38, 22, 14] },
+      { id: 1, lo: 15, hi: 52, scores: [52, 41, 18] },
+      { id: 2, lo: 20, hi: 48, scores: [48, 30, 21] },
+      { id: 3, lo: 40, hi: 85, scores: [85, 72, 45] },
+      { id: 4, lo: 5, hi: 31, scores: [31, 19, 8] },
+      { id: 5, lo: 22, hi: 60, scores: [60, 44, 29] },
+      { id: 6, lo: 65, hi: 98, scores: [98, 91, 68] },
+      { id: 7, lo: 12, hi: 44, scores: [44, 28, 15] },
+      { id: 8, lo: 50, hi: 94, scores: [94, 79, 55] },
+      { id: 9, lo: 8, hi: 35, scores: [35, 24, 11] },
+      { id: 10, lo: 30, hi: 74, scores: [74, 62, 33] },
+      { id: 11, lo: 18, hi: 58, scores: [58, 39, 20] }
+    ];
+    var seg = Fig.seg(ctx.controls, function () { draw(); });
+    var kInput = ctx.controls.querySelector('input[type="range"]');
+    kInput.addEventListener("input", draw);
 
-  // kernel/gallop.rs:95 with non-null bounded zones. zones: [{min, max}] sorted. Returns the zone range
-  // [lo, hi) whose [min, max] contains key, and advances the forward-only cursor.
-  function probeKey(state, zones, key, seen) {
-    var n = zones.length;
-    if (state.cursor >= n) return [n, n];
-    var first = partitionPointFrom(state.cursor, n, function (i) { return zones[i].max < key; }, seen);
-    state.cursor = first;
-    if (first >= n) return [n, n];
-    var end = partitionPointFrom(first, n, function (i) { return zones[i].min <= key; }, seen);
-    return [first, end];
-  }
-
-  // Replays the first `consumed` keys of a sorted key stream over `zones`.
-  function replayGallop(zones, keys, consumed) {
-    var state = { cursor: 0 }, opened = {}, checks = 0, last = { probes: [], range: null, key: null };
-    for (var i = 0; i < consumed; i++) {
-      var seen = [];
-      var r = probeKey(state, zones, keys[i], seen);
-      checks += seen.length;
-      for (var z = r[0]; z < r[1]; z++) opened[z] = true;
-      last = { probes: seen, range: r, key: keys[i] };
-    }
-    return { cursor: state.cursor, opened: opened, checks: checks, last: last };
-  }
-
-  // merge/cluster.rs:27 and :76 over runs of non-null bounded zones: [[min, max], ...] per run.
-  // Returns the ordered events: {kind: "pass", run, zone, runnerUp} or {kind: "cluster", members: [{run, zone}]}.
-  function mergeEvents(runs, policy) {
-    var cur = runs.map(function () { return 0; }), events = [];
-    function live() { var out = []; runs.forEach(function (r, s) { if (cur[s] < r.length) out.push(s); }); return out; }
-    for (;;) {
-      var L = live();
-      if (!L.length) break;
-      var winner = L[0];
-      L.forEach(function (s) {
-        var a = runs[s][cur[s]][0], b = runs[winner][cur[winner]][0];
-        // Ties: LastWriteWins prefers the newer run; KeepAll and Combine prefer the older (loser_tree.rs:336).
-        if (a < b || (a === b && policy === "lww" && s > winner)) winner = s;
-      });
-      var wMax = runs[winner][cur[winner]][1], runnerUp = null;
-      L.forEach(function (s) {
-        if (s === winner) return;
-        var m = runs[s][cur[s]][0];
-        if (runnerUp === null || m < runnerUp) runnerUp = m;
-      });
-      if (runnerUp === null || wMax < runnerUp) {
-        events.push({ kind: "pass", run: winner, zone: cur[winner], runnerUp: runnerUp });
-        cur[winner]++;
-        continue;
-      }
-      // Cluster: seed at the smallest front min, then pull in every front zone whose min <= upper bound.
-      var members = [], upper = null;
-      function take(s) {
-        var z = runs[s][cur[s]];
-        members.push({ run: s, zone: cur[s] });
-        cur[s]++;
-        upper = upper === null ? z[1] : Math.max(upper, z[1]);
-      }
-      take(winner);
-      var changed = true;
-      while (changed) {
-        changed = false;
-        for (var s2 = 0; s2 < runs.length; s2++) {
-          while (cur[s2] < runs[s2].length && runs[s2][cur[s2]][0] <= upper) { take(s2); changed = true; }
-        }
-      }
-      events.push({ kind: "cluster", members: members });
-    }
-    return events;
-  }
-
-
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { partitionPointFrom: partitionPointFrom, probeKey: probeKey, replayGallop: replayGallop, mergeEvents: mergeEvents };
-  }
-  if (typeof Fig === "undefined" || typeof document === "undefined") return;
-
-  // A class sets `fill` in CSS and would beat the attribute, so a hatched rect drops its class.
-  function hatchRect(rect, el, cls) { rect.setAttribute("class", ""); rect.setAttribute("fill", Fig.pattern(el, "hatch", { cls: cls })); return rect; }
-
-  // ------------------------------------------------------------------ F8.1 fig-gallop
-  Fig.mount("fig-gallop", function (ctx) {
-    var ZN = 48;
-    // Zone z holds key values [z*1000, z*1000 + 899]; 900 to 999 is a gap with no row.
-    var zones = [];
-    for (var z = 0; z < ZN; z++) zones.push({ min: z * 1000, max: z * 1000 + 899 });
-    var KEY_SETS = {
-      // Bursts of nearby keys, plus one key that falls in a gap: the cursor barely moves.
-      burst: [4010, 4020, 4500, 17100, 17880, 17950, 18005, 33300, 33310, 46800],
-      // One key every few zones: the cursor moves the same distance for every key.
-      spread: [2450, 7450, 12450, 17450, 22450, 27450, 32450, 37450, 42450, 46450]
-    };
-    var KEY_MAX = ZN * 1000;
-    var layout = Fig.seg(ctx.controls, function () { stepper.go(KEY_SETS[layout.value()].length); });
-    var stepper = Fig.stepper(ctx.root, { steps: KEY_SETS.burst.length + 1, initial: "last", onStep: function () { draw(); } });
     Fig.legend(ctx.root, [
-      { label: "zone opened", cls: "is-claim" },
-      { label: "zone skipped", cls: "is-skip" }
+      { label: "visited (read scores)", cls: "is-claim" },
+      { label: "skipped (max < cutoff)", cls: "is-skip" },
+      { label: "cutoff line", cls: "is-keep" }
     ]);
 
-    function draw() {
-      if (!stepper || !layout) return;
-      var keys = KEY_SETS[layout.value()] || KEY_SETS.burst;
-      var i = stepper.index(), rp = replayGallop(zones, keys, i), prev = i ? replayGallop(zones, keys, i - 1) : { cursor: 0 };
-      var el = Fig.svg(ctx.stage), W = el.w, padL = 10, padR = 10;
-      var x = Fig.scale.linear([0, KEY_MAX], [padL, W - padR]);
-      var cell = (W - padL - padR) / ZN;
-      var stripY = 84, stripH = 28;
-      var opened = rp.opened;
+    function simulate(mode, K) {
+      var order = ZONES.map(function (_, i) { return i; });
+      if (mode === "ranked") order.sort(function (a, b) { return ZONES[b].hi - ZONES[a].hi; });
+      var heap = []; // descending top K
+      var visited = {}, skipped = {}, stepOf = {};
+      order.forEach(function (zi, step) {
+        var z = ZONES[zi];
+        var cutoff = heap.length >= K ? heap[K - 1] : -Infinity;
+        if (z.hi < cutoff) {
+          skipped[zi] = true;
+        } else {
+          visited[zi] = true;
+          stepOf[zi] = step + 1;
+          z.scores.forEach(function (s) { heap.push(s); });
+          heap.sort(function (a, b) { return b - a; });
+          if (heap.length > K) heap.length = K;
+        }
+      });
+      return { visited: visited, skipped: skipped, stepOf: stepOf, cutoff: heap[K - 1], nVisited: Object.keys(visited).length, nSkipped: Object.keys(skipped).length };
+    }
 
-      el("text", { x: padL, y: 14, "class": "mono", style: "font-size:10px", text: "sorted keys" });
-      keys.forEach(function (k, j) {
-        var done = j < i, now = j === i - 1;
-        el("rect", { x: x(k) - 1.5, y: now ? 20 : 26, width: 3, height: now ? 24 : 18, "class": now ? "is-claim" : done ? "is-keep" : "is-skip" });
+    function draw() {
+      var mode = seg.value() || "ranked", K = Number(kInput.value);
+      ctx.controls.querySelector("[data-k]").textContent = String(K);
+      var sim = simulate(mode, K);
+      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
+      var padL = 32, padR = 12, top = 20, bot = H - 26;
+      var y = Fig.scale.linear([0, 100], [bot, top]);
+      var colW = (W - padL - padR) / ZONES.length;
+
+      // Y axis ticks
+      [0, 50, 100].forEach(function (v) {
+        el("line", { x1: padL, x2: W - padR, y1: y(v), y2: y(v), "class": "rule dashed" });
+        el("text", { x: padL - 5, y: y(v) + 4, "text-anchor": "end", "class": "mono", text: String(v) });
       });
-      el("text", { x: padL, y: 62, "class": "mono", style: "font-size:10px", text: "bounds checked" });
-      rp.last.probes.forEach(function (p) {
-        el("circle", { cx: padL + (p + 0.5) * cell, cy: 74, r: Math.max(2, Math.min(4, cell / 3)), "class": "stroke is-series-1", "stroke-width": 1.5, fill: "none" });
+
+      // Zones as vertical [lo, hi] bars in physical order
+      ZONES.forEach(function (z, i) {
+        var cx = padL + (i + 0.5) * colW;
+        var bw = Math.max(8, colW - 8);
+        var cls = sim.visited[i] ? "is-claim" : "is-skip";
+        el("rect", { x: cx - bw / 2, y: y(z.hi), width: bw, height: Math.max(3, y(z.lo) - y(z.hi)), rx: 2, "class": cls });
+        el("text", { x: cx, y: bot + 14, "text-anchor": "middle", "class": "mono", text: "Z" + i });
+        if (sim.visited[i]) {
+          el("text", { x: cx, y: y(z.hi) - 4, "text-anchor": "middle", "class": "mono strong", text: "#" + sim.stepOf[i] });
+        }
       });
-      for (var zz = 0; zz < ZN; zz++) {
-        el("rect", { x: padL + zz * cell, y: stripY, width: Math.max(1, cell - 1.5), height: stripH, "class": opened[zz] ? "is-claim" : "is-skip" });
-      }
-      if (i) {
-        var cx = padL + rp.cursor * cell;
-        el("path", { d: "M" + (cx + cell / 2) + "," + (stripY + stripH + 3) + " l-4,7 l8,0 z", "class": "is-keep" });
-        var curX = cx + cell / 2 + 7;
-        el("text", curX + 50 > W ? { x: cx - 3, y: stripY + stripH + 11, "text-anchor": "end", "class": "mono", style: "font-size:10px", text: "cursor" } : { x: curX, y: stripY + stripH + 11, "class": "mono", style: "font-size:10px", text: "cursor" });
-      }
-      el("text", { x: padL, y: 160, "class": "mono", style: "font-size:10px", text: "zone 0" });
-      el("text", { x: W - padR, y: 160, "text-anchor": "end", "class": "mono", style: "font-size:10px", text: "zone " + (ZN - 1) });
+
+      // Final cutoff line
+      var cy = y(sim.cutoff);
+      el("line", { x1: padL, x2: W - padR, y1: cy, y2: cy, "class": "line is-keep", "stroke-width": 1.75 });
+      el("text", { x: W - padR, y: cy - 5, "text-anchor": "end", "class": "strong", text: "cutoff = " + sim.cutoff });
 
       Fig.readout(ctx.readout, [
-        { label: "Zones opened", value: Object.keys(opened).length + " of " + ZN, claim: true },
-        { label: "Last key moved cursor", value: i ? (rp.cursor - prev.cursor) + " zones" : "0 zones" }
+        { label: "Zones read", value: sim.nVisited + " of " + ZONES.length, claim: true },
+        { label: "Skipped unread", value: sim.nSkipped + " zones" },
+        { label: "Kth score cutoff", value: String(sim.cutoff) }
       ]);
     }
     return draw;
   });
 
-  // ------------------------------------------------------------------ F8.2 fig-merge-overlap
-  Fig.mount("fig-merge-overlap", function (ctx) {
-    // Three runs over eight key epochs of 200 keys. In an epoch where the runs overlap, every run holds a
-    // zone there, shifted by 10 keys per run so the ranges overlap but are not identical. In any other
-    // epoch one run alone holds the keys, so its zone overlaps nothing.
-    var EP = 8, EW = 200, ZW = 100;
-    var OVERLAP = { 0: [], 2: [2, 5], 4: [1, 3, 5, 7], 8: [0, 1, 2, 3, 4, 5, 6, 7] };
-    var runName = ["Run 0 (oldest)", "Run 1", "Run 2 (newest)"];
-    var seg = Fig.seg(ctx.controls, function () { draw(); });
+  // ------------------------------------------------------------------ F8.2 fig-gather-share
+  // Three shuffled position batches across 4 mini-blocks (rows 0..15):
+  //   Batch 0: [5, 2, 13, 2]   (repeat of 2, hit on 5)
+  //   Batch 1: [14, 1, 5]      (overlaps blocks 0, 1, 3)
+  //   Batch 2: [0, 12, 6]      (overlaps blocks 0, 1, 3)
+  // Notice Block 2 (rows 8..11) is never touched!
+  Fig.mount("fig-gather-share", function (ctx) {
+    var BATCHES = [
+      { id: 0, pos: [5, 2, 13, 2] },
+      { id: 1, pos: [14, 1, 5] },
+      { id: 2, pos: [0, 12, 6] }
+    ];
+    var BLOCKS = [
+      { id: 0, range: "0–3" },
+      { id: 1, range: "4–7" },
+      { id: 2, range: "8–11" },
+      { id: 3, range: "12–15" }
+    ];
+    var segs = ctx.controls.querySelectorAll(".seg");
+    var modeSeg = Fig.seg(segs[0], function () { draw(); });
+    var delSeg = Fig.seg(segs[1], function () { draw(); });
 
-    function build(k) {
-      var set = {}; OVERLAP[k].forEach(function (e) { set[e] = true; });
-      var runs = [[], [], []], where = [[], [], []];
-      for (var e = 0; e < EP; e++) {
-        var base = e * EW;
-        if (set[e]) { for (var r = 0; r < 3; r++) { runs[r].push([base + r * 10, base + r * 10 + ZW - 1]); where[r].push(e); } }
-        else { var o = e % 3; runs[o].push([base, base + ZW - 1]); where[o].push(e); }
-      }
-      return { runs: runs, where: where };
-    }
+    Fig.legend(ctx.root, [
+      { label: "block decoded (shared or repeated)", cls: "is-claim" },
+      { label: "untouched mini-block", cls: "is-track" },
+      { label: "deleted row (missing ordinal)", cls: "is-series-2" }
+    ]);
 
     function draw() {
-      var k = Number(seg.value());
-      var m = build(k), events = mergeEvents(m.runs, "keepall");
-      var el = Fig.svg(ctx.stage), W = el.w, padL = W < 560 ? 52 : 100, padR = 8, laneH = 26, laneGap = 8, top = 22;
-      var x = Fig.scale.linear([0, EP * EW], [padL, W - padR]);
-      var done = {};
-      events.forEach(function (e) {
-        if (e.kind === "pass") done[e.run + ":" + e.zone] = "pass";
-        else e.members.forEach(function (mm) { done[mm.run + ":" + mm.zone] = "cluster"; });
-      });
-      el("text", { x: 8, y: 12, "class": "mono", style: "font-size:10px", text: "key range" });
-      for (var ep = 1; ep < EP; ep++) el("line", { x1: x(ep * EW) - 2, x2: x(ep * EW) - 2, y1: top - 4, y2: top + 3 * (laneH + laneGap) + 22 + laneH, "class": "stroke-ink", "stroke-width": 0.5, opacity: 0.25 });
-      m.runs.forEach(function (r, s) {
-        var y = top + s * (laneH + laneGap);
-        el("text", { x: 8, y: y + laneH / 2 + 4, "class": "ink", style: W < 560 ? "font-size:10px" : "", text: W < 560 ? "Run " + s : runName[s] });
-        r.forEach(function (zr, zi) {
-          var st = done[s + ":" + zi];
-          var zrect = el("rect", { x: x(zr[0]), y: y, width: Math.max(2, x(zr[1] + 1) - x(zr[0]) - 1), height: laneH, "class": "is-keep" });
-          if (st === "pass") hatchRect(zrect, el, "is-claim");
+      var shared = (modeSeg.value() || "shared") === "shared";
+      var hasDel = (delSeg.value() || "del") === "del";
+      var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
+      var pad = 8, narrow = W < 520;
+      var leftW = narrow ? W * 0.44 : W * 0.42;
+      var rightX = leftW + (narrow ? 24 : 56);
+      var rightW = W - rightX - pad;
+
+      // Left column: 3 announced batches
+      el("text", { x: pad, y: 14, "class": "strong", text: "Announced position batches" });
+      var bh = (H - 36) / 3 - 8;
+      var missingCount = 0;
+      BATCHES.forEach(function (b, bi) {
+        var y = 26 + bi * (bh + 10);
+        el("rect", { x: pad, y: y, width: leftW - pad, height: bh, rx: 4, "class": "stroke is-keep", fill: "var(--sp-surface-raised)" });
+        el("text", { x: pad + 8, y: y + 16, "class": "strong", text: "Batch " + bi });
+        var px = pad + 8, pw = (leftW - pad - 16) / b.pos.length;
+        b.pos.forEach(function (p, pi) {
+          var isDel = hasDel && p === 5;
+          if (isDel) missingCount++;
+          el("rect", { x: px + pi * pw, y: y + 22, width: Math.max(16, pw - 4), height: Math.max(16, bh - 28), rx: 2, "class": isDel ? "is-series-2" : "is-keep" });
+          var t = el("text", { x: px + pi * pw + Math.max(16, pw - 4) / 2, y: y + 22 + Math.max(16, bh - 28) / 2 + 4, "text-anchor": "middle", "class": "mono", text: isDel ? p + "×" : String(p) });
+          t.setAttribute("style", "fill: var(--sp-surface)");
         });
       });
-      var outY = top + 3 * (laneH + laneGap) + 22;
-      el("text", { x: 8, y: outY - 6, "class": "ink", style: W < 560 ? "font-size:10px" : "", text: "Output" });
-      var nPass = 0, nDec = 0;
-      events.forEach(function (e) {
-        var a, b;
-        if (e.kind === "pass") { a = m.runs[e.run][e.zone][0]; b = m.runs[e.run][e.zone][1]; nPass++; }
-        else {
-          var lo = Infinity, hi = -Infinity;
-          e.members.forEach(function (mm) { lo = Math.min(lo, m.runs[mm.run][mm.zone][0]); hi = Math.max(hi, m.runs[mm.run][mm.zone][1]); nDec++; });
-          a = lo; b = hi;
-        }
-        var rect = el("rect", { x: x(a), y: outY, width: Math.max(2, x(b + 1) - x(a) - 1), height: laneH, "class": e.kind === "pass" ? "is-claim" : "is-keep" });
-        if (e.kind === "pass") hatchRect(rect, el, "is-claim");
+
+      // Count touches per block
+      var touches = [0, 0, 0, 0];
+      var lastBatch = [-1, -1, -1, -1];
+      BATCHES.forEach(function (b, bi) {
+        var seen = {};
+        b.pos.forEach(function (p) {
+          var bk = Math.floor(p / 4);
+          if (!seen[bk]) { seen[bk] = true; touches[bk]++; lastBatch[bk] = bi; }
+        });
       });
+
+      // Right column: 4 physical mini-blocks
+      el("text", { x: rightX, y: 14, "class": "strong", text: "Physical mini-blocks (block_end)" });
+      var mh = (H - 36) / 4 - 6;
+      var totalDecodes = 0;
+      BLOCKS.forEach(function (bk, k) {
+        var y = 26 + k * (mh + 8);
+        var used = touches[k] > 0;
+        var decodes = used ? (shared ? 1 : touches[k]) : 0;
+        totalDecodes += decodes;
+        el("rect", { x: rightX, y: y, width: rightW, height: mh, rx: 4, "class": used ? "is-claim" : "is-track" });
+        var label = "Block " + k + " (rows " + bk.range + ")";
+        var info = !used ? "skipped" : shared ? "1 decode · kept to B" + lastBatch[k] : decodes + " decodes";
+        var t1 = el("text", { x: rightX + 8, y: y + mh / 2 + 4, "class": used ? "strong" : "ink", text: narrow ? "B" + k + " (" + bk.range + ")" : label });
+        var t2 = el("text", { x: rightX + rightW - 8, y: y + mh / 2 + 4, "text-anchor": "end", "class": "mono", text: info });
+        if (used) {
+          t1.setAttribute("style", "fill: var(--sp-on-accent)");
+          t2.setAttribute("style", "fill: var(--sp-on-accent)");
+        }
+      });
+
+      // Connecting lines from batches to touched blocks
+      BATCHES.forEach(function (b, bi) {
+        var by = 26 + bi * (bh + 10) + bh / 2;
+        var seen = {};
+        b.pos.forEach(function (p) {
+          var bk = Math.floor(p / 4);
+          if (seen[bk]) return;
+          seen[bk] = true;
+          var my = 26 + bk * (mh + 8) + mh / 2;
+          el("line", { x1: leftW, x2: rightX, y1: by, y2: my, "class": "line is-keep", opacity: 0.45 });
+        });
+      });
+
       Fig.readout(ctx.readout, [
-        { label: "Overlap", value: Math.round(100 * k / EP) + "%" },
-        { label: "Copied", value: nPass + " of " + (nPass + nDec) + " zones", claim: true },
-        { label: "Decoded", value: nDec + " zones" }
+        { label: "Block decodes", value: totalDecodes + " (of 4 blocks)", claim: true },
+        { label: "Untouched blocks", value: "1 skipped" },
+        { label: "Missing ordinals", value: hasDel ? missingCount + " (row 5 deleted)" : "0" }
       ]);
     }
-    Fig.legend(ctx.root, [
-      { label: "copied without decoding", pattern: "hatch", cls: "is-claim" },
-      { label: "decoded and merged", cls: "is-keep" }
-    ]);
     return draw;
   });
 })();

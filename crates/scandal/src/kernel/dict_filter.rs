@@ -3,12 +3,127 @@
 
 //! Pure synchronous zero-I/O bitset gather kernel for dictionary-encoded filter codes.
 
-use vortex_array::arrays::{Primitive, PrimitiveArray};
+use crate::plan::BoundFieldExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{Dict, Extension, Primitive, PrimitiveArray, Struct};
 use vortex_array::dtype::PType;
+use vortex_array::expr::BoundExpression;
+use vortex_array::match_each_integer_ptype;
+use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::{BitBuffer, BufferMut};
+use vortex_buffer::{BitBuffer, BufferAllocatorRef, collect_bool_word};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
+use vortex_temporal::datetime::AnyTemporal;
+
+/// Compare all-present integers in their storage type. Either column can
+/// still have a dictionary when it is consumed only by the comparison.
+pub fn compare_columns(
+    rows: &ArrayRef,
+    expr: &BoundExpression,
+    alloc: &BufferAllocatorRef,
+) -> Option<Mask> {
+    let op = expr.as_opt::<Compare>()?.operator();
+    if expr.child(0).dtype() != expr.child(1).dtype() {
+        return None;
+    }
+    let fields = rows.as_opt::<Struct>()?;
+    let column = |i| {
+        let field = fields.unmasked_field(expr.child(i).physical_field(rows.dtype())?.0);
+        let present =
+            |a: &ArrayRef| matches!(a.validity(), Ok(Validity::NonNullable | Validity::AllValid));
+        let (codes, mut values) = if let Some(dict) = field.as_opt::<Dict>() {
+            let codes = dict.codes().as_opt::<Primitive>()?;
+            if codes.ptype() != PType::U32
+                || !codes.buffer_handle().is_on_host()
+                || !present(dict.codes())
+            {
+                return None;
+            }
+            (Some(codes.into_owned()), dict.values().clone())
+        } else {
+            (None, field.clone())
+        };
+        if let Some(ext) = values.dtype().as_extension_opt() {
+            ext.metadata_opt::<AnyTemporal>()?;
+            values = values.as_opt::<Extension>()?.storage_array().clone();
+        }
+        if !values.dtype().is_int() || !present(&values) {
+            return None;
+        }
+        let values = values.as_opt::<Primitive>()?;
+        values
+            .buffer_handle()
+            .is_on_host()
+            .then(|| (codes, values.into_owned()))
+    };
+    let (a, x) = column(0)?;
+    let (b, y) = column(1)?;
+    let a = a.as_ref().map(|a| a.as_slice::<u32>());
+    let b = b.as_ref().map(|b| b.as_slice::<u32>());
+    match_each_integer_ptype!(x.ptype(), |T| {
+        let x = (x.as_slice::<T>(), a);
+        let y = (y.as_slice::<T>(), b);
+        match op {
+            CompareOperator::Eq => compare_inputs(alloc, x, y, |u, v| u == v),
+            CompareOperator::NotEq => compare_inputs(alloc, x, y, |u, v| u != v),
+            CompareOperator::Lt => compare_inputs(alloc, x, y, |u, v| u < v),
+            CompareOperator::Lte => compare_inputs(alloc, x, y, |u, v| u <= v),
+            CompareOperator::Gt => compare_inputs(alloc, x, y, |u, v| u > v),
+            CompareOperator::Gte => compare_inputs(alloc, x, y, |u, v| u >= v),
+        }
+    })
+}
+
+/// Resolve the operator and both storage forms outside the row loop.
+fn compare_inputs<T: Copy>(
+    alloc: &BufferAllocatorRef,
+    (x, a): (&[T], Option<&[u32]>),
+    (y, b): (&[T], Option<&[u32]>),
+    compare: impl Fn(T, T) -> bool,
+) -> Option<Mask> {
+    let left = |i: u32| x.get(i as usize).copied();
+    let right = |i: u32| y.get(i as usize).copied();
+    match (a, b) {
+        (None, None) => compare_pairs(alloc, x, y, |u, v| Some(compare(u, v))),
+        (Some(a), None) => compare_pairs(alloc, a, y, |i, v| Some(compare(left(i)?, v))),
+        (None, Some(b)) => compare_pairs(alloc, x, b, |u, j| Some(compare(u, right(j)?))),
+        (Some(a), Some(b)) => compare_pairs(alloc, a, b, |i, j| Some(compare(left(i)?, right(j)?))),
+    }
+}
+
+/// Both inputs advance by a word of the output mask, whether each
+/// input holds values or indices. Resolve dictionary lookups on the store.
+fn compare_pairs<L: Copy, R: Copy>(
+    alloc: &BufferAllocatorRef,
+    left: &[L],
+    right: &[R],
+    compare: impl Fn(L, R) -> Option<bool>,
+) -> Option<Mask> {
+    let mut valid = true;
+    let mut test = |u, v| {
+        compare(u, v).unwrap_or_else(|| {
+            valid = false;
+            false
+        })
+    };
+    let len = left.len();
+    let mut words = alloc.with_capacity(len.div_ceil(64));
+    let (left, a_tail) = left.as_chunks::<64>();
+    let (right, b_tail) = right.as_chunks::<64>();
+    for (u, v) in left.iter().zip(right) {
+        words.push(collect_bool_word(64, |i| test(u[i], v[i])));
+    }
+    if !a_tail.is_empty() {
+        words.push(collect_bool_word(a_tail.len(), |i| {
+            test(a_tail[i], b_tail[i])
+        }));
+    }
+    valid.then(|| Mask::from_buffer(BitBuffer::new(words.freeze().into_byte_buffer(), len)))
+}
 
 /// Evaluates a dictionary `val_mask` against `codes`, returning a `Mask` of length `codes.len()`
 /// where null or out-of-bounds codes evaluate to `false`.
@@ -49,75 +164,25 @@ pub fn eval_codes_mask(
         return Ok(Mask::new_false(len));
     }
 
-    let out_buf = match prim.ptype() {
-        PType::U8 => eval_indices(prim.as_slice::<u8>(), val_mask),
-        PType::U16 => eval_indices(prim.as_slice::<u16>(), val_mask),
-        PType::U32 => eval_indices(prim.as_slice::<u32>(), val_mask),
-        PType::U64 => eval_indices(prim.as_slice::<u64>(), val_mask),
-        PType::I8 => eval_indices(prim.as_slice::<i8>(), val_mask),
-        PType::I16 => eval_indices(prim.as_slice::<i16>(), val_mask),
-        PType::I32 => eval_indices(prim.as_slice::<i32>(), val_mask),
-        PType::I64 => eval_indices(prim.as_slice::<i64>(), val_mask),
-        _ => {
-            return Err(vortex_error::vortex_err!(
-                "unsupported dict code ptype: {}",
-                prim.ptype()
-            ));
-        }
-    };
+    if !prim.ptype().is_int() {
+        return Err(vortex_error::vortex_err!(
+            "unsupported dict code ptype: {}",
+            prim.ptype()
+        ));
+    }
+    let out_buf = match_each_integer_ptype!(prim.ptype(), |T| {
+        eval_indices(exec_ctx.allocator(), prim.as_slice::<T>(), val_mask)
+    });
     match validity_mask {
         Mask::AllTrue(_) => Ok(Mask::from_buffer(out_buf)),
-        Mask::Values(v) => Ok(Mask::from_buffer(&out_buf & v.bit_buffer())),
+        Mask::Values(v) => Ok(Mask::from_buffer(out_buf & v.bit_buffer())),
         Mask::AllFalse(_) => Ok(Mask::new_false(len)),
     }
 }
 
-/// Evaluates `val_bits` at `u8` code indices.
-#[inline(always)]
-#[must_use]
-pub fn eval_u8_codes(codes: &[u8], val_bits: &BitBuffer, val_len: usize) -> BitBuffer {
-    eval_unsigned_codes(codes, |&c| c as usize, val_bits, val_len)
-}
-
-/// Evaluates `val_bits` at `u16` code indices.
-#[inline(always)]
-#[must_use]
-pub fn eval_u16_codes(codes: &[u16], val_bits: &BitBuffer, val_len: usize) -> BitBuffer {
-    eval_unsigned_codes(codes, |&c| c as usize, val_bits, val_len)
-}
-
-/// Evaluates `val_bits` at `u32` code indices.
-#[inline(always)]
-#[must_use]
-pub fn eval_u32_codes(codes: &[u32], val_bits: &BitBuffer, val_len: usize) -> BitBuffer {
-    eval_unsigned_codes(codes, |&c| c as usize, val_bits, val_len)
-}
-
-/// Evaluates `val_bits` at `u64` code indices.
-#[inline(always)]
-#[must_use]
-pub fn eval_u64_codes(codes: &[u64], val_bits: &BitBuffer, val_len: usize) -> BitBuffer {
-    eval_unsigned_codes(
-        codes,
-        |&c| usize::try_from(c).unwrap_or(usize::MAX),
-        val_bits,
-        val_len,
-    )
-}
-
-#[inline]
-fn pack_lut_u64(val_bits: &BitBuffer, val_len: usize) -> u64 {
-    let mut lut = 0u64;
-    for i in 0..val_len.min(64) {
-        if val_bits.value(i) {
-            lut |= 1u64 << i;
-        }
-    }
-    lut
-}
-
 #[inline(always)]
 fn eval_unsigned_codes<T: Copy>(
+    alloc: &BufferAllocatorRef,
     codes: &[T],
     to_idx: impl Fn(&T) -> usize,
     val_bits: &BitBuffer,
@@ -125,70 +190,185 @@ fn eval_unsigned_codes<T: Copy>(
 ) -> BitBuffer {
     let len = codes.len();
     if len == 0 || val_len == 0 {
-        return BitBuffer::new_unset(len);
+        return BitBuffer::new_unset_in(len, alloc.clone());
     }
-    let num_words = len.div_ceil(64);
-    let mut words = BufferMut::<u64>::with_capacity(num_words);
 
-    #[inline(always)]
-    fn gather<T>(
-        codes: &[T],
-        words: &mut BufferMut<u64>,
-        to_idx: impl Fn(&T) -> usize,
-        lookup: impl Fn(usize) -> bool,
-    ) {
-        for chunk in codes.chunks(64) {
-            let mut word = 0u64;
-            for (i, code) in chunk.iter().enumerate() {
-                word |= u64::from(lookup(to_idx(code))) << i;
-            }
-            words.push(word);
-        }
-    }
-    if val_len <= 64 {
-        let lut = pack_lut_u64(val_bits, val_len);
-        gather(codes, &mut words, to_idx, |i| i < 64 && (lut >> i) & 1 != 0);
-    } else if val_len <= 256 {
-        let mut lut = [false; 256];
-        for (idx, slot) in lut.iter_mut().take(val_len).enumerate() {
-            *slot = val_bits.value(idx);
-        }
-        gather(codes, &mut words, to_idx, |i| {
-            lut.get(i).copied().unwrap_or(false)
-        });
-    } else if val_bits.offset() == 0 {
-        let bytes = val_bits.inner().as_slice();
-        gather(codes, &mut words, to_idx, |i| {
-            i < val_len && bytes.get(i >> 3).is_some_and(|&b| (b >> (i & 7)) & 1 != 0)
-        });
-    } else {
-        gather(codes, &mut words, to_idx, |i| {
+    #[cfg(test)]
+    GATHERED.set(GATHERED.get() + len);
+
+    // A small part of a large dictionary doesn't repay expanding it.
+    if len < val_len {
+        return compare_codes(alloc, codes, |code| {
+            let i = to_idx(&code);
             i < val_len && val_bits.value(i)
         });
     }
-    BitBuffer::new(words.freeze().into_byte_buffer(), len)
+    // Expand each dictionary bit once. Each row then needs just one
+    // indexed byte load before the shared word packer.
+    let hits: Vec<bool> = val_bits.iter().take(val_len).collect();
+    compare_codes(alloc, codes, |code| {
+        hits.get(to_idx(&code)).copied().unwrap_or(false)
+    })
 }
 
-fn eval_indices<T: Copy + TryInto<usize>>(codes: &[T], mask: &Mask) -> BitBuffer {
+#[cfg(test)]
+thread_local! {
+    static GATHERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// A fixed-size input lets the compiler vectorize comparisons without
+// a bounds check for each code in the packing loop.
+fn compare_codes<T: Copy>(
+    alloc: &BufferAllocatorRef,
+    codes: &[T],
+    matches: impl Fn(T) -> bool,
+) -> BitBuffer {
+    let (blocks, tail) = codes.as_chunks::<64>();
+    let mut words = alloc.with_capacity(codes.len().div_ceil(64));
+    for block in blocks {
+        words.push(collect_bool_word(64, |i| matches(block[i])));
+    }
+    if !tail.is_empty() {
+        words.push(collect_bool_word(tail.len(), |i| matches(tail[i])));
+    }
+    BitBuffer::new(words.freeze().into_byte_buffer(), codes.len())
+}
+
+fn eval_indices<T: Copy + TryInto<usize>>(
+    alloc: &BufferAllocatorRef,
+    codes: &[T],
+    mask: &Mask,
+) -> BitBuffer {
     let index = |code: &T| (*code).try_into().unwrap_or(usize::MAX);
     match mask {
-        Mask::AllTrue(n) => BitBuffer::from_iter(codes.iter().map(|c| index(c) < *n)),
-        Mask::AllFalse(_) => BitBuffer::new_unset(codes.len()),
-        Mask::Values(v) => eval_unsigned_codes(codes, index, v.bit_buffer(), mask.len()),
+        Mask::AllTrue(n) => compare_codes(alloc, codes, |c| index(&c) < *n),
+        Mask::AllFalse(_) => BitBuffer::new_unset_in(codes.len(), alloc.clone()),
+        Mask::Values(v) => {
+            // A single exception turns the gather into a comparison. Limit
+            // the search to one bitmap word per code for sparse selections.
+            let len = mask.len();
+            if len.div_ceil(64) <= codes.len() {
+                if mask.true_count() == 1
+                    && let Some(hit) = mask.first()
+                {
+                    return compare_codes(alloc, codes, |c| index(&c) == hit);
+                }
+                if mask.false_count() == 1
+                    && let Some(miss) = v.bit_buffer().select_unset(0)
+                {
+                    return compare_codes(alloc, codes, |c| {
+                        let code = index(&c);
+                        (code < len) & (code != miss)
+                    });
+                }
+            }
+            eval_unsigned_codes(alloc, codes, index, v.bit_buffer(), len)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::{DictArray, PrimitiveArray, StructArray};
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator::{
+        Eq, Gt, Gte, Lt, Lte, NotEq,
+    };
+    use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
     use vortex_array::validity::Validity;
     use vortex_array::{ExecutionCtx, IntoArray};
-    use vortex_buffer::{BitBuffer, Buffer};
+    use vortex_buffer::{BitBuffer, Buffer, BufferAllocatorRef};
     use vortex_error::VortexResult;
+    use vortex_expr::{col, compare_with_mode};
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
-    use super::eval_codes_mask;
+    use super::{GATHERED, eval_codes_mask};
+
+    #[test]
+    fn independent_domains_compare_values_instead_of_code_order() -> VortexResult<()> {
+        let dict = |values: [i32; 3], stride: usize| {
+            let codes = PrimitiveArray::from_iter((0..133).map(|i| ((i / stride) % 3) as u32));
+            DictArray::try_new(
+                codes.into_array(),
+                PrimitiveArray::from_iter(values).into_array(),
+            )
+        };
+        let x = [7, -3, 7];
+        let y = [-3, 7, 10];
+        let columns = |values: [i32; 3], stride| -> VortexResult<_> {
+            let flat = PrimitiveArray::from_iter((0..133).map(|i| values[i / stride % 3]));
+            Ok([dict(values, stride)?.into_array(), flat.into_array()])
+        };
+        for op in [Eq, NotEq, Lt, Lte, Gt, Gte] {
+            let expr = compare_with_mode(op, CompareMode::TOTAL_ORDER, col("x"), col("y"));
+            let predicate = op.to_predicate::<i32>();
+            let want: Mask = (0..133)
+                .map(|i| predicate(x[i % 3], y[i / 3 % 3]))
+                .collect();
+            for left in columns(x, 1)? {
+                for right in columns(y, 3)? {
+                    let rows = StructArray::from_fields(&[("x", left.clone()), ("y", right)])?
+                        .into_array();
+                    let bound = expr.clone().bind(rows.dtype())?;
+                    assert_eq!(
+                        super::compare_columns(&rows, &bound, BufferAllocatorRef::static_ref())
+                            .unwrap(),
+                        want
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_dictionaries_require_valid_codes_and_entries() -> VortexResult<()> {
+        let compare = |codes, values| -> VortexResult<_> {
+            let dict = DictArray::try_new(
+                PrimitiveArray::new(vortex_buffer::buffer![1u32, 0], codes).into_array(),
+                PrimitiveArray::new(vortex_buffer::buffer![3i32, 1], values).into_array(),
+            )?
+            .into_array();
+            let rows = StructArray::from_fields(&[("x", dict.clone()), ("y", dict)])?.into_array();
+            let expr = compare_with_mode(
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+                col("x"),
+                col("y"),
+            )
+            .bind(rows.dtype())?;
+            Ok(super::compare_columns(
+                &rows,
+                &expr,
+                BufferAllocatorRef::static_ref(),
+            ))
+        };
+        assert_eq!(
+            compare(Validity::AllValid, Validity::AllValid)?,
+            Some(Mask::new_true(2))
+        );
+        assert!(compare(Validity::AllInvalid, Validity::AllValid)?.is_none());
+        assert!(compare(Validity::AllValid, Validity::AllInvalid)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn single_exception_masks_compare_without_gathering() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let pattern = [Some(-1i32), Some(0), None, Some(260), Some(261)];
+        let codes =
+            PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(131)).into_array();
+        GATHERED.set(0);
+        for hit in [true, false] {
+            let bits = BitBuffer::from_iter((0..264).map(|i| (i == 263) == hit));
+            let mask = Mask::from_buffer(bits.slice(3..264));
+            let rows = eval_codes_mask(&codes, &mask, &mut ctx)?;
+            let expected = [false, !hit, false, hit, false];
+            assert!(rows.iter().eq(expected.into_iter().cycle().take(131)));
+        }
+        assert_eq!(GATHERED.take(), 0);
+        Ok(())
+    }
 
     fn make_val_mask(dict_len: usize, selectivity_ppm: u32) -> Mask {
         if selectivity_ppm == 0 {
@@ -291,18 +471,23 @@ mod tests {
     }
 
     #[test]
-    fn branchless_lut_handles_oob_codes_and_nonzero_offset() {
+    fn lookup_handles_oob_codes_and_nonzero_offset() {
         use super::eval_unsigned_codes;
         let val_bits = BitBuffer::from_iter([false, false, false, true, false, true, false]);
         let sliced = val_bits.slice(3..7);
         assert_eq!(sliced.offset(), 3);
-        let got_u8 = eval_unsigned_codes(
-            &[0_u8, 1, 2, 3, 4, 64, 255],
-            |&c| usize::from(c),
-            &sliced,
-            4,
-        );
-        let got: Vec<bool> = (0..7).map(|i| got_u8.value(i)).collect();
-        assert_eq!(got, vec![true, false, true, false, false, false, false]);
+        let codes = [255_u8, 0, 1, 2, 3, 4, 64];
+        let expected = [false, true, false, true, false, false, false];
+        // Fewer codes than entries read the bits, the others a byte table.
+        for n in 1..=codes.len() {
+            let got = eval_unsigned_codes(
+                BufferAllocatorRef::static_ref(),
+                &codes[..n],
+                |&c| usize::from(c),
+                &sliced,
+                4,
+            );
+            assert!(got.iter().eq(expected[..n].iter().copied()), "{n}");
+        }
     }
 }

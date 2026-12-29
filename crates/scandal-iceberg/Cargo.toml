@@ -1,40 +1,51 @@
 [package]
 name = "scandal-iceberg"
+description = "Iceberg snapshot plans for scandal"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-lowering = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-cast", "dep:bytes", "dep:url", "dep:vortex-arrow", "dep:vortex-session"]
-
 [dependencies]
-arrow-array = { workspace = true, optional = true }
-arrow-schema = { workspace = true, optional = true }
-arrow-cast = { workspace = true, optional = true }
-bytes = { workspace = true, optional = true }
-url = { version = "2", optional = true }
-vortex-arrow = { workspace = true, optional = true }
-vortex-session = { workspace = true, optional = true }
 apache-avro = { version = "0.22", features = ["snappy", "zstandard"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_bytes = "0.11"
-flate2 = "1"
+arrow-array.workspace = true
+arrow-cast.workspace = true
+arrow-schema.workspace = true
 crc32fast = "1"
-scandal = { workspace = true }
-roaring.workspace = true
+flate2 = "1"
 rustc-hash.workspace = true
-futures.workspace = true
-tokio = { workspace = true, features = ["sync"] }
-vortex-array.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+vortex-arrow.workspace = true
 vortex-buffer.workspace = true
+chrono = { version = "0.4", default-features = false }
+murmur3 = "0.5"
+roaring.workspace = true
+scandal = { path = "../scandal" }
+vortex-array.workspace = true
 vortex-error.workspace = true
+vortex-session.workspace = true
 
 [dev-dependencies]
-vortex-session.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-bytes.workspace = true
+scandal-parquet = { path = "../scandal-parquet" }
+arrow58.workspace = true
+arrow-ipc.workspace = true
+lance-io.workspace = true
+lance-core.workspace = true
+lance-file.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+scandal-lance-file = { path = "../scandal-lance-file" }
+scandal-arrow = { path = "../scandal-arrow" }
+scandal-tablet = { path = "../scandal-tablet" }
+scandal-vortex = { path = "../scandal-vortex" }
+vortex-file.workspace = true
+vortex-layout.workspace = true
+vortex-io.workspace = true
+parquet.workspace = true
+scandal = { path = "../scandal", features = ["gather"] }
+vortex-expr.workspace = true
+vortex-functions.workspace = true
 
 [lints]
 workspace = true

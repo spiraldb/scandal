@@ -1,81 +1,94 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use crate::convert::ToDuckDBScalar;
 use scandal::operator::scan::ColumnFacts;
-use scandal::plan::{FieldOrdinal, LazyNode};
+use scandal::plan::FieldOrdinal;
+use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
+use vortex::extension::datetime::{Date, Timestamp};
 
-use super::{BoundSource, TableBindState};
+use super::TableBindState;
 use crate::ffi::DuckDbScanStats;
 
-// Selectivity estimates are revisited as predicates arrive during optimization.
-const ESTIMATE_SUMMARIES: usize = 256;
-
 impl TableBindState {
-    pub(crate) fn snapshot(&self) -> Option<&dyn LazyNode> {
-        match self.source.as_ref() {
-            BoundSource::Files(files) => files.snapshot(),
-            BoundSource::Plan(_) => None,
-        }
-    }
-
     pub(crate) fn column_facts(&self, field: FieldOrdinal) -> ColumnFacts {
-        self.snapshot()
-            .map(|node| ColumnFacts::with_budget(node, field, ESTIMATE_SUMMARIES))
-            .unwrap_or_default()
+        if self.bind.dtype.is_nullable() {
+            return ColumnFacts::default();
+        }
+        let file = &self.source;
+        if let Some(slot) = file.facts.get(field.0) {
+            return slot
+                .get_or_init(|| {
+                    file.plan
+                        .column_facts(field, &mut self.bind.session.create_execution_ctx())
+                })
+                .clone();
+        }
+        ColumnFacts::default()
     }
 
-    pub(crate) fn statistics(&self, column: usize) -> Option<DuckDbScanStats> {
-        if !self.bind.aggregates.is_empty() || self.bind.unnest.is_some() {
+    pub(crate) fn statistics(&self, path: &[u64], bounds: bool) -> Option<DuckDbScanStats> {
+        if self.bind.has_reduction() || self.bind.unnest.is_some() || self.bind.dtype.is_nullable()
+        {
             return None;
         }
-        let Some(file) = self.snapshot() else {
-            // Multi-file tables have no single snapshot, but non-nullable schema
-            // columns are still guaranteed null-free across every file.
-            let col = self.bind.columns.get(column)?;
-            return (!col.dtype.is_nullable()).then_some(DuckDbScanStats {
-                no_nulls: true,
-                ..Default::default()
-            });
-        };
-        let root = file.dtype();
-        let field = FieldOrdinal(column);
-        let dtype = root.as_struct_fields_opt()?.field_by_index(column)?;
-        if root.is_nullable() {
+        // File replacement invalidates even proofs that can remove the GET.
+        self.source.query?;
+        // A pushed projection can replace a physical field with a different type.
+        let root = usize::try_from(*path.first()?).ok()?;
+        if self.bind.columns.get(root)?.projection_expr.is_some() {
             return None;
         }
-        // DuckDB infers join domains from complete integer bounds. Read
-        // the requested field across the bound snapshot, even when a cheap
-        // selectivity estimate would decline the file. Never sample groups.
-        let integer = matches!(dtype, DType::Primitive(p, _) if p.is_int());
-        let facts = if integer {
-            ColumnFacts::with_budget(file, field, usize::MAX)
+        let mut dtype = self.bind.dtype.clone();
+        let mut nullable_parent = false;
+        let path = path
+            .iter()
+            .map(|&i| {
+                nullable_parent |= dtype.is_nullable();
+                let field = FieldOrdinal(usize::try_from(i).ok()?);
+                dtype = dtype.as_struct_fields_opt()?.field_by_index(field.0)?;
+                Some(field)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let (facts, distinct, rejects_null) = if let [field] = path.as_slice() {
+            let facts = self.column_facts(*field);
+            let scan = self
+                .bind
+                .estimate(self.bind.first_cardinality, |key| self.column_facts(key));
+            let distinct = scan.distinct(*field, &facts, None).map_or(0, |n| n.rows());
+            (facts, distinct, scan.rejects_null(*field))
         } else {
-            self.column_facts(field)
+            let zones = self
+                .source
+                .plan
+                .resident_zones_at(&path, &self.bind.session)?;
+            (
+                zones.column_facts(&dtype, &mut self.bind.session.create_execution_ctx()),
+                0,
+                false,
+            )
         };
         let mut stats = DuckDbScanStats {
-            no_nulls: facts.null_count() == Some(0),
+            distinct,
+            no_nulls: !nullable_parent
+                && (!dtype.is_nullable() || facts.null_count() == Some(0) || rejects_null),
             ..Default::default()
         };
-        if integer && let Some((lo, hi)) = facts.integer_bounds() {
-            stats.has_bounds = true;
-            stats.minimum = lo;
-            stats.maximum = hi;
-            let rows = self
-                .bind
-                .first_cardinality
-                .extrapolate(self.file_count())
-                .rows();
-            if rows > 0 && hi >= lo {
-                // `hi - lo + 1` is a pigeonhole upper bound on NDV. Only report
-                // it when the value domain genuinely constrains cardinality below
-                // the row count; otherwise reporting `~rows` tricks the optimizer
-                // into assuming sparse-key columns (e.g. `l_orderkey`) are unique.
-                let span = i128::from(hi) - i128::from(lo) + 1;
-                if span <= i128::from(rows / 2) {
-                    stats.distinct_count = u64::try_from(span).unwrap_or(0);
-                }
-            }
+        if bounds
+            && (matches!(
+                dtype,
+                DType::Primitive(..) | DType::Decimal(..) | DType::Utf8(_)
+            ) || dtype
+                .as_extension_opt()
+                .is_some_and(|e| e.is::<Date>() || e.is::<Timestamp>()))
+            && let Some((lo, hi)) = facts.scalar_bounds()
+            && lo.dtype().eq_ignore_nullability(&dtype)
+            && hi.dtype().eq_ignore_nullability(&dtype)
+            && let (Ok(low), Ok(high)) = (lo.try_to_duckdb_scalar(), hi.try_to_duckdb_scalar())
+        {
+            stats.low = low.into_ptr();
+            stats.high = high.into_ptr();
         }
         Some(stats)
     }

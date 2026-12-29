@@ -1,0 +1,27 @@
+[package]
+name = "scandal-python"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+# Python loads the extension for the integration suite.
+test = false
+
+[dependencies]
+scandal-polars = { path = "../../crates/scandal-polars" }
+scandal = { path = "../../crates/scandal" }
+scandal-formats = { path = "../../crates/scandal-formats" }
+arrow.workspace = true
+vortex.workspace = true
+vortex-file.workspace = true
+vortex-session.workspace = true
+allocator-api2 = "0.2.21"
+pyo3 = "0.30"
+mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }
+
+[lints]
+workspace = true

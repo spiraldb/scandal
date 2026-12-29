@@ -3,74 +3,83 @@
 use vortex_error::vortex_err;
 
 use super::storage::parse_row_group_pointer;
-use super::{DuckDbCatalog, DuckDbTableMeta};
+use super::{DuckDbColumnDef, DuckDbRowGroupMeta};
 use crate::deser::{
-    BinaryDeserializer, Bookmark, MESSAGE_TERMINATOR_FIELD_ID, MetaReadError, MetaReader,
-    MetaResult, MetadataBlockStore,
+    BinaryDeserializer, Bookmark, MESSAGE_TERMINATOR_FIELD_ID, MetaBlockPointer, MetaReadError,
+    MetaReader, MetaResult, MetadataBlockStore,
 };
 use crate::types::{DuckDbStats, DuckDbType};
 
-#[derive(Default)]
-pub(crate) struct DirectoryCursor {
-    table: usize,
+/// Reads statistics and `RowGroup` pointers of the catalog's tables, resuming after a missing block.
+#[derive(Clone, Copy, Default)]
+pub struct DirectoryCursor {
     position: DirectoryPosition,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 enum DirectoryPosition {
     #[default]
     Start,
     Columns(Bookmark, usize),
     Sample(Bookmark),
-    Groups(Bookmark, usize),
+    Groups(GroupsPosition),
+}
+
+#[derive(Clone, Copy)]
+struct GroupsPosition {
+    next: Bookmark,
+    count: usize,
+    read: usize,
 }
 
 impl DirectoryCursor {
-    pub(crate) fn populate(
-        &mut self,
-        catalog: &mut DuckDbCatalog,
-        store: &MetadataBlockStore,
-    ) -> MetaResult<()> {
-        while let Some(table) = catalog.tables.get_mut(self.table) {
-            if table.table_pointer.is_valid() {
-                self.read_table(table, store)?;
-            }
-            self.table += 1;
-            self.position = DirectoryPosition::Start;
+    fn mark(&self) -> Option<Bookmark> {
+        match self.position {
+            DirectoryPosition::Start => None,
+            DirectoryPosition::Columns(mark, _) | DirectoryPosition::Sample(mark) => Some(mark),
+            DirectoryPosition::Groups(groups) => Some(groups.next),
         }
-        Ok(())
     }
 
-    fn read_table(
+    pub fn read_table(
         &mut self,
-        table: &mut DuckDbTableMeta,
+        start: MetaBlockPointer,
+        columns: &[DuckDbColumnDef],
         store: &MetadataBlockStore,
+        stats: &mut Vec<Option<DuckDbStats>>,
+        groups: &mut Vec<DuckDbRowGroupMeta>,
     ) -> MetaResult<()> {
-        let mut mr = match self.position {
-            DirectoryPosition::Start => MetaReader::new(store, table.table_pointer),
-            DirectoryPosition::Columns(mark, _)
-            | DirectoryPosition::Sample(mark)
-            | DirectoryPosition::Groups(mark, _) => MetaReader::resume(store, mark)?,
+        let mut mr = match self.mark() {
+            None => MetaReader::new(store, start),
+            Some(mark) => MetaReader::resume(store, mark)?,
         };
-        let count = if let DirectoryPosition::Groups(_, count) = self.position {
-            count
+        let mut position = if let DirectoryPosition::Groups(position) = self.position {
+            position
         } else {
             let mut de = BinaryDeserializer::new(&mut mr);
             if matches!(self.position, DirectoryPosition::Sample(_))
-                || read_column_statistics(&mut de, table, &mut self.position)?
+                || read_column_statistics(&mut de, columns, stats, &mut self.position)?
             {
                 skip_blocking_sample(&mut de, &mut self.position)?;
             }
             de.end_object()?;
-            usize::try_from(mr.read_u64_raw_le()?)
-                .map_err(|e| MetaReadError::Corrupt(vortex_err!("row_group_count overflow: {e}")))?
+            let count = usize::try_from(mr.read_u64_raw_le()?).map_err(|e| {
+                MetaReadError::Corrupt(vortex_err!("row_group_count overflow: {e}"))
+            })?;
+            let first = mr.bookmark()?;
+            GroupsPosition {
+                next: first,
+                count,
+                read: 0,
+            }
         };
-        while table.row_groups.len() < count {
-            self.position = DirectoryPosition::Groups(mr.bookmark()?, count);
+        while position.read < position.count {
+            position.next = mr.bookmark()?;
+            self.position = DirectoryPosition::Groups(position);
             let mut de = BinaryDeserializer::new(&mut mr);
-            table
-                .row_groups
-                .push(parse_row_group_pointer(&mut de, store)?);
+            let group = parse_row_group_pointer(&mut de)?;
+            groups.push(group);
+            position.read += 1;
         }
         Ok(())
     }
@@ -78,10 +87,10 @@ impl DirectoryCursor {
 
 fn read_column_statistics(
     de: &mut BinaryDeserializer<'_, '_>,
-    table: &mut DuckDbTableMeta,
+    cols: &[DuckDbColumnDef],
+    table_stats: &mut Vec<Option<DuckDbStats>>,
     position: &mut DirectoryPosition,
 ) -> MetaResult<bool> {
-    let cols = &table.columns;
     let first = if let DirectoryPosition::Columns(_, next) = *position {
         next
     } else {
@@ -96,11 +105,11 @@ fn read_column_statistics(
         0
     };
     // A miss on the following field can retry the last complete column.
-    table.table_stats.truncate(first);
+    table_stats.truncate(first);
     for (idx, col) in cols.iter().enumerate().skip(first) {
         *position = DirectoryPosition::Columns(de.bookmark()?, idx);
         if !de.read_bool()? {
-            table.table_stats.push(None);
+            table_stats.push(None);
             continue;
         }
         de.expect_field(100, "statistics")?;
@@ -140,7 +149,7 @@ fn read_column_statistics(
             de.end_object()?;
         }
         de.end_object()?;
-        table.table_stats.push(Some(stats));
+        table_stats.push(Some(stats));
     }
 
     Ok(de.try_consume_field(101)? && de.read_bool()?)

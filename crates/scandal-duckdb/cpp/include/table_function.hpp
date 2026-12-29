@@ -23,7 +23,8 @@ bool aggregate_pushdown(ClientContext &context, const TableFunctionUngroupedAggr
 bool grouped_aggregate_pushdown(const LogicalGet &get,
                                 const vector<unique_ptr<Expression>> &keys,
                                 const vector<const char *> &measure_kinds,
-                                const vector<unique_ptr<Expression>> &measure_exprs);
+                                const vector<unique_ptr<Expression>> &measure_exprs,
+                                idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates);
 bool unnest_pushdown(LogicalGet &get,
                      idx_t col_ids_idx,
                      idx_t storage_idx,

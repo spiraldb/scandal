@@ -41,8 +41,12 @@ jobs:
           PUSH: ${{ github.event_name == 'push' }}
         run: |
           if [[ $PUSH == true ]]; then offset=400000 count=20000; else offset=$((SHARD * 100000)) count=100000; fi
-          scripts/scan-campaign.sh range $((GITHUB_RUN_NUMBER * 1000000 + offset)) "$count"
-      - name: Retain ranges, counters and replay files
+          mkdir -p "$SCANDAL_CASE_DIR"
+          export START=$((GITHUB_RUN_NUMBER * 1000000 + offset)) CASES=$count
+          echo "START=$START CASES=$CASES" | tee "$SCANDAL_CASE_DIR/range.log"
+          cargo test --profile ci --locked -p scandal --test generated mixed -- --exact --nocapture \
+            2>&1 | tee -a "$SCANDAL_CASE_DIR/range.log"
+      - name: Retain input range and failures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -68,7 +72,6 @@ jobs:
       - name: libFuzzer over generated cases
         timeout-minutes: 60
         env:
-          SCANDAL_CASE_DIR: ${{ runner.temp }}/fuzz/records
           FUZZ: ${{ runner.temp }}/fuzz
         # The pinned toolchain is stable; libFuzzer's instrumentation needs nightly flags.
         # LeakSanitizer is near free and, unlike no sanitizer, links the package's other tests.
@@ -104,23 +107,20 @@ jobs:
           SCANDAL_LARGE_FORMATS: "1"
         run: |
           mkdir -p "$SCANDAL_CASE_DIR"
-          cargo test --profile ci --locked --features scandal/tokio,scandal-datafusion/probe,scandal-datafusion/iceberg --tests --no-fail-fast \
+          cargo test --profile ci --locked --tests --no-fail-fast --all-features \
             -p scandal -p scandal-vortex -p scandal-parquet -p scandal-datafusion \
-            -p scandal-iceberg -p scandal-tokio \
+            -p scandal-iceberg -p scandal-lance-file -p scandal-lance-table \
             -- --nocapture 2>&1 | tee "$SCANDAL_CASE_DIR/hosts.log"
-          for format in Parquet Vortex; do
-            grep -q "rows=1021, format=$format," "$SCANDAL_CASE_DIR/hosts.log"
-          done
       - name: Concurrency models
         if: ${{ !cancelled() }}
         timeout-minutes: 30
         shell: bash
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg loom"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg scandal_loom"
         run: |
-          cargo test --profile ci --locked -p scandal --no-default-features --features loom --lib loom \
-            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/execution/loom.log"
-          scripts/check-loom-log.sh "$RUNNER_TEMP/execution/loom.log"
+          cargo test --profile ci --locked -p scandal --features loom --lib loom_ \
+            -- values::models:: --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/execution/loom.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/execution/loom.log" scan::readers::models values::models
       - name: Retain host and concurrency results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

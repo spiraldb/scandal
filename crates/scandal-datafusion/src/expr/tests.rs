@@ -1,7 +1,11 @@
+use crate::convert::ExpressionConverter;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::ScalarValue;
+use datafusion::functions::unicode::substr;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::expressions::in_list;
 use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CastExpr, Column as PhysicalColumn,
     DynamicFilterPhysicalExpr, InListExpr as PhysicalInListExpr, IsNullExpr,
@@ -9,8 +13,11 @@ use datafusion::physical_expr::expressions::{
 };
 use scandal::plan::FieldOrdinal;
 use std::sync::Arc;
+use vortex_array::arrays::{ConstantArray, Dict, DictArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
+use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_session::VortexSession;
 
@@ -20,9 +27,7 @@ use super::{
     translate_physical_expr, try_translate_pure_col_in_list,
 };
 use arrow_array::Int32Array;
-use scandal::compile::MembershipClause;
-use scandal::operator::scan::ScanRequest;
-use scandal::plan::Emit;
+use scandal::condition::MembershipClause;
 
 use vortex::VortexSessionDefault;
 use vortex::functions::dynamic_expression::DynamicExpression;
@@ -63,17 +68,8 @@ fn numeric_column_name_does_not_alias_a_dynamic_input() -> Result<(), Box<dyn st
     let dynamic: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(keys, current));
     let pred = convert_dynamic_filter_to_vortex(&dynamic, &[0, 1], &schema, &schema, &session)
         .ok_or("missing dynamic expression")?;
-    let request = ScanRequest::new_with_session(
-        Some(pred.bind(&dtype)?),
-        Emit::project_all(&dtype),
-        &session,
-    );
-    let expansion = request.for_expansion(&session);
-    let clauses = expansion
-        .open_conjuncts()
-        .iter()
-        .flat_map(|conjunct| MembershipClause::extract_all(&conjunct.eval))
-        .collect::<Vec<_>>();
+    let snapshot = scandal::condition::snapshot_dynamic_expr(&pred.bind(&dtype)?)?;
+    let clauses = MembershipClause::extract_all(&snapshot);
     assert_eq!(clauses.len(), 2);
     assert_eq!(clauses[0].column, FieldOrdinal(0));
     assert_eq!(clauses[1].column, FieldOrdinal(1));
@@ -151,7 +147,8 @@ fn independent_dynamic_leaves_only_subscribe_to_their_own_fields()
     ));
     let pred = convert_dynamic_filter_to_vortex(&mixed, &[0, 1], &schema, &schema, &session)
         .ok_or("missing dynamic filter")?;
-    assert_eq!(pred.referenced_cols(), &[FieldOrdinal(0)]);
+    pred.bind(&only_a)?;
+    assert!(pred.bind(&only_b).is_err());
     Ok(())
 }
 
@@ -549,7 +546,7 @@ fn dynamic_filter_separates_native_bounds_from_opaque_conjunct()
         .ok_or("expected dynamic filter predicate")?;
     let bound = pred.bind(&dtype)?;
     // Top-level must be an `And` of TWO separate DynamicExpression conjuncts
-    // so Scandal's EWMA ordering can schedule cheap bounds ahead of opaque probes.
+    // so ScanDAL can schedule cheap bounds ahead of opaque probes.
     let children = bound.children();
     assert_eq!(children.len(), 2);
     let scope = DType::Struct(
@@ -592,10 +589,6 @@ fn dynamic_filter_separates_native_bounds_from_opaque_conjunct()
 #[test]
 fn wrapping_int_math_handles_overflow_nulls_constants_and_dicts()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::convert::ExpressionConverter;
-    use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
-    use vortex_buffer::Buffer;
-
     let session = crate::default_scandal_session();
     let schema = Schema::new(vec![
         Field::new("a", DataType::Int64, true),
@@ -684,10 +677,6 @@ fn wrapping_int_math_handles_overflow_nulls_constants_and_dicts()
 #[test]
 fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
 -> Result<(), Box<dyn std::error::Error>> {
-    use datafusion::functions::unicode::substr;
-    use datafusion::physical_expr::ScalarFunctionExpr;
-    use vortex_array::arrays::VarBinViewArray;
-
     let session = crate::default_scandal_session();
     let schema = Arc::new(Schema::new(vec![
         Field::new("phone", DataType::Utf8View, true),
@@ -840,11 +829,6 @@ fn substr_prefix_and_lossless_cast_and_multikey_topk_prefix_bound()
 
 #[test]
 fn substr_prefix_edge_cases_and_safe_cast_gating() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::convert::ExpressionConverter;
-    use datafusion::functions::unicode::substr;
-    use datafusion::physical_expr::ScalarFunctionExpr;
-    use vortex_array::arrays::VarBinViewArray;
-
     let session = crate::default_scandal_session();
     let schema = Schema::new(vec![
         Field::new("s", DataType::Utf8View, true),
@@ -979,16 +963,6 @@ fn substr_prefix_edge_cases_and_safe_cast_gating() -> Result<(), Box<dyn std::er
 #[test]
 fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
 -> Result<(), Box<dyn std::error::Error>> {
-    use datafusion::physical_expr::ScalarFunctionExpr;
-    use datafusion::physical_expr::expressions::in_list;
-    use vortex_array::arrays::{
-        BoolArray, ConstantArray, Dict, DictArray, StructArray, VarBinViewArray,
-    };
-    use vortex_array::dtype::{FieldNames, Nullability};
-    use vortex_array::scalar::Scalar;
-    use vortex_array::validity::Validity;
-    use vortex_array::{IntoArray, VortexSessionExecute};
-
     let session = VortexSession::empty();
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
     let root_dt = DType::struct_(
@@ -1075,7 +1049,7 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
             .into_array();
     let dict_arr = DictArray::try_new(dict_codes, phone_arr)?.into_array();
     let direct_opts = scandal::expr::Utf8PrefixInOptions::new(2, &q22_needles, &[]);
-    let direct_expr = scandal::plan::ScalarFnExprExt::new_expr(
+    let direct_expr = vortex_expr::ScalarFnExprExt::new_expr(
         &scandal::expr::Utf8PrefixIn,
         direct_opts,
         [vortex_expr::root()],
@@ -1192,3 +1166,5 @@ fn utf8_prefix_in_single_pass_handles_ascii_multibyte_short_nulls_and_dict()
     );
     Ok(())
 }
+
+mod stability;

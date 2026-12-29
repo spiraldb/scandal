@@ -1,9 +1,5 @@
 //! Catalog entry, `CreateInfo`, `TableCatalogEntry`, and constraint deserialization.
 
-use std::sync::Arc;
-
-use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
 use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, StructFields};
 use vortex_error::vortex_err;
 
@@ -280,8 +276,7 @@ fn parse_table_catalog_entry(de: &mut BinaryDeserializer<'_, '_>) -> MetaResult<
     de.expect_field(101, "table_pointer")?;
     let table_pointer = de.read_meta_block_pointer()?;
     de.expect_field(102, "total_rows")?;
-    let total_rows = de.read_u64()?;
-    let mut next_row_id = total_rows;
+    let _total_rows = de.read_u64()?;
 
     while de.peek_field()? != MESSAGE_TERMINATOR_FIELD_ID {
         match de.next_field()? {
@@ -298,7 +293,7 @@ fn parse_table_catalog_entry(de: &mut BinaryDeserializer<'_, '_>) -> MetaResult<
                 }
             }
             105 => {
-                next_row_id = de.read_u64()?;
+                let _next_row_id = de.read_u64()?;
             }
             other => {
                 return Err(MetaReadError::Corrupt(vortex_err!(
@@ -324,7 +319,6 @@ fn parse_table_catalog_entry(de: &mut BinaryDeserializer<'_, '_>) -> MetaResult<
         field_names.push(FieldName::from(name.as_str()));
         field_dtypes.push(vx_dt.clone());
         columns.push(DuckDbColumnDef {
-            name,
             duckdb_type: dty,
             nullable,
             vortex_dtype: vx_dt,
@@ -339,14 +333,10 @@ fn parse_table_catalog_entry(de: &mut BinaryDeserializer<'_, '_>) -> MetaResult<
     Ok(DuckDbTableMeta {
         schema_name,
         table_name,
-        total_rows,
-        next_row_id,
         table_pointer,
         columns,
         struct_dtype,
         row_groups: Vec::new(),
-        table_stats: Vec::new(),
-        segment_cache: Arc::new(RwLock::new(FxHashMap::default())),
     })
 }
 

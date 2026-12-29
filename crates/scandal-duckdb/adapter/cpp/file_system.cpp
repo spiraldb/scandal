@@ -6,14 +6,21 @@
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/virtual_file_system.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/interrupt.hpp"
+#include "duckdb/parallel/task_executor.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/buffer/buffer_pool.hpp"
+#include "duckdb/main/capi/capi_internal.hpp"
 
 #include <exception>
+#include <utility>
 
 using namespace duckdb;
 
@@ -42,36 +49,71 @@ struct VortexFsFile {
     string version;
 };
 
-// A Rust I/O task. It is freed, completing its read with an error if it never ran, when DuckDB
-// destroys it.
-class VortexIoTask final : public AsyncTask {
+class ReaderTask final : public BaseExecutorTask {
 public:
-    VortexIoTask(void *task_p, idx_t io_size_p) : task(task_p), io_size(io_size_p) {
+    ReaderTask(TaskExecutor &executor, void *reader_p) : BaseExecutorTask(executor), reader(reader_p) {
     }
-    VortexIoTask(const VortexIoTask &) = delete;
-    VortexIoTask &operator=(const VortexIoTask &) = delete;
-    ~VortexIoTask() override {
-        duckdb_io_task_free(task);
-    }
-
-    void Execute() override {
-        duckdb_vx_error error = nullptr;
-        duckdb_io_task_execute(task, &error);
-        if (error) {
-            throw IOException(IntoErrString(error));
+    ReaderTask(const ReaderTask &) = delete;
+    ReaderTask &operator=(const ReaderTask &) = delete;
+    ~ReaderTask() override {
+        if (reader) {
+            duckdb_reader_free(reader);
         }
     }
 
-    idx_t GetIOSize() const override {
-        return io_size;
+    void ExecuteTask() override {
+        duckdb_reader_execute(std::exchange(reader, nullptr));
+    }
+
+    string TaskType() const override {
+        return "ScandalReader";
     }
 
 private:
-    void *task;
-    idx_t io_size;
+    void *reader;
 };
 
 } // namespace
+
+extern "C" duckdb_vx_readers duckdb_vx_readers_new(duckdb_client_context client_context, idx_t *threads) {
+    try {
+        auto &context = *reinterpret_cast<ClientContext *>(client_context);
+        *threads = TaskScheduler::GetScheduler(context).NumberOfAsyncThreads();
+        return *threads == 0 ? nullptr
+                             : reinterpret_cast<duckdb_vx_readers>(new TaskExecutor(context, TaskSchedulerType::ASYNC));
+    } catch (...) {
+        *threads = 0;
+        return nullptr;
+    }
+}
+
+extern "C" duckdb_state duckdb_vx_readers_schedule(duckdb_vx_readers readers, void *reader, duckdb_vx_error *error_out) {
+    auto &executor = *reinterpret_cast<TaskExecutor *>(readers);
+    unique_ptr<BaseExecutorTask> task;
+    try {
+        task = make_uniq<ReaderTask>(executor, reader);
+    } catch (...) {
+        duckdb_reader_free(reader);
+    }
+    return TryWrap(error_out, [&] {
+        if (!task) {
+            throw OutOfMemoryException("no memory for a read task");
+        }
+        executor.ScheduleTask(std::move(task));
+    });
+}
+
+extern "C" duckdb_state duckdb_vx_readers_join(duckdb_vx_readers readers, duckdb_vx_error *error_out) {
+    return TryWrap(error_out, [&] { reinterpret_cast<TaskExecutor *>(readers)->WorkOnTasks(); });
+}
+
+extern "C" void duckdb_vx_readers_end(duckdb_vx_readers readers) {
+    reinterpret_cast<TaskExecutor *>(readers)->CancelAndDrain();
+}
+
+extern "C" void duckdb_vx_readers_free(duckdb_vx_readers readers) {
+    delete reinterpret_cast<TaskExecutor *>(readers);
+}
 
 extern "C" duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
                                                const char *path,
@@ -85,7 +127,7 @@ extern "C" duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_cont
         auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS;
         if (FileSystem::IsRemoteFile(name)) {
             // DuckDB owns cache capacity, validation and opt-out. Preserve the ranges
-            // coalesced by Scandal unless the host explicitly overrides request sizing.
+            // coalesced by ScanDAL unless the host explicitly overrides request sizing.
             flags.SetCachingMode(CachingMode::CACHE_REMOTE_ONLY);
             flags.SetRequestSizing(RequestSizing::BY_READER);
         }
@@ -96,6 +138,73 @@ extern "C" duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_cont
         return nullptr;
     }
     return reinterpret_cast<duckdb_vx_fs_file>(result);
+}
+
+extern "C" bool duckdb_vx_interrupted(duckdb_client_context context) {
+    return reinterpret_cast<ClientContext *>(context)->IsInterrupted();
+}
+
+// Exported vectors can outlive their connection or even the database.
+using MemoryOwner = weak_ptr<DatabaseInstance>;
+
+extern "C" void *duckdb_vx_memory_owner(duckdb_database db, duckdb_client_context context) {
+    if (db) return new MemoryOwner(reinterpret_cast<DatabaseWrapper *>(db)->database->instance);
+    return new MemoryOwner(reinterpret_cast<ClientContext *>(context)->db);
+}
+
+extern "C" void duckdb_vx_memory_change(void *ptr, int64_t delta) {
+    if (auto db = static_cast<MemoryOwner *>(ptr)->lock()) {
+        db->GetBufferManager().GetBufferPool().UpdateUsedMemory(MemoryTag::EXTENSION, delta);
+    }
+}
+
+extern "C" void duckdb_vx_memory_release(void *ptr) {
+    delete static_cast<MemoryOwner *>(ptr);
+}
+
+extern "C" uint64_t duckdb_vx_memory_limit(duckdb_client_context context, uintptr_t *manager) {
+    auto &pool = BufferManager::GetBufferManager(*reinterpret_cast<ClientContext *>(context));
+    *manager = reinterpret_cast<uintptr_t>(&pool);
+    return pool.GetMaxMemory();
+}
+
+extern "C" duckdb_state duckdb_vx_list(duckdb_client_context context, const char *path, size_t len,
+                                       void *output, void (*append)(void *, const duckdb_vx_entry *),
+                                       duckdb_vx_error *error_out) {
+    return TryWrap(error_out, [&] {
+        auto &fs = FileSystem::GetFileSystem(*reinterpret_cast<ClientContext *>(context));
+        for (const auto &file : fs.Glob(string(path, len) + "/*")) {
+            duckdb_vx_entry entry = {};
+            entry.path = file.path.data();
+            entry.len = file.path.size();
+            string revision;
+            if (file.extended_info) {
+                auto &info = *file.extended_info;
+                entry.has_size = info.TryGetOption("file_size", entry.size) || info.TryGetOption("size", entry.size);
+                timestamp_t modified;
+                if (info.TryGetOption("last_modified", modified)) {
+                    entry.has_time = true;
+                    entry.modified_ms = Timestamp::GetEpochMs(modified);
+                }
+                if (info.TryGetOption("etag", revision) && !revision.empty()) {
+                    entry.revision = revision.data();
+                    entry.revision_len = revision.size();
+                }
+            }
+            append(output, &entry);
+        }
+    });
+}
+
+extern "C" duckdb_state duckdb_vx_path_size(duckdb_client_context context, const char *path, size_t len,
+                                              idx_t *size, bool *exists, duckdb_vx_error *error_out) {
+    return TryWrap(error_out, [&] {
+        auto &fs = FileSystem::GetFileSystem(*reinterpret_cast<ClientContext *>(context));
+        const string name(path, len);
+        auto handle = fs.OpenFile(name, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+        *exists = bool(handle);
+        *size = handle ? handle->GetFileSize() : 0;
+    });
 }
 
 extern "C" duckdb_state duckdb_vx_fs_version(duckdb_vx_fs_file file,
@@ -177,46 +286,8 @@ extern "C" bool duckdb_vx_fs_local_stats(duckdb_vx_fs_file file,
     return state == DuckDBSuccess && valid;
 }
 
-extern "C" bool duckdb_vx_fs_can_stat_local(duckdb_client_context client_context,
-                                            const char *path,
-                                            size_t path_len) {
-    try {
-        auto &context = *reinterpret_cast<ClientContext *>(client_context);
-        const string name(path, path_len);
-        if (FileSystem::IsRemoteFile(name)) {
-            return false;
-        }
-        auto &config = DBConfig::GetConfig(context);
-        ClientContextFileOpener opener(context);
-        if (!config.CanAccessFile(name, FileType::FILE_TYPE_REGULAR, opener)) {
-            return false;
-        }
-        auto &fs = FileSystem::GetFileSystem(context);
-        if (fs.GetName() == "VirtualFileSystem") {
-            auto &vfs = fs.Cast<VirtualFileSystem>();
-            auto &default_fs = vfs.GetDefaultFileSystem();
-            return default_fs.IsLocalFileSystem() && default_fs.GetName() == "LocalFileSystem" &&
-                   vfs.ListSubSystems().empty();
-        }
-        return fs.IsLocalFileSystem() && fs.GetName() == "LocalFileSystem";
-    } catch (...) {
-        return false;
-    }
-}
-
 extern "C" void duckdb_vx_fs_close(duckdb_vx_fs_file file) {
     delete reinterpret_cast<VortexFsFile *>(file);
-}
-
-extern "C" void duckdb_vx_async_tasks_push(duckdb_vx_async_tasks tasks, void *task, idx_t io_size) {
-    unique_ptr<AsyncTask> wrapped;
-    try {
-        wrapped = make_uniq<VortexIoTask>(task, io_size);
-    } catch (...) {
-        duckdb_io_task_free(task);
-        throw;
-    }
-    reinterpret_cast<vector<unique_ptr<AsyncTask>> *>(tasks)->push_back(std::move(wrapped));
 }
 
 // These run from a Rust waker, which a C++ exception must not unwind through. Copying weak

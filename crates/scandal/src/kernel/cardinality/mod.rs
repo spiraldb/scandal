@@ -1,31 +1,17 @@
 //! Planning cardinality in live rows. These estimates never authorize pruning,
 //! change a physical row domain or consume execution-time selectivity samples.
 
+mod distinct;
 mod facts;
 mod group_by;
 mod ranges;
 
+pub use distinct::ScanEstimate;
 pub use facts::ColumnFacts;
 pub use group_by::AtomicGroupByCardinalityPolicy;
 #[cfg(test)]
 pub use group_by::{GroupByCardinalityConfig, GroupByCardinalityPolicy};
-use ranges::Selection;
-use rustc_hash::FxHashMap;
-use std::collections::hash_map::Entry;
-
-use vortex_array::dtype::DType;
-use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
-use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
-use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::scalar_fn::builtin::not::Not;
-use vortex_expr::Expression;
-use vortex_functions::between::Between;
-use vortex_functions::is_null::IsNull;
-use vortex_functions::like::Like;
-
-use crate::plan::{BooleanOperator, CompareOperator, FieldOrdinal};
+pub(crate) use ranges::Selection;
 
 /// Live rows in the relation exposed to a query optimizer. Only an exact
 /// count can also be used as an upper bound.
@@ -83,243 +69,11 @@ impl Cardinality {
             Self::Estimate(self.rows().max(1).saturating_mul(inputs))
         }
     }
-
-    /// Estimate output from the static predicates owned by this scan. Omit
-    /// predicates still costed by the host and dynamic execution-time hints.
-    /// The lookup receives an ordinal in the full input schema, never the
-    /// projected output. Only resident, relation-wide facts are appropriate.
-    #[must_use]
-    pub fn filtered<'a>(
-        self,
-        dtype: &DType,
-        predicates: impl IntoIterator<Item = &'a Expression>,
-        facts: impl FnMut(FieldOrdinal) -> ColumnFacts,
-    ) -> Self {
-        let mut predicates = predicates.into_iter().peekable();
-        if predicates.peek().is_none() || self == Self::Exact(0) {
-            return self;
-        }
-        let mut estimator = Estimator {
-            rows: self.rows(),
-            dtype,
-            lookup: facts,
-            cache: FxHashMap::default(),
-        };
-        let mut group = Group::default();
-        for predicate in predicates {
-            estimator.collect(predicate, false, &mut group);
-        }
-        let result = estimator.finish(group);
-        Self::Estimate(estimator.count(result).max(1))
-    }
 }
 
-struct Estimator<'a, F> {
-    rows: u64,
-    dtype: &'a DType,
-    lookup: F,
-    cache: FxHashMap<FieldOrdinal, ColumnFacts>,
-}
-
-// Keep comparisons in field coordinates until we have combined overlapping
-// constraints. Across fields we lack joint statistics, so use the smallest
-// marginal for AND and the largest for OR (complete correlation).
-enum Term {
-    Field(FieldOrdinal, Selection),
-    Rows(u64),
-}
-
-#[derive(Default)]
-struct Group {
-    union: bool,
-    fields: FxHashMap<FieldOrdinal, Selection>,
-    other: Option<u64>,
-}
-
-impl Group {
-    fn include(&mut self, rows: u64) {
-        self.other = Some(match self.other {
-            Some(old) if self.union => old.max(rows),
-            Some(old) => old.min(rows),
-            None => rows,
-        });
-    }
-}
-
-impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
-    fn field(&self, expr: &Expression) -> Option<FieldOrdinal> {
-        let name = expr.as_opt::<GetItem>()?;
-        if !expr.children().first()?.is_root() {
-            return None;
-        }
-        self.dtype
-            .as_struct_fields_opt()?
-            .find(name)
-            .map(FieldOrdinal)
-    }
-
-    fn facts(&mut self, field: FieldOrdinal) -> ColumnFacts {
-        *self.cache.entry(field).or_insert_with(|| {
-            let mut facts = (self.lookup)(field);
-            if !self.dtype.is_nullable()
-                && self
-                    .dtype
-                    .as_struct_fields_opt()
-                    .and_then(|s| s.field_by_index(field.0))
-                    .is_some_and(|f| !f.is_nullable())
-            {
-                facts.nulls = Some(0);
-            }
-            facts
-        })
-    }
-
-    fn count(&mut self, term: Term) -> u64 {
-        match term {
-            Term::Rows(n) => n,
-            Term::Field(field, set) => set.estimate(self.rows, self.facts(field)),
-        }
-    }
-
-    fn finish(&mut self, mut group: Group) -> Term {
-        let fields = std::mem::take(&mut group.fields);
-        let single = fields.len() == 1 && group.other.is_none();
-        for (field, set) in fields {
-            if single {
-                return Term::Field(field, set);
-            }
-            group.include(self.count(Term::Field(field, set)));
-        }
-        Term::Rows(group.other.unwrap_or(self.rows))
-    }
-
-    // Carry polarity through the expression. Complementing a row count
-    // directly would turn SQL NULL into TRUE.
-    fn collect(&mut self, expr: &Expression, negated: bool, group: &mut Group) {
-        if expr.as_opt::<Not>().is_some()
-            && let [child] = expr.children()
-        {
-            self.collect(child, !negated, group);
-            return;
-        }
-        let term = if let Some(op) = expr.as_opt::<Boolean>() {
-            let union = (*op == BooleanOperator::Or) ^ negated;
-            if group.union == union {
-                for child in expr.children() {
-                    self.collect(child, negated, group);
-                }
-                return;
-            }
-            let mut nested = Group {
-                union,
-                ..Default::default()
-            };
-            for child in expr.children() {
-                self.collect(child, negated, &mut nested);
-            }
-            self.finish(nested)
-        } else {
-            self.atomic(expr, negated)
-                .unwrap_or(Term::Rows(self.rows.div_ceil(5)))
-        };
-        match term {
-            Term::Rows(n) => group.include(n),
-            Term::Field(field, set) => match group.fields.entry(field) {
-                Entry::Occupied(mut e) => e.get_mut().combine(set, group.union),
-                Entry::Vacant(e) => {
-                    e.insert(set);
-                }
-            },
-        }
-    }
-
-    fn atomic(&mut self, expr: &Expression, negated: bool) -> Option<Term> {
-        if let Some(value) = expr.as_opt::<Literal>() {
-            let keep = value.as_bool_opt()?.value() == Some(!negated);
-            return Some(Term::Rows(if keep { self.rows } else { 0 }));
-        }
-        if let [arg] = expr.children() {
-            let null = expr.as_opt::<IsNull>().is_some();
-            if null || expr.as_opt::<IsNotNull>().is_some() {
-                return Some(Term::Field(
-                    self.field(arg)?,
-                    Selection::validity(null ^ negated),
-                ));
-            }
-        }
-        if let Some(opts) = expr.as_opt::<Like>()
-            && let [col, pattern] = expr.children()
-        {
-            let field = self.field(col)?;
-            let pattern = pattern.as_opt::<Literal>()?;
-            if pattern.is_null() {
-                return Some(Term::Rows(0));
-            }
-            let negative = opts.negated ^ negated;
-            if pattern.as_utf8_opt()?.value()?.as_str() == "%" {
-                return Some(if negative {
-                    Term::Rows(0)
-                } else {
-                    Term::Field(field, Selection::validity(false))
-                });
-            }
-            return Some(Term::Field(field, Selection::typical(negative)));
-        }
-        let literal = |field: FieldOrdinal, expr: &Expression| {
-            let dtype = self.dtype.as_struct_fields_opt()?.field_by_index(field.0)?;
-            ColumnFacts::coordinate(&dtype, expr.as_opt::<Literal>()?)
-        };
-        if let Some(opts) = expr.as_opt::<Between>()
-            && let [value, low, high] = expr.children()
-        {
-            let field = self.field(value)?;
-            let lower = if opts.lower_strict.is_strict() {
-                CompareOperator::Gt
-            } else {
-                CompareOperator::Gte
-            };
-            let upper = if opts.upper_strict.is_strict() {
-                CompareOperator::Lt
-            } else {
-                CompareOperator::Lte
-            };
-            let mut set = Selection::comparison(
-                if negated { lower.inverse() } else { lower },
-                literal(field, low)?,
-            );
-            set.combine(
-                Selection::comparison(
-                    if negated { upper.inverse() } else { upper },
-                    literal(field, high)?,
-                ),
-                negated,
-            );
-            return Some(Term::Field(field, set));
-        }
-        let [lhs, rhs] = expr.children() else {
-            return None;
-        };
-        let op = expr.as_opt::<Compare>()?.operator();
-        let op = if negated { op.inverse() } else { op };
-        let (field, op, rhs) = if let Some(field) = self.field(lhs) {
-            (field, op, rhs)
-        } else {
-            (self.field(rhs)?, op.swap(), lhs)
-        };
-        if rhs.as_opt::<Literal>().is_some_and(|v| v.is_null()) {
-            return Some(Term::Rows(0));
-        }
-        Some(Term::Field(
-            field,
-            match literal(field, rhs) {
-                Some(value) => Selection::comparison(op, value),
-                None if rhs.as_opt::<Literal>().is_some() => {
-                    Selection::typical(op == CompareOperator::NotEq)
-                }
-                None => return None,
-            },
-        ))
-    }
+// Planning prior for a predicate without a usable domain or distribution.
+pub(crate) fn unknown(rows: u64) -> u64 {
+    rows.div_ceil(5)
 }
 
 #[cfg(test)]

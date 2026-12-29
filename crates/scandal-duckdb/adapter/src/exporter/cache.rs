@@ -23,9 +23,7 @@ use crate::duckdb::Vector;
 
 use super::new_array_exporter_with_flatten;
 
-/// Default byte budget for cached conversions (`64 MiB`), matching Scandal's
-/// transient decoded/dictionary cache budgets so multi-file scans evict
-/// finished files' dictionaries instead of pinning gigabytes in RAM.
+/// Default byte budget for cached conversions.
 const DEFAULT_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 struct BoundedMap<K, T> {
@@ -45,8 +43,7 @@ impl<K, T> Default for BoundedMap<K, T> {
 }
 
 /// Pin the source alongside its conversion so its address cannot be reused.
-/// Legacy scans keep one cache per file; V3 scans share one byte-bounded cache
-/// across workers so stolen chunks from the same dictionary convert it once.
+/// Workers share conversions of the same dictionary.
 type Conversions<T, K = usize> = Mutex<BoundedMap<K, T>>;
 
 pub struct ConversionCache {
@@ -54,7 +51,16 @@ pub struct ConversionCache {
     values_cache: Conversions<Arc<Mutex<Vector>>>,
     canonical_cache: Conversions<Canonical>,
     total_bytes: AtomicUsize,
+    account: Option<crate::allocator::Account>,
     budget_bytes: usize,
+}
+
+impl Drop for ConversionCache {
+    fn drop(&mut self) {
+        if let Some(account) = &self.account {
+            account.update(-(*self.total_bytes.get_mut() as i64));
+        }
+    }
 }
 
 impl Default for ConversionCache {
@@ -64,12 +70,19 @@ impl Default for ConversionCache {
 }
 
 impl ConversionCache {
+    pub(crate) fn accounted(account: crate::allocator::Account) -> Self {
+        let mut cache = Self::default();
+        cache.account = Some(account);
+        cache
+    }
+
     pub(crate) fn with_budget_bytes(budget_bytes: usize) -> Self {
         Self {
             dict_cache: Mutex::default(),
             values_cache: Mutex::default(),
             canonical_cache: Mutex::default(),
             total_bytes: AtomicUsize::new(0),
+            account: None,
             budget_bytes,
         }
     }
@@ -83,6 +96,9 @@ impl ConversionCache {
             {
                 if let Some((source, value, bytes)) = guard.map.remove(&oldest) {
                     guard.bytes = guard.bytes.saturating_sub(bytes);
+                    if let Some(account) = &self.account {
+                        account.update(-(bytes as i64));
+                    }
                     self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     // Drop DuckDB vectors and Vortex arrays outside the lock.
                     evicted.push((source, value));
@@ -127,6 +143,9 @@ impl ConversionCache {
                 let inserted = entry.insert((source, value, entry_bytes)).1.clone();
                 cache.fifo.push_back(key);
                 cache.bytes = cache.bytes.saturating_add(entry_bytes);
+                if let Some(account) = &self.account {
+                    account.update(entry_bytes as i64);
+                }
                 self.total_bytes.fetch_add(entry_bytes, Ordering::Relaxed);
                 inserted
             }

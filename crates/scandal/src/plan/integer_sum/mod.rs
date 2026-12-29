@@ -12,6 +12,7 @@ use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::Constant;
 
+use super::AggRequest;
 use crate::kernel::integer::reduce;
 use vortex_array::aggregate_fn::{AggregateArgs, AggregateFnId, AggregateFnVTable};
 use vortex_array::dtype::{DType, DecimalDType, Nullability::Nullable, PType};
@@ -21,55 +22,6 @@ use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx, match_each_integ
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
-
-use vortex_array::scalar_fn::builtin::cast::Cast;
-use vortex_functions::list_length::ListLength;
-
-use super::{AggRequest, BoundFieldExt, FieldOrdinal};
-
-impl AggRequest {
-    /// Physical list field for a scalar integer sum of list lengths.
-    #[must_use]
-    pub(super) fn list_length_sum_field(&self, physical: &DType) -> Option<FieldOrdinal> {
-        if !self.func().is::<IntegerSum>() {
-            return None;
-        }
-        let input = self.input()?;
-        let length = match input.dtype() {
-            DType::Primitive(PType::I64, _) if input.is::<Cast>() => input.child(0),
-            DType::Primitive(PType::U64, _) => input,
-            _ => return None,
-        };
-        length.as_opt::<ListLength>()?;
-        let list = length.child(0);
-        if list.dtype().is_nullable() && !input.dtype().is_nullable() {
-            return None;
-        }
-        list.physical_field(physical)
-    }
-
-    /// Answer an integer sum of list lengths given exact counts of non-null
-    /// lists and element positions (including null elements) for a field.
-    /// A total fitting i64 also proves every individual length cast is safe.
-    pub fn try_list_length_sum(
-        &self,
-        physical: &DType,
-        counts: impl FnOnce(FieldOrdinal) -> Option<(u64, u64)>,
-    ) -> Option<Scalar> {
-        let field = self.list_length_sum_field(physical)?;
-        let input = self.input()?;
-        let (lists, elements) = counts(field)?;
-        if lists == 0 {
-            return Some(Scalar::null(self.partial_dtype()?));
-        }
-        let sum = if input.dtype().is_signed_int() {
-            Scalar::primitive(i64::try_from(elements).ok()?, Nullable)
-        } else {
-            Scalar::primitive(elements, Nullable)
-        };
-        self.partial_from_stored_sum(&sum, true)
-    }
-}
 
 /// SQL SUM whose result also represents its mergeable partial. NULL indicates
 /// no non-null inputs. A zero sum always has a value, even after wrapping.
@@ -138,28 +90,42 @@ impl SumWidth {
         }
     }
 
-    pub(super) fn repeated(self, value: &Scalar, non_null_count: u64) -> Option<Scalar> {
+    pub(crate) fn repeated(self, value: &Scalar, non_null_count: u64) -> Option<Scalar> {
         let dtype = IntegerSum.return_dtype(&self, value.dtype())?;
         let product = Self::value(value)?.wrapping_mul(i128::from(non_null_count));
         Some(Self::result(&dtype, product))
     }
 
-    fn narrow(self, ptype: PType, rows: u64, stats: &impl StatsProvider) -> bool {
-        if self == Self::Wrapping || AggRequest::integer_sum_fits(ptype, rows) {
+    /// Every subset and prefix must fit, including the most negative one.
+    /// Decimal bounds and sums are in unscaled units. Never fetch statistics.
+    pub(crate) fn narrow(self, input: &ArrayRef) -> bool {
+        let rows = input.len() as u64;
+        if self == Self::Wrapping || rows == 0 {
             return true;
         }
-        // Do not compute extrema for this decision. Use only resident facts.
-        let (Precision::Exact(lo), Precision::Exact(hi)) =
-            (stats.get(Stat::Min), stats.get(Stat::Max))
-        else {
-            return false;
+        let limit = i128::from(i64::MAX) / i128::from(rows);
+        match input.dtype() {
+            DType::Primitive(p, _) if AggRequest::integer_sum_fits(*p, rows) => return true,
+            DType::Decimal(d, _)
+                if d.precision() <= 18 && 10i128.pow(u32::from(d.precision())) - 1 <= limit =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let stats = input.statistics();
+        let bound = |stat| {
+            let Precision::Exact(x) = stats.get(stat) else {
+                return None;
+            };
+            if let Some(decimal) = x.as_decimal_opt() {
+                decimal.decimal_value()?.cast::<i128>()
+            } else {
+                Self::value(&x)
+            }
         };
-        let (Some(lo), Some(hi)) = (Self::value(&lo), Self::value(&hi)) else {
-            return false;
-        };
-        lo <= hi
-            && lo >= i128::from(i64::MIN) / i128::from(rows)
-            && hi <= i128::from(i64::MAX) / i128::from(rows)
+        matches!((bound(Stat::Min), bound(Stat::Max)), (Some(lo), Some(hi))
+            if lo <= hi && lo >= i128::from(i64::MIN) / i128::from(rows) && hi <= limit)
     }
 }
 
@@ -339,9 +305,7 @@ impl AggregateFnVTable for IntegerSum {
             }
             Columnar::Canonical(Canonical::Primitive(p)) => {
                 let valid = p.as_ref().validity()?.execute_mask(batch.len(), ctx)?;
-                let narrow =
-                    args.options
-                        .narrow(p.ptype(), batch.len() as u64, &p.as_ref().statistics());
+                let narrow = args.options.narrow(p.as_ref());
                 match_each_integer_ptype!(p.ptype(), |T| {
                     let values = p.as_slice::<T>();
                     if narrow {

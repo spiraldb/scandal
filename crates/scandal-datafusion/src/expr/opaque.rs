@@ -1,20 +1,15 @@
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
-#[cfg(feature = "vortex")]
 use arrow_schema::Schema;
 use arrow_schema::{FieldRef, SchemaRef};
-#[cfg(feature = "vortex")]
 use datafusion::common::Result as DFResult;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+use datafusion::physical_expr::expressions::{Column as PhysicalColumn, InListExpr, Literal};
 use datafusion::physical_expr::utils::collect_columns;
-#[cfg(feature = "vortex")]
-use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_plan::joins::HashTableLookupExpr;
+use datafusion_functions::core::r#struct::StructFunc;
 use parking_lot::Mutex;
-#[cfg(feature = "vortex")]
-use scandal::plan::ScalarFnExprExt;
-use scandal::plan::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,11 +18,12 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::Expression;
-#[cfg(feature = "vortex")]
+use vortex_expr::ScalarFnExprExt;
 use vortex_expr::{get_item, root};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -72,15 +68,11 @@ impl SelectivityGate {
     }
 }
 
-#[cfg(feature = "vortex")]
 pub(crate) fn opaque_expr(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
     session: &VortexSession,
 ) -> DFResult<Option<Expression>> {
-    if is_volatile(expr) {
-        return Ok(None);
-    }
     let indices = input_indices(expr);
     let compact = Arc::new(schema.project(&indices)?);
     let field = expr.return_field(schema)?;
@@ -245,6 +237,23 @@ impl ScalarFnVTable for DataFusionExprFn {
 
     fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
         args.len() == options.eval_schema.fields().len()
+    }
+
+    /// DataFusion probes a build table or a literal set of key tuples.
+    /// Only direct keys are safe to evaluate ahead of their join.
+    fn is_infallible(&self, options: &Self::Options) -> bool {
+        let column = |key: &Arc<dyn PhysicalExpr>| key.is::<PhysicalColumn>();
+        if let Some(lookup) = options.expr.downcast_ref::<HashTableLookupExpr>() {
+            return lookup.children().into_iter().all(column);
+        }
+        if let Some(list) = options.expr.downcast_ref::<InListExpr>()
+            && let Some(tuple) =
+                ScalarFunctionExpr::try_downcast_func::<StructFunc>(list.expr().as_ref())
+        {
+            return tuple.args().iter().all(column)
+                && list.list().iter().all(|value| value.is::<Literal>());
+        }
+        false
     }
 
     fn execute(

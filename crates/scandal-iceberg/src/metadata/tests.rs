@@ -1,17 +1,13 @@
 use super::*;
 use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
 use flate2::{Compression, write::GzEncoder};
-#[cfg(feature = "lowering")]
 use scandal::{
-    compile::EvidenceEvaluator,
-    plan::{FieldMapping, FieldOrdinal},
+    plan::{FieldIds, FieldMapping, FieldOrdinal, Names},
+    session::new_scan_session,
 };
 use serde_json::json;
-#[cfg(feature = "lowering")]
 use std::collections::BTreeMap;
 use std::io::Write;
-use vortex_array::dtype::{DType, Nullability};
-#[cfg(feature = "lowering")]
 use vortex_array::scalar::Scalar;
 
 const TABLE: &[u8] = br#"{
@@ -149,30 +145,15 @@ fn explicit_mapping_resolves_missing_ids_without_overriding_embedded_ids()
     let selected =
         TableMetadata::parse(&serde_json::to_vec(&json)?)?.select(SnapshotSelector::Current)?;
     let mapping = selected.name_mapping.as_deref().ok_or("missing mapping")?;
-    let dtype = DType::Struct(
-        [("legacy", DType::Null), ("n", DType::Null)]
-            .into_iter()
-            .collect(),
-        Nullability::NonNullable,
-    );
-    assert_eq!(
-        mapping
-            .children("old.name")
-            .and_then(|m| m.field_id("legacy")),
-        Some(10)
-    );
-    assert_eq!(
-        NameMapping::physical_ids(Some(mapping), &dtype, Some(vec![None, Some(14)]), |_| false)?,
-        [Some(8), Some(14)]
-    );
-    assert!(NameMapping::physical_ids(None, &dtype, None, |_| false).is_err());
+    let id = |parent, name, embedded| mapping.physical_id(parent, name, embedded, |_| false);
+    assert_eq!(id(0, "old.name", None)?, Some(9));
+    assert_eq!(id(9, "legacy", None)?, Some(10));
+    assert_eq!(id(0, "legacy", None)?, Some(8));
+    assert_eq!(id(0, "n", Some(14))?, Some(14));
+    assert!(id(0, "n", Some(0)).is_err());
+    assert!(id(9, "n", None).is_err());
     let ignored = NameMapping::parse(r#"[{"names":["legacy","n"]}]"#)?;
-    assert_eq!(
-        NameMapping::physical_ids(Some(&ignored), &dtype, None, |_| false)?,
-        [None, None]
-    );
-    let missing = NameMapping::parse(r#"[{"field-id":8,"names":["legacy"]}]"#)?;
-    assert!(NameMapping::physical_ids(Some(&missing), &dtype, None, |_| false).is_err());
+    assert_eq!(ignored.physical_id(0, "n", None, |_| false)?, None);
     for invalid in [
         r#"[{"field-id":1,"names":["a"]},{"field-id":2,"names":["a"]}]"#,
         r#"[{"field-id":1,"names":["a"]},{"field-id":1,"names":["b"]}]"#,
@@ -183,7 +164,6 @@ fn explicit_mapping_resolves_missing_ids_without_overriding_embedded_ids()
     Ok(())
 }
 
-#[cfg(feature = "lowering")]
 #[test]
 fn embedded_field_ids_precede_identity_partitions_then_aliases_then_defaults()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -215,36 +195,46 @@ fn embedded_field_ids_precede_identity_partitions_then_aliases_then_defaults()
     let resolved = ResolvedSnapshot::resolve(selected, vec![m[0].decode(&bytes)?])?;
     let file = &resolved.files[0];
     let schema = &resolved.snapshot.schema;
-    let session = EvidenceEvaluator::default_session();
-    let mut evolution = schema.evolution(session)?;
-    file.apply_identity_partitions(schema, &mut evolution, session)?;
+    let session = &new_scan_session();
+    let base = schema.evolution(session)?;
+    let mut evolution = base.clone();
+    schema
+        .identity_partition_lowerer(&base)
+        .apply(file, &mut evolution)?;
     let dtype = evolution.table_dtype();
     assert_eq!(
-        evolution.resolve_mappings(dtype, Some(&[Some(12)]))?,
+        evolution.resolve_fields(
+            dtype,
+            &[FieldIds {
+                id: Some(12),
+                children: vec![]
+            }],
+            Names::Exact
+        )?,
         [FieldMapping::Constant(Scalar::from(27_i64))]
     );
     assert_eq!(
-        evolution.resolve_mappings(dtype, Some(&[Some(8)]))?,
+        evolution.resolve_fields(
+            dtype,
+            &[FieldIds {
+                id: Some(8),
+                children: vec![]
+            }],
+            Names::Exact
+        )?,
         [FieldMapping::Physical(FieldOrdinal(0))]
     );
     let mapping = NameMapping::parse(r#"[{"field-id":8,"names":["n"]}]"#)?;
     let has_identity = |id| evolution.missing_default(id).is_some();
-    assert_eq!(
-        NameMapping::physical_ids(Some(&mapping), dtype, None, has_identity)?,
-        [None]
-    );
-    assert_eq!(
-        NameMapping::physical_ids(Some(&mapping), dtype, Some(vec![Some(8)]), has_identity)?,
-        [Some(8)]
-    );
+    assert_eq!(mapping.physical_id(0, "n", None, has_identity)?, None);
+    assert_eq!(mapping.physical_id(0, "n", Some(8), has_identity)?, Some(8));
     assert!(file.column_bounds(&evolution).is_empty());
     Ok(())
 }
 
-#[cfg(feature = "lowering")]
 #[test]
 fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexResult<()> {
-    let schema = crate::metadata::Schema {
+    let mut schema = crate::metadata::Schema {
         schema_id: 0,
         fields: vec![
             crate::metadata::Field {
@@ -298,7 +288,11 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
             },
         ],
     };
-    let session = EvidenceEvaluator::default_session();
+    schema.fields.push(serde_json::from_value(json!({
+        "id":8,"name":"parent","required":false,
+        "type":{"type":"struct","fields":[{"id":9,"name":"required","type":"int","required":true}]}
+    })).map_err(|e|vortex_error::vortex_err!("{e}"))?);
+    let session = &new_scan_session();
     let base_evolution = schema.evolution(session)?;
     let lowerer = schema.identity_partition_lowerer(&base_evolution);
 
@@ -310,6 +304,7 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
     identity_partitions.insert(5, AvroValue::TimestampNanos(1_700_000_000_000_000_000));
     identity_partitions.insert(6, AvroValue::String("us-east".into()));
     identity_partitions.insert(7, AvroValue::Null);
+    identity_partitions.insert(9, AvroValue::Null);
 
     let file = crate::metadata::DataFile {
         file_format: "PARQUET".into(),
@@ -322,6 +317,7 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
         snapshot_id: 1,
         partition_spec_id: 0,
         partition: BTreeMap::new(),
+        transforms: Default::default(),
         identity_partitions,
         lower_bounds: BTreeMap::new(),
         upper_bounds: BTreeMap::new(),
@@ -333,17 +329,42 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
 
     let mut evo_fast = base_evolution.clone();
     lowerer.apply(&file, &mut evo_fast)?;
-    let mut evo_direct = base_evolution;
-    file.apply_identity_partitions(&schema, &mut evo_direct, session)?;
-
-    for id in 1..=7 {
-        let fast = evo_fast
+    assert!(evo_fast.missing_default(9).is_some_and(Scalar::is_null));
+    let mut ids = (1..=8)
+        .map(|id| FieldIds {
+            id: Some(id),
+            children: vec![],
+        })
+        .collect::<Vec<_>>();
+    ids[7].children.push(FieldIds {
+        id: Some(10),
+        children: vec![],
+    });
+    let map = evo_fast.resolve_fields(evo_fast.table_dtype(), &ids, Names::Exact)?;
+    assert!(
+        matches!(&map[7],FieldMapping::Nested(_,children) if matches!(&children[0],FieldMapping::Constant(v) if !v.is_null()))
+    );
+    ids[7].id = Some(11);
+    let omitted = evo_fast.resolve_fields(evo_fast.table_dtype(), &ids, Names::Exact)?;
+    assert!(matches!(&omitted[7],FieldMapping::Constant(v) if v.is_null()));
+    evo_fast.set_missing_default(9, Scalar::from(7i32));
+    let omitted = evo_fast.resolve_fields(evo_fast.table_dtype(), &ids, Names::Exact)?;
+    assert!(
+        matches!(&omitted[7],FieldMapping::Constant(v) if !v.is_null() && v.as_struct().field("required") == Some(Scalar::from(7i32)))
+    );
+    for (id, expected) in (1..).zip([
+        19_000i64,
+        123_456,
+        1_700_000_000_000_000,
+        1_700_000_000_000_000,
+        1_700_000_000_000_000_000,
+    ]) {
+        let value = evo_fast
             .missing_default(id)
-            .ok_or_else(|| vortex_error::vortex_err!("fast missing default for {id}"))?;
-        let direct = evo_direct
-            .missing_default(id)
-            .ok_or_else(|| vortex_error::vortex_err!("direct missing default for {id}"))?;
-        assert_eq!(fast, direct, "mismatch for field id {id}");
+            .ok_or_else(|| vortex_error::vortex_err!("missing default for {id}"))?
+            .as_extension()
+            .to_storage_scalar();
+        assert_eq!(value.as_primitive().as_::<i64>(), Some(expected));
     }
     assert!(
         evo_fast
@@ -385,5 +406,93 @@ fn multiple_source_partition_transforms_do_not_supply_identity_values()
             .identity_fields(4, &BTreeMap::new())
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn v2_sequence_inheritance_and_deletes() -> Result<(), Box<dyn std::error::Error>> {
+    let table = json!({
+        "format-version":2,"table-uuid":"test","schemas":[{"schema-id":1,"fields":[]}],
+        "current-schema-id":1,"current-snapshot-id":10,
+        "snapshots":[{"snapshot-id":10,"manifest-list":"list","schema-id":1,"sequence-number":3}]
+    });
+    let table = TableMetadata::parse(&serde_json::to_vec(&table)?)?;
+    let mut schema: Value = serde_json::from_str(MANIFEST)?;
+    let fields = schema["fields"]
+        .as_array_mut()
+        .ok_or("missing fixture fields")?;
+    fields[1]["type"]["fields"]
+        .as_array_mut()
+        .ok_or("missing fixture fields")?
+        .retain(|f| {
+            !matches!(
+                f["name"].as_str(),
+                Some(
+                    "first_row_id"
+                        | "referenced_data_file"
+                        | "content_offset"
+                        | "content_size_in_bytes"
+                )
+            )
+        });
+    for name in ["sequence_number", "file_sequence_number", "snapshot_id"] {
+        fields.push(json!({"name":name,"type":["null","long"]}));
+    }
+    let mut list: Value = serde_json::from_str(LIST)?;
+    list["fields"]
+        .as_array_mut()
+        .ok_or("missing fixture fields")?
+        .pop();
+    let file = |content, path, seq: Option<i64>| {
+        json!({
+            "status":if seq.is_some(){0}else{1},"snapshot_id":seq,"sequence_number":seq,"file_sequence_number":seq,
+            "data_file":{"content":content,"file_format":"PARQUET","file_path":path,
+            "record_count":4,"file_size_in_bytes":100,"lower_bounds":null}
+        })
+    };
+    for content in [1, 2] {
+        let data = avro(
+            &schema.to_string(),
+            vec![file(0, "prior", Some(1)), file(0, "new", None)],
+        )?;
+        let deletes = avro(&schema.to_string(), vec![file(content, "delete", None)])?;
+        let bytes = avro(
+            &list.to_string(),
+            vec![
+                json!({"manifest_path":"d","manifest_length":data.len(),"partition_spec_id":0,
+                "content":0,"sequence_number":3,"added_snapshot_id":10}),
+                json!({"manifest_path":"p","manifest_length":deletes.len(),"partition_spec_id":0,
+                "content":1,"sequence_number":2,"added_snapshot_id":9}),
+            ],
+        )?;
+        let mut selected = table.select(SnapshotSelector::Current)?;
+        let manifests = selected.manifests(&bytes)?;
+        let result = ResolvedSnapshot::resolve_with_positions(
+            selected,
+            vec![manifests[0].decode(&data)?, manifests[1].decode(&deletes)?],
+        );
+        if content == 2 {
+            assert!(
+                result
+                    .err()
+                    .ok_or("accepted equality deletes")?
+                    .to_string()
+                    .contains("equality deletes")
+            );
+            continue;
+        }
+        let (snapshot, positions) = result?;
+        assert_eq!(positions[0].targets, vec![0]);
+        let f = &snapshot.files[1];
+        assert_eq!(
+            (
+                f.sequence_number,
+                f.file_sequence_number,
+                f.snapshot_id,
+                f.first_row_id
+            ),
+            (3, 3, 10, None)
+        );
+    }
     Ok(())
 }

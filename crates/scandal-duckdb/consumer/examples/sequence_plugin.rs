@@ -2,9 +2,8 @@
 
 //! Standalone shared library for an application that provides a DuckDB database.
 use std::ffi::c_void;
-use std::sync::Arc;
 
-use scandal_duckdb_adapter::{Database, TableScan};
+use scandal_duckdb_adapter::Database;
 
 #[path = "../tests/sequence/mod.rs"]
 mod sequence;
@@ -18,11 +17,7 @@ mod sequence;
 pub unsafe extern "C" fn register_sequences(database: *mut c_void) -> bool {
     std::panic::catch_unwind(|| {
         let db = unsafe { Database::borrow(database.cast()) };
-        db.register_table_scan(
-            "seeds",
-            TableScan::reader("seq", Arc::new(sequence::SequenceFormat(0))),
-        )
-        .is_ok()
+        sequence::register(db).is_ok()
     })
     .unwrap_or(false)
 }

@@ -81,7 +81,7 @@ fn spatial_operand(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<O
             Ok(native_geometry_scalar_from_wkb(bytes, wkb_metadata.get_crs(), &SESSION)?.map(lit))
         }
         Some(BoundColumnRef(col_ref))
-            if is_native_spatial_column(ctx.fields, col_ref.name.as_ref()) =>
+            if is_native_spatial_column(ctx.fields(), col_ref.name.as_ref()) =>
         {
             try_from_expression_inner(value, ctx)
         }

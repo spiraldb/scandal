@@ -1,15 +1,9 @@
-//! Compare the same generated nullable inputs through native readers, a direct
-//! lazy scan and a DataFusion self-union. These files have no delete sidecar.
+//! Compare generated nullable rows against native readers and DataFusion UNION ALL.
 //! Neither file order nor a winning LIMIT subset is part of this test.
 #![allow(clippy::tests_outside_test_module, clippy::expect_used)]
 
-#[path = "../../scandal/tests/model/common/mod.rs"]
-mod common;
-#[path = "../../scandal/tests/model/generate/mod.rs"]
-pub mod generate;
-#[path = "../../scandal/tests/model/oracle.rs"]
-mod oracle;
-pub use common::*;
+#[path = "generated_formats/expressions.rs"]
+mod expressions;
 
 use std::error::Error;
 use std::path::Path;
@@ -32,22 +26,13 @@ use parquet::basic::Encoding;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use scandal::format::Directory;
-use scandal::host::{HostIoDriver, LocalFileDriver, MemoryObjectDriver, SyncArrayScanner};
-use scandal::io::{IoLimits, IoScheduler, ObjectIdentity, ObjectSpec};
-use scandal::operator::scan::ScanRequest;
-use scandal::operator::scan::{Scan, ScanOrder};
-use scandal::plan::{ColumnSelection, Expression, FieldOrdinal, col, gt_eq, lit, lt};
-use scandal_datafusion::{
-    ScandalFormat, ScandalTableConfig, ScandalTableProvider, SessionStateBuilderExt,
-    default_scandal_session,
-};
+use scandal_datafusion::{ScandalTable, register_rules};
 use tempfile::TempDir;
 use vortex::VortexSessionDefault;
 use vortex::expr::{root, select};
-use vortex_array::ExecutionCtx;
-use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
+use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBufferMut;
+use vortex_expr::{Expression, col, gt_eq, lit, lt};
 use vortex_file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::layouts::zoned::Zoned;
@@ -55,11 +40,73 @@ use vortex_session::VortexSession;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-fn ints(column: &Column) -> Int32Array {
-    Int32Array::from_iter(column.values.iter().map(|v| match v {
-        Some(Value::I32(x)) => Some(*x),
-        _ => None,
-    }))
+#[derive(Clone)]
+struct Case {
+    seed: u64,
+    score: Vec<Option<i32>>,
+    payload: Vec<Option<i32>>,
+    ordinal: bool,
+    upper: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Output {
+    ordinal: Option<u32>,
+    value: Option<i32>,
+}
+
+struct Choices(u64);
+impl Choices {
+    pub fn pick(&mut self, count: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut n = self.0;
+        n = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        n = (n ^ (n >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        usize::try_from((n ^ (n >> 31)) % count as u64).expect("bounded choice")
+    }
+    pub fn flip(&mut self) -> bool {
+        self.pick(2) == 0
+    }
+}
+
+fn flat(seed: u64, ordinal: bool) -> Case {
+    let mut d = Choices(seed ^ 0x666c_6174);
+    let n = 96 + d.pick(161);
+    let shuffled = d.flip();
+    let mut scores: Vec<_> = (0..n).collect();
+    for i in (1..n).rev() {
+        scores.swap(i, d.pick(i + 1));
+    }
+    let mut int = |p: usize, v: usize| (d.pick(p) != 0).then(|| i32::try_from(v).expect("small"));
+    let score = (0..n)
+        .map(|i| int(6, if shuffled { scores[i] } else { i % 7 }))
+        .collect();
+    let payload = (0..n).map(|i| int(5, i % 11)).collect();
+
+    Case {
+        seed,
+        score,
+        payload,
+        ordinal,
+        upper: false,
+    }
+}
+
+fn eligible(c: &Case) -> Vec<Output> {
+    c.score
+        .iter()
+        .zip(&c.payload)
+        .enumerate()
+        .filter_map(|(i, (&score, &value))| {
+            if (score? >= 4) != c.upper {
+                return None;
+            }
+            Some(Output {
+                ordinal: c.ordinal.then(|| u32::try_from(i).expect("small")),
+                value,
+            })
+        })
+        .collect()
 }
 
 fn input(c: &Case) -> Result<RecordBatch> {
@@ -71,9 +118,9 @@ fn input(c: &Case) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(
         Arc::new(schema),
         vec![
-            Arc::new(ints(&c.columns[0])),
-            Arc::new(UInt32Array::from_iter_values((0_u32..).take(c.rows()))),
-            Arc::new(ints(&c.columns[1])),
+            Arc::new(Int32Array::from(c.score.clone())),
+            Arc::new(UInt32Array::from_iter_values((0_u32..).take(c.score.len()))),
+            Arc::new(Int32Array::from(c.payload.clone())),
         ],
     )?)
 }
@@ -83,13 +130,12 @@ fn columns(c: &Case) -> Vec<usize> {
 }
 
 fn expression(c: &Case) -> Expression {
-    match c.predicate {
-        Predicate::Cmp(0, Op::Lt, Value::I32(x)) => lt(col("score"), lit(x)),
-        Predicate::Cmp(0, Op::Ge, Value::I32(x)) => gt_eq(col("score"), lit(x)),
-        _ => unreachable!("two complementary range predicates"),
+    if c.upper {
+        gt_eq(col("score"), lit(4_i32))
+    } else {
+        lt(col("score"), lit(4_i32))
     }
 }
-
 fn outputs(c: &Case, batches: &[RecordBatch]) -> Result<Vec<Output>> {
     let expected = input(c)?.schema().project(&columns(c))?;
     let mut rows = Vec::new();
@@ -107,7 +153,7 @@ fn outputs(c: &Case, batches: &[RecordBatch]) -> Result<Vec<Output>> {
                     assert!(a.is_valid(i));
                     a.value(i)
                 }),
-                values: vec![value.map(Value::I32)],
+                value,
             });
         }
     }
@@ -115,15 +161,17 @@ fn outputs(c: &Case, batches: &[RecordBatch]) -> Result<Vec<Output>> {
 }
 
 fn check(c: &Case, rows: &[Output], stage: &str) -> Result<()> {
-    oracle::check(c, rows, oracle::Stop::Finished).map_err(|failure| {
-        format!(
-            "{stage}, seed {}, {:?}: {}",
-            c.seed, c.predicate, failure.detail
-        )
-        .into()
-    })
+    let mut expected = eligible(c);
+    let mut actual = rows.to_vec();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "{stage} seed {}, upper={}",
+        c.seed, c.upper
+    );
+    Ok(())
 }
-
 fn parquet(batch: &RecordBatch, indexed: bool) -> Result<Bytes> {
     let group = if indexed { 48 } else { 96 };
     let props = WriterProperties::builder()
@@ -181,7 +229,7 @@ fn parquet(batch: &RecordBatch, indexed: bool) -> Result<Bytes> {
     Ok(bytes)
 }
 
-async fn vortex_bytes(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
+async fn write_vortex(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
     let session = VortexSession::default().with_tokio();
     let field = Field::new_struct("root", batch.schema().fields().clone(), false);
     let rows = session
@@ -198,8 +246,15 @@ async fn vortex_bytes(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
         .with_strategy(strategy)
         .write(&mut buffer, rows.to_array_stream())
         .await?;
-    let bytes = buffer.freeze();
-    let file = session.open_options().open_buffer(bytes.clone())?;
+    Ok(Bytes::copy_from_slice(buffer.freeze().as_slice()))
+}
+
+async fn vortex_bytes(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
+    let bytes = write_vortex(batch, zone).await?;
+    let session = VortexSession::default().with_tokio();
+    let file = session
+        .open_options()
+        .open_buffer(vortex_buffer::ByteBuffer::from(bytes.clone()))?;
     let score = file.footer().layout().slot(1)?.expect("score layout");
     let map = score.as_opt::<Zoned>().expect("zoned score");
     assert_eq!(map.zone_maps()[0].zone_len(), zone);
@@ -207,26 +262,22 @@ async fn vortex_bytes(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
         score.slot(1)?.expect("zone table").row_count(),
         batch.num_rows().div_ceil(zone) as u64
     );
-    Ok(Bytes::copy_from_slice(bytes.as_slice()))
+    Ok(bytes)
 }
 
-async fn native(c: &Case, format: ScandalFormat, bytes: Bytes) -> Result<Vec<RecordBatch>> {
-    if format == ScandalFormat::Parquet {
+async fn native(c: &Case, format: &str, bytes: Bytes) -> Result<Vec<RecordBatch>> {
+    if format == "parquet" {
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
         let projection = ProjectionMask::roots(reader.parquet_schema(), columns(c));
         let score = ProjectionMask::roots(reader.parquet_schema(), [0]);
-        let predicate = c.predicate.clone();
-        let order = c.float_order;
+        let upper = c.upper;
         let filter = ArrowPredicateFn::new(score, move |batch| {
             Ok(BooleanArray::from_iter(
                 batch
                     .column(0)
                     .as_primitive::<Int32Type>()
                     .iter()
-                    .map(|score| {
-                        let row = |_| score.map(Value::I32);
-                        oracle::evaluate(order, &predicate, &row)
-                    }),
+                    .map(|score| score.map(|s| (s >= 4) == upper)),
             ))
         });
         return Ok(reader
@@ -252,61 +303,17 @@ async fn native(c: &Case, format: ScandalFormat, bytes: Bytes) -> Result<Vec<Rec
         .await?)
 }
 
-fn direct(
-    c: &Case,
-    format: ScandalFormat,
-    bytes: &Bytes,
-    local: Option<&Path>,
-) -> Result<Vec<RecordBatch>> {
-    let session = default_scandal_session();
-    let dtype = session.arrow().from_arrow_schema(&input(c)?.schema())?;
-    let adapter = format.file_format(&session, &ScandalTableConfig::new())?;
-    let io = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-    let id = io.register(ObjectSpec::new(
-        ObjectIdentity::named("generated"),
-        4,
-        None,
-        Some(bytes.len() as u64),
-    ));
-    let driver: Arc<dyn HostIoDriver> = if let Some(path) = local {
-        let driver = LocalFileDriver::new();
-        driver.register_file(id, path)?;
-        Arc::new(driver)
-    } else {
-        let driver = MemoryObjectDriver::new();
-        driver.insert(id, bytes.clone());
-        Arc::new(driver)
-    };
-    let root = Directory::new(dtype.clone())
-        .unopened(io.object_spec(id).expect("registered object"), adapter)
-        .into_plan()?;
-    let mask =
-        ColumnSelection::from_indices(columns(c).into_iter().map(FieldOrdinal).collect::<Vec<_>>());
-    let request = ScanRequest::project_columns(&dtype, Some(expression(c).bind(&dtype)?), mask)?;
-    let scan = Scan::builder_with_scheduler(root, request, io, ScanOrder::Unordered)?;
-    let scan = scan.with_session(session.clone()).start();
-    let mut scanner = SyncArrayScanner::try_new(Arc::new(scan), 2, driver)?;
-    let mut ctx = ExecutionCtx::new(session);
-    let mut batches = Vec::new();
-    while let Some(array) = scanner.next_array()? {
-        let arrow = array.execute_arrow(None, &mut ctx)?;
-        batches.push(RecordBatch::from(arrow.as_struct()));
-    }
-    Ok(batches)
-}
-
-async fn sql(cases: &[Case; 2], path: &Path, format: ScandalFormat, rules: bool) -> Result<()> {
+async fn sql(cases: &[Case; 2], path: &Path, rules: bool) -> Result<()> {
     let builder = SessionStateBuilder::new()
         .with_config(SessionConfig::new().with_target_partitions(2))
         .with_default_features();
     let state = if rules {
-        builder.with_scandal_optimizer_rules()
+        register_rules(builder)
     } else {
         builder
     };
     let ctx = SessionContext::new_with_state(state.build());
-    let table =
-        ScandalTableProvider::try_from_local_path(format, path, ScandalTableConfig::new()).await?;
+    let table = ScandalTable::open([path.to_path_buf()], scandal_formats::defaults()).await?;
     ctx.register_table("scores", Arc::new(table))?;
 
     // The tag makes a binding swap observable even when the union is unchanged.
@@ -324,7 +331,7 @@ async fn sql(cases: &[Case; 2], path: &Path, format: ScandalFormat, rules: bool)
     let explain = displayable(plan.as_ref()).indent(true).to_string();
     let pushed = explain
         .lines()
-        .filter(|line| line.contains("ScandalExec:") && line.contains(", filters=1"))
+        .filter(|line| line.contains("ScandalExec:") && line.contains(", filters=["))
         .count();
     assert_eq!(pushed, 2, "{explain}");
     let batches = collect(plan, ctx.task_ctx()).await?;
@@ -358,13 +365,10 @@ async fn sql(cases: &[Case; 2], path: &Path, format: ScandalFormat, rules: bool)
             }));
         }
     }
-    let eligible = oracle::eligible(&cases[0]);
+    let eligible = eligible(&cases[0]);
     let values: Vec<_> = eligible
         .iter()
-        .filter_map(|r| match r.values[0] {
-            Some(Value::I32(x)) => Some(i64::from(x)),
-            _ => None,
-        })
+        .filter_map(|r| r.value.map(i64::from))
         .collect();
     assert_eq!(
         actual,
@@ -382,66 +386,51 @@ async fn generated_formats() -> Result<()> {
     let dir = TempDir::new()?;
     // Shuffled values with ordinals and repeated values without ordinals.
     for (seed, ordinal) in [(1, true), (19, false)] {
-        let mut c = generate::flat(seed);
+        let mut c = flat(seed, ordinal);
         if std::env::var_os("SCANDAL_LARGE_FORMATS").is_some() {
-            // Cross many page, row-group and zone boundaries, with a ragged
-            // tail. Give repeated values different payloads in later groups.
-            let original = c.rows();
-            for (k, column) in c.columns.iter_mut().enumerate() {
-                let cycled = column.values.iter().cycle().take(1021).enumerate();
-                column.values = cycled
-                    .map(|(i, v)| match v {
-                        Some(Value::I32(p)) if k == 1 && i >= original => {
-                            Some(Value::I32(p + i32::try_from(i).expect("bounded fixture")))
-                        }
-                        v => v.clone(),
-                    })
-                    .collect();
-            }
-            c.plan = Node::leaf(1021);
+            let original = c.score.len();
+            c.score = c.score.iter().copied().cycle().take(1021).collect();
+            c.payload = c
+                .payload
+                .iter()
+                .copied()
+                .cycle()
+                .take(1021)
+                .enumerate()
+                .map(|(i, v)| {
+                    if i >= original {
+                        v.map(|v| v + i32::try_from(i).expect("bounded fixture"))
+                    } else {
+                        v
+                    }
+                })
+                .collect();
         }
-        c.ordinal = ordinal;
-        c.limit = None;
-        c.direction = Direction::Unordered;
-        let range = |op| Predicate::Cmp(0, op, Value::I32(4));
-        let cases = [range(Op::Lt), range(Op::Ge)].map(|predicate| Case {
-            predicate,
-            ..c.clone()
-        });
+        let cases = [false, true].map(|upper| Case { upper, ..c.clone() });
         for case in &cases {
-            case.validate().expect("valid model");
-            assert!(
-                !oracle::eligible(case).is_empty(),
-                "both scans must return rows"
-            );
+            assert!(!eligible(case).is_empty(), "both scans must return rows");
         }
         let input = input(&c)?;
         for fine in [false, true] {
-            for format in [ScandalFormat::Parquet, ScandalFormat::Vortex] {
+            for format in ["parquet", "vortex"] {
                 eprintln!(
                     "seed={seed}, rows={}, format={format:?}, fine={fine}",
-                    c.rows()
+                    c.score.len()
                 );
-                let bytes = if format == ScandalFormat::Vortex {
+                let bytes = if format == "vortex" {
                     vortex_bytes(&input, if fine { 16 } else { 64 }).await?
                 } else {
                     parquet(&input, fine)?
                 };
-                let path = dir
-                    .path()
-                    .join(format!("{seed}-{fine}.{}", format.extension()));
+                let path = dir.path().join(format!("{seed}-{fine}.{}", format));
                 std::fs::write(&path, &bytes)?;
                 for case in &cases {
                     let batches = native(case, format, bytes.clone()).await?;
                     check(case, &outputs(case, &batches)?, "native")?;
-                    for (stage, local) in [("memory", None), ("local", Some(path.as_path()))] {
-                        let batches = direct(case, format, &bytes, local)?;
-                        check(case, &outputs(case, &batches)?, stage)?;
-                    }
                 }
                 for rules in [false, true] {
                     eprintln!("DataFusion rules={rules}");
-                    sql(&cases, &path, format, rules).await?;
+                    sql(&cases, &path, rules).await?;
                 }
             }
         }

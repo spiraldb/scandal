@@ -1,0 +1,175 @@
+//! Scan-specific subscriptions and priority for the shared read queue.
+use super::*;
+pub(super) use crate::reads::bytes;
+pub(super) type Arg = scope::Arg<Resume<Op>>;
+pub(super) type Args = scope::Args<Resume<Op>>;
+
+pub(super) fn fetch(
+    d: &Scheduler,
+    from: u64,
+    after: &scandal_core::work::Await<'_, Op, Seat, vortex_error::VortexError>,
+    wants: &mut Args,
+    op: Option<Op>,
+    i: usize,
+    args: &[Arg],
+) {
+    if from >= d.until.load(Acquire) {
+        return;
+    }
+    after.after(op, i, from, args, wants);
+    // Rank may have passed while we joined an existing maker.
+    let end = d.until.load(Acquire);
+    if from >= end {
+        let mut cancelled = vec![];
+        for (_, slot) in args {
+            slot.prune(end, true, &mut cancelled);
+        }
+    }
+}
+
+impl Scheduler {
+    pub(super) fn cut(&self, end: u64, cancelled: &mut Vec<Resume>) {
+        self.io.retain(
+            || self.until.store(end, Release),
+            |s, flying| s.prune(end, flying, cancelled),
+        )
+    }
+
+    pub(super) fn offer(&self, args: Args) {
+        // Joining an existing maker can make its read urgent. Recheck
+        // once after the whole turn. New wants already do this in add.
+        if args.is_empty() {
+            if self.io.count.load(Acquire) > 0 {
+                self.promoted()
+            }
+            return;
+        }
+        if let Some((addr, ..)) = args
+            .iter()
+            .find(|(s, ..)| matches!(s.source, scope::Source::Missing(_)))
+        {
+            self.scan.fail(Failure::Format(vortex_err!(
+                "object {} is listed by no node",
+                addr.span.object
+            )));
+            return;
+        }
+        self.subscribe(args)
+    }
+}
+
+impl Driver for Scheduler {
+    type User = Resume<Op>;
+    fn reads(&self) -> &Reads<Self::User> {
+        &self.io
+    }
+    fn landed(user: Self::User) {
+        user.landed()
+    }
+    fn scattered(&self) -> bool {
+        self.program.query.rows.is_some()
+    }
+    fn transfer_limit(&self) -> u64 {
+        if self.scattered() || self.workers == 1 {
+            return u64::MAX;
+        }
+        // When delivery can run in parallel, share a startup across
+        // one turn's inputs and leave the next turn to another reader.
+        let mut link = self.io.link.capacity();
+        let extent = self.extent.load(Relaxed);
+        if extent > 0
+            && self.io.link.drain() > 0
+            && self.reads > self.workers
+            && !self.speculative
+            && link.latency_ns > self.cover().1 / self.workers as u64
+        {
+            return extent;
+        }
+        link.latency_ns = self
+            .io
+            .link
+            .mean_ns()
+            .saturating_mul(self.workers as u64)
+            .max(self.cover().0);
+        // Capacity belongs to the whole flight, not to each reader.
+        link.round_trip_bytes() / self.io.link.depth(1) as u64
+    }
+    fn demand(&self) -> usize {
+        if self.scan.ended() {
+            return 0;
+        }
+        // Independent requests share the wait, but transfer at the
+        // aggregate rate. Pulling queued work never creates more room.
+        if self.io.landed.load(Relaxed) == 0 {
+            let flying = self.io.link.flying();
+            let bytes = self.io.traffic.flying.load(Relaxed) as u64;
+            if flying > 0 && bytes >= self.io.link.estimate().round_trip_bytes() {
+                return 0;
+            }
+        }
+        if self.scattered() && self.program.query.conditions.is_empty() && !self.speculative {
+            let flying = self.io.link.flying();
+            if flying != 0 && self.io.traffic.flying.load(Relaxed) >= self.io.memory.available() {
+                return 0;
+            }
+            return self.reads.saturating_sub(flying);
+        }
+        // Before CPU per landing is known, independent inputs of
+        // turns already planned can travel together.
+        if self.io.landed.load(Relaxed) == 0 && self.scan.stock() < self.workers {
+            return self.reads.saturating_sub(self.io.link.flying());
+        }
+        self.need()
+    }
+    fn gap_limit(&self) -> u64 {
+        // An open scan has no gap reservation until a transfer lands.
+        // Scattered inputs reserve their share up front.
+        if !self.scattered() {
+            return if self.io.link.drain() == 0 {
+                0
+            } else {
+                self.io.pull_gap()
+            };
+        }
+        let growth = self.grown.iter().fold((0, 0), |(read, made), c| {
+            (read + c[0].load(Relaxed), made + c[1].load(Relaxed))
+        });
+        self.io.pull_gap().min(self.io.spare_per_input(growth))
+    }
+    fn priority(&self) -> impl Fn(&Self::User) -> bool {
+        let path = self.history.lock();
+        move |u| {
+            u.waiting()
+                .is_some_and(|&((op, _), i)| self.urgent(&path, op, i))
+        }
+    }
+    const CONTINUATION: Option<fn(&Self::User) -> bool> = Some(|user| user.waiting().is_some());
+    fn constrained(&self) -> bool {
+        self.heap()
+    }
+    fn track(&self) -> bool {
+        self.prefix && self.until.load(Acquire) == u64::MAX
+    }
+    fn wanted(
+        &self,
+        piece: &std::sync::Weak<Slot<VortexResult<Bytes>, Self::User>>,
+        cancelled: &mut Vec<Resume>,
+    ) -> bool {
+        let end = self.until.load(Acquire);
+        end == u64::MAX
+            || piece
+                .upgrade()
+                .is_some_and(|s| s.prune(end, false, cancelled))
+    }
+    fn settled(&self) {
+        // CPU turns, reader pulls, landings and bank refunds all
+        // change admission. Never sample the window to suppress a wake.
+        if !self.front.is_empty() {
+            self.scan.nudge()
+        }
+    }
+}
+
+pub(super) fn spare(limit: usize, flying: usize, queued: usize, pending: usize) -> usize {
+    limit.saturating_sub(flying + queued + pending)
+}

@@ -136,7 +136,7 @@ impl FromLogicalType for DType {
             DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP => {
                 DType::Extension(Timestamp::new(TimeUnit::Microseconds, nullability).erased())
             }
-            // NOTE(ngates): DuckDB's TIMESTAMP_TZ does not actually have configurable timezones.
+            // NOTE: DuckDB's TIMESTAMP_TZ does not actually have configurable timezones.
             //  Instead, it implies the values is timezone-aware and stored in UTC.
             DUCKDB_TYPE::DUCKDB_TYPE_TIMESTAMP_TZ => DType::Extension(
                 Timestamp::new_with_tz(TimeUnit::Microseconds, Some("UTC".into()), nullability)

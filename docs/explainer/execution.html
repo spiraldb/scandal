@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Incremental query optimization · The Scandal Explainer</title>
+<title>One price in time · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -15,14 +15,49 @@
 <main id="main" class="page">
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-2">Part II — Planning a scan</a> · Chapter 7</p>
-    <h1>Incremental query optimization</h1>
-    <p class="lede">We can bind a predicate long before we know which files we’ll have to read. Quite often the best way to find out is to start the scan. Scandal keeps enough information about each pending decision to reconsider it as we learn more about the input.</p>
+    <h1>One price in time</h1>
+    <p class="lede">Every optional step in a scan—fetching a page index, probing a Bloom filter, reading a dictionary early, refining a coarse chunk, reordering predicates or issuing a speculative payload read—competes in one currency: nanoseconds.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="events">Partial knowledge of the input</h2>
-    <p>This revenue query restricts US shipments of more than ten units to customers listed in a second table, <code>chosen</code>. Scandal can apply the shipment filters while the query engine builds the set of customer IDs.</p>
+    <h2 id="price">Three terms, zero tuned constants</h2>
+    <p>It is tempting to guard every optimization with its own magic number: “fetch a Bloom filter if the chunk exceeds 256 KiB,” “fetch a page index if selectivity is below 15%,” “bridge gaps up to 64 KiB.” Those thresholds fit one drive and one query, then silently lose on another.</p>
+    <p>ScanDAL replaces all of them with one time model (<code>Price</code>). Any step that transfers bytes, spends CPU and waits on storage costs the sum of three terms in nanoseconds:</p>
+    <pre><code>cost_ns = bytes / link_rate                // wire transfer time
+        + cpu_ns / active_workers          // CPU shared across busy workers
+        + remaining_wait / open_spans      // latency amortized over undelivered strips</code></pre>
+    <p>Where do <code>link_rate</code> and <code>latency</code> come from? From the host’s own reads. The host supplies an initial <a class="term" data-term="link" href="glossary.html#g-link"><code>LinkEstimate</code></a> (such as <code>LOCAL_DISK</code> or <code>OBJECT_STORE</code>) purely as a first guess for the opening round trip. As reads land with host-supplied nanosecond timestamps, <code>scandal_core::Link</code> fits setup latency and transfer speed live using centred regression, halving its running sums once per completed wave so the estimate adapts if storage speeds up or slows down. A first guess ten times too high or too low is quickly replaced by measurement.</p>
+    <p>Notice the third term: <code>remaining_wait / open_spans</code>. When a scan has thirty undelivered strips in flight, a single 30 ms object-store wait overlaps twenty-nine other strips, so its marginal latency cost on one strip is tiny. When only one strip remains—for example, the tail of a <code>LIMIT</code> query—that same 30 ms wait sits completely exposed on the critical path.</p>
+
+    <h3 id="decisions">Four choices from one formula</h3>
+    <p>Because every alternative lands on the same nanosecond scale, ScanDAL uses one rule to settle four very different questions:</p>
+    <ul>
+      <li><strong>Conjunct order:</strong> price a strip from its remaining tests through delivery, charging each shared input at its first use.</li>
+      <li><strong>Optional proofs:</strong> compare the cost of fetching a Bloom filter, dictionary entry table or index against the expected time saved on the continuation (<code>finish::gain</code>). A shared map spreads its cost over its remaining users.</li>
+      <li><strong>Coarse vs. fine refinement:</strong> take <code>Plan::with_refine</code> only when <code>cost(index) + cost(fine) &lt; cost(coarse)</code>. On an object store with one open span and a small column chunk, reading the coarse chunk wins by one full round trip.</li>
+      <li><strong>Speculative companions:</strong> let a likely payload ride behind an exposed wait only when its expected latency saved beats the expected wasted transfer on misses (<code>Trip::rides</code>).</li>
+    </ul>
+  </section>
+
+  <figure class="fig" id="fig-price-time" data-fig="7.1" data-h="196" data-h-sm="300" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Link and workload parameters">
+      <div class="seg" role="radiogroup" aria-label="Storage link">
+        <button type="button" role="radio" aria-checked="false" data-value="nvme">NVMe · 0.1 ms</button>
+        <button type="button" role="radio" aria-checked="true" data-value="s3">Object store · 30 ms</button>
+        <button type="button" role="radio" aria-checked="false" data-value="slow">Slow link · 60 ms</button>
+      </div>
+      <label class="range">Open spans <code data-spans>1</code><input type="range" min="1" max="32" step="1" value="1" aria-label="Undelivered open spans"></label>
+      <label class="range">Skip / miss <code data-skip>75%</code><input type="range" min="0" max="95" step="5" value="75" aria-label="Fraction skipped by optional evidence"></label>
+    </div>
+    <div class="fig-stage" role="img" aria-label="Expected time in milliseconds for coarse vs refine and direct vs Bloom under the same link model"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 7.1</span>One nanosecond formula prices both page-index refinement (1 MiB chunk, 16 KiB index) and Bloom probing (2 MiB column, 32 KiB filter). Increase open spans to see how concurrency amortizes round-trip latency and flips the winner.</figcaption>
+  </figure>
+
+  <section class="prose">
+    <h2 id="events">Incremental discovery as answers arrive</h2>
+    <p>We do not commit a whole scan up front; we commit the first cheapest step and reconsider as new facts land. Consider our revenue query restricted to customers in a second table <code>chosen</code> (whose complete key set turns out to be <code>{30}</code>, published at 24 ms):</p>
     <pre><code>SELECT SUM(o.price * o.quantity)
 FROM orders o
 WHERE o.country = 'US' AND o.quantity &gt; 10
@@ -30,102 +65,59 @@ WHERE o.country = 'US' AND o.quantity &gt; 10
     SELECT 1 FROM chosen c
     WHERE c.customer_id = o.customer_id
   )</code></pre>
-    <p>File H contains only UK shipments. File P contains eight rows in four two-row blocks. Three rows pass both predicates on <code>orders</code>.</p>
     <pre><code>Block   Position   Customer   Price × quantity
   B         2         10         350 × 15 =  5,250
   B         3         30         450 × 30 = 13,500
   C         5         10         500 × 20 = 10,000</code></pre>
-    <p>In this example the complete set contains only customer 30. The engine publishes it at 24 ms. Until publication, all three rows remain eligible. The times illustrate one schedule.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Time</th><th>New information</th><th>Effect on outstanding work</th></tr></thead>
         <tbody>
-          <tr><td data-th="Time">0 ms</td><td data-th="New information">Query and snapshot</td><td data-th="Effect on outstanding work">The bound query needs the manifest to locate its inputs.</td></tr>
-          <tr><td data-th="Time">2 ms</td><td data-th="New information">Partition bounds</td><td data-th="Effect on outstanding work">The manifest excludes H without a file read.</td></tr>
-          <tr><td data-th="Time">5 ms</td><td data-th="New information">P’s location and size</td><td data-th="Effect on outstanding work">The format offers a footer read to discover P’s structure and statistics.</td></tr>
-          <tr><td data-th="Time">12 ms</td><td data-th="New information">Footer statistics</td><td data-th="Effect on outstanding work">A fails with <code>MAX(quantity) = 8</code>. Both rows in B pass the shipment filters. The join is still pending.</td></tr>
-          <tr><td data-th="Time">15 ms</td><td data-th="New information">Page index</td><td data-th="Effect on outstanding work">The reader can map price selections to ranges. The scan waits for the selection.</td></tr>
-          <tr><td data-th="Time">18 ms</td><td data-th="New information">Dictionary contents</td><td data-th="Effect on outstanding work">The dictionary test selects the US code. The scan requests codes, quantities and customer IDs.</td></tr>
-          <tr><td data-th="Time">20 ms</td><td data-th="New information">Actual masks</td><td data-th="Effect on outstanding work">Only position 5 survives in C. D needs no prices.</td></tr>
-          <tr><td data-th="Time">24 ms</td><td data-th="New information">Complete join filter</td><td data-th="Effect on outstanding work">Only customer 30 qualifies. Of the pending prices at 2, 3 and 5, only 3 remains necessary.</td></tr>
+          <tr><td data-th="Time">0 ms</td><td data-th="New information">Query and snapshot</td><td data-th="Effect on outstanding work">Manifest cell resolves file entries and partition evidence.</td></tr>
+          <tr><td data-th="Time">2 ms</td><td data-th="New information">Partition evidence</td><td data-th="Effect on outstanding work">File H (all UK) is rejected in the lattice without opening its footer.</td></tr>
+          <tr><td data-th="Time">5 ms</td><td data-th="New information">P’s trailer</td><td data-th="Effect on outstanding work">Footer cell parses P’s groups, row-group zones and optional refinements.</td></tr>
+          <tr><td data-th="Time">12 ms</td><td data-th="New information">Footer statistics</td><td data-th="Effect on outstanding work">Block A rejected (<code>max = 8</code>); B accepts both shipment filters; join advice still pending.</td></tr>
+          <tr><td data-th="Time">18 ms</td><td data-th="New information">Dictionary entries</td><td data-th="Effect on outstanding work">Entry mask identifies the US code; stretches request codes, quantities and customer IDs.</td></tr>
+          <tr><td data-th="Time">20 ms</td><td data-th="New information">Exact masks</td><td data-th="Effect on outstanding work">Only position 5 survives in C; D is empty.</td></tr>
+          <tr><td data-th="Time">24 ms</td><td data-th="New information">Join advice closes</td><td data-th="Effect on outstanding work">Generation advances with <code>{30}</code>. Pending prices at 2 and 5 drop before pull; only position 3 remains, yielding <strong>13,500</strong>.</td></tr>
         </tbody>
       </table>
     </div>
-    <p>At 12 ms both rows in B pass the shipment tests. That suffices to use B’s stored product sum of 18,750 in the <a href="why.html#revenue">query without the join</a>. Here the customer restriction still applies. When the set closes, it excludes customer 10’s contribution of 5,250 from B as well as the 10,000 from C. Only position 3 contributes, giving <strong>13,500</strong>.</p>
-
-    <h3 id="alternatives">Eager and deferred reads</h3>
-    <p>For C the planner can ask the format for the cost of reading both prices immediately or wait for the shipment tests to narrow the selection. It can also tell the scheduler the range that an early read needs. The scheduler may include that range in another transfer if the extra bytes cost less than a dependent read. Announcing a possible range commits no I/O.</p>
-    <p>For each decision we record both the facts it relies on and the inputs that can change its cost. We want to hear about a tighter bound even if it leaves our original choice perfectly legal. In this simplified sketch the decision owns the dependency list and the plan owns the expression.</p>
-    <pre><code>struct Decision {
-    region: RegionId,
-    requires: Dependencies,
-    legal: Alternatives,
-    fallback: Action,
-}</code></pre>
-    <p>If D shares a pending read with C, an empty selection in D can shorten the read without changing C’s predicate. A larger memory grant can make the read affordable without changing either selection. Before committing the operation, the scheduler checks that its dependencies still hold and that the grant still covers the resulting request.</p>
-  </section>
-  <section class="prose">
-    <h2 id="morsels">A plan without the filter</h2>
-    <p>If Scandal never receives a key set, it can return the three candidate rows with their customer IDs, prices and quantities. The engine performs the membership test and computes the sum. The optimizer can remove that membership test only if the scan guarantees it evaluates <code>EXISTS</code> exactly.</p>
-    <p>C contains two shipments, five units to the UK and twenty to the US. Testing these conditions is useful whether or not the key set arrives. The worker can start with that computation while the decision about prices remains open.</p>
-    <div class="tbl-scroll">
-      <table class="tbl stack">
-        <thead><tr><th>Step</th><th>For C</th></tr></thead>
-        <tbody>
-          <tr><td data-th="Step">Bind</td><td data-th="For C">Bind <code>customer_id</code> for the join, <code>country</code> and <code>quantity</code> for the filter, and <code>price * quantity</code> for the sum.</td></tr>
-          <tr><td data-th="Step">Propagate</td><td data-th="For C">Values of <code>quantity</code> range from 5 to 20. Neither pass nor fail is certain.</td></tr>
-          <tr><td data-th="Step">Enumerate</td><td data-th="For C">Read prices now, filter first, or wait for the join keys.</td></tr>
-          <tr><td data-th="Step">Price</td><td data-th="For C">Compare bytes still avoidable, decode cost and exposed waits.</td></tr>
-          <tr><td data-th="Step">Admit</td><td data-th="For C">Reserve a request slot and bytes for the chosen operation. Queue it with its dependencies.</td></tr>
-          <tr><td data-th="Step">Revalidate</td><td data-th="For C">Before submission, check demand, coverage, generation and the grant again.</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p>The planner compiles the product and filters once. After the comparisons, C’s alternatives concern just one price. A decision to wait for the key set can therefore save at most eight bytes in the packed layout, and possibly less if another transfer already covers that range.</p>
 
     <h3 id="timing">The timing of a proof</h3>
-    <p>The <a href="interface.html#bytes">price at position 5</a> occupies [64, 72). In each schedule the planned submission is at 24 ms, the read takes 10 ms and decoding takes 3 ms. Publication of the complete key set {30} excludes position 5. The arrival time determines how much work Scandal can still avoid.</p>
+    <p>In the packed layout of P, row 5’s price sits at <code>[64, 72)</code>. Suppose its read would be pulled at 24 ms, take 10 ms to land and 3 ms to decode. When the closing join advice <code>{30}</code> arrives determines how much work vanishes:</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Publication</th><th>Action</th><th>Work saved</th></tr></thead>
         <tbody>
-          <tr><td data-th="Publication">23 ms</td><td data-th="Action">Withdraw pending price demand for C.</td><td data-th="Work saved">The read and the decode if nobody else needs the bytes.</td></tr>
-          <tr><td data-th="Publication">29 ms</td><td data-th="Action">Detach C from the submitted read and retire its completion.</td><td data-th="Work saved">The decode. Budget for the transfer remains committed.</td></tr>
-          <tr><td data-th="Publication">38 ms</td><td data-th="Action">Apply membership before accepting the row into the sum.</td><td data-th="Work saved">Neither read nor decode. The sum still excludes 500 × 20.</td></tr>
+          <tr><td data-th="Publication">23 ms</td><td data-th="Action">Drop weak read need for C before pull.</td><td data-th="Work saved">Zero bytes charged, no read issued, no decode.</td></tr>
+          <tr><td data-th="Publication">29 ms</td><td data-th="Action">Late advice rejects position 5 while read is flying.</td><td data-th="Work saved">Decode and multiplication skipped; flight still completes.</td></tr>
+          <tr><td data-th="Publication">38 ms</td><td data-th="Action">Apply advice before emitting to the sum.</td><td data-th="Work saved">Neither read nor decode; answer still excludes 10,000.</td></tr>
         </tbody>
       </table>
     </div>
-    <p>All three schedules return 13,500. If position 5 reaches the engine before publication, the engine’s membership test rejects it. Until that test is resolved, the product of 10,000 has to remain distinguishable from the contributions of other customers.</p>
-    <p>Publishing {30} brings the price requests for B and C back to the planner. We needn’t revisit A or D, since we’ve already excluded them independently of the join. Increasing the memory grant brings back a different set of decisions, those waiting for space. Neither event requires recompiling the query.</p>
-  </section>
-  <section class="prose">
-    <h2 id="worker">The cost of a Bloom filter</h2>
-    <p>One of the slightly awkward things about optimizing I/O is that we often have to perform I/O to find out which I/O we can avoid. For <code>customer_id = 1234</code>, a Bloom filter already in memory is cheap to probe. Fetching it from the same object store as the data can cost almost as much as reading the data itself.</p>
-    <p>Here the filter takes 12 ms to fetch and rules out a 15 ms data read one time in four. With nothing else to do, probing first costs <strong>12 + 0.75 × 15 = 23.25 ms</strong> on average. We’re better off reading the data directly.</p>
-    <p>If the next slot for a data read opens in 20 ms and we have spare capacity for the smaller probe, we can get the answer in time to use that slot for something else. We still pay for the probe, but the consumer no longer waits for it.</p>
+
+    <h2 id="worker">Learning hit rates and funding trial probes</h2>
+    <p>How does ScanDAL know whether a Bloom filter rejects 90% of chunks or 0% before it tries one? Each optional proof kind and condition has an entry in the scan’s <code>Ledger</code> recording a neutral prior and observed outcomes (<code>History</code>).</p>
+    <p>Suppose a Bloom filter takes 12 ms to fetch and rules out a 15 ms data read one time in four. With nothing covering the wait, probing costs <strong>12 + 0.75 × 15 = 23.25 ms</strong>, losing to a direct 15 ms read. If other work already covers 20 ms before the data slot opens and a spare slot is available, the exposed wait drops to zero and probing wins by 3.75 ms.</p>
+    <p>What if early chunks happened to miss the Bloom filter, causing ScanDAL to stop buying it, and later chunks in the same table would benefit? <code>History::probe</code> earns opportunity credit as stretches pass by without trying the skipped proof, funding occasional trial probes spaced quadratically in prior failed trials (<code>(trials + 1)² / (hits + 1)</code>). While one worker runs a trial probe, the pending probe counts as a miss to concurrent workers so ten threads do not all pay for the same experiment at once.</p>
   </section>
 
-  <figure class="fig" id="fig-probe-cost" data-fig="7.1" data-h="178" data-h-sm="178" data-illustrative>
+  <figure class="fig" id="fig-probe-cost" data-fig="7.2" data-h="178" data-h-sm="178" data-illustrative>
     <div class="fig-controls">
       <label class="range">Other work <code data-cover>20 ms</code><input type="range" min="0" max="20" step="1" value="20" aria-label="Milliseconds before the data slot opens"></label>
       <label class="range">Definite miss <code data-miss>25%</code><input type="range" min="0" max="100" step="5" value="25" aria-label="Chance of definite miss in percent"></label>
     </div>
     <div class="fig-stage" role="img" aria-label="Expected extra time after the data slot opens"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 7.1</span>At a 25% rejection rate, probing saves us 3.75 ms of data access on average. We break even when the visible part of the probe takes just as long.</figcaption>
+    <figcaption><span class="fig-num">Figure 7.2</span>At a 25% rejection rate, probing saves 3.75 ms of data access on average. It breaks even as soon as concurrent work covers enough of the 12 ms probe wait.</figcaption>
   </figure>
 
   <section class="prose">
-    <p>A <a class="term" data-term="run-ahead" href="glossary.html#g-run-ahead">run-ahead window</a> keeps replacement work ready to cover the wait. The <a href="scheduling.html#slots">scheduler</a> uses the <a class="term" data-term="bdp" href="glossary.html#g-bdp">bandwidth-delay product</a> to estimate how much data can move during a request’s first-byte delay.</p>
-    <p>With the assumed rejection rate, overlapping more than 8.25 ms of the 12 ms probe leaves less than 3.75 ms of exposed delay. This calculation assumes a spare slot. If the probe displaces another useful request, its cost also includes the delay to that request.</p>
-  </section>
-  <section class="prose">
+    <p>The <a class="term" data-term="run-ahead" href="glossary.html#g-run-ahead">speculative window</a> bounds how far ahead ScanDAL explores using the link’s <a class="term" data-term="bdp" href="glossary.html#g-bdp">round-trip bytes</a> (<code>latency × rate</code>) and observed CPU drain speed—exploring just enough to keep I/O fed without doing wasted work past a limit or cutoff.</p>
 
     <h2 id="direct">The dense path</h2>
-    <p>For <code>SELECT price FROM orders_p</code> a flat array of eight prices offers a single contiguous range. Once the host has room for 64 bytes, the read can proceed directly. There is no predicate to bind to individual regions and no competing index operation to price. CPU time before the first submission measures the overhead of this path.</p>
-
-    <h3 id="bounded">I/O dependencies</h3>
-    <p>An offset array can unblock the only element read needed for the next ordered batch. If those offsets arrive with a thousand page-index results, processing every index first leaves the read waiting behind unrelated planning work. Scandal exposes the element request to the host and processes the other updates in bounded groups, scheduling another turn if any remain.</p>
+    <p>For an unfiltered projection like <code>SELECT price FROM orders_p</code>, there are no conjuncts to order and no optional proofs to price. A dense unfiltered prefix even skips constructing later groups once a <code>LIMIT</code> is met, keeping fixed overhead tiny on the hot path.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

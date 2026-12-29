@@ -3,15 +3,9 @@
 
 //! DuckDB extension powered by the ScanDAL scan engine.
 //!
-//! Two families of table functions share one DuckDB bridge (bindings, C++ glue, exporter,
-//! allocator, and `DuckDbVfs`):
-//!
-//! - `read_vortex` / `vortex_scan` (+ `COPY ... (FORMAT vortex)`): the native Vortex extension
-//!   baseline with C++ filter and aggregate pushdown. [`ScanEngineMode`] selects `v1` or `v2`.
-//! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb(path, table)`: one ScanDAL `Plan::Concat`
-//!   of lazily opened files per scan, across Vortex, Parquet and `.duckdb` storage, read through
-//!   DuckDB's `FileSystem` with native filter, projection, and unnest pushdown. [`initialize`]
-//!   registers every function.
+//! `read_vortex` and `vortex_scan` use the Vortex reader selected by [`ScanEngineMode`].
+//! `COPY ... (FORMAT vortex)` uses the Vortex writer. [`initialize`] also installs
+//! ScanDAL table functions for the formats registered by the DuckDB adapter.
 
 #![expect(clippy::missing_safety_doc)]
 
@@ -22,6 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
+use scandal::session::ScanSessionExt;
 use vortex::VortexSessionDefault;
 use vortex::cloud::Registry;
 use vortex::editions::CORE_2026_08_3;
@@ -36,15 +31,13 @@ use vortex::session::VortexSession;
 use scandal_duckdb_adapter::extension::{convert, exporter, projection};
 pub use scandal_duckdb_adapter::{
     Connection, ConnectionRef, DataChunk, DataChunkRef, Database, DatabaseRef, DuckDbAllocator,
-    DuckDbIo, ExtractedValue, LogicalType, QueryResult, TableScan, duckdb,
+    ExtractedValue, LogicalType, QueryResult, TableScan, duckdb,
 };
 
-pub use crate::formats::ScandalFormat;
 pub use crate::registration::DatabaseExt;
 mod column_statistics;
 mod ffi;
 mod file_reader;
-mod formats;
 mod registration;
 mod scan_v2;
 mod table_function;
@@ -70,22 +63,26 @@ pub mod _benchmarking {
 static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRuntime::new);
 /// Process-wide registry, so repeated scans against the same bucket share one client.
 static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
-static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    use scandal::session::ScanSessionExt;
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| new_session(None));
+
+fn new_session(database: Option<&DatabaseRef>) -> VortexSession {
     use vortex::array::memory::MemorySessionExt;
 
     let mut session = VortexSession::default()
         .with_handle(RUNTIME.handle())
         .with_scan_plugins();
     if std::env::var("VORTEX_DUCKDB_ALLOCATOR").as_deref() != Ok("0") {
-        session = session.with_allocator(DuckDbAllocator::buffer_allocator());
+        session = match database {
+            Some(db) => db.scan_allocator(session),
+            None => session.with_allocator(DuckDbAllocator::buffer_allocator()),
+        };
     }
     session
         .enable_edition(CORE_2026_08_3)
         .vortex_expect("DuckDB-supported draft core edition is registered");
     vortex_spatial::initialize(&session);
     session
-});
+}
 
 /// Unified Vortex scan engine selection (`v1` or `v2`).
 ///

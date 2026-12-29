@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 use object_store::registry::ObjectStoreRegistry;
-use scandal_duckdb_adapter::extension::scan_v3::is_remote_path;
+use scandal_duckdb_adapter::extension::native_io::is_remote_path;
 use url::Url;
 use vortex::array::ArrayRef;
 use vortex::array::VortexSessionExecute as _;
@@ -435,7 +435,7 @@ pub fn reader_get_statistics(
     bind: &BindState,
     column: &str,
 ) -> Option<ColumnStatistics> {
-    if !bind.aggregates.is_empty() {
+    if !bind.aggregates().is_empty() {
         return None;
     }
 

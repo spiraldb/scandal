@@ -1,0 +1,249 @@
+//! Row ranges are in file coordinates above the first repeated layer.
+//! Page and chunk boundaries can differ between sibling leaves.
+use std::ops::Range;
+use std::sync::Arc;
+
+use lance_encoding::decoder::{ColumnInfo, PageEncoding};
+use lance_encoding::format::metadata::page_layout::Layout;
+use scandal::plan::{Cell, ColumnPlan as Plan, PhysicalPath as Column, Step};
+
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+
+use super::{Node, Parts, levels::Path};
+use crate::page::Pages;
+use crate::{constant, full_zip, mini_block};
+
+pub(crate) struct Block {
+    /// Both the first and last row may continue in another block.
+    pub rows: Range<u64>,
+    pub parts: Cell<Parts>,
+}
+
+pub(crate) enum Blocks {
+    Chunks(Vec<Block>),
+    Records(Box<dyn Fn(Range<u64>) -> VortexResult<Cell<Parts>> + Send + Sync>),
+}
+
+impl Blocks {
+    fn select(
+        &self,
+        range: Range<u64>,
+        inputs: &mut Vec<Cell<Parts>>,
+    ) -> VortexResult<Range<usize>> {
+        let offset = match self {
+            Self::Records(read) => {
+                inputs.push(read(range.clone())?);
+                range.start
+            }
+            Self::Chunks(chunks) => {
+                let first = chunks.partition_point(|b| b.rows.end <= range.start);
+                let last = chunks.partition_point(|b| b.rows.start < range.end);
+                let selected = chunks
+                    .get(first..last)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| vortex_err!("missing Lance chunk"))?;
+                inputs.extend(selected.iter().map(|b| b.parts.clone()));
+                // A partial first row has no start marker in this chunk.
+                let row = selected[0].rows.start;
+                row + u64::from(first > 0 && chunks[first - 1].rows.end > row)
+            }
+        };
+        vortex_ensure!(range.start >= offset, "missing Lance row start");
+        Ok(usize::try_from(range.start - offset)?..usize::try_from(range.end - offset)?)
+    }
+}
+
+pub(crate) struct Leaf {
+    pub pages: Pages,
+    pub sizes: Vec<(Option<usize>, bool)>,
+    pub metadata: Cell<Arc<ColumnInfo>>,
+}
+
+struct Page {
+    start: u64,
+    end: u64,
+    blocks: Cell<Blocks>,
+}
+
+impl Leaf {
+    fn stride(&self) -> u64 {
+        self.sizes
+            .iter()
+            .filter_map(|p| p.0)
+            .map(|n| n as u64)
+            .product()
+    }
+
+    fn pages(&self, info: &ColumnInfo, rows: u64) -> VortexResult<Vec<Page>> {
+        let mut pages = Vec::new();
+        let mut start = 0;
+        let stride = self.stride();
+        for page in info.page_infos.iter() {
+            let PageEncoding::Structural(layout) = &page.encoding else {
+                vortex_bail!("expected structural Lance pages")
+            };
+            let blocks = match &layout.layout {
+                Some(Layout::MiniBlockLayout(l)) => mini_block::nested(&self.pages, page, l)?,
+                Some(Layout::ConstantLayout(l)) => Cell::ready(Blocks::Chunks(vec![Block {
+                    rows: 0..page.num_rows,
+                    parts: constant::nested(&self.pages, page, l)?,
+                }])),
+                Some(Layout::FullZipLayout(l)) => full_zip::nested(&self.pages, page, l)?,
+                _ => vortex_bail!("unsupported nested Lance encoding"),
+            };
+            vortex_ensure!(
+                stride > 0 && page.num_rows % stride == 0,
+                "incomplete fixed-size Lance page"
+            );
+            let end = start + page.num_rows / stride;
+            pages.push(Page { start, end, blocks });
+            start = end;
+        }
+        vortex_ensure!(start == rows, "Lance column covers {start} of {rows} rows");
+        Ok(pages)
+    }
+}
+
+impl Node {
+    fn concat(&self, depth: usize, parts: Vec<(u64, Cell<Column>)>) -> VortexResult<Column> {
+        Column::try_new(self.dtype.clone(), depth, |ty, part| {
+            let nodes = parts
+                .iter()
+                .map(|(rows, cell)| Arc::new(Plan::packed(*rows, ty.clone(), cell.stream(part))))
+                .collect();
+            Plan::concat(ty, nodes)
+        })
+    }
+
+    pub(super) fn open(self, leaves: Vec<Leaf>, depth: usize, rows: u64) -> Cell<Column> {
+        let metadata = leaves
+            .iter()
+            .map(|leaf| leaf.metadata.clone())
+            .collect::<Vec<_>>();
+        let leaves: Arc<[_]> = leaves.into();
+        let node = Arc::new(self);
+        Cell::read(metadata, move |infos| {
+            let pages = infos
+                .zip(leaves.iter())
+                .map(|(info, leaf)| leaf.pages(&info, rows))
+                .collect::<VortexResult<Vec<_>>>()?;
+            let mut parts = vec![];
+            let mut start = 0;
+            while start < rows {
+                let group = pages
+                    .iter()
+                    .map(|pages| &pages[pages.partition_point(|p| p.end <= start)])
+                    .collect::<Vec<_>>();
+                let end = group
+                    .iter()
+                    .map(|p| p.end)
+                    .min()
+                    .ok_or_else(|| vortex_err!("empty Lance group"))?;
+                let bases = group.iter().map(|p| p.start).collect::<Vec<_>>();
+                let indexes = group.iter().map(|p| p.blocks.clone()).collect::<Vec<_>>();
+                let (node, leaves) = (Arc::clone(&node), Arc::clone(&leaves));
+                let cell = Cell::read(indexes, move |indexes| {
+                    let group = Group {
+                        node: Arc::clone(&node),
+                        leaves: Arc::clone(&leaves),
+                        bases: bases.clone(),
+                        indexes: indexes.collect(),
+                        depth,
+                    };
+                    let column = group.windows(start..end)?;
+                    Ok(Step::Ready(column, 0))
+                });
+                parts.push((end - start, cell));
+                start = end;
+            }
+            Ok(Step::Ready(node.concat(depth, parts)?, 0))
+        })
+    }
+}
+
+/// One page per physical path, clipped to the same interval of rows.
+struct Group {
+    node: Arc<Node>,
+    leaves: Arc<[Leaf]>,
+    bases: Vec<u64>,
+    indexes: Vec<Arc<Blocks>>,
+    depth: usize,
+}
+
+impl Group {
+    fn windows(self, range: Range<u64>) -> VortexResult<Column> {
+        let mut cuts = vec![range.start, range.end];
+        for ((index, leaf), &base) in self.indexes.iter().zip(self.leaves.iter()).zip(&self.bases) {
+            let Blocks::Chunks(chunks) = index.as_ref() else {
+                return self.records(range);
+            };
+            let stride = leaf.stride();
+            for block in chunks {
+                for edge in [
+                    base + block.rows.start / stride,
+                    base + block.rows.end.div_ceil(stride),
+                ] {
+                    if range.contains(&edge) {
+                        cuts.push(edge);
+                    }
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let windows = cuts
+            .windows(2)
+            .map(|w| Ok((w[1] - w[0], self.window(w[0]..w[1])?)))
+            .collect::<VortexResult<_>>()?;
+        self.node.concat(self.depth, windows)
+    }
+
+    /// A zipped page has one address per row. Construct recipes only for
+    /// selected rows and share each recipe across values and parent masks.
+    fn records(self, range: Range<u64>) -> VortexResult<Column> {
+        let n = range.end - range.start;
+        let ends: Arc<[u64]> = (1..=n).collect();
+        Column::lazy(self.node.dtype.clone(), self.depth, ends, move |i| {
+            let row = range.start + i as u64;
+            let cell = self.window(row..row + 1)?;
+            Column::try_new(self.node.dtype.clone(), self.depth, |ty, part| {
+                Ok(Plan::packed(1, ty, cell.stream(part)))
+            })
+        })
+    }
+
+    fn window(&self, range: Range<u64>) -> VortexResult<Cell<Column>> {
+        let mut inputs = Vec::new();
+        let mut paths = Vec::new();
+        let rows = range.end - range.start;
+        for ((index, leaf), &base) in self.indexes.iter().zip(self.leaves.iter()).zip(&self.bases) {
+            let stride = leaf.stride();
+            let start = (range.start - base) * stride;
+            let from = inputs.len();
+            let local = index.select(start..start + rows * stride, &mut inputs)?;
+            paths.push((from..inputs.len(), local));
+        }
+        let (node, leaves, depth) = (Arc::clone(&self.node), Arc::clone(&self.leaves), self.depth);
+        Ok(Cell::read(inputs, move |inputs| {
+            let inputs = inputs.collect::<Vec<_>>();
+            let paths = paths
+                .iter()
+                .zip(leaves.iter())
+                .map(|((blocks, range), leaf)| {
+                    Path::decode(
+                        &inputs[blocks.clone()],
+                        range.clone(),
+                        &leaf.sizes,
+                        &leaf.pages,
+                    )
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            let flags = paths[0].layers[..depth].iter().map(|l| l.flags()).collect();
+            let values = node.assemble(&paths, depth, rows)?;
+            Ok(Step::Ready(
+                Column { values, flags },
+                usize::try_from(rows)? * (depth + 1),
+            ))
+        }))
+    }
+}

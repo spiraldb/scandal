@@ -141,37 +141,21 @@ pub(super) fn append_plain_fixed_nullable<T: Copy + Default + 'static, const N: 
     let (chunks, tail) = payload.as_chunks::<N>();
     vortex_ensure!(tail.is_empty(), "Unaligned PLAIN nullable page tail bytes");
 
-    if mask.is_none() {
-        let p_start = if slice_offset == 0 {
-            0
-        } else {
-            valid.count_range(0, slice_offset)
-        };
-        let sub_valid = if slice_offset == 0 && slice_len == valid.len() {
-            valid.clone()
-        } else {
-            valid.slice(slice_offset..slice_offset + slice_len)
-        };
-        out_valid.append_buffer(&sub_valid);
-        scatter_plain_chunks_into(&sub_valid, payload.as_ptr(), chunks, p_start, from_le, out);
-        return Ok(());
+    let start = valid.count_range(0, slice_offset);
+    let present = valid.slice(slice_offset..slice_offset + slice_len);
+    if let Some(mask) = mask {
+        return super::dict_array::gather_selected(
+            &present,
+            &mask.to_bit_buffer(),
+            start,
+            out,
+            out_valid,
+            |i| Ok(from_le(chunks[i])),
+        );
     }
-
-    let mut prior = 0usize;
-    let mut p = 0usize;
-    visit_selected_rows(slice_offset, slice_len, mask, |row| {
-        p += valid.count_range(prior, row);
-        prior = row + 1;
-        if valid.value(row) {
-            out.push(from_le(chunks[p]));
-            out_valid.append(true);
-            p += 1;
-        } else {
-            out.push(T::default());
-            out_valid.append(false);
-        }
-        Ok(())
-    })
+    out_valid.append_buffer(&present);
+    scatter_plain_chunks_into(&present, payload.as_ptr(), chunks, start, from_le, out);
+    Ok(())
 }
 
 fn scatter_plain_chunks_into<T: Copy + Default + 'static, const N: usize>(
@@ -259,7 +243,7 @@ pub(super) fn append_plain_mapped<T: Copy + 'static, const N: usize>(
     slice_offset: usize,
     slice_len: usize,
     mask: Option<&Mask>,
-    convert: impl Fn([u8; N]) -> VortexResult<T>,
+    convert: impl Fn([u8; N]) -> (T, bool),
     out: &mut BufferMut<T>,
 ) -> VortexResult<()> {
     let expected = page_rows
@@ -279,19 +263,27 @@ pub(super) fn append_plain_mapped<T: Copy + 'static, const N: usize>(
         None | Some(Mask::AllTrue(_)) => {
             let base = out.len();
             let dst = &mut out.spare_capacity_mut()[..slice_len];
+            // Validate the round trip alongside the stores. One reduction
+            // lets the compiler pack the narrow words without a branch per row.
+            let mut fits = true;
             for (slot, &chunk) in dst
                 .iter_mut()
                 .zip(&chunks[slice_offset..slice_offset + slice_len])
             {
-                slot.write(convert(chunk)?);
+                let (value, valid) = convert(chunk);
+                slot.write(value);
+                fits &= valid;
             }
+            vortex_ensure!(fits, "PLAIN integer exceeds logical range");
             // SAFETY: all `slice_len` slots written above.
             unsafe { out.set_len(base + slice_len) };
         }
         Some(Mask::AllFalse(_)) => {}
         Some(Mask::Values(values)) => {
             values.bit_buffer().try_for_each_set_index(|i| {
-                out.push(convert(chunks[slice_offset + i])?);
+                let (value, valid) = convert(chunks[slice_offset + i]);
+                vortex_ensure!(valid, "PLAIN integer exceeds logical range");
+                out.push(value);
                 Ok::<_, vortex_error::VortexError>(())
             })?;
         }

@@ -1,135 +1,335 @@
-//! Choose between a flat projection and an independently addressable
-//! dictionary once Parquet lowering has established that both plans are legal.
-use scandal::compile::{CompiledConjunct, DictPushdownEligibility};
-use scandal::format::ExpansionRequest;
-use scandal::plan::{ColumnSelection, FieldOrdinal};
+//! A dictionary page, and columns that stay encoded with it.
+
+use std::sync::Arc;
+use vortex_error::VortexExpect;
+
+use crate::pages::buffer_pool::CodeStorage;
+use crate::pages::decompress::{FastPageDecompressor, PageHead};
+use crate::pages::vortex_page::decode::finalize_validity;
+use crate::pages::vortex_page::dict_array::append_dict_codes;
+use crate::pages::{PageValidity, ParquetDictDecoder};
+use bytes::Bytes;
+use parquet::basic::Encoding;
+use parquet::column::page::Page;
+use parquet::file::metadata::ColumnChunkMetaData;
+use scandal::kernel::FILTER_SLACK_BYTES;
+use scandal::plan::{Buffer, Cell, ColumnPlan, Span, Step};
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::{ArrayRef, IntoArray};
+use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut};
+use vortex_error::{VortexResult, vortex_err};
+use vortex_mask::Mask;
 
-/// Physical facts for a dictionary and its codes in one storage unit.
-#[derive(Clone, Copy, Debug)]
-pub struct DictionaryLayout {
-    /// Rows sharing this dictionary, including nulls.
-    pub rows: u64,
-    /// Uncompressed bytes covering both codes and dictionary.
-    pub uncompressed_bytes: Option<u64>,
-    /// Bytes per materialized code.
-    pub code_width: usize,
-    /// Codes can be read without fetching the dictionary a second time.
-    pub independent_codes: bool,
-    /// The format guarantees no nulls in this storage unit.
-    pub null_free: bool,
+/// Recipes shared by the pages of a column chunk.
+#[derive(Clone)]
+pub(crate) struct Dictionary {
+    pub values: Arc<ColumnPlan>,
 }
 
-/// Which eligible dictionaries to retain when lowering a field.
-#[derive(Clone, Debug)]
-pub enum DictionaryPolicy {
-    /// Explicit selection, with no automatic additions.
-    Only(ColumnSelection),
-    /// Retain hinted columns and consider others based on physical cost.
-    Projection {
-        hints: ColumnSelection,
-        random_access: bool,
-    },
+impl Dictionary {
+    /// Estimate the population of a string dictionary from the footer alone.
+    /// A b-bit packed stream suggests between 2^(b-1)+1 and 2^b entries.
+    /// RLE can make the stream much smaller, and page headers, levels or a
+    /// plain fallback can make it larger. This supplies no bound.
+    pub(crate) fn estimated_distinct(chunk: &ColumnChunkMetaData) -> Option<u64> {
+        let stats = chunk.statistics()?;
+        if stats.distinct_count_opt().is_some()
+            || !chunk.encodings_mask().is_set(Encoding::RLE_DICTIONARY)
+            || chunk
+                .page_encoding_stats_mask()
+                .is_some_and(|pages| !pages.is_only(Encoding::RLE_DICTIONARY))
+        {
+            return None;
+        }
+        let rows = u64::try_from(chunk.num_values())
+            .ok()?
+            .checked_sub(stats.null_count_opt()?)?;
+        let dictionary = u64::try_from(
+            chunk
+                .data_page_offset()
+                .checked_sub(chunk.dictionary_page_offset()?)?,
+        )
+        .ok()?;
+        let raw = u64::try_from(chunk.uncompressed_size()).ok()?;
+        let compressed = u64::try_from(chunk.compressed_size()).ok()?;
+        // Start with the on-disk dictionary size. Compression may hide
+        // some of its cost, but every PLAIN string needs a u32 prefix.
+        let width = raw
+            .checked_sub(dictionary)?
+            .checked_mul(8)?
+            .checked_div(rows)?;
+        if width > u64::from(u32::BITS) || (1_u64 << width) > rows {
+            return None;
+        }
+        let prefix = u64::from(u32::BITS / 8);
+        let bits = raw.checked_mul(8)?;
+        let width = (1..=width).rev().find(|&b| {
+            let minimum = (1_u64 << (b - 1)) + 1;
+            bits - b * rows >= 8 * prefix * minimum
+        })?;
+        let capacity = 1_u64 << width;
+        // Decline a compressed stream fitting a narrower width, or a
+        // dictionary too large for this many typical strings. The longer
+        // endpoint is just a sample of their length.
+        let len = stats
+            .min_bytes_opt()?
+            .len()
+            .max(stats.max_bytes_opt()?.len());
+        let entry = prefix.checked_add(u64::try_from(len).ok()?)?;
+        let data_bits = compressed.checked_sub(dictionary)?.checked_mul(8)?;
+        if data_bits <= (width - 1) * rows || dictionary > capacity.checked_mul(entry)? {
+            return None;
+        }
+        Some(capacity.midpoint(capacity / 2 + 1))
+    }
+
+    pub fn new(
+        span: Span,
+        embedded: Option<Cell<(PageHead, Bytes)>>,
+        ordinal: usize,
+        meta: &ColumnChunkMetaData,
+        dtype: &DType,
+        output: &DType,
+        allocator: BufferAllocatorRef,
+    ) -> Self {
+        // A whole chunk already paid for the bytes. Its dictionary
+        // has the same physical identity as a separately read page.
+        let input = embedded.map_or(Buffer::Read(span), Buffer::Shared);
+        let compression = meta.compression();
+        let page = Cell::read(input, move |input| {
+            let parsed;
+            let (head, bytes) = match &input {
+                Buffer::Read(b) => {
+                    parsed = FastPageDecompressor::page_head(b)
+                        .ok_or_else(|| vortex_err!("malformed dictionary at {}", span.offset))?;
+                    (&parsed, (*b).clone().into_bytes())
+                }
+                Buffer::Shared(data) => (&data.0, data.1.clone()),
+            };
+            let mut page = head.decode(&bytes, span.offset, compression)?;
+            // A compressed page owns its output. An uncompressed page
+            // can point into a larger paid read.
+            if let Page::DictionaryPage { buf, .. } = &mut page
+                && bytes.as_ptr_range().contains(&buf.as_ptr())
+            {
+                *buf = Bytes::copy_from_slice(buf);
+            }
+            let weight = page.buffer().len();
+            Ok(Step::Ready(page, weight))
+        });
+        let page = page.keyed_range::<Page>(span, ordinal);
+        Self::from_page(page, meta, dtype, output, allocator)
+    }
+
+    pub(crate) fn from_page(
+        page: Cell<Page>,
+        meta: &ColumnChunkMetaData,
+        dtype: &DType,
+        output: &DType,
+        allocator: BufferAllocatorRef,
+    ) -> Self {
+        let (column, target, ty) = (
+            meta.column_descr_ptr(),
+            dtype.clone(),
+            output.as_nonnullable(),
+        );
+        let values = ColumnPlan::read_entries(ty.clone(), page, move |page| {
+            let mut array =
+                ParquetDictDecoder::decode_eager_values(&page, &column, &target, &allocator)?;
+            if array.dtype() != &ty {
+                array = array.cast(ty.clone())?;
+            }
+            // Only the default allocator can share the page payload.
+            let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY
+                && allocator.ptr_eq(BufferAllocatorRef::static_ref())
+            {
+                array.len() * size_of::<BinaryView>()
+            } else {
+                usize::try_from(array.nbytes()).vortex_expect("buffer fits the address space")
+            };
+            Ok(Step::Ready(array, weight))
+        });
+        Self { values }
+    }
 }
 
-impl DictionaryPolicy {
-    /// Combine an [`ExpansionRequest`]'s dictionary predicates with its scan hints.
-    #[must_use]
-    pub fn from_request(request: &ExpansionRequest) -> Self {
-        Self::Projection {
-            hints: dict_pushdown_cols(request.open_conjuncts(), &request.hints().dict_cols),
-            random_access: request.hints().random_access,
+/// Codes of the selected rows of consecutive pages.
+pub(crate) struct Codes {
+    allocator: BufferAllocatorRef,
+    codes: BufferMut<u32>,
+    scratch: BufferMut<u32>,
+    validity: Option<BitBufferMut>,
+    expected: usize,
+}
+
+impl Codes {
+    pub fn new(expected: usize, allocator: &BufferAllocatorRef) -> Self {
+        // vortex_buffer::filter::append_filtered reserves one 64-byte SIMD
+        // store past the selected rows. Leave it room on the last page so
+        // the preceding pages never move to make space for that store.
+        let capacity = expected + FILTER_SLACK_BYTES / size_of::<u32>();
+        let pooled = allocator.ptr_eq(BufferAllocatorRef::static_ref());
+        Self {
+            allocator: allocator.clone(),
+            codes: if pooled {
+                CodeStorage::acquire(capacity)
+            } else {
+                allocator.with_capacity(capacity)
+            },
+            scratch: BufferMut::empty(),
+            validity: None,
+            expected,
         }
     }
 
-    /// Call only for a legal dictionary plan. Explicit hints may justify
-    /// duplicating a dictionary read or retaining nullable codes.
-    #[must_use]
-    pub fn retain(&self, field: FieldOrdinal, dtype: &DType, layout: DictionaryLayout) -> bool {
-        let random_access = match self {
-            Self::Only(mask) => return mask.may_contain(field),
-            Self::Projection { hints, .. } if hints.may_contain(field) => return true,
-            Self::Projection { random_access, .. } => *random_access,
-        };
-        if !layout.independent_codes || !layout.null_free {
-            return false;
-        }
-        // For strings the code width is the only known per-row cost.
-        let width = if dtype.is_utf8() {
-            layout.code_width
+    pub fn append(
+        &mut self,
+        page: &[u8],
+        valid: &PageValidity,
+        from: usize,
+        len: usize,
+        mask: Option<&Mask>,
+    ) -> VortexResult<()> {
+        append_dict_codes(
+            page,
+            valid.logical_len(),
+            valid,
+            from,
+            len,
+            mask,
+            self.expected,
+            &self.allocator,
+            &mut self.codes,
+            &mut self.scratch,
+            &mut self.validity,
+        )
+    }
+
+    pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
+        let validity = finalize_validity(self.validity, dtype)?;
+        CodeStorage::release(self.scratch);
+        let values = if self.allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
+            CodeStorage::share(self.codes)
         } else {
-            dtype.element_size().unwrap_or(0)
+            self.codes.freeze()
         };
-        // Sparse primitive lookups can reuse values across many indexed pages.
-        let share_values = random_access && matches!(dtype, DType::Primitive(..));
-        width >= layout.code_width
-            && layout.uncompressed_bytes.is_some_and(|size| {
-                size > 0 && (share_values || size <= layout.rows.saturating_mul(width as u64))
-            })
+        let codes = PrimitiveArray::new(values, validity);
+        Ok(codes.into_array())
     }
-}
-
-/// Columns whose conjuncts can be evaluated on dictionary values, plus `extra`.
-#[must_use]
-pub fn dict_pushdown_cols(
-    conjuncts: &[CompiledConjunct],
-    extra: &[FieldOrdinal],
-) -> ColumnSelection {
-    let filters = conjuncts.iter().filter_map(|c| match c.dict_pushdown() {
-        DictPushdownEligibility::Eligible(col) => Some(col),
-        DictPushdownEligibility::Ineligible(_) => None,
-    });
-    ColumnSelection::from_indices(filters.chain(extra.iter().copied()).collect())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ColumnSelection, DictionaryLayout, DictionaryPolicy, FieldOrdinal};
-    use vortex_array::dtype::{DType, Nullability, PType};
+    use scandal::plan::{Input, Inputs, Need, Span};
+    use vortex_buffer::ByteBuffer;
+
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::Encoding;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use vortex_array::dtype::Nullability;
+
+    use super::*;
+    use vortex_array::ExecutionCtx;
 
     #[test]
-    fn dictionary_hints_and_masks_take_precedence_over_projection_cost() {
-        let selected = FieldOrdinal(1);
-        let other = FieldOrdinal(0);
-        let fields = ColumnSelection::from_indices(vec![selected]);
-        let policy = |random_access| DictionaryPolicy::Projection {
-            hints: fields.clone(),
-            random_access,
+    fn filtered_tail_keeps_the_first_pages_codes_in_place() {
+        let ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut out = Codes::new(192, ctx.allocator());
+        let valid = PageValidity::NonNullable(128);
+        // Hybrid RLE, width one. A full page of zeros, then two runs of 64.
+        out.append(&[1, 128, 2, 0], &valid, 0, 128, None).unwrap();
+        let first = out.codes.as_ptr();
+        let mask = Mask::from_iter((0..128).map(|i| i % 2 == 0));
+        out.append(&[1, 128, 1, 0, 128, 1, 1], &valid, 0, 128, Some(&mask))
+            .unwrap();
+        assert_eq!(first, out.codes.as_ptr());
+        assert_eq!(
+            out.codes.as_slice(),
+            &[[0u32; 160].as_slice(), &[1; 32]].concat()
+        );
+    }
+
+    #[test]
+    fn dictionary_page_and_values_have_independent_charges() {
+        let text: StringArray = (0..2000).map(|row| Some(format!("entry {row}"))).collect();
+        let batch = RecordBatch::try_from_iter([("a", Arc::new(text) as ArrayRef)]).unwrap();
+        let mut file = vec![];
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(file);
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&file)
+            .unwrap();
+        let meta = metadata.row_group(0).column(0);
+        let first = meta.dictionary_page_offset().unwrap() as u64;
+        let raw = file.slice(first as usize..meta.data_page_offset() as usize);
+        let span = Span {
+            object: 0,
+            offset: first,
+            len: raw.len() as u32,
         };
-        let only = DictionaryPolicy::Only(fields.clone());
-        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
-        let cheap = DictionaryLayout {
-            rows: 100,
-            uncompressed_bytes: Some(800),
-            code_width: 4,
-            independent_codes: true,
-            null_free: true,
+        let ty = DType::Utf8(Nullability::NonNullable);
+        let dictionary = Dictionary::new(
+            span,
+            None,
+            0,
+            meta,
+            &ty,
+            &ty,
+            BufferAllocatorRef::statically_allocated(),
+        );
+        let extent = dictionary.values.refinement().unwrap().erase();
+        let [Need::Value(values)] = extent.inputs() else {
+            panic!()
         };
-        let expensive = DictionaryLayout {
-            uncompressed_bytes: Some(801),
-            ..cheap
+        let [Need::Value(page)] = values.inputs() else {
+            panic!()
         };
-        assert!(policy(false).retain(other, &dtype, cheap));
-        assert!(!only.retain(other, &dtype, cheap));
-        assert!(!policy(false).retain(other, &dtype, expensive));
-        assert!(policy(true).retain(other, &dtype, expensive));
-        for layout in [
-            DictionaryLayout {
-                independent_codes: false,
-                ..cheap
-            },
-            DictionaryLayout {
-                null_free: false,
-                ..cheap
-            },
-            DictionaryLayout {
-                uncompressed_bytes: None,
-                ..cheap
-            },
-        ] {
-            assert!(!policy(true).retain(other, &dtype, layout));
-            assert!(policy(false).retain(selected, &dtype, layout));
-            assert!(only.retain(selected, &dtype, layout));
-        }
+        let input = [Input::Bytes(ByteBuffer::from(raw))];
+        let Step::Ready(value, weight) = page.parse(&Inputs(&input)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(weight, value.downcast_ref::<Page>().unwrap().buffer().len());
+        // A dummy value for null codes must never make code 0 legal.
+        let empty = Page::DictionaryPage {
+            buf: Bytes::new(),
+            num_values: 0,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        };
+        let empty = Inputs(&[Input::Value(Arc::new(empty))]);
+        let Step::Ready(entries, _) = values.parse(&empty).unwrap() else {
+            panic!()
+        };
+        let input = [Input::Value(entries)];
+        let Step::Ready(plan, _) = extent.parse(&Inputs(&input)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.downcast_ref::<Arc<ColumnPlan>>().unwrap().rows(), 0);
+        let invalid = Page::DictionaryPage {
+            buf: Bytes::from_static(b"\x01\x00\x00\x00\xff"),
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        };
+        let invalid = Inputs(&[Input::Value(Arc::new(invalid))]);
+        let input = [Input::Value(value)];
+        let [Need::Value(shared)] = values.inputs() else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(page, shared));
+        let Step::Ready(_, weight) = values.parse(&Inputs(&input)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(weight, 16 * 2000);
+        assert!(
+            values.parse(&invalid).is_err(),
+            "deferred validation until row decode"
+        );
     }
 }

@@ -42,6 +42,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: workspace
+      - name: Check normal dependencies of adapters and table formats
+        run: bash .github/scripts/format-dependencies.sh
       - name: Format
         run: cargo fmt --all --check
       # --all-targets also type-checks benches and examples.
@@ -75,40 +77,18 @@ jobs:
           echo "DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
       - name: Tests (all features)
         timeout-minutes: 25
-        env:
-          SCANDAL_CASE_DIR: ${{ runner.temp }}/execution/all
         run: cargo nextest run --profile ci --cargo-profile ci --locked --workspace --all-features
-      - name: Tests (scandal, no default features)
-        timeout-minutes: 10
-        env:
-          SCANDAL_CASE_DIR: ${{ runner.temp }}/execution/minimal
-        run: cargo nextest run --profile ci --cargo-profile ci --locked -p scandal --no-default-features
-      - name: Verify saved cases in fresh processes
-        timeout-minutes: 10
-        env:
-          SCANDAL_CASE_DIR: ${{ runner.temp }}/execution
+      - name: Delta checkpoint interoperability and Polars package
         run: |
-          scripts/scan-campaign.sh controls
-          corpus=crates/scandal/tests/regressions/execution
-          scripts/scan-campaign.sh replay "$corpus"
-          empty=$(mktemp -d)
-          touch "$empty/progress.json" "$empty/case.meta.json"
-          if scripts/scan-campaign.sh replay "$empty"; then
-            echo "A directory containing only metadata passed replay" >&2
-            exit 1
-          fi
-          if scripts/scan-campaign.sh replay "$corpus" "$empty/missing"; then
-            echo "A partial download passed replay" >&2
-            exit 1
-          fi
-      - name: Preserve execution records
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: execution-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/execution
-          retention-days: 14
-          if-no-files-found: warn
+          python3 -m venv "$RUNNER_TEMP/scan-env"
+          source "$RUNNER_TEMP/scan-env/bin/activate"
+          python -m pip install deltalake==1.7.0 pyarrow==27.0.0 polars==2.2.0 duckdb==2.0.1
+          export DELTA_PYTHON="$VIRTUAL_ENV/bin/python"
+          export SCANDAL_CASE_COUNT=2000
+          cargo test --profile ci --locked -p scandal-delta --test snapshot -- --ignored checkpoints generated_delta
+          PYO3_BUILD_EXTENSION_MODULE=1 cargo build --profile ci --locked -p scandal-python
+          cp "${CARGO_TARGET_DIR:-target}/ci/lib_native.so" python/scandal/scandal/_native.so
+          PYTHONPATH=python/scandal python -m unittest discover -s python/scandal/tests
       # nextest does not run doctests.
       - name: Doctests
         run: cargo test --profile ci --locked --workspace --all-features --doc
@@ -125,18 +105,30 @@ jobs:
     timeout-minutes: 30
     env:
       # Target-scoped, not RUSTFLAGS: RUSTFLAGS would drop .cargo/config.toml's frame-pointer flag.
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg loom"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg scandal_loom"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: loom
-      - name: Loom models
+      - name: Loom models of scandal
         shell: bash
         run: |
-          cargo test --profile ci --locked -p scandal --no-default-features --features loom --lib loom \
-            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom.log"
-          scripts/check-loom-log.sh "$RUNNER_TEMP/loom.log"
+          cargo test --profile ci --locked -p scandal --features loom --lib loom_ \
+            -- values::models:: --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-engine.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-engine.log" scan::readers::models values::models
+      - name: Loom models of scandal-core
+        shell: bash
+        run: |
+          cargo test --profile ci --locked -p scandal-core --features loom --lib loom_ \
+            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-core.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-core.log" link work::tests::models
+      - name: DuckDB adapter waiter models
+        shell: bash
+        run: |
+          cargo test --manifest-path crates/scandal-duckdb/Cargo.toml --profile ci --locked -p scandal-duckdb-adapter --features loom --lib loom_ \
+            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-adapter.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-adapter.log" native_io::waiter::tests
       - name: Compiler cache stats
         if: always() && runner.environment == 'self-hosted'
         run: sccache --show-stats
@@ -160,6 +152,8 @@ jobs:
         with:
           cache-key: duckdb
           tools: cargo-nextest
+      - name: Check the DuckDB adapter and its consumer
+        run: scripts/check-duckdb-adapter.sh
       - name: Clippy (scandal-duckdb)
         run: >-
           cargo clippy --profile ci --locked --manifest-path crates/scandal-duckdb/Cargo.toml

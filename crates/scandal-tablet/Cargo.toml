@@ -1,0 +1,21 @@
+[package]
+name = "scandal-tablet"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+vortex-session.workspace = true
+hashbrown.workspace = true
+scandal = { path = "../scandal" }
+vortex-array.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+vortex-mask.workspace = true
+
+[dev-dependencies]
+scandal = { path = "../scandal", features = ["audit"] }
+vortex-expr.workspace = true
+
+[lints]
+workspace = true

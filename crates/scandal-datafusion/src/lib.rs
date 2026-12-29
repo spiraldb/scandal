@@ -1,94 +1,196 @@
-//! DataFusion 56 integration for `scandal` over any [`scandal::format::FileFormat`]: Vortex,
-//! Parquet, Iceberg and DuckDB through optional Cargo features (`parquet`, `vortex`, `duckdb`,
-//! `iceberg`), or a caller's own format with `default-features = false`.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::clone_on_ref_ptr,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
+//! DataFusion as a host of `scandal`.
 //!
-//! - [`register_scandal_table_functions`]: registers `scandal_parquet(path)`, `scandal_vortex(path)`
-//!   and `scandal_duckdb(path, table)` (each gated on its Cargo feature) over a file, directory or
-//!   local glob on any registered object store, scanned as one concatenated table.
-//! - [`ScandalTableProvider`]: DataFusion [`TableProvider`](datafusion::catalog::TableProvider)
-//!   supporting single-file, multi-file, and lazy 1,000+-small-file tables over local NVMe (`pread`
-//!   [`LocalFileDriver`](scandal::host::LocalFileDriver)) or any `object_store::ObjectStore`
-//!   ([`ObjectStoreDriver`](scandal_tokio::ObjectStoreDriver)).
-//! - [`ScandalExec`]: Unified multi-partition DataFusion leaf
-//!   [`ExecutionPlan`](datafusion::physical_plan::ExecutionPlan) parameterized by [`ScanEmit`],
-//!   sharing a single `Arc<Scan>` + `Arc<SharedIoPump>` + `SegmentBudget` across all `P` DataFusion
-//!   output partitions for projected columns, computed projections, `UNNEST`, `GROUP BY`/`DISTINCT`,
-//!   and scalar aggregates.
-//! - [`rules`] ([`ScandalOptimizerRules::default()`] / [`SessionStateBuilderExt::with_scandal_optimizer_rules`] /
-//!   [`register_scandal_rules`]): [`ScandalUnnestRule`], [`AggregatePushdownRule`],
-//!   [`NestedFieldProjectionRule`], [`TopKZoneOrderRule`], and (`#[cfg(feature = "probe")]`)
-//!   `SortedProbeJoinRule` (`ScandalSortedProbeExec`).
-//!
-//! Install rules with [`register_scandal_rules`] or [`register_scandal_new_rules`]
-//! to protect fused limits before DataFusion's filter pushdown passes. Adding
-//! individual rules after those passes cannot undo a predicate that already
-//! crossed a limit. DataFusion owns join filter publication and its key budget.
-//! DataFusion 56 defaults to 150 distinct keys and 128 KiB. Adjust
-//! `datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values` and
-//! `datafusion.optimizer.hash_join_inlist_pushdown_max_size` to make larger
-//! build sets available to Bloom indexes. An opaque hash lookup can filter
-//! rows but cannot supply keys for index probes.
-//!
-//! Register Scandal after configuring custom optimizer passes so the
-//! installers can protect every native pushdown phase.
-//!
-//! Reuse restartable tables across concurrent queries with separate physical plans.
-//! Reset a physical plan only after its previous execution has ended.
+//! [`ScandalTable`] is a table over files, local or in an object store of the session. Its [`ScandalExec`] has
+//! several partitions that share one scan. The stream of each partition steps that scan on the thread
+//! that polls it. Reads are tasks of the same runtime, as many as the scan asks for.
 
-pub mod convert;
-mod dimensions;
-pub mod exec;
-pub mod expr;
-pub mod formats;
+mod arrow_export;
+mod convert;
+mod exec;
+mod expr;
+mod files;
+mod host;
 mod join_counts;
-#[cfg(feature = "probe")]
-pub mod probe_exec;
-pub mod provider;
-pub mod rules;
-pub mod runtime;
-mod share;
-#[cfg(feature = "parquet")]
-mod sidecar;
-pub mod table_function;
+mod lookup;
+mod order;
+mod rules;
+mod sources;
+mod stats;
+mod table;
+mod take;
+#[cfg(test)]
+mod tests;
 
-pub use dimensions::PushDownFilteredDimensions;
-pub use exec::{
-    AggregateEmit, GroupByEmit, ProjectEmit, ScanEmit, ScandalAggExpr, ScandalExec,
-    ScandalExecTelemetry, UnnestEmit,
+use std::sync::{Arc, LazyLock};
+
+use datafusion::common::{Result as DFResult, ScalarValue, plan_err};
+use datafusion::execution::SessionStateBuilder;
+use datafusion::logical_expr::Expr;
+use expr::{
+    PushedPredicate, TranslatedFilter, remap_physical_expr_to_table, translate_logical_expr,
+    translate_physical_expr,
 };
-pub use expr::{
-    PushedPredicate, TranslatedFilter, contains_dynamic_filter, extract_dynamic_field_ordinals,
-    remap_physical_expr_to_table, translate_logical_expr, translate_physical_expr,
-};
-#[cfg(feature = "duckdb")]
-pub use formats::{DuckDbPartitionEntry, IntoDuckDbObjects};
-#[cfg(feature = "iceberg")]
-pub use formats::{IcebergDataFormat, IcebergPartitionEntry, IcebergPuffinLocation};
-pub use formats::{ScandalFormat, ScandalPartition, TableFormat};
 pub use join_counts::PreaggregateJoinCounts;
-#[cfg(feature = "probe")]
-pub use probe_exec::{ScandalSortedProbeExec, ScandalSortedProbeTelemetry};
-pub use provider::{
-    ScandalObjectEntry, ScandalStorage, ScandalTable, ScandalTableConfig, ScandalTableProvider,
-    default_scandal_session, new_scandal_session,
-};
-#[cfg(feature = "probe")]
-pub use rules::SortedProbeJoinRule;
-pub use rules::{
-    AggregatePushdownRule, MembershipIndex, NestedFieldProjectionRule, RuntimeBloomAttachment,
-    RuntimeBloomFilterPushdown, RuntimeBloomTelemetry, ScandalOptimizerRules,
-    ScandalProbeHydrateExec, ScandalProbeHydrateTelemetry, ScandalUnnestRule,
-    SessionStateBuilderExt, TopKLateMaterializeProbeRule, TopKZoneOrderRule,
-    register_scandal_new_rules, register_scandal_rules, scandal_new_rules, scandal_optimizer_rules,
-};
-pub use runtime::DataFusionMemoryAccountant;
-pub use scandal::host::HostScanTelemetry;
-pub use scandal::{HostMemoryAccountant, ScanKvCache};
-#[cfg(feature = "iceberg")]
-pub use scandal_iceberg::metadata::SnapshotSelector;
-pub use share::{
-    ReuseGroupedSums, ShareExistenceChecks, ShareFilteredAggregates, ShareGroupedAggregates,
-};
-#[cfg(feature = "parquet")]
-pub use sidecar::{VortexZoneBloomIndex, ZoneBloomIndex};
-pub use table_function::{FileArguments, ScandalTableFunction, register_scandal_table_functions};
+
+use vortex::VortexSessionDefault;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_session::VortexSession;
+
+use crate::rules::fetch::RestoreFetch;
+use crate::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
+
+#[doc(hidden)]
+pub use exec::ScandalExec;
+use exec::position::PositionJoin;
+pub use files::Files;
+pub use scandal::format::{FileFormat, Formats, Options, TableFormat};
+pub use scandal::scan::Stats;
+pub use sources::{register_table_functions, register_table_functions_with};
+pub use table::ScandalTable;
+pub use take::{Take, TakeBatch};
+
+fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionError {
+    datafusion::common::DataFusionError::External(Box::new(error))
+}
+
+/// Install chain rewrites over ScanDAL scans. Direct projections use the
+/// standard DataFusion execution-plan hook even without these rules.
+pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
+    register_rules_with_aggregates(builder, true)
+}
+
+/// Disable join counts independently of other reductions for this session.
+pub fn register_rules_with_join_counts(
+    builder: SessionStateBuilder,
+    enabled: bool,
+) -> SessionStateBuilder {
+    let builder = physical_rules(builder, true);
+    if enabled {
+        builder.with_optimizer_rule(Arc::new(join_counts()))
+    } else {
+        builder
+    }
+}
+
+/// Count right-side matches by key in a ScanDAL scan before a left join.
+pub fn join_counts() -> PreaggregateJoinCounts {
+    PreaggregateJoinCounts::for_provider::<ScandalTable>()
+}
+
+/// Keep scalar projection and unnest available independently of reduction.
+pub fn register_rules_with_aggregates(
+    builder: SessionStateBuilder,
+    enabled: bool,
+) -> SessionStateBuilder {
+    if enabled {
+        register_rules_with_join_counts(builder, true)
+    } else {
+        physical_rules(builder, false)
+    }
+}
+
+fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionStateBuilder {
+    let mut rules = builder
+        .physical_optimizers()
+        .take()
+        .unwrap_or_default()
+        .rules;
+    rules.extend(
+        builder
+            .physical_optimizer_rules()
+            .take()
+            .into_iter()
+            .flatten(),
+    );
+    rules.retain(|rule| {
+        !matches!(
+            rule.name(),
+            "scandal_unnest_pushdown"
+                | "scandal_topn"
+                | "scandal_defer_probe"
+                | "scandal_position_join"
+                | "scandal_restore_fetch"
+                | "scandal_aggregate_pushdown"
+                | "scandal_scalar_inputs"
+        )
+    });
+    rules.insert(0, Arc::new(PositionJoin));
+    let before = rules
+        .iter()
+        .position(|rule| matches!(rule.name(), "PushdownSort" | "FilterPushdown(Post)"))
+        .unwrap_or(rules.len());
+    rules.insert(
+        before,
+        Arc::new(ScandalUnnestRule::<ScandalExec>::default()),
+    );
+    let guard = || Arc::new(RestoreFetch::with_scan(|p| p.is::<ScandalExec>()));
+    let mut pending = true;
+    for i in (0..rules.len()).rev() {
+        let name = rules[i].name();
+        let guarded = matches!(name, "FilterPushdown" | "FilterPushdown(Post)");
+        if name == "FilterPushdown(Post)" && pending {
+            rules.insert(i, Arc::new(exec::topk::PushTopN));
+            pending = false;
+        }
+        if guarded {
+            rules.insert(i, guard());
+        }
+    }
+    if pending {
+        rules.push(Arc::new(exec::topk::PushTopN));
+    }
+    builder = builder.with_physical_optimizer_rules(rules);
+    if enabled {
+        builder = builder.with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<
+            ScandalExec,
+        >::default()));
+    }
+    builder
+        .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<ScandalExec>())))
+        .with_physical_optimizer_rule(Arc::new(exec::probe::DeferProbe))
+}
+
+/// Builds a fresh default `VortexSession` with ScanDAL's standard registries.
+/// Callers that register additional encodings or custom expression converters
+/// should start from this instead of mutating [`default_scandal_session()`].
+#[must_use]
+pub fn new_scandal_session() -> VortexSession {
+    let session = VortexSession::default();
+    scandal::session::register_scan_plugins(&session);
+    vortex_parquet_variant::initialize(&session);
+    vortex_uuid::initialize(&session);
+    session.kernels().register_scalar_fn(expr::WrappingIntMath);
+
+    session
+}
+
+/// Default array, expression, extension and statistics registries.
+/// Clones a process-wide cached session; applications that supply custom
+/// encodings or converters should use [`new_scandal_session()`].
+#[must_use]
+pub fn default_scandal_session() -> VortexSession {
+    static DEFAULT_SESSION: LazyLock<VortexSession> = LazyLock::new(new_scandal_session);
+    DEFAULT_SESSION.clone()
+}
+fn string_literal(function: &str, expr: &Expr) -> DFResult<String> {
+    match expr {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::LargeUtf8(Some(s))
+            | ScalarValue::Utf8View(Some(s)),
+            _,
+        ) => Ok(s.clone()),
+        other => plan_err!("{function} arguments must be string literals, got {other}"),
+    }
+}

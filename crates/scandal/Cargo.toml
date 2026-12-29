@@ -1,52 +1,54 @@
 [package]
 name = "scandal"
-description = "Sans-IO columnar scan engine"
+description = "Scan engine where formats describe and the scan decides"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["vortex-io", "probe", "merge"]
+arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow"]
+gather = []
+audit = []
+counters = ["scandal-core/counts"]
 loom = ["dep:loom"]
-merge = [ "dep:vortex-row"]
-probe = ["dep:vortex-row"]
-tokio = ["dep:tokio"]
-vortex-io = ["dep:vortex-io"]
 
 [dependencies]
-allocator-api2 = "0.2.21"
-alp = { workspace = true }
-arc-swap = { workspace = true }
-blake3 = { workspace = true }
-bytes = { workspace = true }
-fsst-rs = { workspace = true }
-futures = { workspace = true, features = ["alloc"] }
-hashbrown = { workspace = true }
-loom = { workspace = true, optional = true }
-memchr = { workspace = true }
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+vortex-arrow = { workspace = true, optional = true }
+url = "2"
+vortex-temporal.workspace = true
+vortex-uuid.workspace = true
+hashbrown.workspace = true
+futures.workspace = true
+num-traits = "0.2"
+once_cell = "1"
+bytes.workspace = true
+arc-swap.workspace = true
+crossbeam-queue = "0.3"
 parking_lot = { workspace = true }
-roaring = { workspace = true }
 rustc-hash = { workspace = true }
+scandal-core = { path = "../scandal-core" }
+scandal-list = { path = "../scandal-list" }
 smallvec = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync"], optional = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
-vortex-io = { workspace = true, optional = true }
 vortex-mask = { workspace = true }
-vortex-row = { workspace = true, optional = true }
+vortex-row = { workspace = true }
+vortex-sequence = { workspace = true }
 vortex-session = { workspace = true }
-vortex-temporal = { workspace = true }
-vortex-utils = { workspace = true }
+
+[target.'cfg(scandal_loom)'.dependencies]
+loom = { workspace = true, optional = true }
 
 [dev-dependencies]
+vortex-scan.workspace = true
 bolero = "0.13"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+scandal-core = { path = "../scandal-core", features = ["counts", "row-set-work"] }
 
-[lints]
-workspace = true
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(scandal_loom)"] }

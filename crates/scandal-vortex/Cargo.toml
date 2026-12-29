@@ -1,49 +1,52 @@
 [package]
 name = "scandal-vortex"
-description = "Vortex file and layout lowerer for scandal"
+description = "Vortex file reader for the scandal scan engine"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["probe", "merge"]
-probe = ["scandal/probe", "dep:vortex-row"]
-merge = ["dep:vortex-row", "scandal/merge", "dep:vortex-btrblocks"]
+join-counts = ["scandal/counters"]
 
 [dependencies]
-async-trait = { workspace = true }
-bytes = { workspace = true }
-flatbuffers = { workspace = true }
-futures = { workspace = true, features = ["alloc"] }
-object_store = { workspace = true }
-parking_lot = { workspace = true }
-roaring = { workspace = true }
-rustc-hash = { workspace = true }
-scandal = { workspace = true, features = ["vortex-io"] }
-scandal-tokio = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
-vortex-alp = { workspace = true }
+flatbuffers.workspace = true
+prost.workspace = true
+scandal = { path = "../scandal" }
+smallvec = { workspace = true }
 vortex-array = { workspace = true }
-vortex-btrblocks = { workspace = true, optional = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
-vortex-expr = { workspace = true }
 vortex-file = { workspace = true }
-vortex-io = { workspace = true }
 vortex-layout = { workspace = true }
-vortex-mask = { workspace = true }
-vortex-row = { workspace = true, optional = true }
-vortex-scan = { workspace = true }
 vortex-session = { workspace = true }
-vortex-utils = { workspace = true }
 
 [dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
+object_store.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+scandal-parquet = { path = "../scandal-parquet" }
+rustix = { version = "1", features = ["time"] }
+scandal = { path = "../scandal", features = ["audit", "counters"] }
 arrow-array = { workspace = true }
-scandal = { workspace = true, features = ["vortex-io"] }
-tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+arrow-cast = { workspace = true }
+arrow-row = { workspace = true }
+arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
+bytes = { workspace = true }
+vortex-arrow = { workspace = true }
+vortex-btrblocks = { workspace = true }
+vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
+vortex-io = { workspace = true }
+vortex-pco = { workspace = true }
+vortex-zstd = { workspace = true }
+
+# The list queries compare decode counts.
+[[test]]
+name = "differential"
+required-features = ["join-counts"]
 
 [lints]
 workspace = true

@@ -33,6 +33,7 @@ thread_local! {
 #[derive(Debug)]
 pub struct BufferPool<A: BufferAllocator> {
     host: A,
+    account: Option<crate::allocator::Account>,
     capacity: usize,
     shards: Box<[Mutex<Idle>]>,
 }
@@ -71,9 +72,15 @@ impl<A: BufferAllocator> BufferPool<A> {
             .collect();
         Self {
             host,
+            account: None,
             capacity,
             shards,
         }
+    }
+
+    pub(crate) fn accounted(mut self, account: crate::allocator::Account) -> Self {
+        self.account = Some(account);
+        self
     }
 
     fn shard(&self) -> &Mutex<Idle> {
@@ -86,6 +93,9 @@ impl<A: BufferAllocator> BufferPool<A> {
         for shard in &self.shards {
             let blocks: Vec<Block> = {
                 let mut idle = shard.lock();
+                if let Some(account) = &self.account {
+                    account.update(-(idle.bytes as i64));
+                }
                 idle.bytes = 0;
                 idle.blocks.drain(..).collect()
             };
@@ -105,6 +115,9 @@ impl<A: BufferAllocator> BufferPool<A> {
         let index = idle.blocks.iter().rposition(|b| b.layout == layout)?;
         let block = idle.blocks.swap_remove_back(index)?;
         idle.bytes -= layout.size();
+        if let Some(account) = &self.account {
+            account.update(-(layout.size() as i64));
+        }
         Some(block)
     }
 
@@ -128,6 +141,9 @@ impl<A: BufferAllocator> BufferPool<A> {
                 idle.bytes -= old.layout.size();
                 release = Some(old);
             }
+        }
+        if let Some(account) = &self.account {
+            account.update(size as i64 - release.as_ref().map_or(0, |b| b.layout.size() as i64));
         }
         idle.bytes += size;
         idle.blocks.push_back(block);

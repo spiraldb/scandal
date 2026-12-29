@@ -1,197 +1,371 @@
-//! A read-only Lance snapshot. The host supplies the version listing and resolves
-//! object identities. Scandal opens only the selected manifest and schedules the
-//! fragment files and deletion vectors independently.
-
+//! A pinned Lance manifest as a lazy concatenation of fragments.
+//!
+//! The root names every immutable object. Fragments share the opening recipe for each file.
+mod binding;
 mod deletes;
-mod fragment;
+mod open;
+pub use open::Lance;
 
-use hashbrown::HashSet;
-use std::sync::Arc;
+use hashbrown::{HashMap, HashSet};
+use std::path::Path as FilePath;
+use std::sync::{Arc, OnceLock};
 
+use arrow_schema::{Schema, ffi::FFI_ArrowSchema};
 use bytes::Buf;
-use lance_core::cache::LanceCache;
+use lance_core::datatypes::Field;
 use lance_table::feature_flags::ensure_can_read_manifest;
-use lance_table::format::{MAGIC, Manifest, pb};
-use lance_table::io::commit::ManifestNamingScheme;
+use lance_table::format::{Fragment, MAGIC, Manifest, pb};
+use lance_table::io::deletion::relative_deletion_file_path;
 use prost::Message;
-use scandal::format::FooterLayout;
-use scandal::io::{ByteRead, ObjectId, ObjectSpec, ReadTarget};
-use scandal::plan::{IoContext, Plan};
-use scandal_lance_file::{DEFAULT_LANCE_CACHE_BYTES, schema_dtype};
-use vortex_buffer::ByteBuffer;
+use scandal::fields::Path;
+use scandal::format::{Cardinality, FileFormat, Formats};
+use scandal::kernel::RowSet;
+use scandal::location::TableLocation;
+use scandal::plan::{Cell, Children, ColumnPlan, Count, Directory, Object, Plan, Span, Step};
+use vortex_array::dtype::DType;
+use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_expr::{Expression, get_item, root};
+use vortex_session::VortexSession;
 
-use crate::fragment::FragmentNode;
-
-#[derive(Debug)]
-pub struct LanceTable {
-    version: u64,
-    plan: Arc<Plan>,
+struct Data {
+    reader: Arc<dyn FileFormat>,
+    tail: Span,
+    footer: OnceLock<Cell<Arc<Plan>>>,
 }
 
-impl LanceTable {
-    /// Select from a host listing of the immediate children of `_versions/`.
-    /// Detached and staged manifests never participate in latest-version selection.
-    pub fn select_manifest<'a>(
-        paths: impl IntoIterator<Item = &'a str>,
-        version: Option<u64>,
-    ) -> VortexResult<&'a str> {
-        paths
-            .into_iter()
-            .filter_map(|path| {
-                let v = manifest_version(path)?;
-                version
-                    .is_none_or(|wanted| wanted == v)
-                    .then_some((v, path))
-            })
-            .max()
-            .map(|(_, path)| path)
-            .ok_or_else(|| vortex_err!("no committed Lance manifest for version {version:?}"))
+impl Data {
+    fn footer(&self, session: &VortexSession) -> Cell<Arc<Plan>> {
+        self.footer
+            .get_or_init(|| self.reader.open(self.tail, session))
+            .clone()
+    }
+}
+
+#[derive(Default)]
+struct Files {
+    data: HashMap<String, Data>,
+    deletes: HashMap<u64, Cell<RowSet>>,
+}
+
+/// A version's field IDs address both the query and the fragment mappings.
+pub struct Table {
+    pub plan: Arc<Plan>,
+    ids: Arc<[Field]>,
+    count: Option<Cardinality>,
+}
+
+impl Table {
+    /// Decode one complete committed manifest, including its trailer.
+    pub fn manifest(bytes: &[u8], version: u64) -> VortexResult<Manifest> {
+        vortex_ensure!(
+            bytes.len() >= 20 && bytes.ends_with(MAGIC),
+            "invalid Lance manifest trailer"
+        );
+        let end = bytes.len() - 16;
+        let start = usize::try_from((&bytes[end..]).get_u64_le())?;
+        vortex_ensure!(start <= end - 4, "invalid Lance manifest offset");
+        let mut message = &bytes[start..end];
+        vortex_ensure!(
+            message.get_u32_le() as usize == message.len(),
+            "invalid manifest length"
+        );
+        let proto =
+            pb::Manifest::decode(message).map_err(|e| vortex_err!("Lance manifest: {e}"))?;
+        vortex_ensure!(proto.version == version, "Lance manifest version mismatch");
+        // Lance computes cumulative live rows during conversion.
+        let mut total = 0usize;
+        for f in &proto.fragments {
+            vortex_ensure!(
+                f.deletion_file
+                    .as_ref()
+                    .is_none_or(|d| d.num_deleted_rows <= f.physical_rows),
+                "invalid Lance deletion count"
+            );
+            total = total
+                .checked_add(usize::try_from(f.physical_rows)?)
+                .ok_or_else(|| vortex_err!("Lance row count overflow"))?;
+        }
+        Manifest::try_from(proto).map_err(|e| vortex_err!("Lance manifest: {e}"))
     }
 
-    /// Open a pinned manifest. The resolver maps a dataset-relative path and
-    /// optional manifest size to a host descriptor without performing I/O.
-    pub async fn open(
-        manifest: &ObjectSpec,
-        resolve: impl Fn(&str, Option<u64>) -> VortexResult<ObjectSpec>,
-        io: &mut IoContext<'_>,
+    /// Resolve dataset-relative paths to (object number, byte length) from a pinned listing.
+    pub fn with_formats(
+        manifest: &Manifest,
+        dataset: &str,
+        object: impl Fn(&str) -> VortexResult<(u32, u64)>,
+        session: &VortexSession,
+        link: scandal::scan::LinkEstimate,
+        formats: Formats,
     ) -> VortexResult<Self> {
-        let snapshot = read_manifest(manifest, io).await?;
-        if let Some(version) = manifest_version(&manifest.identity.location) {
-            vortex_ensure!(
-                version == snapshot.version,
-                "Lance manifest version mismatch"
-            );
+        formats.validate()?;
+        ensure_can_read_manifest(manifest).map_err(|e| vortex_err!("Lance manifest: {e}"))?;
+        let fragments = Arc::clone(&manifest.fragments);
+        vortex_ensure!(
+            fragments.len() <= Directory::MAX_FILES,
+            "too many Lance fragments"
+        );
+        let mut seen = HashSet::new();
+        vortex_ensure!(
+            fragments.iter().all(|f| seen.insert(f.id)),
+            "duplicate Lance fragment"
+        );
+        manifest
+            .schema
+            .validate()
+            .map_err(|e| vortex_err!("Lance schema: {e}"))?;
+        let schema = arrow_schema58::Schema::from(&manifest.schema);
+        let ffi = arrow_schema58::ffi::FFI_ArrowSchema::try_from(&schema)
+            .map_err(|e| vortex_err!("Lance schema: {e}"))?;
+        // SAFETY: Both releases implement ArrowSchema's stable C ABI. The
+        // descriptor moves once and keeps its original release callback.
+        let ffi = unsafe {
+            std::mem::transmute::<arrow_schema58::ffi::FFI_ArrowSchema, FFI_ArrowSchema>(ffi)
+        };
+        let dtype = session
+            .arrow()
+            .from_arrow_schema(&Schema::try_from(&ffi)?)?;
+        let ids: Arc<[_]> = manifest.schema.fields.clone().into();
+        // Legacy fragments without physical counts need reserved address slots.
+        // Every known fragment still contributes its own manifest facts.
+        let compact = fragments.iter().all(|f| f.physical_rows.unwrap_or(0) > 0);
+        let mut counts = Vec::with_capacity(fragments.len());
+        let mut ends = Vec::with_capacity(fragments.len());
+        let mut end = 0;
+        vortex_ensure!(!dataset.is_empty(), "missing Lance dataset URI");
+        let root = dataset.trim_end_matches('/');
+        let file_count = fragments.iter().map(|f| f.files.len()).sum();
+        let mut objects = vec![];
+        let mut pin = |path: &str| -> VortexResult<Span> {
+            let (number, len) = object(path)?;
+            vortex_ensure!(len > 0, "missing length for {path}");
+            objects.push((number, immutable(format!("{root}/{path}").into_bytes())));
+            Ok(Span::first(number, len, file_count, link))
+        };
+        let mut files = Files::default();
+        for f in fragments.iter() {
+            let rows = f.physical_rows.filter(|&n| n > 0).map(|n| n as u64);
+            let limit = rows.unwrap_or(Directory::STRIDE);
+            vortex_ensure!(limit <= Directory::STRIDE, "too many fragment rows");
+            let mut count = rows.map_or_else(|| Count::unknown(limit), Count::new);
+            for file in &f.files {
+                vortex_ensure!(
+                    file.base_id.is_none() && TableLocation::relative(&file.path),
+                    "invalid Lance data path"
+                );
+                let reader = data_format(&formats, &file.path)?;
+                count = count.file(reader.as_ref());
+                if !files.data.contains_key(&file.path) {
+                    let tail = pin(&format!("data/{}", file.path))?;
+                    files.data.insert(
+                        file.path.clone(),
+                        Data {
+                            reader,
+                            tail,
+                            footer: OnceLock::new(),
+                        },
+                    );
+                }
+            }
+            if let Some(file) = &f.deletion_file {
+                vortex_ensure!(file.base_id.is_none(), "external deletion base unsupported");
+                let tail = pin(&relative_deletion_file_path(f.id, file))?;
+                files
+                    .deletes
+                    .insert(f.id, deletes::cell(file, tail, &formats, session)?);
+                let deleted = file.num_deleted_rows.map(|n| n as u64);
+                vortex_ensure!(
+                    deleted.is_none_or(|n| n <= limit),
+                    "invalid Lance deletion count"
+                );
+                count = count.deleting(deleted.unwrap_or(0), deleted.unwrap_or(limit));
+            }
+            counts.push(count);
+            end += if compact { limit } else { Directory::STRIDE };
+            ends.push(end);
         }
-        ensure_can_read_manifest(&snapshot).map_err(|e| vortex_err!("Lance snapshot: {e}"))?;
-        let dtype = schema_dtype(&snapshot.schema)?;
-        let schema = Arc::new(snapshot.schema);
-        let cache = Arc::new(LanceCache::with_capacity(DEFAULT_LANCE_CACHE_BYTES));
-        let parts = snapshot
-            .fragments
-            .iter()
-            .map(|fragment| FragmentNode::plan(fragment, &schema, &dtype, &cache, &resolve))
-            .collect::<VortexResult<Vec<_>>>()?;
+        let fields = Arc::clone(&ids);
+        let recipes = session.clone();
+        let files = Arc::new(files);
+        let plan = Plan::lazy(dtype.clone(), ends.into(), move |i| {
+            let ids = Arc::clone(&fields);
+            if compact {
+                fragment(&fragments[i], None, ids, &dtype, &files, &recipes)
+            } else {
+                unopened_fragment(
+                    &fragments[i],
+                    ids,
+                    dtype.clone(),
+                    Arc::clone(&files),
+                    recipes.clone(),
+                )
+            }
+            .map(Arc::new)
+        })?;
+        let plan = plan.with_counts(counts)?.with_objects(objects)?;
         Ok(Self {
-            version: snapshot.version,
-            plan: Plan::try_from_partitions(dtype, parts)?,
+            count: plan.cardinality(session),
+            plan: Arc::new(plan),
+            ids,
         })
     }
 
-    pub fn version(&self) -> u64 {
-        self.version
+    fn path(&self, id: i32) -> VortexResult<Path> {
+        binding::path(&self.ids, id)
     }
-    pub fn plan(&self) -> Arc<Plan> {
-        Arc::clone(&self.plan)
+
+    pub fn projection(&self, ids: &[i32]) -> VortexResult<Vec<Path>> {
+        ids.iter().map(|&id| self.path(id)).collect()
+    }
+
+    /// A column expression for use in a scan condition.
+    pub fn column(&self, id: i32) -> VortexResult<Expression> {
+        let mut fields = &*self.ids;
+        let mut expr = root();
+        for index in self.path(id)?.iter() {
+            let field = &fields[index.0];
+            expr = get_item(field.name.as_str(), expr);
+            fields = &field.children;
+        }
+        Ok(expr)
     }
 }
 
-fn manifest_version(path: &str) -> Option<u64> {
-    let name = path.rsplit('/').next()?;
-    let number = name.strip_suffix(".manifest")?;
-    if !number.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+fn immutable(name: Vec<u8>) -> Object {
+    Object {
+        name,
+        revision: b"lance-table-immutable".to_vec(),
     }
-    ManifestNamingScheme::detect_scheme(name)?.parse_version(name)
 }
 
-// Only the length-delimited message immediately before the trailer is
-// required. Earlier buffers can hold large optional index inventories.
-async fn read_manifest(spec: &ObjectSpec, io: &mut IoContext<'_>) -> VortexResult<Manifest> {
-    let id = io.bind_object(spec)?;
-    let tail = io
-        .read_footer_tail(
-            id,
-            FooterLayout::Transfer { minimum: 20 },
-            spec.object_len_bytes,
-            None,
-        )
-        .await?;
-    vortex_ensure!(
-        tail.len() >= 20 && tail.ends_with(MAGIC),
-        "invalid Lance manifest trailer"
+// Lance manifests declare column positions and use the file suffix for
+// storage. A path without a suffix denotes a native Lance data file.
+fn data_format(formats: &Formats, path: &str) -> VortexResult<Arc<dyn FileFormat>> {
+    let path = FilePath::new(path);
+    if path.extension().is_none() {
+        formats.named("lance")
+    } else {
+        formats
+            .of(path)
+            .ok_or_else(|| vortex_err!("unregistered Lance data file {}", path.display()))
+    }
+}
+
+fn unopened_fragment(
+    frag: &Fragment,
+    ids: Arc<[Field]>,
+    dtype: DType,
+    files: Arc<Files>,
+    session: VortexSession,
+) -> VortexResult<Plan> {
+    let known = frag.physical_rows.filter(|&n| n > 0);
+    let probe = if known.is_some() {
+        None
+    } else {
+        let first = frag
+            .files
+            .first()
+            .ok_or_else(|| vortex_err!("missing physical row count"))?;
+        Some(files.data[&first.path].footer(&session))
+    };
+    let frag = frag.clone();
+    let schema = dtype.clone();
+    let refine = Cell::read(probe, move |probed| {
+        let plan = fragment(
+            &frag,
+            probed.map(|p| Arc::clone(p.as_ref())),
+            Arc::clone(&ids),
+            &schema,
+            &files,
+            &session,
+        )?;
+        Ok(Step::Ready(Arc::new(plan), 0))
+    });
+    Ok(Plan::unopened(Directory::STRIDE, dtype, refine))
+}
+
+fn fragment(
+    fragment: &Fragment,
+    mut probe: Option<Arc<Plan>>,
+    ids: Arc<[Field]>,
+    dtype: &DType,
+    files: &Files,
+    session: &VortexSession,
+) -> VortexResult<Plan> {
+    let rows = probe.as_ref().map_or_else(
+        || fragment.physical_rows.unwrap_or_default() as u64,
+        |p| p.rows(),
     );
-    let end = io
-        .scheduler()
-        .object_len(id)
-        .ok_or_else(|| vortex_err!("unknown Lance manifest length"))?;
-    let offset = (&tail[tail.len() - 16..]).get_u64_le();
-    let length = end
-        .checked_sub(offset)
-        .filter(|n| *n >= 20 && *n <= u64::from(u32::MAX) + 20)
-        .ok_or_else(|| vortex_err!("invalid Lance manifest offset"))?;
-    let prefix = read_prefix(io, id, offset, length, tail.len()).await?;
-    io.compute(move |_| {
-        let suffix = &tail[tail.len().saturating_sub(usize::try_from(length)?)..tail.len() - 16];
-        let mut bytes = prefix.as_deref().unwrap_or_default().chain(suffix);
+    vortex_ensure!(fragment.overlays.is_empty(), "Lance overlays unsupported");
+    vortex_ensure!(rows <= Directory::STRIDE, "too many fragment rows");
+    let mut owners = HashMap::new();
+    let mut held = vec![];
+    let mut visibility = vec![];
+    for data in &fragment.files {
         vortex_ensure!(
-            bytes.remaining() >= 4 && bytes.get_u32_le() as usize == bytes.remaining(),
-            "invalid Lance manifest length"
+            data.column_indices.len() >= data.fields.len(),
+            "missing Lance column indices"
         );
-        let proto =
-            pb::Manifest::decode(bytes).map_err(|e| vortex_err!("Lance manifest protobuf: {e}"))?;
-        checked_manifest(proto)
-    })
-    .await
-}
-
-// The Lance conversion builds cumulative live offsets by subtracting the
-// deletion count from each fragment extent. Check both arithmetic operations
-// before handing malformed metadata to that conversion.
-fn checked_manifest(proto: pb::Manifest) -> VortexResult<Manifest> {
-    let mut extent = 0_usize;
-    let mut ids = HashSet::with_capacity(proto.fragments.len());
-    for fragment in &proto.fragments {
-        vortex_ensure!(
-            ids.insert(fragment.id),
-            "duplicate Lance fragment {}",
-            fragment.id
-        );
-        let deleted = fragment
-            .deletion_file
-            .as_ref()
-            .map_or(0, |d| d.num_deleted_rows);
-        vortex_ensure!(
-            deleted <= fragment.physical_rows,
-            "invalid Lance deletion count"
-        );
-        extent = extent
-            .checked_add(usize::try_from(fragment.physical_rows)?)
-            .ok_or_else(|| vortex_err!("Lance row count overflow"))?;
+        let file = &files.data[&data.path];
+        let footer = probe
+            .take()
+            .map_or_else(|| file.footer(session), Cell::ready);
+        if !file.reader.dense() {
+            visibility.push(footer.clone());
+        }
+        for (&id, &index) in data.fields.iter().zip(data.column_indices.iter()) {
+            if id >= 0 && index != -1 {
+                vortex_ensure!(
+                    owners
+                        .insert(id, (held.len(), usize::try_from(index)?))
+                        .is_none(),
+                    "duplicate Lance field {id}"
+                );
+            }
+        }
+        held.push(footer);
     }
-    Manifest::try_from(proto).map_err(|e| vortex_err!("Lance manifest: {e}"))
-}
-
-// A suffix probe establishes object length. Retain those bytes and request
-// just the uncovered prefix of the message, even for large deletion files.
-async fn read_prefix(
-    io: &mut IoContext<'_>,
-    id: ObjectId,
-    offset: u64,
-    length: u64,
-    tail: usize,
-) -> VortexResult<Option<ByteBuffer>> {
-    let missing = length.saturating_sub(tail as u64);
-    if missing == 0 {
-        return Ok(None);
+    let deletes = fragment
+        .deletion_file
+        .as_ref()
+        .map(|file| -> VortexResult<_> {
+            let set = files.deletes[&fragment.id].clone();
+            ColumnPlan::checked_flags(rows, set, file.num_deleted_rows.map(|n| n as u64), session)
+        })
+        .transpose()?;
+    let schema = dtype.clone();
+    let sources = held.clone();
+    let fields = Children::new(move |ordinal| {
+        let field = ids
+            .get(ordinal)
+            .ok_or_else(|| vortex_err!("no Lance field {ordinal}"))?;
+        let ty = schema
+            .as_struct_fields_opt()
+            .and_then(|s| s.field_by_index(ordinal))
+            .ok_or_else(|| vortex_err!("missing type for field {}", field.id))?;
+        binding::field(rows, field, ty, &owners, &sources)
+    });
+    let plan = held
+        .iter()
+        .fold(Plan::group(rows, dtype.clone(), fields)?, |plan, footer| {
+            plan.holding(footer)
+        });
+    let plan = match deletes {
+        Some(flags) => Plan::deletes(Arc::new(plan), Arc::new(flags))?,
+        None => plan,
+    };
+    if visibility.is_empty() {
+        return Ok(plan);
     }
-    let target = ReadTarget::new(id, ByteRead::range(offset, u32::try_from(missing)?));
-    let buffers = io.fetch([target]).await?;
-    let prefix = buffers
-        .get_index(0)
-        .and_then(|b| b.as_host_opt())
-        .filter(|bytes| bytes.len() as u64 == missing)
-        .ok_or_else(|| vortex_err!("missing Lance metadata bytes"))?;
-    Ok(Some(prefix.clone()))
+    // A file-local tombstone hides the row in all sibling files, including
+    // when the query uses no value from the file carrying the tombstone.
+    let plan = Arc::new(plan);
+    let refine = Cell::read(visibility, move |files| {
+        let mut group = Arc::clone(&plan);
+        for file in files {
+            group = group.with_file_deletes(&file)?;
+        }
+        Ok(Step::Ready(group, 0))
+    });
+    Ok(Plan::unopened(rows, dtype.clone(), refine))
 }
-
-fn validate_path(path: &str) -> VortexResult<()> {
-    vortex_ensure!(
-        !path.contains('\\') && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
-        "invalid Lance relative path {path}"
-    );
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests;

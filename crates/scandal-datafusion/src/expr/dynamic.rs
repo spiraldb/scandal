@@ -14,9 +14,8 @@ use datafusion::physical_expr_common::physical_expr::{
 };
 use datafusion::physical_plan::joins::HashTableLookupExpr;
 use parking_lot::Mutex;
-use scandal::compile::membership::prepare_membership;
+use scandal::condition::membership::prepare_membership;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::ScalarFnExprExt;
 use std::fmt;
 use std::sync::Arc;
 use vortex::expr::dynamic_expression;
@@ -27,6 +26,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
+use vortex_expr::ScalarFnExprExt;
 use vortex_expr::traversal::{NodeExt, Transformed as VortexTransformed};
 use vortex_expr::{Expression, and_collect, get_item, lit, root};
 use vortex_session::VortexSession;
@@ -34,7 +34,7 @@ use vortex_session::VortexSession;
 use super::opaque::{DataFusionExprFn, SelectivityGate, input_indices, physical_expr_options};
 use super::topk::extract_topk_lex_prefix_bound;
 use super::{
-    PushedPredicate, TranslatedFilter, and_pushed_predicates, expr_any, hash_lookup,
+    PushedPredicate, TranslatedFilter, and_pushed_predicates, expr_any,
     remap_physical_expr_to_table, translate_leaf,
 };
 
@@ -44,20 +44,9 @@ pub fn contains_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
     DynamicFilterTracking::classify(expr).contains_dynamic_filter()
 }
 
-/// Returns `true` iff every top-level conjunct in `expr` is purely a DataFusion runtime
-/// `DynamicFilterPhysicalExpr` (with zero residual static filter conjuncts).
-#[must_use]
-pub fn is_pure_dynamic_filter(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    let conjuncts = split_physical_conjunction(expr);
-    !conjuncts.is_empty()
-        && conjuncts
-            .into_iter()
-            .all(|c| expr_any(c).is::<DynamicFilterPhysicalExpr>())
-}
-
 /// Only independent live leaves are advisory. DataFusion retains the
 /// complete parent expression and evaluates static and volatile siblings.
-pub(crate) fn dynamic_conjuncts(
+pub fn dynamic_conjuncts(
     expr: &Arc<dyn PhysicalExpr>,
 ) -> impl Iterator<Item = &Arc<dyn PhysicalExpr>> {
     split_physical_conjunction(expr)
@@ -87,36 +76,6 @@ pub fn extract_dynamic_field_ordinals(
     ids.dedup();
     ids
 }
-
-/// Host decisions that can be made before opening any files. The compiled
-/// query supplies all filter snapshots used by formats and workers.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct OpenTimeDynamicPruning {
-    pub always_false: bool,
-}
-
-#[must_use]
-pub(crate) fn extract_open_time_dynamic_pruning(
-    dynamic_exprs: &[Arc<dyn PhysicalExpr>],
-) -> OpenTimeDynamicPruning {
-    let mut out = OpenTimeDynamicPruning::default();
-    for expr in dynamic_exprs {
-        if snapshot_generation(expr) == 0 {
-            continue;
-        }
-        let Ok(snapshot) = snapshot_physical_expr(Arc::clone(expr)) else {
-            continue;
-        };
-        if let Some(lit) = expr_any(&snapshot).downcast_ref::<PhysicalLiteral>()
-            && matches!(lit.value(), ScalarValue::Boolean(Some(false) | None))
-        {
-            out.always_false = true;
-            return out;
-        }
-    }
-    out
-}
-
 #[derive(Clone)]
 struct CachedSnapshot {
     generation: u64,
@@ -380,7 +339,7 @@ impl SharedDynamicState {
                 }
             }
             // Keep HashTableLookupExpr in the separate opaque conjunct so
-            // Scandal's EWMA filter ordering evaluates cheap native bounds first
+            // ScanDAL can evaluate cheap native bounds first
             // and the selectivity circuit breaker can disable probing cleanly.
             if expr_any(conj).is::<HashTableLookupExpr>()
                 && let Some(predicate) = self.opaque_predicate(conj, &gate)
@@ -504,14 +463,13 @@ impl DynamicExpressionSource for ScandalDynamicFilterSource {
 /// [`PushedPredicate`] supporting live zone pruning (TopK / HashJoin bounds) and row-level
 /// evaluation (including opaque `HashTableLookupExpr` runtime probes).
 #[must_use]
-pub(crate) fn convert_dynamic_filter_to_vortex(
+pub fn convert_dynamic_filter_to_vortex(
     dyn_expr: &Arc<dyn PhysicalExpr>,
     projection: &[usize],
     table_schema: &SchemaRef,
     projected_schema: &SchemaRef,
     session: &VortexSession,
 ) -> Option<PushedPredicate> {
-    hash_lookup::register(session);
     // Split only the stable physical tree. A live source can replace
     // its snapshot, so its declared inputs must survive every update.
     let projection = Arc::<[usize]>::from(projection);
@@ -547,25 +505,19 @@ fn dynamic_leaf(
         &cols,
         session,
     ));
-    let native = PushedPredicate::new(
-        dynamic_expression(
-            Arc::new(ScandalDynamicFilterSource {
-                shared: Arc::clone(&shared),
-                kind: DynamicFilterKind::NativeBounds,
-            }),
-            inputs.clone(),
-        ),
-        cols.clone(),
-    );
-    let opaque = PushedPredicate::new(
-        dynamic_expression(
-            Arc::new(ScandalDynamicFilterSource {
-                shared,
-                kind: DynamicFilterKind::OpaqueLookup,
-            }),
-            inputs,
-        ),
-        cols,
-    );
+    let native = PushedPredicate::new(dynamic_expression(
+        Arc::new(ScandalDynamicFilterSource {
+            shared: Arc::clone(&shared),
+            kind: DynamicFilterKind::NativeBounds,
+        }),
+        inputs.clone(),
+    ));
+    let opaque = PushedPredicate::new(dynamic_expression(
+        Arc::new(ScandalDynamicFilterSource {
+            shared,
+            kind: DynamicFilterKind::OpaqueLookup,
+        }),
+        inputs,
+    ));
     Some(and_pushed_predicates(native, opaque))
 }

@@ -4,14 +4,17 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     CastExpr, Column as PhysicalColumn, InListExpr as PhysicalInListExpr, TryCastExpr,
 };
+use scandal::condition::membership::integer_in_list;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{FloatOrder, ScalarCompareMode};
 use std::sync::Arc;
 use vortex::functions::expr::in_list_of_with_mode;
+use vortex_array::arrays::Primitive;
 use vortex_array::dtype::DType;
+use vortex_array::match_each_integer_ptype;
+use vortex_array::scalar_fn::builtin::operators::{CompareMode as ScalarCompareMode, FloatOrder};
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
-use vortex_expr::{get_item, root};
+use vortex_expr::{get_item, not, root};
 use vortex_session::VortexSession;
 
 use super::{
@@ -29,7 +32,7 @@ pub(super) fn try_translate_pure_col_in_list(
     session: &VortexSession,
 ) -> Option<TranslatedFilter> {
     let in_list = expr_any(remapped).downcast_ref::<PhysicalInListExpr>()?;
-    if in_list.negated() || in_list.list().is_empty() {
+    if in_list.list().is_empty() {
         return None;
     }
     let (col_id, field) = try_unwrap_lossless_col(in_list.expr(), table_schema)?;
@@ -49,13 +52,16 @@ pub(super) fn try_translate_pure_col_in_list(
     }
     let elem_dt = col_dtype.try_as_nonnullable()?;
     let mut exec_ctx = session.create_execution_ctx();
-    let non_null_scalars = if matches!(field.data_type(), DataType::FixedSizeBinary(_))
+    let needle = get_item(field.name().as_str(), root());
+    let mode = ScalarCompareMode::new(FloatOrder::ZerosEqual);
+    let vx_expr = if matches!(field.data_type(), DataType::FixedSizeBinary(_))
         && matches!(col_dtype, DType::Binary(_))
     {
-        values
+        let scalars = values
             .into_iter()
             .map(|v| df_scalar_to_vortex_for_field(v, field, &elem_dt, session, &mut exec_ctx))
-            .collect::<Option<Vec<_>>>()?
+            .collect::<Option<Vec<_>>>()?;
+        in_list_of_with_mode(needle, elem_dt, scalars, mode).ok()?
     } else {
         let array = ScalarValue::iter_to_array(values.into_iter().cloned()).ok()?;
         let array = arrow_cast::cast(&array, field.data_type()).ok()?;
@@ -66,26 +72,29 @@ pub(super) fn try_translate_pure_col_in_list(
             .arrow()
             .from_arrow_array(array, &field.clone().with_nullable(false))
             .ok()?;
-        (0..set.len())
-            .map(|i| set.execute_scalar(i, &mut exec_ctx).ok())
-            .collect::<Option<Vec<_>>>()?
+        if let Some(a) = set.as_opt::<Primitive>()
+            && a.ptype().is_int()
+        {
+            match_each_integer_ptype!(a.ptype(), |I| {
+                integer_in_list(needle, a.as_slice::<I>().to_vec(), mode).ok()?
+            })
+        } else {
+            let scalars = (0..set.len())
+                .map(|i| set.execute_scalar(i, &mut exec_ctx).ok())
+                .collect::<Option<Vec<_>>>()?;
+            in_list_of_with_mode(needle, elem_dt, scalars, mode).ok()?
+        }
     };
-    let needle = get_item(field.name().as_str(), root());
-    let vx_expr = in_list_of_with_mode(
-        needle,
-        elem_dt,
-        non_null_scalars,
-        ScalarCompareMode::new(FloatOrder::ZerosEqual),
-    )
-    .ok()?;
+    let vx_expr = if in_list.negated() {
+        not(vx_expr)
+    } else {
+        vx_expr
+    };
     let bound = vx_expr.bind(table_dtype).ok()?;
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    Some(TranslatedFilter::Exact(PushedPredicate::new(
-        vx_expr,
-        vec![col_id],
-    )))
+    Some(TranslatedFilter::Exact(PushedPredicate::new(vx_expr)))
 }
 
 fn try_unwrap_lossless_col<'a>(

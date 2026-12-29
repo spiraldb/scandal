@@ -4,24 +4,27 @@
 mod context;
 mod expr;
 
-use std::any::Any;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{NullHandling, Result as DFResult};
-use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs, Projector};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::utils::reassign_expr_columns;
 use datafusion::physical_expr::{Partitioning, PhysicalExprRef, conjunction, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::projection::{ProjectionExec, remove_unnecessary_projections};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use scandal::plan::{Field as VxField, FieldName, FieldPath, UnnestNullHandling};
+use scandal::plan::UnnestNullHandling;
+use vortex_array::dtype::{Field as VxField, FieldName, FieldPath};
 use vortex_expr::Expression;
 
 use self::context::{
@@ -29,38 +32,58 @@ use self::context::{
 };
 use self::expr::{
     build_virtual_list_ref_expr, classify_virtual_expr_refs, expr_disjoint_from_list_path,
-    extract_struct_field_chain, is_identity_projection, is_supported_arrow_list_type,
-    match_field_chain_ast, proves_null_element_rejected, replace_struct_field_recursive,
-    substitute_columns,
+    extract_struct_field_chain, is_supported_arrow_list_type, match_field_chain_ast,
+    proves_null_element_rejected, replace_struct_field_recursive, substitute_columns,
 };
 use super::downcast_plan;
 use crate::convert::{ExpressionConverter, ProcessedProjection};
-use crate::exec::ScandalExec;
+use crate::exec::{ScandalExec, UnnestEmit};
+use crate::expr::PushedPredicate;
+use datafusion::physical_plan::PlanProperties;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
+use vortex_session::VortexSession;
+
+/// The scan before expansion, in physical table coordinates.
+pub struct UnnestInput<'a> {
+    pub schema: &'a Schema,
+    pub session: &'a VortexSession,
+    pub projection: &'a [usize],
+    pub predicates: &'a [PushedPredicate],
+    pub dynamic: &'a [PhysicalExprRef],
+}
+
+pub trait UnnestSource: ExecutionPlan {
+    fn unnest_input(&self) -> Option<UnnestInput<'_>>;
+    fn with_unnest(
+        &self,
+        properties: PlanProperties,
+        parents: Vec<PushedPredicate>,
+        dynamic: Vec<PhysicalExprRef>,
+        output: UnnestEmit,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>>;
+}
 
 /// Alias of the residual filter appended to a raw (no-pushdown) scan projection.
 const RESIDUAL_ALIAS: &str = "__scandal_unnest_residual";
 
 /// Physical optimizer rule pushing DataFusion [`UnnestExec`] (+ surrounding subfield projections
-/// and element/mixed filters) onto [`ScandalExec`] (`ScanEmit::Unnest` / `Emit::Unnest`) across
-/// Vortex, Parquet, Iceberg, DuckDB, and Mixed tables.
-#[derive(Debug, Default, Clone)]
-pub struct ScandalUnnestRule;
+/// and element/mixed filters) onto [`ScandalExec`] as `ScanEmit::Unnest`.
+#[derive(Debug, Clone)]
+pub struct ScandalUnnestRule<T = ScandalExec>(PhantomData<T>);
 
-impl ScandalUnnestRule {
-    /// Creates a new [`ScandalUnnestRule`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
+impl<T> Default for ScandalUnnestRule<T> {
+    fn default() -> Self {
+        Self(PhantomData)
     }
 }
 
-impl PhysicalOptimizerRule for ScandalUnnestRule {
+impl<T: UnnestSource> PhysicalOptimizerRule for ScandalUnnestRule<T> {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        plan.transform_down(|node| match try_rewrite_unnest_chain(&node)? {
+        plan.transform_down(|node| match try_rewrite_unnest_chain::<T>(&node)? {
             Some(rewritten) => Ok(Transformed::yes(rewritten)),
             None => Ok(Transformed::no(node)),
         })
@@ -76,213 +99,86 @@ impl PhysicalOptimizerRule for ScandalUnnestRule {
     }
 }
 
-struct MatchedUnnestChain {
-    top_node: Arc<dyn ExecutionPlan>,
-    outer_proj: Option<Arc<dyn ExecutionPlan>>,
-    outer_filter: Option<Arc<dyn ExecutionPlan>>,
-    mid_proj: Option<Arc<dyn ExecutionPlan>>,
-    unnest: Arc<dyn ExecutionPlan>,
-    inner_filter: Option<Arc<dyn ExecutionPlan>>,
-    inner_proj: Option<Arc<dyn ExecutionPlan>>,
-    scandal: Arc<ScandalExec>,
-}
-
-fn peel_pass_through(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let mut cur = Arc::clone(plan);
+fn peel_pass_through(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
     loop {
-        if (cur.name() == "CooperativeExec"
-            || cur.name() == "BufferExec"
-            || cur.name() == "CoalesceBatchesExec")
-            && cur.children().len() == 1
+        if (super::is_buffer(plan) || plan.name() == "CoalesceBatchesExec")
+            && let [child] = plan.children().as_slice()
         {
-            let next = Arc::clone(cur.children()[0]);
-            cur = next;
-            continue;
-        }
-        if let Some(rep) = downcast_plan::<RepartitionExec>(&cur)
+            plan = child;
+        } else if let Some(rep) = downcast_plan::<RepartitionExec>(plan)
             && matches!(rep.partitioning(), Partitioning::RoundRobinBatch(_))
         {
-            cur = Arc::clone(rep.input());
-            continue;
-        }
-        break;
-    }
-    cur
-}
-
-fn match_unnest_chain(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedUnnestChain> {
-    if downcast_plan::<ProjectionExec>(node).is_none()
-        && downcast_plan::<FilterExec>(node).is_none()
-        && downcast_plan::<UnnestExec>(node).is_none()
-    {
-        return None;
-    }
-
-    let mut cur = Arc::clone(node);
-    let mut outer_proj: Option<Arc<dyn ExecutionPlan>> = None;
-    let mut outer_filter: Option<Arc<dyn ExecutionPlan>> = None;
-    let mut mid_proj: Option<Arc<dyn ExecutionPlan>> = None;
-
-    if let Some(proj) = downcast_plan::<ProjectionExec>(&cur) {
-        let next = peel_pass_through(proj.input());
-        if downcast_plan::<FilterExec>(&next).is_some() {
-            outer_proj = Some(cur);
-            cur = next;
-        } else if downcast_plan::<UnnestExec>(&next).is_some() {
-            mid_proj = Some(cur);
-            cur = next;
+            plan = rep.input();
         } else {
-            let next_proj = downcast_plan::<ProjectionExec>(&next)?;
-            let after_next = peel_pass_through(next_proj.input());
-            if downcast_plan::<UnnestExec>(&after_next).is_some() {
-                outer_proj = Some(cur);
-                mid_proj = Some(next);
-                cur = after_next;
-            } else {
-                return None;
-            }
+            return plan;
         }
     }
-
-    if let Some(flt) = downcast_plan::<FilterExec>(&cur) {
-        let next = peel_pass_through(flt.input());
-        outer_filter = Some(cur);
-        cur = next;
-        if mid_proj.is_none()
-            && let Some(proj) = downcast_plan::<ProjectionExec>(&cur)
-        {
-            let after_proj = peel_pass_through(proj.input());
-            mid_proj = Some(cur);
-            cur = after_proj;
-        }
-    }
-
-    let unnest_ref = downcast_plan::<UnnestExec>(&cur)?;
-    let mut below = peel_pass_through(unnest_ref.input());
-    let unnest = cur;
-
-    let inner_filter = if let Some(flt) = downcast_plan::<FilterExec>(&below) {
-        let next = peel_pass_through(flt.input());
-        let saved = below;
-        below = next;
-        Some(saved)
-    } else {
-        None
-    };
-
-    let inner_proj = if let Some(proj) = downcast_plan::<ProjectionExec>(&below) {
-        let next = peel_pass_through(proj.input());
-        let saved = below;
-        below = next;
-        Some(saved)
-    } else {
-        None
-    };
-
-    if !(below.as_ref() as &dyn Any).is::<ScandalExec>() {
-        return None;
-    }
-    let any_arc: Arc<dyn Any + Send + Sync> = below as Arc<dyn Any + Send + Sync>;
-    let scandal = Arc::downcast::<ScandalExec>(any_arc).ok()?;
-    scandal.table_slot_projection()?;
-
-    Some(MatchedUnnestChain {
-        top_node: Arc::clone(node),
-        outer_proj,
-        outer_filter,
-        mid_proj,
-        unnest,
-        inner_filter,
-        inner_proj,
-        scandal,
-    })
 }
 
-fn check_chain_guards(chain: &MatchedUnnestChain) -> bool {
-    if chain.scandal.has_inexact_pushed_filter()
-        || chain.scandal.limit().is_some()
-        || chain.scandal.zone_sort_order().is_some()
-    {
-        return false;
-    }
+/// Match a projection, filter and projection above UNNEST, then a filter
+/// and projection below it. Every wrapper is optional. Borrow the matched
+/// operators so substitution and predicate splitting see their original schemas.
+fn try_rewrite_unnest_chain<T: UnnestSource>(
+    node: &Arc<dyn ExecutionPlan>,
+) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     if !matches!(
-        chain.top_node.output_partitioning(),
+        node.output_partitioning(),
         Partitioning::UnknownPartitioning(_) | Partitioning::RoundRobinBatch(_)
     ) {
-        return false;
+        return Ok(None);
     }
-    let Some(unnest) = downcast_plan::<UnnestExec>(&chain.unnest) else {
-        return false;
+    let first = downcast_plan::<ProjectionExec>(node);
+    let cur = first.map_or(node, |p| peel_pass_through(p.input()));
+    let outer_filter = downcast_plan::<FilterExec>(cur);
+    let cur = outer_filter.map_or(cur, |f| peel_pass_through(f.input()));
+    let second = downcast_plan::<ProjectionExec>(cur);
+    let cur = second.map_or(cur, |p| peel_pass_through(p.input()));
+    let (outer_proj, mid_proj) = if outer_filter.is_none() && second.is_none() {
+        (None, first)
+    } else {
+        (first, second)
     };
-    if !unnest.struct_column_indices().is_empty() || unnest.list_column_indices().len() != 1 {
-        return false;
-    }
-    let list_unnest = unnest.list_column_indices()[0];
-    if list_unnest.depth != 1
+    let Some(unnest) = downcast_plan::<UnnestExec>(cur) else {
+        return Ok(None);
+    };
+    if !unnest.struct_column_indices().is_empty()
+        || unnest.list_column_indices().len() != 1
+        || unnest.list_column_indices()[0].depth != 1
         || unnest.options().recursions.len() > 1
         || unnest.options().recursions.iter().any(|r| r.depth != 1)
         || unnest.schema().fields().len() != unnest.input().schema().fields().len()
     {
-        return false;
-    }
-    let inner_fetch = chain
-        .inner_filter
-        .as_ref()
-        .and_then(|n| downcast_plan::<FilterExec>(n))
-        .is_some_and(|f| f.fetch().is_some());
-    let outer_fetch = chain
-        .outer_filter
-        .as_ref()
-        .and_then(|n| downcast_plan::<FilterExec>(n))
-        .is_some_and(|f| f.fetch().is_some());
-    !inner_fetch && !outer_fetch
-}
-
-fn try_rewrite_unnest_chain(
-    node: &Arc<dyn ExecutionPlan>,
-) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-    let Some(chain) = match_unnest_chain(node) else {
-        return Ok(None);
-    };
-    if !check_chain_guards(&chain) {
         return Ok(None);
     }
-
-    let Some(unnest) = downcast_plan::<UnnestExec>(&chain.unnest) else {
+    let below = peel_pass_through(unnest.input());
+    let inner_filter = downcast_plan::<FilterExec>(below);
+    if [inner_filter, outer_filter]
+        .into_iter()
+        .flatten()
+        .any(|f| f.fetch().is_some())
+    {
+        return Ok(None);
+    }
+    let below = inner_filter.map_or(below, |f| peel_pass_through(f.input()));
+    let inner_proj = downcast_plan::<ProjectionExec>(below);
+    let below = inner_proj.map_or(below, |p| peel_pass_through(p.input()));
+    let Some(source) = downcast_plan::<T>(below) else {
         return Ok(None);
     };
-    let outer_proj = chain
-        .outer_proj
-        .as_ref()
-        .and_then(|n| downcast_plan::<ProjectionExec>(n));
-    let outer_filter = chain
-        .outer_filter
-        .as_ref()
-        .and_then(|n| downcast_plan::<FilterExec>(n));
-    let mid_proj = chain
-        .mid_proj
-        .as_ref()
-        .and_then(|n| downcast_plan::<ProjectionExec>(n));
-    let inner_filter = chain
-        .inner_filter
-        .as_ref()
-        .and_then(|n| downcast_plan::<FilterExec>(n));
-    let inner_proj = chain
-        .inner_proj
-        .as_ref()
-        .and_then(|n| downcast_plan::<ProjectionExec>(n));
-
-    let converter = ExpressionConverter::new(chain.scandal.vortex_session().clone());
+    let Some(input) = source.unnest_input() else {
+        return Ok(None);
+    };
+    let converter = ExpressionConverter::new(input.session.clone());
     let Some(PreUnnestContext {
         cur_to_table,
         mut parent_predicates,
         dynamic_parent_filters,
-    }) = extract_pre_unnest_context(&chain.scandal, &converter, inner_proj, inner_filter)?
+    }) = extract_pre_unnest_context(&input, &converter, inner_proj, inner_filter)?
     else {
         return Ok(None);
     };
 
-    let table_schema = chain.scandal.table_schema().as_ref();
+    let table_schema = input.schema;
     let list_unnest = unnest.list_column_indices()[0];
     let unnest_idx = list_unnest.index_in_input_schema;
     let Some(list_in_expr) = cur_to_table.get(unnest_idx) else {
@@ -434,7 +330,7 @@ fn try_rewrite_unnest_chain(
         )?;
     }
 
-    let target_output_schema = chain.top_node.schema();
+    let target_output_schema = node.schema();
     let Some(final_proj_exprs) =
         build_final_proj_exprs(outer_proj, &post_unnest_to_virtual, &target_output_schema)?
     else {
@@ -469,60 +365,51 @@ fn try_rewrite_unnest_chain(
         .map(|expr| reassign_expr_columns(expr, &scan_reference_schema))
         .transpose()?;
 
-    let identity_leftover = remapped_residual.is_none()
-        && is_identity_projection(
-            &leftover_projection,
-            &scan_reference_schema,
-            &target_output_schema,
-        );
-    let post_transform = if identity_leftover {
-        None
-    } else {
-        let raw_schema = Arc::new(scan_reference_schema);
-        let projector = Arc::new(leftover_projection.make_projector(&raw_schema)?);
-        Some(PostUnnestTransform {
-            raw_schema,
-            residual_filter: remapped_residual,
-            projector,
-        })
-    };
-
-    let mut exec_eq_props = chain.top_node.equivalence_properties().clone();
-    exec_eq_props.clear_orderings();
-    exec_eq_props.clear_per_partition_constants();
-
-    let output_col_to_parent_table_expr: Vec<Option<PhysicalExprRef>> = final_proj_exprs
-        .iter()
-        .map(|pe| {
-            let (uses_elem, _) = classify_virtual_expr_refs(&pe.expr, list_root_idx, list_subpath);
-            (!uses_elem
-                && !is_volatile(&pe.expr)
-                && expr_disjoint_from_list_path(&pe.expr, list_root_idx, list_subpath))
-            .then(|| Arc::clone(&pe.expr))
-        })
-        .collect();
-
-    let out_partitions = chain
-        .top_node
-        .output_partitioning()
-        .partition_count()
-        .max(1);
-
-    let unnest_exec: Arc<dyn ExecutionPlan> = Arc::new(chain.scandal.with_unnest(
-        exec_eq_props,
-        out_partitions,
-        list_path,
-        effective_null_handling,
+    // Only a direct output slot can carry a filter back to its parent.
+    let mut output_col_to_parent_table_expr = vec![None; scan_reference_schema.fields().len()];
+    for (pe, leftover) in final_proj_exprs.iter().zip(leftover_projection.iter()) {
+        if let Some(col) = leftover.expr.downcast_ref::<Column>()
+            && !classify_virtual_expr_refs(&pe.expr, list_root_idx, list_subpath).0
+            && !is_volatile(&pe.expr)
+            && expr_disjoint_from_list_path(&pe.expr, list_root_idx, list_subpath)
+        {
+            output_col_to_parent_table_expr[col.index()] = Some(Arc::clone(&pe.expr));
+        }
+    }
+    let properties = PlanProperties::new(
+        EquivalenceProperties::new(Arc::new(scan_reference_schema)),
+        Partitioning::UnknownPartitioning(node.output_partitioning().partition_count().max(1)),
+        EmissionType::Incremental,
+        Boundedness::Bounded,
+    )
+    .with_scheduling_type(SchedulingType::Cooperative);
+    let Some(mut scan) = source.with_unnest(
+        properties,
         parent_predicates,
         dynamic_parent_filters,
-        element_filter_exprs,
-        post_filter_exprs,
-        scan_projection,
-        post_transform,
-        output_col_to_parent_table_expr,
-    ));
-
-    Ok(Some(unnest_exec))
+        UnnestEmit {
+            list_path,
+            null_handling: effective_null_handling,
+            element_filter_exprs,
+            post_filter_exprs,
+            scan_projection,
+            output_col_to_parent_table_expr,
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    if let Some(pred) = remapped_residual {
+        scan = Arc::new(FilterExec::try_new(pred, scan)?);
+    }
+    let projected = ProjectionExec::try_new_with_schema_metadata(
+        leftover_projection.iter().cloned(),
+        scan,
+        &target_output_schema,
+    )?;
+    Ok(Some(
+        remove_unnecessary_projections(Arc::new(projected))?.data,
+    ))
 }
 
 fn inline_proj_list(
@@ -610,11 +497,4 @@ fn refresh_nested_list_ref(
             Ok(Transformed::no(n))
         })?
         .data)
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct PostUnnestTransform {
-    pub(crate) raw_schema: SchemaRef,
-    pub(crate) residual_filter: Option<PhysicalExprRef>,
-    pub(crate) projector: Arc<Projector>,
 }

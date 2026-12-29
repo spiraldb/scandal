@@ -15,12 +15,12 @@
   // ------------------------------------------------------------------ F4.1 fig-request-anatomy
   // side "above" stays in the query engine; "below" is pushed to the scan.
   var operations = [
-    { sql: "LIMIT 2", to: "two approved rows", name: "limit" },
-    { sql: "approved(id)", to: "reject 6", name: "approval" },
-    { sql: "price DESC, id ASC", to: "global order", name: "order" },
-    { sql: "id, price", to: "two fields", name: "projection" },
-    { sql: "quantity > 10", to: "keep 2, 3, 5, 6", name: "quantity" },
-    { sql: "FROM orders_p", to: "eight rows", name: "table" }
+    { sql: "LIMIT 2", to: "two approved rows", name: "Wanted::First / host limit" },
+    { sql: "approved(id)", to: "reject 6", name: "host residual / Query::filter" },
+    { sql: "price DESC, id ASC", to: "ranked candidates", name: "Wanted::TopN" },
+    { sql: "id, price", to: "two fields", name: "Emit::Project" },
+    { sql: "quantity > 10", to: "keep 2, 3, 5, 6", name: "Query::filter" },
+    { sql: "FROM orders_p", to: "eight rows", name: "Plan" }
   ];
   Fig.mount("fig-request-anatomy", function (ctx) {
     Fig.legend(ctx.root, [

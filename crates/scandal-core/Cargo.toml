@@ -1,0 +1,30 @@
+[package]
+name = "scandal-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared work, slots and reads for scandal."
+
+[dependencies]
+crc32fast = "1"
+roaring.workspace = true
+smallvec.workspace = true
+vortex-buffer.workspace = true
+vortex-mask.workspace = true
+vortex-error.workspace = true
+crossbeam-queue = "0.3"
+
+[features]
+row-set-work = []
+counts = []
+loom = ["dep:loom"]
+
+[target.'cfg(scandal_loom)'.dependencies]
+loom = { workspace = true, optional = true }
+
+[dev-dependencies]
+bolero = "0.13"
+
+[lints]
+workspace = true

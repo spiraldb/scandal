@@ -1,0 +1,142 @@
+//! Append decoded values in selection order. Each column owns its cursor.
+use std::fmt::Debug;
+
+use vortex_buffer::{BufferMut, ByteBuffer};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_mask::Mask;
+
+mod column;
+pub(crate) use column::Column;
+mod packed;
+pub use packed::{Packed, PackedData};
+
+#[cfg(test)]
+mod tests;
+
+/// An ordered stream of indices. The format supplies runs or unpacked
+/// blocks. The destination decides the width, conversion and selection.
+pub trait IndexSink {
+    fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()>;
+    fn indices(&mut self, indices: &[u32]) -> VortexResult<()>;
+}
+
+pub trait IndexStream: Debug + Send + Sync + 'static {
+    fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()>;
+}
+
+#[derive(Clone, Debug)]
+pub struct EncodedPage {
+    pub bytes: ByteBuffer,
+    pub selection: Mask,
+}
+
+/// Append selected rows of a page at the current end of a typed column.
+/// The cursor counts source rows, independently of the output position.
+pub struct Destination<'a, T> {
+    out: &'a mut BufferMut<T>,
+    selection: &'a Mask,
+    row: usize,
+}
+
+impl<'a, T: Copy + 'static> Destination<'a, T> {
+    pub fn new(out: &'a mut BufferMut<T>, selection: &'a Mask) -> Self {
+        out.reserve(selection.true_count());
+        Self {
+            out,
+            selection,
+            row: 0,
+        }
+    }
+
+    #[inline]
+    pub fn append<U: Copy>(
+        &mut self,
+        input: &[U],
+        convert: impl Fn(U) -> Option<T>,
+    ) -> VortexResult<()> {
+        vortex_ensure!(
+            input.len() <= self.selection.len() - self.row,
+            "too many input rows"
+        );
+        let start = self.row;
+        self.row += input.len();
+        let out = &mut *self.out;
+        let len = out.len();
+        let error = || vortex_err!("invalid selected value or dictionary index");
+        let slots = out.spare_capacity_mut();
+        let written = match self.selection {
+            Mask::AllFalse(_) => 0,
+            Mask::AllTrue(_) => {
+                let slots = &mut slots[..input.len()];
+                for i in 0..input.len() {
+                    slots[i].write(convert(input[i]).ok_or_else(error)?);
+                }
+                input.len()
+            }
+            Mask::Values(mask) => {
+                let bits = mask.bit_buffer().as_view().slice(start..self.row);
+                let mut written = 0;
+                for (i, mut word) in bits.chunks().iter_padded().enumerate() {
+                    while word != 0 {
+                        let row = i * u64::BITS as usize + word.trailing_zeros() as usize;
+                        slots[written].write(convert(input[row]).ok_or_else(error)?);
+                        written += 1;
+                        word &= word - 1;
+                    }
+                }
+                written
+            }
+        };
+        // SAFETY: only initialized slots are published, in selection order.
+        unsafe { out.set_len(len + written) };
+        Ok(())
+    }
+
+    pub fn indexed(
+        self,
+        lookup: impl Fn(u32) -> Option<T> + Copy,
+        write: impl FnOnce(&mut dyn IndexSink) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        let expected = self.out.len() + self.selection.true_count();
+        let mut indexed = Indexed { dest: self, lookup };
+        write(&mut indexed)?;
+        vortex_ensure!(
+            indexed.dest.row == indexed.dest.selection.len() && indexed.dest.out.len() == expected,
+            "wrong decoded page length"
+        );
+        Ok(())
+    }
+}
+
+struct Indexed<'a, T, F> {
+    dest: Destination<'a, T>,
+    lookup: F,
+}
+
+impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_, T, F> {
+    fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
+        let dest = &mut self.dest;
+        vortex_ensure!(
+            count <= dest.selection.len() - dest.row,
+            "too many dictionary indices"
+        );
+        let n = if dest.selection.all_true() {
+            count
+        } else {
+            dest.selection.values().map_or(0, |v| {
+                v.bit_buffer().count_range(dest.row, dest.row + count)
+            })
+        };
+        dest.row += count;
+        if n > 0 {
+            let value = (self.lookup)(index)
+                .ok_or_else(|| vortex_err!("dictionary index {index} out of bounds"))?;
+            dest.out.push_n(value, n);
+        }
+        Ok(())
+    }
+
+    fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
+        self.dest.append(indices, self.lookup)
+    }
+}

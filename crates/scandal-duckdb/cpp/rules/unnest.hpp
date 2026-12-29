@@ -7,5 +7,5 @@ using namespace duckdb;
 
 using LogicalOperatorPtr = unique_ptr<LogicalOperator>;
 
-// Push LOGICAL_UNNEST over a scandal_* table scan LOGICAL_GET into the scan.
+// Push LOGICAL_UNNEST over a ScanDAL table scan LOGICAL_GET into the scan.
 LogicalOperatorPtr TryPushdownUnnest(ClientContext &context, LogicalOperatorPtr plan);

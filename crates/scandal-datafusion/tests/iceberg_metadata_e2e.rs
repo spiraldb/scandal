@@ -1,22 +1,21 @@
-#![cfg(feature = "iceberg")]
+//! Iceberg snapshot resolution, delete vectors and Parquet extension encodings.
 #![allow(clippy::tests_outside_test_module)]
-
-#[path = "iceberg_metadata_e2e/types.rs"]
-mod types;
-#[path = "iceberg_metadata_e2e/vortex_files.rs"]
-mod vortex_files;
 use std::error::Error;
 use std::sync::Arc;
 
 use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
-use arrow_array::{Int32Array, Int64Array, RecordBatch};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeBinaryArray, Int32Array, RecordBatch,
+};
+use arrow_schema::{DataType, Field, Schema, extension::Uuid};
+use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::SessionContext;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use parquet::arrow::ArrowWriter;
+use parquet::variant::{VariantArray, VariantArrayBuilder, VariantBuilderExt};
 use roaring::RoaringTreemap;
-use scandal_datafusion::{ScandalTableConfig, ScandalTableProvider, SnapshotSelector};
+use scandal_datafusion::ScandalTable;
 use scandal_iceberg::PuffinDv;
 use serde_json::{Value, json};
 
@@ -106,53 +105,10 @@ async fn install_snapshot(
     Ok(())
 }
 
-#[tokio::test]
-async fn renamed_promoted_and_reused_names_are_resolved_after_registration()
--> Result<(), Box<dyn Error>> {
-    let store = Arc::new(InMemory::new());
-    let field = Field::new("old", DataType::Int32, false)
-        .with_metadata([("PARQUET:field_id".to_owned(), "1".to_owned())]);
-    let schema = Arc::new(Schema::new(vec![field]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
-    )?;
-    let mut writer = ArrowWriter::try_new(Vec::new(), schema, None)?;
-    writer.write(&batch)?;
-    let data = writer.into_inner()?;
-    let blob = PuffinDv::encode(&RoaringTreemap::from_iter([1]))?;
-    install_snapshot(&store, data.len(), blob.len(), true).await?;
-    let puffin = [b"PFA1".as_slice(), blob.as_slice(), b"PFA1"].concat();
-
-    // Registration cannot depend on even a HEAD of the physical file.
-    let provider = ScandalTableProvider::try_from_iceberg_metadata(
-        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
-        "metadata.json",
-        SnapshotSelector::Current,
-        ScandalTableConfig::new(),
-    )
-    .await?;
-    store.put(&"data.parquet".into(), data.into()).await?;
-    store.put(&"data.puffin".into(), puffin.into()).await?;
+fn context(store: Arc<InMemory>) -> Result<SessionContext, Box<dyn Error>> {
     let ctx = SessionContext::new();
-    ctx.register_table("t", Arc::new(provider))?;
-    let batches = ctx
-        .sql("SELECT sum(renamed), sum(old) FROM t WHERE renamed > 1")
-        .await?
-        .collect()
-        .await?;
-    for (i, expected) in [3, 42].into_iter().enumerate() {
-        assert_eq!(
-            batches[0]
-                .column(i)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or("expected int64")?
-                .value(0),
-            expected
-        );
-    }
-    Ok(())
+    ctx.register_object_store(ListingTableUrl::parse("s3://bucket")?.get_url(), store);
+    Ok(ctx)
 }
 
 #[tokio::test]
@@ -165,97 +121,32 @@ async fn empty_tables_preserve_schema_and_reject_unknown_references() -> Result<
     store
         .put(&"empty.json".into(), metadata.to_string().into())
         .await?;
-    let open = |selector| {
-        ScandalTableProvider::try_from_iceberg_metadata(
-            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
-            "empty.json",
-            selector,
-            ScandalTableConfig::new(),
+    let ctx = context(Arc::clone(&store))?;
+    let state = ctx.state();
+    let defaults = Default::default();
+    let missing = [("ref".into(), "missing".into())].into();
+    let open = |options| {
+        ScandalTable::open_table(
+            &state,
+            "s3://bucket/empty.json",
+            "iceberg",
+            options,
+            scandal_formats::defaults(),
         )
     };
-    let ctx = SessionContext::new();
-    ctx.register_table("t", Arc::new(open(SnapshotSelector::Current).await?))?;
+    ctx.register_table("t", Arc::new(open(&defaults).await?))?;
     let rows = ctx
         .sql("SELECT old, renamed FROM t")
         .await?
         .collect()
         .await?;
     assert!(rows.iter().all(|batch| batch.num_rows() == 0));
-    assert!(open(SnapshotSelector::Ref("missing")).await.is_err());
+    assert!(open(&missing).await.is_err());
     metadata["schemas"][0]["fields"][0]["type"] = json!("unsupported");
     store
         .put(&"empty.json".into(), metadata.to_string().into())
         .await?;
-    assert!(open(SnapshotSelector::Current).await.is_err());
-    Ok(())
-}
-
-#[tokio::test]
-async fn lineage_keeps_stored_values_and_physical_positions_across_deletes()
--> Result<(), Box<dyn Error>> {
-    for (stored, assigned) in [(false, true), (true, true), (true, false)] {
-        let store = Arc::new(InMemory::new());
-        let field = |name: &str, id: i32, nullable: bool| {
-            Field::new(name, DataType::Int64, nullable)
-                .with_metadata([("PARQUET:field_id".to_owned(), id.to_string())])
-        };
-        let mut fields = vec![field("renamed", 1, false)];
-        let mut columns = vec![Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef];
-        if stored {
-            fields.extend([
-                field("stored_id", 2_147_483_540, true),
-                field("stored_seq", 2_147_483_539, true),
-            ]);
-            columns.push(Arc::new(Int64Array::from(vec![Some(17), None, None])));
-            columns.push(Arc::new(Int64Array::from(vec![None, None, Some(0)])));
-        }
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
-        let mut writer = ArrowWriter::try_new(Vec::new(), schema, None)?;
-        writer.write(&batch.slice(0, 1))?;
-        writer.flush()?;
-        writer.write(&batch.slice(1, 2))?;
-        let data = writer.into_inner()?;
-        let blob = PuffinDv::encode(&RoaringTreemap::from_iter([1]))?;
-        install_snapshot(&store, data.len(), blob.len(), assigned).await?;
-        let puffin = [b"PFA1".as_slice(), blob.as_slice(), b"PFA1"].concat();
-        store.put(&"data.parquet".into(), data.into()).await?;
-        store.put(&"data.puffin".into(), puffin.into()).await?;
-        let provider = ScandalTableProvider::try_from_iceberg_metadata_with_lineage(
-            store,
-            "metadata.json",
-            SnapshotSelector::Current,
-            ScandalTableConfig::new(),
-        )
-        .await?;
-        let ctx = SessionContext::new();
-        ctx.register_table("t", Arc::new(provider))?;
-        let batches=ctx.sql("SELECT _row_id, _last_updated_sequence_number FROM t WHERE renamed > 0 ORDER BY renamed").await?.collect().await?;
-        let mut rows = Vec::new();
-        for batch in batches {
-            let col = |i| {
-                batch
-                    .column(i)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .ok_or("expected int64")
-            };
-            rows.extend(col(0)?.iter().zip(col(1)?.iter()));
-        }
-        if !assigned {
-            assert_eq!(rows, vec![(None, None); 2]);
-            continue;
-        }
-        let filtered=ctx.sql("SELECT renamed FROM t WHERE renamed > 1 AND _row_id = 2 AND _last_updated_sequence_number IN (0,1)").await?.collect().await?;
-        assert_eq!(filtered.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-        assert_eq!(
-            rows,
-            vec![
-                (Some(if stored { 17 } else { 0 }), Some(1)),
-                (Some(2), Some(if stored { 0 } else { 1 }))
-            ]
-        );
-    }
+    assert!(open(&defaults).await.is_err());
     Ok(())
 }
 
@@ -264,13 +155,176 @@ async fn assigned_snapshot_rejects_unassigned_manifest() -> Result<(), Box<dyn E
     let store = Arc::new(InMemory::new());
     install_snapshot(&store, 10, 20, false).await?;
     store.put(&"metadata.json".into(), METADATA.into()).await?;
-    let result = ScandalTableProvider::try_from_iceberg_metadata(
-        store,
-        "metadata.json",
-        SnapshotSelector::Current,
-        ScandalTableConfig::new(),
+    let ctx = context(store)?;
+    let table = ScandalTable::open_table(
+        &ctx.state(),
+        "s3://bucket/metadata.json",
+        "iceberg",
+        &Default::default(),
+        scandal_formats::defaults(),
     )
-    .await;
+    .await?;
+    ctx.register_table("t", Arc::new(table))?;
+    let result = ctx.sql("select * from t").await?.collect().await;
     assert!(result.is_err_and(|e| e.to_string().contains("missing first_row_id")));
+    Ok(())
+}
+
+const WKB: [u8; 21] = [
+    1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+async fn special_types() -> Result<SessionContext, Box<dyn Error>> {
+    let mut builder = VariantArrayBuilder::new(3);
+    builder.append_value(42_i32);
+    builder.append_null();
+    builder.append_value("third");
+    let variant = builder.build();
+    let fields = [
+        Field::new("k", DataType::Int32, false),
+        Field::new("uuid_col", DataType::FixedSizeBinary(16), false).with_extension_type(Uuid),
+        Field::new("fixed_col", DataType::FixedSizeBinary(2), false),
+        Field::new("geom", DataType::Binary, false),
+        Field::new("geog", DataType::Binary, false),
+        variant.field("v").with_nullable(true),
+        // The table schema requires NULL even when a file stores values for this ID.
+        Field::new("missing", DataType::Int32, true),
+    ];
+    let mut metadata: Value = serde_json::from_str(METADATA)?;
+    let types = [
+        "int",
+        "uuid",
+        "fixed[2]",
+        "geometry(srid:4326)",
+        "geography(srid:4326, spherical)",
+        "variant",
+        "unknown",
+    ];
+    let mut logical = Vec::new();
+    let mut physical = Vec::new();
+    for (i, (mut field, kind)) in fields.into_iter().zip(types).enumerate() {
+        logical.push(
+            json!({"id":i+1,"name":field.name(),"type":kind,"required":!field.is_nullable()}),
+        );
+        field
+            .metadata_mut()
+            .insert("PARQUET:field_id", (i + 1).to_string());
+        physical.push(field);
+    }
+    logical.push(json!({"id":8,"name":"new_id","type":"uuid","required":true,
+        "initial-default":"00112233-4455-6677-8899-aabbccddeeff"}));
+    metadata["schemas"][0]["fields"] = logical.into();
+    let schema = Arc::new(Schema::new(physical));
+    let geometry: ArrayRef = Arc::new(BinaryArray::from(vec![WKB.as_slice(); 3]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(FixedSizeBinaryArray::try_from_iter(
+                [[7_u8; 16]; 3].into_iter(),
+            )?),
+            Arc::new(FixedSizeBinaryArray::try_from_iter(
+                [[1_u8, 2]; 3].into_iter(),
+            )?),
+            Arc::clone(&geometry),
+            geometry,
+            ArrayRef::from(variant),
+            Arc::new(Int32Array::from(vec![91, 92, 93])),
+        ],
+    )?;
+    let mut writer = ArrowWriter::try_new(Vec::new(), schema, None)?;
+    writer.write(&batch)?;
+    let data = writer.into_inner()?;
+    let blob = PuffinDv::encode(&RoaringTreemap::from_iter([1]))?;
+    let store = Arc::new(InMemory::new());
+    install_snapshot(&store, data.len(), blob.len(), true).await?;
+    store
+        .put(&"metadata.json".into(), metadata.to_string().into())
+        .await?;
+    let puffin = [b"PFA1".as_slice(), blob.as_slice(), b"PFA1"].concat();
+    store.put(&"data.parquet".into(), data.into()).await?;
+    store.put(&"data.puffin".into(), puffin.into()).await?;
+    let ctx = context(store)?;
+    let provider = ScandalTable::open_table(
+        &ctx.state(),
+        "s3://bucket/metadata.json",
+        "iceberg",
+        &Default::default(),
+        scandal_formats::defaults(),
+    )
+    .await?;
+    ctx.register_table("t", Arc::new(provider))?;
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn stored_parquet_uuid() -> Result<(), Box<dyn Error>> {
+    let ctx = special_types().await?;
+    let batches = ctx
+        .sql("SELECT uuid_col FROM t WHERE k > 0")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    for batch in batches {
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .ok_or("expected UUID")?;
+        for i in 0..batch.num_rows() {
+            assert_eq!(values.value(i), [7; 16]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn iceberg_special_types_round_trip_through_physical_parquet() -> Result<(), Box<dyn Error>> {
+    let ctx = special_types().await?;
+    let batches = ctx
+        .sql("SELECT new_id, fixed_col, geom, geog, v, missing FROM t WHERE k > 0 AND missing IS NULL ORDER BY k")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    let mut row = 0;
+    for batch in batches {
+        let uuid = |i| {
+            batch
+                .column(i)
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .ok_or("expected UUID")
+        };
+        let binary = |i| {
+            batch
+                .column(i)
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .ok_or("expected binary")
+        };
+        assert_eq!(batch.column(5).logical_null_count(), batch.num_rows());
+        let variant = VariantArray::try_new(batch.column(4).as_ref())?;
+        for i in 0..batch.num_rows() {
+            assert_eq!(binary(1)?.value(i), [1, 2]);
+            assert_eq!(binary(2)?.value(i), WKB);
+            assert_eq!(binary(3)?.value(i), WKB);
+            assert!(variant.is_valid(i));
+            if row == 0 {
+                assert_eq!(variant.value(i).as_int32(), Some(42));
+            } else {
+                assert_eq!(variant.value(i).as_string(), Some("third"));
+            }
+            row += 1;
+            assert_eq!(batch.column(5).data_type(), &DataType::Null);
+            assert_eq!(
+                uuid(0)?.value(i),
+                [
+                    0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255
+                ]
+            );
+        }
+    }
     Ok(())
 }

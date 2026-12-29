@@ -18,6 +18,7 @@ typedef struct duckdb_vx_expr_ *duckdb_vx_expr;
 
 uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls, bool *supports_range);
 // out is a zeroed, LSB-first bitmap of ceil(count / 8) bytes. Ignore it on failure.
+// width == 0 passes a borrowed DuckDB Vector instead of raw integers.
 bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const uint8_t *upper,
                            size_t count, size_t width, uint8_t *out);
 
@@ -25,6 +26,8 @@ const char *duckdb_vx_agg_func_name(duckdb_vx_agg_func func);
 
 /// Return the string representation of the expression. Must be freed with `duckdb_free`.
 const char *duckdb_vx_expr_to_string(duckdb_vx_expr expr);
+
+bool duckdb_vx_expr_single_case(duckdb_vx_expr expr, duckdb_vx_expr *children);
 
 void duckdb_vx_destroy_expr(duckdb_vx_expr *expr);
 
@@ -219,6 +222,9 @@ typedef enum DUCKDB_VX_EXPR_TYPE {
     DUCKDB_VX_EXPR_TYPE_BOUND_EXPANDED = 234
 } duckdb_vx_expr_type;
 
+/// Returns INVALID for an expression that is not CONSISTENT, including in its children.
+/// DuckDB's error mode is not asked: only functions that ScanDAL implements itself convert, and
+/// DuckDB flags whole overload sets, such as every `array_length`.
 duckdb_vx_expr_class duckdb_vx_expr_get_class(duckdb_vx_expr expr);
 
 /// Return the (bound) return type of the expression. The logical type is borrowed from the
@@ -279,9 +285,8 @@ typedef struct {
 
 void duckdb_vx_expr_get_bound_function(duckdb_vx_expr expr, duckdb_vx_expr_bound_function *out);
 
-duckdb_vx_expr duckdb_vx_expr_get_bound_cast_child(duckdb_vx_expr expr);
-
-bool duckdb_vx_expr_get_bound_cast_is_try(duckdb_vx_expr expr);
+// Returns the child of a checked cast, or null for TRY_CAST.
+duckdb_vx_expr duckdb_vx_expr_get_bound_cast(duckdb_vx_expr expr, bool *can_throw);
 
 duckdb_vx_agg_func duckdb_vx_expr_get_bound_aggregate_function(duckdb_vx_expr expr);
 

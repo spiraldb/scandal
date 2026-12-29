@@ -1,107 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use futures::future::BoxFuture;
-use scandal::RowDomain;
-use scandal::format::{ExpansionRequest, FileFormat};
-use scandal::io::{ByteRead, ObjectSpec, ReadTarget};
-use scandal::plan::{FieldMask, FieldMaskExt, FieldSource, IoContext, LazyNode, Plan, RowIdLeaf};
 use std::sync::Arc;
-use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-use vortex_error::{VortexResult, vortex_err};
+
+use scandal::format::{FileFormat, Formats};
+use scandal::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
+use scandal::session::new_scan_session;
+use scandal_duckdb_adapter::DatabaseRef;
+use vortex_array::IntoArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::{DType, Nullability, PType, StructFields};
+use vortex_error::{VortexResult, vortex_ensure};
+use vortex_session::VortexSession;
 
 #[derive(Debug)]
-pub struct SequenceFormat(pub u64);
+pub struct SequenceFormat;
 
 impl FileFormat for SequenceFormat {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "sequence"
     }
-    fn extension(&self) -> &'static str {
-        "seq"
+
+    fn extensions(&self) -> &[&str] {
+        &["seq"]
     }
 
-    fn open<'a>(
-        &'a self,
-        object: &'a ObjectSpec,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<dyn LazyNode>>> {
-        Box::pin(async move {
-            let target = ReadTarget::new(io.bind_object(object)?, ByteRead::range(0, 1));
-            let buffers = io.fetch([target]).await?;
-            let seed = buffers
-                .get(&target)
-                .ok_or_else(|| vortex_err!("missing seed"))?
-                .as_host()[0];
-            Ok(Arc::new(Sequence::new(u64::from(seed) + self.0)) as Arc<dyn LazyNode>)
+    fn open(&self, tail: Span, _: &VortexSession) -> Cell<Arc<Plan>> {
+        Cell::read(tail, |bytes| {
+            vortex_ensure!(bytes.len() == 1, "expected a one-byte sequence seed");
+            let ty = DType::Primitive(PType::I64, Nullability::NonNullable);
+            let fields = StructFields::new(["id", "payload"].into(), vec![ty.clone(); 2]);
+            let dtype = DType::Struct(fields, Nullability::NonNullable);
+            let columns = [0, i64::from(bytes[0])].map(|seed| {
+                Arc::new(ColumnPlan::array(
+                    4,
+                    ty.clone(),
+                    Vec::<Span>::new(),
+                    move |_| Ok(PrimitiveArray::from_iter(seed..seed + 4).into_array()),
+                ))
+            });
+            let plan = Plan::group(4, dtype, Children::resident(columns.into()))?;
+            Ok(Step::Ready(Arc::new(plan), 0))
         })
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Sequence {
-    pub dtype: DType,
-    seed: u64,
-}
-
-impl Sequence {
-    pub fn new(seed: u64) -> Self {
-        let fields = StructFields::new(
-            FieldNames::from(["id", "payload", "unused"]),
-            vec![DType::Primitive(PType::I64, Nullability::NonNullable); 3],
-        );
-        Self {
-            dtype: DType::Struct(fields, Nullability::NonNullable),
-            seed,
-        }
-    }
-
-    pub fn physical(&self) -> Arc<Plan> {
-        Arc::new(Plan::Struct {
-            row_count: 4,
-            fields: Arc::new(self.clone()),
-        })
-    }
-}
-
-impl LazyNode for Sequence {
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-    fn is_reusable_metadata(&self) -> bool {
-        true
-    }
-    fn row_domain(&self) -> RowDomain {
-        RowDomain::Estimated(0)
-    }
-    fn expand<'a>(
-        &'a self,
-        _: &'a ExpansionRequest,
-        _: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<Arc<Plan>>> {
-        Box::pin(async move {
-            assert_ne!(self.seed, u64::MAX, "scan failed");
-            Ok(self.physical())
-        })
-    }
-}
-
-impl FieldSource for Sequence {
-    fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn field_plans(&self, masks: &[FieldMask]) -> VortexResult<Vec<(usize, Arc<Plan>)>> {
-        masks
-            .resolve_struct_indices(&self.dtype)
-            .into_iter()
-            .map(|index| {
-                let base = match index {
-                    0 => 0,
-                    1 => self.seed,
-                    _ => return Err(vortex_err!("unexpected read of unprojected field")),
-                };
-                Ok((index, RowIdLeaf::new_i64(base, 4).into_plan()))
-            })
-            .collect()
-    }
+pub fn register(db: &DatabaseRef) -> VortexResult<()> {
+    db.register_formats_with(new_scan_session(), Formats::new().file(SequenceFormat))
 }

@@ -5,9 +5,9 @@
 //! `execute`, `Filter`, and `Slice` parent kernels perform single-pass fused decoding directly into
 //! canonical Vortex buffers.
 
-mod decode;
+pub mod decode;
 mod dict;
-mod dict_array;
+pub mod dict_array;
 mod plain;
 pub(crate) mod stream;
 #[cfg(test)]
@@ -26,10 +26,13 @@ use vortex_array::arrays::decimal::check_precision;
 use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, DecimalDType, DecimalType, PType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::cast::{Cast, CastReduce, CastReduceAdaptor};
 use vortex_array::validity::Validity;
 use vortex_array::vtable::{
     ArrayVTable, OperationsVTable, ValidityVTable, unsupported_buffer_replacement,
@@ -40,20 +43,22 @@ use vortex_array::{
 };
 use vortex_buffer::{Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_functions::byte_length::{ByteLength, ByteLengthExecuteAdaptor, ByteLengthKernel};
+use vortex_functions::like::{Like, LikeExecuteAdaptor, LikeKernel, LikeOptions};
 use vortex_mask::Mask;
 use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 use self::decode::{PageLayout, is_supported_page};
 use crate::pages::{PageValidity, PlainDecoder};
 
-/// Session marker guaranteeing [`register_parquet_page_kernels`] runs at most once per
+/// Session marker guaranteeing [`initialize_session`] runs at most once per
 /// [`VortexSession`].
 #[derive(Clone, Debug, Default)]
-struct ParquetPageSession {
+struct ParquetSession {
     initialized: Arc<Once>,
 }
 
-impl SessionVar for ParquetPageSession {
+impl SessionVar for ParquetSession {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -564,17 +569,29 @@ impl ParquetPage {
     }
 }
 
-/// Idempotently registers [`ParquetPage`]'s fused `Filter` and `Slice` reduce/execute kernels on
-/// `session`.
-pub fn register_parquet_page_kernels(session: &VortexSession) {
-    let marker = session.get::<ParquetPageSession>();
+/// Install Arrow extension types and fused page kernels before looking up a cached footer.
+pub fn initialize_session(session: &VortexSession) {
+    let marker = session.get::<ParquetSession>();
     marker.initialized.call_once(|| {
+        vortex_parquet_variant::initialize(session);
+        vortex_uuid::initialize(session);
         let kernels = session.kernels();
         kernels.register_execute_parent_kernel(
             Filter.id(),
             ParquetPage,
             FilterExecuteAdaptor(ParquetPage),
         );
+        kernels.register_execute_parent_kernel(
+            ByteLength.id(),
+            ParquetPage,
+            ByteLengthExecuteAdaptor(ParquetPage),
+        );
+        kernels.register_execute_parent_kernel(
+            Like.id(),
+            ParquetPage,
+            LikeExecuteAdaptor(ParquetPage),
+        );
+        kernels.register_reduce_parent_rule(Cast, ParquetPage, &CastReduceAdaptor(ParquetPage));
         kernels.register_reduce_parent_rule(Slice, ParquetPage, &SliceReduceAdaptor(ParquetPage));
     });
 }
@@ -701,6 +718,82 @@ impl OperationsVTable<ParquetPage> for ParquetPage {
 impl ValidityVTable<ParquetPage> for ParquetPage {
     fn validity(array: ArrayView<'_, ParquetPage>) -> VortexResult<Validity> {
         Ok(Validity::from(array.dtype().nullability()))
+    }
+}
+
+/// Keep byte kernels available when a listing widens nullability.
+impl CastReduce for ParquetPage {
+    fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        if array.dtype().is_nullable() || array.dtype().as_nullable() != *dtype {
+            return Ok(None);
+        }
+        Self::try_new(array.data().clone(), dtype.clone(), array.len()).map(Some)
+    }
+}
+
+impl ByteLengthKernel for ParquetPage {
+    fn byte_length(
+        array: ArrayView<'_, Self>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let data = array.data();
+        if data.physical_type != PhysicalType::BYTE_ARRAY || data.encoding != Encoding::PLAIN {
+            return Ok(None);
+        }
+        let mut lengths = ctx.allocator().with_capacity(array.len());
+        PlainDecoder::plain_lengths(
+            &data.payload,
+            array.dtype().is_utf8(),
+            data.slice_offset,
+            array.len(),
+            &mut lengths,
+        )?;
+        Ok(Some(
+            PrimitiveArray::new(
+                lengths.freeze(),
+                Validity::from(array.dtype().nullability()),
+            )
+            .into_array(),
+        ))
+    }
+}
+
+impl LikeKernel for ParquetPage {
+    fn like(
+        array: ArrayView<'_, Self>,
+        pattern: &ArrayRef,
+        options: LikeOptions,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let data = array.data();
+        if data.encoding != Encoding::PLAIN || !array.dtype().is_utf8() {
+            return Ok(None);
+        }
+        let Some(pattern_value) = pattern.as_constant() else {
+            return Ok(None);
+        };
+        let Some(text) = pattern_value.as_utf8().value() else {
+            return Ok(None);
+        };
+        let Some(literal) = scandal::expr::like_substring(options, text.as_str()) else {
+            return Ok(None);
+        };
+        let bits = PlainDecoder::contains(
+            &data.payload,
+            data.slice_offset,
+            array.len(),
+            literal.as_bytes(),
+            options.negated,
+            ctx.allocator(),
+        )?;
+        let nullable = array.dtype().is_nullable() || pattern.dtype().is_nullable();
+        Ok(Some(
+            BoolArray::new(
+                bits,
+                Validity::from(vortex_array::dtype::Nullability::from(nullable)),
+            )
+            .into_array(),
+        ))
     }
 }
 

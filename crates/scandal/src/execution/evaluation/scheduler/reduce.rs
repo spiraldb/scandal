@@ -1,0 +1,334 @@
+//! Handoff, host batches and retirement of the last page user.
+use super::*;
+use crate::kernel::project::Evaluated;
+use vortex_array::arrays::{Dict, dict::DictArraySlotsExt};
+use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
+
+impl File {
+    // Bound assembly by surviving rank. Use the last page end that
+    // fits, even if the preceding pages lost all their rows.
+    pub(super) fn spans(&self, live: &RowSet, batch: u64) -> Vec<Range<u64>> {
+        let ranks = live.ranks();
+        let mut spans = Vec::with_capacity(live.len().div_ceil(batch) as usize);
+        let mut at = 0;
+        while at < live.len() {
+            let start = ranks.select(at).unwrap();
+            let end = if live.len() - at <= batch {
+                live.bounds().unwrap().end
+            } else {
+                let limit = ranks.select(at + batch).unwrap();
+                self.known
+                    .iter()
+                    .filter_map(|pages| {
+                        let i = pages.partition_point(|p| p.rows.end <= limit);
+                        Some(pages.get(i.checked_sub(1)?)?.rows.end)
+                    })
+                    .filter(|&end| end > start)
+                    .max()
+                    .unwrap_or(limit)
+            };
+            spans.push(start..end);
+            at = ranks.before(end);
+        }
+        spans
+    }
+
+    pub(super) fn reduce(
+        &self,
+        d: &Scheduler,
+        seat: &mut Seat,
+        now: &dyn Fn() -> u64,
+        index: usize,
+        (i, lanes): (usize, usize),
+        park: impl FnOnce() -> Resume,
+    ) -> VortexResult<bool> {
+        let (program, cols, begin) = (&d.program, &self.cols, now());
+        let Projection {
+            rows: live,
+            spans,
+            pending,
+        } = self.strip(index).projection.get().unwrap();
+        let extent = &self.strip(index).decision.rows;
+        // Compare the rows a copy would write with those it could release.
+        // Count the whole selection before cutting host batches: each batch
+        // can share the same backing. Explicit positions
+        // can retain pages extending beyond the decision interval.
+        let discarded = (extent.end - extent.start).saturating_sub(live.len());
+        let detach = self.ranked || live.len() < discarded || program.query.rows.is_some();
+        let input = &program.query.input;
+        let frozen = self.strip(index).frozen(&program.query, i);
+        let out = frozen.output()?;
+        let rows = if spans.is_empty() {
+            live.clone()
+        } else {
+            live.intersect(&RowSet::from_range(spans[i].clone()))
+        };
+        let span = rows.bounds().unwrap();
+        let mut inputs = Vec::new();
+        let mut shared = smallvec::SmallVec::<[&Decoded; 2]>::new();
+        let batch = input.build(rows.len() as usize, |col| {
+            planning::select(&cols[col], &span, &rows, |held, page| {
+                if !matches!(out, Output::Aggregate { .. }) {
+                    inputs.extend_from_slice(held);
+                    shared.extend(page);
+                }
+            })
+        })?;
+        // Fund the result once. No prefix may be visible if we have
+        // to discard this attempt and repeat the piece.
+        let op = (self.g, Goal::Reduce(index, lanes));
+        let mut ctx = program.ctx.clone();
+        let mut saved = 0;
+        match out {
+            Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
+                let mut state = serial.lock();
+                state.accumulate_batch(requests, &batch, &mut ctx)?;
+                program.publish_extrema(&state);
+                saved = rows.len();
+            }
+            Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
+                // Reserve the batch when it first has rows. At the end a zero
+                // sequence then proves that even undrained seats are empty.
+                let (_, acc) = match &mut seat.0 {
+                    Some(state) => state,
+                    slot => slot.insert((
+                        d.sequence.fetch_add(1, Relaxed),
+                        AccumulatorSet::try_new(requests)?,
+                    )),
+                };
+                acc.accumulate_batch(requests, &batch, &mut ctx)?;
+                saved = rows.len();
+                program.publish_extrema(acc);
+            }
+            Output::Aggregate { keys, requests, .. } => {
+                let started = now();
+                let array = d
+                    .grouping
+                    .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
+                let elapsed = now().saturating_sub(started);
+                let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
+                    return Ok(false);
+                };
+                d.records.group(array.len(), elapsed);
+                saved = rows.len().saturating_sub(array.len() as u64);
+                d.enqueue(
+                    rows.len() as f64,
+                    Batch::new(self.base + span.start, RowSet::empty(), array),
+                    credit,
+                );
+            }
+            Output::Project(expr) => {
+                let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
+                let mut resume = Some(park);
+                let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
+                    // A live projection can have a different bound on every batch.
+                    // Keep only reusable expressions in the page and dictionary caches.
+                    if program.query.live() {
+                        return Evaluated::new(child, ctx);
+                    }
+                    for &page in &shared {
+                        let mut slot = page.lock();
+                        let source = slot.as_mut().unwrap();
+                        let fund = |array: &ArrayRef, held: &[Backing]| {
+                            resume.as_ref()?;
+                            d.output_credit(op, array, held, || resume.take().unwrap()())
+                        };
+                        if let Some(dictionary) = &source.dictionary
+                            && let Some(dict) = source.array.as_opt::<Dict>()
+                            && child
+                                .depth_first_traversal()
+                                .any(|a| a.array_eq(dict.values(), EqMode::Ptr))
+                        {
+                            let dictionary = dictionary.clone();
+                            drop(slot);
+                            return dictionary.projected.lock().project(
+                                child,
+                                ctx,
+                                &mut inputs,
+                                fund,
+                            );
+                        }
+                        // Run ends, list views and opaque encodings share only
+                        // within the page. A slice may strip a chunk wrapper.
+                        if !child.depth_first_traversal().any(|a| {
+                            source
+                                .array
+                                .depth_first_traversal()
+                                .any(|b| a.array_eq(&b, EqMode::Ptr))
+                        }) {
+                            continue;
+                        }
+                        return source.projected.get_or_insert_with(Box::default).project(
+                            child,
+                            ctx,
+                            &mut inputs,
+                            fund,
+                        );
+                    }
+                    Evaluated::new(child, ctx)
+                };
+                let mut batch = self.positioned(&rows, batch)?;
+                let array = if program.projects_positions
+                    || program.query.live() && crate::kernel::project::expr_contains_row_idx(expr)
+                {
+                    crate::kernel::project::execute_with(
+                        batch.apply(expr, ctx.allocator())?,
+                        &mut ctx,
+                        &mut values,
+                    )?
+                } else {
+                    crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)?
+                };
+                // A slice shares its prepared page with the other batches.
+                // Charging the whole backing to each slice would copy it repeatedly.
+                let array = if detach && spans.is_empty() {
+                    crate::decode::prepare::survivors(array, &mut ctx)?
+                } else {
+                    array
+                };
+                let Some(park) = resume else { return Ok(false) };
+                let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
+                    return Ok(false);
+                };
+                batch.array = array;
+                if d.ordered {
+                    pending.lock().push((batch, credit, rows.len() as f64));
+                } else {
+                    d.enqueue(rows.len() as f64, batch, credit);
+                }
+            }
+            // The last row before a limit may put out more than is left of it.
+            Output::Unnest(expansion) => {
+                if let Some(output) = expansion.project(self.positioned(&rows, batch)?, &mut ctx)? {
+                    let mut len = output.array.len();
+                    if d.prefix
+                        && self.base + self.strip(index).decision.rows.end == d.until.load(Acquire)
+                    {
+                        len = len.min(d.tail.load(Acquire) as usize);
+                    }
+                    let Some(credit) = d.output_credit(op, &output.array, &inputs, park) else {
+                        return Ok(false);
+                    };
+                    for start in (0..len).step_by(program.batch as usize) {
+                        let end = len.min(start.saturating_add(program.batch as usize));
+                        d.enqueue(
+                            rows.len() as f64 * (end - start) as f64 / len as f64,
+                            output.expanded_slice(start..end)?,
+                            credit.clone(),
+                        );
+                    }
+                    if len as u64 > program.batch {
+                        (d.notify)()
+                    }
+                }
+            }
+        }
+        seat.2.push((
+            (Goal::Groups, 0),
+            rows.len(),
+            saved,
+            rows.len(),
+            rows.len(),
+            now().saturating_sub(begin),
+        ));
+        d.records.handoff(now().saturating_sub(begin));
+        Ok(true)
+    }
+    pub(super) fn release_pages(&self, span: &Range<u64>, columns: Range<usize>) {
+        let cols = &self.cols;
+        for (col, column) in cols
+            .iter()
+            .enumerate()
+            .take(columns.end)
+            .skip(columns.start)
+        {
+            for j in covering(column, span) {
+                if self.retained[col][j].fetch_sub(1, AcqRel) == 1 {
+                    if let Some(value) = column.2[j].get() {
+                        value.lock().take();
+                    }
+                    self.inputs[col][j].lock().take();
+                }
+            }
+        }
+    }
+
+    // Release inputs after the last host batch.
+    pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) {
+        let Strip {
+            decision: strip,
+            projection,
+            ..
+        } = self.strip(i);
+        if d.program.query.live() {
+            *self.strip(i).reading.lock() = Vec::new();
+        }
+        let end = if self.ranked {
+            self.known.len()
+        } else {
+            self.cols.len()
+        };
+        self.release_pages(&strip.rows, 0..end);
+        strip.claim.get().unwrap().deliver();
+        // Expose the funded prefix before promoting another borrower.
+        if d.ordered_projection() {
+            self.publish(d, i);
+        }
+        if self.ranked {
+            d.retry();
+        } else {
+            let ahead = self.strip(i).ahead.lock().take();
+            d.retired(self.position(i));
+            // A stretch pruned without making a bet says nothing about a wider window.
+            if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
+                d.resize_window(ahead.is_some() && projection.get().is_none());
+            }
+        }
+        if self.requested(&strip.rows) {
+            d.open_spans.fetch_sub(1, Relaxed);
+        }
+        if d.prefix && !strip.decided().unwrap().is_empty() {
+            d.ranked_prefix.fetch_sub(1, Relaxed);
+        }
+        if !d.ordered_projection() {
+            if d.ordered && self.has_next(d, i) {
+                self.signal(d, push, i + 1, Goal::Groups)
+            }
+            self.delivered(d);
+        }
+    }
+
+    fn has_next(&self, d: &Scheduler, i: usize) -> bool {
+        i + 1 < self.through.load(Acquire)
+            || i + 1 == self.strips.len() && self.g + 1 < d.groups.len()
+    }
+
+    fn delivered(&self, d: &Scheduler) {
+        if self.remaining.fetch_sub(1, AcqRel) == 1 {
+            d.active[self.g].store(None);
+        }
+    }
+
+    // A completed strip owns only funded batches. Close a contiguous run
+    // in one turn, including strips with no survivors. Never expose a gap
+    // to a host which may have a bounded number of outstanding batches.
+    fn publish(&self, d: &Scheduler, i: usize) {
+        let mut ready = self.join(d, i, Goal::Groups);
+        while let Some((g, j)) = ready {
+            let file = d.active[g].load_full().unwrap();
+            if let Some(projection) = file.strip(j).projection.get() {
+                let mut outputs = std::mem::take(&mut *projection.pending.lock());
+                outputs.sort_unstable_by_key(|(b, ..)| b.start);
+                for (batch, credit, inputs) in outputs {
+                    d.enqueue(inputs, batch, credit);
+                }
+            }
+            file.delivered(d);
+            ready = if file.has_next(d, j) {
+                file.join(d, j + 1, Goal::Groups)
+            } else {
+                None
+            };
+        }
+    }
+}

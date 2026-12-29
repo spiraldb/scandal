@@ -1,94 +1,210 @@
-# Benchmark results
+# Reproduce a comparison
 
-Run commands from the repository root. Python 3.11 or newer with the standard library is enough to render, export, validate and publish recorded results. Only capture needs Rust.
-
-## Use the published numbers
+Run from the repository root on Linux with Python 3.11 or newer. The runner uses
+only the standard library. Build with the [repository prerequisites](../README.md#prerequisites),
+including Git, a C++20 compiler, libclang, CMake, Ninja and protoc.
 
 ```sh
-python3 benchmarks/bench.py render --check
-python3 benchmarks/bench.py export > /tmp/scandal-results.json
+python3 benchmarks/build.py
+python3 benchmarks/run.py --suite tpch --host datafusion --format parquet \
+  --data data/tpch --queries Q1,Q6,Q3 --reps 1 --workers 4 --cores 0-3 \
+  --output samples.jsonl --records comparison.json
+python3 benchmarks/bench.py validate --data comparison.json
+```
+
+Choose CPUs available to your process. Without `--cores` the runner inherits
+its affinity. The defaults are one worker, three repetitions and all queries.
+Use `--bin DIR` to point at a different directory of executables. The build
+script uses `target/release/examples` or `$CARGO_TARGET_DIR/release/examples`.
+
+## Readers
+
+The build uses the same release settings across workspaces, with LTO off
+and 16 codegen units unless overridden. By default Cargo fetches DuckDB.
+For a local DuckDB build, set `DUCKDB_VERSION=v2.0.0`, `DUCKDB_SOURCE_DIR`
+(the source tree) and `DUCKDB_LIB_DIR` (the directory containing `libduckdb.so`).
+
+The base build produces `compare` and `duckdb_native_suites`. For all readers run
+`python3 benchmarks/build.py upstream lance iceberg`. Each argument is optional.
+
+| Format | DataFusion baseline | DuckDB baseline |
+| --- | --- | --- |
+| Parquet | DataFusion Parquet | read_parquet |
+| Vortex | Vortex V1 and V2 | V1 and V2 via `upstream` |
+| Lance | `lance` builds Lance 15 with DataFusion 55 | DuckDB lance extension |
+| Iceberg over Parquet | `iceberg` builds Apache Iceberg Rust with DataFusion 54 | unavailable |
+
+ScanDAL uses DataFusion 56 or DuckDB 2.0.0. Install the signed Lance extension
+with `INSTALL lance` in the matching DuckDB CLI or set `LANCE_EXTENSION` to the
+full filename of the extension. DuckDB 2.0.0's Lance extension can truncate decimal averages to six places
+on TPC-H Q1. Treat a mismatch as a failed comparison and omit it from
+published results.
+
+The upstream build copies the pinned Vortex
+DuckDB sources from Cargo's checkout into `target/upstream` for header generation.
+The native DataFusion examples have their own lock files because their providers
+use different versions of DataFusion.
+
+## Input directories
+
+Use a separate root per suite. Each table has the same name in every shard.
+Keep the row order and schema identical across conversions. For instance,
+
+```text
+data/tpch/parquet/00/lineitem.parquet
+data/tpch/parquet/01/lineitem.parquet
+data/tpch/vortex/00/lineitem.vortex
+data/tpch/lance/lineitem.lance/
+data/tpcds/queries.jsonl
+data/tpcds/parquet/00/store_sales.parquet
+data/clickbench/parquet/hits_0.parquet
+data/clickbench/parquet/hits_1.parquet
+data/clickbench/lance/hits.lance/
+```
+
+The format subdirectory is optional. A Lance table is one dataset directory
+containing its fragments. Keep commas out of paths. For TPC-DS, export the
+99 queries with the data. TPC-H and ClickBench SQL live in [sql](sql).
+
+### Generate TPC-H and TPC-DS
+
+With the public DuckDB Python package installed, run this in a fresh directory.
+Set `suite` to `"tpcds"` for the second dataset. The example splits large tables
+into 16 contiguous parts and leaves tiny dimensions intact.
+
+```python
+from pathlib import Path
+import duckdb
+
+suite = "tpch"
+root = Path("data") / suite
+root.mkdir(parents=True)
+db = duckdb.connect(str(root / "source.db"))
+db.execute(f"INSTALL {suite}")
+db.execute(f"LOAD {suite}")
+db.execute("CALL dbgen(sf=10)" if suite == "tpch" else "CALL dsdgen(sf=10)")
+if suite == "tpcds":
+    db.execute(f"COPY (FROM tpcds_queries()) TO '{root}/queries.jsonl' (FORMAT JSON)")
+for (name,) in db.execute("SHOW TABLES").fetchall():
+    n = db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+    parts = 16 if n >= 16 * 122880 else 1
+    for i in range(parts):
+        folder = root / "parquet" / f"{i:02}"
+        folder.mkdir(parents=True, exist_ok=True)
+        lo, hi = n*i//parts, n*(i+1)//parts
+        db.execute(f"COPY (FROM {name} WHERE rowid >= {lo} AND rowid < {hi}) "
+                   f"TO '{folder}/{name}.parquet' (FORMAT PARQUET, COMPRESSION ZSTD)")
+```
+
+For ClickBench follow the Parquet download instructions in the
+[ClickBench DuckDB benchmark](https://github.com/ClickHouse/ClickBench/tree/main/duckdb).
+Use the full dataset. Keep the 100 parts as `hits_0.parquet` through
+`hits_99.parquet`. If starting with a single Parquet file, split it with
+DuckDB using the loop above with `parts = 100` and `file_row_number` from
+`read_parquet('hits.parquet', file_row_number=true)` in place of `rowid`.
+Exclude that extra column from the output.
+
+### Convert the same files
+
+For Vortex, keep the Parquet and Vortex files side by side under the same
+shard directory or move the converted files to the matching Vortex tree.
+For example, from the repository root run
+
+```sh
+for file in data/tpch/parquet/*/*.parquet; do
+  stem=${file%.parquet}
+  target/release/examples/duckdb_native_suites copy 4 0 "$stem"
+  dest=data/tpch/vortex/$(basename "$(dirname "$stem")")
+  mkdir -p "$dest"
+  mv "$stem.vortex" "$dest/"
+done
+```
+
+For Lance install `pylance` and `pyarrow`. Repeat for each table, using
+`hits_*.parquet` for ClickBench. Choose a writer compatible with Lance 2.2.
+
+```python
+from pathlib import Path
+import lance
+import pyarrow.dataset as ds
+
+root = Path("data/tpch")
+(root / "lance").mkdir(exist_ok=True)
+for part in (root / "parquet/00").glob("*.parquet"):
+    files = sorted((root / "parquet").glob(f"*/{part.name}"))
+    table = ds.dataset([str(f) for f in files], format="parquet")
+    lance.write_dataset(table.scanner().to_reader(), str(root / "lance" / f"{part.stem}.lance"),
+                        data_storage_version="2.2")
+```
+
+### Iceberg
+
+Use `--suite iceberg --host datafusion --format parquet --data data/iceberg`.
+The runner reads `tpch10-local.json`, or `tpch10-s3.json` with `--simulated`.
+Each maps table names to current metadata locations, for example
+`{"lineitem":{"meta":"s3://bench/tpch10/lineitem/metadata/current.metadata.json"}}`.
+Set `--dataset` to change the prefix. Names beginning with `hits` use ClickBench SQL.
+
+Create local tables with `pyiceberg[sql-sqlite,pyarrow]` and the Parquet inputs above.
+
+```python
+from pathlib import Path
+import json
+import pyarrow.parquet as pq
+from pyiceberg.catalog.sql import SqlCatalog
+
+root = Path("data/iceberg").resolve()
+root.mkdir(parents=True)
+catalog = SqlCatalog("local", uri=f"sqlite:///{root}/catalog.db",
+                     warehouse=(root / "local").as_uri())
+catalog.create_namespace("tpch10")
+locations = {}
+for part in Path("data/tpch/parquet/00").glob("*.parquet"):
+    name = part.stem
+    for i, file in enumerate(sorted(part.parents[1].glob(f"*/{part.name}"))):
+        rows = pq.read_table(file)
+        if i == 0:
+            table = catalog.create_table(f"tpch10.{name}", rows.schema,
+                properties={"format-version": "2", "write.target-file-size-bytes": str(128 << 20)})
+        table.append(rows)
+    locations[name] = {"meta": table.metadata_location}
+(root / "tpch10-local.json").write_text(json.dumps(locations))
+```
+
+For simulated S3 create a separate catalog with a fresh SQLite database,
+warehouse `s3://bench` and a local S3-compatible service such as MinIO. Set
+PyIceberg's `s3.endpoint`, `s3.access-key-id` and `s3.secret-access-key` to that
+service's settings. Create bucket `bench`, repeat the writes and save locations
+as `tpch10-s3.json`. Mirror the bucket into `data/iceberg/bench` with
+`mc mirror local/bench data/iceberg/bench` using your configured alias.
+The metadata and manifests must retain their S3 URIs. The runner serves
+the mirror on loopback with 30 ms latency and 100 MiB/s per request.
+The service is only needed for preparation.
+
+## Resume and publish
+
+Repeat the same command with the same output to resume. Keep inputs and
+binaries unchanged. Use a new log after rebuilding or correcting an answer.
+An interrupted final line is discarded. Failed processes are logged and
+retried on resume. Mismatches stop publication and remain visible on resume.
+
+`--records FILE` writes a standalone results document, replacing FILE.
+It also works on a completed log without rerunning queries. Vortex prints
+both comparisons and exports V2 because the site accepts one baseline per
+query. Copy verified records into [results.json](results.json) and fill in
+run details. Publish only SF10 TPC suites and the full 100M ClickBench set,
+with several files per large table. The runner trusts the input scale.
+
+Each record names `suite`, `host`, `format`, `query`, `baseline_wall_ms`,
+`scandal_wall_ms`, `baseline_cpu_ms`, `scandal_cpu_ms` and `runs`. Optional
+fields are `baseline`, `group` and `note`. Simulated S3 records carry both
+the `iceberg-object-store` suite and an explicit simulation note.
+
+```sh
+python3 benchmarks/bench.py validate
 python3 benchmarks/bench.py render
-```
-
-The [benchmark index](../docs/benchmarks.html) shows results by workload and filters by integration.
-Each study names its controls and links to the measurements. Keep pushdown enabled in the main
-comparison. A paired run without pushdown helps identify where to optimize. Report both
-when that control is available.
-
-The [scan study guide](scan-study.md) covers projection, first and repeat queries, aggregate
-pushdown, simulated I/O limits, position deletes, Lance, Iceberg and the full ClickBench run.
-For the six standard suites, [published.json](published.json) selects the runs.
-[Archive](archive.json) locates the historical samples. New captures live under
-`docs/measurements/<name>/<suite>/` after publication. Keep the raw files and manifests.
-The [research archive](../docs/benchmark-archive.html) keeps its original controls.
-
-`render` generates the study pages, recomputes [the report](../docs/results.md) and [website data](../docs/results.js) and replaces the marked sections in the [README](../README.md), [benchmark notes](../docs/BENCHMARKS.md) and [taxi example](../docs/docs.html). Open [the interactive page](../docs/benchmarks.html) directly in a browser. The generated script works over file URLs. CI runs the offline tests and checks for stale output without timing queries.
-
-The [pinned physical-core study](../docs/measurements/xeon-20261219-cores/README.md) is separate from the six publication suites. `render` validates its sample CSV and generates [core-data.js](../docs/core-data.js) for the interactive chart. Running the `scaling` suite refreshes only the configured-worker comparison.
-
-`export` writes the six selected suites as JSON on stdout. For example, a template can read `sql.data.summary["TPC-H SF1"]["df-pq"].ratio`. Each record includes the selected run name, source, label and measurements. SQL timings are milliseconds. Each query has four medians in order of native Parquet, Scandal Parquet, upstream Vortex v1 and Scandal Vortex. The Markdown summary uses the geometric mean of the per-query Scandal / baseline time ratios. Below 1 favors Scandal.
-
-The original SQL data covers 124 paired comparisons on a Xeon. Taxi, scaling and storage came from separate M5 runs. The historical probes and merge figures are rounded summaries with links to their original reports. The old storage simulation used 50 ms. Current binaries use 30 ms. Compare like-for-like runs.
-
-## Preview a change
-
-Run `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs` and open
-[the local index](http://127.0.0.1:8000/benchmarks.html).
-
-For pull requests that change `docs/`, the [preview workflow](../.github/workflows/docs-preview.yml)
-packages the committed site as a GitHub Actions artifact for 30 days. Sign in to GitHub,
-download it from the workflow run, extract the ZIP and open `benchmarks.html`.
-For same-repository PRs a bot updates a single download link and removes its comment
-when the PR closes. GitHub Pages continues to publish `docs/` from `develop`.
-
-## Capture
-
-The [local Iceberg comparison](iceberg.md) runs Scandal, DataFusion’s native Iceberg provider and DuckDB on the same v3 snapshot. It has separate Python dependencies and produces a standalone CSV.
-
-Use a checkout with Ohm installed and the usual build prerequisites for the hosts you select. The runner checks for Ohm, builds the locked workspaces with `cargo +ohm -Zohm-defaults=no`, and finds executables from Cargo’s JSON output. It uses the optimized `samply` profile with 16 codegen units, debug info and incremental compilation disabled. On systems with a low file limit, raise the shell’s soft limit before building.
-
-```sh
-python3 benchmarks/bench.py run publication --dry-run
-python3 benchmarks/bench.py run smoke
-python3 benchmarks/bench.py run sql --name before --queries Q6,CB-Q2 --workers 8
-# Repeat after changing the implementation, on the same machine.
-python3 benchmarks/bench.py run sql --name after --queries Q6,CB-Q2 --workers 8
-python3 benchmarks/bench.py compare --base before --candidate after
-```
-
-| Suite | Workload |
-| --- | --- |
-| `smoke` | One DataFusion Q6 warm iteration. Creates the SF1 and synthetic ClickBench inputs for subsequent DuckDB runs. |
-| `sql` | All 22 TPC-H SF1 and nine ClickBench 10M queries for both hosts. Filters accept `--host df`, `--host duck` and `--queries Q6,CB-Q2`. |
-| `taxi` | Dense, selective and LIMIT scans on local and live public S3 data in both hosts. Requires `--mirror`. |
-| `scaling` | ClickBench Q2 and separate SUM and AVG controls at 1, 4, 8 and 18 workers. The published chart shows Q2. |
-| `storage` | Simulated DataFusion Q6, CB-Q2 and CB-Q24. I/O counters come from the median-time execution. |
-| `probes` | Random lookups with and without the cache on simulated storage. |
-| `merge` | Keep all rows with 65,536 and 8,192 keys per page, locally and on simulated storage. |
-| `publication` | The six full suites in sequence. Requires the taxi setup. Capture and publication are separate commands. |
-
-The default is five iterations per reader, after warmup for SQL and including the discarded first round for taxi. Use odd counts for storage and merge. SQL and storage default to eight workers. For a controlled run, set CPU affinity outside the runner, use an idle machine, and give the machine and storage a clear public label.
-
-For taxi or the complete run, preinstall DuckDB’s matching `httpfs` extension. Place the public November 2023 [taxi.parquet](https://vortex-public-benchmark-fixtures.s3.us-east-1.amazonaws.com/random-access/v1/random_access/taxi/taxi.parquet) and [taxi.vortex](https://vortex-public-benchmark-fixtures.s3.us-east-1.amazonaws.com/random-access/v1/taxi/taxi.vortex) in the same directory. The runner also reads the public objects over the network. The remote DuckDB Vortex comparison has no upstream baseline.
-
-```sh
-python3 benchmarks/bench.py run publication --mirror ./target/bench-data/taxi \
-  --name reference-1 --label "Xeon development server, local NVMe"
-```
-
-Captures go to `target/benchmarks/<name>/`. Names default to UTC timestamps. Each suite has harness output, diagnostic logs, a derived `summary.json` and a `manifest.json` with the commands, Git revision, dirty flag, compiler, CPU affinity where available and SHA-256 hashes of binaries, samples and local SQL or taxi inputs. A complete capture has a top-level `run.json`. A failed capture leaves its logs for inspection. Use a fresh name for a retry.
-
-`compare` prints CSV for compatible SQL runs. Positive changes mean longer elapsed time. It checks the workload, worker count, rounds, platform, CPU affinity, compiler, profile and input hashes. Keep hardware, system load and cache conditions comparable yourself.
-
-## Publish a reviewed capture
-
-```sh
-python3 benchmarks/bench.py publish reference-1
 python3 benchmarks/bench.py render --check
 python3 -m unittest discover -s benchmarks
-git status --short
 ```
 
-Review the manifest and samples before publishing. Prefer a clean checkout for an attributable revision. Publication requires at least three rounds, a complete suite and matching sample hashes. SQL needs all queries and both hosts. A single-suite capture replaces only that selection. Each new name gets a fresh archive with the manifest and measured files. Local summaries and diagnostic files stay under `target/`.
-
-Commit the new archive, selection and generated changes together. To restore an earlier selection, change its entry in [published.json](published.json) and run `render`. Publication only updates local files.
+See [Benchmarking](../docs/BENCHMARKING.md) for timing boundaries and interpretation.

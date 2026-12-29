@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "iceberg-benchmark"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "iceberg_native"
+path = "main.rs"
+
+[dependencies]
+rustix = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+datafusion = "54"
+iceberg = "0.11"
+iceberg-datafusion = "0.11"
+iceberg-storage-opendal = { version = "0.11", default-features = false, features = ["opendal-fs", "opendal-s3"] }

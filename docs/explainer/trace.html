@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Observability and explainability · The Scandal Explainer</title>
+<title>Observability and explainability · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,18 +16,18 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-6">Part VI — Understanding performance</a> · Chapter 21</p>
     <h1>Observability and explainability</h1>
-    <p class="lede">To understand why a scan read a particular range of bytes, we can follow the physical transfer back to the ranges the format requested, the selection that required them and the decision that produced that selection.</p>
+    <p class="lede">Before timing a scan, count what it actually did: how many files opened, how many zones each kind of evidence rejected, how many reads were pulled, how many bytes were bridged or abandoned, and how many rows reached a decoder.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="timeline">The scan timeline</h2>
-    <p>The first three timelines use the <a href="why.html#why"><code>orders</code> table</a> split across two files. File H contains 96 purchases by customer 50, all shipped to the UK, with the highest scores. File P contains eight rows with mixed destinations. The <a href="interface.html#bytes">byte map</a> gives the exact offsets in P. The metadata is resident and the service times are illustrative.</p>
+    <h2 id="timeline">Reading a scan timeline</h2>
+    <p>The first three timelines below illustrate the <a href="why.html#why"><code>orders</code> table</a> across files H (96 UK rows, customer 50, scores 196 down to 101) and P (eight mixed rows in the <a href="interface.html#bytes">packed byte layout</a>). Metadata is resident and service times are illustrative; the point is how each physical read traces back to a concrete decision.</p>
   </section>
   <figure class="fig" id="fig-timeline" data-fig="21.1" data-illustrative data-h="250" data-h-sm="250">
     <div class="fig-controls" role="group" aria-label="Trace choices">
       <div class="seg" role="radiogroup" aria-label="Query">
-        <button type="button" role="radio" aria-checked="true" data-value="revenue">Revenue</button>
+        <button type="button" role="radio" aria-checked="true" data-value="revenue">Price sum</button>
         <button type="button" role="radio" aria-checked="false" data-value="rank">Top 100</button>
         <button type="button" role="radio" aria-checked="false" data-value="join">NZ join</button>
         <button type="button" role="radio" aria-checked="false" data-value="wide">Wide file</button>
@@ -36,36 +36,42 @@
     <div class="fig-stage" role="group" aria-label="Select a trace event for details"></div>
     <div class="fig-readout" aria-live="polite"></div>
     <pre aria-live="polite" data-detail></pre>
-    <figcaption><span class="fig-num">Figure 21.1</span>Each bar links a read or computation to the event that made it necessary. A skipped region records the evidence that excluded it.</figcaption>
+    <figcaption><span class="fig-num">Figure 21.1</span>Each bar links a pulled read or CPU step to the decision that made it necessary. A skipped file or zone records which proof settled it.</figcaption>
   </figure>
   <section class="prose">
 
-    <h2 id="revenue">A filtered aggregate</h2>
-    <p>The <a href="why.html#revenue">revenue query</a> requests a sum over US shipments of more than ten units. The plan records a separate decision for each region.</p>
-    <pre><code>EXPLAIN  SUM(price * quantity)
-  H   country = UK                prune
-  A   max(quantity) = 8           prune
-  B   US, min 15, nulls 0         fold 18,750
-  C   test country and quantity   keep 5
-  D   intersect masks             empty</code></pre>
-    <p>The first read supplies the 17 bytes of filter inputs. The worker saves the value 20 from <code>quantity</code> at position 5 and releases that buffer. The price leaf maps position 5 to [64, 72), so the host can reuse the input capacity for an eight-byte read. The worker multiplies 500 by 20 and merges 10,000 with 18,750 to return <strong>28,750</strong>.</p>
-    <p>The run transfers 25 bytes in two submissions. Its peak input reservation is only 17 bytes because the two buffers have disjoint lifetimes. The sum state and scratch space have separate charges.</p>
+    <h2 id="revenue">A filtered sum</h2>
+    <p>Consider <code>SELECT SUM(price) FROM orders WHERE country = 'US' AND quantity &gt; 10</code>:</p>
+    <pre><code>  H   manifest: country = UK        reject (never opened)
+  A   zone: max(quantity) = 8       reject
+  B   US, min 15, nulls 0           accept both → fold stored SUM(price) = 800
+  C   straddling                    test [0, 17) → keep row 5 → read price [64, 72) = 500
+  D   row 6 UK, row 7 NULL          test [0, 17) → empty</code></pre>
+    <p>The first pulled read fetches 17 bytes of filter inputs <code>[0, 17)</code>. Block C selects row 5, releasing the 17-byte input buffer before pulling the eight-byte price read <code>[64, 72)</code>. Adding 500 to B’s folded 800 gives <strong>1,300</strong> in 25 physical bytes across two reads, with a peak read charge of 17 bytes.</p>
 
-    <h2 id="rank">A Top-K gather</h2>
-    <p>One slightly surprising omission from the trace is H’s score column. We’re ranking by score, but we already know that H is sorted by descending score and that its lowest score beats P’s highest. The query only asks us to return customer IDs and descriptions, so we can deliver all 96 rows with one read covering the IDs [0, 384) and descriptions [384, 3456).</p>
-    <p>In parallel, P’s score range [120, 152) supplies eight integers. The four highest scores belong to positions [6, 5, 3, 7]. The format identifies four ranges for the IDs and descriptions. Two <a href="io.html#orders">merged reads</a> fetch 144 useful bytes plus 36 bytes of gaps, bringing total transfer to 3,456 + 32 + 180 = <strong>3,668 bytes</strong>.</p>
-    <p>At 5 ms the worker releases P’s 32 bytes of scores and reserves 180 for the gathers. H still holds 3,456, so input peaks at 3,636 bytes. A consumer that accepts H’s rows immediately releases that reservation while the worker waits for both gathers to restore P’s rank order.</p>
+    <h2 id="rank">A Top-N gather</h2>
+    <p>In <code>ORDER BY score DESC LIMIT 100</code>, file H’s scores are never read: its manifest bounds prove all 96 rows belong at the top in order, so H pulls one read for its customer IDs and descriptions <code>[0, 3456)</code> right away. Meanwhile P reads 32 bytes of scores <code>[120, 152)</code>, identifies winners <code>[6, 5, 3, 7]</code>, and pulls two coalesced payload reads totaling 180 bytes (144 useful + 36 bridged gap). Total transfer: <strong>3,668 bytes</strong>.</p>
 
     <h2 id="join">Reuse of join keys</h2>
-    <p>Scandal reads the 32-byte customer vector [88, 120) and keeps it for projection. The complete key set {10, 40} selects positions [0, 2, 5, 6]. These rows require [0, 88), [120, 152), [160, 192), [224, 256) and [320, 384). Including the key read, the scan transfers <strong>280 bytes</strong>. The counters cover the <code>orders</code> side of the join.</p>
-    <p>A grant for 128 bytes of input fits the retained 32 and the 88-byte prefix together. The worker releases the prefix after compacting the selected values into separately charged output. The next 96 bytes plus the retained 32 fill the input grant. The final 64 bytes fit once the worker releases those 96. The engine probes the hash table, attaches customer columns and emits four joined rows. Repeated customer 10 survives three times.</p>
+    <p>In the New Zealand customer join, ScanDAL reads P’s 32-byte customer vector <code>[88, 120)</code> and keeps it for projection. Once the host publishes the closed join set <code>{10, 40}</code>, file H (customer 50) drops before any read is pulled for it, while P’s surviving positions <code>[0, 2, 5, 6]</code> fetch the remaining columns in <strong>280 bytes</strong> total. The host probes its hash table to attach customer columns and emits four rows (customer 10 appears three times).</p>
 
-    <h2 id="explain">Physical bytes and estimated savings</h2>
-    <p>In the wide-file trace, filtering leaves 1,284 rows. The Parquet reader maps their descriptions to six page ranges. The scheduler combines those ranges into read 1842, transferring 84 KiB of gaps to save five requests. The read record links the physical span back to the six ranges and to the filter completion that made them necessary.</p>
-    <p>The same reader reports <code>MAX(quantity) = 8</code> for row group 17, so the test for more than ten units excludes it. We attribute an estimated 4.2 MiB of avoided reads to that decision, based on the projected ranges. Adding this number to the transfer counter is tempting but unsound. Another proof might have ruled out the same rows, or a nearby read might have fetched some of those bytes anyway.</p>
+    <h2 id="explain">What <code>Scan::stats()</code> actually reports</h2>
+    <p>Every live or finished scan exposes a structured <code>Stats</code> snapshot (also surfaced in DuckDB’s <code>EXPLAIN ANALYZE</code> counters). Hot-path counters accumulate thread-locally and flush to cache-line-aligned per-seat atomics (<code>WorkerTotals</code>) on return from <code>step</code>, so observability adds negligible contention:</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Group</th><th>Fields on <code>Stats</code></th><th>What they isolate</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Group">Catalog &amp; rows</td><td data-th="Fields on Stats"><code>files</code>, <code>files_opened</code>, <code>files_excluded</code>, <code>rows_considered</code>, <code>rows_delivered</code></td><td data-th="What they isolate">How much of a multi-file table was skipped before opening vs. delivered.</td></tr>
+          <tr><td data-th="Group">Physical I/O</td><td data-th="Fields on Stats"><code>reads</code>, <code>bytes_read</code>, <code>bytes_bridged</code>, <code>bytes_overlapping</code>, <code>needs_withdrawn</code>, <code>bytes_abandoned</code>, <code>store_hits</code>, <code>read_ns</code></td><td data-th="What they isolate">Actual requests issued, gap bytes bridged by coalescing, needs cancelled before pull, late completions after teardown, and cross-scan store hits.</td></tr>
+          <tr><td data-th="Group">Evidence &amp; filtering</td><td data-th="Fields on Stats"><code>zones_stats</code>, <code>zones_index</code>, <code>zones_bloom</code>, <code>zones_dict</code>, <code>zones_join</code>, <code>zones_top</code>, <code>values_tested</code>, <code>map_ns</code>, <code>filter_order</code>, <code>late_rejections</code></td><td data-th="What they isolate">Which proof mechanism rejected each zone first, the learned conjunct order on stretch 0, and rows dropped by late dynamic advice.</td></tr>
+          <tr><td data-th="Group">Decode &amp; resources</td><td data-th="Fields on Stats"><code>bytes_decoded</code>, <code>pages_decoded</code>, <code>decode_ns</code>, <code>peak_bytes</code>, <code>debt_bytes</code>, <code>link_bytes_per_s</code>, <code>link_latency_ns</code>, <code>queued_bytes</code>, <code>bytes_in_flight</code>, <code>ready</code></td><td data-th="What they isolate">Decode work, shared bank peak &amp; head borrowing debt, live fitted link speed/latency, and live queue depth.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Enabling the optional <code>counters</code> Cargo feature adds per-column breakdowns (<code>column_work</code>: pages, selected rows, array bytes, slices, filters, concatenations and decode nanoseconds) and <code>aggregate_work</code>.</p>
 
-    <h3 id="critical">The critical path</h3>
-    <p>The trace records when a selection mask becomes ready, when a slot opens, when the host submits the read and when a worker processes the completion. Queue delay and storage time are different intervals. A long read entirely hidden behind another required branch can have no effect on final delivery. A short delay on the last dependent gather can move the result by its full duration.</p>
+    <h3 id="critical">Why we count physical work instead of guessing savings</h3>
+    <p>In the wide-file trace, read 1842 merges six description page ranges with 84 KiB of gaps, while row group 17 is skipped because <code>max(quantity) = 8</code>. Notice that <code>Stats</code> records exact <code>bytes_read</code>, <code>bytes_bridged</code> and <code>zones_stats</code> rather than adding an invented “bytes saved” counter to the byte total—because two different proofs (say a zone map and a dynamic join filter) can both exclude the same group, and a neighboring coalesced read might have fetched those bytes anyway. Counting real work keeps the accounting honest.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

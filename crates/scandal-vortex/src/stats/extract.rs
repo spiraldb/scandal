@@ -1,5 +1,6 @@
 //! Resolve raw mergeable states separately from pruning bounds.
 
+use scandal::condition::{InclusiveUpper, Zone};
 use std::num::NonZeroUsize;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
@@ -13,10 +14,6 @@ use vortex_array::stats::{Precision, Stat};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_layout::layouts::file_stats::AggregateStats;
-use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED};
-
-use scandal::compile::ZoneStats;
-use scandal::plan::AggRequest;
 
 pub(crate) fn canon_opt(
     col: Option<&ArrayRef>,
@@ -31,29 +28,7 @@ pub(crate) fn canon_opt(
     }
 }
 
-/// Resolve mergeable state before any pruning projection. In particular,
-/// BoundedMax must retain both the bound and the unknown bit.
-pub(super) fn resolve_zone_partial<'a>(
-    st: &'a StructArray,
-    aggregate_fns: &[AggregateFnRef],
-    req: &AggRequest,
-) -> Option<&'a ArrayRef> {
-    let legacy = Stat::from_aggregate_fn(req.func());
-    // Legacy truncated extrema require the per-zone precision checks in
-    // VortexZoneTable even when the scalar type matches.
-    let truncated = match legacy {
-        Some(Stat::Min) => st.unmasked_field_by_name_opt(MIN_IS_TRUNCATED),
-        Some(Stat::Max) => st.unmasked_field_by_name_opt(MAX_IS_TRUNCATED),
-        _ => None,
-    };
-    if truncated.is_some() {
-        return None;
-    }
-    exact_column(st, aggregate_fns, req.func())
-}
-
-/// Approximate extrema belong exclusively to VortexZoneTable, which also
-/// handles the unknown flag and truncation metadata.
+/// Only an exact match on the aggregate options supplies a stored extreme.
 pub(super) fn exact_column<'a>(
     st: &'a StructArray,
     aggregate_fns: &[AggregateFnRef],
@@ -144,12 +119,11 @@ pub(crate) fn resolve_exact_stat_col(
 pub(super) fn zone_stats_from_aggregate_stats(
     agg_st: &AggregateStats,
     col_dtype: &DType,
-) -> Option<ZoneStats> {
+) -> Option<Zone> {
     let min_fn = Stat::Min.aggregate_fn()?;
     let max_fn = Stat::Max.aggregate_fn()?;
     let min = agg_st.get(&min_fn);
     let max = agg_st.get(&max_fn);
-    let exact = matches!(min, Precision::Exact(_)) && matches!(max, Precision::Exact(_));
     let value = |p| match p {
         Precision::Exact(s) | Precision::Inexact(s) => Some(s),
         Precision::Absent => None,
@@ -164,14 +138,19 @@ pub(super) fn zone_stats_from_aggregate_stats(
             .aggregate_fn()
             .and_then(|f| agg_st.get(&f).as_exact().and_then(|s| scalar_as_u64(&s)))
     };
-    Some(ZoneStats::from_raw_bounds(
-        value(min),
-        value(max),
-        null_count,
+    Some(Zone {
+        min_exact: matches!(min, Precision::Exact(_)),
+        max_exact: matches!(max, Precision::Exact(_)),
+        min: value(min),
+        upper: value(max).map(InclusiveUpper),
+        null_count: if col_dtype.is_nullable() {
+            null_count
+        } else {
+            Some(0)
+        },
         nan_count,
-        exact,
-        col_dtype,
-    ))
+        ..Zone::default()
+    })
 }
 
 pub(crate) fn align_stat_dtype(arr: ArrayRef, stat_dtype: &DType) -> VortexResult<ArrayRef> {

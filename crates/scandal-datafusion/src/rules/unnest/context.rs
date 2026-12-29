@@ -5,17 +5,16 @@ use std::sync::Arc;
 use arrow_schema::Schema;
 use datafusion::common::Result as DFResult;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{DynamicFilterTracking, PhysicalExprRef, split_conjunction};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
-use scandal::plan::{FieldOrdinal, UnnestNullHandling};
+use scandal::plan::UnnestNullHandling;
 use vortex_expr::{Expression, get_item, root, transform::replace};
 
+use super::UnnestInput;
 use super::expr::{classify_virtual_expr_refs, substitute_columns};
 use crate::convert::ExpressionConverter;
-use crate::exec::ScandalExec;
 use crate::expr::{PushedPredicate, is_infallible, remap_physical_expr_to_table};
 
 pub(super) struct PreUnnestContext {
@@ -24,31 +23,15 @@ pub(super) struct PreUnnestContext {
     pub dynamic_parent_filters: Vec<PhysicalExprRef>,
 }
 
-fn collect_table_field_ordinals(
-    expr: &PhysicalExprRef,
-    table_schema: &Schema,
-) -> Vec<FieldOrdinal> {
-    let mut cols: Vec<FieldOrdinal> = collect_columns(expr)
-        .into_iter()
-        .filter_map(|c| {
-            let idx = c.index();
-            (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
-        })
-        .collect();
-    cols.sort_unstable();
-    cols.dedup();
-    cols
-}
-
 pub(super) fn extract_pre_unnest_context(
-    scandal: &ScandalExec,
+    scandal: &UnnestInput<'_>,
     converter: &ExpressionConverter,
     inner_proj: Option<&ProjectionExec>,
     inner_filter: Option<&FilterExec>,
 ) -> DFResult<Option<PreUnnestContext>> {
-    let table_schema = scandal.table_schema().as_ref();
-    let mut cur_to_table: Vec<PhysicalExprRef> = Vec::with_capacity(scandal.projection().len());
-    for &tbl_idx in scandal.projection() {
+    let table_schema = scandal.schema;
+    let mut cur_to_table: Vec<PhysicalExprRef> = Vec::with_capacity(scandal.projection.len());
+    for &tbl_idx in scandal.projection {
         let Some(field) = table_schema.fields().get(tbl_idx) else {
             return Ok(None);
         };
@@ -69,11 +52,11 @@ pub(super) fn extract_pre_unnest_context(
         cur_to_table = next;
     }
 
-    let mut parent_predicates = scandal.pushed_predicates().to_vec();
+    let mut parent_predicates = scandal.predicates.to_vec();
     let mut dynamic_parent_filters = Vec::new();
-    for dyn_expr in scandal.dynamic_filters() {
+    for dyn_expr in scandal.dynamic {
         let Some(remapped) =
-            remap_physical_expr_to_table(dyn_expr, scandal.projection(), table_schema)
+            remap_physical_expr_to_table(dyn_expr, scandal.projection, table_schema)
         else {
             return Ok(None);
         };
@@ -96,10 +79,7 @@ pub(super) fn extract_pre_unnest_context(
             let Some(conv) = converter.try_convert(c, table_schema)? else {
                 return Ok(None);
             };
-            parent_predicates.push(PushedPredicate::new(
-                conv,
-                collect_table_field_ordinals(c, table_schema),
-            ));
+            parent_predicates.push(PushedPredicate::new(conv));
         }
         if let Some(proj_indices) = iflt.projection() {
             let mut projected = Vec::with_capacity(proj_indices.len());
@@ -149,10 +129,7 @@ pub(super) fn partition_outer_filter_conjuncts(
         if !uses_elem {
             if let Some(vx_parent) = converter.try_convert(c, table_schema)? {
                 if is_infallible(&vx_parent) {
-                    parent_predicates.push(PushedPredicate::new(
-                        vx_parent,
-                        collect_table_field_ordinals(c, table_schema),
-                    ));
+                    parent_predicates.push(PushedPredicate::new(vx_parent));
                 } else {
                     post_filter_exprs.push(vx_parent);
                 }

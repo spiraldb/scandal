@@ -12,4 +12,4 @@ using LogicalOperatorPtr = unique_ptr<LogicalOperator>;
 // or a direct projection over it.
 LogicalOperatorPtr TryPushdownAggregateFunctions(ClientContext &context,
                                                  Optimizer &optimizer,
-                                                 LogicalOperatorPtr plan);
+                                                 LogicalOperatorPtr plan, bool before_split = false);

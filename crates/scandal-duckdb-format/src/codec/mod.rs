@@ -8,35 +8,49 @@ pub mod validity;
 
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::kernel::RowSet;
 
 use self::primitive::PrimitiveDecoder;
-use self::string::{SegmentDictCache, StringDecoder};
+use self::string::StringDecoder;
 use self::validity::ValidityDecoder;
 use crate::catalog::{DuckDbColumnDef, DuckDbColumnSegments, DuckDbSegmentDesc};
 use crate::types::DuckDbType;
 
 /// Zero-copy checksum-verified map of physical DuckDB data block payloads (`block_id -> 262,136B ByteBuffer`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BlockPayloadMap {
+    allocator: BufferAllocatorRef,
     blocks: FxHashMap<i64, ByteBuffer>,
 }
 
+#[cfg(test)]
+impl Default for BlockPayloadMap {
+    fn default() -> Self {
+        Self::new(BufferAllocatorRef::statically_allocated())
+    }
+}
+
 impl BlockPayloadMap {
-    /// Creates an empty `BlockPayloadMap` with `capacity`.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub(crate) fn new(allocator: BufferAllocatorRef) -> Self {
         Self {
-            blocks: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
+            allocator,
+            blocks: FxHashMap::default(),
         }
     }
 
     /// Inserts a zero-copy checksum-verified block payload (`header_size` already stripped).
     pub fn insert(&mut self, block_id: i64, payload: ByteBuffer) {
         self.blocks.insert(block_id, payload);
+    }
+
+    /// Adds the blocks of `other`, sharing their bytes.
+    pub fn extend(&mut self, other: &Self) {
+        let blocks = other.blocks.iter();
+        self.blocks
+            .extend(blocks.map(|(&id, block)| (id, block.clone())));
     }
 
     /// Returns `true` iff `block_id` is already present.
@@ -51,7 +65,7 @@ impl BlockPayloadMap {
         self.blocks
             .get(&block_id)
             .map(ByteBuffer::as_slice)
-            .ok_or_else(|| vortex_err!("Missing DuckDB data block {block_id} in ReadBuffers"))
+            .ok_or_else(|| vortex_err!("Missing DuckDB data block {block_id} in the payload map"))
     }
 
     /// Borrows the bounded byte slice for `seg` (`payload[offset..offset + byte_size]` or `payload[offset..]`).
@@ -82,7 +96,7 @@ impl BlockPayloadMap {
     pub fn segment_buffer(&self, seg: &DuckDbSegmentDesc) -> VortexResult<ByteBuffer> {
         let payload = self.blocks.get(&seg.block.block_id).ok_or_else(|| {
             vortex_err!(
-                "Missing DuckDB data block {} in ReadBuffers",
+                "Missing DuckDB data block {} in the payload map",
                 seg.block.block_id
             )
         })?;
@@ -119,18 +133,6 @@ impl DuckDbColumnDecoder {
         blocks: &BlockPayloadMap,
         rows: &RowSet,
     ) -> VortexResult<ArrayRef> {
-        Self::decode_column_with_dict_cache(col, segments, blocks, rows, None)
-    }
-
-    /// Decodes row-group-local `rows` for `col`, reusing decoded `Dictionary`/`DictFsst` value
-    /// arrays from `dict_cache` when provided.
-    pub(crate) fn decode_column_with_dict_cache(
-        col: &DuckDbColumnDef,
-        segments: &DuckDbColumnSegments,
-        blocks: &BlockPayloadMap,
-        rows: &RowSet,
-        dict_cache: Option<&SegmentDictCache>,
-    ) -> VortexResult<ArrayRef> {
         let validity = ValidityDecoder::decode_column_validity(
             &segments.validity,
             &segments.data,
@@ -140,14 +142,7 @@ impl DuckDbColumnDecoder {
         )?;
         match col.duckdb_type {
             DuckDbType::Varchar | DuckDbType::Blob | DuckDbType::Uuid | DuckDbType::UHugeInt => {
-                StringDecoder::decode_varbin_column_cached(
-                    col,
-                    &segments.data,
-                    blocks,
-                    rows,
-                    &validity,
-                    dict_cache,
-                )
+                StringDecoder::decode_varbin_column(col, &segments.data, blocks, rows, &validity)
             }
             _ => {
                 PrimitiveDecoder::decode_fixed_column(col, &segments.data, blocks, rows, &validity)

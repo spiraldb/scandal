@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Run a scan in DataFusion or DuckDB, reproduce the benchmarks, and implement a format or host.">
-<title>Documentation · Scandal</title>
+<meta name="description" content="Query Parquet, Vortex, Lance, Delta Lake, Iceberg, DuckDB, and Arrow IPC files with ScanDAL in DataFusion, DuckDB, or Python Polars, check format and host limits, or add a custom format or host.">
+<title>Documentation · ScanDAL</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -14,80 +14,272 @@
 <body data-site="docs">
 <a class="skip-link" href="#main">Skip to content</a>
 <div id="sp-topbar"></div>
-<noscript><nav><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
+<noscript><nav aria-label="Main"><a href="index.html">Overview</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="docs.html">Documentation</a> · <a href="explainer/index.html">The Book</a></nav></noscript>
 <div class="layout">
 <main id="main">
 <h1>Documentation</h1>
-<p>Scandal is an experimental Rust scan engine. The quickest way to try it is to run the taxi example from the <a href="https://github.com/spiraldb/scandal">repository</a>. It runs the same SQL through several readers and checks that the answers agree.</p>
+<p>ScanDAL lives in <code>crates/scandal</code> and <code>crates/scandal-core</code>, with format readers and host adapters alongside them in <code>crates/</code> and <code>python/scandal</code>. This page covers prerequisites, running queries in DataFusion, DuckDB, and Python Polars, format and host support with current limits, extending ScanDAL with a new format or host, and running the test suites.</p>
 
-<h2 id="start">Run a first scan</h2>
-<p>From the repository root, run the DataFusion example with the public November 2023 New York taxi files. The command uses the Ohm toolchain and reads two public S3 objects. You can also substitute a local directory containing <a href="https://vortex-public-benchmark-fixtures.s3.us-east-1.amazonaws.com/random-access/v1/random_access/taxi/taxi.parquet">taxi.parquet</a> and <a href="https://vortex-public-benchmark-fixtures.s3.us-east-1.amazonaws.com/random-access/v1/taxi/taxi.vortex">taxi.vortex</a> for <code>s3</code>.</p>
-<pre><code>cargo +ohm run --locked --profile samply -p scandal-bench \
-  --features taxi-s3 --example taxi_df -- 5 s3 selective</code></pre>
-<p>The three arguments set the number of rounds, storage location and workload. Each CSV row reports one reader’s setup time, time to first output, total time in microseconds and the two results.</p>
-<!-- benchmarks:start -->
-<table>
-  <thead><tr><th>Workload</th><th>Qualifying trips</th><th>Tip sum (cents)</th></tr></thead>
-  <tbody>
-    <tr><th scope="row"><code>dense</code></th><td>3,339,715</td><td>1,208,332,780</td></tr>
-    <tr><th scope="row"><code>selective</code></th><td>414,513</td><td>447,249,131</td></tr>
-    <tr><th scope="row"><code>limit</code></th><td>1,024</td><td>204,800</td></tr>
-  </tbody>
-</table>
-<div class="links"><a href="benchmark-storage.html#storage-taxi">Compare the timings →</a><a href="measurements/xeon-badb4406-s3/taxi/taxi-s3-df-selective.csv" download>Download example CSV ↓</a></div>
-<!-- benchmarks:end -->
+<h2 id="prerequisites">Prerequisites</h2>
+<ul>
+  <li><strong>Rust 1.95+</strong> (Edition 2024; <code>rust-toolchain.toml</code> pins <code>1.100.0</code>).</li>
+  <li><strong><code>protoc</code></strong> (<code>protobuf-compiler</code> on Debian/Ubuntu), required to build the Lance crates.</li>
+  <li><strong>DuckDB CLI</strong> (<code>DUCKDB_BIN</code> or <code>duckdb</code> on <code>PATH</code>) for <code>.duckdb</code> format tests.</li>
+  <li><strong>C++20 compiler, <code>cmake</code>, and <code>ninja</code></strong> for the standalone <code>crates/scandal-duckdb</code> extension (downloads prebuilt DuckDB v2.0.0 by default).</li>
+</ul>
 
-<h2 id="datafusion">DataFusion</h2>
-<p>To read a local file in a DataFusion 56 application, add the workspace’s <code>scandal-datafusion</code> crate and register its SQL table functions. They open footers during planning and require a multithreaded Tokio runtime. This example assumes <code>taxi.parquet</code> is in your working directory.</p>
-<pre><code>use datafusion::prelude::SessionContext;
-use scandal_datafusion::register_scandal_table_functions;
+<h2 id="datafusion">Query files in DataFusion</h2>
+<p>Register ScanDAL’s optimizer rules, SQL table functions, and external table factories on a multi-thread Tokio runtime. ScanDAL only reads; <code>CREATE EXTERNAL TABLE</code> registers existing files under a name:</p>
+<pre><code>use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::SessionContext;
+use scandal::format::Formats;
+use scandal_datafusion::{register_rules, register_table_functions};
+use scandal_parquet::Parquet;
 
 #[tokio::main]
 async fn main() -&gt; datafusion::common::Result&lt;()&gt; {
-    let ctx = SessionContext::new();
-    register_scandal_table_functions(&amp;ctx);
-    ctx.sql("SELECT COUNT(*) FROM scandal_parquet('taxi.parquet')")
-        .await?
-        .show()
-        .await
+    let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
+    let ctx = SessionContext::new_with_state(state);
+    register_table_functions(&amp;ctx, Formats::new().file(Parquet))?;
+
+    ctx.sql(
+        "CREATE EXTERNAL TABLE lineitem STORED AS SCANDAL_PARQUET LOCATION 'data/lineitem.parquet'",
+    )
+    .await?;
+    let df = ctx
+        .sql("SELECT COUNT(*) FROM lineitem WHERE l_quantity &lt; 24")
+        .await?;
+    df.show().await?;
+    Ok(())
 }</code></pre>
-<p>Use <code>scandal_vortex('taxi.vortex')</code> for Vortex. A directory or glob selects matching files. For a remote URL, register the object store with the session first.</p>
-<p>The table functions use default settings. For repeated queries, register a <code>ScandalTableProvider</code> once. To opt into Scandal’s optimizer rules, import <code>SessionStateBuilderExt</code> and call <code>with_scandal_optimizer_rules()</code> before building the session state. The <a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-bench/examples/taxi_df.rs">taxi example</a> shows both steps.</p>
+<p>The other default DataFusion SQL functions and <code>SCANDAL_*</code> external table formats follow the same pattern (directories, globs, and registered <code>object_store</code> URLs work directly):</p>
+<pre><code>CREATE EXTERNAL TABLE events STORED AS SCANDAL_PARQUET
+  PARTITIONED BY (year INT)
+  LOCATION 'data/events/'
+  OPTIONS ('filename' 'path', 'position' 'pos');
 
-<h2 id="duckdb">DuckDB</h2>
-<p>The DuckDB integration has its own Cargo workspace. Run its example against the same local files, replacing <code>./taxi</code> with the directory containing both formats.</p>
-<pre><code>cargo +ohm run --manifest-path crates/scandal-duckdb/Cargo.toml \
-  --profile samply --example taxi_duck -- 5 ./taxi selective</code></pre>
-<p>The example initializes the extension in an embedded DuckDB database, creates a view per reader and reuses connections across rounds. For public S3 reads, replace the directory with <code>s3</code>. DuckDB needs the <code>httpfs</code> extension installed in advance. The remote run omits the Vortex v1 baseline.</p>
-<div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/examples/taxi_duck.rs">DuckDB example ↗</a><a href="explainer/engine.html#drivers">How the adapters deliver batches →</a></div>
+SELECT * FROM scandal_vortex('data/hits.vortex') LIMIT 10;
+SELECT * FROM scandal_delta('data/delta_table', 'version', 42);
+SELECT * FROM scandal_lance('data/lance_dataset', 4);
+SELECT * FROM scandal_iceberg('data/iceberg_table');
+SELECT * FROM scandal_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;
+SELECT * FROM scandal_arrow('data/events.arrow') LIMIT 10;
+SELECT * FROM scandal_lance_file('data/fragment.lance') LIMIT 10;</code></pre>
+<p>For shuffled point lookups via <code>Gather</code> (<code>ScandalTable::take</code>) or paired query comparisons against DataFusion’s native readers:</p>
+<pre><code># Shuffled epoch reads over physical row positions
+cargo run -p scandal-datafusion --release --example epoch -- data/lineitem.parquet 6001215
 
-<h2 id="reproduce">Reproduce the benchmarks</h2>
-<p>For projection, pushdown, request limits, deletes, Lance, Iceberg and the 43 ClickBench queries,
-follow the <a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/scan-study.md">scan study guide</a>.
-The runner below exports the six standard suites and rebuilds all study pages.</p>
-<p>From the repository root, use Python 3.11 or newer to check or export the published numbers offline. These commands read the archived measurements.</p>
-<pre><code>python3 benchmarks/bench.py render --check
-python3 benchmarks/bench.py export &gt; results.json</code></pre>
-<p>To measure your checkout, start with a single DataFusion query. The SQL suite builds both hosts and runs TPC-H and ClickBench. Results stay under <code>target/benchmarks/</code> until you explicitly publish a run.</p>
-<pre><code>python3 benchmarks/bench.py run smoke
-python3 benchmarks/bench.py run sql --name local-sql
-python3 benchmarks/bench.py run publication --dry-run</code></pre>
-<p>For taxi, put both files in <code>./taxi</code> and run <code>python3 benchmarks/bench.py run taxi --mirror ./taxi</code>. This suite also reads public S3. The storage, probe and merge suites simulate remote reads locally.</p>
-<div class="links"><a href="https://github.com/spiraldb/scandal/blob/develop/benchmarks/README.md">Runner and publishing guide ↗</a><a href="results.md">Selected measurements</a></div>
+# Compare DataFusion native reader vs ScanDAL on SQL queries
+cargo run -p scandal-datafusion --release --example compare -- \
+    crates/scandal-datafusion/examples/queries/tpch.sql \
+    lineitem=data/lineitem.parquet --partitions 8 --engines df,scandal</code></pre>
 
-<h2 id="extend">Extend Scandal</h2>
+<h2 id="duckdb">Query files in DuckDB</h2>
+<p>Open a DuckDB database and register ScanDAL’s functions through <code>scandal_duckdb::initialize</code> (or <code>DatabaseRef::register_formats</code>):</p>
+<pre><code>use scandal_duckdb::Database;
+
+fn main() -&gt; vortex_error::VortexResult&lt;()&gt; {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&amp;db)?;
+    let conn = db.connect()?;
+
+    conn.query(
+        "COPY (SELECT COUNT(*) FROM scandal_parquet('data/*.parquet')) TO '/dev/stdout' (FORMAT csv)",
+    )?;
+    Ok(())
+}</code></pre>
+<p>SQL examples across the default DuckDB functions, including late materialization by physical position via <code>scandal_take_*</code>:</p>
+<pre><code>SELECT COUNT(*) FROM scandal_parquet('data/*.parquet', hive_partitioning := true);
+SELECT * FROM scandal_vortex('data/hits.vortex', filename := true) LIMIT 10;
+SELECT * FROM scandal_delta('data/delta_table', version := 42);
+SELECT * FROM scandal_lance('data/lance_dataset', version := 4);
+SELECT * FROM scandal_iceberg('data/iceberg_table', ref := 'main');
+SELECT * FROM scandal_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;
+SELECT * FROM scandal_arrow('data/events.arrow') LIMIT 10;
+SELECT * FROM scandal_lance_file('data/fragment.lance') LIMIT 10;
+
+-- Late materialization by physical position (inner equality joins on `pos` also use Gather)
+CREATE TABLE hits AS
+  SELECT pos FROM scandal_parquet('data/lineitem.parquet', position := 'pos')
+  WHERE l_orderkey = 1;
+SELECT * FROM scandal_take_parquet(
+  'data/lineitem.parquet',
+  (SELECT pos FROM hits),
+  position := 'pos'
+);</code></pre>
+<p>Run a paired DuckDB comparison with multi-file TPC-H data.</p>
+<pre><code>python3 benchmarks/build.py
+python3 benchmarks/run.py --suite tpch --host duckdb --format parquet \
+    --data data/tpch --workers 8 --queries Q6 --output duckdb.jsonl</code></pre>
+
+<h2 id="polars">Query files in Python Polars</h2>
+<p>Build <code>python/scandal</code> with <code>maturin develop --release</code> in an environment with Polars 2.2 installed. Each function returns a <code>pl.LazyFrame</code> subclass. Ordinary <code>collect()</code> pushes projection, typed filters, prefix limits, and sliced sorts (Top-N); <code>scandal.collect</code>, <code>scandal.StreamingEngine</code>, and <code>scandal.InMemoryEngine</code> push aggregates, computed projections, slices, <code>explode</code>, semi-join bounds, and literal <code>gather</code>:</p>
+<pre><code>import polars as pl
+import scandal
+
+orders = scandal.scan_parquet("data/orders/*.parquet")
+top = (
+    orders.filter(pl.col("o_orderstatus") == "F")
+    .sort("o_totalprice", "o_orderkey", descending=[True, False])
+    .head(100)
+    .collect(engine="streaming")
+)
+
+with pl.Config(engine_affinity=scandal.StreamingEngine()):
+    totals = (
+        orders.filter(pl.col("o_orderstatus") == "F")
+        .group_by("o_custkey")
+        .agg(pl.col("o_totalprice").sum())
+        .collect()
+    )</code></pre>
+<p>Available functions are <code>scan_parquet</code>, <code>scan_vortex</code>, <code>scan_arrow</code>, <code>scan_lance_file</code>, <code>scan_lance</code>, <code>scan_delta</code>, <code>scan_iceberg</code>, and <code>scan_duckdb</code>.</p>
+
+<h2 id="formats">Supported formats</h2>
+<p>Hosts take an explicit <code>Formats</code> registry (<code>scandal_formats::defaults()</code> bundles Arrow IPC, DuckDB, Lance, Parquet, and Vortex files plus Delta Lake, Iceberg, and Lance tables). Embedding programs can add custom readers with <code>Formats::file</code> or <code>Formats::table</code>.</p>
+<div class="scroll">
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">Format</th>
+        <th scope="col">Crate</th>
+        <th scope="col">Supported today</th>
+        <th scope="col">Current limits</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <th scope="row">Parquet</th>
+        <td><code>scandal-parquet</code></td>
+        <td>V1/V2 pages; typed page-by-page decoding for <code>PLAIN</code>, <code>RLE_DICTIONARY</code>, and <code>PLAIN_DICTIONARY</code> (including direct typed output and deferred dictionary expansion) plus whole-chunk Arrow fallback for <code>DELTA_*</code>, <code>BYTE_STREAM_SPLIT</code>, and other flat encodings; uncompressed, Snappy, Zstd, LZ4/LZ4_RAW, Gzip, Brotli; lazy footer parsing with exact min/max flags; Iceberg and Delta field IDs; row-group stats; Page Offset &amp; Column Index refinement; Bloom filters (<code>Membership</code>); <code>sorting_columns</code> (<code>Sorted</code>); shared <code>ColumnPlan::dict</code>; nested <code>Struct</code>, <code>List</code>, <code>LargeList</code>, <code>Map</code>, and <code>arrow.parquet.variant</code>; leaf projection.</td>
+        <td>Rejects encrypted footers, external <code>file_path</code> chunks, byte ranges over 4 GiB, and nested column promotion. No shredded Variant path pruning.</td>
+      </tr>
+      <tr>
+        <th scope="row">Vortex</th>
+        <td><code>scandal-vortex</code></td>
+        <td><code>Struct</code>, <code>Flat</code>, <code>Chunked</code>, <code>Zoned</code>, <code>Dict</code>, <code>List</code>, <code>vortex.listview</code>, <code>LegacyStats</code>, and <code>Indexed</code> layouts; 64-byte aligned reads; per-encoding cut classification (<code>Cuts::Anywhere</code> vs <code>Cuts::Whole</code>); file-level stats and partials (<code>IsSorted</code>, exact <code>Sum</code>) plus zoned maps; cross-scan <code>Store</code> caching.</td>
+        <td>Rejects unknown layouts, non-struct table roots, and structs stored directly in a <code>vortex.flat</code> layout.</td>
+      </tr>
+      <tr>
+        <th scope="row">Lance files</th>
+        <td><code>scandal-lance-file</code></td>
+        <td>V2.1 and V2.2 structural files; <code>MiniBlock</code> (chunk index refinement, <code>block_end</code>, per-page <code>ColumnPlan::dict</code>), <code>FullZip</code> (fixed &amp; variable-width per-row refinement), <code>Constant</code>, and flat <code>BlobLayout</code>; primitives, booleans, strings, binaries, <code>FixedSizeBinary</code>, <code>FixedSizeList</code> vectors, and nested <code>Struct</code>/<code>List</code>/<code>LargeList</code>/<code>FixedSizeList</code>/<code>Map</code> with subfield validity; <code>with_physical_columns</code>, <code>with_physical_fields</code>, tail byte retention, cross-scan metadata caching.</td>
+        <td>Rejects V1, V2.0 legacy pages, and V2.3 planar pages. <code>BlobLayout</code> supports flat binary columns only. No min/max zone maps outside <code>Constant</code> layouts.</td>
+      </tr>
+      <tr>
+        <th scope="row">Delta Lake</th>
+        <td><code>scandal-delta</code></td>
+        <td>Latest, version, or timestamp snapshots; classic, multipart, and v2 (UUID and sidecar) checkpoints; compacted JSON intervals; partition and file pruning; schema evolution (physical name and Parquet field ID mapping, added nullable columns, scalar promotions); inline Z85 and external deletion vectors; metadata-only <code>COUNT(*)</code>.</td>
+        <td>Requires the registered Parquet reader. Column mapping applies to top-level fields. Unmapped nested child schemas must match. Rejects unsupported reader features and unsupported type changes.</td>
+      </tr>
+      <tr>
+        <th scope="row">Lance tables</th>
+        <td><code>scandal-lance-table</code></td>
+        <td>Pinned V1/V2 manifests by latest or explicit version; lazy multi-file fragments mapped by field ID supporting any registered file format (including mixed formats in one table); flat and nested schemas (<code>Struct</code>, <code>List</code>, <code>LargeList</code>, <code>FixedSizeList</code>, <code>Map</code>) with subfield reads across sibling files; schema evolution (renames, added nullable fields, nullability changes); Roaring bitmap and Arrow IPC deletion files with exact delete-count evidence; file-local deletes hide positions across sibling files.</td>
+        <td>Rejects fragment overlays, external <code>base_id</code>, and missing required fields.</td>
+      </tr>
+      <tr>
+        <th scope="row">Iceberg</th>
+        <td><code>scandal-iceberg</code></td>
+        <td>v2 and v3 snapshots by current, snapshot ID, ref, or timestamp; data files in any registered format (looked up by manifest format name); manifest-list and file-level pruning for <code>identity</code>, <code>truncate</code>, <code>year</code>/<code>month</code>/<code>day</code>/<code>hour</code>, and <code>bucket</code> (Murmur3 <code>Membership</code>); field-ID and <code>schema.name-mapping.default</code> evolution, scalar defaults, exact numeric/decimal widening; position deletes through any registered file format and v3 Puffin deletion vectors with manifest counts for zero-I/O <code>COUNT(*)</code> over dense formats.</td>
+        <td>Rejects equality deletes and nested default constants. Files without embedded field IDs require <code>schema.name-mapping.default</code> unless schema history has unambiguous consecutive IDs. No row-lineage columns or bundled catalog client.</td>
+      </tr>
+      <tr>
+        <th scope="row">DuckDB files</th>
+        <td><code>scandal-duckdb-format</code></td>
+        <td>Flat tables (<code>table</code> or <code>schema.table</code>) in checkpointed <code>.duckdb</code> files; uncompressed (including overflow strings), RLE, bitpacking, dictionary, FSST, ALP, ALPRD, Roaring, DictFSST, and Zstd strings/blobs; separate validity plans, <code>ColumnPlan::dict</code>, catalog &amp; segment zone maps, row-group deletes, shared block deduplication.</td>
+        <td>Flat columns only (nested columns rejected). Refuses uncheckpointed <code>.duckdb.wal</code> files. No encrypted databases.</td>
+      </tr>
+      <tr>
+        <th scope="row">Arrow IPC</th>
+        <td><code>scandal-arrow</code></td>
+        <td>Little-endian IPC files; uncompressed, <code>LZ4_FRAME</code>, and <code>ZSTD</code> body buffers; separate validity plans and <code>null_count</code> evidence; <code>Struct</code>, <code>List</code>, <code>LargeList</code>, <code>ListView</code>, <code>LargeListView</code>, <code>FixedSizeList</code> (flat child), flat <code>Dictionary</code> (with delta dictionaries), and flat extension types.</td>
+        <td>Rejects big-endian IPC, <code>Map</code>, <code>RunEndEncoded</code>, <code>Union</code>, and nested extension types. No min/max statistics.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="hosts">Supported hosts</h2>
+<p>ScanDAL only reads. The three shipped host adapters drive the same core:</p>
+<ul>
+  <li><strong>Apache DataFusion 56</strong> (<code>scandal-datafusion</code>): <code>scandal_*</code> SQL table functions, <code>CREATE EXTERNAL TABLE ... STORED AS SCANDAL_*</code> (registering existing files under a name), and the Rust <code>ScandalTable</code> API, with local and <code>object_store</code> I/O, optimizer rules, and a task-pool <code>MemoryReservation</code>.</li>
+  <li><strong>DuckDB v2.0</strong> (<code>scandal-duckdb</code>): <code>scandal_*</code>, <code>scandal_revision_*</code>, and <code>scandal_take_*</code> table functions, DuckDB <code>FileSystem</code> and <code>AsyncPool</code> I/O, insertion-order delivery, optimizer rules, and automatic position-join lowering.</li>
+  <li><strong>Python Polars 2.2</strong> (<code>scandal-polars</code>, <code>python/scandal</code>): local <code>scan_*</code> LazyFrame sources with automatic Top-N plus opt-in pushdowns through <code>scandal.collect</code>, <code>StreamingEngine</code>, and <code>InMemoryEngine</code> over the Arrow C Data Interface.</li>
+</ul>
+<p>See the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/HOSTS.md">Host integration guide ↗</a> for the full pushdown reference, exact limits for every host, and the custom host guide.</p>
+
+<h2 id="extend">Add a format or a host</h2>
+
+<h3 id="add-format">Implementing a format</h3>
+<p>A file reader implements <code>FileFormat</code> with a pure synchronous <code>open(Span, &amp;VortexSession) -&gt; Cell&lt;Arc&lt;Plan&gt;&gt;</code> callback and registers it once:</p>
+<pre><code>let formats = scandal_formats::defaults().file(scandal_tablet::Tablet);
+scandal_datafusion::register_table_functions(&amp;ctx, formats.clone())?;
+db.register_formats(session, formats)?;</code></pre>
+<p>Start with <code>ColumnPlan::array</code> to decode whole buffers, then add optional hooks as the format allows: <code>Codec</code> + <code>Cuts::Anywhere</code> / <code>block_end</code>, <code>with_refine</code> for lazy page indexes, <code>ColumnPlan::dict</code> / <code>nullable</code> / <code>list</code>, <code>Evidence::Zones</code> / <code>Membership</code> / <code>Sorted</code> / <code>Index</code>, <code>Cell::keyed</code> for cross-scan <code>Store</code> reuse, and <code>Plan::with_field_ids</code> / <code>with_physical_columns</code> for table binding. Validate structure, refinements, and statistics with <code>scandal::audit</code>.</p>
+<p>See the complete walkthrough of the reference reader (<code>crates/scandal-tablet</code>) in the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/FORMATS.md">Format author guide ↗</a>.</p>
+
+<h3 id="add-host">Integrating a host</h3>
+<p>A host connects ScanDAL’s sans-I/O state machine to its own workers and storage layer in four steps:</p>
+<ol>
+  <li><strong>Load footers</strong> via <code>scandal::seam::Load</code> using the same pull-read loop (<code>Load::step</code>, <code>Load::next_read</code>) and optional shared <code>Memory</code> bank and <code>values::Store</code>.</li>
+  <li><strong>Bind a query</strong> into <code>scandal::scan::Query</code> (<code>rows</code>, <code>filter</code>, <code>emit</code>, <code>ordered</code>, <code>wanted</code>) and <code>Config</code> (workers, batch rows, concurrency cap, shared <code>Store</code>, clock, memory bank, wake callbacks).</li>
+  <li><strong>Drive execution</strong> with <code>Scan::open(plan, query, config)</code>: workers call <code>worker.step(now)</code> (handling <code>Output</code>, <code>Continue</code>, <code>Idle</code>, <code>Done</code>); storage tasks pull reads with <code>scan.next_read(now)</code> and finish each token via <code>read.complete_timed(sent, now, result)</code>.</li>
+  <li><strong>Push down operators</strong> via host optimizer rules that recognize aggregates, Top-N, <code>UNNEST</code>, dynamic join filters, and position joins and hand them to ScanDAL without duplicating scan pricing in the host.</li>
+</ol>
+<p>Reference hosts: <a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs">Tokio / DataFusion ↗</a> and <a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs">DuckDB pipeline + AsyncPool ↗</a>.</p>
+
+<h3 id="combine">Combining heterogeneous sources</h3>
+<p>Concatenate same-schema plans from different sources — such as an Iceberg snapshot, in-memory resident columns, and host-served byte buffers — into a single scan:</p>
+<pre><code>let plan = Plan::concat(dtype, vec![snapshot, resident, host_bytes])?;
+let scan = Scan::open(Arc::new(plan), query, config)?;</code></pre>
+
+<h2 id="testing">Run tests</h2>
+<pre><code># Core engine and format crates
+cargo test -p scandal-core
+cargo test -p scandal --all-features
+cargo test -p scandal-parquet -p scandal-vortex -p scandal-iceberg \
+    -p scandal-delta -p scandal-arrow -p scandal-lance-file -p scandal-lance-table \
+    -p scandal-duckdb-format -p scandal-tablet
+
+# DataFusion host integration
+cargo test -p scandal-datafusion --all-features
+
+# Loom concurrency models
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" \
+    cargo test -p scandal-core --features loom --lib loom_
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" \
+    cargo test -p scandal --features loom --lib loom_
+
+# DuckDB extension (separate Cargo workspace)
+cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
+
+# Benchmark pages generator &amp; stale-output check
+python3 benchmarks/bench.py render --check
+python3 -m unittest discover -s benchmarks</code></pre>
+
+<h2 id="references">Workspace &amp; design docs</h2>
 <dl class="topics">
-  <dt><a href="explainer/format.html#leaf">Implement a format</a></dt><dd>Start with a decoder. Add field access, statistics and lazy metadata as the format allows. Compare each optimization with the reference decoder.</dd>
-  <dt><a href="explainer/engine.html">Connect an engine</a></dt><dd>Translate expressions and ordering requirements. Use the scan agreement to decide which operators the host must keep.</dd>
-  <dt><a href="explainer/hosts.html#pull">Drive a scan</a></dt><dd>Poll for work, service reads through the host and return completions. Handle cancellation and late completions before releasing resources.</dd>
-  <dt><a href="explainer/trace.html">Trace a query</a></dt><dd>Follow a physical read back to the planner decision that requested it.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/FORMATS.md">Format author guide ↗</a></dt>
+  <dd>Walkthrough of <code>scandal-tablet</code>, required vs. optional hooks, <code>scandal::audit</code>, host registration, table column identities, and reader sizes.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/HOSTS.md">Host integration guide ↗</a></dt>
+  <dd>Minimal pull-read loop, bind-time loading, <code>Gather</code>, pushdowns, and DataFusion, DuckDB, and Polars host references.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/DESIGN.md">Engine design ↗</a></dt>
+  <dd>Plans, evidence lattice, cost model, pull-read driving loop, soft memory bank, physical positions, <code>Gather</code>, and host bindings.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/MAP.md">Codebase map ↗</a></dt>
+  <dd>Half-hour map of every core concept and its module path.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/TESTING.md">Testing guide ↗</a></dt>
+  <dd>Differential generators, simulator, Bolero fuzzing, contract suites, Loom concurrency models, and CI campaigns.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/BENCHMARKING.md">Benchmarking guide ↗</a></dt>
+  <dd>Paired A/B comparisons with <code>ab.py</code>, build profiles, measurement hygiene, benchmark arms, and site rendering.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/REQUIREMENTS.md">Design requirements ↗</a></dt>
+  <dd>The binding invariants every engine change and review is checked against.</dd>
+  <dt><a href="explainer/index.html">The Book</a></dt>
+  <dd>Illustrated chapters explaining columnar scan planning, pruning, late materialization, I/O scheduling, and sans-I/O execution.</dd>
 </dl>
-<div class="links"><a href="explainer/index.html#chapters">Browse the book →</a><a href="CAPABILITIES.md">Implementation coverage →</a></div>
 </main>
 <nav class="contents" aria-label="On this page"></nav>
 </div>
 <script src="explainer/shell.js"></script>
 <script src="site.js"></script>
-
 </body>
 </html>

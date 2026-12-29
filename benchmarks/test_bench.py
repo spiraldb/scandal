@@ -1,217 +1,507 @@
-"""Offline checks against recorded measurements and a disposable publication tree."""
-import io
-import json
-import shutil
+"""Tests for benchmark results validation, HTML/README rendering, links, and stale-output checks."""
+
+from __future__ import annotations
+
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from html.parser import HTMLParser
 from pathlib import Path
-from unittest.mock import patch
+from urllib.parse import urlsplit
 
-import measurements as m
-import publish
-import runner
-import v2
-from suites import jobs
+import pages
 
 
-class Measurements(unittest.TestCase):
-    def test_historical_results(self):
-        archive = json.loads(publish.ARCHIVE.read_text())
-        results = publish.selected({meta["suite"]: name for name, meta in archive.items()})
-        headline = publish.headline(results["sql"])
-        self.assertIn("| 0.910 | 0.997 | 1.084 | 1.004 |", headline)
-        self.assertIn("| 0.771 | 0.820 | 1.103 | 1.022 |", headline)
-        self.assertEqual(results["sql"]["data"]["summary"]["TPC-H SF1"]["df-vx"]["slower"], 16)
-        self.assertEqual(results["storage"]["data"]["CB-Q2"]["scandal"], [117.517, 0, 100, 3286191, 90])
-        self.assertIsNone(results["taxi"]["data"]["pairs"]["duck-vx"]["s3"][2][0])
-        self.assertEqual(results["scaling"]["data"]["duck-vx"][-1], [1.508459, 2.007958])
+class _Document(HTMLParser):
+    def __init__(self, text: str) -> None:
+        super().__init__()
+        self.links: list[str] = []
+        self.ids: set[str] = set()
+        self.tables_outside_scroll: int = 0
+        self._scroll_depth: int = 0
+        self._stack: list[tuple[str, bool]] = []
+        self.feed(text)
 
-    def test_pinned_cores_preserves_coverage_and_sums_query_medians(self):
-        source = m.DOCS / "measurements/xeon-20261217-cores/samples.csv"
-        panels = m.pinned_cores(source)
-        duck = panels["duck-vx"]
-        for panel in panels.values():
-            for query in panel.values():
-                self.assertEqual(set(query), {"cores", "scandal", "native"})
-                self.assertEqual(query["cores"], [1, 2, 4, 6, 8, 12, 16])
-        self.assertAlmostEqual(duck["Q12"]["scandal"][-1], 135.617789)
-        self.assertAlmostEqual(duck["SF10"]["scandal"][-1], 380.834946)
-        self.assertAlmostEqual(duck["CB-Q23"]["native"][1], 225.052392)
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        ident = attr_map.get("id")
+        if ident:
+            if ident in self.ids:
+                raise ValueError(f"duplicate id {ident!r}")
+            self.ids.add(ident)
+        if tag == "a" and attr_map.get("href"):
+            self.links.append(attr_map["href"])
+        classes = set((attr_map.get("class") or "").split())
+        is_scroll = bool(classes & {"study-scroll", "scroll", "tbl-scroll"})
+        if tag == "table" and self._scroll_depth == 0:
+            self.tables_outside_scroll += 1
+        if tag not in {"meta", "link", "br", "hr", "img", "input"}:
+            self._stack.append((tag, is_scroll))
+            if is_scroll:
+                self._scroll_depth += 1
 
-    def test_reject_incomplete_or_duplicate_pinned_sweep(self):
-        lines = (m.DOCS / "measurements/xeon-20261217-cores/samples.csv").read_text().splitlines()
+    def handle_endtag(self, tag: str) -> None:
+        while self._stack:
+            open_tag, was_scroll = self._stack.pop()
+            if was_scroll:
+                self._scroll_depth -= 1
+            if open_tag == tag:
+                break
+
+
+def _sample_payload(*, include_delta: bool = False, include_polars: bool = False) -> dict:
+    records = [
+        {
+            "suite": "tpch-sf10",
+            "host": "DataFusion",
+            "format": "Parquet",
+            "query": "Q6",
+            "baseline_wall_ms": 140.0,
+            "scandal_wall_ms": 70.0,
+            "baseline_cpu_ms": 900.0,
+            "scandal_cpu_ms": 450.0,
+            "runs": 5,
+        },
+        {
+            "suite": "tpch-sf10",
+            "host": "DataFusion",
+            "format": "Parquet",
+            "query": "Q18",
+            "baseline_wall_ms": 200.0,
+            "scandal_wall_ms": 250.0,
+            "baseline_cpu_ms": 1400.0,
+            "scandal_cpu_ms": 1600.0,
+            "runs": 5,
+            "note": "Join-heavy query with extra decode overhead",
+        },
+        {
+            "suite": "tpch-sf10",
+            "host": "DataFusion",
+            "format": "Parquet",
+            "query": "Q1",
+            "baseline_wall_ms": 300.0,
+            "scandal_wall_ms": 297.0,
+            "baseline_cpu_ms": 2100.0,
+            "scandal_cpu_ms": 2080.0,
+            "runs": 5,
+        },
+        {
+            "suite": "iceberg-object-store",
+            "host": "DataFusion",
+            "format": "Iceberg",
+            "query": "Q1",
+            "group": "TPC-H SF10",
+            "baseline_wall_ms": 400.0,
+            "scandal_wall_ms": 200.0,
+            "baseline_cpu_ms": 400.0,
+            "scandal_cpu_ms": 200.0,
+            "runs": 3,
+            "note": "Simulated S3, 30 ms latency and 100 MiB/s per request",
+        },
+        {
+            "suite": "iceberg-object-store",
+            "host": "DataFusion",
+            "format": "Iceberg",
+            "query": "Q1",
+            "group": "TPC-H SF10, partitioned by month",
+            "baseline_wall_ms": 1600.0,
+            "scandal_wall_ms": 100.0,
+            "baseline_cpu_ms": 800.0,
+            "scandal_cpu_ms": 200.0,
+            "runs": 3,
+            "note": "Simulated S3, 30 ms latency and 100 MiB/s per request",
+        },
+    ]
+    if include_delta:
+        records.extend(
+            [
+                {
+                    "suite": "delta-local",
+                    "host": "DataFusion",
+                    "format": "Delta",
+                    "query": "Q1",
+                    "group": "TPC-H SF10",
+                    "baseline_wall_ms": 500.0,
+                    "scandal_wall_ms": 250.0,
+                    "baseline_cpu_ms": 1200.0,
+                    "scandal_cpu_ms": 600.0,
+                    "runs": 3,
+                },
+                {
+                    "suite": "delta-local",
+                    "host": "DataFusion",
+                    "format": "Delta",
+                    "query": "Q1",
+                    "group": "ClickBench, 100M rows",
+                    "baseline_wall_ms": 900.0,
+                    "scandal_wall_ms": 300.0,
+                    "baseline_cpu_ms": 1800.0,
+                    "scandal_cpu_ms": 900.0,
+                    "runs": 3,
+                },
+                {
+                    "suite": "delta-object-store",
+                    "host": "DataFusion",
+                    "format": "Delta",
+                    "query": "Q1",
+                    "group": "TPC-H SF10",
+                    "baseline_wall_ms": 800.0,
+                    "scandal_wall_ms": 200.0,
+                    "baseline_cpu_ms": 1200.0,
+                    "scandal_cpu_ms": 600.0,
+                    "runs": 3,
+                },
+            ]
+        )
+    if include_polars:
+        records.extend(
+            [
+                {
+                    "suite": "tpch-sf10",
+                    "host": "Polars",
+                    "format": "Parquet",
+                    "query": "Q6",
+                    "group": "Streaming",
+                    "baseline_wall_ms": 80.0,
+                    "scandal_wall_ms": 100.0,
+                    "baseline_cpu_ms": 400.0,
+                    "scandal_cpu_ms": 420.0,
+                    "runs": 3,
+                },
+                {
+                    "suite": "tpch-sf10",
+                    "host": "Polars",
+                    "format": "Parquet",
+                    "query": "Q6",
+                    "group": "In-memory",
+                    "baseline_wall_ms": 150.0,
+                    "scandal_wall_ms": 100.0,
+                    "baseline_cpu_ms": 600.0,
+                    "scandal_cpu_ms": 420.0,
+                    "runs": 3,
+                },
+                {
+                    "suite": "tpch-object-store",
+                    "host": "Polars",
+                    "format": "Parquet",
+                    "query": "Q6",
+                    "group": "Streaming",
+                    "baseline_wall_ms": 600.0,
+                    "scandal_wall_ms": 300.0,
+                    "baseline_cpu_ms": 400.0,
+                    "scandal_cpu_ms": 380.0,
+                    "runs": 3,
+                },
+            ]
+        )
+    return {
+        "schema_version": 1,
+        "run": {
+            "date": "2027-01-15",
+            "revision": "abcdef123456",
+            "hardware": "Test Xeon, local NVMe",
+            "workers": 8,
+            "notes": ["Synthetic test data only.", "Simulated S3 note from run.notes."],
+        },
+        "not_applicable": [
+            {
+                "suite": "tpcds-sf10",
+                "host": "DuckDB",
+                "format": "Lance",
+                "reason": "Not measured in this run.",
+            }
+        ],
+        "records": records,
+    }
+
+
+def _seed_marked_files(out: Path) -> Path:
+    (out / "index.html").write_text(
+        f'<!doctype html><html><body><div class="scroll"><table><tbody>\n{pages.BENCH_START}\nold\n{pages.BENCH_END}\n</tbody></table></div></body></html>\n',
+        encoding="utf-8",
+    )
+    readme = out / "README.md"
+    readme.write_text(
+        f"### Benchmarks\n\n{pages.BENCH_START}\nold\n{pages.BENCH_END}\n",
+        encoding="utf-8",
+    )
+    return readme
+
+
+class SchemaValidation(unittest.TestCase):
+    def test_shipped_results_json_is_valid(self) -> None:
+        data = pages.load(pages.DEFAULT_DATA)
+        self.assertGreater(len(data.records), 0)
+        iceberg_groups = {r.group for r in data.records if r.suite == "iceberg-local"}
+        self.assertEqual(
+            iceberg_groups,
+            {"TPC-H SF10", "TPC-H SF10, partitioned by month", "ClickBench, 100M rows"},
+        )
+
+    def test_valid_payload_loads_grouped_delta_and_polars(self) -> None:
+        data = pages.validate(_sample_payload(include_delta=True, include_polars=True))
+        self.assertEqual(len(data.records), 11)
+        q6, q18, q1 = data.records[:3]
+        self.assertAlmostEqual(q6.wall_speedup, 2.0)
+        self.assertEqual(pages.classify(q6.wall_speedup), "win")
+        self.assertAlmostEqual(q18.wall_speedup, 0.8)
+        self.assertEqual(pages.classify(q18.wall_speedup), "loss")
+        self.assertEqual(pages.classify(q1.wall_speedup), "parity")
+        delta_rec = next(r for r in data.records if r.format == "Delta")
+        polars_rec = next(r for r in data.records if r.host == "Polars")
+        self.assertEqual(delta_rec.baseline, "delta-rs")
+        self.assertEqual(polars_rec.baseline, "Polars Parquet")
+
+    def test_rejects_bad_records(self) -> None:
+        base = _sample_payload()
+        cases = [
+            ("wrong schema", {**base, "schema_version": 2}, "schema_version"),
+            (
+                "duplicate query in same group",
+                {**base, "records": [base["records"][3], base["records"][3]]},
+                "duplicate record",
+            ),
+            (
+                "colliding group anchor slug",
+                {
+                    **base,
+                    "records": [
+                        base["records"][3],
+                        {**base["records"][3], "group": "TPC-H  SF10"},
+                    ],
+                },
+                "anchor slug collides",
+            ),
+            (
+                "non-positive wall",
+                {**base, "records": [{**base["records"][0], "scandal_wall_ms": 0}]},
+                "finite and > 0",
+            ),
+            (
+                "boolean runs",
+                {**base, "records": [{**base["records"][0], "runs": True}]},
+                "positive integer",
+            ),
+            (
+                "unknown suite",
+                {**base, "records": [{**base["records"][0], "suite": "tpch-sf1"}]},
+                "unknown",
+            ),
+            (
+                "invalid host for iceberg",
+                {**base, "records": [{**base["records"][3], "host": "DuckDB"}]},
+                "not valid",
+            ),
+            (
+                "invalid format for polars on tpch",
+                {**base, "records": [{**base["records"][0], "host": "Polars", "format": "Vortex"}]},
+                "not valid",
+            ),
+            (
+                "polars not valid on clickbench",
+                {**base, "records": [{**base["records"][0], "suite": "clickbench", "host": "Polars"}]},
+                "not valid",
+            ),
+            (
+                "datafusion not valid on tpch-object-store",
+                {**base, "records": [{**base["records"][0], "suite": "tpch-object-store"}]},
+                "not valid",
+            ),
+            (
+                "invalid host for delta",
+                {
+                    **base,
+                    "records": [
+                        {
+                            **base["records"][3],
+                            "suite": "delta-local",
+                            "host": "DuckDB",
+                            "format": "Delta",
+                        }
+                    ],
+                },
+                "not valid",
+            ),
+            (
+                "unexpected field",
+                {**base, "records": [{**base["records"][0], "wall_ms": 10}]},
+                "unexpected fields",
+            ),
+            (
+                "conflicts with not_applicable",
+                {
+                    **base,
+                    "records": [
+                        {
+                            "suite": "tpcds-sf10",
+                            "host": "DuckDB",
+                            "format": "Lance",
+                            "query": "Q1",
+                            "baseline_wall_ms": 10,
+                            "scandal_wall_ms": 10,
+                            "baseline_cpu_ms": 10,
+                            "scandal_cpu_ms": 10,
+                            "runs": 3,
+                        }
+                    ],
+                },
+                "conflicts with not_applicable",
+            ),
+        ]
+        for name, payload, pattern in cases:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, pattern):
+                pages.validate(payload)
+
+
+class RenderingAndStaleCheck(unittest.TestCase):
+    def _assert_internal_links(self, rendered: dict[Path, str]) -> None:
+        html_docs = {
+            path.name: _Document(text)
+            for path, text in rendered.items()
+            if path.suffix == ".html"
+        }
+        for name, doc in html_docs.items():
+            self.assertEqual(doc.tables_outside_scroll, 0, f"{name} has table outside scroll container")
+            for href in doc.links:
+                parsed = urlsplit(href)
+                if parsed.scheme:
+                    continue
+                target_name = parsed.path or name
+                if target_name in html_docs:
+                    if parsed.fragment:
+                        self.assertIn(parsed.fragment, html_docs[target_name].ids, (name, href))
+
+    def test_render_without_delta_and_polars_keeps_groups_separate_and_shows_pending(self) -> None:
+        data = pages.validate(_sample_payload(include_delta=False, include_polars=False))
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "samples.csv"
-            for rows, reason in [(lines[:-1], "missing"), (lines + [lines[1]], "duplicate"),
-                                 (lines + [lines[1].replace(",native,", ",extra,")], "unexpected")]:
-                path.write_text("\n".join(rows))
-                with self.assertRaisesRegex(ValueError, reason):
-                    m.pinned_cores(path)
+            out = Path(tmp)
+            readme = _seed_marked_files(out)
+            rendered = pages.render(out, data, readme=readme)
+            pages.update(rendered, check=False)
 
-    def test_incomplete_duplicate_and_stale_sql(self):
-        lines = (m.DOCS / "qualification/tokio-turns/warm.csv").read_text().splitlines()
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "warm.csv"
-            for sample, reason in [
-                (lines[:-1], "SQL pairs mismatch"),
-                (lines + [lines[1]], "duplicate pair"),
-                ([lines[0], lines[1].replace("133.053", "888.000", 1)], "stale median"),
-            ]:
-                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
-                    path.write_text("\n".join(sample))
-                    m.xeon(path, 5)
+            index_html = (out / "benchmarks.html").read_text(encoding="utf-8")
+            tpch_html = (out / "benchmark-tpch.html").read_text(encoding="utf-8")
+            ice_html = (out / "benchmark-iceberg.html").read_text(encoding="utf-8")
+            delta_html = (out / "benchmark-delta.html").read_text(encoding="utf-8")
+            tpcds_html = (out / "benchmark-tpcds.html").read_text(encoding="utf-8")
+            site_index = (out / "index.html").read_text(encoding="utf-8")
+            readme_md = readme.read_text(encoding="utf-8")
 
-    def test_current_duckdb_requires_four_readers_and_consistent_settings(self):
-        log = """=== DuckDB v2.0 TPC-H SF=1 (1q) (threads=8, iters=3, med ms) ===
-Q6 duckdb-pq samples_ms=[1,2,3]
-Q6 scandal-pq samples_ms=[5,2,3]
-Q6 vortex-v1 samples_ms=[2,3,4]
-Q6 scandal-vx samples_ms=[3,4,5]
-"""
-        def parse(text):
-            return m.scaling_report.duck_medians(io.StringIO(text), 3, 8, current=True)
-        self.assertEqual(parse(log)["Q6"]["scandal-pq"], 3)
-        for invalid in (log.replace("threads=8", "threads=4"), log.replace("scandal-pq", "scandal-pq+opt"),
-                        log.replace("[5,2,3]", "[5,2]"), log.replace("[5,2,3]", "[NaN,2,3]")):
-            with self.subTest(log=invalid), self.assertRaises(ValueError):
-                parse(invalid)
+            # Pending banner is gone when records exist; methodology comes from run.notes.
+            self.assertNotIn("Measurements pending", index_html)
+            self.assertIn("Simulated S3 note from run.notes.", index_html)
 
-    def test_partial_sql_is_only_for_local_comparisons(self):
-        with self.assertRaisesRegex(ValueError, "publication query list"):
-            m.read("sql", None, dict(rounds=3, queries=["Q6"], hosts=["df"]), publishing=True)
+            # Losses are surfaced explicitly alongside wins.
+            self.assertIn('class="is-loss">1</span>', index_html)
+            self.assertIn("Q18", index_html)
+            self.assertIn("0.80×", index_html)
+            self.assertIn("is-loss", tpch_html)
+            self.assertIn("Join-heavy query with extra decode overhead", tpch_html)
 
+            # Iceberg groups stay separate: 2.00x and 16.00x appear, never their 5.66x cross-table geomean.
+            self.assertIn("2.00×", index_html)
+            self.assertIn("16.00×", index_html)
+            self.assertNotIn("5.66×", index_html)
+            self.assertNotIn("5.66×", ice_html)
+            self.assertIn('data-bound="1"', ice_html)
+            self.assertIn('data-bound="4"', ice_html)
 
-class Runner(unittest.TestCase):
-    def test_dry_run_expands_all_jobs_without_building(self):
-        cmd = [sys.executable, str(publish.HERE / "bench.py"), "run", "publication", "--dry-run"]
-        lines = subprocess.check_output(cmd, text=True).splitlines()
-        expected = {"sql": 2, "scaling": 8, "taxi": 12, "storage": 1, "merge": 2, "probes": 1}
-        outputs = {(line.split()[0], line.split()[-1]) for line in lines}
-        self.assertEqual(len(lines), len(outputs))
-        self.assertEqual({k: sum(s == k for s, _ in outputs) for k in expected}, expected)
-        self.assertTrue(any("taxi_duck 5 s3 selective" in line for line in lines))
+            # Pending Delta and Polars, and unmeasured combinations.
+            self.assertIn("Pending measurement against <strong>delta-rs</strong>", delta_html)
+            self.assertIn("Pending measurement against <strong>Polars Parquet</strong>", tpch_html)
+            self.assertIn("Not measured in this run.", tpcds_html)
+            self.assertIn("| DataFusion Delta | pending | pending |", readme_md)
+            self.assertIn("| Polars Parquet | pending | pending | not measured | not measured |", readme_md)
+            self.assertIn("| TPC-H SF10 | pending | 2.00× |", readme_md)
+            self.assertIn("| TPC-H SF10, partitioned by month | pending | 16.00× |", readme_md)
+            self.assertIn("benchmark-delta.html", site_index)
+            self.assertIn(">pending<", site_index)
 
-    def test_compare_rejects_changed_inputs(self):
-        meta = dict(workers=8, queries=["Q6"], hosts=["df"], rounds=3, platform="Linux",
-                    cpus=[1, 2], profile="samply", inputs={"fixture": "original"})
-        other = dict(meta, inputs={"fixture": "different"})
-        with patch.object(runner, "load_run", side_effect=[(meta, {}), (other, {})]):
-            with self.assertRaisesRegex(ValueError, "incomparable inputs"):
-                runner.compare("old", "new")
+            # Stale check catches drift in pages, index.html, and README.md.
+            pages.update(rendered, check=True)
+            for target in (out / "benchmark-tpch.html", out / "index.html", readme):
+                original = target.read_text(encoding="utf-8")
+                target.write_text("stale", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "stale files"):
+                    pages.update(rendered, check=True)
+                target.write_text(original, encoding="utf-8")
 
+            self._assert_internal_links(rendered)
 
-class Publication(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        docs = root / "docs"
-        docs.mkdir()
-        (docs / "measurements").mkdir()
-        (docs / "qualification").symlink_to(m.DOCS / "qualification")
-        for name in ("xeon-20261219-7215627b", "m5-storage", "xeon-20261217-cores", "xeon-20261219-cores", "xeon-20261219-v2"):
-            (docs / "measurements" / name).symlink_to(m.DOCS / "measurements" / name)
-        for file in ("README.md", "docs/BENCHMARKS.md", "docs/docs.html"):
-            shutil.copyfile(m.ROOT / file, root / file)
-        self.index = root / "published.json"
-        archive = json.loads(publish.ARCHIVE.read_text())
-        self.original = {meta["suite"]: name for name, meta in archive.items()}
-        self.index.write_text(publish.encode(self.original))
-        self.destination = docs / "measurements/test"
-        run = root / "runs/test"
-        self.source = run / "taxi"
-        self.source.mkdir(parents=True)
-        (run / "run.json").write_text('["taxi"]')
-        meta = dict(version=1, suite="taxi", rounds=5, label="Replayed samples", commands=[], files={}, binaries={})
-        for job in jobs("taxi", meta, "<mirror>"):
-            original = job.filename.replace("local-", "").replace("s3-", "remote-")
-            sample = self.source / job.filename
-            shutil.copyfile(m.DOCS / "qualification/v1" / original, sample)
-            meta["files"][job.filename] = publish.sha256(sample)
-            meta["commands"].append([job.binary, *job.args])
-            meta["binaries"][job.binary] = "0" * 64
-        (self.source / "manifest.json").write_text(publish.encode(meta))
-        self.enterContext(patch.multiple(publish, ROOT=root, DOCS=docs, RUNS=root / "runs", INDEX=self.index))
-        self.enterContext(redirect_stdout(io.StringIO()))
-
-    def test_publish_changes_only_selected_suite_and_renders_from_samples(self):
-        (self.source / "summary.json").write_text("ignored")
-        publish.publish("test")
-        selected = json.loads(self.index.read_text())
-        self.assertEqual(selected, dict(self.original, taxi="test"))
-        self.assertFalse((self.destination / "taxi/summary.json").exists())
-        files = publish.outputs(selected)
-        publish.update(files, check=True)
-        self.assertIn('measurements/test/taxi/taxi-s3-df-selective.csv', files[publish.DOCS / "docs.html"])
-        website = files[publish.DOCS / "results.js"].split("window.scanResults = ", 1)[1].rstrip(";\n")
-        records = json.loads(website)
-        self.assertEqual(records["taxi"]["source"], "measurements/test/taxi/manifest.json")
-        for record in records.values():
-            self.assertTrue({"name", "revision", "recorded_in"}.isdisjoint(record))
-        with self.assertRaisesRegex(ValueError, "already published"):
-            publish.publish("test")
-        page = publish.DOCS / "results.md"
-        page.write_text("stale")
-        with self.assertRaisesRegex(ValueError, "stale files"):
-            publish.update(files, check=True)
-        self.assertEqual(page.read_text(), "stale")
-
-    def test_reject_tampered_and_unfinished_runs_without_partial_publication(self):
-        marker = self.source.parent / "run.json"
-        marker.unlink()
-        with self.assertRaises(FileNotFoundError):
-            publish.publish("test")
-        marker.write_text('["taxi"]')
-        (self.source / "taxi-s3-df-selective.csv").write_text("changed")
-        with self.assertRaisesRegex(ValueError, "changed measurement"):
-            publish.publish("test")
-        self.assertFalse(self.destination.exists())
-        self.assertEqual(json.loads(self.index.read_text()), self.original)
-
-
-class ResearchArchive(unittest.TestCase):
-    def test_archived_sweeps_are_complete(self):
-        payload = publish.research_archive()
-        self.assertEqual(json.loads(publish.encode(payload)),payload)
-        self.assertEqual(len(payload["datasets"]), 11)
-        self.assertEqual(len(payload["primitives"]["hippodrome"]["stores"]["s3_30ms"]), 9)
-        self.assertTrue(all(r["query"].startswith("HIP-") for r in payload["primitives"]["hippodrome"]["stores"]["s3_30ms"]))
-        self.assertEqual(set(payload["scaling"]["pinned_cores"]["panels"]), {"duck-pq", "duck-vx", "df-pq", "df-vx"})
-        self.assertIn("H-Q1", payload["scaling"]["pinned_cores"]["panels"]["df-pq"])
-        self.assertIn("SF10", payload["scaling"]["pinned_cores"]["panels"]["df-vx"])
-
-        self.assertEqual(payload["storage"]["latency_sweep"]["ttfb_ms"], [0, 5, 30, 100])
-        self.assertEqual(len(payload["storage"]["cold_nvme"]["rows"]), 16)
-        self.assertEqual(len(payload["storage"]["duckdb_s3_5way"]["queries"]), 5)
-        self.assertEqual(len(payload["scaling"]["layout_rg"]["queries"]), 6)
-        self.assertTrue(payload["scaling"]["wide_schema"]["rows"])
-        self.assertTrue(payload["scaling"]["memory_budget"]["suite2"])
-        self.assertTrue(payload["scaling"]["memory_budget"]["suite3"])
-        self.assertEqual(len(payload["primitives"]["selectivity_sweep"]["selectivities"]), 9)
-        self.assertEqual(len(payload["primitives"]["pushdowns"]["nvme"]), 5)
-        self.assertEqual(len(payload["primitives"]["pushdowns"]["s3_30ms"]), 5)
-        self.assertEqual(len(payload["primitives"]["nested_s3"]["workloads"]), 4)
-        self.assertEqual(len(payload["primitives"]["lsm_compaction"]["vortex_4way"]), 6)
-        self.assertEqual(len(payload["primitives"]["probes"]["strategies"]), 6)
-        self.assertEqual(payload["primitives"]["iceberg_deletes"]["delete_pcts"], [0, 1, 10, 50])
-        self.assertEqual(len(payload["runtime"]["concurrent"]["rows"]), 6)
-        self.assertTrue(payload["runtime"]["kv_cache"]["rows"])
-
-    def test_verify_manifest_rejects_missing_and_tampered_files(self):
-        src = m.DOCS / v2.V2_REL
+    def test_render_with_delta_and_polars_populated(self) -> None:
+        data = pages.validate(_sample_payload(include_delta=True, include_polars=True))
         with tempfile.TemporaryDirectory() as tmp:
-            dst = Path(tmp) / "v2"
-            shutil.copytree(src, dst)
-            self.assertEqual(len(v2.verify_manifest(dst)["files"]), 21)
+            out = Path(tmp)
+            readme = _seed_marked_files(out)
+            rendered = pages.render(out, data, readme=readme)
+            pages.update(rendered, check=False)
 
-            target = dst / "runtime.txt"
-            target.write_text("tampered")
-            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-                v2.verify_manifest(dst)
+            index_html = (out / "benchmarks.html").read_text(encoding="utf-8")
+            tpch_html = (out / "benchmark-tpch.html").read_text(encoding="utf-8")
+            delta_html = (out / "benchmark-delta.html").read_text(encoding="utf-8")
+            readme_md = readme.read_text(encoding="utf-8")
 
-            target.unlink()
-            with self.assertRaisesRegex(ValueError, "missing v2 measurement file"):
-                v2.verify_manifest(dst)
+            # Delta tables appear per table with delta-rs baseline, never averaged together.
+            self.assertIn("DataFusion · Delta · TPC-H SF10", index_html)
+            self.assertIn("DataFusion · Delta · ClickBench, 100M rows", index_html)
+            self.assertIn("Baseline: delta-rs", delta_html)
+            self.assertIn("| TPC-H SF10 | 2.00× | 4.00× |", readme_md)
+            self.assertIn("| ClickBench, 100M rows | 3.00× | not measured |", readme_md)
+
+            # Polars groups stay separate, showing Streaming loss (0.80x) and In-memory win (1.50x).
+            self.assertIn("Polars · Parquet<small>Streaming</small>", index_html)
+            self.assertIn("Polars · Parquet<small>In-memory</small>", index_html)
+            self.assertIn("0.80×", tpch_html)
+            self.assertIn("1.50×", tpch_html)
+            self.assertIn("| Polars Parquet (Streaming) | 0.80× | 2.00× | not measured | not measured |", readme_md)
+            self.assertIn("| Polars Parquet (In-memory) | 1.50× | not measured | not measured | not measured |", readme_md)
+
+            self._assert_internal_links(rendered)
+
+    def test_committed_site_pages_are_up_to_date_and_links_resolve(self) -> None:
+        rendered = pages.render(pages.DOCS, pages.load(pages.DEFAULT_DATA))
+        self.assertIn(pages.DOCS / "index.html", rendered)
+        self.assertIn(pages.DOCS / "explainer" / "evidence.html", rendered)
+        self.assertIn(pages.ROOT / "README.md", rendered)
+        pages.update(rendered, check=True)
+
+        site_pages = [
+            pages.DOCS / "index.html",
+            pages.DOCS / "docs.html",
+            pages.DOCS / "explainer" / "evidence.html",
+            *[p for p in sorted(rendered.keys()) if p.suffix == ".html" and p.parent == pages.DOCS],
+        ]
+        parsed_docs: dict[Path, _Document] = {}
+        for p in dict.fromkeys(site_pages):
+            doc = _Document(p.read_text(encoding="utf-8"))
+            self.assertEqual(doc.tables_outside_scroll, 0, f"{p} has table outside scroll container")
+            parsed_docs[p] = doc
+
+        for path, doc in parsed_docs.items():
+            for href in doc.links:
+                url = urlsplit(href)
+                if url.scheme:
+                    continue
+                target_path = (path.parent / url.path).resolve() if url.path else path.resolve()
+                self.assertTrue(target_path.is_file(), f"{path.name} -> {href} missing")
+                if url.fragment and not (target_path.name == "glossary.html" and url.fragment.startswith("g-")):
+                    target_doc = parsed_docs.get(target_path) or _Document(
+                        target_path.read_text(encoding="utf-8")
+                    )
+                    self.assertIn(url.fragment, target_doc.ids, f"{path.name} -> {href} missing anchor")
+
+    def test_cli_render_check_and_validate(self) -> None:
+        bench_py = Path(__file__).resolve().parent / "bench.py"
+        for args in (["validate"], ["render", "--check"]):
+            proc = subprocess.run(
+                [sys.executable, str(bench_py), *args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

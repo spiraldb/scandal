@@ -1,5 +1,6 @@
 //! DuckDB `COMPRESSION_ALP` (`10`) and `COMPRESSION_ALPRD` (`11`) 1024-row vector decoders (`f32` & `f64`).
 
+use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::kernel::RowSet;
@@ -123,7 +124,7 @@ impl AlpDecoder {
         seg_bytes: &[u8],
         seg_count: usize,
         local_rows: &RowSet,
-        out: &mut Vec<f32>,
+        out: &mut BufferMut<f32>,
     ) -> VortexResult<()> {
         let spans = Self::parse_reverse_offsets(seg_bytes, 4, seg_count)?;
         let mut unpacked = [0u64; ALP_VECTOR_SIZE];
@@ -205,7 +206,7 @@ impl AlpDecoder {
         seg_bytes: &[u8],
         seg_count: usize,
         local_rows: &RowSet,
-        out: &mut Vec<f64>,
+        out: &mut BufferMut<f64>,
     ) -> VortexResult<()> {
         let spans = Self::parse_reverse_offsets(seg_bytes, 4, seg_count)?;
         let mut unpacked = [0u64; ALP_VECTOR_SIZE];
@@ -287,7 +288,7 @@ impl AlpDecoder {
         seg_bytes: &[u8],
         seg_count: usize,
         local_rows: &RowSet,
-        out: &mut Vec<f32>,
+        out: &mut BufferMut<f32>,
     ) -> VortexResult<()> {
         vortex_ensure!(seg_bytes.len() >= 7, "Truncated ALPRD(f32) header");
         let right_bw = seg_bytes[4];
@@ -375,7 +376,7 @@ impl AlpDecoder {
         seg_bytes: &[u8],
         seg_count: usize,
         local_rows: &RowSet,
-        out: &mut Vec<f64>,
+        out: &mut BufferMut<f64>,
     ) -> VortexResult<()> {
         vortex_ensure!(seg_bytes.len() >= 7, "Truncated ALPRD(f64) header");
         let right_bw = seg_bytes[4];

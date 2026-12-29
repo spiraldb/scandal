@@ -6,6 +6,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::functions::unicode::substr::SubstrFunc;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CastExpr, Column as PhysicalColumn,
@@ -14,10 +15,11 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use scandal::expr::{Utf8PrefixIn, Utf8PrefixInOptions, next_utf8_prefix};
-use scandal::plan::{FieldOrdinal, ScalarFnExprExt};
+use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
+use vortex_expr::ScalarFnExprExt;
 use vortex_expr::{Expression, and, compare_with_mode, get_item, lit, or_collect, root};
 
 use super::{
@@ -225,11 +227,7 @@ fn extract_substr_prefix_call<'a>(
     expr: &Arc<dyn PhysicalExpr>,
     table_schema: &'a Schema,
 ) -> Option<(FieldOrdinal, &'a Field, usize)> {
-    let func = expr_any(expr).downcast_ref::<ScalarFunctionExpr>()?;
-    let name = func.name();
-    if !name.eq_ignore_ascii_case("substr") && !name.eq_ignore_ascii_case("substring") {
-        return None;
-    }
+    let func = ScalarFunctionExpr::try_downcast_func::<SubstrFunc>(expr.as_ref())?;
     let [arg_col, arg_start, arg_len] = func.args() else {
         return None;
     };
@@ -366,8 +364,7 @@ pub(super) fn try_translate_substr_prefix(
 
     // For <= 2 disjoint ranges/equalities, keep exact UTF-8 range/equality disjuncts so both
     // zone pruning and compressed evaluation stay minimal. For >= 3 literals (e.g. TPC-H Q22's
-    // 7 phone prefixes), emit a single-pass native `Utf8PrefixIn` kernel directly (its native
-    // `EvidenceEvaluator` rule handles 0-I/O zone pruning without a redundant envelope wrapper).
+    // 7 phone prefixes), emit a single-pass native `Utf8PrefixIn` kernel.
     let vx_expr = if merged.len() + exact_eqs.len() <= 2 {
         let mut disjuncts: Vec<Expression> = Vec::with_capacity(merged.len() + exact_eqs.len());
         for (lo, hi) in &merged {
@@ -390,8 +387,5 @@ pub(super) fn try_translate_substr_prefix(
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    Some(TranslatedFilter::Exact(PushedPredicate::new(
-        vx_expr,
-        vec![col_id],
-    )))
+    Some(TranslatedFilter::Exact(PushedPredicate::new(vx_expr)))
 }

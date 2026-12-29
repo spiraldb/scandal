@@ -3,13 +3,16 @@
 
 use std::mem::MaybeUninit;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
-use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, Buffer, BufferMut, ByteBuffer, ByteBufferMut};
+use scandal::destination::{Destination, IndexSink, IndexStream};
+#[cfg(test)]
+use vortex_buffer::Buffer;
+use vortex_buffer::{BitBuffer, BufferMut, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_mask::Mask;
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
 #[derive(Clone, Debug)]
@@ -27,6 +30,17 @@ pub enum PageValidity {
 }
 
 impl PageValidity {
+    fn from_bits(valid: BitBuffer, present_count: usize) -> Self {
+        if valid.len() == present_count {
+            Self::AllValid(present_count)
+        } else {
+            Self::Nullable {
+                valid,
+                present_count,
+            }
+        }
+    }
+
     /// Total logical rows in this page (null + non-null).
     #[inline]
     #[must_use]
@@ -53,41 +67,6 @@ impl PageValidity {
     pub const fn is_all_present(&self) -> bool {
         matches!(self, Self::NonNullable(_) | Self::AllValid(_))
     }
-
-    /// Converts this `PageValidity` into a Vortex [`Validity`] matching `target_nullable`.
-    #[must_use]
-    pub fn to_vortex_validity(&self, target_nullable: bool) -> Validity {
-        match self {
-            Self::NonNullable(_) => {
-                if target_nullable {
-                    Validity::AllValid
-                } else {
-                    Validity::NonNullable
-                }
-            }
-            Self::AllValid(_) => {
-                if target_nullable {
-                    Validity::AllValid
-                } else {
-                    Validity::NonNullable
-                }
-            }
-            Self::Nullable {
-                valid,
-                present_count,
-            } => {
-                if *present_count == valid.len() {
-                    if target_nullable {
-                        Validity::AllValid
-                    } else {
-                        Validity::NonNullable
-                    }
-                } else {
-                    Validity::from(valid.clone())
-                }
-            }
-        }
-    }
 }
 
 /// Splits a decompressed flat Parquet `Page` into `(value_bytes, PageValidity)`.
@@ -95,84 +74,43 @@ impl PageValidity {
 pub struct DefLevelSplitter;
 
 impl DefLevelSplitter {
-    /// Splits `page` (`max_rep_level == 0`, `max_def_level <= 1`) into its raw value byte slice and
-    /// [`PageValidity`], applying the $O(1)$ single-present-run fast path before touching RLE.
-    pub fn split_flat_page(page: &Page, max_def_level: i16) -> VortexResult<(Bytes, PageValidity)> {
+    /// Consume the level prefix in place. Only an explicit bitmap needs
+    /// to share ownership of the page with the remaining values.
+    pub fn split_flat_page(page: Page, max_def_level: i16) -> VortexResult<(Bytes, PageValidity)> {
         vortex_ensure!(
             (0..=1).contains(&max_def_level),
             "Flat Parquet page decoder requires max_def_level in 0..=1, got {max_def_level}"
         );
-        match page {
+        let count = usize::try_from(page.num_values())?;
+        let (mut buf, end, expected) = match page {
+            Page::DictionaryPage { buf, .. } => return Ok((buf, PageValidity::NonNullable(count))),
             Page::DataPage {
-                buf,
-                num_values,
+                mut buf,
                 def_level_encoding,
                 ..
             } => {
-                let count = usize::try_from(*num_values)
-                    .map_err(|e| vortex_err!("DataPage num_values overflow: {e}"))?;
                 if max_def_level == 0 {
-                    return Ok((buf.clone(), PageValidity::NonNullable(count)));
+                    return Ok((buf, PageValidity::NonNullable(count)));
                 }
-                if let Some(values) = Self::try_single_present_run(page) {
-                    return Ok((values, PageValidity::AllValid(count)));
-                }
-                match *def_level_encoding {
+                match def_level_encoding {
                     Encoding::RLE => {
-                        let Some(len_bytes) = buf.first_chunk::<4>() else {
-                            vortex_bail!("Truncated Parquet v1 RLE definition-level length");
-                        };
-                        let level_len = usize::try_from(u32::from_le_bytes(*len_bytes))
-                            .map_err(|e| vortex_err!("RLE def-level length overflow: {e}"))?;
-                        let end = 4usize
-                            .checked_add(level_len)
-                            .ok_or_else(|| vortex_err!("RLE def-level end overflow"))?;
-                        vortex_ensure!(
-                            end <= buf.len(),
-                            "Parquet v1 RLE definition levels ({end}) exceed page buffer ({})",
-                            buf.len()
-                        );
-                        let (valid, present_count) =
-                            HybridRleDecoder::decode_bool_levels_bytes(buf, 4, end, count)?;
-                        if present_count == count {
-                            Ok((buf.slice(end..), PageValidity::AllValid(count)))
-                        } else {
-                            Ok((
-                                buf.slice(end..),
-                                PageValidity::Nullable {
-                                    valid,
-                                    present_count,
-                                },
-                            ))
-                        }
+                        let len = buf.try_get_u32_le().map_err(|_| {
+                            vortex_err!("Truncated Parquet v1 RLE definition-level length")
+                        })?;
+                        (buf, usize::try_from(len)?, None)
                     }
                     #[allow(deprecated)]
                     Encoding::BIT_PACKED => {
-                        let level_bytes = count.div_ceil(8);
-                        vortex_ensure!(
-                            level_bytes <= buf.len(),
-                            "Legacy BIT_PACKED definition levels ({level_bytes}) exceed page ({})",
-                            buf.len()
-                        );
-                        // The deprecated encoding stores the first level in
-                        // the high bit. Hybrid literal groups use the low bit.
-                        let bytes = buf[..level_bytes]
-                            .iter()
-                            .map(|b| b.reverse_bits())
-                            .collect::<Vec<_>>();
+                        // Legacy levels start in the high bit of each byte.
+                        let len = count.div_ceil(8);
+                        let levels = buf
+                            .get(..len)
+                            .ok_or_else(|| vortex_err!("Truncated BIT_PACKED definition levels"))?;
+                        let bytes = levels.iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
                         let valid = BitBuffer::new(ByteBuffer::from(bytes), count);
-                        let present_count = valid.count_range(0, count);
-                        if present_count == count {
-                            Ok((buf.slice(level_bytes..), PageValidity::AllValid(count)))
-                        } else {
-                            Ok((
-                                buf.slice(level_bytes..),
-                                PageValidity::Nullable {
-                                    valid,
-                                    present_count,
-                                },
-                            ))
-                        }
+                        let present = valid.count_range(0, count);
+                        buf.advance(len);
+                        return Ok((buf, PageValidity::from_bits(valid, present)));
                     }
                     other => vortex_bail!("Unsupported v1 definition-level encoding {other:?}"),
                 }
@@ -187,116 +125,89 @@ impl DefLevelSplitter {
                 ..
             } => {
                 vortex_ensure!(
-                    *rep_levels_byte_len == 0,
+                    rep_levels_byte_len == 0,
                     "Nested DataPageV2 (rep_levels_byte_len={rep_levels_byte_len}) reached flat decoder"
-                );
-                let count = usize::try_from(*num_values)
-                    .map_err(|e| vortex_err!("DataPageV2 num_values overflow: {e}"))?;
-                if max_def_level == 0 {
-                    vortex_ensure!(
-                        num_rows == num_values && *num_nulls == 0 && *def_levels_byte_len == 0,
-                        "Invalid required DataPageV2 counts"
-                    );
-                    return Ok((buf.clone(), PageValidity::NonNullable(count)));
-                }
-                let def_end = usize::try_from(*def_levels_byte_len)
-                    .map_err(|e| vortex_err!("DataPageV2 def_levels_byte_len overflow: {e}"))?;
-                vortex_ensure!(
-                    def_end <= buf.len(),
-                    "DataPageV2 def_levels_byte_len ({def_end}) exceeds page ({})",
-                    buf.len()
                 );
                 vortex_ensure!(
                     num_rows == num_values && num_nulls <= num_values,
-                    "Invalid optional DataPageV2 counts"
+                    "Invalid DataPageV2 counts"
                 );
-                if let Some(payload) = Self::try_single_present_run(page) {
-                    return Ok((payload, PageValidity::AllValid(count)));
+                if max_def_level == 0 {
+                    vortex_ensure!(
+                        num_nulls == 0 && def_levels_byte_len == 0,
+                        "Invalid required DataPageV2 counts"
+                    );
+                    return Ok((buf, PageValidity::NonNullable(count)));
                 }
-                let (valid, present_count) =
-                    HybridRleDecoder::decode_bool_levels_bytes(buf, 0, def_end, count)?;
-                vortex_ensure!(
-                    present_count == usize::try_from(num_values - num_nulls)?,
-                    "DataPageV2 null count disagrees with definition levels"
-                );
-                if present_count == count {
-                    return Ok((buf.slice(def_end..), PageValidity::AllValid(count)));
-                }
-                Ok((
-                    buf.slice(def_end..),
-                    PageValidity::Nullable {
-                        valid,
-                        present_count,
-                    },
-                ))
+                (
+                    buf,
+                    usize::try_from(def_levels_byte_len)?,
+                    Some(usize::try_from(num_values - num_nulls)?),
+                )
             }
-            Page::DictionaryPage {
-                buf, num_values, ..
-            } => {
-                let count = usize::try_from(*num_values)
-                    .map_err(|e| vortex_err!("DictionaryPage num_values overflow: {e}"))?;
-                Ok((buf.clone(), PageValidity::NonNullable(count)))
-            }
-        }
-    }
-
-    /// $O(1)$ fast-path recognizing a single canonical RLE definition-level run marking all rows present.
-    #[must_use]
-    pub fn try_single_present_run(page: &Page) -> Option<Bytes> {
-        let (buf, count, start, end) = match page {
-            Page::DataPage {
-                buf,
-                num_values,
-                def_level_encoding: Encoding::RLE,
-                ..
-            } => {
-                let length = u32::from_le_bytes(*buf.first_chunk::<4>()?);
-                let end = 4usize.checked_add(usize::try_from(length).ok()?)?;
-                (buf, *num_values, 4, end)
-            }
-            Page::DataPageV2 {
-                buf,
-                num_values,
-                def_levels_byte_len,
-                rep_levels_byte_len: 0,
-                num_rows,
-                num_nulls: 0,
-                ..
-            } if num_rows == num_values => (
-                buf,
-                *num_values,
-                0,
-                usize::try_from(*def_levels_byte_len).ok()?,
-            ),
-            _ => return None,
         };
-        if count == 0 {
-            return None;
-        }
-        let mut levels = buf.get(start..end)?;
-        let mut header = u64::from(count) << 1;
-        loop {
-            let mut expected = u8::try_from(header & 0x7f).ok()?;
-            header >>= 7;
-            if header != 0 {
-                expected |= 0x80;
-            }
-            let (&byte, rest) = levels.split_first()?;
-            if byte != expected {
-                return None;
-            }
-            levels = rest;
-            if header == 0 {
-                break;
-            }
-        }
-        (levels == [1]).then(|| buf.slice(end..))
+        vortex_ensure!(end <= buf.len(), "Definition levels exceed page buffer");
+        let validity = HybridRleDecoder::decode_bool_levels(&buf, end, count)?;
+        vortex_ensure!(
+            expected.is_none_or(|n| n == validity.present_count()),
+            "DataPageV2 null count disagrees with definition levels"
+        );
+        buf.advance(end);
+        Ok((buf, validity))
     }
 }
 
 /// Hybrid RLE / BitPack decoder for dictionary indices and definition levels.
 #[derive(Debug, Default)]
 pub struct HybridRleDecoder;
+
+impl IndexStream for HybridRleDecoder {
+    fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
+        let (&width, input) = page
+            .split_first()
+            .ok_or_else(|| vortex_err!("Missing dictionary bit width"))?;
+        if width == 0 {
+            return sink.repeat(0, count);
+        }
+        Self::stream(input, width, count, sink)
+    }
+}
+
+impl HybridRleDecoder {
+    fn stream(
+        mut input: &[u8],
+        width: u8,
+        mut count: usize,
+        sink: &mut dyn IndexSink,
+    ) -> VortexResult<()> {
+        vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
+        let width = usize::from(width);
+        // Reuse the SIMD unpacker's native block group. No page-sized index array.
+        let mut scratch = [MaybeUninit::<u32>::uninit(); 8 * 32];
+        while count != 0 {
+            let (run, n) = Self::read_run(&mut input, width, count)?;
+            match run {
+                Run::Repeated(code) => sink.repeat(code, n)?,
+                Run::Packed(_) if width == 0 => sink.repeat(0, n)?,
+                Run::Packed(mut bytes) => {
+                    let mut left = n;
+                    while left > 0 {
+                        let take = left.min(scratch.len());
+                        let tail = &bytes[(take * width).div_ceil(8)..];
+                        let block = &mut scratch[..take];
+                        Self::unpack_packed(bytes, width, block, false);
+                        // SAFETY: unpack_packed initializes every slot including the tail.
+                        sink.indices(unsafe { block.assume_init_ref() })?;
+                        bytes = tail;
+                        left -= take;
+                    }
+                }
+            }
+            count -= n;
+        }
+        Ok(())
+    }
+}
 
 enum Run<'a> {
     Repeated(u32),
@@ -370,7 +281,7 @@ impl<'a> SelectedCodes<'a> {
 }
 
 impl HybridRleDecoder {
-    #[inline]
+    #[inline(always)]
     fn read_run<'a>(
         input: &mut &'a [u8],
         width: usize,
@@ -439,178 +350,29 @@ impl HybridRleDecoder {
         u32::unpack_batch(block, codes, width);
     }
 
-    /// Expand required dictionary-encoded fixed-width values directly into `output` without
-    /// materializing a full-page `Buffer<u32>` of dictionary indices, using AVX2/NEON SIMD
-    /// unpacking and hoisting bounds checks out of the gather loop.
-    pub(super) fn expand_fixed<T: Copy>(
+    pub(super) fn expand_fixed<T: Copy + 'static>(
         input: &[u8],
         width: u8,
         dict: &[T],
         count: usize,
         output: &mut BufferMut<T>,
     ) -> VortexResult<()> {
-        vortex_ensure!(width <= 32, "Invalid Parquet dictionary bit_width {width}");
-        if count == 0 {
-            return Ok(());
-        }
-        let base_len = output.len();
-        output.reserve(count);
-        let dst = &mut output.spare_capacity_mut()[..count];
-        Self::expand_fixed_into(input, usize::from(width), dict, dst)?;
-        // SAFETY: `expand_fixed_into` initialized all `count` slots in `dst`.
-        unsafe { output.set_len(base_len + count) };
-        Ok(())
-    }
-
-    fn expand_fixed_into<T: Copy>(
-        mut input: &[u8],
-        width: usize,
-        dict: &[T],
-        mut output: &mut [MaybeUninit<T>],
-    ) -> VortexResult<()> {
-        let dict_len = dict.len();
-        let needs_bounds_check = (dict_len as u64) < (1u64 << width);
-        let block_bytes = width * 4;
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = width > 0 && width <= 24 && is_x86_feature_detected!("avx2");
-        let mut code_blocks = [[MaybeUninit::<u32>::uninit(); 32]; 8];
-
-        while !output.is_empty() {
-            let (run, n) = Self::read_run(&mut input, width, output.len())?;
-            let (head, rest) = output.split_at_mut(n);
-            output = rest;
-            match run {
-                Run::Repeated(code) => {
-                    let idx = usize::try_from(code)?;
-                    let val = *dict.get(idx).ok_or_else(|| {
-                        vortex_err!(
-                            "Parquet dictionary index {idx} out of bounds (dict_len = {dict_len})"
-                        )
-                    })?;
-                    head.fill(MaybeUninit::new(val));
-                }
-                Run::Packed(_) if width == 0 => {
-                    let val = *dict.first().ok_or_else(|| {
-                        vortex_err!("Empty Parquet dictionary with non-null code 0")
-                    })?;
-                    head.fill(MaybeUninit::new(val));
-                }
-                Run::Packed(bytes) if width == 8 => {
-                    let codes = &bytes[..n];
-                    if needs_bounds_check {
-                        let max_code = usize::from(codes.iter().copied().max().unwrap_or(0));
-                        vortex_ensure!(
-                            max_code < dict_len,
-                            "Dictionary code {max_code} out of bounds for dictionary of length {dict_len}"
-                        );
-                    }
-                    for (slot, &code) in head.iter_mut().zip(codes.iter()) {
-                        // SAFETY: Either `dict_len >= 256` or `max_code < dict_len` was verified above.
-                        slot.write(unsafe { *dict.get_unchecked(usize::from(code)) });
-                    }
-                }
-                Run::Packed(mut packed) => {
-                    let (out_chunks, out_tail) = head.as_chunks_mut::<32>();
-                    for batch in out_chunks.chunks_mut(code_blocks.len()) {
-                        let num_blocks = batch.len();
-                        let dst_blocks = &mut code_blocks[..num_blocks];
-                        let mut max_code = 0u32;
-
-                        #[cfg(target_arch = "x86_64")]
-                        let unpacked = if use_avx2 {
-                            let suffix = 16usize.saturating_sub(width);
-                            if packed.len() >= block_bytes + suffix {
-                                let avx_blocks =
-                                    ((packed.len() - suffix) / block_bytes).min(num_blocks);
-                                if avx_blocks > 0 {
-                                    // SAFETY: AVX2 was detected and `packed` retains the required suffix.
-                                    let max = unsafe {
-                                        avx2::unpack(packed, &mut dst_blocks[..avx_blocks], width)
-                                    };
-                                    max_code = max_code.max(max);
-                                    packed = &packed[avx_blocks * block_bytes..];
-                                    avx_blocks
-                                } else {
-                                    0
-                                }
-                            } else {
-                                0
-                            }
-                        } else {
-                            0
-                        };
-                        #[cfg(not(target_arch = "x86_64"))]
-                        let unpacked = 0usize;
-
-                        for block in &mut dst_blocks[unpacked..] {
-                            let (bytes, remaining) = packed.split_at(block_bytes);
-                            packed = remaining;
-                            #[cfg(all(
-                                target_arch = "aarch64",
-                                target_endian = "little",
-                                target_feature = "neon"
-                            ))]
-                            if let Some(max) = neon::unpack(bytes, block, width) {
-                                max_code = max_code.max(max);
-                                continue;
-                            }
-                            max_code =
-                                max_code.max(Self::unpack(bytes, block, width, needs_bounds_check));
-                        }
-
-                        if needs_bounds_check {
-                            vortex_ensure!(
-                                usize::try_from(max_code).unwrap_or(usize::MAX) < dict_len,
-                                "Dictionary code {max_code} out of bounds for dictionary of length {dict_len}"
-                            );
-                        }
-
-                        for (out_block, code_block) in batch.iter_mut().zip(dst_blocks.iter()) {
-                            for (slot, code_slot) in out_block.iter_mut().zip(code_block.iter()) {
-                                // SAFETY: Every code in `code_block` was initialized by unpacking
-                                // above and proven `< dict_len` (either by `width` bits or `max_code`).
-                                let code = unsafe { code_slot.assume_init() } as usize;
-                                slot.write(unsafe { *dict.get_unchecked(code) });
-                            }
-                        }
-                    }
-
-                    if !out_tail.is_empty() {
-                        let mut padded = [0u8; 128];
-                        padded[..packed.len()].copy_from_slice(packed);
-                        let tail_codes = &mut code_blocks[0][..out_tail.len()];
-                        let max_code = Self::unpack(
-                            &padded[..block_bytes],
-                            tail_codes,
-                            width,
-                            needs_bounds_check,
-                        );
-                        if needs_bounds_check {
-                            vortex_ensure!(
-                                usize::try_from(max_code).unwrap_or(usize::MAX) < dict_len,
-                                "Dictionary code {max_code} out of bounds for dictionary of length {dict_len}"
-                            );
-                        }
-                        for (slot, code_slot) in out_tail.iter_mut().zip(tail_codes.iter()) {
-                            // SAFETY: Every code in `tail_codes` was initialized above and `< dict_len`.
-                            let code = unsafe { code_slot.assume_init() } as usize;
-                            slot.write(unsafe { *dict.get_unchecked(code) });
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        Destination::new(output, &Mask::AllTrue(count)).indexed(
+            |index| dict.get(index as usize).copied(),
+            |sink| Self::stream(input, width, count, sink),
+        )
     }
 
     /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) from a Parquet Hybrid RLE stream
     /// directly into an aligned Vortex `Buffer<u32>`.
+    #[cfg(test)]
     pub fn decode_u32(input: &[u8], bit_width: u8, count: usize) -> VortexResult<Buffer<u32>> {
         Self::decode_u32_checked(input, bit_width, count, None)
     }
 
     /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) directly into an aligned Vortex
     /// `Buffer<u32>`, validating the dictionary bound when supplied.
+    #[cfg(test)]
     pub fn decode_u32_checked(
         input: &[u8],
         bit_width: u8,
@@ -654,93 +416,48 @@ impl HybridRleDecoder {
         Ok(())
     }
 
-    /// Decodes `count` 1-bit Hybrid RLE definition levels from a `Bytes` slice (`start..end`),
-    /// returning a zero-copy `BitBuffer` slice when a single bit-packed run covers all `count` rows.
-    pub fn decode_bool_levels_bytes(
+    /// Definition levels are one-bit hybrid runs. A single packed run
+    /// can share its bitmap with the page, including a partial last byte.
+    pub(super) fn decode_bool_levels(
         buf: &Bytes,
-        start: usize,
         end: usize,
         count: usize,
-    ) -> VortexResult<(BitBuffer, usize)> {
+    ) -> VortexResult<PageValidity> {
         if count == 0 {
-            return Ok((BitBuffer::empty(), 0));
+            return Ok(PageValidity::AllValid(0));
         }
-        let mut input = &buf[start..end];
-        let initial_len = input.len();
-        let header = Self::read_uleb_u32(&mut input)
-            .ok_or_else(|| vortex_err!("Truncated 1-bit Hybrid RLE header"))?;
-        let run =
-            usize::try_from(header >> 1).map_err(|_| vortex_err!("Hybrid RLE run overflow"))?;
-        vortex_ensure!(run > 0, "Zero-length 1-bit Hybrid RLE run");
-
-        if (header & 1) == 1 {
-            let vals_in_run = run
-                .checked_mul(8)
-                .ok_or_else(|| vortex_err!("1-bit bitpack count overflow"))?;
-            if vals_in_run >= count {
-                let min_bytes = count.div_ceil(8);
-                vortex_ensure!(
-                    input.len() >= min_bytes,
-                    "Truncated 1-bit bitpack run: need {min_bytes} bytes, have {}",
-                    input.len()
-                );
-                let hdr_len = initial_len - input.len();
-                let present = count_packed_ones(&input[..min_bytes], count);
-                let slice = buf.slice(start + hdr_len..start + hdr_len + min_bytes);
-                return Ok((BitBuffer::new(ByteBuffer::from(slice), count), present));
+        let mut input = &buf[..end];
+        let mut run = Self::read_run(&mut input, 1, count)?;
+        match run {
+            (Run::Repeated(1), n) if n == count => return Ok(PageValidity::AllValid(count)),
+            (Run::Packed(bytes), n) if n == count => {
+                let present = count_packed_ones(bytes, count);
+                let valid = BitBuffer::new(ByteBuffer::from(buf.slice_ref(bytes)), count);
+                return Ok(PageValidity::from_bits(valid, present));
             }
+            _ => {}
         }
-        Self::decode_bool_levels(&buf[start..end], count)
-    }
 
-    /// Decodes `count` 1-bit Hybrid RLE definition levels into `(valid, present_count)` with zero
-    /// intermediate per-run allocations.
-    pub fn decode_bool_levels(mut input: &[u8], count: usize) -> VortexResult<(BitBuffer, usize)> {
         let mut writer = RawBitWriter::with_capacity(count);
-        let mut present = 0usize;
-
-        while writer.bit_len < count {
-            let header = Self::read_uleb_u32(&mut input)
-                .ok_or_else(|| vortex_err!("Truncated 1-bit Hybrid RLE header"))?;
-            let run =
-                usize::try_from(header >> 1).map_err(|_| vortex_err!("Hybrid RLE run overflow"))?;
-            vortex_ensure!(run > 0, "Zero-length 1-bit Hybrid RLE run");
-
-            let rem = count - writer.bit_len;
-            if (header & 1) == 0 {
-                // RLE run: 1 byte (`0` or `1`).
-                let (&val_byte, rest) = input
-                    .split_first()
-                    .ok_or_else(|| vortex_err!("Truncated 1-bit RLE value byte"))?;
-                vortex_ensure!(val_byte <= 1, "Invalid 1-bit RLE level value {val_byte}");
-                input = rest;
-                let is_one = val_byte == 1;
-                let n = run.min(rem);
-                writer.append_n(is_one, n);
-                if is_one {
-                    present += n;
+        let mut present = 0;
+        loop {
+            match run {
+                (Run::Repeated(value), n) => {
+                    writer.append_n(value != 0, n);
+                    if value != 0 {
+                        present += n;
+                    }
                 }
-            } else {
-                // Bit-packed run: `run` groups of 8 bits (`run` bytes; last group may be truncated if `rem < run * 8`).
-                let vals_in_run = run
-                    .checked_mul(8)
-                    .ok_or_else(|| vortex_err!("1-bit bitpack count overflow"))?;
-                let take = vals_in_run.min(rem);
-                let min_bytes = take.div_ceil(8);
-                vortex_ensure!(
-                    input.len() >= min_bytes,
-                    "Truncated 1-bit bitpack run: need {min_bytes} bytes, have {}",
-                    input.len()
-                );
-                let consume = run.min(input.len());
-                let packed = &input[..min_bytes];
-                input = &input[consume..];
-
-                present += count_packed_ones(packed, take);
-                writer.append_packed(packed, take);
+                (Run::Packed(bytes), n) => {
+                    writer.append_packed(bytes, n);
+                    present += count_packed_ones(bytes, n);
+                }
             }
+            if writer.bit_len == count {
+                return Ok(PageValidity::from_bits(writer.finish(), present));
+            }
+            run = Self::read_run(&mut input, 1, count - writer.bit_len)?;
         }
-        Ok((writer.finish(), present))
     }
 
     fn decode_u32_into(
@@ -753,54 +470,25 @@ impl HybridRleDecoder {
         let mut max_code = 0u32;
         while !output.is_empty() {
             let (run, n) = Self::read_run(&mut input, width, output.len())?;
-            let (head, rest) = output.split_at_mut(n);
-            output = rest;
-            let mut packed = match run {
+            let packed = match run {
                 Run::Repeated(value) => {
                     max_code = max_code.max(value);
-                    head.fill(MaybeUninit::new(value));
+                    // One vector store for short runs. The next run writes
+                    // over any extra lanes before exposing the output.
+                    const LANES: usize = 256 / u32::BITS as usize;
+                    if n <= LANES && output.len() >= LANES {
+                        output[..LANES].fill(MaybeUninit::new(value));
+                    } else {
+                        output[..n].fill(MaybeUninit::new(value));
+                    }
+                    output = &mut output[n..];
                     continue;
                 }
                 Run::Packed(bytes) => bytes,
             };
-            let (blocks, tail) = head.as_chunks_mut::<32>();
-            let block_bytes = width * 4;
-            #[cfg(target_arch = "x86_64")]
-            let blocks = if width <= 24
-                && packed.len() >= block_bytes + 16usize.saturating_sub(width)
-                && is_x86_feature_detected!("avx2")
-            {
-                // Narrow groups need a readable suffix for the 16-byte load.
-                let n = (packed.len() - 16usize.saturating_sub(width)) / block_bytes;
-                let (prefix, rest) = blocks.split_at_mut(n);
-                // SAFETY: AVX2 was detected and the prefix leaves the required suffix.
-                let max = unsafe { avx2::unpack(packed, prefix, width) };
-                max_code = max_code.max(max);
-                packed = &packed[n * block_bytes..];
-                rest
-            } else {
-                blocks
-            };
-            for block in blocks {
-                let (bytes, remaining) = packed.split_at(block_bytes);
-                packed = remaining;
-                #[cfg(all(
-                    target_arch = "aarch64",
-                    target_endian = "little",
-                    target_feature = "neon"
-                ))]
-                if let Some(max) = neon::unpack(bytes, block, width) {
-                    max_code = max_code.max(max);
-                    continue;
-                }
-                max_code = max_code.max(Self::unpack(bytes, block, width, check_packed));
-            }
-            if !tail.is_empty() {
-                let mut padded = [0u8; 128];
-                padded[..packed.len()].copy_from_slice(packed);
-                let bytes = &padded[..block_bytes];
-                max_code = max_code.max(Self::unpack(bytes, tail, width, check_packed));
-            }
+            let (head, rest) = output.split_at_mut(n);
+            output = rest;
+            max_code = max_code.max(Self::unpack_packed(packed, width, head, check_packed));
         }
         if let Some(len) = dict_len {
             vortex_ensure!(
@@ -811,8 +499,55 @@ impl HybridRleDecoder {
         Ok(())
     }
 
+    fn unpack_packed(
+        mut packed: &[u8],
+        width: usize,
+        head: &mut [MaybeUninit<u32>],
+        check_packed: bool,
+    ) -> u32 {
+        let mut max_code = 0;
+        let block_bytes = width * 4;
+        #[cfg(target_arch = "x86_64")]
+        let head = if (1..=24).contains(&width)
+            && packed.len() >= 16
+            && is_x86_feature_detected!("avx2")
+        {
+            let (groups, rest) = head.as_chunks_mut::<8>();
+            // SAFETY: each full group owns width bytes. The last load
+            // can overlap the previous group within this same run.
+            max_code = unsafe { avx2::unpack(packed, groups, width) };
+            packed = &packed[groups.len() * width..];
+            rest
+        } else {
+            head
+        };
+        let (blocks, tail) = head.as_chunks_mut::<32>();
+        for block in blocks {
+            let (bytes, remaining) = packed.split_at(block_bytes);
+            packed = remaining;
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            ))]
+            if let Some(max) = neon::unpack(bytes, block, width) {
+                max_code = max_code.max(max);
+                continue;
+            }
+            max_code = max_code.max(Self::unpack(bytes, block, width, check_packed));
+        }
+        if !tail.is_empty() {
+            let mut padded = [0u8; 128];
+            padded[..packed.len()].copy_from_slice(packed);
+            let bytes = &padded[..block_bytes];
+            max_code = max_code.max(Self::unpack(bytes, tail, width, check_packed));
+        }
+        max_code
+    }
+
     #[inline]
-    fn read_uleb_u32(input: &mut &[u8]) -> Option<u32> {
+    /// Read an unsigned hybrid run header, rejecting overflow and truncation.
+    pub fn read_uleb_u32(input: &mut &[u8]) -> Option<u32> {
         let (&first, rest) = input.split_first()?;
         *input = rest;
         if first < 128 {
@@ -855,15 +590,15 @@ mod avx2 {
     };
     use std::mem::MaybeUninit;
 
-    /// Widths below 16 require a readable suffix of 16 - width bytes.
+    /// Read groups of eight codes, including short final runs.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn unpack(
         input: &[u8],
-        blocks: &mut [[MaybeUninit<u32>; 32]],
+        groups: &mut [[MaybeUninit<u32>; 8]],
         width: usize,
     ) -> u32 {
         debug_assert!((1..=24).contains(&width));
-        debug_assert!(input.len() >= blocks.len() * 4 * width + 16usize.saturating_sub(width));
+        debug_assert!(input.len() >= (groups.len() * width).max(16));
         let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let bits = _mm256_mullo_epi32(
             lanes,
@@ -886,24 +621,39 @@ mod avx2 {
         );
         let mask = _mm256_set1_epi32((1 << width) - 1);
         let mut max = _mm256_setzero_si256();
+        let last = input.len() - 16;
+        let n = groups.len().min(last / width + 1);
+        let (full, tail) = groups.split_at_mut(n);
         let mut src = input.as_ptr();
-        for block in blocks {
-            for group in block.as_chunks_mut::<8>().0 {
-                // SAFETY: each group advances by width bytes. The last load includes
-                // the required suffix. Each unaligned store fills exactly eight slots.
-                unsafe {
-                    let lo = _mm_loadu_si128(src.cast());
-                    let bytes = if high == 0 {
-                        _mm256_broadcastsi128_si256(lo)
-                    } else {
-                        _mm256_set_m128i(_mm_loadu_si128(src.add(high).cast()), lo)
-                    };
-                    let words = _mm256_shuffle_epi8(bytes, shuffle);
-                    let codes = _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask);
-                    max = _mm256_max_epu32(max, codes);
-                    _mm256_storeu_si256(group.as_mut_ptr().cast(), codes);
-                    src = src.add(width);
-                }
+        for group in full {
+            // SAFETY: each window fits in the run. A wide group holds
+            // both loads and a narrow group has a readable suffix.
+            unsafe {
+                let lo = _mm_loadu_si128(src.cast());
+                let bytes = if high == 0 {
+                    _mm256_broadcastsi128_si256(lo)
+                } else {
+                    _mm256_set_m128i(_mm_loadu_si128(src.add(high).cast()), lo)
+                };
+                let words = _mm256_shuffle_epi8(bytes, shuffle);
+                let codes = _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask);
+                max = _mm256_max_epu32(max, codes);
+                _mm256_storeu_si256(group.as_mut_ptr().cast(), codes);
+                src = src.add(width);
+            }
+        }
+        // The remaining narrow groups fit in the last readable window.
+        for (i, group) in tail.iter_mut().enumerate() {
+            let delta = i32::try_from((n + i) * width - last).unwrap_or_default();
+            let indices = _mm256_add_epi32(shuffle, _mm256_set1_epi32(delta * 0x01010101));
+            // SAFETY: last indexes the final 16 bytes and each store fills eight slots.
+            unsafe {
+                let bytes =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(input.as_ptr().add(last).cast()));
+                let words = _mm256_shuffle_epi8(bytes, indices);
+                let codes = _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask);
+                max = _mm256_max_epu32(max, codes);
+                _mm256_storeu_si256(group.as_mut_ptr().cast(), codes);
             }
         }
         let mut maxima = [0u32; 8];

@@ -1,50 +1,40 @@
 [package]
 name = "scandal-parquet"
+description = "Parquet reader for the scandal scan engine"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-page-trace = []
-default = ["probe"]
-probe = ["scandal/probe"]
-semi-join = ["probe"]
-
 [dependencies]
-scandal = { workspace = true }
+arrow-array = { workspace = true }
+arrow-cast = { workspace = true }
+arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
+bytes = { workspace = true }
+memchr = "2"
+parking_lot = { workspace = true }
 parquet = { workspace = true, features = ["crc", "experimental", "variant_experimental", "arrow_canonical_extension_types"] }
-arrow-array.workspace = true
 arrow-buffer.workspace = true
-arrow-cast.workspace = true
-arrow-data.workspace = true
-arrow-ord.workspace = true
-arrow-row.workspace = true
-arrow-schema = { workspace = true, features = ["canonical_extension_types"] }
-arrow-select.workspace = true
-vortex-array.workspace = true
 vortex-arrow.workspace = true
-vortex-buffer = { workspace = true, features = ["arrow"] }
-vortex-error.workspace = true
-vortex-expr.workspace = true
 vortex-functions.workspace = true
-vortex-mask.workspace = true
+scandal = { path = "../scandal" }
+crc32fast = "1"
 vortex-parquet-variant.workspace = true
-vortex-session.workspace = true
 vortex-temporal.workspace = true
 vortex-uuid.workspace = true
-object_store.workspace = true
-futures.workspace = true
-bytes.workspace = true
-crc32fast = "1"
-parking_lot.workspace = true
-rustc-hash.workspace = true
-blake3.workspace = true
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true, features = ["arrow"] }
+vortex-error = { workspace = true }
+vortex-mask = { workspace = true }
+vortex-session = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tempfile.workspace = true
+allocator-api2 = "0.2.21"
+vortex-uuid.workspace = true
+scandal = { path = "../scandal", features = ["audit","counters","arrow"] }
+arrow-row = { workspace = true }
+vortex-expr = { workspace = true }
 
 [lints]
 workspace = true
-

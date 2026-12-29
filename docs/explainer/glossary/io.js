@@ -1,13 +1,11 @@
 SCANDAL_GLOSSARY.define("io", {
-  "flight": { def: "One outstanding physical read and its subscribers. Losing one subscriber leaves the others attached.", where: "hosts.html#drain" },
-  "grant": { def: "Capacity the host makes available to a run. Workers reserve from the same grant before committing to work.", where: "memory.html#budget" },
-  "io-intent": { def: "A fetch subscribes to a result. Its scope can require it to join an existing read. A hint can request a speculative prefetch or announce a range for coalescing without receiving a result.", where: "io.html#intents", code: "IoIntent" },
-  "announce": { def: "Make a range visible for coalescing without starting a read for it.", where: "io.html#intents", code: "IoIntent::Hint(ReadHint::Announce)" },
-  "physical-read": { def: "One request the host performs: a single contiguous byte range of one object, covering one or more wanted ranges and the gaps between them. On object storage it is one GET.", where: "io.html#coalesce", code: "PhysicalRead" },
-  "coalescing": { def: "Growing a read into neighbouring wanted ranges of the same object while each gap is short enough and the read small enough; a wider gap must also pass the read-amplification guard.", where: "io.html#coalesce", code: "CoalesceConfig" },
-  "gap": { def: "Bytes between wanted ranges. Reading them can remove a dependent wait or provide a later cache hit.", where: "io.html#coalesce", code: "CoalesceConfig::max_gap_bytes" },
-  "in-flight-budget": { term: "in-flight limit", def: "A limit on submitted requests or bytes. One required read may exceed the byte window when it has the window to itself. It still needs memory funding.", where: "memory.html#in-flight", code: "IoLimits" },
-  "bdp": { def: "Bandwidth multiplied by latency. At 100 MiB/s and 30 ms it takes 3 MiB of transfers to cover one first-byte wait.", where: "execution.html#worker", code: "S3_BDP_BYTES" },
-  "amplification-guard": { term: "read-amplification guard", def: "A limit on how many extra bytes coalescing can fetch relative to the union of useful ranges.", where: "io.html#coalesce", code: "CoalesceConfig::unconditional_gap_bytes" },
-  "gap-slab": { def: "A completed merged read kept whole for a short time, because its gap often holds what the next round wants; a later fetch inside it is served with no I/O.", where: "io.html#gap-slabs", code: "CoalescedSlab" },
+  "pull-read": { def: "Forming a physical read only when the host calls Scan::next_read(now)—dropping cancelled needs, checking live bytes, coalescing and charging memory at the last possible moment.", where: "scheduling.html#pull", code: "Scan::next_read" },
+  "flight": { def: "One physical Read token handed to the host, covering one or more subscribed Slots on a single object revision.", where: "hosts.html#drain", code: "scan::Read" },
+  "physical-read": { def: "A single contiguous byte Span read from one object revision, returned by next_read and settled once via complete or complete_timed.", where: "io.html#coalesce", code: "scan::Read" },
+  "coalescing": { def: "Joining adjacent pending spans of the same object revision inside next_read while each gap fits the live Link threshold and available memory.", where: "io.html#coalesce", code: "reads::Driver" },
+  "gap": { def: "Unrequested bytes bridged between two wanted spans to save a round trip. Bytes inside a live bridged gap can still satisfy later overlapping requests via live::Index.", where: "io.html#coalesce", code: "Link::gap" },
+  "link": { def: "The live estimator that fits setup latency and transfer speed from host-supplied read timestamps, replacing the initial LinkEstimate after a few waves.", where: "execution.html#price", code: "scandal_core::Link" },
+  "bdp": { def: "Link latency multiplied by transfer rate: the bytes that can move during one round-trip wait, used to bound speculative work and gap bridging.", where: "execution.html#price", code: "Estimate::round_trip_bytes" },
+  "bank": { def: "A soft Memory ledger shared across scans in one host pool. Each client’s earliest unfinished delivery and its dependencies can always borrow so scans never deadlock.", where: "memory.html#ledger", code: "work::Memory" },
+  "store": { def: "One evictable, sharded cache of completed keyed Cell values (footers, page indexes, dictionaries, delete pages) reused across scans.", where: "io.html#store", code: "values::Store" }
 });
