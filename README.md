@@ -99,9 +99,9 @@ Applications choose file and table readers in one `scandal_next::format::Formats
 
 | Host | Crate | Entry points | Key pushdowns | Current limits |
 | --- | --- | --- | --- | --- |
-| **Apache DataFusion** (56) | [`scandal-next-datafusion`](crates/scandal-next-datafusion) | `register_rules`, `register_table_functions` (`next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_iceberg`, `next_lance`, plus `next_<format>`), `NextTable` (`open*`, `open_table`, `take`). | Exact and guarded filters, dynamic join filters with deferred probe fan-in, computed projections, scalar/grouped/`COUNT(DISTINCT)` aggregates, Top-N (with expression keys), single-partition `LIMIT`, `UNNEST`, directories/globs/`object_store` with `If-Match`, `Gather` (`Take` / `PositionJoin`), cross-scan `Store`. | No `FileFormatFactory` / `CREATE EXTERNAL TABLE`. No nested struct subfield projection pushdown. Soft memory bank (not `MemoryReservation`). SQL UDTFs require multi-thread Tokio and do not expose Hive/`filename`/`allow_empty` (`open_partitioned` is Rust-only). |
-| **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)`, `register_next_formats[_with]` (`next_*`, `next_revision_*`, `next_take_*`). | Static/complex/struct-extract filters, dynamic join prefix-range filters, computed and nested struct subfield projections, scalar/grouped/`DISTINCT` aggregates + metadata fast path, Top-N (column keys), `LIMIT`, `UNNEST`, `file_row_number` + `next_take_*` (`Gather`), DuckDB `FileSystem` (local inline, remote via `AsyncPool`), `filename`/`hive_partitioning`/`allow_empty`/`union_by_name`, `EXPLAIN ANALYZE` counters, interrupts. | No progress bar (`-1.0`). `next_lance` and `next_iceberg` take one location each. File listing options apply to file readers. `next_take_*` is synchronous. No Bloom table filter pushdown. Top-N skips computed sort keys and dynamic-filter queries. |
-| **Python Polars** (2.2) | [`scandal-next-polars`](crates/scandal-next-polars) | [Python package](python/scandal) with `scan_parquet`, `scan_vortex`, `scan_arrow`, `scan_lance_file`, `scan_lance`, `scan_iceberg` and `scan_duckdb`. | Column projection, typed filters and prefix limits. Ordered Arrow batches for both Polars engines. | Local files. Aggregates, Top-N and joins run in Polars. |
+| **Apache DataFusion** (56) | [`scandal-next-datafusion`](crates/scandal-next-datafusion) | `register_rules`, `register_table_functions` (`next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_delta`, `next_iceberg`, `next_lance`, plus `next_<format>`), `NextTable` (`open*`, `open_table`, `take`). | Exact and guarded filters, dynamic join filters with deferred probe fan-in, computed projections, scalar/grouped/`COUNT(DISTINCT)` aggregates, Top-N (with expression keys), single-partition `LIMIT`, `UNNEST`, directories/globs/`object_store` with `If-Match`, `Gather` (`Take` / `PositionJoin`), cross-scan `Store`. | No `FileFormatFactory` / `CREATE EXTERNAL TABLE`. No nested struct subfield projection pushdown. Soft memory bank (not `MemoryReservation`). SQL UDTFs require multi-thread Tokio and do not expose Hive/`filename`/`allow_empty` (`open_partitioned` is Rust-only). |
+| **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)`, `register_next_formats[_with]` (`next_*`, `next_revision_*`, `next_take_*`). | Static/complex/struct-extract filters, dynamic join prefix-range filters, computed and nested struct subfield projections, scalar/grouped/`DISTINCT` aggregates + metadata fast path, Top-N (column keys), `LIMIT`, `UNNEST`, `file_row_number` + `next_take_*` (`Gather`), DuckDB `FileSystem` (local inline, remote via `AsyncPool`), `filename`/`hive_partitioning`/`allow_empty`/`union_by_name`, `EXPLAIN ANALYZE` counters, interrupts. | No progress bar (`-1.0`). `next_delta`, `next_lance` and `next_iceberg` take one location each. File listing options apply to file readers. `next_take_*` is synchronous. No Bloom table filter pushdown. Top-N skips computed sort keys and dynamic-filter queries. |
+| **Python Polars** (2.2) | [`scandal-next-polars`](crates/scandal-next-polars) | [Python package](python/scandal) with `scan_parquet`, `scan_vortex`, `scan_arrow`, `scan_lance_file`, `scan_lance`, `scan_delta`, `scan_iceberg` and `scan_duckdb`. | Column projection, typed filters and prefix limits. Ordered Arrow batches for both Polars engines. | Local files. Aggregates, Top-N and joins run in Polars. |
 
 See [`docs/next/HOSTS.md`](docs/next/HOSTS.md) for the complete pushdown breakdown, convenience-method details, and custom host guide.
 
@@ -171,6 +171,7 @@ Use `scandal_next_formats::defaults()` for the full set of SQL functions.
 ```sql
 SELECT * FROM next_vortex('data/hits.vortex') LIMIT 10;
 SELECT * FROM next_iceberg('data/iceberg_table');          -- reads Parquet, Vortex, Lance, or Arrow IPC data files
+SELECT * FROM next_delta('data/delta_table', 42);
 SELECT * FROM next_lance('data/lance_dataset', 4);
 SELECT * FROM next_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;
 SELECT * FROM next_arrow('data/events.arrow') LIMIT 10;
@@ -212,6 +213,7 @@ SQL examples across the shipped DuckDB functions:
 SELECT COUNT(*) FROM next_parquet('data/*.parquet', hive_partitioning := true);
 SELECT * FROM next_vortex('data/hits.vortex', filename := true) LIMIT 10;
 SELECT * FROM next_iceberg('data/iceberg_table', ref := 'main');
+SELECT * FROM next_delta('data/delta_table', version := 42);
 SELECT * FROM next_lance('data/lance_dataset', version := 4, position := 'pos');
 SELECT * FROM next_revision_lance('data/lance_dataset', version := 4);
 SELECT * FROM next_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;

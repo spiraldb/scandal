@@ -9,7 +9,7 @@ check_tree() {
     local root=$1 graph forbidden
     shift
     graph=$("${cargo_cmd[@]}" tree --locked -p "$root" --edges normal --prefix none "$@")
-    forbidden='^(scandal-next-.*|parquet|lance|lance-table|lance-file|vortex-file|iceberg|duckdb|deltalake|deltalake-core|delta_kernel)$'
+    forbidden='^(scandal-next-.*|parquet|lance|lance-table|lance-file|vortex-file|iceberg|duckdb|deltalake|deltalake-core|delta_kernel|polars-io|polars-parquet)$'
     # DataFusion itself uses IPC for interchange and spilling.
     if [[ "$root" != scandal-next-datafusion ]]; then forbidden+='|^arrow-ipc$'; fi
     if awk 'NR>1 && $1 !~ /^scandal-next-(core|list)$/ { print $1 }' \
@@ -35,3 +35,4 @@ check_tree scandal-next-lance-table --prune lance-table
 check_tree scandal-next-iceberg
 check_tree scandal-next-delta
 check_tree scandal-next-duckdb
+check_tree scandal-next-polars

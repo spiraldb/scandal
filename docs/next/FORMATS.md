@@ -175,7 +175,7 @@ let zones = ZoneTable::try_new(
         max_exact: Some(vortex_mask::Mask::new_true(groups.len())),
         ..Default::default()
     },
-    &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+    &mut ExecutionCtx::new(scandal_next::session::new_scan_session()),
 )?;
 let zones = Cell::ready(zones);
 plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
@@ -291,7 +291,7 @@ Implement [`TableFormat`](../../crates/scandal-next/src/format.rs) for the catal
 
 1. In `open`, request the metadata needed to pin a schema and revision. Return `Lookup::Ready(Arc<dyn Table>)` when the table is bound.
 2. Use [`Lookup`](../../crates/scandal-next/src/lookup.rs) for path dependencies. `list` receives direct children with their full paths and any available sizes, modification times in Unix milliseconds and opaque revisions. `sizes` receives optional lengths in request order. `whole` builds a cell from the length of one object and permits a single GET. `read` binds a cell to a vector of paths indexed by `Span::object`. Use `whole_with_link` when parsing needs the estimate for the resolved object. Use `read_immutable` only when the path itself identifies immutable contents. The continuation returns the next lookup.
-3. Implement `Table::dtype` and `count` with the facts available at bind. Use `Cardinality::Exact`, `Cardinality::Estimate` or `None`. If `plan(None)` returns `Ready`, the plan is complete. Otherwise the host defers its requests until `plan(filter)` can prune them.
+3. Implement `Table::dtype` and `count` with the facts available at bind. Use `Cardinality::Exact`, `Cardinality::Estimate` or `None`. If `plan(None)` returns `Ready`, the plan is complete. Otherwise the host defers its requests until `plan(filter)` can prune them. For a complete plan, return a `ReadyTable` containing the plan and its count.
 4. Resolve file readers through `formats.named(name)` or `formats.of(path)`. Keep one opening cell per file. Use `Plan::with_objects` on the root to associate consecutive object numbers starting at zero with paths and revisions.
 
 ### Delta Lake
@@ -339,9 +339,9 @@ integers, float to double, and decimal precision increases at fixed scale.
 Unmapped nested values require matching child layouts. Unsupported reader
 features and unsupported declared type changes fail at open by name.
 
-Both hosts expose `next_delta('table')`. To pin version 42, use
+Both SQL hosts expose `next_delta('table')`. To pin version 42, use
 `next_delta('table', 'version', 42)` in DataFusion or
-`next_delta('table', version=42)` in DuckDB.
+`next_delta('table', version=42)` in DuckDB. In Polars use `scandal.scan_delta("table", version=42)`.
 See the [snapshot tests](../../crates/scandal-next-delta/tests/snapshot.rs)
 for an example of driving the lookup directly and checking row counts
 without opening data files.
