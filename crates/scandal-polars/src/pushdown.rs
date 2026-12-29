@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use arrow_schema::Schema;
+use scandal::condition::Advice;
 use scandal::fields::Path;
 use scandal::kernel::group_by::group_by_field_names;
 use scandal::plan::{
@@ -30,8 +31,17 @@ enum Operation {
         keys: Vec<String>,
         measures: Vec<(String, Option<String>)>,
     },
-    Top {
+    Rows {
         columns: Vec<String>,
+        wanted: Rows,
+    },
+}
+
+#[derive(Deserialize)]
+enum Rows {
+    First(u64),
+    All,
+    Top {
         keys: Vec<(String, bool, bool)>,
         offset: u64,
         limit: u64,
@@ -46,6 +56,26 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// The host rechecks every match. Missing or unbindable bounds leave all rows eligible.
+    pub fn advise(&mut self, predicates: &[Option<String>]) {
+        if !matches!(self.query.wanted, Wanted::All) || !matches!(self.query.emit, Emit::Project(_))
+        {
+            return;
+        }
+        let table = &self.table;
+        let (filter, _) = predicate::bind(
+            predicates,
+            table.bound.dtype(),
+            &table.host.session,
+            table.host.decode_list,
+        );
+        if let Some(expr) = filter
+            && let Ok(hint) = Advice::new(expr)
+        {
+            self.query.wanted = Wanted::Candidates(vec![hint]);
+        }
+    }
+
     pub fn start(self) -> VortexResult<Batches> {
         self.table.start(self.query, self.schema, vec![], None)
     }
@@ -106,13 +136,7 @@ impl Table {
                     false,
                 )
             }
-            Operation::Top {
-                columns,
-                keys,
-                limit,
-                offset,
-                stable,
-            } => {
+            Operation::Rows { columns, wanted } => {
                 let indices = columns
                     .iter()
                     .map(|name| self.schema.index_of(name).ok())
@@ -123,29 +147,41 @@ impl Table {
                     .map(|i| FieldOrdinal(i).into())
                     .collect();
                 let emit = Path::project(dtype, paths).ok()?;
-                let keys = keys
-                    .into_iter()
-                    .map(|(name, descending, nulls_last)| {
-                        let key = OrderKey {
-                            expr: col(name).bind(dtype).ok()?,
-                            descending,
-                            nulls_first: !nulls_last,
-                        };
-                        key.supported().then_some(key)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                if keys.is_empty() {
-                    return None;
-                }
-                // A stable sort has an implicit final key, the input ordinal.
-                let wanted = Wanted::TopN(TopN {
-                    keys,
-                    limit,
-                    offset,
-                    complete: !stable,
-                    float_order: FloatOrder::Canonical,
-                });
-                (emit, wanted, schema, stable)
+                let (wanted, ordered) = match wanted {
+                    Rows::First(n) => (Wanted::First(n), true),
+                    Rows::All => (Wanted::All, true),
+                    Rows::Top {
+                        keys,
+                        limit,
+                        offset,
+                        stable,
+                    } => {
+                        let keys = keys
+                            .into_iter()
+                            .map(|(name, descending, nulls_last)| {
+                                let key = OrderKey {
+                                    expr: col(name).bind(dtype).ok()?,
+                                    descending,
+                                    nulls_first: !nulls_last,
+                                };
+                                key.supported().then_some(key)
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        if keys.is_empty() {
+                            return None;
+                        }
+                        // A stable sort has an implicit final key, the input ordinal.
+                        let wanted = Wanted::TopN(TopN {
+                            keys,
+                            limit,
+                            offset,
+                            complete: !stable,
+                            float_order: FloatOrder::Canonical,
+                        });
+                        (wanted, stable)
+                    }
+                };
+                (emit, wanted, schema, ordered)
             }
         };
         Some(Prepared {

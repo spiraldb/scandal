@@ -35,6 +35,7 @@ class Pushdown(unittest.TestCase):
         frame.write_parquet(path, row_group_size=23)
         cls.native = pl.scan_parquet(path)
         cls.ours = scandal.scan_parquet(path)
+        cls.path = path
 
     def compare(self, plan, *, pushed=True, ordered=True):
         query = plan(self.ours)
@@ -83,3 +84,24 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.group_by("s", "f").agg(col("i").sum()), ordered=False)
         self.compare(lambda q: q.group_by("s", maintain_order=True).len(), pushed=False)
         self.compare(lambda q: q.select(col("f").sum()), pushed=False)
+
+    def test_semi_join(self):
+        for equal in (False, True):
+            for name, values in [
+                ("k", [1, 1, None]), ("s", ["red", "blue", None]),
+                ("f", [-0.0, float("nan"), None]), ("k", []),
+            ]:
+                build = pl.DataFrame({"other": values}, schema={"other": self.native.collect_schema()[name]})
+                self.compare(lambda q: q.join(
+                    build.lazy(), left_on=name, right_on="other", how="semi",
+                    nulls_equal=equal, maintain_order="left",
+                ))
+        self.compare(lambda q: q.join(
+            scandal.scan_parquet(self.path).filter(col("id") < 5).select("k"), on="k", how="semi", maintain_order="left"
+        ))
+
+    def test_slice(self):
+        self.compare(lambda q: q.filter(col("k") == 1).head(32))
+        self.compare(lambda q: q.filter(col("k") > 0).slice(20, 67))
+        self.compare(lambda q: q.slice(504, 20).select("f", "k"))
+        self.compare(lambda q: q.slice(-10, 5), pushed=False)

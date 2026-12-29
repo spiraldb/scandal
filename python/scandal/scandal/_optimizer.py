@@ -63,10 +63,10 @@ def _input(v, index):
     return table, predicate
 
 
-def _batches(plan):
+def _batches(plan, advice=None):
     # The finish can project or slice the intermediate output.
     def source(columns, predicate, n_rows, batch_size):
-        for batch in plan.start():
+        for batch in plan.start(advice):
             df = pl.DataFrame(batch)
             if columns is not None:
                 df = df.select(pl.selectors.by_name(columns))
@@ -82,12 +82,67 @@ def _batches(plan):
     return register_io_source(source, schema=pl.Schema(plan), validate_schema=True)
 
 
-def _scan(v, index, operation):
+def _prepare(v, index, operation):
     table, predicate = _input(v, index)
     plan = table.prepare(json.dumps(dict(filter=predicate, operation=operation)))
     if plan is None:
         raise Unsupported
-    return _batches(plan)
+    return plan
+
+
+def _rows(v, index, schema, wanted="All"):
+    return _prepare(v, index, {"Rows": dict(columns=list(schema), wanted=wanted)})
+
+
+def _bounds(name, keys, nulls_equal):
+    # Publish only facts about the whole build. Polars still checks every tuple.
+    x = pl.col(name)
+    low, high = keys.min(), keys.max()
+    if low is None:
+        test = pl.lit(False)
+    elif keys.dtype.is_float() and not (math.isfinite(low) and math.isfinite(high)):
+        test = x.is_not_null()
+    else:
+        test = (x >= pl.lit(low, keys.dtype)) & (x <= pl.lit(high, keys.dtype))
+        if keys.dtype.is_float():
+            test = test | x.is_nan()
+    if nulls_equal and keys.null_count():
+        test = test | x.is_null()
+    return test.meta.serialize(format="json")
+
+
+def _semi(v, node, schema):
+    # Inner joins omit validation in this IR. Pruning could hide duplicate keys.
+    how, equal, sliced, _, _, order = node.options
+    if (how != "Semi" or node.predicate is not None or sliced is not None
+            or order not in ("none", "left")):
+        raise Unsupported
+    left = [_column(v, key.node) for key in node.left_on]
+    right = [_column(v, key.node) for key in node.right_on]
+    if not left or len(set(right)) != len(right):
+        raise Unsupported
+    pairs = list(zip(left, right, strict=True))
+    probe = _rows(v, node.input_left, schema)
+    v.set_node(node.input_right)
+    other = v.view_current_node()
+    types = v.get_schema()
+    for a, b in pairs:
+        dtype = types[b]
+        if schema[a] != dtype or not (dtype.is_integer() or dtype.is_float() or dtype == pl.String):
+            raise Unsupported
+    if isinstance(other, ir.DataFrameScan) and other.selection is None:
+        build = pl.DataFrame._from_pydf(other.df).select(pl.selectors.by_name(right))
+    else:
+        # Both sides have bound exactly. Read the build keys once and retain them
+        # for the actual semi join, including nulls and repeated keys.
+        plan = _rows(v, node.input_right, right)
+        empty = pl.DataFrame(schema=pl.Schema(plan))
+        build = pl.concat([empty, *(pl.DataFrame(batch) for batch in plan.start())])
+    advice = [_bounds(a, build[b], equal) for a, b in pairs]
+    return _batches(probe, advice).join(
+        build.lazy(), left_on=left, right_on=right, how="semi",
+        nulls_equal=equal, maintain_order=order,
+    )
 
 
 def _aggregate(v, node, schema):
@@ -137,7 +192,7 @@ def _aggregate(v, node, schema):
         finish.append(value.alias(agg.output_name))
     if not keys and not finish:
         raise Unsupported
-    frame = _scan(v, node.input, {"Aggregate": dict(keys=keys, measures=measures)})
+    frame = _batches(_prepare(v, node.input, {"Aggregate": dict(keys=keys, measures=measures)}))
     if not keys:
         return frame.select(finish)
     groups = [pl.col(f"k{i}").alias(key.output_name) for i, key in enumerate(node.keys)]
@@ -150,6 +205,12 @@ def _rewrite(v):
     if isinstance(node, ir.SimpleProjection):
         v.set_node(node.input)
         return _rewrite(v).select(pl.selectors.by_name(list(schema)))
+    if isinstance(node, ir.Join):
+        return _semi(v, node, schema)
+    if isinstance(node, ir.Slice) and node.offset >= 0:
+        first = {"First": node.offset + node.len}
+        frame = _batches(_rows(v, node.input, schema, first))
+        return frame.slice(node.offset, node.len)
     if isinstance(node, (ir.Select, ir.GroupBy)):
         return _aggregate(v, node, schema)
     if not isinstance(node, ir.Sort):
@@ -164,9 +225,9 @@ def _rewrite(v):
         if offset < 0:
             raise Unsupported
         keys = list(zip(names, descending, last, strict=True))
-        top = dict(columns=list(schema), keys=keys, limit=limit, offset=offset, stable=stable)
+        top = dict(keys=keys, limit=limit, offset=offset, stable=stable)
         try:
-            frame = _scan(v, node.input, {"Top": top})
+            frame = _batches(_rows(v, node.input, schema, {"Top": top}))
         except Unsupported:
             v.set_node(node.input)
             frame = _rewrite(v)

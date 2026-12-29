@@ -125,9 +125,17 @@ impl Pushdown {
         PyCapsule::new_with_value(py, schema, c"arrow_schema")
     }
 
-    fn start(&mut self, py: Python<'_>) -> PyResult<Stream> {
-        let plan = self.0.take().ok_or_else(|| error("scan already started"))?;
-        py.detach(move || plan.start()).map(Stream).map_err(error)
+    #[pyo3(signature = (advice=None))]
+    fn start(&mut self, py: Python<'_>, advice: Option<Vec<Option<String>>>) -> PyResult<Stream> {
+        let mut plan = self.0.take().ok_or_else(|| error("scan already started"))?;
+        py.detach(move || {
+            if let Some(terms) = advice {
+                plan.advise(&terms);
+            }
+            plan.start()
+        })
+        .map(Stream)
+        .map_err(error)
     }
 }
 
