@@ -19,6 +19,7 @@ arrow.workspace = true
 vortex.workspace = true
 vortex-file.workspace = true
 vortex-session.workspace = true
+allocator-api2 = "0.2.21"
 pyo3 = "0.30"
 mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }
 

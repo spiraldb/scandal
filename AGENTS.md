@@ -11,6 +11,7 @@
 3. **Sans-IO execution core**:
    - Whatever needs bytes returns a value that is ready or names what is missing (`Cell`, `Lookup`). Planning, scheduling and decoding hold no futures. The only async code drives a host's own calls when it opens a table.
    - Keep syscalls, blocking locks across waits, runtime spawns and clock reads out of the engine. Hosts pass timestamps as explicit `u64` nanoseconds. See `crates/scandal-datafusion/src/host.rs` for an example.
+   - Hosts supply the allocator for value buffers through the session (`MemorySessionExt::with_allocator`). Allocate every buffer that can reach a host with `ctx.allocator()`, so the host's memory policy and accounting cover it. Private scratch may use the process allocator.
 4. **Isolated pure `kernel/` modules**:
    - Row sets, searches, grouping, estimation and similar algorithms sit in synchronous zero-I/O code in `crates/scandal/src/kernel/` and `crates/scandal-core/src/row_set/`, for direct differential testing and benchmarking.
 5. **High-Signal Testing Only**:

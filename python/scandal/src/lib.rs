@@ -11,7 +11,11 @@ use scandal::format::Options;
 use scandal::session::ScanSessionExt;
 use scandal_polars::{Batches, Host, Table};
 use vortex::VortexSessionDefault;
+use vortex::array::memory::MemorySessionExt;
+use vortex::buffer::BufferAllocatorRef;
 use vortex_session::VortexSession;
+
+mod allocator;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -34,10 +38,12 @@ fn decode_list(bytes: &[u8]) -> Option<Vec<ArrayRef>> {
         .collect()
 }
 
-fn host(workers: usize) -> PyResult<&'static Arc<Host>> {
+fn host(workers: usize, buffers: BufferAllocatorRef) -> PyResult<&'static Arc<Host>> {
     static POOL: OnceLock<Result<Arc<Host>, String>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let session = VortexSession::default().with_scan_plugins();
+        let session = VortexSession::default()
+            .with_scan_plugins()
+            .with_allocator(buffers);
         vortex_file::register_default_encodings(&session);
         Host::new(session, workers, scandal_formats::defaults(), decode_list)
             .map_err(|e| e.to_string())
@@ -134,8 +140,9 @@ fn bind(
     options: Options,
     workers: usize,
 ) -> PyResult<Binding> {
+    let buffers = allocator::polars(py)?;
     py.detach(move || {
-        let host = host(workers)?;
+        let host = host(workers, buffers)?;
         host.open(&name, paths, options).map(Binding).map_err(error)
     })
 }
