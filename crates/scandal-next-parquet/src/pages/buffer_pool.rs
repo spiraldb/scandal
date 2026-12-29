@@ -184,19 +184,41 @@ pub(crate) struct CodeStorage(Buffer<u32>);
 
 impl CodeStorage {
     pub fn acquire(capacity: usize) -> BufferMut<u32> {
+        // Bytes owners expose only their visible length. Reuse at most
+        // the extra capacity a fresh aligned allocation could have.
+        let largest = capacity + Alignment::DEFAULT_ALIGNMENT.as_usize() / size_of::<u32>();
         CODES
             .try_with(|cell| {
                 let mut pool = cell.try_borrow_mut().ok()?;
                 let (i, _) = pool
                     .iter()
                     .enumerate()
-                    .filter(|(_, b)| b.capacity() >= capacity)
+                    .filter(|(_, b)| (capacity..=largest).contains(&b.capacity()))
                     .min_by_key(|(_, b)| b.capacity())?;
                 Some(pool.swap_remove(i))
             })
             .ok()
             .flatten()
             .unwrap_or_else(|| BufferMut::with_capacity(capacity))
+    }
+
+    pub fn release(mut buf: BufferMut<u32>) {
+        if !(MIN_POOLED_BYTES..=MAX_LOCAL_POOL_BYTES).contains(&(buf.capacity() * size_of::<u32>()))
+        {
+            return;
+        }
+        buf.clear();
+        let _ = CODES.try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut() {
+                while pool.len() >= MAX_LOCAL_BUFFERS
+                    || pool.iter().map(BufferMut::capacity).sum::<usize>() + buf.capacity()
+                        > MAX_LOCAL_POOL_BYTES / size_of::<u32>()
+                {
+                    pool.remove(0);
+                }
+                pool.push(buf);
+            }
+        });
     }
 
     pub fn share(buf: BufferMut<u32>) -> Buffer<u32> {
@@ -219,17 +241,8 @@ impl AsRef<[u8]> for CodeStorage {
 
 impl Drop for CodeStorage {
     fn drop(&mut self) {
-        if let Ok(mut buf) = std::mem::take(&mut self.0).try_into_mut() {
-            buf.clear();
-            let _ = CODES.try_with(|cell| {
-                if let Ok(mut pool) = cell.try_borrow_mut()
-                    && pool.len() < MAX_LOCAL_BUFFERS
-                    && pool.iter().map(BufferMut::capacity).sum::<usize>() + buf.capacity()
-                        <= MAX_LOCAL_POOL_BYTES / size_of::<u32>()
-                {
-                    pool.push(buf);
-                }
-            });
+        if let Ok(buf) = std::mem::take(&mut self.0).try_into_mut() {
+            Self::release(buf);
         }
     }
 }

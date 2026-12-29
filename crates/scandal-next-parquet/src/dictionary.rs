@@ -222,6 +222,7 @@ impl Codes {
 
     pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
         let validity = finalize_validity(self.validity, dtype)?;
+        CodeStorage::release(self.scratch);
         let values = if self.pooled {
             CodeStorage::share(self.codes)
         } else {
