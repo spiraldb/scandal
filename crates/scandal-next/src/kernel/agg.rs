@@ -33,7 +33,6 @@ enum AccumulatorSlot {
         partial_dtype: Option<DType>,
         reduction: Reduction,
         acc: AccumulatorRef,
-
         unrestricted: bool,
     },
 }
@@ -67,14 +66,14 @@ impl AccumulatorSlot {
             AccumulatorSlot::Accumulator {
                 input: expr,
                 acc,
-                func,
+                reduction,
                 ..
             } => {
-                if widen::supports_widened_cast(func)
+                if reduction.supports_widened_cast()
                     && let Some(inner_expr) = widen::unwrap_int_to_f64_cast(expr)
                 {
                     let inner = cse.eval(batch, inner_expr, ctx)?;
-                    widen::accumulate_widened(func, acc, &inner, expr.dtype(), ctx)?;
+                    widen::accumulate_widened(*reduction, acc, &inner, expr.dtype(), ctx)?;
                     return Ok(());
                 }
                 let evaluated = cse.eval(batch, expr, ctx)?;
@@ -86,7 +85,7 @@ impl AccumulatorSlot {
                 } else {
                     evaluated
                 };
-                AccumulatorSlot::accumulate(func, acc, typed_batch, ctx)?;
+                AccumulatorSlot::accumulate(*reduction, acc, typed_batch, ctx)?;
             }
         }
         Ok(())
@@ -155,7 +154,7 @@ impl AccumulatorSet {
             .map(AccumulatorSlot::new)
             .collect::<VortexResult<_>>()?;
         let use_counts = ExprUseCounts::from_requests(requests, |req| {
-            if widen::supports_widened_cast(req.func()) {
+            if req.reduction().supports_widened_cast() {
                 req.input().and_then(widen::unwrap_int_to_f64_cast)
             } else {
                 None

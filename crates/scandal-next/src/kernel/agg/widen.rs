@@ -1,10 +1,6 @@
 //! Direct widening `int -> f64` scalar aggregate fast paths (zero `PrimitiveArray<f64>`
 //! materialization for `SUM(Cast(int, f64))` / `COUNT(Cast(int, f64))`).
 
-use vortex_array::aggregate_fn::fns::count::Count;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::{Constant, Primitive, PrimitiveArray};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
@@ -17,7 +13,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::kernel::float_sum::sum_slice_as_f64;
-use crate::plan::{AccumulatorRef, AggregateFnRef};
+use crate::plan::{AccumulatorRef, Reduction, SumKind};
 
 /// Returns the inner integer expression when `expr` is an infallible widening
 /// `Cast(int_expr, Float64)` whose validity is identical to `int_expr`.
@@ -37,15 +33,19 @@ pub(crate) fn unwrap_int_to_f64_cast(expr: &BoundExpression) -> Option<&BoundExp
     inner.dtype().is_int().then_some(inner)
 }
 
-#[inline]
-pub(super) fn supports_widened_cast(func: &AggregateFnRef) -> bool {
-    func.is::<Sum>() || func.is::<SumV2>() || func.is::<Count>() || func.is::<NullCount>()
+impl Reduction {
+    pub(super) fn supports_widened_cast(self) -> bool {
+        matches!(
+            self,
+            Self::Sum(SumKind::Legacy | SumKind::SumV2 { .. }) | Self::Count { .. } | Self::Nulls
+        )
+    }
 }
 
 /// Accumulates `COUNT` / `NULL_COUNT` / `SUM` / `SUM_V2` over a `Cast(int_expr, f64)` directly
 /// from the evaluated integer `inner` array without materializing a `PrimitiveArray<f64>`.
 pub(super) fn accumulate_widened(
-    func: &AggregateFnRef,
+    reduction: Reduction,
     acc: &mut AccumulatorRef,
     inner: &ArrayRef,
     target_dtype: &DType,
@@ -55,13 +55,13 @@ pub(super) fn accumulate_widened(
     if n == 0 {
         return Ok(());
     }
-    if func.is::<Count>() || func.is::<NullCount>() {
+    if matches!(reduction, Reduction::Count { .. } | Reduction::Nulls) {
         let valid_count = match inner.validity()? {
             Validity::NonNullable | Validity::AllValid => n as u64,
             Validity::AllInvalid => 0,
             Validity::Array(_) => inner.validity()?.execute_mask(n, ctx)?.true_count() as u64,
         };
-        let count = if func.is::<Count>() {
+        let count = if matches!(reduction, Reduction::Count { .. }) {
             valid_count
         } else {
             (n as u64) - valid_count

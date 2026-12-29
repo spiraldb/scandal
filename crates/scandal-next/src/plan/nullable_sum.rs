@@ -7,10 +7,9 @@ use vortex_array::aggregate_fn::fns::sum_v2::{SumV2, SumV2Partial};
 use vortex_array::aggregate_fn::{
     AggregateArgs, AggregateFnId, AggregateFnVTable, NumericalAggregateOpts,
 };
-use vortex_array::dtype::{DType, Nullability::NonNullable};
+use vortex_array::dtype::{DType, DecimalDType, DecimalType, Nullability::NonNullable};
 use vortex_array::scalar::{DecimalValue, Scalar};
-use vortex_array::{ArrayRef, Columnar, ExecutionCtx};
-use vortex_array::{Canonical, dtype::DecimalType};
+use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::{VortexSession, registry::CachedId};
 
@@ -20,6 +19,11 @@ pub struct NullableSum;
 type Args<'a> = AggregateArgs<'a, NumericalAggregateOpts>;
 
 impl NullableSum {
+    pub(super) fn covers(input: DecimalDType, output: DecimalDType) -> bool {
+        const ROW_DIGITS: u8 = u64::MAX.ilog10() as u8 + 1;
+        output.precision() >= input.precision() + ROW_DIGITS
+    }
+
     // A u64-sized bag can add twenty digits. SumV2 adds ten digits
     // itself. Widen its type argument without casting the input arrays.
     fn state_input(opts: &NumericalAggregateOpts, input: &DType) -> Option<DType> {
@@ -123,7 +127,7 @@ impl AggregateFnVTable for NullableSum {
             && !batch.is_empty()
             && let Some(&out) = args.return_dtype.as_decimal_opt()
             && let Some(input) = args.dtype.as_decimal_opt()
-            && out.precision() >= input.precision() + 20
+            && Self::covers(*input, out)
         {
             let valid = d.as_ref().validity()?.execute_mask(batch.len(), ctx)?;
             if let Some(total) = reduce(

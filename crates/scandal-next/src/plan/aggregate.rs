@@ -164,7 +164,6 @@ impl AggRequest {
     /// Every prefix fits, even for a bag of u64::MAX rows. Decimal widening
     /// may be capped at the maximum precision.
     fn exact_sum(&self, kind: SumKind) -> bool {
-        const ROW_DIGITS: u8 = u64::MAX.ilog10() as u8 + 1;
         let dt = self.input().unwrap().dtype();
         matches!(kind, SumKind::Wide)
             || dt.is_unsigned_int()
@@ -173,7 +172,7 @@ impl AggRequest {
                     self.partial_dtype().is_some_and(|state| {
                         state
                             .as_decimal_opt()
-                            .is_some_and(|d| d.precision() >= input.precision() + ROW_DIGITS)
+                            .is_some_and(|d| super::NullableSum::covers(*input, *d))
                     })
                 })
     }

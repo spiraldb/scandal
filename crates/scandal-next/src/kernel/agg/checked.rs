@@ -3,7 +3,7 @@
 use vortex_array::aggregate_fn::combined::{Combined, PairOptions};
 use vortex_array::aggregate_fn::fns::mean::Mean;
 use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
+
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::{Constant, Primitive, PrimitiveArray};
 use vortex_array::dtype::{DType, PType};
@@ -12,7 +12,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
 use super::AccumulatorSlot;
-use crate::plan::{AccumulatorRef, AggregateFnRef};
+use crate::plan::{AccumulatorRef, AggregateFnRef, Reduction, SumKind};
 
 impl AccumulatorSlot {
     pub(super) fn accumulator(
@@ -37,14 +37,17 @@ impl AccumulatorSlot {
     }
 
     pub(super) fn accumulate(
-        func: &AggregateFnRef,
+        reduction: Reduction,
         acc: &mut AccumulatorRef,
         batch: ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         if !matches!(batch.dtype(), DType::Primitive(PType::I64, _))
             || batch.is::<Primitive>()
-            || !(func.is::<Sum>() || func.is::<SumV2>() || func.is::<Combined<Mean>>())
+            || !matches!(
+                reduction,
+                Reduction::Sum(SumKind::Legacy | SumKind::SumV2 { .. } | SumKind::Mean { .. })
+            )
         {
             return acc.accumulate(&batch, ctx);
         }
@@ -106,6 +109,7 @@ impl AccumulatorSlot {
 
 #[cfg(test)]
 mod tests {
+    use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
     use vortex_array::arrays::{ConstantArray, DictArray};
     use vortex_array::scalar::Scalar;
     use vortex_array::stats::Precision;

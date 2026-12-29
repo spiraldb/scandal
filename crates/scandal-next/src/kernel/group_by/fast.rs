@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use super::*;
-use crate::plan::SumKind;
-use crate::plan::{NanPolicy, Reduction};
+use crate::plan::{NanPolicy, Reduction, SumKind, TotalOrderFloatPartial};
 use std::cmp::Ordering;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -56,11 +55,8 @@ impl FastAggKind {
             _ => return None,
         };
         if let NanPolicy::Total(width) = order {
-            return matches!(input_dtype, DType::Primitive(p,_) if *p==width).then_some(if max {
-                Self::TotalMax
-            } else {
-                Self::TotalMin
-            });
+            return matches!(input_dtype, DType::Primitive(p, _) if *p == width)
+                .then_some(if max { Self::TotalMax } else { Self::TotalMin });
         }
         let op = if max { IntegerOp::Max } else { IntegerOp::Min };
         match input_dtype {
@@ -93,12 +89,14 @@ impl FastAggKind {
 }
 
 impl Slots<'_> {
-    fn integers<T: Copy, S: NativePType + From<T>>(
+    /// Null means no contribution. The first present value initializes the
+    /// state, so an extremum never requires a sentinel or changes NaN bits.
+    fn fold_present<T: Copy, S: Copy + Default + From<T>>(
         &self,
         input: &[T],
         valid: &Mask,
         combine: impl Fn(S, S) -> S,
-    ) -> ArrayRef {
+    ) -> impl Iterator<Item = Option<S>> {
         let mut states = vec![S::default(); self.counts.len()];
         let mut present = vec![false; self.counts.len()];
         let all_valid = valid.all_true();
@@ -110,10 +108,18 @@ impl Slots<'_> {
                 present[s] = true;
             }
         }
-        PrimitiveArray::from_option_iter(
-            self.active.iter().map(|&s| present[s].then_some(states[s])),
-        )
-        .into_array()
+        self.active
+            .iter()
+            .map(move |&s| present[s].then_some(states[s]))
+    }
+
+    fn primitives<T: Copy, S: NativePType + From<T>>(
+        &self,
+        input: &[T],
+        valid: &Mask,
+        combine: impl Fn(S, S) -> S,
+    ) -> ArrayRef {
+        PrimitiveArray::from_option_iter(self.fold_present(input, valid, combine)).into_array()
     }
 
     fn decimals<T: NativeDecimalType>(
@@ -123,28 +129,11 @@ impl Slots<'_> {
         op: DecimalOp,
         dec_dtype: vortex_array::dtype::DecimalDType,
     ) -> ArrayRef {
-        let mut states = vec![T::default(); self.counts.len()];
-        let mut present = vec![false; self.counts.len()];
-        let all_valid = valid.all_true();
-        for (row, (&value, &slot)) in input.iter().zip(self.rows).enumerate() {
-            if all_valid || valid.value(row) {
-                let s = slot as usize;
-                states[s] = if present[s] {
-                    match op {
-                        DecimalOp::Min => states[s].min(value),
-                        DecimalOp::Max => states[s].max(value),
-                    }
-                } else {
-                    value
-                };
-                present[s] = true;
-            }
-        }
-        DecimalArray::from_option_iter(
-            self.active.iter().map(|&s| present[s].then_some(states[s])),
-            dec_dtype,
-        )
-        .into_array()
+        let values = self.fold_present(input, valid, |a: T, b| match op {
+            DecimalOp::Min => a.min(b),
+            DecimalOp::Max => a.max(b),
+        });
+        DecimalArray::from_option_iter(values, dec_dtype).into_array()
     }
 
     pub(super) fn accumulate(
@@ -284,10 +273,10 @@ impl Slots<'_> {
                     ($input:ty, $wide:ty) => {{
                         let values = prim.as_slice::<$input>();
                         let states = match operation {
-                            IntegerOp::Min => self.integers(values, &valid, <$wide>::min),
-                            IntegerOp::Max => self.integers(values, &valid, <$wide>::max),
+                            IntegerOp::Min => self.primitives(values, &valid, <$wide>::min),
+                            IntegerOp::Max => self.primitives(values, &valid, <$wide>::max),
                             IntegerOp::WrappingSum => {
-                                self.integers(values, &valid, <$wide>::wrapping_add)
+                                self.primitives(values, &valid, <$wide>::wrapping_add)
                             }
                         };
                         if let DType::Extension(ext) = out_dt {
@@ -369,25 +358,18 @@ impl Slots<'_> {
                 }
             }
             FastAggKind::TotalMin | FastAggKind::TotalMax => {
-                let is_min = matches!(kind, FastAggKind::TotalMin);
+                let max = matches!(kind, FastAggKind::TotalMax);
                 let prim = input_arr
-                    .ok_or_else(|| vortex_error::vortex_err!("missing total-order input"))?
+                    .ok_or_else(|| vortex_err!("missing total-order input"))?
                     .execute::<PrimitiveArray>(ctx)?;
-                let vmask = prim.validity()?.execute_mask(prim.len(), ctx)?;
-                macro_rules! total {
-                    ($t:ty) => {
-                        self.integers(prim.as_slice::<$t>(), &vmask, |a: $t, b: $t| {
-                            if a.total_cmp(&b).is_lt() == is_min {
-                                a
-                            } else {
-                                b
-                            }
-                        })
-                    };
-                }
+                let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
                 Ok(match prim.ptype() {
-                    PType::F32 => total!(f32),
-                    PType::F64 => total!(f64),
+                    PType::F32 => self.primitives(prim.as_slice::<f32>(), &valid, |a, b| {
+                        TotalOrderFloatPartial::choose_f32(a, b, max)
+                    }),
+                    PType::F64 => self.primitives(prim.as_slice::<f64>(), &valid, |a, b| {
+                        TotalOrderFloatPartial::choose_f64(a, b, max)
+                    }),
                     other => vortex_bail!("expected float, got {other}"),
                 })
             }
