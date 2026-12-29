@@ -48,6 +48,7 @@ mod lookup;
 pub(super) struct Bound {
     deferred: Option<Arc<dyn Table>>,
     metadata: Option<Arc<Files>>,
+    snapshot: Option<blake3::Hash>,
     pub plan: Arc<Plan>,
     pub(super) rows: Cardinality,
     files: Arc<Files>,
@@ -103,16 +104,16 @@ impl Bound {
         }
     }
 
-    pub(super) fn revision(&self) -> Option<Vec<u8>> {
-        if matches!(self.files.format, Source::Table(_)) {
-            return None;
-        }
+    pub(super) fn revision(&self, query: Option<super::files::Query>) -> Option<Vec<u8>> {
         // DuckDB serializes the ordered paths and arguments separately. Within
         // this query a common scan pins each unopened path on first use. Every
         // observation already used at bind must agree before scans can merge.
-        let query = self.query?;
+        let query = query?;
         let mut key = query.connection.to_le_bytes().to_vec();
         key.extend_from_slice(&query.active.to_le_bytes());
+        if matches!(self.files.format, Source::Table(_)) {
+            key.extend_from_slice(self.snapshot?.as_bytes());
+        }
         for i in 0..self.files.list.locations.len() {
             if let Some(snapshot) = self.files.list.version(i) {
                 let revision = snapshot.position_revision();
@@ -133,10 +134,9 @@ impl Bound {
         result: &BindResultRef,
         input: BindInput<'_>,
         context: cpp::duckdb_client_context,
-        allow_statistics: bool,
+        query: Option<super::files::Query>,
     ) -> VortexResult<Self> {
         let session = input.session.clone();
-        let current = super::files::Query::current(context);
         let options = format.parse_encoded(input.args)?;
         let format = format.bind(&options)?;
         let args = cache_args(&options);
@@ -168,6 +168,7 @@ impl Bound {
             return Ok(Self {
                 deferred: None,
                 metadata: None,
+                snapshot: None,
                 plan: Arc::new(Plan::concat(dtype, vec![])?),
                 rows: Cardinality::Estimate(0),
                 files,
@@ -182,15 +183,22 @@ impl Bound {
                 vortex_bail!("{} expects a single location", table.name());
             };
             let open = table.open(path, &options, formats, &session, link)?;
-            let (table, metadata) = open.run(&file)?;
+            let mut resolver = file.resolver();
+            *resolver.key.get_mut() = Some(Box::default());
+            let (table, metadata) = open.run(&resolver)?;
+            let snapshot = metadata
+                .as_ref()
+                .and(resolver.key.into_inner())
+                .map(|k| k.finalize());
             if let Lookup::Ready(plan) = table.plan(None)? {
                 let files = files.for_plan(&plan)?;
                 let rows = table
                     .count()
                     .or_else(|| plan.cardinality(&session))
                     .unwrap_or(Cardinality::Estimate(0));
-                let mut bound = Self::new(files, plan, rows, current.filter(|_| allow_statistics));
+                let mut bound = Self::new(files, plan, rows, query);
                 bound.metadata = metadata;
+                bound.snapshot = snapshot;
                 return Ok(bound);
             }
             let plan = Arc::new(Plan::concat(table.dtype().clone(), vec![])?);
@@ -198,6 +206,7 @@ impl Bound {
                 rows: table.count().unwrap_or(Cardinality::Estimate(1)),
                 deferred: Some(table),
                 metadata,
+                snapshot,
                 plan,
                 files,
                 query: None,
@@ -253,7 +262,6 @@ impl Bound {
         let estimated_rows = plan
             .cardinality(&files.session)
             .map_or(0, Cardinality::rows);
-        let query = current.filter(|_| allow_statistics);
         Ok(Self::new(files, plan, estimated_rows.into(), query))
     }
 
@@ -271,6 +279,7 @@ impl Bound {
         Self {
             deferred: None,
             metadata: None,
+            snapshot: None,
             plan,
             rows,
             files,
@@ -288,7 +297,7 @@ impl Bound {
             return Ok((Arc::clone(&self.files), Arc::clone(&self.plan)));
         };
         let file = File::new(Arc::clone(&self.files), context);
-        let (plan, _) = table.plan(predicate)?.run(&file)?;
+        let (plan, _) = table.plan(predicate)?.run(&file.resolver())?;
         Ok((self.files.for_plan(&plan)?, plan))
     }
 
@@ -303,7 +312,9 @@ impl Bound {
         for i in 0..self.files.list.locations.len() {
             if self.files.list.version(i).is_none() {
                 if let Source::File(reader) = &self.files.format {
-                    reader.check(&self.files.list.locations[i])?.run(&file)?;
+                    reader
+                        .check(&self.files.list.locations[i])?
+                        .run(&file.resolver())?;
                 }
                 file.fetch(
                     Span {
@@ -547,7 +558,9 @@ impl File {
             vortex_bail!("expected a file reader");
         };
         let i = index as usize;
-        format.check(&files.list.locations[i])?.run(self)?;
+        format
+            .check(&files.list.locations[i])?
+            .run(&self.resolver())?;
         let len = files.snapshot(i)?.len();
         let tail = if files.remote {
             Span::first(index, len, files.list.locations.len(), files.link())
