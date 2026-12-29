@@ -11,7 +11,7 @@ use scandal::kernel::wrapping_math::WrappingIntMath;
 use scandal::plan::{Emit, FieldOrdinal, RowSet};
 use scandal::scan::{Config, Memory, Query, Sources, Stats, Wanted};
 use scandal::values::Store;
-use scandal_store::now;
+use scandal_store::{Files,now};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -83,6 +83,7 @@ impl Host {
 pub struct Table {
     host: Arc<Host>,
     bound: source::Bound,
+    checks: Vec<Arc<Files>>,
     pub schema: Schema,
 }
 
@@ -176,7 +177,12 @@ impl Table {
             Job::Scan(query) => query.filter.as_ref(),
             Job::Take(..) => None,
         };
-        let (input, plan) = self.bound.resolve(&self.host, filter, columns)?;
+        let mut checks = self.checks.clone();
+        let (input, plan) = self.bound.resolve(&self.host, filter, columns, &mut checks)?;
+        checks.push(Arc::clone(&input));
+        for files in &checks {
+            files.check_local()?;
+        }
         let host = &self.host;
         let wake = Arc::new(Notify::new());
         let signal = Arc::clone(&wake);
@@ -244,6 +250,7 @@ impl Table {
             scan,
             receive,
             tasks,
+            checks,
             pending: BTreeMap::new(),
             sequence: 0,
             mask: None,
@@ -259,6 +266,7 @@ pub struct Batches {
     scan: Arc<Running>,
     receive: mpsc::Receiver<(u64, Delivery)>,
     tasks: JoinSet<VortexResult<()>>,
+    checks: Vec<Arc<Files>>,
     pending: BTreeMap<u64, Delivery>,
     sequence: u64,
     /// Indices of the original conjuncts Polars must evaluate.
@@ -291,6 +299,7 @@ impl Batches {
                         if !self.pending.is_empty() {
                             return Err(vortex_err!("missing output batch {}", self.sequence));
                         }
+                        for files in &self.checks { files.check_local()?; }
                         return Ok(None);
                     }
                 }

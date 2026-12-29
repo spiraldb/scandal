@@ -46,6 +46,7 @@ impl Bound {
         host: &Host,
         filter: Option<&BoundExpression>,
         columns: Option<Vec<String>>,
+        checks: &mut Vec<Arc<Files>>,
     ) -> VortexResult<(Arc<Files>, Arc<Plan>)> {
         match self {
             Self::Files(input, plan, project) => {
@@ -63,6 +64,7 @@ impl Bound {
                     .block_on(table.plan(filter)?.run_async(&resolver))?;
                 let files =
                     resolver.snapshot(&plan, metadata.as_ref().or(input.metadata.as_ref()))?;
+                checks.extend(resolver.take_local());
                 Ok((files, plan))
             }
         }
@@ -235,6 +237,7 @@ impl Host {
         Ok(Some(Table {
             host: Arc::clone(self),
             bound,
+            checks: resolver.take_local(),
             schema,
         }))
     }

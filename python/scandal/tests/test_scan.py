@@ -209,6 +209,21 @@ class Scan(unittest.TestCase):
         with self.assertRaises(pl.exceptions.PolarsError):
             frame.filter(strict)
 
+    def test_replaced_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, replacement = Path(tmp) / "a.parquet", Path(tmp) / "b.parquet"
+            pl.DataFrame({"id": range(50)}).write_parquet(path, row_group_size=5)
+            pl.DataFrame({"id": [-1]}).write_parquet(replacement)
+            lf = scandal.scan_parquet(path)
+            stream = lf._io_source._scandal_table.scan(["id"], [], None, 2)
+            next(stream)
+            os.replace(replacement, path)
+            with self.assertRaisesRegex(RuntimeError, "file changed"):
+                list(stream)
+            for q in (lf.select(pl.len()), lf.filter(col("id") > 999999)):
+                with self.assertRaisesRegex(RuntimeError, "file changed"):
+                    q.collect()
+
     def test_cancel_and_reuse(self):
         table = scandal._native.bind(
             "parquet",

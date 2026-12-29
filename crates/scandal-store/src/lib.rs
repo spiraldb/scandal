@@ -836,7 +836,8 @@ impl Files {
         }
     }
 
-    fn check_local(&self) -> VortexResult<()> {
+    /// Check bound local revisions on a blocking host thread.
+    pub fn check_local(&self) -> VortexResult<()> {
         for (i, entry) in self.0.locations.iter().enumerate() {
             if let Location::Path(path) = entry
                 && self.0.version(i).is_some()

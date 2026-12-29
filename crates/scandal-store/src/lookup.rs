@@ -21,6 +21,7 @@ pub struct Resolver<'a> {
     session: &'a VortexSession,
     store: Arc<Store>,
     bank: Arc<Memory>,
+    local: Mutex<Vec<Arc<Files>>>,
     pub listed: Mutex<HashMap<String, ObjectMeta>>,
 }
 
@@ -38,9 +39,15 @@ impl<'a> Resolver<'a> {
             session,
             store: Arc::clone(store),
             bank,
+            local: Default::default(),
             listed: Default::default(),
         }
     }
+    /// Include all local manifests in validation, even across deferred lookups.
+    pub fn take_local(&self) -> Vec<Arc<Files>> {
+        std::mem::take(&mut *self.local.lock())
+    }
+
     pub fn snapshot(&self, plan: &Plan, metadata: Option<&Arc<Files>>) -> VortexResult<Arc<Files>> {
         let list = Directory::from_plan(plan, |p| (self.locate)(&p))?
             .with_metadata(metadata.map(|f| &f.0));
@@ -148,11 +155,11 @@ impl<'a> Resolver<'a> {
                 list.publish(i, v.revision());
             }
         }
-        Ok(Files::snapshot(
-            list,
-            Arc::clone(&self.store),
-            self.formats.clone(),
-        ))
+        let files = Files::snapshot(list, Arc::clone(&self.store), self.formats.clone());
+        if files.4 {
+            self.local.lock().push(Arc::clone(&files));
+        }
+        Ok(files)
     }
 }
 
