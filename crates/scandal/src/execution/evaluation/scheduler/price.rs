@@ -6,8 +6,7 @@ use smallvec::SmallVec;
 
 type Piece = (Address, Input<VortexResult<Bytes>, Op>);
 
-/// Scan nanoseconds. A trip exposes one remaining wait, regardless of
-/// the input count. Wire and setup still cost work under cover.
+/// Scan nanoseconds. Independent inputs share a wait and occupy reader slots.
 #[derive(Clone, Copy, Default)]
 struct Trip {
     wait: f64,
@@ -40,6 +39,7 @@ impl Trip {
 pub(crate) struct Price {
     link: Estimate,
     spans: f64,
+    depth: f64,
     queued: u64,
     piece: f64,
     workers: f64,
@@ -52,10 +52,12 @@ impl Price {
 
     pub(crate) fn of<W>(io: &Reads<W>, workers: usize, open: usize) -> Self {
         let spans = open.max(1) as f64;
+        let depth = io.link.depth();
         let workers = spans.min(workers as f64);
         Self {
             spans,
-            link: io.link.estimate(),
+            depth: if depth == 0 { f64::INFINITY } else { depth.max(io.link.flying()) as f64 },
+            link: io.link.capacity(),
             queued: io.outstanding(),
             piece: io.traffic.piece_ns() / workers,
             workers,
@@ -65,7 +67,7 @@ impl Price {
     // A fresh transfer pays one shared startup. A subscriber pays only
     // the time left on its maker. Keep the exposed wait for companions.
     fn latency(&self, trip: Trip) -> f64 {
-        trip.delay / self.spans
+        trip.delay * (1. / self.spans).max(trip.slots as f64 / self.depth)
     }
 
     fn cost(&self, trip: Trip) -> f64 {
@@ -617,6 +619,7 @@ mod tests {
         let price = Price {
             link: Estimate::OBJECT_STORE,
             spans: 100.,
+            depth: 100.,
             queued: 0,
             workers: 1.,
             piece: 0.,
@@ -643,6 +646,7 @@ mod tests {
             },
             queued: 10,
             spans: 1.,
+            depth: 1.,
             piece: 0.,
             workers: 1.,
         };
@@ -675,6 +679,7 @@ mod review {
             link: Estimate::OBJECT_STORE,
             queued: 100_000_000,
             spans: 10.,
+            depth: 10.,
             piece: 0.,
             workers: 1.,
         };

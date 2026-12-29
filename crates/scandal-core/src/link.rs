@@ -92,6 +92,7 @@ impl Work {
 #[derive(Default)]
 struct Totals {
     elapsed_ns: u64,
+    quickest: u64,
     reads: Work,
     weight: f64,
     /// Time with a read under way: the closed intervals, and the last one with the end of that before it.
@@ -113,8 +114,8 @@ pub struct Link {
         reason = "Use the same lock and poison recovery as the Loom model."
     )]
     totals: Mutex<Totals>,
-    // Setup, mean size, busy throughput, mean duration, fitted speed and aggregate delivery.
-    told: [AtomicU64; 6],
+    // Setup, mean size, busy throughput, duration, speed, delivery and parallelism.
+    told: [AtomicU64; 7],
     out: AtomicU64,
 }
 
@@ -170,6 +171,10 @@ impl Link {
             t.wave = t.to.max(landed);
         }
         t.reads.add(bytes, landed - started);
+        t.quickest = match t.quickest {
+            0 => landed - started,
+            best => best.min(landed - started),
+        };
         // Reads that overlap use the time once.
         if started > t.to {
             (t.before, t.from) = (t.to, started);
@@ -191,6 +196,7 @@ impl Link {
         let shared = begun.min(self.prior.latency_ns as f64);
         let transfer = (t.busy - shared).max(t.reads.size / rate.max(drain));
         let delivery = t.reads.size * t.reads.n / transfer;
+        let service = t.quickest as f64;
         for (told, now) in self.told.iter().zip([
             begun,
             t.reads.size,
@@ -198,6 +204,7 @@ impl Link {
             t.reads.ns,
             rate.max(drain),
             delivery,
+            if t.reads.n == 1. { f64::INFINITY } else { service * t.reads.n / t.busy },
         ]) {
             told.store(now.to_bits(), Relaxed);
         }
@@ -216,6 +223,12 @@ impl Link {
     /// Mean simultaneous reads, counting overlapping busy intervals once.
     pub fn depth(&self) -> usize {
         (self.told(3) * self.told(2) / self.told(1)).round() as usize
+    }
+
+    /// Completions in one uncongested service interval. Excess time in
+    /// the host queue must not increase demand for more readers.
+    pub fn parallel(&self) -> usize {
+        self.told(6).ceil() as usize
     }
 
     /// Transfer capacity observed across streams. Only landings can
