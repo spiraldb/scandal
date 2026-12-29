@@ -116,20 +116,44 @@ ScanDAL only reads. The table below summarizes how to start with each host; see 
 
 ### Benchmarks
 
-Elapsed time speedup over each engine’s existing reader (geometric mean per suite, SF10 or larger, 8 workers, all answers verified equal; higher is faster). Remote storage has so far been measured only against a simulated store.
+Elapsed wall-time speedup over each engine’s existing reader (geometric mean per suite or table, 8 workers, all answers verified equal; higher is faster, within ±3% is parity). Object-store numbers use a local simulated store (30 ms latency and 100 MiB/s per request); ScanDAL has not been measured on a real cloud store.
 
+<!-- BEGIN:BENCHMARKS -->
 | Engine & Format | TPC-H SF10 | ClickBench | TPC-DS SF10 |
 | --- | ---: | ---: | ---: |
-| DataFusion Parquet | pending | pending | pending |
-| DataFusion Vortex | pending | pending | pending |
-| DataFusion Lance | pending | pending | pending |
-| DuckDB Parquet | pending | pending | pending |
-| DuckDB Vortex | pending | pending | pending |
-| DuckDB Lance | pending | pending | pending |
+| DataFusion Parquet | 1.30× | 1.46× | 1.73× |
+| DataFusion Vortex | 1.38× | 1.67× | 1.42× |
+| DataFusion Lance | 3.47× | not measured | not measured |
+| DuckDB Parquet | 1.07× | 1.30× | 1.12× |
+| DuckDB Vortex | 1.44× | 1.38× | 1.48× |
+| DuckDB Lance | 1.63× | not measured | not measured |
+
+#### Polars (Parquet)
+
+| Engine | TPC-H SF10 (local) | TPC-H SF10 (simulated object store) | ClickBench | TPC-DS SF10 |
+| --- | ---: | ---: | ---: | ---: |
+| Polars Parquet | pending | pending | not measured | not measured |
+
+#### Iceberg (DataFusion vs Apache Iceberg Rust)
+
+| Table | Local | Simulated object store |
+| --- | ---: | ---: |
+| ClickBench, 100M rows | 6.81× | 4.09× |
+| TPC-H SF10 | 10.51× | 4.39× |
+| TPC-H SF10, partitioned by month | 8.37× | 3.53× |
+
+#### Delta (DataFusion vs delta-rs)
+
+| Table | Local | Simulated object store |
+| --- | ---: | ---: |
+| DataFusion Delta | pending | pending |
+<!-- END:BENCHMARKS -->
+
+Slow cases include TPC-DS Q72, Q17, Q25 and Q29 on DuckDB Parquet, from join orders DuckDB picks with ScanDAL’s estimates, and Polars’ streaming engine locally, where ScanDAL is slower on average. Full per-query wall and CPU times, methodology notes, and slower queries are in [`docs/benchmarks.html`](docs/benchmarks.html).
 
 ### Code size
 
-The engine contains **38,010** production Rust lines in `scandal` and `scandal-core`. The adapters contain **10,799** lines for DataFusion, **19,070** for DuckDB and **950** for Polars. DataFusion and Polars share another **129** lines of local I/O code. The Python bindings add **128** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
+The engine contains **39,638** production Rust lines (**36,427** in `scandal` and **3,211** in `scandal-core`). The host adapters contain **10,151** lines for DataFusion, **19,564** for DuckDB, and **1,973** for Polars plus **278** for the Python package. Shared object storage and file code in `scandal-store` adds **1,011** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
 
 ## How to try it
 

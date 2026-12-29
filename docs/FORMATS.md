@@ -433,10 +433,10 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-toy`](../crates/scandal-toy) | 602 | JSON footer, page indexes and sidecar deletes |
 | [`scandal-tablet`](../crates/scandal-tablet) | 555 | Binary footer, dictionary, membership, lists, validity and zones |
 | [`scandal-arrow`](../crates/scandal-arrow) | 702 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
-| [`scandal-vortex`](../crates/scandal-vortex) | 1,439 | `vortex-file`, `vortex-layout`, `vortex-array` |
-| [`scandal-iceberg`](../crates/scandal-iceberg) | 3,103 | Manifest records in `apache-avro`, delete vectors in `roaring` |
-| [`scandal-duckdb-format`](../crates/scandal-duckdb-format) | 7,350 | Catalog and segment decoders in the reader, compression in `zstd` |
-| [`scandal-lance-table`](../crates/scandal-lance-table) | 771 | Manifests in `lance-table`, deletions via `roaring` and the registered Arrow reader |
-| [`scandal-lance-file`](../crates/scandal-lance-file) | 2,861 | Protobuf and decompression in `lance-file` and `lance-encoding` |
-| [`scandal-parquet`](../crates/scandal-parquet) | 14,674 | Page decompression and Arrow fallback in `parquet` |
-| [`scandal-delta`](../crates/scandal-delta) | 2,068 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
+| [`scandal-vortex`](../crates/scandal-vortex) | 1,452 | `vortex-file`, `vortex-layout`, `vortex-array` |
+| [`scandal-iceberg`](../crates/scandal-iceberg) | 2,924 | Manifest records in `apache-avro`, delete vectors in `roaring` |
+| [`scandal-duckdb-format`](../crates/scandal-duckdb-format) | 7,258 | Catalog and segment decoders in the reader, compression in `zstd` |
+| [`scandal-lance-table`](../crates/scandal-lance-table) | 664 | Manifests in `lance-table`, deletions via `roaring` and the registered Arrow reader |
+| [`scandal-lance-file`](../crates/scandal-lance-file) | 2,838 | Protobuf and decompression in `lance-file` and `lance-encoding` |
+| [`scandal-parquet`](../crates/scandal-parquet) | 13,662 | Page decompression and Arrow fallback in `parquet` |
+| [`scandal-delta`](../crates/scandal-delta) | 2,094 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
