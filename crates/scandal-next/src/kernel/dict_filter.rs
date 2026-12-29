@@ -73,8 +73,15 @@ pub fn compare_columns(rows: &ArrayRef, expr: &BoundExpression) -> Option<Mask> 
         };
         if a.is_none() && b.is_none() {
             let mut words = BufferMut::with_capacity(rows.len().div_ceil(64));
-            for (u, v) in x.chunks(64).zip(y.chunks(64)) {
-                words.push(collect_bool_word(u.len(), |i| compare(u[i], v[i])));
+            let (left, a_tail) = x.as_chunks::<64>();
+            let (right, b_tail) = y.as_chunks::<64>();
+            for (u, v) in left.iter().zip(right) {
+                words.push(collect_bool_word(64, |i| compare(u[i], v[i])));
+            }
+            if !a_tail.is_empty() {
+                words.push(collect_bool_word(a_tail.len(), |i| {
+                    compare(a_tail[i], b_tail[i])
+                }));
             }
             BitBuffer::new(words.freeze().into_byte_buffer(), rows.len())
         } else {
