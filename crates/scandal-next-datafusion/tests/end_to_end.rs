@@ -1100,6 +1100,10 @@ async fn table_function_arguments_name_the_options() {
             "snapshot_id, ref, timestamp",
         ),
         ("next_lance('path','bad')", "version"),
+        ("next_lance('path','version','4')", "version"),
+        ("next_lance('path',-1)", "version"),
+        ("next_iceberg('path','snapshot_id','42')", "snapshot_id"),
+        ("next_iceberg('path','ref',123)", "ref"),
         ("next_duckdb('path',1)", "table"),
     ] {
         let err = ctx

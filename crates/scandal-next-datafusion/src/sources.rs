@@ -3,18 +3,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{DataFusionError, Result, ScalarValue, plan_datafusion_err, plan_err};
+use datafusion::common::{Result, ScalarValue, plan_datafusion_err, plan_err};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use object_store::ObjectMeta;
 use scandal_datafusion::table_function::string_literal;
-use scandal_next::format::{Argument, FileFormat, OptionSpec, Source};
+use scandal_next::format::{FileFormat, Literal, Source};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::files::Location;
-use crate::{Formats, NextTable, Options, to_df};
+use crate::{Formats, NextTable, to_df};
+use scandal_next::values::Store;
 
 pub(crate) type Input = (Location, Option<ObjectMeta>);
 
@@ -23,7 +24,6 @@ pub(crate) async fn expand(
     patterns: impl IntoIterator<Item = impl AsRef<str>>,
     formats: &Formats,
     format: Option<&dyn FileFormat>,
-    extension: Option<&str>,
 ) -> Result<Vec<Input>> {
     let mut inputs = Vec::new();
     for pattern in patterns {
@@ -40,7 +40,8 @@ pub(crate) async fn expand(
         let mut files = Vec::new();
         if !url.is_collection()
             && url.get_glob().is_none()
-            && (extension.is_some() || formats.of(Path::new(url.prefix().as_ref())).is_some())
+            && (format.is_some_and(|f| f.requires_options())
+                || formats.of(Path::new(url.prefix().as_ref())).is_some())
         {
             files.push((Location::parse(state, pattern)?, None));
         } else {
@@ -62,21 +63,12 @@ pub(crate) async fn expand(
                     continue;
                 }
                 let path = Path::new(meta.location.as_ref());
-                if let Some(extension) = extension
-                    && path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+                if format.is_some_and(|f| f.matches(path))
+                    || (format.is_none() && formats.of(path).is_some())
                 {
                     entries.push(meta);
-                    continue;
-                }
-                let Some(kind) = formats.of(path) else {
+                } else if formats.of(path).is_none() {
                     return plan_err!("no registered format for {}", path.display());
-                };
-                if extension.is_none()
-                    && format.is_none_or(|expected| expected.name() == kind.name())
-                {
-                    entries.push(meta);
                 }
             }
             entries.sort_unstable_by(|a, b| a.location.cmp(&b.location));
@@ -94,6 +86,7 @@ pub(crate) async fn expand(
         }
         for (place, meta) in files {
             if let Some(expected) = format
+                && !expected.requires_options()
                 && expected.name() != place.format(formats).map_err(to_df)?.name()
             {
                 return plan_err!("unexpected format for {pattern}");
@@ -104,77 +97,16 @@ pub(crate) async fn expand(
     Ok(inputs)
 }
 
-#[derive(Debug)]
 struct Function {
     name: String,
     formats: Formats,
     source: Source,
+    store: Arc<Store>,
 }
 
-impl Function {
-    fn usage(&self) -> DataFusionError {
-        match &self.source {
-            Source::Table(table) if !table.options().is_empty() => {
-                let names = table.options().iter().map(|s| s.name).collect::<Vec<_>>();
-                plan_datafusion_err!(
-                    "{} expects a path and options {}",
-                    self.name,
-                    names.join(", ")
-                )
-            }
-            _ => plan_datafusion_err!("{} expects a path", self.name),
-        }
-    }
-
-    fn options(&self, args: &[Expr], specs: &[OptionSpec]) -> Result<Options> {
-        let usage = || self.usage();
-        let literal = |expr: &Expr| match expr {
-            Expr::Literal(ScalarValue::Int64(Some(n)), _) => Ok((n.to_string(), true)),
-            _ => string_literal(&self.name, expr)
-                .map(|s| (s, false))
-                .map_err(|_| usage()),
-        };
-        let mut options = Options::new();
-        let mut rest = args;
-        for spec in specs {
-            if spec.required {
-                let key = spec.name;
-                let (value, tail) = rest.split_first().ok_or_else(usage)?;
-                let (value, numeric) = literal(value)?;
-                if numeric == (spec.kind == Argument::String) {
-                    return Err(usage());
-                }
-                options.insert(key.to_owned(), value);
-                rest = tail;
-            }
-        }
-        if let [arg] = rest {
-            let (value, numeric) = literal(arg)?;
-            let spec = specs
-                .iter()
-                .find(|spec| {
-                    !spec.required
-                        && match spec.kind {
-                            Argument::String => !numeric,
-                            Argument::Integer | Argument::Unsigned => numeric,
-                        }
-                })
-                .ok_or_else(usage)?;
-            options.insert(spec.name.to_owned(), value);
-        } else {
-            for pair in rest.chunks(2) {
-                let [key, value] = pair else {
-                    return Err(usage());
-                };
-                let name = string_literal(&self.name, key).map_err(|_| usage())?;
-                if !specs.iter().any(|spec| spec.name == name)
-                    || options.insert(name, literal(value)?.0).is_some()
-                {
-                    return Err(usage());
-                }
-            }
-        }
-        Ok(options)
+impl std::fmt::Debug for Function {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
     }
 }
 
@@ -187,24 +119,29 @@ impl TableFunctionImpl for Function {
             return plan_err!("table functions need a multi-thread Tokio runtime");
         }
         let bind = async {
-            let (first, rest) = args.exprs().split_first().ok_or_else(|| self.usage())?;
-            let path = string_literal(&self.name, first).map_err(|_| self.usage())?;
-            let state = args.session();
-            match &self.source {
-                Source::File(reader) => {
-                    if !rest.is_empty() {
-                        return Err(self.usage());
-                    }
-                    let inputs =
-                        expand(state, [path], &self.formats, Some(&**reader), None).await?;
-                    NextTable::bind(state, inputs, None, None, self.formats.clone()).await
-                }
-                Source::Table(format) => {
-                    let options = self.options(rest, format.options())?;
-                    NextTable::bind_table(state, &path, &**format, &options, self.formats.clone())
-                        .await
-                }
-            }
+            let usage = || plan_datafusion_err!("{}", self.source.usage());
+            let (first, rest) = args.exprs().split_first().ok_or_else(usage)?;
+            let path = string_literal(&self.name, first).map_err(|_| usage())?;
+            let values = rest
+                .iter()
+                .map(|expr| match expr {
+                    Expr::Literal(ScalarValue::Int64(Some(n)), _) => Ok(Literal::Integer(*n)),
+                    Expr::Literal(ScalarValue::UInt64(Some(n)), _) => Ok(Literal::Unsigned(*n)),
+                    _ => string_literal(&self.name, expr)
+                        .map(Literal::String)
+                        .map_err(|_| usage()),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let options = self.source.parse_options(&values).map_err(to_df)?;
+            NextTable::bind_source(
+                args.session(),
+                &path,
+                &self.source,
+                &options,
+                self.formats.clone(),
+                Arc::clone(&self.store),
+            )
+            .await
         };
         Ok(Arc::new(tokio::task::block_in_place(|| {
             handle.block_on(bind)
@@ -214,13 +151,16 @@ impl TableFunctionImpl for Function {
 
 /// Install the registered readers as path-first SQL functions.
 pub fn register_table_functions(ctx: &SessionContext, formats: Formats) -> Result<()> {
-    for (name, source) in formats.functions().map_err(to_df)? {
+    let store = NextTable::store(&ctx.state());
+    for (stem, source) in formats.functions().map_err(to_df)? {
+        let name = format!("next_{stem}");
         ctx.register_udtf(
             &name,
             Arc::new(Function {
                 name: name.clone(),
                 formats: formats.clone(),
                 source,
+                store: Arc::clone(&store),
             }),
         );
     }

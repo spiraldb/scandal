@@ -587,24 +587,40 @@ async fn table_lookup_work() -> Result<()> {
     let options = crate::Options::new();
     // Counts are (LIST, HEAD, GET, bytes, sequential waits). The metadata,
     // list and manifest lengths below are the fixture's physical extents.
-    for _ in 0..2 {
-        let table = NextTable::open_table(
+    let store = Store::new(usize::MAX);
+    for warm in [false, true] {
+        let table = NextTable::open_table_with_store(
             &state,
             "gate://disk/events",
             "iceberg",
             &options,
             formats.clone(),
+            Arc::clone(&store),
         )
         .await?;
-        assert_eq!(gate.counts(), (1, 0, 2, 2 + 1667, 3));
+        assert_eq!(
+            gate.counts(),
+            if warm {
+                (1, 0, 0, 0, 1)
+            } else {
+                (1, 0, 2, 2 + 1667, 3)
+            }
+        );
         ctx.register_table("events", Arc::new(table))?;
-        for _ in 0..2 {
+        for repeat in [false, true] {
             let _plan = ctx
                 .sql("select x from events where part = 7")
                 .await?
                 .create_physical_plan()
                 .await?;
-            assert_eq!(gate.counts(), (0, 0, 3, 640 + 872 + 867, 2));
+            assert_eq!(
+                gate.counts(),
+                if warm || repeat {
+                    (0, 0, 1, 640, 1)
+                } else {
+                    (0, 0, 3, 640 + 872 + 867, 2)
+                }
+            );
         }
         let _plan = ctx
             .sql("select x from events where part = 8")
@@ -613,15 +629,23 @@ async fn table_lookup_work() -> Result<()> {
             .await?;
         assert_eq!(gate.counts(), (0, 0, 1, 640, 1));
         ctx.deregister_table("events")?;
-        let _table = NextTable::open_table(
+        let _table = NextTable::open_table_with_store(
             &state,
             "gate://disk/log",
             "lance",
             &options,
             formats.clone(),
+            Arc::clone(&store),
         )
         .await?;
-        assert_eq!(gate.counts(), (1, 1, 1, manifest, 3));
+        assert_eq!(
+            gate.counts(),
+            if warm {
+                (1, 1, 0, 0, 2)
+            } else {
+                (1, 1, 1, manifest, 3)
+            }
+        );
     }
     Ok(())
 }

@@ -5,35 +5,52 @@ use datafusion::catalog::Session;
 use datafusion::common::{Result, plan_datafusion_err};
 use datafusion::datasource::listing::ListingTableUrl;
 use futures::{TryStreamExt, future::try_join_all};
-use object_store::ObjectStoreExt;
+use hashbrown::HashMap;
+use object_store::{ObjectMeta, ObjectStoreExt};
+use parking_lot::Mutex;
 use scandal_datafusion::{PushedPredicate, default_scandal_session};
-use scandal_next::format::{Formats, Lookup, Options, Table, TableFormat};
-use scandal_next::lookup::Entry;
+use scandal_next::format::{Formats, Lookup, Options, Source, Table};
+use scandal_next::lookup::{AsyncHost, Entry, Parser, Value};
 use scandal_next::plan::{Cell, Plan};
 use scandal_next::scan::LinkEstimate;
 use scandal_next::seam::Load;
 use scandal_next::values::Store;
 use tokio::sync::Notify;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::files::{Files, Location, Version};
+use crate::files::{Directory, Files, Location, Selection, Version};
 use crate::sources::expand;
 use crate::{NextTable, to_df};
 
-pub(crate) struct Selection {
-    pub args: Vec<String>,
-    pub cells: Vec<Cell<Arc<Plan>>>,
-}
-
-struct Resolver<'a> {
+pub(crate) struct Resolver<'a> {
     state: &'a dyn Session,
     formats: &'a Formats,
     session: &'a VortexSession,
     store: Arc<Store>,
+    listed: Mutex<HashMap<String, ObjectMeta>>,
 }
 
-impl Resolver<'_> {
-    async fn list(&self, path: &str) -> Result<Vec<Entry>> {
+impl<'a> Resolver<'a> {
+    fn new(
+        state: &'a dyn Session,
+        formats: &'a Formats,
+        session: &'a VortexSession,
+        store: &Arc<Store>,
+    ) -> Self {
+        Self {
+            state,
+            formats,
+            session,
+            store: Arc::clone(store),
+            listed: Default::default(),
+        }
+    }
+    fn location(&self, path: &str) -> VortexResult<Location> {
+        Location::parse(self.state, path).map_err(|e| vortex_err!("{e}"))
+    }
+
+    async fn listing(&self, path: &str) -> Result<Vec<Entry>> {
         let dir = ListingTableUrl::parse(format!("{}/", path.trim_end_matches('/')))?;
         let store = self.state.runtime_env().object_store(dir.object_store())?;
         let mut stream = store.list(Some(dir.prefix()));
@@ -49,7 +66,8 @@ impl Resolver<'_> {
                     .push(name);
                 let size = entry.size;
                 let modified_ms = entry.last_modified.timestamp_millis();
-                let revision = Version::Store(entry).revision();
+                let revision = Version::Store(entry.clone()).revision();
+                self.listed.lock().insert(url.to_string(), entry);
                 paths.push(Entry {
                     path: url.to_string(),
                     size: Some(size),
@@ -79,66 +97,110 @@ impl Resolver<'_> {
         }
     }
 
-    fn files(&self, paths: &[String]) -> Result<Arc<Files>> {
+    fn files(&self, paths: Vec<String>) -> VortexResult<Arc<Files>> {
         let locations = paths
             .iter()
-            .map(|path| Location::parse(self.state, path))
-            .collect::<Result<_>>()?;
+            .map(|p| self.location(p))
+            .collect::<VortexResult<_>>()?;
+        let list = Files::directory(locations, &[]);
+        let listed = self.listed.lock();
+        for (i, path) in paths.iter().enumerate() {
+            if matches!(list.locations[i], Location::Object(..))
+                && let Some(meta) = listed.get(path)
+            {
+                let v = list.pin(i, Version::Store(meta.clone()))?;
+                list.publish(i, v.revision());
+            }
+        }
         Ok(Files::snapshot(
-            locations,
+            list,
             Arc::clone(&self.store),
             self.formats.clone(),
         ))
     }
 
-    async fn resolve<T>(&self, mut lookup: Lookup<T>) -> Result<(T, Option<Arc<Files>>)> {
-        let mut last = None;
-        loop {
-            lookup = match lookup {
-                Lookup::Ready(value) => return Ok((value, last)),
-                Lookup::List(path, next) => next(self.list(&path).await?),
-                Lookup::Sizes(paths, next) => {
-                    next(try_join_all(paths.iter().map(|p| self.size(p))).await?)
-                }
-                Lookup::Whole(path, parse, next) => {
-                    let files = self.files(&[path])?;
-                    let value = files.whole(self.session, parse).await.map_err(to_df)?;
-                    last = Some(files);
-                    next(value)
-                }
-                Lookup::Read(paths, cell, next) => {
-                    let files = self.files(&paths)?;
-                    let load = Load::new(&cell, self.session, &[]).with_link(
-                        Some(Arc::clone(&self.store)),
-                        Arc::clone(&files.2),
-                        crate::host::now,
-                        Arc::clone(&files.0.pinned),
-                    );
-                    let value = files
-                        .bind_load(load, Arc::new(Notify::new()))
-                        .await
-                        .map_err(to_df)?;
-                    last = Some(files);
-                    next(value)
-                }
-            }
-            .map_err(to_df)?;
-        }
+    fn snapshot(&self, plan: Arc<Plan>, metadata: Option<&Arc<Files>>) -> Result<NextTable> {
+        let list = Directory::from_plan(&plan, |p| self.location(&p))
+            .map_err(to_df)?
+            .with_metadata(metadata.map(|f| &f.0));
+        let files = Files::snapshot(list, Arc::clone(&self.store), self.formats.clone());
+        NextTable::from_plan(files, plan, self.session.clone(), None)
     }
 
-    fn snapshot(&self, plan: Arc<Plan>, metadata: Option<&Arc<Files>>) -> Result<NextTable> {
-        // In an empty snapshot the metadata revision identifies the position domain.
-        if plan.objects().is_empty()
-            && let Some(files) = metadata
-        {
-            return NextTable::from_plan(Arc::clone(files), plan, self.session.clone(), None);
+    pub(crate) async fn check(
+        state: Option<&dyn Session>,
+        places: &[Location],
+        formats: &Formats,
+        selection: Option<&Selection>,
+        session: &VortexSession,
+        store: &Arc<Store>,
+    ) -> Result<()> {
+        let mut checks = vec![];
+        for place in places {
+            let reader = match selection {
+                Some((r, _)) => Arc::clone(r),
+                None => place.format(formats).map_err(to_df)?,
+            };
+            let path = match place {
+                Location::Path(p) => p.to_string_lossy(),
+                Location::Object(_, url) => url.get_url().as_str().into(),
+            };
+            let check = reader.check(&path).map_err(to_df)?;
+            if !matches!(check, Lookup::Ready(())) {
+                checks.push(check);
+            }
         }
-        let paths = plan.table_paths().map_err(to_df)?;
-        let files = self.files(&paths)?;
-        for (slot, (_, object)) in files.0.pinned.iter().zip(plan.objects().iter()) {
-            slot.get_or_init(|| Arc::new(object.clone()));
+        if !checks.is_empty() {
+            let local = std::cell::OnceCell::new();
+            let state = state.unwrap_or_else(|| {
+                local.get_or_init(|| datafusion::prelude::SessionContext::new().state())
+            });
+            let resolver = Resolver::new(state, formats, session, store);
+            try_join_all(checks.into_iter().map(|c| c.run_async(&resolver)))
+                .await
+                .map_err(to_df)?;
         }
-        NextTable::from_plan(files, plan, self.session.clone(), None)
+        Ok(())
+    }
+}
+
+impl AsyncHost for Resolver<'_> {
+    type Metadata = Arc<Files>;
+    async fn list(&self, path: &str) -> VortexResult<Vec<Entry>> {
+        self.listing(path).await.map_err(|e| vortex_err!("{e}"))
+    }
+    async fn sizes(&self, paths: &[String]) -> VortexResult<Vec<Option<u64>>> {
+        try_join_all(paths.iter().map(|p| self.size(p)))
+            .await
+            .map_err(|e| vortex_err!("{e}"))
+    }
+    async fn whole(
+        &self,
+        path: String,
+        parse: Parser,
+    ) -> VortexResult<(Arc<Value>, Self::Metadata)> {
+        let files = self.files(vec![path])?;
+        let value = files.whole(self.session, parse).await?;
+        Ok((value, files))
+    }
+    async fn read(
+        &self,
+        paths: Vec<String>,
+        cell: Cell<Value>,
+        immutable: bool,
+    ) -> VortexResult<(Arc<Value>, Self::Metadata)> {
+        let files = self.files(paths)?;
+        if immutable {
+            files.0.publish_immutable();
+        }
+        let load = Load::new(&cell, self.session, &[]).with_link(
+            Some(Arc::clone(&self.store)),
+            Arc::clone(&files.2),
+            crate::host::now,
+            Arc::clone(&files.0.pinned),
+        );
+        let value = files.bind_load(load, Arc::new(Notify::new())).await?;
+        Ok((value, files))
     }
 }
 
@@ -150,65 +212,63 @@ impl NextTable {
         options: &Options,
         formats: Formats,
     ) -> Result<Self> {
-        formats.validate().map_err(to_df)?;
-        let format = formats
-            .tables()
-            .find(|t| t.name().eq_ignore_ascii_case(name))
-            .ok_or_else(|| plan_datafusion_err!("unregistered table format {name}"))?;
-        Self::bind_table(state, at, &*format, options, formats).await
+        let store = Self::store(state);
+        Self::open_table_with_store(state, at, name, options, formats, store).await
     }
-
-    pub(crate) async fn bind_table(
+    /// Scope a shared store to one object namespace and access policy.
+    pub async fn open_table_with_store(
         state: &dyn Session,
         at: &str,
-        format: &dyn TableFormat,
+        name: &str,
         options: &Options,
         formats: Formats,
+        store: Arc<Store>,
     ) -> Result<Self> {
-        let session = default_scandal_session();
-        let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
-        let store = Store::with_workers(limit, state.config().target_partitions());
-        let resolver = Resolver {
-            state,
-            formats: &formats,
-            session: &session,
-            store: Arc::clone(&store),
-        };
-        if let Some(extension) = format.file_extension() {
-            let inputs = expand(state, [at], &formats, None, Some(extension)).await?;
-            let mut cells = Vec::with_capacity(inputs.len());
-            for (i, (place, _)) in inputs.iter().enumerate() {
-                let path = match place {
-                    Location::Path(path) => path.to_string_lossy().into_owned(),
-                    Location::Object(_, url) => url.to_string(),
-                };
-                let object =
-                    u32::try_from(i).map_err(|_| plan_datafusion_err!("too many files"))?;
-                let request = format
-                    .open_file(&path, object, options, &session)
-                    .map_err(to_df)?;
-                cells.push(resolver.resolve(request).await?.0);
+        let source = formats.source(name).map_err(to_df)?;
+        Self::bind_source(state, at, &source, options, formats, store).await
+    }
+    pub(crate) async fn bind_source(
+        state: &dyn Session,
+        at: &str,
+        source: &Source,
+        options: &Options,
+        formats: Formats,
+        store: Arc<Store>,
+    ) -> Result<Self> {
+        source.validate_options(options).map_err(to_df)?;
+        let format = match source {
+            Source::File(f) => {
+                let inputs = expand(state, [at], &formats, Some(&**f)).await?;
+                let reader = f
+                    .bind(options)
+                    .map_err(to_df)?
+                    .unwrap_or_else(|| Arc::clone(f));
+                let selection = Some((reader, options.clone()));
+                return Self::open_all(inputs, store, selection, vec![], Some(state), formats)
+                    .await;
             }
-            let selection = Selection {
-                args: options.values().cloned().collect(),
-                cells,
-            };
-            return Self::bind(state, inputs, Some(store), Some(selection), formats).await;
-        }
-        let link = if at.contains("://") && !at.starts_with("file:") {
-            LinkEstimate::OBJECT_STORE
-        } else {
-            LinkEstimate::LOCAL_DISK
+            Source::Table(t) => t,
         };
-        let request = format
+        let session = default_scandal_session();
+        let resolver = Resolver::new(state, &formats, &session, &store);
+        let link = match Location::parse(state, at)? {
+            Location::Object(..) => LinkEstimate::OBJECT_STORE,
+            Location::Path(_) => LinkEstimate::LOCAL_DISK,
+        };
+        let (table, files) = format
             .open(at, options, &formats, &session, link)
+            .map_err(to_df)?
+            .run_async(&resolver)
+            .await
             .map_err(to_df)?;
-        let (table, files) = resolver.resolve(request).await?;
         if let Lookup::Ready(plan) = table.plan(None).map_err(to_df)? {
-            return resolver.snapshot(plan, files.as_ref().filter(|_| format.positions()));
+            return resolver.snapshot(plan, files.as_ref());
         }
         let empty = Plan::concat(table.dtype().clone(), vec![]).map_err(to_df)?;
-        let files = files.unwrap_or_else(|| Files::snapshot(vec![], store, formats));
+        let files = match files {
+            Some(f) => f,
+            None => resolver.files(vec![]).map_err(to_df)?,
+        };
         Self::from_plan(
             files,
             Arc::new(empty),
@@ -216,23 +276,20 @@ impl NextTable {
             Some((table, Arc::clone(state.runtime_env()))),
         )
     }
-
     pub(crate) async fn directory(
         &self,
         state: &dyn Session,
         table: &Arc<dyn Table>,
         filters: &[PushedPredicate],
     ) -> Result<Self> {
-        let resolver = Resolver {
-            state,
-            formats: &self.0.files.5,
-            session: &self.0.session,
-            store: Arc::clone(&self.0.files.1),
-        };
+        let resolver = Resolver::new(state, &self.0.files.5, &self.0.session, &self.0.files.1);
         let filter = PushedPredicate::bind_conjunction(filters, table.dtype()).map_err(to_df)?;
-        let (plan, _) = resolver
-            .resolve(table.plan(filter.as_ref()).map_err(to_df)?)
-            .await?;
+        let (plan, _) = table
+            .plan(filter.as_ref())
+            .map_err(to_df)?
+            .run_async(&resolver)
+            .await
+            .map_err(to_df)?;
         Ok(resolver
             .snapshot(plan, Some(&self.0.files))?
             .with_projection_pushdown(self.projection_pushdown()))
