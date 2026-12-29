@@ -75,16 +75,13 @@ impl Driver for Scheduler {
         self.program.query.rows.is_some()
     }
     fn transfer_limit(&self) -> u64 {
-        if self.scattered() || self.workers == 1 {
+        if self.scattered() || self.workers == 1 || self.independent().is_some() {
             return u64::MAX;
         }
         // Splitting an extent costs another startup. Its own transfer
         // cannot hide that wait when the next turn needs these bytes.
         let mut link = self.io.link.capacity();
-        link.latency_ns = link
-            .latency_ns
-            .saturating_mul(self.workers as u64)
-            .max(self.cover().0);
+        link.latency_ns = self.io.link.mean_ns().saturating_mul(self.workers as u64).max(self.cover().0);
         // Capacity belongs to the whole flight, not to each reader.
         link.round_trip_bytes() / self.io.link.depth(1) as u64
     }
@@ -137,7 +134,11 @@ impl Driver for Scheduler {
                 .is_some_and(|&((op, _), i)| self.urgent(&path, op, i))
         }
     }
-    const CONTINUATION: Option<fn(&Self::User) -> bool> = Some(|user| user.waiting().is_some());
+    fn independent(&self) -> Option<fn(&Self::User) -> u64> {
+        (!self.scattered() && !self.speculative && self.reads > self.workers
+            && self.io.link.capacity().latency_ns > self.cover().1 / self.workers as u64)
+            .then_some(Resume::position)
+    }
     fn constrained(&self) -> bool {
         self.heap()
     }

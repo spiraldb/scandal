@@ -527,7 +527,7 @@ impl Scheduler {
         }
         // Without catalog evidence a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
-        if lead > 0 && self.heap() && !self.has_catalog {
+        if lead > 0 && !self.prefix && !self.has_catalog {
             return lead <= self.reads && !self.io.blocked.load(Acquire);
         }
         if self.prefix {

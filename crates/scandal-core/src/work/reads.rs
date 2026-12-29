@@ -25,6 +25,10 @@ impl<T> Resume<T> {
         }
     }
 
+    pub fn position(&self) -> u64 {
+        self.from
+    }
+
     pub fn waiting(&self) -> Option<&(T, usize)> {
         self.action.as_ref()?;
         self.waiting.as_ref()

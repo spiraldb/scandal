@@ -351,7 +351,9 @@ pub(crate) trait Driver: Sized {
     fn track(&self) -> bool {
         false
     }
-    const CONTINUATION: Option<fn(&Self::User) -> bool> = None;
+    fn independent(&self) -> Option<fn(&Self::User) -> u64> {
+        None
+    }
     fn wanted(
         &self,
         _piece: &Piece<Self::User>,
@@ -477,18 +479,6 @@ pub(crate) trait Driver: Sized {
                 seed = key;
             }
         }
-        // Prefer a waiting continuation to read-ahead when both fit.
-        if !required
-            && let Some(continuation) = Self::CONTINUATION
-            && let Some((key, _)) = queue.pending.iter().find(|(k, slots)| {
-                k.span.len as usize <= room
-                    && slots
-                        .iter()
-                        .any(|p| p.upgrade().is_some_and(|s| s.any_waiter(continuation)))
-            })
-        {
-            seed = key;
-        }
         // An inline caller can only start a read on its open handle.
         // Leave any other work in place for the next reader.
         if object.is_some_and(|id| id != seed.span.object) {
@@ -539,6 +529,8 @@ pub(crate) trait Driver: Sized {
         };
         self.reads().blocked.store(false, Release);
         drop(urgent);
+        let independent = self.independent();
+        let mut position = None;
         let physical = seed == first;
         let mut seed = seed.clone();
         let mut run = seed.span.offset..seed.span.offset + u64::from(seed.span.len);
@@ -566,6 +558,14 @@ pub(crate) trait Driver: Sized {
             if useful
                 && (next.key().source != seed.source
                     || to - run.start > cap
+                    || independent.is_some_and(|key| {
+                        next.get().iter().filter_map(Weak::upgrade).any(|slot| {
+                            slot.any_waiter(|user| {
+                                let at = key(user);
+                                *position.get_or_insert(at) != at
+                            })
+                        }) && !pieces.is_empty()
+                    })
                     || from.saturating_sub(run.end) > gap
                     || (!pieces.is_empty() && live.contains(next.key()))
                     || !credit.extend(to.saturating_sub(run.end) as usize))
