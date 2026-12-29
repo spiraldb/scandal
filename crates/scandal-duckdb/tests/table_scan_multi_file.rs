@@ -1887,3 +1887,25 @@ fn sparse_join_filters_on_logical_keys() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn filter_slots_survive_projection_and_grouping() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("slots.parquet");
+    let path = file.display();
+    conn.query("CREATE TABLE native AS SELECT i AS payload, i%71 AS b, CASE WHEN i%13<>0 THEN i%79 END AS a FROM range(80000) t(i)")?;
+    conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+    let source = format!("scandal_parquet('{path}')");
+    for sql in [
+        "SELECT payload FROM {t} WHERE a<b AND b<40 ORDER BY payload LIMIT 17",
+        "SELECT a, sum(payload) FROM {t} WHERE b<a GROUP BY a ORDER BY a LIMIT 9",
+        "SELECT * FROM (SELECT b, sum(payload) AS s FROM {t} GROUP BY b) JOIN range(8) r(k) ON b=k ORDER BY b",
+        "SELECT * FROM (SELECT a, sum(b) AS s FROM {t} GROUP BY a) JOIN range(30000,40000) r(k) ON s=k ORDER BY a",
+    ] {
+        assert_same(&conn, &source, sql)?;
+    }
+    Ok(())
+}

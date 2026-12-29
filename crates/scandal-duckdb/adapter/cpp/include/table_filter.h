@@ -29,6 +29,10 @@ typedef struct duckdb_vx_table_filter_set_ *duckdb_vx_table_filter_set;
 
 typedef struct duckdb_vx_table_filter_ *duckdb_vx_table_filter;
 
+duckdb_vx_expr duckdb_vx_multi_filter(duckdb_vx_table_filter_set filters, size_t i, size_t *count);
+idx_t duckdb_vx_multi_column(duckdb_vx_table_filter_set filters, size_t i, size_t ref);
+idx_t duckdb_vx_ref_index(duckdb_vx_expr expr);
+
 /// If a table filter with position idx exists, return its column index,
 /// assign the filter to table_filter_out.
 /// If such filter doesn't exist, set table_filter_out to nullptr and return 0

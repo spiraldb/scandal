@@ -54,6 +54,9 @@ pub(super) struct BoundReduction {
     pub(super) description: Reduction,
     scalar: Vec<ColumnAggregate>,
     grouped: Option<GroupedAggregatePushdown>,
+    // A live join targets the input GET's projection slots. Its handles and
+    // slot mapping belong to this optimizer invocation only.
+    pub(super) input_slots: Vec<u64>,
 }
 
 impl BindState {
@@ -176,6 +179,7 @@ impl Reduction {
         let grouped = (!keys.is_empty()).then_some(GroupedAggregatePushdown { keys, measures });
         bind.reduction = Some(BoundReduction {
             description: self,
+            input_slots: Vec::new(),
             scalar,
             grouped,
         });

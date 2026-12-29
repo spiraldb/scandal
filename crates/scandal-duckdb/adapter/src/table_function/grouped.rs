@@ -260,5 +260,9 @@ pub fn pushdown_grouped_aggregates(
     };
 
     bind_data.required_mut().extend(filters);
-    Reduction::new(bind_data, keys, measures, rows)?.bind(bind_data)
+    let accepted = Reduction::new(bind_data, keys, measures, rows)?.bind(bind_data)?;
+    if accepted && let Some(reduction) = &mut bind_data.reduction {
+        reduction.input_slots.extend_from_slice(column_ids);
+    }
+    Ok(accepted)
 }

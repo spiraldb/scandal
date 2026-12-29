@@ -49,8 +49,7 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
         return false;
     }
     auto bind = table_scan_ffi_bind(get.bind_data.get());
-    if (!duckdb_vx_scan_rows(bind) || (!before && residual) || get.dynamic_filters ||
-        get.table_filters.HasMultiColumnFilters() || get.extra_info.sample_options ||
+    if (!duckdb_vx_scan_rows(bind) || (!before && residual) || get.extra_info.sample_options ||
         get.row_group_order_options || has_ordinality(get)) {
         return false;
     }

@@ -66,6 +66,7 @@ use crate::projection::DuckdbField;
 #[derive(Clone, Copy)]
 pub(crate) enum ConvertCtx<'a> {
     Stored(&'a Expression),
+    References(&'a [Expression]),
     Output(&'a [DuckdbField]),
     Measure(&'a [DuckdbField]),
 }
@@ -73,7 +74,7 @@ pub(crate) enum ConvertCtx<'a> {
 impl<'a> ConvertCtx<'a> {
     fn fields(self) -> Option<&'a [DuckdbField]> {
         match self {
-            Self::Stored(_) => None,
+            Self::Stored(_) | Self::References(_) => None,
             Self::Output(fields) | Self::Measure(fields) => Some(fields),
         }
     }
@@ -159,7 +160,7 @@ impl FilterConjuncts {
             self.push(expr, optional);
             return Ok(true);
         }
-        if !matches!(ctx, ConvertCtx::Stored(_)) {
+        if !matches!(ctx, ConvertCtx::Stored(_) | ConvertCtx::References(_)) {
             return Ok(false);
         }
         if !optional {
@@ -197,10 +198,15 @@ fn try_from_expression_inner(
     };
     Ok(Some(match class {
         BoundRef => {
-            let ConvertCtx::Stored(col) = ctx else {
-                return Ok(None);
-            };
-            col.clone()
+            match ctx {
+                ConvertCtx::Stored(col) => col.clone(),
+                ConvertCtx::References(columns) => {
+                    // SAFETY: the expression class is BOUND_REF.
+                    let index = unsafe { crate::cpp::duckdb_vx_ref_index(value.as_ptr()) };
+                    return Ok(columns.get(usize::try_from(index)?).cloned());
+                }
+                _ => return Ok(None),
+            }
         }
         BoundColumnRef(col_ref) => return Ok(ctx.output(col_ref.name.as_ref())),
         BoundConstant(const_) => lit(Scalar::try_from(const_.value)?),

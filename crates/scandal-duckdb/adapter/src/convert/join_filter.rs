@@ -44,7 +44,7 @@ impl fmt::Display for Options {
 }
 
 pub(super) fn bind(expr: &ExpressionRef, column: &Expression) -> Option<Expression> {
-    if !column.is::<GetItem>() || !column.child(0).is_root() {
+    if !column.is_root() && (!column.is::<GetItem>() || !column.child(0).is_root()) {
         return None;
     }
     let ExpressionClass::BoundFunction(function) = expr.as_class()? else {

@@ -49,6 +49,25 @@ static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER ==
 static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_PREFIX_RANGE_FILTER ==
               static_cast<unsigned>(TableFilterType::LEGACY_PREFIX_RANGE_FILTER));
 
+extern "C" duckdb_vx_expr duckdb_vx_multi_filter(duckdb_vx_table_filter_set filters, size_t i, size_t *count) {
+    auto &multi = reinterpret_cast<TableFilterSet *>(filters)->GetMultiColumnFilters();
+    if (i >= multi.size()) {
+        return nullptr;
+    }
+    auto &filter = multi[i]->Cast<ExpressionFilter>();
+    *count = filter.column_indexes.size();
+    return reinterpret_cast<duckdb_vx_expr>(filter.expr.get());
+}
+
+extern "C" idx_t duckdb_vx_multi_column(duckdb_vx_table_filter_set filters, size_t i, size_t ref) {
+    auto &multi = reinterpret_cast<TableFilterSet *>(filters)->GetMultiColumnFilters();
+    return multi[i]->Cast<ExpressionFilter>().column_indexes[ref];
+}
+
+extern "C" idx_t duckdb_vx_ref_index(duckdb_vx_expr expr) {
+    return reinterpret_cast<Expression *>(expr)->Cast<BoundReferenceExpression>().Index();
+}
+
 extern "C" idx_t duckdb_vx_table_filter_set_get(duckdb_vx_table_filter_set ffi_filter_set,
                                                 size_t index,
                                                 duckdb_vx_table_filter *table_filter_out) {
