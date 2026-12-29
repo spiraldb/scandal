@@ -30,8 +30,8 @@ if grep -E '^vortex feature "(default|files|object_store)"' <<<"$direct"; then
     exit 1
 fi
 check_tree scandal-duckdb-adapter --manifest-path crates/scandal-duckdb/Cargo.toml
-# The upstream manifest library itself requires lance-file.
-check_tree scandal-next-lance-table --prune lance-table
+# The upstream libraries themselves require lance-file and arrow-ipc.
+check_tree scandal-next-lance-table --prune lance-table --prune lance-core
 check_tree scandal-next-iceberg
 check_tree scandal-next-delta
 check_tree scandal-next-duckdb
