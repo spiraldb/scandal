@@ -13,7 +13,9 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+from datetime import datetime, timezone
+from xml.sax.saxutils import escape
 
 HERE = Path(__file__).resolve().parent
 SQL = HERE / "sql"
@@ -66,8 +68,31 @@ def storage(a):
         def log_message(self, *args):
             pass
 
+        def list_objects(self, root, prefix):
+            # Single-page S3 ListObjectsV2 for small mirror fixtures.
+            chunks = []
+            for path in sorted(root.rglob("*")):
+                key = path.relative_to(root).as_posix()
+                if not key.startswith(prefix) or not path.resolve().is_relative_to(root) or not path.is_file():
+                    continue
+                stat = path.stat()
+                modified = datetime.fromtimestamp(int(stat.st_mtime), timezone.utc).isoformat()
+                chunks.append(f"<Contents><Key>{escape(key)}</Key><Size>{stat.st_size}</Size>"
+                              f'<ETag>"{stat.st_size:x}"</ETag><LastModified>{modified}</LastModified></Contents>')
+            body = ("<ListBucketResult><IsTruncated>false</IsTruncated>"
+                    + "".join(chunks) + "</ListBucketResult>").encode()
+            time.sleep(0.030)
+            requests.append(len(body))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             path = (a.data / unquote(urlsplit(self.path).path.lstrip("/"))).resolve()
+            query = parse_qs(urlsplit(self.path).query)
+            if path == a.data / "bench" and query.get("list-type") == ["2"]:
+                return self.list_objects(path, query.get("prefix", [""])[0])
             if not path.is_relative_to(a.data / "bench") or not path.is_file():
                 return self.send_error(404)
             time.sleep(0.030)

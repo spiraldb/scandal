@@ -25,7 +25,19 @@ with a native frame, use `orders.as_polars()` to share the plan as the exact
 Polars class. A semi-join on a payload column can filter one input of an
 unordered, unvalidated inner join before matching the two scans.
 
-File scans accept a local path or a glob in lexical order. Python glob expansion can skip unreadable directories. Keep the inputs unchanged while using the frame.
+File scans accept a path or a sequence in input order. Directories and globs
+expand in lexical order. Use a trailing slash for a remote directory and
+`glob=False` for literal paths. Python glob expansion can skip unreadable
+directories. Keep inputs unchanged while using the frame.
+
+Local paths, `file://`, `s3://`, `gs://`, `az://` and HTTP(S) use the same
+scan functions. HTTP servers must support byte ranges and need WebDAV for
+listings. A table takes one root with its metadata and files on the same
+storage authority. Pass object_store client options as `storage_options`.
+Cloud clients use the environment by default or a Polars-style
+`credential_provider` callable returning a credential dictionary and an
+optional Unix expiry in seconds. Supply credentials separately from URLs.
+Embedded authentication, URL queries and fragments are rejected.
 
 | Source | Python call |
 | --- | --- |

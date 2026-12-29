@@ -1,6 +1,6 @@
 """ScanDAL file and snapshot scans for Polars."""
 
-import glob
+import glob as globlib
 import os
 from pathlib import Path
 
@@ -32,9 +32,10 @@ def _encode(expr):
         return None
 
 
-def _scan(name, paths, **options):
+def _scan(name, paths, storage=None, **options):
     options = {k: str(v) for k, v in options.items() if v is not None}
-    table = _native.bind(name, paths, options, pl.thread_pool_size())
+    args = () if storage is None else (storage,)
+    table = _native.bind(name, paths, options, pl.thread_pool_size(), *args)
     data_schema = pl.Schema(table)
 
     # Polars keeps the first field alive when it needs only the height.
@@ -97,52 +98,98 @@ def _scan(name, paths, **options):
     if (order := table.sorted) is not None:
         key, descending, last = order
         frame = frame.set_sorted(key, descending=descending, nulls_last=last)
-    return ScanFrame.source(frame, data_schema)
+    result = ScanFrame.source(frame, data_schema)
+    result._io_source = source
+    return result
 
 
-def _files(name, path, **options):
-    pattern = os.fspath(path)
-    paths = [pattern]
-    if glob.has_magic(pattern) and not os.path.isfile(pattern):
-        paths = sorted(glob.glob(pattern, recursive=True))
+def _sources(source, storage_options, credential_provider, *, glob=True, table=False):
+    sources = [source] if isinstance(source, (str, os.PathLike)) else list(source)
+    paths = []
+    directory = None
+    remote = False
+    for item in sources:
+        path = os.fsdecode(item)
+        if "://" in path and not path.startswith("file://"):
+            remote = True
+            if not table and path.endswith("/") and len(sources) == 1:
+                directory = path
+            paths.append(path.rstrip("/") if table else path)
+            continue
+        if path.startswith("file://"):
+            from urllib.parse import unquote, urlsplit
+            parts = urlsplit(path)
+            if parts.netloc not in ("", "localhost") or parts.query or parts.fragment:
+                raise ValueError("expected a local file URL")
+            path = unquote(parts.path)
+        if not table and os.path.isdir(path):
+            if len(sources) == 1:
+                directory = path
+            paths.extend(sorted(p for p in globlib.iglob(
+                os.path.join(globlib.escape(path), "**", "*"), recursive=True
+            ) if os.path.isfile(p)))
+        elif not table and glob and globlib.has_magic(path):
+            paths.extend(sorted(p for p in globlib.iglob(path, recursive=True) if os.path.isfile(p)))
+        else:
+            paths.append(path)
     if not paths:
-        raise FileNotFoundError(pattern)
-    return _scan(name, [str(Path(p).absolute()) for p in paths], **options)
+        raise FileNotFoundError("no matching files")
+    if credential_provider == "auto":
+        credential_provider = None
+    if credential_provider is not None and not callable(credential_provider):
+        raise TypeError("expected a callable credential_provider, 'auto' or None")
+    namespace = None
+    if remote:
+        settings = {k: str(v).lower() if isinstance(v, bool) else str(v)
+                    for k, v in (storage_options or {}).items()}
+        namespace, paths = _native.expand(
+            paths, settings, glob and not table, pl.thread_pool_size(), credential_provider
+        )
+    elif storage_options or credential_provider is not None:
+        raise ValueError("storage options require remote files")
+    return paths, directory, namespace
 
 
-def scan_parquet(path) -> pl.LazyFrame:
-    return _files("parquet", path)
+def _absolute(paths):
+    return [p if "://" in p else str(Path(p).absolute()) for p in paths]
 
 
-def scan_vortex(path) -> pl.LazyFrame:
-    return _files("vortex", path)
+def _files(name, source, *, storage_options=None, credential_provider="auto", glob=True,
+           snapshot=False, **options):
+    paths, _, storage = _sources(source, storage_options, credential_provider,
+                                 glob=glob, table=snapshot)
+    return _scan(name, _absolute(paths), storage, **options)
 
 
-def scan_arrow(path) -> pl.LazyFrame:
-    return _files("arrow", path)
+def scan_parquet(source, *, storage_options=None, credential_provider="auto", glob=True):
+    return _files("parquet", source, storage_options=storage_options,
+                  credential_provider=credential_provider, glob=glob)
 
 
-def scan_lance_file(path) -> pl.LazyFrame:
-    return _files("lance_file", path)
+def scan_vortex(path, **options):
+    return _files("vortex", path, **options)
 
 
-def scan_lance(path, *, version=None) -> pl.LazyFrame:
-    return _scan("lance", [str(Path(path).absolute())], version=version)
+def scan_arrow(path, **options):
+    return _files("arrow", path, **options)
 
 
-def scan_iceberg(path, *, snapshot_id=None, ref=None, timestamp=None) -> pl.LazyFrame:
-    return _scan(
-        "iceberg",
-        [str(Path(path).absolute())],
-        snapshot_id=snapshot_id,
-        ref=ref,
-        timestamp=timestamp,
-    )
+def scan_lance_file(path, **options):
+    return _files("lance_file", path, **options)
 
 
-def scan_duckdb(path, table) -> pl.LazyFrame:
-    return _files("duckdb", path, table=table)
+def scan_lance(path, *, version=None, **options):
+    return _files("lance", path, snapshot=True, version=version, **options)
 
 
-def scan_delta(path, *, version=None, timestamp=None) -> pl.LazyFrame:
-    return _scan("delta", [str(Path(path).absolute())], version=version, timestamp=timestamp)
+def scan_iceberg(path, *, snapshot_id=None, ref=None, timestamp=None, **options):
+    return _files("iceberg", path, snapshot=True, snapshot_id=snapshot_id, ref=ref,
+                  timestamp=timestamp, **options)
+
+
+def scan_duckdb(path, table, *, glob=False, **options):
+    return _files("duckdb", path, table=table, glob=glob, **options)
+
+
+def scan_delta(path, *, version=None, timestamp=None, **options):
+    return _files("delta", path, snapshot=True, version=version, timestamp=timestamp, **options)

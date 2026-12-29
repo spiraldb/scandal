@@ -1,176 +1,280 @@
-//! Bind a listing at its endpoints. Middle files are opened on discovery reads.
-use std::fs::{File, Metadata};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+//! One object-store namespace per binding. Never expose options through Debug.
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::local::LocalFileDriver;
-use scandal::files::{FileOps, Files, Reader, local_revision, object_name};
-use scandal::plan::{Cell, Directory, Names, Plan, Span};
-use scandal::scan::LinkEstimate;
-use scandal::seam::Load;
-use vortex_array::ExecutionCtx;
-use vortex_buffer::{Alignment, ByteBuffer};
-use vortex_error::{VortexResult, vortex_err};
+use async_trait::async_trait;
+use futures::TryStreamExt;
+use glob::{MatchOptions, Pattern};
+use object_store::aws::{AmazonS3Builder, AwsCredential};
+use object_store::azure::{AzureAccessKey, AzureCredential, MicrosoftAzureBuilder};
+use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
+use object_store::http::HttpBuilder;
+use object_store::{CredentialProvider, ObjectMeta, ObjectStore};
+use scandal_store::{Location, ObjectUrl};
+use tokio::sync::Mutex;
+use url::{Position, Url};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::{Host, now};
+pub type Settings = HashMap<String, String>;
+pub type Credentials = Arc<dyn Fn() -> Option<(Settings, Option<u64>)> + Send + Sync>;
 
-#[derive(PartialEq, Eq)]
-pub(crate) struct Version(pub u64, SystemTime, [u64; 4]);
-
-#[cfg(unix)]
-fn identity(m: &Metadata) -> [u64; 4] {
-    [m.dev(), m.ino(), m.ctime() as u64, m.ctime_nsec() as u64]
+struct Provider<T> {
+    get: Credentials,
+    parse: fn(Settings) -> Option<T>,
+    cached: Mutex<Option<(Arc<T>, Option<u64>)>>,
 }
 
-#[cfg(not(unix))]
-fn identity(_: &Metadata) -> [u64; 4] {
-    [0; 4]
-}
-
-impl Version {
-    pub fn new(m: &Metadata) -> VortexResult<Self> {
-        Ok(Self(m.len(), m.modified()?, identity(m)))
-    }
-
-    pub fn revision(&self) -> Vec<u8> {
-        local_revision(self.0, self.1, self.2, SystemTime::now())
+impl<T> std::fmt::Debug for Provider<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Polars credential provider")
     }
 }
 
-pub(crate) struct Local(File);
-
-impl FileOps for Local {
-    type Location = PathBuf;
-    type Version = Version;
-    type Context = Alignment;
-
-    fn open(_: &Alignment, path: &PathBuf) -> VortexResult<(Self, Version)> {
-        let file = Self(File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?);
-        let version = file.version(path)?;
-        Ok((file, version))
-    }
-
-    fn version(&self, _: &PathBuf) -> VortexResult<Version> {
-        let m = self.0.metadata()?;
-        Version::new(&m)
-    }
-
-    fn read(
-        &mut self,
-        alignment: &Alignment,
-        span: Span,
-        _: bool,
-    ) -> VortexResult<Option<ByteBuffer>> {
-        Ok(Some(LocalFileDriver::read_at(
-            &self.0,
-            span.offset,
-            span.len as usize,
-            *alignment,
-        )?))
-    }
-}
-
-pub(crate) struct Input {
-    pub(crate) files: Files<PathBuf, Version>,
-    pub(crate) alignment: Alignment,
-}
-
-impl Input {
-    pub fn new(paths: Vec<PathBuf>, alignment: Alignment) -> Arc<Self> {
-        Self::with_args(paths, alignment, &[])
-    }
-
-    pub fn with_args(paths: Vec<PathBuf>, alignment: Alignment, args: &[String]) -> Arc<Self> {
-        Arc::new(Self {
-            files: Files::new(paths, |p| {
-                object_name(p.as_os_str().as_encoded_bytes(), args)
-            }),
-            alignment,
-        })
-    }
-
-    pub fn pins(&self) -> &scandal::files::Pins {
-        &self.files.pinned
-    }
-
-    pub(crate) fn read(&self, reader: &mut Reader<Local>, span: Span) -> VortexResult<ByteBuffer> {
-        let bytes = reader
-            .read(&self.files, &self.alignment, span, true)?
-            .ok_or_else(|| vortex_err!("incomplete read"))?;
-        let i = span.object as usize;
-        if self.pins()[i].get().is_none()
-            && let Some(version) = self.files.version(i)
+#[async_trait]
+impl<T: Send + Sync + 'static> CredentialProvider for Provider<T> {
+    type Credential = T;
+    async fn get_credential(&self) -> object_store::Result<Arc<T>> {
+        let mut cached = self.cached.lock().await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Some((value, expiry)) = &*cached
+            && expiry.is_none_or(|t| t > now)
         {
-            self.files.publish(i, version.revision());
+            return Ok(Arc::clone(value));
         }
-        Ok(bytes)
+        let get = Arc::clone(&self.get);
+        let invalid = || object_store::Error::Generic {
+            store: "Polars",
+            source: "credential provider failed or returned invalid credentials".into(),
+        };
+        let (fields, expiry) = tokio::task::spawn_blocking(move || get())
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(invalid)?;
+        let value = Arc::new((self.parse)(fields).ok_or_else(invalid)?);
+        *cached = Some((Arc::clone(&value), expiry));
+        Ok(value)
+    }
+}
+
+fn provider<T>(get: &Credentials, parse: fn(Settings) -> Option<T>) -> Arc<Provider<T>> {
+    Arc::new(Provider {
+        get: Arc::clone(get),
+        parse,
+        cached: Mutex::new(None),
+    })
+}
+
+fn client(
+    url: &Url,
+    options: &Settings,
+    get: Option<&Credentials>,
+) -> VortexResult<Arc<dyn ObjectStore>> {
+    let bucket = url
+        .host_str()
+        .ok_or_else(|| vortex_err!("missing storage authority"))?;
+    let invalid = || vortex_err!("invalid storage_options or credential configuration");
+    macro_rules! configure {
+        ($builder:expr) => {{
+            let mut b = $builder;
+            for (k, v) in options {
+                if k == "max_retries" {
+                    b = b.with_retry(object_store::RetryConfig {
+                        max_retries: v.parse().map_err(|_| invalid())?,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                b = b.with_config(
+                    k.to_ascii_lowercase().parse().map_err(|_| invalid())?,
+                    v.clone(),
+                );
+            }
+            b
+        }};
+    }
+    match url.scheme() {
+        "s3" => {
+            let mut b = configure!(AmazonS3Builder::from_env()).with_bucket_name(bucket);
+            if let Some(get) = get {
+                b = b.with_credentials(provider(get, |mut c| {
+                    Some(AwsCredential {
+                        key_id: c.remove("aws_access_key_id")?,
+                        secret_key: c.remove("aws_secret_access_key")?,
+                        token: c.remove("aws_session_token"),
+                    })
+                }));
+            }
+            Ok(Arc::new(b.build().map_err(|_| invalid())?))
+        }
+        "gs" => {
+            let mut b = configure!(GoogleCloudStorageBuilder::from_env()).with_bucket_name(bucket);
+            if let Some(get) = get {
+                b = b.with_credentials(provider(get, |mut c| {
+                    Some(GcpCredential {
+                        bearer: c.remove("bearer_token")?,
+                    })
+                }));
+            }
+            Ok(Arc::new(b.build().map_err(|_| invalid())?))
+        }
+        "az" => {
+            let mut b = configure!(MicrosoftAzureBuilder::from_env()).with_container_name(bucket);
+            if let Some(get) = get {
+                b = b.with_credentials(provider(get, |mut c| match c.remove("bearer_token") {
+                    Some(token) => Some(AzureCredential::BearerToken(token)),
+                    None => Some(AzureCredential::AccessKey(
+                        AzureAccessKey::try_new(&c.remove("account_key")?).ok()?,
+                    )),
+                }));
+            }
+            Ok(Arc::new(b.build().map_err(|_| invalid())?))
+        }
+        "http" | "https" => {
+            if get.is_some() {
+                vortex_bail!("credential_provider requires a cloud storage scheme")
+            }
+            let b = HttpBuilder::new()
+                .with_url(&url[..Position::BeforePath])
+                .with_config(
+                    object_store::ClientConfigKey::AllowHttp,
+                    (url.scheme() == "http").to_string(),
+                );
+            Ok(Arc::new(configure!(b).build().map_err(|_| invalid())?))
+        }
+        _ => vortex_bail!("unsupported storage scheme"),
+    }
+}
+
+#[derive(Default)]
+pub struct Storage {
+    local: bool,
+    stores: HashMap<String, Arc<dyn ObjectStore>>,
+    listed: HashMap<String, ObjectMeta>,
+}
+
+fn url(path: &str) -> VortexResult<Url> {
+    let url = Url::parse(path).map_err(|_| vortex_err!("invalid storage URL"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        vortex_bail!("use storage_options instead of embedded credentials, queries or fragments")
+    }
+    Ok(url)
+}
+
+impl Storage {
+    pub(crate) fn location(&self, path: &str) -> VortexResult<Location> {
+        if !path.contains("://") || path.starts_with("file:") {
+            if !self.stores.is_empty() && !self.local {
+                vortex_bail!("remote snapshot cannot reference a local path")
+            }
+            return Ok(Location::Path(if path.starts_with("file:") {
+                url(path)?
+                    .to_file_path()
+                    .map_err(|_| vortex_err!("invalid file URL"))?
+            } else {
+                path.into()
+            }));
+        }
+        let url = url(path)?;
+        let store = self
+            .stores
+            .get(&url[..Position::BeforePath])
+            .ok_or_else(|| vortex_err!("unregistered storage authority"))?;
+        let key = object_store::path::Path::from_url_path(url.path())
+            .map_err(|_| vortex_err!("invalid object path"))?;
+        Ok(Location::Object(
+            Arc::clone(store),
+            ObjectUrl::new(url, key),
+        ))
     }
 
-    fn tail(&self, i: usize) -> Option<Span> {
-        Some(Span::trailer(i.try_into().ok()?, self.files.version(i)?.0))
+    pub(crate) fn meta(&self, path: &str) -> Option<ObjectMeta> {
+        self.listed.get(path).cloned()
     }
 
-    pub fn load<T: Send + Sync + 'static>(
-        &self,
-        host: &Host,
-        root: Cell<T>,
-        mut reader: Reader<Local>,
-    ) -> VortexResult<Arc<T>> {
-        Load::new(&root, &host.session, &[])
-            .with_store(
-                Some(Arc::clone(&host.store)),
-                LinkEstimate::LOCAL_DISK,
-                now,
-                Arc::clone(self.pins()),
-            )
-            .run(
-                |s| self.read(&mut reader, s),
-                || unreachable!("private load bank"),
-            )
+    pub(crate) fn remote(&self) -> bool {
+        !self.stores.is_empty()
     }
 
-    pub fn listing(
-        self: &Arc<Self>,
-        host: &Arc<Host>,
-        open: impl Fn(Span) -> Cell<Arc<Plan>> + Send + Sync + 'static,
-    ) -> VortexResult<Arc<Plan>> {
-        let open = Arc::new(open);
-        let len = self.files.locations.len();
-        let tasks: Vec<_> = Directory::sample(len)
-            .map(|i| {
-                let input = Arc::clone(self);
-                let open = Arc::clone(&open);
-                let h = Arc::clone(host);
-                host.pool.spawn(async move {
-                    let mut reader = Reader::default();
-                    input.read(
-                        &mut reader,
-                        Span {
-                            object: i.try_into()?,
-                            offset: 0,
-                            len: 0,
+    pub async fn expand(
+        paths: Vec<String>,
+        options: Settings,
+        get: Option<Credentials>,
+        glob: bool,
+    ) -> VortexResult<(Self, Vec<String>)> {
+        let mut storage = Self::default();
+        let mut expanded = Vec::new();
+        for path in paths {
+            if !path.contains("://") || path.starts_with("file:") {
+                storage.local = true;
+                expanded.push(path);
+                continue;
+            }
+            if path.split_once('?').is_some_and(|(_, q)| q.contains('=')) {
+                vortex_bail!("supply credentials through storage_options")
+            }
+            let first = glob.then(|| path.find(['*', '?', '['])).flatten();
+            let prefix = first.map_or(path.as_str(), |i| {
+                &path[..path[..i].rfind('/').unwrap_or(0)]
+            });
+            let dir = url(prefix)?;
+            let origin = dir[..Position::BeforePath].to_string();
+            if !storage.stores.contains_key(&origin) {
+                storage
+                    .stores
+                    .insert(origin.clone(), client(&dir, &options, get.as_ref())?);
+            }
+            if first.is_none() && !path.ends_with('/') {
+                expanded.push(path);
+                continue;
+            }
+            let Location::Object(store, root) = storage.location(prefix)? else {
+                unreachable!()
+            };
+            let pattern = first
+                .map(|_| Pattern::new(&path))
+                .transpose()
+                .map_err(|_| vortex_err!("invalid glob"))?;
+            let mut list = store.list(Some(root.prefix()));
+            let mut names = vec![];
+            while let Some(meta) = list
+                .try_next()
+                .await
+                .map_err(|_| vortex_err!("storage listing failed (HTTP requires WebDAV)"))?
+            {
+                let mut u = dir.clone();
+                u.path_segments_mut()
+                    .map_err(|_| vortex_err!("invalid storage path"))?
+                    .clear()
+                    .extend(meta.location.parts().map(|s| s.as_ref().to_owned()));
+                let name = u.to_string();
+                if pattern.as_ref().is_none_or(|p| {
+                    p.matches_with(
+                        &name,
+                        MatchOptions {
+                            require_literal_separator: true,
+                            ..MatchOptions::new()
                         },
-                    )?;
-                    let span = input.tail(i).ok_or_else(|| vortex_err!("missing footer"))?;
-                    input.load(&h, open(span), reader).map(Arc::unwrap_or_clone)
-                })
-            })
-            .collect();
-        let mut sample = Vec::new();
-        for task in tasks {
-            sample.push(host.pool.block_on(task).map_err(|e| vortex_err!("{e}"))??);
+                    )
+                }) {
+                    storage.listed.insert(name.clone(), meta);
+                    names.push(name);
+                }
+            }
+            if names.is_empty() {
+                vortex_bail!("no matching objects")
+            }
+            names.sort();
+            expanded.extend(names);
         }
-        let input = Arc::clone(self);
-        Directory::with_columns(
-            sample,
-            len,
-            move |i| Some(open(input.tail(i)?)),
-            vec![],
-            &mut ExecutionCtx::new(host.session.clone()),
-            Names::Exact,
-        )
+        Ok((storage, expanded))
     }
 }

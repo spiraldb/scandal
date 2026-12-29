@@ -18,7 +18,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
 
 use crate::default_scandal_session;
-use crate::lookup::Resolver;
+
 use scandal::lookup::Lookup;
 use scandal::scan::LinkEstimate;
 use scandal::values::Store;
@@ -682,7 +682,7 @@ async fn lookup_link_follows_the_resolved_object() -> Result<()> {
         scandal_formats::defaults(),
         default_scandal_session(),
     );
-    let host = Resolver::new(&state, &formats, &session, &Store::new(usize::MAX));
+    let host = crate::lookup::resolver(&state, &formats, &session, &Store::new(usize::MAX));
     for (path, remote) in [
         (format!("FILE://{}", local.display()), false),
         ("gate://disk/list".to_owned(), true),

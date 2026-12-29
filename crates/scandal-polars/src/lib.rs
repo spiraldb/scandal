@@ -1,18 +1,17 @@
 //! A shared, bounded worker pool behind Polars' single ordered IO iterator.
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_schema::{Field, Schema};
 use scandal::fields::Path;
-use scandal::files::Reader;
 use scandal::format::Formats;
 use scandal::kernel::arrow::ScanArrowExt;
 use scandal::kernel::wrapping_math::WrappingIntMath;
 use scandal::plan::FieldOrdinal;
 use scandal::scan::{Config, Memory, Query, Sources, Stats, Wanted};
 use scandal::values::Store;
+use scandal_store::now;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -24,19 +23,13 @@ use vortex_session::VortexSession;
 
 mod driver;
 mod files;
-#[path = "../../local.rs"]
-mod local;
+
 mod predicate;
 mod pushdown;
 pub use pushdown::Prepared;
 mod source;
 use driver::{Job, Running};
-use files::Input;
-
-fn now() -> u64 {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_nanos().try_into().unwrap_or(u64::MAX)
-}
+pub use files::{Credentials, Settings, Storage};
 
 /// Decode one Polars list literal into its constituent Arrow arrays.
 pub type DecodeList = fn(&[u8]) -> Option<Vec<ArrayRef>>;
@@ -68,6 +61,7 @@ impl Host {
             .max(1)
             .min(std::thread::available_parallelism()?.get());
         let pool = Builder::new_multi_thread()
+            .enable_all()
             .worker_threads(workers)
             .thread_name("scandal")
             .build()?;
@@ -148,10 +142,16 @@ impl Table {
         let mut config = Config::new(host.session.clone());
         config.clock = now;
         config.bank = Some(Arc::clone(&host.bank));
-        config.store = Some(Arc::clone(&host.store));
+        config.store = Some(Arc::clone(&input.1));
         config.workers = host.workers;
-        config.reads = host.workers;
-        config.objects = Sources::Pinned(Arc::clone(input.pins()));
+        let queue = (!input.are_local()).then(|| Arc::new(scandal::scan::ReaderQueue::default()));
+        if queue.is_some() {
+            config.reads = usize::MAX;
+            config.link = input.2.estimate();
+        } else {
+            config.reads = host.workers;
+        }
+        config.objects = Sources::Pinned(Arc::clone(&input.0.pinned));
         if let Some(rows) = batch_rows {
             config.batch_rows = rows;
         }
@@ -165,17 +165,22 @@ impl Table {
             let scan = Arc::clone(&scan);
             let wake = Arc::clone(&wake);
             let input = Arc::clone(&input);
+            let queue = queue.clone();
             let send = send.clone();
             let export = export.clone();
             let mut ctx = ExecutionCtx::new(host.session.clone());
             tasks.spawn_on(
                 async move {
                     let mut worker = scan.worker();
-                    let mut reader = Reader::default();
+                    let mut reads = driver::Reads {
+                        input,
+                        scan: Arc::clone(&scan),
+                        queue,
+                        tasks: JoinSet::new(),
+                        local: Default::default(),
+                    };
                     let opts = ArrowExportOptions::default().with(CompactBuffers(false));
-                    while let Some((sequence, array)) =
-                        worker.next(&input, &mut reader, &wake).await?
-                    {
+                    while let Some((sequence, array)) = worker.next(&mut reads, &wake).await? {
                         let frame = array.export_struct(&export, &opts, &mut ctx)?;
                         if frame.null_count() != 0 {
                             return Err(vortex_err!("null struct rows in scan output"));

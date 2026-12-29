@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use scandal::format::Options;
 use scandal::session::ScanSessionExt;
-use scandal_polars::{Batches, Host, Prepared, Table};
+use scandal_polars::{Batches, Credentials, Host, Prepared, Settings, Storage, Table};
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
@@ -169,18 +169,46 @@ impl Binding {
     }
 }
 
+#[pyclass(frozen)]
+struct Namespace(Arc<Storage>);
+
 #[pyfunction]
+fn expand(
+    py: Python<'_>,
+    paths: Vec<String>,
+    settings: Settings,
+    glob: bool,
+    workers: usize,
+    provider: Option<Py<PyAny>>,
+) -> PyResult<(Namespace, Vec<String>)> {
+    let buffers = allocator::polars(py)?;
+    let get = provider.map(|callback| {
+        Arc::new(move || Python::attach(|py| callback.call0(py).ok()?.extract(py).ok()))
+            as Credentials
+    });
+    py.detach(move || {
+        let (storage, paths) = host(workers, buffers)?
+            .expand(paths, settings, get, glob)
+            .map_err(error)?;
+        Ok((Namespace(Arc::new(storage)), paths))
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature=(name,paths,options,workers,storage=None))]
 fn bind(
     py: Python<'_>,
     name: String,
     paths: Vec<String>,
     options: Options,
     workers: usize,
+    storage: Option<&Namespace>,
 ) -> PyResult<Binding> {
     let buffers = allocator::polars(py)?;
+    let storage = storage.map(|s| Arc::clone(&s.0)).unwrap_or_default();
     py.detach(move || {
         let host = host(workers, buffers)?;
-        host.open(&name, paths, options)
+        host.open(&name, paths, options, storage)
             .map(Arc::new)
             .map(Binding)
             .map_err(error)
@@ -189,6 +217,7 @@ fn bind(
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(expand, module)?)?;
     module.add_function(wrap_pyfunction!(bind, module)?)?;
     Ok(())
 }

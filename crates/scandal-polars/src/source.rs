@@ -1,30 +1,30 @@
-//! Resolve the engine's file and table requests against local storage.
-use std::fs;
-use std::io::ErrorKind;
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use crate::files::Version;
-use arrow_schema::Schema;
-use scandal::files::{Files, Reader};
-use scandal::format::{Options, Source, Table as Snapshot, cache_args};
-use scandal::lookup::{Entry, Host as LookupHost, Parser, Value};
+//! Bind a file listing or defer a snapshot plan until its filter is known.
+use futures::future::try_join_all;
+use object_store::ObjectMeta;
+use scandal::format::{Options, Source, Table as Snapshot};
 use scandal::plan::{
-    Cell, Evidence, FieldOrdinal, FloatOrder, NullsOrder, Plan, SortDirection, Span,
+    Directory, Evidence, FieldOrdinal, FloatOrder, Names, NullsOrder, Plan, SortDirection,
 };
-use scandal::scan::LinkEstimate;
-use std::time::UNIX_EPOCH;
-use url::Url;
-use vortex_array::{dtype::DType, expr::BoundExpression};
+use scandal::scan::{Config, LinkEstimate};
+use scandal::values::Store;
+use scandal_store::{Files, Version, lookup::Resolver};
+use std::sync::Arc;
+use vortex_array::{ExecutionCtx, dtype::DType, expr::BoundExpression};
 use vortex_arrow::ArrowSessionExt;
-use vortex_buffer::Alignment;
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_ensure};
 
-use crate::{Host, Input, Table};
+use crate::{Host, Storage, Table};
 
 pub(crate) enum Bound {
-    Files(Arc<Input>, Arc<Plan>),
-    Table(Arc<dyn Snapshot>, Alignment),
+    Files(Arc<Files>, Arc<Plan>),
+    Table(Arc<dyn Snapshot>, Box<SnapshotInput>),
+}
+
+pub(crate) struct SnapshotInput {
+    storage: Arc<Storage>,
+    metadata: Option<Arc<Files>>,
+    listed: Vec<(String, ObjectMeta)>,
+    store: Arc<Store>,
 }
 
 impl Bound {
@@ -39,145 +39,120 @@ impl Bound {
         &self,
         host: &Host,
         filter: Option<&BoundExpression>,
-    ) -> VortexResult<(Arc<Input>, Arc<Plan>)> {
+    ) -> VortexResult<(Arc<Files>, Arc<Plan>)> {
         match self {
             Self::Files(input, plan) => Ok((Arc::clone(input), Arc::clone(plan))),
-            Self::Table(table, alignment) => {
-                let (plan, _) = table.plan(filter)?.run(host)?;
-                let input = Arc::new(Input {
-                    files: Files::from_plan(&plan, |path| local(&path))?,
-                    alignment: *alignment,
-                });
-                Ok((input, plan))
+            Self::Table(table, input) => {
+                let resolver = host.resolver(&input.storage, &input.store);
+                resolver.listed.lock().extend(input.listed.iter().cloned());
+                let (plan, metadata) = host
+                    .pool
+                    .block_on(table.plan(filter)?.run_async(&resolver))?;
+                let files =
+                    resolver.snapshot(&plan, metadata.as_ref().or(input.metadata.as_ref()))?;
+                Ok((files, plan))
             }
         }
     }
 }
 
-fn local(path: &str) -> VortexResult<PathBuf> {
-    if path.contains("://") || path.starts_with("file:") {
-        Url::parse(path)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .ok_or_else(|| vortex_err!("expected local path, got {path}"))
-    } else {
-        Ok(path.into())
-    }
-}
-
-impl LookupHost for Host {
-    type Metadata = ();
-
-    fn list(&self, dir: &str) -> VortexResult<Vec<Entry>> {
-        fs::read_dir(local(dir)?)?
-            .map(|entry| {
-                let entry = entry?;
-                let path = entry
-                    .path()
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| vortex_err!("non-UTF8 path"))?;
-                let m = entry.metadata()?;
-                let revision = Version::new(&m)?.revision();
-                Ok(Entry {
-                    path,
-                    size: Some(m.len()),
-                    modified_ms: m
-                        .modified()?
-                        .duration_since(UNIX_EPOCH)
-                        .ok()
-                        .and_then(|d| d.as_millis().try_into().ok()),
-                    revision: (!revision.is_empty()).then_some(revision),
-                })
-            })
-            .collect()
+impl Host {
+    fn resolver<'a>(&'a self, storage: &'a Storage, store: &Arc<Store>) -> Resolver<'a> {
+        Resolver::new(
+            move |path| storage.location(path),
+            &self.formats,
+            &self.session,
+            store,
+            Arc::clone(&self.bank),
+        )
     }
 
-    fn sizes(&self, paths: &[String]) -> VortexResult<Vec<Option<u64>>> {
-        paths
-            .iter()
-            .map(|path| match fs::metadata(local(path)?) {
-                Ok(m) => Ok(Some(m.len())),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            })
-            .collect()
-    }
-
-    fn whole(&self, path: String, parse: Parser) -> VortexResult<(Arc<Value>, ())> {
-        let input = Input::new(vec![local(&path)?], Alignment::none());
-        let mut reader = Reader::default();
-        input.read(
-            &mut reader,
-            Span {
-                object: 0,
-                offset: 0,
-                len: 0,
-            },
-        )?;
-        let len = input
-            .files
-            .version(0)
-            .ok_or_else(|| vortex_err!("no metadata version"))?
-            .0;
-        let root = parse(len, LinkEstimate::LOCAL_DISK)?;
-        Ok((input.load(self, root, reader)?, ()))
-    }
-
-    fn read(
+    pub fn expand(
         &self,
         paths: Vec<String>,
-        root: Cell<Value>,
-        immutable: bool,
-    ) -> VortexResult<(Arc<Value>, ())> {
-        let paths = paths
-            .iter()
-            .map(|s| local(s))
-            .collect::<VortexResult<_>>()?;
-        let input = Input::new(paths, Alignment::none());
-        if immutable {
-            input.files.publish_immutable();
-        }
-        Ok((input.load(self, root, Reader::default())?, ()))
+        options: crate::Settings,
+        get: Option<crate::Credentials>,
+        glob: bool,
+    ) -> VortexResult<(Storage, Vec<String>)> {
+        self.pool
+            .block_on(Storage::expand(paths, options, get, glob))
     }
-}
 
-impl Host {
     pub fn open(
         self: &Arc<Self>,
         name: &str,
         paths: Vec<String>,
         options: Options,
+        storage: Arc<Storage>,
     ) -> VortexResult<Table> {
+        // Credentials and custom endpoints define an independent cache namespace.
+        let store = if storage.remote() {
+            Store::with_workers(Config::DEFAULT_MEMORY, self.workers)
+        } else {
+            Arc::clone(&self.store)
+        };
+        let resolver = self.resolver(&storage, &store);
         let formats = &self.formats;
         let bound = match formats.source(name)?.bind(&options)? {
             Source::File(reader) => {
-                vortex_ensure!(!paths.is_empty(), "expected a file path");
-                let paths = paths
+                let places = paths
                     .iter()
-                    .map(|path| {
-                        reader.check(path)?.run(self.as_ref())?;
-                        local(path)
-                    })
+                    .map(|p| storage.location(p))
                     .collect::<VortexResult<_>>()?;
-                let input = Input::with_args(paths, reader.alignment(), &cache_args(&options));
+                for path in &paths {
+                    self.pool
+                        .block_on(reader.check(path)?.run_async(&resolver))?;
+                }
+                let files = Files::new(
+                    places,
+                    Arc::clone(&store),
+                    Some((reader, options)),
+                    formats.clone(),
+                )?;
+                for (i, path) in paths.iter().enumerate() {
+                    if let Some(meta) = storage.meta(path) {
+                        let v = files.0.pin(i, Version::Store(meta))?;
+                        files.0.publish(i, v.revision());
+                    }
+                }
+                let load = |i| files.load(i, &self.session, Arc::clone(&self.bank));
+                let sample = self
+                    .pool
+                    .block_on(try_join_all(Directory::sample(files.len()).map(load)))?;
                 let session = self.session.clone();
-                let plan = input.listing(self, move |span| reader.open(span, &session))?;
-                Bound::Files(input, plan)
+                let directory = Arc::clone(&files);
+                let plan = Directory::with_columns(
+                    sample,
+                    files.len(),
+                    move |i| directory.footer(i, &session),
+                    vec![],
+                    &mut ExecutionCtx::new(self.session.clone()),
+                    Names::Exact,
+                )?;
+                Bound::Files(files, plan)
             }
             Source::Table(reader) => {
                 vortex_ensure!(paths.len() == 1, "expected a single table path");
-                let open = reader.open(
-                    &paths[0],
-                    &options,
-                    formats,
-                    &self.session,
-                    LinkEstimate::LOCAL_DISK,
-                )?;
-                Bound::Table(open.run(self.as_ref())?.0, formats.max_alignment())
+                let link = if storage.remote() {
+                    LinkEstimate::OBJECT_STORE
+                } else {
+                    LinkEstimate::LOCAL_DISK
+                };
+                let open = reader.open(&paths[0], &options, formats, &self.session, link)?;
+                let (table, metadata) = self.pool.block_on(open.run_async(&resolver))?;
+                let listed = resolver.listed.lock().drain().collect();
+                Bound::Table(
+                    table,
+                    Box::new(SnapshotInput {
+                        storage: Arc::clone(&storage),
+                        metadata,
+                        listed,
+                        store,
+                    }),
+                )
             }
         };
-        let schema: Schema = self.session.arrow().to_arrow_schema(bound.dtype())?;
+        let schema = self.session.arrow().to_arrow_schema(bound.dtype())?;
         Ok(Table {
             host: Arc::clone(self),
             bound,

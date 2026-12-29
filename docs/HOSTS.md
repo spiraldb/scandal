@@ -176,7 +176,7 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/scan.rs
 ### Python Polars (2.2)
 
 The [Python package](../python/scandal) combines the registered formats with
-[`scandal-polars`](../crates/scandal-polars). Each source binds a local
+[`scandal-polars`](../crates/scandal-polars). Each source binds a file
 listing or a table snapshot and returns a `pl.LazyFrame`. Polars receives the schema
 and the batch arrays through the Arrow C Data Interface. Buffer ownership passes to
 Polars without copying where the physical types agree.
@@ -188,11 +188,13 @@ Workers can scan and export concurrently, with one pending batch per seat.
 The iterator restores sequence order and cancels the scan on drop. Binding,
 starting a scan and waiting for batches release the GIL.
 
-The Polars adapter opens local files. Each worker performs one synchronous
-range read at a time. On high-latency storage this caps concurrent requests
-at the number of workers. A remote host needs asynchronous range reads with
-independent I/O capacity. ScanDAL prices coalescing from observed transfer
-times and sizes when the host pulls a read.
+DataFusion and Polars use [scandal-store](../crates/scandal-store) for range
+reads, version checks and asynchronous table lookups. Local Polars scans
+perform synchronous positional reads. Object stores use a shared reader queue
+per scan. ScanDAL sets concurrency independently of the worker count and
+prices coalescing from observed transfers. Each remote binding scopes its
+cache to its own clients. Listing revisions pin the bytes of each object.
+Table metadata resolves inside the binding's storage authority.
 
 Polars' `register_io_source` supplies projected names (including predicate inputs),
 a predicate, a prefix length and a batch size hint. The package splits top-level

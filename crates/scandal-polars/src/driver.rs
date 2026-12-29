@@ -2,16 +2,17 @@
 use std::sync::Arc;
 use std::task::Poll;
 
-use scandal::files::Reader;
 use scandal::gather::Gather;
 use scandal::plan::Plan;
 use scandal::scan::{Config, Progress, Query, Scan, Stats, Worker};
+use scandal_store::{Files, LocalReader};
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use vortex_array::ArrayRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use crate::files::{Input, Local};
 use crate::now;
+use scandal::scan::{Read, ReadSource, ReaderQueue};
 
 pub(crate) enum Job {
     Scan(Query),
@@ -40,14 +41,14 @@ impl Job {
 }
 
 pub(crate) enum Seat<'a> {
-    Scan(&'a Scan, Worker),
+    Scan(Worker),
     Take(&'a Arc<Gather>),
 }
 
 impl Running {
     pub fn worker(&self) -> Seat<'_> {
         match self {
-            Self::Scan(scan) => Seat::Scan(scan, scan.worker()),
+            Self::Scan(scan) => Seat::Scan(scan.worker()),
             Self::Take(gather) => Seat::Take(gather),
         }
     }
@@ -68,17 +69,75 @@ impl Running {
     }
 }
 
+impl ReadSource for Running {
+    fn more_reads(&self) -> usize {
+        match self {
+            Self::Scan(s) => s.more_reads(),
+            Self::Take(g) => g.more_reads(),
+        }
+    }
+    fn next_read(&self, t: u64) -> Option<Read> {
+        match self {
+            Self::Scan(s) => s.next_read(t),
+            Self::Take(g) => g.next_read(t),
+        }
+    }
+}
+
+pub(crate) struct Reads {
+    pub input: Arc<Files>,
+    pub scan: Arc<Running>,
+    pub queue: Option<Arc<ReaderQueue>>,
+    pub tasks: JoinSet<VortexResult<()>>,
+    pub local: LocalReader,
+}
+
+impl Reads {
+    fn poll(&mut self) -> VortexResult<bool> {
+        let Some(queue) = &self.queue else {
+            let sent = now();
+            let Some(read) = self.scan.next_read(sent) else {
+                return Ok(false);
+            };
+            let bytes = self
+                .input
+                .0
+                .span(&read)
+                .and_then(|span| self.input.read_local(span, &mut self.local));
+            read.complete_timed(sent, now, bytes);
+            return Ok(true);
+        };
+        while let Some(result) = self.tasks.try_join_next() {
+            result.map_err(|e| vortex_err!("reader task: {e}"))??;
+        }
+        for work in queue.fill(&self.scan) {
+            let files = Arc::clone(&self.input);
+            let scan = Arc::clone(&self.scan);
+            self.tasks.spawn(async move {
+                let input = Arc::clone(&files);
+                files
+                    .drive(async move {
+                        let first = work.next_read(&scan, now());
+                        input.remote(first, || scan.next_read(now())).await;
+                        Ok(())
+                    })
+                    .await
+            });
+        }
+        Ok(false)
+    }
+}
+
 impl Seat<'_> {
     pub async fn next(
         &mut self,
-        input: &Input,
-        reader: &mut Reader<Local>,
+        reads: &mut Reads,
         wake: &Notify,
     ) -> VortexResult<Option<(u64, ArrayRef)>> {
         loop {
             let progress = wake.notified();
             let idle = match self {
-                Self::Scan(_, worker) => match worker.step(now)? {
+                Self::Scan(worker) => match worker.step(now)? {
                     Progress::Done => return Ok(None),
                     Progress::Output(batch) => {
                         worker.handoff(None);
@@ -96,18 +155,7 @@ impl Seat<'_> {
                     Poll::Pending => !gather.turn()?,
                 },
             };
-            let sent = now();
-            let read = match self {
-                Self::Scan(scan, _) => scan.next_read(sent),
-                Self::Take(gather) => gather.next_read(sent),
-            };
-            if let Some(read) = read {
-                let bytes = input
-                    .files
-                    .span(&read)
-                    .and_then(|span| input.read(reader, span));
-                read.complete_timed(sent, now, bytes);
-            } else if idle {
+            if !reads.poll()? && idle {
                 progress.await;
             }
         }
