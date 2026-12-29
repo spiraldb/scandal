@@ -226,6 +226,21 @@ fn mapped_paths_share_evidence_and_skip_unselected_siblings() -> VortexResult<()
 }
 
 #[test]
+fn incompatible_field_fails_only_when_requested() -> VortexResult<()> {
+    let file = group(vec![ints([1]), ints([2])]);
+    let mut fields = TargetField::children_of(file.dtype());
+    fields[1] = TargetField::new("b", DType::Utf8(Nullability::Nullable));
+    let table = SchemaEvolution::from_fields(fields, Nullability::NonNullable);
+    let plan = table.bind_file(&file, Names::Exact, &[])?;
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?;
+    let (rows, reads) = run(plan.clone(), emit, None, Wanted::All);
+    assert_eq!(rows, vec![vec![Scalar::from(1i64)]]);
+    assert!(reads.is_empty());
+    assert!(plan.field(1).is_err());
+    Ok(())
+}
+
+#[test]
 fn union_matches_names_inside_nullable_structs() -> VortexResult<()> {
     let a = nested(delayed(ints(0..4), 100));
     let y = ColumnPlan::resident(PrimitiveArray::from_iter([31i32, 32]).into_array());

@@ -562,7 +562,7 @@ fn table_scans_reject_a_later_file_with_another_schema() -> VortexResult<()> {
     }
 
     // A missing field is supplied as NULL. An unsafe promotion of a named
-    // field fails while binding the listing endpoints.
+    // field fails when the query requests that field.
     conn.query(&format!(
         "CREATE TABLE native AS {} UNION ALL BY NAME {other}",
         file_rows(0)
@@ -574,6 +574,10 @@ fn table_scans_reject_a_later_file_with_another_schema() -> VortexResult<()> {
         };
         for query in ["SELECT COUNT(*) FROM {t}", "SELECT SUM(id) FROM {t}"] {
             assert_same(&conn, &source("b"), query)?;
+            if query.contains("COUNT(*)") {
+                assert_same(&conn, &source("c"), query)?;
+                continue;
+            }
             let sql = query.replace("{t}", &source("c"));
             let err = conn.query(&sql).expect_err("unsafe type promotion");
             assert!(err.to_string().contains("cannot promote"), "`{sql}`: {err}");

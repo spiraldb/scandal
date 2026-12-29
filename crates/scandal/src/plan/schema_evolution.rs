@@ -14,6 +14,8 @@ pub enum FieldMapping {
     Physical(FieldOrdinal),
     Nested(FieldOrdinal, Arc<[Self]>),
     Constant(Scalar),
+    /// No physical evidence is valid for this field. Fail if it is requested.
+    Incompatible(Arc<str>),
 }
 
 /// Target column specification for [`SchemaEvolution`].
@@ -254,6 +256,7 @@ impl SchemaEvolution {
             schema: self,
             names,
             identify: |_: Option<i32>, _: &str, id| Ok(id),
+            defer_type_errors: false,
             seen: FxHashSet::default(),
         }
         .resolve(&self.root, physical, ids, &[], false)
@@ -294,6 +297,7 @@ impl SchemaEvolution {
             schema: self,
             names,
             identify,
+            defer_type_errors: true,
             seen: FxHashSet::default(),
         };
         let fields = binding.resolve(
@@ -352,6 +356,7 @@ struct Binding<'a, F> {
     schema: &'a SchemaEvolution,
     names: Names,
     identify: F,
+    defer_type_errors: bool,
     seen: FxHashSet<i32>,
 }
 
@@ -442,10 +447,22 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                 out.push(FieldMapping::Constant(Scalar::null(ty.clone())));
             } else if let Some(i) = index {
                 let source = fields.field_by_index(i).expect("physical field");
-                if matches!(
+                let container = matches!(
                     ty,
                     DType::Struct(..) | DType::List(..) | DType::FixedSizeList(..) | DType::Map(..)
-                ) {
+                );
+                let safe = SchemaEvolution::is_safe_promotion(&source, ty);
+                if !safe
+                    && (!container
+                        || (source.is_nullable() && !ty.is_nullable())
+                        || TargetField::members(&source, ty).is_none())
+                {
+                    let error = format!("cannot promote {} from {source} to {ty}", target.name);
+                    vortex_ensure!(self.defer_type_errors, "{error}");
+                    out.push(FieldMapping::Incompatible(error.into()));
+                    continue;
+                }
+                if container {
                     let children = ids.get(i).map_or(&[][..], |f| f.children.as_slice());
                     let nested = self.resolve(target, &source, children, &[], masked)?;
                     if let DType::Map(map, _) = ty
@@ -457,18 +474,10 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                             "mapping changes sorted map keys"
                         );
                     }
-                    if !SchemaEvolution::is_safe_promotion(&source, ty)
-                        || !FieldMapping::identity(&nested)
-                    {
+                    if !safe || !FieldMapping::identity(&nested) {
                         out.push(FieldMapping::Nested(FieldOrdinal(i), nested.into()));
                         continue;
                     }
-                } else {
-                    vortex_ensure!(
-                        SchemaEvolution::is_safe_promotion(&source, ty),
-                        "cannot promote {} from {source} to {ty}",
-                        target.name
-                    );
                 }
                 out.push(FieldMapping::Physical(FieldOrdinal(i)));
             } else {
@@ -490,7 +499,7 @@ impl FieldMapping {
     pub(super) fn source(&self) -> Option<FieldOrdinal> {
         match self {
             Self::Physical(i) | Self::Nested(i, _) => Some(*i),
-            Self::Constant(_) => None,
+            Self::Constant(_) | Self::Incompatible(_) => None,
         }
     }
 
