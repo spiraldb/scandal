@@ -68,7 +68,7 @@ impl Binding<'_> {
             dtype.clone(),
             depth,
             node.open(leaves, depth, self.rows),
-        )))
+        )?))
     }
 
     fn node(

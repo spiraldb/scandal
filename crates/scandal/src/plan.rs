@@ -978,6 +978,10 @@ impl<const R: bool> Plan<R> {
     }
 
     pub fn field(&self, index: usize) -> VortexResult<Arc<ColumnPlan>> {
+        self.field_as(index, None)
+    }
+
+    fn field_as(&self, index: usize, target: Option<&DType>) -> VortexResult<Arc<ColumnPlan>> {
         let Shape::Struct { fields, .. } = &self.shape else {
             vortex_bail!("expected struct at {}", self.origin)
         };
@@ -986,9 +990,26 @@ impl<const R: bool> Plan<R> {
             .field_by_index(index)
             .ok_or_else(|| vortex_err!("missing field {index} at {}", self.origin))?;
         let name = &schema.names()[index];
-        let node = fields
-            .get(index)
-            .map_err(|e| e.with_context(format!("field {name} at {}", self.origin)))?;
+        let node = match (fields, target) {
+            (Children::Lazy(get), Some(ty))
+                if !dtype.is_nested() && &dtype != ty && &dtype.as_nullable() != ty =>
+            {
+                vortex_ensure!(
+                    SchemaEvolution::is_safe_promotion(&dtype, ty)
+                        || dtype.eq_ignore_nullability(ty),
+                    "cannot read {dtype} as {ty}"
+                );
+                let child = get(index, Some(ty))?;
+                if child.dtype() == ty {
+                    child.check(ty, self.rows..=self.rows, format_args!("field {name}"))?;
+                    return Ok(child);
+                }
+                child
+            }
+            _ => fields
+                .get(index)
+                .map_err(|e| e.with_context(format!("field {name} at {}", self.origin)))?,
+        };
         node.check(&dtype, self.rows..=self.rows, format_args!("field {name}"))?;
         Ok(node)
     }

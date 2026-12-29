@@ -1,6 +1,6 @@
 //! A parent cut is legal only if no selected physical page straddles it.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use parquet::file::page_index::offset_index::PageLocation;
 use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Span, Step};
@@ -54,26 +54,19 @@ impl Pack {
             }
             Ok(Step::Ready(pack.paged(Arc::clone(&indexes))?, 0))
         });
-        // Each stream has its own plan and shares the same page layout.
-        let stream = |depth: Option<usize>| {
-            Cell::read(refine.clone(), move |path| {
-                let plan = depth.map_or(&path.values, |d| &path.flags[d]);
-                Ok(Step::Ready(Arc::clone(plan), 0))
-            })
-        };
         if !histograms && let Ok((values, flags)) = coarse {
             let flags = flags
                 .into_iter()
                 .enumerate()
-                .map(|(i, plan)| plan.with_refine(stream(Some(i))))
+                .map(|(i, plan)| plan.with_refine(refine.stream(Some(i))))
                 .collect::<VortexResult<_>>()?;
-            return Ok((values.with_refine(stream(None))?, flags));
+            return Ok((values.with_refine(refine.stream(None))?, flags));
         }
         let flags = (0..self.flags)
-            .map(|i| Plan::unopened(self.rows, DType::Bool(false.into()), stream(Some(i))))
+            .map(|i| Plan::unopened(self.rows, DType::Bool(false.into()), refine.stream(Some(i))))
             .collect();
         Ok((
-            Plan::unopened(self.rows, self.dtype.clone(), stream(None)),
+            Plan::unopened(self.rows, self.dtype.clone(), refine.stream(None)),
             flags,
         ))
     }
@@ -153,35 +146,15 @@ impl Pack {
             };
             Ok(window.plan(inputs, ranges, &tables))
         };
-        let slots: Vec<OnceLock<PhysicalPath>> = if self.flags == 0 {
-            vec![]
-        } else {
-            (0..row_ends.len()).map(|_| OnceLock::new()).collect()
-        };
-        let get = Arc::new(move |i: usize, depth: Option<usize>| {
-            let Some(slot) = slots.get(i) else {
-                return Ok(Arc::new(window(i)?.0));
-            };
-            if slot.get().is_none() {
-                let (values, flags) = window(i)?;
-                let _ = slot.set(PhysicalPath {
-                    values: Arc::new(values),
-                    flags: flags.into_iter().map(Arc::new).collect(),
-                });
-            }
-            let page = slot.get().ok_or_else(|| vortex_err!("missing page"))?;
-            Ok(Arc::clone(depth.map_or(&page.values, |d| &page.flags[d])))
-        });
-        let flags = (0..self.flags)
-            .map(|depth| {
-                let get = Arc::clone(&get);
-                Plan::lazy(DType::Bool(false.into()), Arc::clone(&row_ends), move |i| {
-                    get(i, Some(depth))
-                })
-                .map(Arc::new)
+        let path = PhysicalPath::lazy(self.dtype.clone(), self.flags, row_ends, move |i| {
+            let (values, flags) = window(i)?;
+            Ok(PhysicalPath {
+                values: Arc::new(values),
+                flags: flags.into_iter().map(Arc::new).collect(),
             })
-            .collect::<VortexResult<_>>()?;
-        let mut plan = Plan::lazy(self.dtype.clone(), row_ends, move |i| get(i, None))?;
+        })?;
+        let mut plan =
+            Arc::into_inner(path.values).ok_or_else(|| vortex_err!("shared page plan"))?;
         for (_, cell) in dictionaries {
             plan = plan.holding(&cell);
         }
@@ -190,7 +163,7 @@ impl Pack {
         }
         Ok(PhysicalPath {
             values: Arc::new(plan),
-            flags,
+            flags: path.flags,
         })
     }
 }

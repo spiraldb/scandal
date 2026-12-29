@@ -106,6 +106,6 @@ pub(super) fn field(
                 0,
             ))
         });
-        Ok(Some(PhysicalPath::unopened(rows, field_type, depth, get)))
+        Ok(Some(PhysicalPath::unopened(rows, field_type, depth, get)?))
     })
 }

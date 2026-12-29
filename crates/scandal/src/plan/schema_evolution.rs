@@ -284,7 +284,10 @@ impl SchemaEvolution {
             constants,
             false,
         )?;
-        file.project_file(self.table_dtype(), fields)
+        if file.dtype() == self.table_dtype() && FieldMapping::identity(&fields) {
+            return Ok(file.clone());
+        }
+        file.project(self.table_dtype(), &fields.into())
     }
 
     fn absent(&self, field: &TargetField, masked: bool) -> VortexResult<Scalar> {

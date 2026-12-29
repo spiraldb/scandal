@@ -1,12 +1,12 @@
 //! Row ranges are in file coordinates above the first repeated layer.
 //! Page and chunk boundaries can differ between sibling leaves.
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
 use scandal::plan::{Cell, ColumnPlan as Plan, PhysicalPath as Column, Step};
-use vortex_array::dtype::{DType, Nullability::NonNullable};
+
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use super::{Node, Parts, levels::Path};
@@ -105,38 +105,13 @@ impl Leaf {
 }
 
 impl Node {
-    fn packed(&self, depth: usize, rows: u64, cell: Cell<Column>) -> Column {
-        let build = |ty, flag: Option<usize>| {
-            let get = Cell::read(cell.clone(), move |column| {
-                let part = flag.map_or(&column.values, |i| &column.flags[i]);
-                Ok(Step::Ready(Arc::clone(part), 0))
-            });
-            Arc::new(Plan::packed(rows, ty, get))
-        };
-        Column {
-            values: build(self.dtype.clone(), None),
-            flags: (0..depth)
-                .map(|j| build(DType::Bool(NonNullable), Some(j)))
-                .collect(),
-        }
-    }
-
     fn concat(&self, depth: usize, parts: Vec<(u64, Cell<Column>)>) -> VortexResult<Column> {
-        let mut flags = vec![vec![]; depth];
-        let mut values = Vec::new();
-        for (rows, cell) in parts {
-            let column = self.packed(depth, rows, cell);
-            for (out, flag) in flags.iter_mut().zip(column.flags) {
-                out.push(flag);
-            }
-            values.push(column.values);
-        }
-        Ok(Column {
-            values: Arc::new(Plan::concat(self.dtype.clone(), values)?),
-            flags: flags
-                .into_iter()
-                .map(|parts| Plan::concat(DType::Bool(NonNullable), parts).map(Arc::new))
-                .collect::<VortexResult<_>>()?,
+        Column::try_new(self.dtype.clone(), depth, |ty, part| {
+            let nodes = parts
+                .iter()
+                .map(|(rows, cell)| Arc::new(Plan::packed(*rows, ty.clone(), cell.stream(part))))
+                .collect();
+            Plan::concat(ty, nodes)
         })
     }
 
@@ -228,31 +203,12 @@ impl Group {
     fn records(self, range: Range<u64>) -> VortexResult<Column> {
         let n = range.end - range.start;
         let ends: Arc<[u64]> = (1..=n).collect();
-        let slots: Arc<[OnceLock<Column>]> = (0..n).map(|_| OnceLock::new()).collect();
-        let group = Arc::new(self);
-        let build = |dtype, flag: Option<usize>| {
-            let slots = Arc::clone(&slots);
-            let group = Arc::clone(&group);
-            Plan::lazy(dtype, Arc::clone(&ends), move |i| {
-                let slot = &slots[i];
-                if slot.get().is_none() {
-                    let row = range.start + i as u64;
-                    let cell = group.window(row..row + 1)?;
-                    let column = group.node.packed(group.depth, 1, cell);
-                    let _ = slot.set(column);
-                }
-                let column = slot.get().ok_or_else(|| vortex_err!("missing Lance row"))?;
-                Ok(Arc::clone(
-                    flag.map_or(&column.values, |j| &column.flags[j]),
-                ))
+        Column::lazy(self.node.dtype.clone(), self.depth, ends, move |i| {
+            let row = range.start + i as u64;
+            let cell = self.window(row..row + 1)?;
+            Column::try_new(self.node.dtype.clone(), self.depth, |ty, part| {
+                Ok(Plan::packed(1, ty, cell.stream(part)))
             })
-            .map(Arc::new)
-        };
-        Ok(Column {
-            values: build(group.node.dtype.clone(), None)?,
-            flags: (0..group.depth)
-                .map(|j| build(DType::Bool(NonNullable), Some(j)))
-                .collect::<VortexResult<_>>()?,
         })
     }
 

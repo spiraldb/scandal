@@ -1,6 +1,6 @@
 //! Bind a table field to a physical file column without reading it.
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashSet;
 
@@ -219,7 +219,7 @@ impl Plan {
                 .collect::<VortexResult<_>>()?;
             Arc::new(ColumnPlan::concat(target.clone(), parts)?)
         } else {
-            self.field_as(ordinal, target.clone())?
+            self.field_as(ordinal, Some(target))?.promote(target)?
         };
         if !self.held.is_empty() {
             if let Some(plan) = Arc::get_mut(&mut result) {
@@ -284,28 +284,65 @@ pub struct PhysicalPath {
     pub flags: Vec<Arc<ColumnPlan>>,
 }
 
+impl Cell<PhysicalPath> {
+    /// Values and ancestor flags depend on one shared layout.
+    pub fn stream(&self, index: Option<usize>) -> Cell<Arc<ColumnPlan>> {
+        Cell::read(self.clone(), move |p| Ok(Step::Ready(p.stream(index)?, 0)))
+    }
+}
+
 impl PhysicalPath {
-    /// Each component can be opened independently from a common footer or page layout.
-    pub fn unopened(rows: u64, ty: DType, depth: usize, path: Cell<Self>) -> Self {
-        let part = |dtype, index: Option<usize>| {
-            let get = Cell::read(path.clone(), move |p| {
-                let plan = match index {
-                    Some(i) => p
-                        .flags
-                        .get(i)
-                        .ok_or_else(|| vortex_err!("missing ancestor flags"))?,
-                    None => &p.values,
-                };
-                Ok(Step::Ready(plan.clone(), 0))
-            });
-            Arc::new(ColumnPlan::unopened(rows, dtype, get))
-        };
-        Self {
-            values: part(ty, None),
+    fn stream(&self, index: Option<usize>) -> VortexResult<Arc<ColumnPlan>> {
+        index
+            .map_or(Some(&self.values), |i| self.flags.get(i))
+            .cloned()
+            .ok_or_else(|| vortex_err!("missing ancestor flags"))
+    }
+
+    pub fn try_new(
+        ty: DType,
+        depth: usize,
+        build: impl Fn(DType, Option<usize>) -> VortexResult<ColumnPlan>,
+    ) -> VortexResult<Self> {
+        Ok(Self {
+            values: Arc::new(build(ty, None)?),
             flags: (0..depth)
-                .map(|i| part(DType::Bool(false.into()), Some(i)))
-                .collect(),
-        }
+                .map(|i| build(DType::Bool(false.into()), Some(i)).map(Arc::new))
+                .collect::<VortexResult<_>>()?,
+        })
+    }
+
+    pub fn unopened(rows: u64, ty: DType, depth: usize, path: Cell<Self>) -> VortexResult<Self> {
+        Self::try_new(ty, depth, |dtype, i| {
+            Ok(ColumnPlan::unopened(rows, dtype, path.stream(i)))
+        })
+    }
+
+    /// Retain one layout for the streams of each requested page.
+    pub fn lazy(
+        ty: DType,
+        depth: usize,
+        ends: Arc<[u64]>,
+        page: impl Fn(usize) -> VortexResult<Self> + Send + Sync + 'static,
+    ) -> VortexResult<Self> {
+        let slots: Vec<OnceLock<Self>> = if depth == 0 {
+            vec![]
+        } else {
+            (0..ends.len()).map(|_| OnceLock::new()).collect()
+        };
+        let get = Arc::new(move |i: usize, part| {
+            let Some(slot) = slots.get(i) else {
+                return Ok(page(i)?.values);
+            };
+            if slot.get().is_none() {
+                let _ = slot.set(page(i)?);
+            }
+            slot.get().expect("page initialized").stream(part)
+        });
+        Self::try_new(ty, depth, |dtype, part| {
+            let get = get.clone();
+            ColumnPlan::lazy(dtype, ends.clone(), move |i| get(i, part))
+        })
     }
 }
 

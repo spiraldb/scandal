@@ -18,53 +18,50 @@ use super::{
 
 type Mapping = [FieldMapping];
 
-impl Plan {
-    pub(super) fn project_file(
-        self: &Arc<Self>,
-        dtype: &DType,
-        mapping: Vec<FieldMapping>,
-    ) -> VortexResult<Arc<Self>> {
-        vortex_ensure!(
-            dtype.as_struct_fields().nfields() == mapping.len(),
-            "field mapping count mismatch"
-        );
-        if self.dtype() == dtype && FieldMapping::identity(&mapping) {
-            return Ok(self.clone());
+impl FieldMapping {
+    fn column(
+        &self,
+        rows: u64,
+        ty: &DType,
+        get: impl FnOnce(usize, Option<&DType>) -> VortexResult<Arc<ColumnPlan>>,
+    ) -> VortexResult<Arc<ColumnPlan>> {
+        match self {
+            Self::Constant(value) => Ok(Arc::new(ColumnPlan::constant(rows, value.clone()))),
+            Self::Physical(j) => get(j.0, Some(ty))?.promote(ty),
+            Self::Nested(j, fields) => get(j.0, None)?.mapped(ty, fields),
         }
-        self.project(dtype, &mapping.into())
+    }
+
+    fn path(map: &Mapping, path: &FieldPath, reverse: bool) -> Option<SmallVec<[FieldOrdinal; 4]>> {
+        let mut fields = Some(map);
+        path.iter()
+            .map(|&field| {
+                let Some(map) = fields else {
+                    return Some(field);
+                };
+                let i = if reverse {
+                    map.iter().position(|m| m.source() == Some(field))?
+                } else {
+                    field.0
+                };
+                let child = map.get(i)?;
+                fields = child.children().map(AsRef::as_ref);
+                if reverse {
+                    Some(FieldOrdinal(i))
+                } else {
+                    child.source()
+                }
+            })
+            .collect()
     }
 }
 
 impl<const R: bool> Plan<R> {
-    pub(super) fn field_as(&self, i: usize, target: DType) -> VortexResult<Arc<ColumnPlan>> {
-        let ty = self
-            .dtype()
-            .as_struct_fields()
-            .field_by_index(i)
-            .ok_or_else(|| vortex_err!("missing field {i}"))?;
-        vortex_ensure!(
-            SchemaEvolution::is_safe_promotion(&ty, &target) || ty.eq_ignore_nullability(&target),
-            "cannot read {ty} as {target}"
-        );
-        if ty != target
-            && ty.as_nullable() != target
-            && !ty.is_nested()
-            && let Shape::Struct {
-                fields: Children::Lazy(get),
-            } = self.shape()
-        {
-            let child = get(i, Some(&target))?;
-            vortex_ensure!(
-                child.rows() == self.rows() && (child.dtype() == &ty || child.dtype() == &target),
-                "wrong field {i} layout"
-            );
-            child.promote(&target)
-        } else {
-            self.field(i)?.promote(&target)
-        }
-    }
-
-    fn project(self: &Arc<Self>, ty: &DType, map: &Arc<Mapping>) -> VortexResult<Arc<Self>> {
+    pub(super) fn project(
+        self: &Arc<Self>,
+        ty: &DType,
+        map: &Arc<Mapping>,
+    ) -> VortexResult<Arc<Self>> {
         let source = self.clone();
         let fields = map.clone();
         let target = ty.clone();
@@ -76,15 +73,7 @@ impl<const R: bool> Plan<R> {
                         .as_struct_fields()
                         .field_by_index(i)
                         .expect("mapped field");
-                    match &fields[i] {
-                        FieldMapping::Physical(j) => source.field_as(j.0, ty),
-                        FieldMapping::Nested(j, children) => {
-                            source.field(j.0)?.mapped(&ty, children)
-                        }
-                        FieldMapping::Constant(value) => {
-                            Ok(Arc::new(ColumnPlan::constant(rows, value.clone())))
-                        }
-                    }
+                    fields[i].column(rows, &ty, |j, ty| source.field_as(j, ty))
                 }),
             },
             Shape::Concat { children, row_ends } => {
@@ -121,13 +110,7 @@ impl<const R: bool> Plan<R> {
                 let DType::List(item, _) = ty else {
                     return Err(vortex_err!("expected list"));
                 };
-                let elements = match &map[0] {
-                    FieldMapping::Constant(v) => {
-                        Arc::new(ColumnPlan::constant(elements.rows(), v.clone()))
-                    }
-                    FieldMapping::Nested(_, m) => Arc::clone(elements).mapped(item, m)?,
-                    FieldMapping::Physical(_) => Arc::clone(elements).promote(item)?,
-                };
+                let elements = map[0].column(elements.rows(), item, |_, _| Ok(elements.clone()))?;
                 Shape::List {
                     offsets: offsets.clone(),
                     sizes: sizes.clone(),
@@ -172,19 +155,6 @@ impl<const R: bool> Plan<R> {
             result.file_metadata.get_or_insert_default().counts = Some(counts);
         }
         result.finer = self.finer.as_ref().map(|c| c.project(ty, map));
-        // Adding columns at the end preserves proofs bound to physical ordinals.
-        if !self.evidence.is_empty()
-            && let (DType::Struct(from, _), DType::Struct(to, _)) = (self.dtype(), ty)
-            && from.fields().enumerate().all(|(i, t)| {
-                matches!(map.get(i),Some(FieldMapping::Physical(j)) if j.0==i)
-                    && to
-                        .field_by_index(i)
-                        .is_some_and(|u| u.eq_ignore_nullability(&t))
-            })
-        {
-            result.evidence.clone_from(&self.evidence);
-            return Ok(Arc::new(result));
-        }
         for offer in self.evidence() {
             result.evidence.push(match offer {
                 Evidence::Zones(get) => Evidence::Zones(zones(get, self.dtype(), ty, map)),
@@ -259,25 +229,16 @@ impl ColumnPlan {
         let Some(meta) = &self.file_metadata else {
             return Ok(self.clone());
         };
-        let mut sources = Vec::new();
-        for (path, flags) in &meta.validity_sources {
-            let mut logical = Vec::new();
-            let mut children = Some(map);
-            for field in path {
-                if let Some(mapping) = children {
-                    let Some(i) = mapping.iter().position(|m| m.source() == Some(*field)) else {
-                        break;
-                    };
-                    logical.push(FieldOrdinal(i));
-                    children = mapping[i].children().map(AsRef::as_ref);
-                } else {
-                    logical.push(*field);
-                }
-            }
-            if logical.len() == path.len() {
-                sources.push((logical, flags.clone()));
-            }
-        }
+        let sources: Vec<_> = meta
+            .validity_sources
+            .iter()
+            .filter_map(|(path, flags)| {
+                Some((
+                    FieldMapping::path(map, path, true)?.into_vec(),
+                    flags.clone(),
+                ))
+            })
+            .collect();
         if sources.is_empty() {
             Ok(self.clone())
         } else {
@@ -289,21 +250,14 @@ impl ColumnPlan {
 fn zones(get: &FieldZones, from: &DType, to: &DType, map: &Arc<Mapping>) -> FieldZones {
     let (get, from, to, map) = (get.clone(), from.clone(), to.clone(), map.clone());
     Arc::new(move |path: &FieldPath| {
-        let mut physical = SmallVec::<[FieldOrdinal; 4]>::new();
-        let mut mapping = Some(&map);
-        let (mut source, mut target) = (from.clone(), to.clone());
-        for &field in path {
-            let index = if let Some(m) = mapping {
-                let child = m.get(field.0)?;
-                mapping = child.children();
-                child.source()?
-            } else {
-                field
-            };
-            source = source.as_struct_fields_opt()?.field_by_index(index.0)?;
-            target = target.as_struct_fields_opt()?.field_by_index(field.0)?;
-            physical.push(index);
-        }
+        let physical = FieldMapping::path(&map, path, false)?;
+        let at = |dtype: DType, path: &FieldPath| {
+            path.iter().try_fold(dtype, |ty, i| {
+                ty.as_struct_fields_opt()?.field_by_index(i.0)
+            })
+        };
+        let source = at(from.clone(), &physical)?;
+        let target = at(to.clone(), path)?;
         Some(get(&physical)?.promote(&source, &target))
     })
 }
@@ -373,10 +327,14 @@ fn project_array(
     }
     let len = array.len();
     let valid = |v: vortex_array::validity::Validity| v.union_nullability(ty.nullability());
-    let child = |a: ArrayRef, ty: &DType, m: &FieldMapping, ctx: &mut ExecutionCtx| match m {
-        FieldMapping::Constant(v) => Ok(ConstantArray::new(v.clone(), a.len()).into_array()),
-        FieldMapping::Physical(_) if a.dtype() == ty => Ok(a),
-        _ => project_array(a, ty, m.children().map_or(&[][..], AsRef::as_ref), ctx),
+    let child = |arrays: &[ArrayRef],
+                 len: usize,
+                 ty: &DType,
+                 m: &FieldMapping,
+                 ctx: &mut ExecutionCtx| match m {
+        FieldMapping::Constant(v) => Ok(ConstantArray::new(v.clone(), len).into_array()),
+        FieldMapping::Physical(i) => arrays[i.0].clone().cast(ty.clone()),
+        FieldMapping::Nested(i, children) => project_array(arrays[i.0].clone(), ty, children, ctx),
     };
     Ok(match ty {
         DType::Struct(fields, _) => {
@@ -384,15 +342,7 @@ fn project_array(
             let columns = map
                 .iter()
                 .zip(fields.fields())
-                .map(|(m, t)| match m.source() {
-                    None => {
-                        let FieldMapping::Constant(v) = m else {
-                            unreachable!()
-                        };
-                        Ok(ConstantArray::new(v.clone(), len).into_array())
-                    }
-                    Some(i) => child(data.fields[i.0].clone(), &t, m, ctx),
-                })
+                .map(|(m, t)| child(&data.fields, len, &t, m, ctx))
                 .collect::<VortexResult<Vec<_>>>()?;
             StructArray::try_new_with_dtype(columns, fields.clone(), len, valid(data.validity))?
                 .into_array()
@@ -400,7 +350,13 @@ fn project_array(
         DType::FixedSizeList(item, width, _) => {
             let data = array.execute::<FixedSizeListArray>(ctx)?.into_data_parts();
             FixedSizeListArray::try_new(
-                child(data.elements, item, &map[0], ctx)?,
+                child(
+                    std::slice::from_ref(&data.elements),
+                    data.elements.len(),
+                    item,
+                    &map[0],
+                    ctx,
+                )?,
                 *width,
                 valid(data.validity),
                 len,
@@ -415,7 +371,13 @@ fn project_array(
             }
             .into_data_parts();
             let elements = match ty {
-                DType::List(item, _) => child(data.elements, item, &map[0], ctx)?,
+                DType::List(item, _) => child(
+                    std::slice::from_ref(&data.elements),
+                    data.elements.len(),
+                    item,
+                    &map[0],
+                    ctx,
+                )?,
                 DType::Map(entries, _) => {
                     project_array(data.elements, &entries.entries_dtype(), map, ctx)?
                 }
