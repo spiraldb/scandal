@@ -4,6 +4,7 @@ import glob as globlib
 import json
 import os
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import polars as pl
 from polars.io.plugins import register_io_source
@@ -157,22 +158,26 @@ def _sources(source, storage_options, credential_provider, *, glob=True, table=F
                 directory = path
             paths.append(path.rstrip("/") if table else path)
             continue
+        prefix = ""
         if path.startswith("file://"):
-            from urllib.parse import unquote, urlsplit
             parts = urlsplit(path)
             if parts.netloc not in ("", "localhost") or parts.query or parts.fragment:
                 raise ValueError("expected a local file URL")
             path = unquote(parts.path)
+            if path == parts.path:
+                prefix = "file://" + parts.netloc
         if not table and os.path.isdir(path):
             if len(sources) == 1:
-                directory = path
-            paths.extend(sorted(p for p in globlib.iglob(
+                directory = prefix + path
+            paths.extend(sorted(prefix + p for p in globlib.iglob(
                 os.path.join(globlib.escape(path), "**", "*"), recursive=True
             ) if os.path.isfile(p)))
         elif not table and glob and globlib.has_magic(path):
-            paths.extend(sorted(p for p in globlib.iglob(path, recursive=True) if os.path.isfile(p)))
+            paths.extend(sorted(
+                prefix + str(Path(p)) for p in globlib.iglob(path, recursive=True) if os.path.isfile(p)
+            ))
         else:
-            paths.append(path)
+            paths.append(prefix + path)
     if not paths:
         raise FileNotFoundError("no matching files")
     if credential_provider not in ("auto", None) and not callable(credential_provider):
@@ -243,7 +248,9 @@ def scan_iceberg(path, *, snapshot_id=None, ref=None, timestamp=None, **options)
                   timestamp=timestamp, **options)
 
 
-def scan_duckdb(path, table, *, glob=False, **options):
+def scan_duckdb(path, table, *, glob=None, **options):
+    if glob is None:
+        glob = not (isinstance(path, (str, os.PathLike)) and os.path.isfile(path))
     return _files("duckdb", path, table=table, glob=glob, **options)
 
 

@@ -29,6 +29,7 @@ class FileOptions(unittest.TestCase):
 
     def test_hive_and_path(self):
         self.compare(self.root, include_file_paths="path")
+        self.compare(self.paths[0].as_uri(), include_file_paths="path")
         self.compare(self.root, lambda f: f.filter(pl.col("key").is_null()).select("id"))
         self.compare(self.root, hive_schema={"day": pl.String, "key": pl.Int16})
         self.compare(self.root, hive_partitioning=False)
