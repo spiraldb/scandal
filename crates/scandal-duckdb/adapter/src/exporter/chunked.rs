@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use scandal_next::destination::Packed;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
@@ -38,6 +39,22 @@ pub(crate) fn new_exporter_with_flatten(
     ctx: &mut ExecutionCtx,
     flatten: bool,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
+    // The flat fallback reads the retained chunks too. Share the same
+    // checked codes when a vector crosses dictionary boundaries.
+    let array = if array.iter_chunks().any(|chunk| chunk.is::<Packed>()) {
+        let chunks = array
+            .iter_chunks()
+            .map(|chunk| {
+                Ok(match Packed::dictionary(chunk, ctx)? {
+                    Some(dict) => dict.into_array(),
+                    None => chunk.clone(),
+                })
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        ChunkedArray::try_new(chunks, array.dtype().clone())?
+    } else {
+        array
+    };
     let chunk_offsets = array.chunk_offset_values().to_vec();
     let chunks = array
         .chunks()

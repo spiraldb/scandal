@@ -7,7 +7,7 @@ pub mod audit;
 pub mod condition;
 mod decode;
 mod execution;
-#[path = "gather/destination.rs"]
+#[path = "gather/destination/mod.rs"]
 pub mod destination;
 pub mod fields;
 pub mod files;

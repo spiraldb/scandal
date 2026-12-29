@@ -1,0 +1,88 @@
+use super::*;
+use smallvec::smallvec;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::{ConstantArray, PrimitiveArray};
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
+use vortex_array::{Array, ArrayParts, ExecutionCtx, IntoArray};
+
+#[derive(Debug)]
+struct Bytes(Arc<AtomicUsize>);
+
+impl IndexStream for Bytes {
+    fn write(&self, page: &[u8], _: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        for &value in page {
+            sink.repeat(u32::from(value), 1)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn split_page_decodes_once_and_rejects_incompatible_dictionary_slots() -> VortexResult<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let codes = Packed::encode(
+        Bytes(calls.clone()),
+        vec![EncodedPage {
+            bytes: ByteBuffer::from(vec![2, 3, 0, 1, 2, 1, 0]),
+            selection: Mask::from_iter([true, false, true, true, true, true, true]),
+        }],
+        DType::Primitive(PType::U32, Nullability::Nullable),
+    )?;
+    let entries = PrimitiveArray::from_iter([-1i32, 5, 13]).into_array();
+    let mut values = Packed::bind(&codes, &entries)?.unwrap();
+    let data = values.as_::<Packed>().data().clone();
+    for invalid in [
+        PrimitiveArray::from_option_iter([Some(-1i32), None, Some(13)]).into_array(),
+        ConstantArray::new(Scalar::from(1i32), 3).into_array(),
+    ] {
+        assert!(
+            Array::try_from_parts(ArrayParts::new(
+                Packed,
+                values.dtype().clone(),
+                values.len(),
+                data.clone(),
+                smallvec![Some(invalid)]
+            ))
+            .is_err()
+        );
+    }
+    crate::decode::prepare::split_runs(&mut values, false, &mut ctx)?;
+    let mut result = Vec::new();
+    for start in (0..values.len()).step_by(2) {
+        let part = values
+            .slice(start..start + 2)?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        result.extend_from_slice(part.as_slice::<i32>());
+    }
+    assert_eq!(result, [13, -1, 5, 13, 5, -1]);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let values = Packed::bind(&codes, &entries)?.unwrap();
+    let dict = Packed::dictionary(&values, &ctx)?.unwrap();
+    assert_eq!(dict.dtype(), values.dtype());
+    assert_eq!(
+        dict.codes()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<u32>(),
+        [2, 0, 1, 2, 1, 0]
+    );
+    Ok(())
+}
+
+#[test]
+fn ignored_sink_failure_cannot_publish_a_short_output() {
+    let mut out = BufferMut::<u32>::empty();
+    let result = Destination::new(&mut out, &Mask::new_true(2)).indexed(
+        |i| (i == 0).then_some(i),
+        |sink| {
+            let _ = sink.indices(&[0, 1]);
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+}

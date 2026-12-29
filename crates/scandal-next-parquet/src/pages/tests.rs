@@ -28,9 +28,11 @@ use vortex_array::arrays::{
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::memory::MemorySessionExt;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
-use vortex_buffer::BufferAllocatorRef;
+use vortex_buffer::{BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_mask::Mask;
 
+use scandal_next::destination::{EncodedPage, Packed};
 use scandal_next::plan::RowSet;
 use scandal_next::session::new_scan_session;
 
@@ -972,6 +974,61 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn packed_hybrid_appends_selected_values_across_runs_and_pages() -> VortexResult<()> {
+    // A repeated prefix, a literal run spanning a SIMD batch and a short tail.
+    let mut bytes = vec![2u8, 10, 2, 67];
+    bytes.extend([0b11_10_01_00; 66]);
+    let entries = [-7_i64, 0, 13];
+    for stride in [1, 2, 7, 67, 300] {
+        let selected = |i: usize| i.is_multiple_of(stride) && (i < 5 || (i - 5) % 4 != 3);
+        let mask: Mask = (0..269).map(|i| i >= 3 && selected(i - 3)).collect();
+        let pages = vec![
+            EncodedPage {
+                bytes: ByteBuffer::from(bytes.clone()),
+                selection: mask.slice(3..266),
+            },
+            EncodedPage {
+                bytes: ByteBuffer::from(vec![0u8]),
+                selection: Mask::new_true(3),
+            },
+        ];
+        let codes = Packed::encode(
+            HybridRleDecoder,
+            pages,
+            DType::Primitive(PType::U32, Nullability::NonNullable),
+        )?;
+        let mut output = BufferMut::with_capacity(1);
+        output.push(-10_i128);
+        codes.as_::<Packed>().data().append(&mut output, |i| {
+            entries.get(i as usize).copied().map(i128::from)
+        })?;
+        let mut want = vec![-10_i128];
+        for i in (0..263).filter(|&i| selected(i)) {
+            want.push(i128::from(entries[if i < 5 { 2 } else { (i - 5) % 4 }]));
+        }
+        want.extend([-7; 3]);
+        assert_eq!(output.as_slice(), want);
+    }
+    let codes = Packed::encode(
+        HybridRleDecoder,
+        vec![EncodedPage {
+            bytes: ByteBuffer::from(bytes),
+            selection: Mask::new_true(263),
+        }],
+        DType::Primitive(PType::U32, Nullability::NonNullable),
+    )?;
+    let mut out = BufferMut::empty();
+    assert!(
+        codes
+            .as_::<Packed>()
+            .data()
+            .append(&mut out, |i| entries.get(i as usize).copied())
+            .is_err()
+    );
     Ok(())
 }
 

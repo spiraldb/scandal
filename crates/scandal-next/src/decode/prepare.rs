@@ -16,7 +16,25 @@ pub(crate) fn split_runs(
     grouped: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
-    // Slicing a packed stream would restart the decoder at each cut.
+    let Some(runs) = array.as_opt::<RunEnd>() else {
+        return prepare_packed(array, ctx);
+    };
+    // Group integers directly. For projections expand just the run
+    // numbers once, sharing the values across all output batches.
+    *array = if grouped && array.dtype().is_int() {
+        array.clone().execute::<PrimitiveArray>(ctx)?.into_array()
+    } else {
+        let ends = runs.ends().clone().execute::<PrimitiveArray>(ctx)?;
+        let indices = PrimitiveArray::from_iter(0..ends.len() as u64);
+        let codes = runend_decode_primitive(ends, indices, runs.offset(), array.len(), ctx)?;
+        DictArray::try_new(codes, runs.values().clone())?.into_array()
+    };
+    Ok(())
+}
+
+/// A page used for both comparison and export, or split over several
+/// vectors, must resume without restarting a packed decoder.
+pub(crate) fn prepare_packed(array: &mut ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
     if array.is::<Packed>()
         || (array.is::<Chunked>()
             && array
@@ -24,17 +42,6 @@ pub(crate) fn split_runs(
                 .any(|part| part.is::<Packed>()))
     {
         *array = array.clone().execute::<Canonical>(ctx)?.into_array();
-    } else if let Some(runs) = array.as_opt::<RunEnd>() {
-        // Group integers directly. For projections expand just the run
-        // numbers once, sharing the values across all output batches.
-        *array = if grouped && array.dtype().is_int() {
-            array.clone().execute::<PrimitiveArray>(ctx)?.into_array()
-        } else {
-            let ends = runs.ends().clone().execute::<PrimitiveArray>(ctx)?;
-            let indices = PrimitiveArray::from_iter(0..ends.len() as u64);
-            let codes = runend_decode_primitive(ends, indices, runs.offset(), array.len(), ctx)?;
-            DictArray::try_new(codes, runs.values().clone())?.into_array()
-        };
     }
     Ok(())
 }

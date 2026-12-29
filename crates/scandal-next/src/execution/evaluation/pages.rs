@@ -14,7 +14,7 @@ use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::pack::Pack;
-use vortex_array::{Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::vortex_ensure;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::like::Like;
@@ -817,11 +817,8 @@ impl Program {
             .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
-        if compare
-            && let Some(a) = &array
-            && a.is::<crate::destination::Packed>()
-        {
-            array = Some(a.clone().execute::<Canonical>(&mut ctx)?.into_array());
+        if compare && let Some(a) = &mut array {
+            crate::decode::prepare::prepare_packed(a, &mut ctx)?;
         }
         // Extract the mask before a slice or ancestor mask expands an
         // encoded payload. Keep the bound expression and its dtype intact.
