@@ -13,7 +13,7 @@ use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
-use vortex_buffer::Buffer;
+use vortex_buffer::{Buffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_ensure};
 
 /// Arrow hosts supply the physical schema, including the requested decimal widths.
@@ -33,9 +33,12 @@ impl ScanArrowExt for ArrayRef {
         options: &ArrowExportOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrowArray> {
-        let (Some(rows), DataType::Struct(fields)) = (self.as_opt::<Struct>(), target.data_type())
-        else {
+        let DataType::Struct(fields) = target.data_type() else {
             return self.execute_arrow_with_options(Some(target), options, ctx);
+        };
+        let rows = match self.try_downcast::<Struct>() {
+            Ok(rows) => rows,
+            Err(array) => return array.execute_arrow_with_options(Some(target), options, ctx),
         };
         if target.extension_type_name().is_some()
             || !matches!(
@@ -43,19 +46,16 @@ impl ScanArrowExt for ArrayRef {
                 Validity::AllValid | Validity::NonNullable
             )
         {
-            return self.execute_arrow_with_options(Some(target), options, ctx);
+            return rows.execute_arrow_with_options(Some(target), options, ctx);
         }
-        vortex_ensure!(
-            fields.len() == rows.iter_unmasked_fields().len(),
-            "wrong Arrow field count"
-        );
+        let len = rows.len();
+        let inputs = rows.into_data_parts().fields;
+        vortex_ensure!(fields.len() == inputs.len(), "wrong Arrow field count");
         let mut columns = Vec::with_capacity(fields.len());
-        for (array, field) in rows.iter_unmasked_fields().zip(fields) {
-            let column = match direct(array, field) {
+        for (array, field) in inputs.into_iter().zip(fields) {
+            let column = match direct(&array, field, ctx.allocator()) {
                 Some(values) => values?,
-                None => array
-                    .clone()
-                    .execute_arrow_with_options(Some(field), options, ctx)?,
+                None => array.execute_arrow_with_options(Some(field), options, ctx)?,
             };
             vortex_ensure!(
                 field.is_nullable() || column.null_count() == 0,
@@ -68,14 +68,18 @@ impl ScanArrowExt for ArrayRef {
             fields.clone(),
             columns,
             None,
-            self.len(),
+            len,
         )?))
     }
 }
 
 /// Join plain and dictionary pages at the output width. Check every page
 /// before allocating: a late null or cast needs the session exporter.
-fn direct(array: &ArrayRef, field: &Field) -> Option<VortexResult<ArrowArray>> {
+fn direct(
+    array: &ArrayRef,
+    field: &Field,
+    alloc: &BufferAllocatorRef,
+) -> Option<VortexResult<ArrowArray>> {
     if field.extension_type_name().is_some() {
         return None;
     }
@@ -87,6 +91,7 @@ fn direct(array: &ArrayRef, field: &Field) -> Option<VortexResult<ArrowArray>> {
                 ($t:ty) => {
                     collect(
                         array,
+                        alloc,
                         |a| Some(a.as_opt::<Decimal>()?.buffer::<$t>()),
                         i128::from,
                     )?
@@ -100,7 +105,7 @@ fn direct(array: &ArrayRef, field: &Field) -> Option<VortexResult<ArrowArray>> {
                 _ => return None,
             };
             Some(
-                Decimal128Array::from(out)
+                Decimal128Array::new(out.into_arrow_scalar_buffer(), None)
                     .with_precision_and_scale(*precision, *scale)
                     .map(|values| Arc::new(values) as ArrowArray)
                     .map_err(Into::into),
@@ -111,10 +116,14 @@ fn direct(array: &ArrayRef, field: &Field) -> Option<VortexResult<ArrowArray>> {
                 ($t:ty, $array:ty) => {{
                     let out = collect(
                         array,
+                        alloc,
                         |a| Some(a.as_opt::<Primitive>()?.to_buffer::<$t>()),
                         std::convert::identity,
                     )?;
-                    Some(Ok(Arc::new(<$array>::from(out))))
+                    Some(Ok(Arc::new(<$array>::new(
+                        out.into_arrow_scalar_buffer(),
+                        None,
+                    ))))
                 }};
             }
             match (p, dt) {
@@ -131,11 +140,12 @@ fn direct(array: &ArrayRef, field: &Field) -> Option<VortexResult<ArrowArray>> {
     }
 }
 
-fn collect<T: Copy, U>(
+fn collect<T: Copy, U: Copy + 'static>(
     array: &ArrayRef,
+    alloc: &BufferAllocatorRef,
     buffer: impl Fn(&ArrayRef) -> Option<Buffer<T>>,
     convert: impl Fn(T) -> U + Copy,
-) -> Option<Vec<U>> {
+) -> Option<Buffer<U>> {
     let page = |part: &ArrayRef| {
         let (values, codes) = if let Some(d) = part.as_opt::<Dict>() {
             let codes = d.codes().as_opt::<Primitive>()?;
@@ -159,18 +169,22 @@ fn collect<T: Copy, U>(
     } else {
         smallvec![page(array)?]
     };
-    let mut out = Vec::with_capacity(array.len());
+    let mut out = alloc.with_capacity(array.len());
     for (entries, codes) in pages {
         let values = entries.as_slice();
         if let Some(codes) = codes {
-            for &index in codes.as_slice() {
-                out.push(convert(*values.get(index as usize)?));
-            }
+            out.try_extend_trusted(
+                codes
+                    .as_slice()
+                    .iter()
+                    .map(|&index| values.get(index as usize).copied().map(convert).ok_or(())),
+            )
+            .ok()?;
         } else {
-            out.extend(values.iter().copied().map(convert));
+            out.extend_trusted(values.iter().copied().map(convert));
         }
     }
-    Some(out)
+    Some(out.freeze())
 }
 
 fn all_valid(array: &ArrayRef) -> bool {
