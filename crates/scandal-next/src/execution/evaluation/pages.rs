@@ -7,13 +7,15 @@ use crate::plan::{AggRequest, BoundFieldExt};
 use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
-use vortex_array::arrays::{ConstantArray, MaskedArray};
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::arrays::{ConstantArray, Dict, MaskedArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::pack::Pack;
+use vortex_array::vtable::ArrayVTable;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::vortex_ensure;
 use vortex_functions::is_null::IsNull;
@@ -773,12 +775,34 @@ impl Program {
                 needs_codes = true;
             }
         }
-        let projected = matches!(&self.query.projection, Some((_,Output::Project(expr))) if {
-            let fields=expr.children();
-            expr.is_root() || (expr.is::<Pack>()
-                && fields.iter().all(|e|e.pure_field_path().is_some())
-                && fields.iter().filter(|e|column.matches(e)).count()==1)
-        });
+        let projected = match &self.query.projection {
+            Some((_, Output::Project(expr))) => {
+                let fields = expr.children();
+                expr.is_root()
+                    || (expr.is::<Pack>()
+                        && fields.iter().all(|e| e.pure_field_path().is_some())
+                        && fields.iter().filter(|e| column.matches(e)).count() == 1)
+            }
+            // A scalar reduction with no dictionary kernel requests values.
+            // Keep codes for keys, expression pushdown and repeated uses.
+            Some((_, Output::Aggregate { keys, requests })) if keys.is_empty() => {
+                let mut uses = requests
+                    .iter()
+                    .filter(|req| req.input().is_some_and(|e| column.matches(e)));
+                requests
+                    .iter()
+                    .all(|r| r.is_row_count() || r.pure_field_path().is_some())
+                    && uses.next().is_some_and(|req| {
+                        uses.next().is_none()
+                            && ctx
+                                .session()
+                                .aggregate_fns()
+                                .find_aggregate_kernel(Dict.id(), req.func().id())
+                                .is_none()
+                    })
+            }
+            _ => false,
+        };
         wanted.decode.projected = index < self.query.projected
             && projected
             && !needs_codes
