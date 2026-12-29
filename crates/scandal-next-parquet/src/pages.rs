@@ -44,10 +44,11 @@ impl ParquetPageDecoder {
         if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
             return false;
         }
-        Self::supports_dtype(descr.physical_type(), dtype)
+        Self::supports_dtype(descr, dtype)
     }
 
-    fn supports_dtype(phys: PhysicalType, dtype: &DType) -> bool {
+    fn supports_dtype(descr: &ColumnDescPtr, dtype: &DType) -> bool {
+        let phys = descr.physical_type();
         match dtype {
             DType::Bool(_) => phys == PhysicalType::BOOLEAN,
             DType::Primitive(p, _) => matches!(
@@ -71,11 +72,15 @@ impl ParquetPageDecoder {
                     PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
                 )
             }
+            DType::FixedSizeList(..) => {
+                // UUID storage uses the array reader for fixed-length byte arrays.
+                array_reader::target_arrow_type_for_flat_column(descr, dtype).is_some()
+            }
             DType::Extension(ext) => {
                 if phys == PhysicalType::INT96 {
                     matches!(ext.storage_dtype(), DType::Primitive(PType::I64, _))
                 } else {
-                    Self::supports_dtype(phys, ext.storage_dtype())
+                    Self::supports_dtype(descr, ext.storage_dtype())
                 }
             }
             _ => false,

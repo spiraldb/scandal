@@ -399,7 +399,7 @@ impl<'a> SingleColumnRowGroup<'a> {
 }
 
 /// Maps `(descr, dtype)` to the optimal Arrow target `DataType` for `ArrayReader`.
-fn target_arrow_type_for_flat_column(
+pub(super) fn target_arrow_type_for_flat_column(
     descr: &ColumnDescPtr,
     dtype: &DType,
 ) -> Option<ArrowDataType> {
