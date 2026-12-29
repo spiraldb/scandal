@@ -141,12 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut plans = vec![];
         for (i, file) in files.iter().enumerate() {
             let size = file.metadata()?.len();
-            let len = size.min(65536);
-            let tail = Span {
-                object: i.try_into()?,
-                offset: size - len,
-                len: len.try_into()?,
-            };
+            let tail = Span::trailer(i.try_into()?, size);
             let plan = load(&reader.open(tail, &session), &session, &mut read)?;
             plans.push(Arc::clone(plan.as_ref()));
         }
