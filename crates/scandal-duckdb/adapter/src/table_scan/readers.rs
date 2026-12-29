@@ -5,7 +5,7 @@
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 
 use crate::native_io::WaitQueue;
@@ -169,7 +169,7 @@ impl Bells {
 /// A scan with its files and those who read them.
 pub(crate) struct Reading {
     pub scan: Scan,
-    pub(super) completed_bytes: std::sync::atomic::AtomicU64,
+    pub(super) completed_bytes: AtomicU64,
     pub file: File,
     pub(super) bells: Arc<Bells>,
     pool: Option<AsyncPool>,
