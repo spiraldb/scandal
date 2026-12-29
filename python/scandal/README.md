@@ -20,7 +20,7 @@ totals = (
 )
 ```
 
-Each function returns a `pl.LazyFrame`. File scans accept a local path or a glob in lexical order. Keep the inputs unchanged while using the frame.
+Each function returns a `pl.LazyFrame`. File scans accept a local path or a glob in lexical order. Python glob expansion can skip unreadable directories. Keep the inputs unchanged while using the frame.
 
 | Source | Python call |
 | --- | --- |

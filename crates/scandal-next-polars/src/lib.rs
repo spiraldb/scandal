@@ -21,7 +21,7 @@ use vortex_session::VortexSession;
 mod files;
 mod predicate;
 mod source;
-pub use files::Input;
+use files::Input;
 
 fn now() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);

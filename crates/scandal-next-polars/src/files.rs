@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use scandal_next::files::{FileOps, Files, Reader, local_revision};
+use scandal_next::files::{FileOps, Files, Reader, local_revision, object_name};
 use scandal_next::plan::{Cell, Directory, Names, Plan, Span};
 use scandal_next::scan::LinkEstimate;
 use scandal_next::seam::Load;
@@ -61,25 +61,27 @@ impl FileOps for Local {
     }
 }
 
-pub struct Input {
+pub(crate) struct Input {
     pub(crate) files: Files<PathBuf, Version>,
     alignment: Alignment,
 }
 
 impl Input {
     pub fn new(paths: Vec<PathBuf>, alignment: Alignment) -> Arc<Self> {
+        Self::with_args(paths, alignment, &[])
+    }
+
+    pub fn with_args(paths: Vec<PathBuf>, alignment: Alignment, args: &[String]) -> Arc<Self> {
         Arc::new(Self {
-            files: Files::new(paths, |p| p.as_os_str().as_encoded_bytes().to_vec()),
+            files: Files::new(paths, |p| {
+                object_name(p.as_os_str().as_encoded_bytes(), args)
+            }),
             alignment,
         })
     }
 
     pub fn pins(&self) -> &scandal_next::files::Pins {
         &self.files.pinned
-    }
-
-    pub fn io(&self) -> (u64, u64) {
-        self.files.io()
     }
 
     pub(crate) fn read(&self, reader: &mut Reader<Local>, span: Span) -> VortexResult<ByteBuffer> {

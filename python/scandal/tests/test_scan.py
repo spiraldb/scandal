@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from decimal import Decimal
+from importlib.util import find_spec
 from pathlib import Path
 
 import polars as pl
@@ -134,6 +135,18 @@ class Scan(unittest.TestCase):
         self.assertEqual(latest.collect().rows(), [(3, 1), (9, 3)])
         old = scandal.scan_lance(path, version=4).filter(col("key_id") % 2 == 0)
         self.assertEqual(old.select("derived").collect().to_series().to_list(), [6, 12])
+
+    @unittest.skipUnless(find_spec("duckdb"), "requires duckdb to create a checkpoint")
+    def test_tables_share_a_database(self):
+        import duckdb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tables.duckdb"
+            with duckdb.connect(str(path), config={"threads": 1}) as db:
+                db.execute("CREATE TABLE a AS SELECT 1::BIGINT AS id")
+                db.execute("CREATE TABLE b AS SELECT 2::BIGINT AS id")
+            frames = [scandal.scan_duckdb(path, table) for table in ("a", "b", "a")]
+            self.assertEqual(pl.concat(frames).collect()["id"].to_list(), [1, 2, 1])
 
     def test_iceberg_manifest_pruning(self):
         path = (

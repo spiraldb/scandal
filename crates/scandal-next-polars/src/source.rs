@@ -135,7 +135,13 @@ impl Host {
             }
             Source::Table(reader) if reader.file_extension().is_some() => {
                 vortex_ensure!(paths.len() == 1, "expected a single database path");
-                let input = Input::new(vec![local(&paths[0])?], formats.max_alignment());
+                // A database can expose several tables through one file revision.
+                let args: Vec<_> = options
+                    .iter()
+                    .flat_map(|(key, value)| [key.clone(), value.clone()])
+                    .collect();
+                let input =
+                    Input::with_args(vec![local(&paths[0])?], formats.max_alignment(), &args);
                 let root =
                     self.lookup(reader.open_file(&paths[0], 0, &options, &self.session)?)?;
                 let plan = input.listing(self, move |_| root.clone())?;
