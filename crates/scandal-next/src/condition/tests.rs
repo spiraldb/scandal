@@ -1315,3 +1315,35 @@ fn shared_bound_in_list_lambda() -> VortexResult<()> {
     assert_eq!(reads.load(Atomic::Relaxed), 1);
     Ok(())
 }
+
+#[derive(Debug, Default)]
+struct Tightening(AtomicI32);
+
+impl std::fmt::Display for Tightening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tightening")
+    }
+}
+
+impl vortex_functions::dynamic_expression::DynamicExpressionSource for Tightening {
+    fn generation(&self) -> u64 {
+        self.0.load(Atomic::Relaxed) as u64
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        let limit = 10 - self.0.fetch_add(1, Atomic::Relaxed);
+        vortex_expr::lt(col("0"), lit(limit)).bind(scope)
+    }
+}
+
+#[test]
+fn shared_predicate_uses_one_bound_for_different_arguments() -> VortexResult<()> {
+    let source = Arc::new(Tightening::default());
+    let check = |arg| vortex_functions::expr::dynamic_expression(source.clone(), vec![col(arg)]);
+    let dtype = root_dtype(Nullability::NonNullable);
+    let expr = and(check("a"), check("b")).bind(&dtype)?;
+    let frozen = snapshot_dynamic_expr(&expr)?;
+    assert_eq!(source.0.load(Atomic::Relaxed), 1);
+    assert!(!is_dynamic(&frozen));
+    Ok(())
+}

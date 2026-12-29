@@ -33,10 +33,17 @@ pub(super) fn advice(expr: &BoundExpression) -> VortexResult<BoundExpression> {
     .freeze(expr)
 }
 
+struct Predicate {
+    source: Arc<dyn DynamicExpressionSource>,
+    scope: DType,
+    // None while walking the predicate supplied by this source.
+    body: Option<BoundExpression>,
+}
+
 #[derive(Default)]
 pub(crate) struct Snapshot {
     advice: bool,
-    active: Vec<Arc<dyn DynamicExpressionSource>>,
+    predicates: Vec<Predicate>,
     values: rustc_hash::FxHashMap<DynamicComparisonExpr, Option<Scalar>>,
 }
 
@@ -75,16 +82,33 @@ impl Snapshot {
             ));
         }
         if let Some(source) = node.as_opt::<DynamicExpression>() {
-            vortex_ensure!(
-                !self.active.iter().any(|s| Arc::ptr_eq(s, source.source())),
-                "recursive dynamic predicate"
-            );
             let names: FieldNames = (0..children.len()).map(input_field_name).collect();
             let types: Vec<_> = children.iter().map(|c| c.dtype().clone()).collect();
             let scope = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
-            self.active.push(source.source().clone());
-            let predicate = self.node(&source.current(&scope)?)?.optimize_recursive()?;
-            self.active.pop();
+            // Freeze in the source's scope before substituting each use's arguments.
+            let mut body = None;
+            for predicate in &self.predicates {
+                if Arc::ptr_eq(&predicate.source, source.source()) {
+                    vortex_ensure!(predicate.body.is_some(), "recursive dynamic predicate");
+                    if predicate.scope == scope {
+                        body = predicate.body.clone();
+                    }
+                }
+            }
+            let predicate = if let Some(body) = body {
+                body
+            } else {
+                let index = self.predicates.len();
+                let current = source.current(&scope)?;
+                self.predicates.push(Predicate {
+                    source: source.source().clone(),
+                    scope,
+                    body: None,
+                });
+                let body = self.node(&current)?.optimize_recursive()?;
+                self.predicates[index].body = Some(body.clone());
+                body
+            };
             let result = predicate
                 .transform_down(|sub| {
                     if let Some((name, parent)) = crate::plan::field_step(&sub)
