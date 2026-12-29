@@ -543,7 +543,9 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
 async fn directory(dir: &tempfile::TempDir, workers: usize) -> Arc<Host> {
     let _first = crate::tests::export_table(dir).await;
     let path = dir.path().join("t.parquet");
-    let table = crate::NextTable::open([&path, &path]).await.unwrap();
+    let table = crate::NextTable::open([&path, &path], scandal_next_formats::defaults())
+        .await
+        .unwrap();
     test_host(table, workers)
 }
 

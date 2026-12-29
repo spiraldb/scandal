@@ -1,7 +1,7 @@
 //! Explicit bundle for executables and test fixtures.
 use std::sync::LazyLock;
 
-pub use scandal_next::format::{FileFormat, Formats};
+use scandal_next::format::Formats;
 
 pub fn defaults() -> Formats {
     static DEFAULTS: LazyLock<Formats> = LazyLock::new(|| {

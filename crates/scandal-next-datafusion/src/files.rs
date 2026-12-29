@@ -25,10 +25,12 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
+use crate::Formats;
+use crate::lookup::Selection;
+use scandal_next::format::FileFormat;
 #[cfg(test)]
-use crate::defaults;
-use crate::{Format, Formats};
-use scandal_next_formats::duckdb;
+use scandal_next_formats::defaults;
+use std::sync::OnceLock;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Version {
@@ -104,7 +106,7 @@ impl Location {
         ))
     }
 
-    pub(crate) fn format(&self, formats: &Formats) -> VortexResult<Format> {
+    pub(crate) fn format(&self, formats: &Formats) -> VortexResult<Arc<dyn FileFormat>> {
         let path = match self {
             Self::Path(path) => path.as_path(),
             Self::Object(_, url) => Path::new(url.prefix().as_ref()),
@@ -264,10 +266,11 @@ pub struct Files(
     pub(crate) scandal_next::files::Files<Location, Version>,
     pub(crate) Arc<Store>,
     pub(crate) Arc<Link>,
-    Option<String>,
+    Option<Selection>,
     bool, // May a pull require blocking I/O?
     pub(crate) Formats,
     Option<Alignment>, // A manifest can override file extensions.
+    Vec<OnceLock<Cell<Arc<Plan>>>>,
 );
 
 impl Files {
@@ -298,7 +301,7 @@ impl Files {
     pub(crate) fn new(
         places: Vec<Location>,
         store: Arc<Store>,
-        table: Option<String>,
+        table: Option<Selection>,
         formats: Formats,
     ) -> VortexResult<Arc<Self>> {
         if places.is_empty() {
@@ -320,7 +323,7 @@ impl Files {
     fn build(
         places: Vec<Location>,
         store: Arc<Store>,
-        table: Option<String>,
+        table: Option<Selection>,
         formats: Formats,
         alignment: Option<Alignment>,
     ) -> Arc<Self> {
@@ -330,14 +333,12 @@ impl Files {
             LinkEstimate::OBJECT_STORE
         };
         let blocking = places.iter().any(|p| matches!(p, Location::Path(_)));
+        let entries = places.len();
+        let args = table.as_ref().map_or(&[][..], |s| s.args.as_slice());
         Arc::new(Self(
             scandal_next::files::Files::new(places, |location| match location {
-                Location::Path(path) => {
-                    object_name(path.as_os_str().as_encoded_bytes(), table.as_slice())
-                }
-                Location::Object(_, url) => {
-                    object_name(url.to_string().as_bytes(), table.as_slice())
-                }
+                Location::Path(path) => object_name(path.as_os_str().as_encoded_bytes(), args),
+                Location::Object(_, url) => object_name(url.to_string().as_bytes(), args),
             }),
             store,
             Arc::new(Link::new(link)),
@@ -345,6 +346,7 @@ impl Files {
             blocking,
             formats,
             alignment,
+            vec![OnceLock::new(); entries],
         ))
     }
 
@@ -370,11 +372,11 @@ impl Files {
             }
         });
         Some(match &self.3 {
-            Some(table) => duckdb::open(object, table, session),
-            None => self.0.locations[i]
-                .format(&self.5)
-                .ok()?
-                .open(tail, session),
+            Some(table) => table.cells[i].clone(),
+            None => {
+                let reader = self.0.locations[i].format(&self.5).ok()?;
+                self.7[i].get_or_init(|| reader.open(tail, session)).clone()
+            }
         })
     }
 
@@ -382,7 +384,7 @@ impl Files {
         self.6.unwrap_or_else(|| {
             location
                 .format(&self.5)
-                .map_or(Alignment::none(), |f| f.alignment)
+                .map_or(Alignment::none(), |f| f.alignment())
         })
     }
 
@@ -567,7 +569,12 @@ impl Files {
                 .ok_or_else(|| vortex_err!("missing metadata version"))?
                 .len(),
         )?;
-        let mut load = Load::new(&root, session, &[]);
+        let mut load = Load::new(&root, session, &[]).with_link(
+            Some(Arc::clone(&self.1)),
+            Arc::clone(&self.2),
+            crate::host::now,
+            Arc::clone(&self.0.pinned),
+        );
         if let Some((span, body)) = body {
             load.supply(span, body);
         }
@@ -1141,9 +1148,12 @@ fn a_pending_bind_observes_runtime_shutdown() {
 fn positions_do_not_cross_tables_in_one_file() {
     let token = |name: &str| {
         let files = Files::new(
-            vec![Location::Path("one.duckdb".into())],
+            vec![Location::Path("one.db".into())],
             Store::new(usize::MAX),
-            Some(name.into()),
+            Some(Selection {
+                args: vec![name.into()],
+                cells: vec![],
+            }),
             defaults(),
         )
         .unwrap();

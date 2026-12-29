@@ -5,7 +5,9 @@ use std::ffi::CString;
 use std::path::Path;
 use std::ptr;
 
+use crate::registration::Source;
 use cpp::duckdb_database;
+use scandal_next::format::{Argument, Source as NextSource};
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 
@@ -139,7 +141,38 @@ impl DatabaseRef {
             .map(CString::new)
             .transpose()
             .map_err(|_| vortex_err!("Invalid extension for {name}"))?;
-        let next = matches!(scan.source, crate::registration::Source::Next { .. });
+        let (positions, table) = match &scan.source {
+            Source::Next {
+                format: NextSource::File(_),
+                ..
+            } => (true, None),
+            Source::Next {
+                format: NextSource::Table(table),
+                ..
+            } => (table.positions(), Some(table)),
+            _ => (false, None),
+        };
+        let options = table.map_or(&[][..], |t| t.options());
+        let names = options
+            .iter()
+            .map(|spec| {
+                CString::new(spec.name).map_err(|_| vortex_err!("Invalid option for {name}"))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let options = options
+            .iter()
+            .zip(&names)
+            .map(|(spec, key)| cpp::duckdb_vx_table_option {
+                name: key.as_ptr(),
+                kind: match spec.kind {
+                    Argument::String => cpp::duckdb_type::DUCKDB_TYPE_VARCHAR,
+                    Argument::Integer => cpp::duckdb_type::DUCKDB_TYPE_BIGINT,
+                    Argument::Unsigned => cpp::duckdb_type::DUCKDB_TYPE_UBIGINT,
+                },
+                required: spec.required,
+            })
+            .collect::<Vec<_>>();
+        let table = table.is_some();
         let arguments = scan.arguments;
         let replayable = scan.replayable;
         let registration = Data::from(Box::new(scan));
@@ -151,7 +184,10 @@ impl DatabaseRef {
                     extension.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     registration.into_ptr(),
                     arguments as cpp::idx_t,
-                    next,
+                    positions,
+                    table,
+                    options.as_ptr(),
+                    options.len(),
                     replayable,
                 )
             },

@@ -5,7 +5,9 @@
 
 use crate::scan_v3::is_remote_path;
 use crate::table_scan::{FooterBinding, FooterVersion, cacheable_local_version};
+use scandal_next::lookup::Entry;
 use std::collections::VecDeque;
+use std::ffi::c_void;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::ptr;
@@ -418,16 +420,69 @@ unsafe impl Send for ClientContextPtr {}
 unsafe impl Sync for ClientContextPtr {}
 
 impl ClientContextPtr {
-    pub(crate) fn sidecar_size(&self, path: &str) -> VortexResult<u64> {
+    pub(crate) fn list(&self, path: &str) -> VortexResult<Vec<Entry>> {
+        #[cfg(feature = "_test-harness")]
+        NATIVE_IO_STATS
+            .path_requests
+            .fetch_add(1, Ordering::Relaxed);
+        unsafe extern "C-unwind" fn append(output: *mut c_void, raw: *const cpp::duckdb_vx_entry) {
+            // SAFETY: the synchronous caller lends its result and one entry for this callback.
+            let entries = unsafe { &mut *output.cast::<VortexResult<Vec<Entry>>>() };
+            let entry = unsafe { &*raw };
+            if let Ok(paths) = entries {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(entry.path.cast::<u8>(), entry.len) };
+                let revision = (!entry.revision.is_null()).then(|| unsafe {
+                    std::slice::from_raw_parts(entry.revision.cast::<u8>(), entry.revision_len)
+                        .to_vec()
+                });
+                match str::from_utf8(bytes) {
+                    Ok(path) => paths.push(Entry {
+                        path: path.to_owned(),
+                        size: entry.has_size.then_some(entry.size),
+                        modified_ms: entry.has_time.then_some(entry.modified_ms),
+                        revision,
+                    }),
+                    Err(e) => *entries = Err(vortex_err!("invalid UTF-8 path: {e}")),
+                }
+            }
+        }
+        let mut entries: VortexResult<Vec<Entry>> = Ok(Vec::new());
+        let mut error = ptr::null_mut();
+        // SAFETY: path and output live until the synchronous listing finishes.
+        let state = unsafe {
+            cpp::duckdb_vx_list(
+                self.0,
+                path.as_ptr().cast(),
+                path.len(),
+                (&raw mut entries).cast(),
+                Some(append),
+                &raw mut error,
+            )
+        };
+        unsafe { check_vx_error(error) }?;
+        if state != cpp::duckdb_state::DuckDBSuccess {
+            vortex_bail!("DuckDB could not list {path}");
+        }
+        entries
+    }
+
+    pub(crate) fn path_size(&self, path: &str) -> VortexResult<Option<u64>> {
+        #[cfg(feature = "_test-harness")]
+        NATIVE_IO_STATS
+            .path_requests
+            .fetch_add(1, Ordering::Relaxed);
+        let mut exists = false;
         let mut error = ptr::null_mut();
         let mut size = 0;
         // SAFETY: DuckDB holds the context and the path throughout this call.
         let state = unsafe {
-            cpp::duckdb_vx_sidecar_size(
+            cpp::duckdb_vx_path_size(
                 self.0,
                 path.as_ptr().cast(),
                 path.len(),
                 &raw mut size,
+                &raw mut exists,
                 &raw mut error,
             )
         };
@@ -435,7 +490,7 @@ impl ClientContextPtr {
         if state != cpp::duckdb_state::DuckDBSuccess {
             vortex_bail!("DuckDB could not check {path}");
         }
-        Ok(size)
+        Ok(exists.then_some(size))
     }
 }
 
@@ -701,6 +756,10 @@ impl FsFile {
     }
 
     fn open_path(client_context: cpp::duckdb_client_context, location: &str) -> VortexResult<Self> {
+        #[cfg(feature = "_test-harness")]
+        NATIVE_IO_STATS
+            .path_requests
+            .fetch_add(1, Ordering::Relaxed);
         let mut error: cpp::duckdb_vx_error = ptr::null_mut();
         let file = unsafe {
             cpp::duckdb_vx_fs_open(

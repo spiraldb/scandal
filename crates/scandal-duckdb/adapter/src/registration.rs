@@ -12,8 +12,8 @@ use vortex::session::VortexSession;
 
 use crate::ObjectReader;
 use crate::table_scan::LastFooter;
+use scandal_next::format::{Formats, Source as NextSource};
 use scandal_next::values::Store;
-use scandal_next_formats::{Format, Formats, defaults};
 use std::sync::OnceLock;
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
@@ -99,8 +99,7 @@ type Factory<T> = Box<dyn Fn(BindInput<'_>) -> VortexResult<T> + Send + Sync>;
 
 pub(crate) enum Source {
     Next {
-        extension: String,
-        format: Option<Format>,
+        format: NextSource,
         formats: Formats,
         plans: Option<OnceLock<Arc<Store>>>,
     },
@@ -111,8 +110,8 @@ pub(crate) enum Source {
     Plan(Factory<PlanBinding>),
 }
 
-/// Registration for [`crate::DatabaseRef::register_table_scan`]. Positional
-/// options are non-null VARCHARs. A registration may be bound concurrently.
+/// Registration for [`crate::DatabaseRef::register_table_scan`]. A registration
+/// may be bound concurrently.
 pub struct TableScan {
     pub(crate) arguments: usize,
     pub(crate) session: VortexSession,
@@ -147,11 +146,14 @@ impl TableScan {
         Self::new(arguments, Source::Plan(Box::new(bind)))
     }
 
-    fn next(extension: &str, format: Option<Format>, formats: &Formats) -> Self {
+    fn next(format: NextSource, formats: &Formats) -> Self {
+        let arguments = match &format {
+            NextSource::File(_) => 0,
+            NextSource::Table(table) => table.options().iter().filter(|spec| spec.required).count(),
+        };
         Self::new(
-            usize::from(format.is_none() && extension == "duckdb"),
+            arguments,
             Source::Next {
-                extension: extension.into(),
                 format,
                 formats: formats.clone(),
                 plans: None,
@@ -191,7 +193,7 @@ impl TableScan {
     /// determine the reader. Direct plan bindings never replay.
     #[must_use]
     pub fn with_file_replay(mut self) -> Self {
-        self.replayable = self.extension().is_some();
+        self.replayable = !matches!(self.source, Source::Plan(_));
         self
     }
 
@@ -222,16 +224,59 @@ impl TableScan {
 
     pub(crate) fn extension(&self) -> Option<&str> {
         match &self.source {
-            Source::Next { extension, .. } | Source::Files { extension, .. } => Some(extension),
+            Source::Next { format, .. } => match format {
+                NextSource::File(file) => {
+                    Some(file.extensions().first().copied().unwrap_or_default())
+                }
+                NextSource::Table(table) => table.file_extension(),
+            },
+            Source::Files { extension, .. } => Some(extension),
             Source::Plan(_) => None,
         }
     }
 }
 
 impl crate::DatabaseRef {
-    /// Install the snapshot readers and the shipped file readers.
-    pub fn register_next_formats(&self, session: VortexSession) -> VortexResult<()> {
-        self.register_next_formats_with(session, defaults())
+    /// Install all readers and their table functions in this database.
+    pub fn register_next_formats(
+        &self,
+        session: VortexSession,
+        formats: Formats,
+    ) -> VortexResult<()> {
+        let functions = formats.functions()?;
+        for (name, format) in &functions {
+            vortex_ensure!(
+                !name.starts_with("next_take_") && !name.starts_with("next_revision_"),
+                "reserved DuckDB function {name}"
+            );
+            if let NextSource::Table(table) = format
+                && table.positions()
+            {
+                for spec in table.options() {
+                    let key = spec.name;
+                    vortex_ensure!(
+                        !matches!(key.to_ascii_lowercase().as_str(), "position" | "revision"),
+                        "reserved {name} option {key}"
+                    );
+                }
+            }
+        }
+        for (name, format) in functions {
+            let scan = TableScan::next(format, &formats).with_session(session.clone());
+            let scan = match &scan.source {
+                Source::Next {
+                    format: NextSource::File(_),
+                    ..
+                } => scan.with_file_replay().with_remote_footer_reuse(),
+                Source::Next {
+                    format: NextSource::Table(table),
+                    ..
+                } if table.replayable() => scan.with_file_replay(),
+                _ => scan,
+            };
+            self.register_table_scan(&name, scan)?;
+        }
+        Ok(())
     }
 
     pub fn register_next_formats_with(
@@ -239,25 +284,6 @@ impl crate::DatabaseRef {
         session: VortexSession,
         formats: Formats,
     ) -> VortexResult<()> {
-        let functions = scandal_next_formats::functions(&formats)?;
-        for (name, _) in &functions {
-            vortex_ensure!(
-                !name.starts_with("next_take_") && !name.starts_with("next_revision_"),
-                "reserved DuckDB function {name}"
-            );
-        }
-        let table = |kind| TableScan::next(kind, None, &formats).with_session(session.clone());
-        self.register_table_scan("next_iceberg", table("iceberg"))?;
-        self.register_table_scan("next_lance", table("lance").with_file_replay())?;
-        self.register_table_scan("next_duckdb", table("duckdb").with_file_replay())?;
-        for (name, format) in functions {
-            let extension = format.extensions.first().copied().unwrap_or_default();
-            let scan = TableScan::next(extension, Some(format), &formats)
-                .with_session(session.clone())
-                .with_file_replay()
-                .with_remote_footer_reuse();
-            self.register_table_scan(&name, scan)?;
-        }
-        Ok(())
+        self.register_next_formats(session, formats)
     }
 }

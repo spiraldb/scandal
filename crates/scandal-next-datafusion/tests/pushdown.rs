@@ -164,8 +164,12 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
         let ours = SessionContext::new_with_state(state);
         let oracle = SessionContext::new_with_config(config);
 
-        let probe_table = NextTable::open(probe_paths.clone()).await.unwrap();
-        let build_table = NextTable::open([build_path.clone()]).await.unwrap();
+        let probe_table = NextTable::open(probe_paths.clone(), scandal_next_formats::defaults())
+            .await
+            .unwrap();
+        let build_table = NextTable::open([build_path.clone()], scandal_next_formats::defaults())
+            .await
+            .unwrap();
         ours.register_table("p", Arc::new(probe_table)).unwrap();
         ours.register_table("b", Arc::new(build_table)).unwrap();
 
@@ -327,7 +331,11 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
         dec_writer.close().unwrap();
         ours.register_table(
             "dec_t",
-            Arc::new(NextTable::open([dec_path]).await.unwrap()),
+            Arc::new(
+                NextTable::open([dec_path], scandal_next_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
         )
         .unwrap();
         oracle

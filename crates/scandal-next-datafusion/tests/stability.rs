@@ -50,7 +50,10 @@ async fn fallible_filters_match_datafusion() -> Result<(), Box<dyn std::error::E
             .await?,
         ),
     )?;
-    ctx.register_table("next_scan", Arc::new(NextTable::open([path]).await?))?;
+    ctx.register_table(
+        "next_scan",
+        Arc::new(NextTable::open([path], scandal_next_formats::defaults()).await?),
+    )?;
     for (condition, fails) in [
         ("1 / x > 0", true),
         ("CAST(s AS INTEGER) > 0", true),

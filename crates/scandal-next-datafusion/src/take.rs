@@ -35,7 +35,7 @@ impl NextTable {
     // Predicate pruning at manifest binding would renumber files. Resolve
     // the complete snapshot before accepting physical addresses.
     pub(crate) async fn position_source(&self) -> Result<Self> {
-        let table = if let Some((t, env)) = &self.0.iceberg {
+        let table = if let Some((t, env)) = &self.0.snapshot {
             self.0
                 .positions
                 .get_or_try_init(|| async {

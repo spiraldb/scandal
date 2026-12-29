@@ -24,7 +24,7 @@ impl DatabaseExt for DatabaseRef {
             unsafe { cpp::duckdb_vx_register_table_functions(self.as_ptr()) },
             "Failed to register table functions"
         );
-        self.register_next_formats(crate::SESSION.clone())?;
+        self.register_next_formats(crate::SESSION.clone(), scandal_next_formats::defaults())?;
         for (name, format) in TABLE_SCAN_FUNCTIONS {
             self.register_table_scan(name, format.registration())?;
         }

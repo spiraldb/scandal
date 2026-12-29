@@ -141,11 +141,10 @@ pub(crate) fn table_scan_bind(
             format,
             formats,
             plans,
-            extension,
         } => {
             let mut file = next::Bound::bind(
-                extension,
-                (*format, formats),
+                format,
+                formats,
                 plans.as_ref(),
                 result,
                 input,

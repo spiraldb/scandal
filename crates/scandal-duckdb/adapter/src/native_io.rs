@@ -152,6 +152,9 @@ pub struct NativeIoStats {
     /// Requests reaching FileHandle::Read, including bind and pinned handles.
     pub file_reads: AtomicU64,
     pub file_bytes: AtomicU64,
+    /// Synchronous listings, optional length probes, and opens before a read.
+    #[cfg(feature = "_test-harness")]
+    pub path_requests: AtomicU64,
     /// Executions that accepted advice, changes of worker thread and rows handed to the exporter.
     pub next_advice: AtomicU64,
     pub next_migrations: AtomicU64,

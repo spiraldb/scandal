@@ -27,8 +27,7 @@ use exec::position::PositionJoin;
 pub use scandal_next::scan::Stats;
 mod files;
 mod host;
-mod iceberg;
-mod lance;
+mod lookup;
 mod sources;
 pub use sources::{register_table_functions, register_table_functions_with};
 mod stats;
@@ -40,7 +39,7 @@ mod tests;
 #[doc(hidden)]
 pub use exec::NextExec;
 pub use files::Files;
-pub use scandal_next_formats::{Format, Formats, defaults};
+pub use scandal_next::format::{FileFormat, Formats, Options, TableFormat};
 pub use table::NextTable;
 
 fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionError {

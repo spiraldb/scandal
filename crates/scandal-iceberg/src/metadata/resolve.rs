@@ -195,7 +195,7 @@ impl ResolvedSnapshot {
         Ok(snapshot)
     }
 
-    /// Resolve retained Parquet position deletes as well as Puffin vectors.
+    /// Resolve retained position deletes as well as Puffin vectors.
     pub fn resolve_with_positions(
         mut snapshot: SelectedSnapshot,
         mut decoded: Vec<DecodedManifest>,
@@ -275,7 +275,8 @@ impl ResolvedSnapshot {
                         descriptor.partition_spec_id,
                         &manifest.partition_ids,
                     );
-                    if f.content_offset.is_some()
+                    if f.file_format.trim().is_empty()
+                        || f.content_offset.is_some()
                         || f.content_size_in_bytes.is_some()
                         || f.referenced_data_file.as_deref() == Some("")
                         || positions.insert(f.file_path.clone(), (f, info)).is_some()
@@ -286,7 +287,7 @@ impl ResolvedSnapshot {
                 }
                 if f.content == 1 {
                     if snapshot.next_row_id.is_none() {
-                        vortex_bail!("Iceberg v2 requires Parquet position deletes")
+                        vortex_bail!("Iceberg v2 does not support Puffin deletion vectors")
                     }
                     let (target, dv) =
                         f.deletion_vector(sequence_number, descriptor.partition_spec_id)?;

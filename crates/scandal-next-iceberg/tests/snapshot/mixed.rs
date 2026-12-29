@@ -5,7 +5,9 @@ use scandal_next::scan::Config;
 use std::sync::Arc;
 use std::task::Poll;
 
-use arrow_array::{Array, Int32Array, RecordBatch, StructArray as ArrowStruct};
+use arrow_array::{
+    Array, Int32Array, Int64Array, RecordBatch, StringArray, StructArray as ArrowStruct,
+};
 use arrow_ipc::writer::FileWriter;
 use arrow_schema::{DataType, Field, Schema};
 use scandal::plan::{AggRequest, FieldOrdinal, IntegerSum, SumWidth};
@@ -124,7 +126,34 @@ fn formats_with_renames_defaults_partitions_and_positions() -> VortexResult<()> 
     ipc.data[1]["data_file"]["file_format"] = json!("arrow");
     ipc.data[1]["data_file"]["file_size_in_bytes"] = json!(bytes.len());
     ipc.objects[1] = bytes;
+    // The manifest names the delete reader independently of the data reader.
+    let delete = RecordBatch::try_from_iter([
+        (
+            "file_path",
+            Arc::new(StringArray::from(vec!["1"])) as arrow_array::ArrayRef,
+        ),
+        (
+            "pos",
+            Arc::new(Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+        ),
+    ])?;
+    let mut bytes = Vec::new();
+    {
+        let mut writer = FileWriter::try_new(&mut bytes, &delete.schema())?;
+        writer.write(&delete)?;
+        writer.finish()?;
+    }
+    let entry = &mut ipc.deletes[1]["data_file"];
+    entry["file_format"] = json!("ARROW");
+    entry["file_size_in_bytes"] = json!(bytes.len());
+    let id = entry["file_path"]
+        .as_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    ipc.objects[id] = bytes;
     let result = run(&ipc, None)?;
+    assert_eq!(result.reads[id].len(), 1);
     assert_eq!(result.rows, expected);
     assert_eq!(result.reads[1].len(), 1);
 
