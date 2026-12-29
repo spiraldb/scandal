@@ -1,8 +1,10 @@
 use super::*;
-use scandal_next::plan::Emit;
+use scandal_next::plan::{Emit, UnnestNullHandling, UnnestSpec};
 use scandal_next::scan::{Query, Wanted};
-use vortex_expr::{Lambda, var};
+use vortex_array::dtype::FieldPath;
+use vortex_expr::{Lambda, root, var};
 use vortex_functions::expr::list_transform;
+use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 
 fn sample(seed: u64, session: &VortexSession) -> (Bytes, RecordBatch) {
     let mut rng = Rng(seed);
@@ -216,6 +218,93 @@ fn a_field_of_list_elements_skips_its_sibling() {
                 .unwrap()
                 .iter()
                 .collect())
+        );
+    }
+}
+
+#[test]
+fn nested_statistics_exclude_the_whole_struct() {
+    let session = session();
+    let field = Arc::new(Field::new("x", DataType::Int32, false));
+    let inner = StructArray::from(vec![(
+        field,
+        Arc::new(Int32Array::from_iter_values(0..4096)) as ArrayRef,
+    )]);
+    let batch = RecordBatch::try_from_iter([("s", Arc::new(inner) as ArrayRef)]).unwrap();
+    let file = with_statistics(&batch, &session, None);
+    let filter = gt(get_item("x", col("s")), lit(5000i32));
+    let (rows, stats) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session).unwrap();
+    assert!(rows.iter().all(|batch| batch.is_empty()));
+    assert_eq!(stats.pages_decoded, 0);
+}
+
+#[test]
+fn unnest_excludes_out_of_range_elements() {
+    let session = session();
+    let batch = list_queries::data(&mut Rng(1234), 4096);
+    let lists = batch.column(0).as_list::<i32>();
+    let expected = lists
+        .iter()
+        .flatten()
+        .flat_map(|a| {
+            a.as_primitive::<arrow_array::types::Int32Type>()
+                .iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
+    let array = session
+        .arrow()
+        .from_arrow_array(Arc::new(StructArray::from(batch)), &schema)
+        .unwrap();
+    let path = FieldPath::from_name("l");
+    let file = block_on(|handle| async {
+        let session = session.clone().with_handle(handle);
+        let writer = WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(512)
+            .with_data_block_target_bytes(None)
+            .build();
+        let lists = ListLayoutStrategy::default()
+            .with_elements(Arc::clone(&writer))
+            .with_offsets(writer);
+        let strategy = WriteStrategyBuilder::from_session(&session)
+            .with_field_writer(path.clone(), Arc::new(lists))
+            .build();
+        let mut out = ByteBufferMut::empty();
+        session
+            .write_options()
+            .disable_editions()
+            .with_strategy(strategy)
+            .write(&mut out, array.to_array_stream())
+            .await
+            .unwrap();
+        Bytes::copy_from_slice(out.freeze().as_slice())
+    });
+    let plan = common::load(&mut Rng(0), open, &file, &session).unwrap();
+    let row = UnnestSpec::virtual_row_dtype(plan.dtype(), &path, UnnestNullHandling::Drop).unwrap();
+    let elem = UnnestSpec::elem_dtype(plan.dtype(), &path).unwrap();
+    let project = pack([("v", col("l"))], Nullability::NonNullable)
+        .bind(&row)
+        .unwrap();
+    let run = |limit: i32| {
+        let spec = UnnestSpec::new(path.clone(), project.clone())
+            .with_element_filter(gt(root(), lit(limit)).bind(&elem).unwrap());
+        let query = Query {
+            rows: None,
+            filter: None,
+            emit: Emit::unnest(spec),
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        list_queries::scan(&plan, &file, &session, query, 0)
+    };
+    for limit in [-1, 98, 100] {
+        let (rows, work) = run(limit);
+        let values = rows.iter().map(|v| v.as_primitive().as_::<i32>().unwrap());
+        assert!(
+            values.eq(expected.iter().copied().filter(|&x| x > limit)),
+            "limit {limit}, work {work:?}"
         );
     }
 }

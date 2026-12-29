@@ -66,7 +66,10 @@ fn extract_zone_stats_decodes_bounded_min_and_bounded_max_struct() -> VortexResu
     });
     let mismatch = VortexZoneTable::new(&st, 4, 12, col_dt.clone(), Arc::from([other]));
 
-    assert!(mismatch.proof_column(Stat::Min, &mut ctx)?.is_none());
+    let unknown = mismatch.proof_column(Stat::Min, &mut ctx)?.unwrap();
+    for zone in 0..3 {
+        assert!(unknown.execute_scalar(zone, &mut ctx)?.is_null());
+    }
     let table = VortexZoneTable::new(&st, 4, 12, col_dt, Arc::from([bmin_fn, bmax_fn, nc_fn]));
 
     let min = table.proof_column(Stat::Min, &mut ctx)?.unwrap();
