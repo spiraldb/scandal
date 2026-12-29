@@ -61,26 +61,33 @@ pub fn compare_columns(rows: &ArrayRef, expr: &BoundExpression) -> Option<Mask> 
     let a = a.as_ref().map(|a| a.as_slice::<u32>());
     let b = b.as_ref().map(|b| b.as_slice::<u32>());
     match_each_integer_ptype!(x.ptype(), |T| {
-        let (x, y) = (x.as_slice::<T>(), y.as_slice::<T>());
-        let compare = |u: T, v: T| {
-            Some(match op {
-                CompareOperator::Eq => u == v,
-                CompareOperator::NotEq => u != v,
-                CompareOperator::Lt => u < v,
-                CompareOperator::Lte => u <= v,
-                CompareOperator::Gt => u > v,
-                CompareOperator::Gte => u >= v,
-            })
-        };
-        let left = |i: u32| x.get(i as usize).copied();
-        let right = |i: u32| y.get(i as usize).copied();
-        match (a, b) {
-            (None, None) => compare_pairs(x, y, compare),
-            (Some(a), None) => compare_pairs(a, y, |i, v| compare(left(i)?, v)),
-            (None, Some(b)) => compare_pairs(x, b, |u, j| compare(u, right(j)?)),
-            (Some(a), Some(b)) => compare_pairs(a, b, |i, j| compare(left(i)?, right(j)?)),
+        let x = (x.as_slice::<T>(), a);
+        let y = (y.as_slice::<T>(), b);
+        match op {
+            CompareOperator::Eq => compare_inputs(x, y, |u, v| u == v),
+            CompareOperator::NotEq => compare_inputs(x, y, |u, v| u != v),
+            CompareOperator::Lt => compare_inputs(x, y, |u, v| u < v),
+            CompareOperator::Lte => compare_inputs(x, y, |u, v| u <= v),
+            CompareOperator::Gt => compare_inputs(x, y, |u, v| u > v),
+            CompareOperator::Gte => compare_inputs(x, y, |u, v| u >= v),
         }
     })
+}
+
+/// Resolve the operator and both storage forms outside the row loop.
+fn compare_inputs<T: Copy>(
+    (x, a): (&[T], Option<&[u32]>),
+    (y, b): (&[T], Option<&[u32]>),
+    compare: impl Fn(T, T) -> bool,
+) -> Option<Mask> {
+    let left = |i: u32| x.get(i as usize).copied();
+    let right = |i: u32| y.get(i as usize).copied();
+    match (a, b) {
+        (None, None) => compare_pairs(x, y, |u, v| Some(compare(u, v))),
+        (Some(a), None) => compare_pairs(a, y, |i, v| Some(compare(left(i)?, v))),
+        (None, Some(b)) => compare_pairs(x, b, |u, j| Some(compare(u, right(j)?))),
+        (Some(a), Some(b)) => compare_pairs(a, b, |i, j| Some(compare(left(i)?, right(j)?))),
+    }
 }
 
 /// Both inputs advance by a word of the output mask, whether each
@@ -255,6 +262,9 @@ fn eval_indices<T: Copy + TryInto<usize>>(codes: &[T], mask: &Mask) -> BitBuffer
 #[cfg(test)]
 mod tests {
     use vortex_array::arrays::{DictArray, PrimitiveArray, StructArray};
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator::{
+        Eq, Gt, Gte, Lt, Lte, NotEq,
+    };
     use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
     use vortex_array::validity::Validity;
     use vortex_array::{ExecutionCtx, IntoArray};
@@ -281,19 +291,19 @@ mod tests {
             let flat = PrimitiveArray::from_iter((0..133).map(|i| values[i / stride % 3]));
             Ok([dict(values, stride)?.into_array(), flat.into_array()])
         };
-        let expr = compare_with_mode(
-            CompareOperator::Lt,
-            CompareMode::TOTAL_ORDER,
-            col("x"),
-            col("y"),
-        );
-        let want: Mask = (0..133).map(|i| x[i % 3] < y[i / 3 % 3]).collect();
-        for left in columns(x, 1)? {
-            for right in columns(y, 3)? {
-                let rows =
-                    StructArray::from_fields(&[("x", left.clone()), ("y", right)])?.into_array();
-                let bound = expr.clone().bind(rows.dtype())?;
-                assert_eq!(super::compare_columns(&rows, &bound).unwrap(), want);
+        for op in [Eq, NotEq, Lt, Lte, Gt, Gte] {
+            let expr = compare_with_mode(op, CompareMode::TOTAL_ORDER, col("x"), col("y"));
+            let predicate = op.to_predicate::<i32>();
+            let want: Mask = (0..133)
+                .map(|i| predicate(x[i % 3], y[i / 3 % 3]))
+                .collect();
+            for left in columns(x, 1)? {
+                for right in columns(y, 3)? {
+                    let rows = StructArray::from_fields(&[("x", left.clone()), ("y", right)])?
+                        .into_array();
+                    let bound = expr.clone().bind(rows.dtype())?;
+                    assert_eq!(super::compare_columns(&rows, &bound).unwrap(), want);
+                }
             }
         }
         Ok(())
