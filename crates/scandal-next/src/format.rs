@@ -2,7 +2,10 @@
 pub use crate::lookup::Lookup;
 use crate::scan::LinkEstimate;
 pub use scandal::operator::scan::Cardinality;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+#[path = "options.rs"]
+mod options;
+pub use options::*;
 use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +22,22 @@ pub trait FileFormat: Debug + Send + Sync + 'static {
     fn name(&self) -> &str;
     fn extensions(&self) -> &[&str];
     fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>>;
+    fn options(&self) -> &[OptionSpec] {
+        &[]
+    }
+    /// None keeps this reader. A replacement holds the selected options.
+    fn bind(&self, options: &Options) -> VortexResult<Option<Arc<dyn FileFormat>>> {
+        vortex_ensure!(options.is_empty(), "{} takes no options", self.name());
+        Ok(None)
+    }
+    /// Resolve any path prerequisites before sampling or opening the file.
+    fn check(&self, _at: &str) -> VortexResult<Lookup<()>> {
+        Ok(Lookup::Ready(()))
+    }
+    /// A header reader needs the length but no speculative suffix read.
+    fn trailer(&self) -> bool {
+        true
+    }
     fn alignment(&self) -> Alignment {
         Alignment::none()
     }
@@ -29,9 +48,24 @@ pub trait FileFormat: Debug + Send + Sync + 'static {
 
 // A manifest can count physical positions without opening a dense file.
 #[derive(Debug)]
-struct Checked<F>(F);
+struct Checked(Arc<dyn FileFormat>);
 
-impl<F: FileFormat> FileFormat for Checked<F> {
+impl FileFormat for Checked {
+    fn options(&self) -> &[OptionSpec] {
+        self.0.options()
+    }
+    fn bind(&self, options: &Options) -> VortexResult<Option<Arc<dyn FileFormat>>> {
+        Ok(self
+            .0
+            .bind(options)?
+            .map(|r| Arc::new(Checked(r)) as Arc<dyn FileFormat>))
+    }
+    fn check(&self, at: &str) -> VortexResult<Lookup<()>> {
+        self.0.check(at)
+    }
+    fn trailer(&self) -> bool {
+        self.0.trailer()
+    }
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -60,22 +94,6 @@ impl<F: FileFormat> FileFormat for Checked<F> {
     }
 }
 
-pub type Options = BTreeMap<String, String>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Argument {
-    String,
-    Integer,
-    Unsigned,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct OptionSpec {
-    pub name: &'static str,
-    pub kind: Argument,
-    pub required: bool,
-}
-
 pub trait TableFormat: Debug + Send + Sync + 'static {
     fn name(&self) -> &str;
     fn options(&self) -> &[OptionSpec] {
@@ -89,32 +107,6 @@ pub trait TableFormat: Debug + Send + Sync + 'static {
         session: &VortexSession,
         link: LinkEstimate,
     ) -> VortexResult<Lookup<Arc<dyn Table>>>;
-    /// A table contained in one file can also participate in a host listing.
-    /// Each occurrence gets its own object number and the normal directory
-    /// sampling and revision checks apply.
-    fn file_extension(&self) -> Option<&str> {
-        None
-    }
-    fn open_file(
-        &self,
-        _at: &str,
-        _object: u32,
-        _options: &Options,
-        _session: &VortexSession,
-    ) -> VortexResult<Lookup<Cell<Arc<Plan>>>> {
-        Err(vortex_err!(
-            "{} does not support file listings",
-            self.name()
-        ))
-    }
-    /// Can a saved path and options reproduce this binding on replay?
-    fn replayable(&self) -> bool {
-        false
-    }
-    /// Expose SQL revision and take functions only for stable physical addresses.
-    fn positions(&self) -> bool {
-        true
-    }
 }
 
 pub trait Table: Send + Sync {
@@ -144,7 +136,7 @@ impl Formats {
     }
     #[must_use]
     pub fn file(mut self, reader: impl FileFormat) -> Self {
-        Arc::make_mut(&mut self.readers).push(Arc::new(Checked(reader)));
+        Arc::make_mut(&mut self.readers).push(Arc::new(Checked(Arc::new(reader))));
         self
     }
     #[must_use]
@@ -161,6 +153,7 @@ impl Formats {
                 !name.is_empty() && !name.contains('\0') && names.insert(name.to_ascii_lowercase()),
                 "invalid or duplicate file format {name:?}"
             );
+            validate_specs(format.options())?;
             for &ext in format.extensions() {
                 vortex_ensure!(
                     !ext.is_empty()
@@ -177,16 +170,7 @@ impl Formats {
                 !name.is_empty() && !name.contains('\0') && names.insert(name.to_ascii_lowercase()),
                 "invalid or duplicate table format {name:?}"
             );
-            let mut options = BTreeSet::new();
-            for option in format.options() {
-                let key = option.name;
-                vortex_ensure!(
-                    !key.is_empty()
-                        && !key.contains('\0')
-                        && options.insert(key.to_ascii_lowercase()),
-                    "invalid or duplicate option {key:?}"
-                );
-            }
+            validate_specs(format.options())?;
         }
         Ok(())
     }
@@ -205,6 +189,7 @@ impl Formats {
     pub fn named(&self, name: &str) -> VortexResult<Arc<dyn FileFormat>> {
         self.readers
             .iter()
+            .filter(|f| !f.options().iter().any(|o| o.required))
             .find(|f| f.name().eq_ignore_ascii_case(name))
             .cloned()
             .ok_or_else(|| vortex_err!("unregistered file format {name}"))
@@ -213,6 +198,7 @@ impl Formats {
         let ext = path.extension()?.to_str()?;
         self.readers
             .iter()
+            .filter(|f| !f.options().iter().any(|o| o.required))
             .find(|f| f.extensions().iter().any(|e| e.eq_ignore_ascii_case(ext)))
             .cloned()
     }
@@ -221,12 +207,12 @@ impl Formats {
         let mut names = BTreeSet::new();
         let mut functions = Vec::new();
         for table in self.tables() {
-            let name = format!("next_{}", table.name().to_ascii_lowercase());
+            let name = table.name().to_ascii_lowercase();
             names.insert(name.clone());
             functions.push((name, Source::Table(table)));
         }
         for file in self.all() {
-            let mut name = format!("next_{}", file.name().to_ascii_lowercase());
+            let mut name = file.name().to_ascii_lowercase();
             if self
                 .tables
                 .iter()

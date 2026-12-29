@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::plan::{Object, Span};
+use crate::plan::{Object, Plan, Span};
 use crate::scan::{Read, Scan};
 
 /// Name a physical table for both cached objects and saved positions.
@@ -66,6 +66,10 @@ impl<L, V: Eq> Files<L, V> {
                 revision: vec![],
             })
             .collect();
+        Self::with_objects(locations, objects)
+    }
+
+    fn with_objects(locations: Vec<L>, objects: Vec<Object>) -> Self {
         let mut pins = FxHashMap::default();
         let versions = objects
             .iter()
@@ -84,6 +88,29 @@ impl<L, V: Eq> Files<L, V> {
             locations,
             reads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Table object numbers are indices in the host directory.
+    pub fn from_plan(
+        plan: &Plan,
+        parse: impl FnMut(String) -> VortexResult<L>,
+    ) -> VortexResult<Self> {
+        let locations = plan
+            .table_paths()?
+            .into_iter()
+            .map(parse)
+            .collect::<VortexResult<Vec<_>>>()?;
+        let objects = plan.objects().iter().map(|(_, o)| o.clone()).collect();
+        let files = Self::with_objects(locations, objects);
+        for (slot, (_, object)) in files.pinned.iter().zip(plan.objects().iter()) {
+            slot.get_or_init(|| Arc::new(object.clone()));
+        }
+        Ok(files)
+    }
+    pub fn publish_immutable(&self) {
+        for i in 0..self.locations.len() {
+            self.publish(i, b"immutable".to_vec());
         }
     }
 

@@ -12,7 +12,7 @@ pub fn defaults() -> Formats {
             .file(scandal_next_vortex::Vortex)
             .table(scandal_next_iceberg::Iceberg)
             .table(scandal_next_lance_table::Lance)
-            .table(scandal_next_duckdb::DuckDb)
+            .file(scandal_next_duckdb::DuckDb)
     });
     DEFAULTS.clone()
 }
