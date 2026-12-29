@@ -21,6 +21,7 @@ use vortex_functions::expr::dynamic;
 
 mod aggregate;
 mod counts;
+mod custom;
 mod deleted_lists;
 mod deletes;
 mod guards;
