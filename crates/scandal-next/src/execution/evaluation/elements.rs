@@ -2,9 +2,9 @@
 //! above membership. The page then supplies one boolean per parent.
 use super::lists::element_pages;
 use super::*;
+use crate::DynamicExprUpdates;
 use crate::condition::{Conditions, may_fail};
 use crate::query::BoundQuery;
-use crate::DynamicExprUpdates;
 use scandal_next_list::Resolved;
 use vortex_array::dtype::{DType, FieldMask, Nullability::NonNullable, StructFields};
 use vortex_array::expr::BoundExpression as Expr;

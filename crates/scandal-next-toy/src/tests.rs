@@ -3,8 +3,8 @@ mod pageindex;
 
 use std::collections::BTreeMap;
 
-use scandal_next::plan::{AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth};
 use scandal_next::fields::Path;
+use scandal_next::plan::{AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth};
 use scandal_next::scan::*;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::arrays::StructArray;

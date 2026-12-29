@@ -1,10 +1,10 @@
 use super::*;
 use crate::condition::Advice;
 use crate::execution::evaluation::scheduler::tests::{ints, table};
+use crate::plan::FieldOrdinal;
 use crate::plan::{Cell, Children, Evidence};
 use crate::scan::LinkEstimate;
 use crate::scan::Wanted;
-use crate::plan::FieldOrdinal;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
 use vortex_expr::{and, col, lit, lt};
 

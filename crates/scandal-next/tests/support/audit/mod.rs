@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
 use crate::kernel::RowSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{
     BoolArray, ChunkedArray, ListArray, ListViewArray, MaskedArray, StructArray,

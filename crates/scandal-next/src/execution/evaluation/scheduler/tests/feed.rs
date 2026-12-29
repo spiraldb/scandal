@@ -833,12 +833,8 @@ fn a_contiguous_projection_releases_unused_page_buffers() {
             wanted: Wanted::All,
             emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
         };
-        let scan = scan::Scan::open(
-            plan,
-            query,
-            Config::new(crate::session::new_scan_session()),
-        )
-        .unwrap();
+        let scan =
+            scan::Scan::open(plan, query, Config::new(crate::session::new_scan_session())).unwrap();
         let mut worker = scan.worker();
         let Progress::Output(batch) = advance(&mut worker).unwrap() else {
             panic!()

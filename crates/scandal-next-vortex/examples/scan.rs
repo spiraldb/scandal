@@ -12,9 +12,9 @@ mod queries;
 
 use arrow_array::Array;
 use rustix::time::{ClockId, clock_gettime};
-use scandal_next::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
 use scandal_next::plan::Shape;
+use scandal_next::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::plan::{Object, Plan};
 use scandal_next::scan::{Config, Scan};
 use scandal_next::scan::{Progress, Query, Wanted};

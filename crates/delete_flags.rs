@@ -1,6 +1,6 @@
 //! A deletion bitmap and the exact count supplied by a table manifest.
-use scandal_next::kernel::RowSet;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
+use scandal_next::kernel::RowSet;
 use scandal_next::plan::{Cell, ColumnPlan, Evidence};
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::{DType, Nullability};

@@ -17,13 +17,13 @@ use truth::Truth;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use parking_lot::Mutex;
 use crate::compile::membership::prepare_membership;
 use crate::compile::{DictPushdownCompiler, MembershipClause, ScanMasks, ScanProgram};
 use crate::kernel::RowSet;
 use crate::kernel::dict_filter::eval_codes_mask;
 use crate::plan::BoundFieldExt;
 use crate::{DynamicExprUpdates, FieldOrdinal};
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, Dict, dict::DictArraySlotsExt};

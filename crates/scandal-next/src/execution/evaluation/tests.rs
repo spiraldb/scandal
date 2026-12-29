@@ -1,5 +1,7 @@
 use super::*;
 use crate::condition::{Advice, InclusiveUpper, Zone};
+use crate::plan::IntegerSum;
+use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use crate::plan::{
     Cell, Children, Codec, Cuts, Evidence, FloatOrder, NullsOrder, Opening, Plan, Run,
     SortDirection, SortKey, Span, Step,
@@ -7,8 +9,6 @@ use crate::plan::{
 use crate::scan::{Config, Progress, Scan};
 use crate::scan::{Query, Wanted};
 use crossbeam_queue::SegQueue;
-use crate::plan::IntegerSum;
-use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use std::hash::{BuildHasher, RandomState};
 #[expect(
     clippy::disallowed_types,

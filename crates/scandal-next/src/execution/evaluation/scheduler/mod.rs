@@ -150,12 +150,12 @@ impl ScanState {
     }
 }
 use crate::decode::scope;
+use crate::kernel::group_by::AtomicGroupByCardinalityPolicy;
 use crate::plan::Plan;
 #[cfg(test)]
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
 use crossbeam_queue::SegQueue;
-use crate::kernel::group_by::AtomicGroupByCardinalityPolicy;
 use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};

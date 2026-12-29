@@ -5,9 +5,9 @@ use std::sync::Arc;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 use scandal_next::plan::Cell;
 mod extract;
-mod zone_table;
 #[cfg(test)]
 mod tests;
+mod zone_table;
 use scandal_next::compile::ZoneStats;
 use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::aggregate_fn::{AggregateArgs, AggregateFnRef, AggregateFnVTable};

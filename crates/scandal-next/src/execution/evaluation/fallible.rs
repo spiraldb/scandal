@@ -2,9 +2,9 @@
 use super::scheduler::tests::{Ask, ints, table};
 use super::*;
 use crate::condition::{InclusiveUpper, Zone};
+use crate::plan::{AggRequest, Emit};
 use crate::plan::{Cell, Plan};
 use crate::scan::Wanted;
-use crate::plan::{AggRequest, Emit};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::sum::Sum};
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::scalar::NumericOperator;

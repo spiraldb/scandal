@@ -3,10 +3,10 @@ use std::sync::{Arc, LazyLock};
 
 use scandal_next::FieldOrdinal;
 use scandal_next::compile::MembershipClause;
-use scandal_next::kernel::RowSet;
-use scandal_next::plan::Emit;
 use scandal_next::condition::{Advice, Membership, Zone, ZoneTable};
 use scandal_next::fields::Path;
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::Emit;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Evidence, Object, Plan};
 use scandal_next::scan::{LinkEstimate, Query, Wanted};
 use vortex_array::arrays::struct_::StructArrayExt;

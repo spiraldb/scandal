@@ -183,7 +183,7 @@ impl Compact<'_> {
         let physical = desc.physical_type();
         let mut id = 0;
         // Compact::field requires increasing ids, so read the required
-        // prefix in order. Other layouts go through the legacy reader.
+        // prefix in order. Other layouts use the general metadata parser.
         if self.field(&mut id)?? != (1, I32)
             || self.int()? != physical as i64
             || self.field(&mut id)?? != (2, LIST)

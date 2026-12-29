@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::kernel::RowSet;
 use scandal_next::plan::FieldOrdinal;
-use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{
     Cell as Shared, Children, Codec, Directory, Evidence, Opening, Plan, Run as Pieces, Span, Step,
 };

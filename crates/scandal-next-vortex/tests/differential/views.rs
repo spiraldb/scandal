@@ -1,5 +1,4 @@
-//! The pinned writer has no ListView layout. Supply the plugin used by
-//! Scandal's list_pack tests, with four flat columns and no metadata.
+//! A ListView layout plugin with four flat columns and no metadata.
 use super::indexed::{check, write_table};
 use super::*;
 use futures::StreamExt;

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::bridge::{arrow_schema, schema_dtype};
 use arrow::datatypes::{Field, Schema as ArrowSchema};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lance_core::datatypes::Schema;
@@ -15,7 +16,6 @@ use lance_file::reader::EncodedBatchReaderExt;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use prost::Message;
-use crate::bridge::{arrow_schema, schema_dtype};
 use scandal_next::plan::{Bound, Cell, Children, Plan, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_buffer::ByteBuffer;

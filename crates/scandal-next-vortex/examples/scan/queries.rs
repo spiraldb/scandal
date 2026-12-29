@@ -306,7 +306,7 @@ impl Case {
                     .ok_or_else(|| vortex_err!("no column {name}"))?,
             );
         }
-        // The old engine returns columns in file order.
+        // Return columns in file order.
         columns.sort_unstable();
         Ok(columns)
     }

@@ -27,9 +27,7 @@ pub(crate) fn uses_stats(req: &AggRequest) -> bool {
         .is_some_and(|path| path.parts().len() == 1)
         && (count_or_extremum(req)
             || func.is::<IntegerSum>()
-            || ((func.is::<Sum>()
-                || func.is::<SumV2>()
-                || func.is::<crate::plan::NullableSum>())
+            || ((func.is::<Sum>() || func.is::<SumV2>() || func.is::<crate::plan::NullableSum>())
                 && !req.is_floating_sum()))
 }
 

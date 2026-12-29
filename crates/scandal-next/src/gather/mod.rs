@@ -6,6 +6,7 @@ mod output;
 mod tests;
 
 use crate::decode::scope::Scope;
+use crate::kernel::RowSet;
 use crate::plan::{Plan, Shape, Span};
 use crate::reads::{Driver, Reads};
 use crate::scan::Config;
@@ -16,7 +17,6 @@ use output::Batch;
 pub use output::Delivery;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use crate::kernel::RowSet;
 use scandal_next_core::work::Charge;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};

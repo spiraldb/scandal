@@ -20,11 +20,11 @@ use crate::plan::Span;
 use arc_swap::ArcSwapOption;
 pub(crate) type Arrived<'a> =
     crate::decode::Arrived<'a, scandal_next_core::work::Resume<scheduler::Op>>;
+use crate::kernel::RowSet;
 pub(super) use pages::extrema;
 use pages::page_at;
 use parking_lot::Mutex;
 use planning::{covering, selected};
-use crate::kernel::RowSet;
 use scandal_next_core::Worker;
 use scandal_next_core::seam::Failure;
 pub(crate) use scheduler::{Address, Scope};

@@ -1,8 +1,8 @@
 //! Bind a table field to a physical file column without reading it.
 use std::sync::Arc;
 
-use rustc_hash::FxHashSet;
 use crate::plan::SchemaEvolution;
+use rustc_hash::FxHashSet;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;

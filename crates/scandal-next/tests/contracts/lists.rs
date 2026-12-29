@@ -1,10 +1,10 @@
 use super::*;
-use vortex_array::dtype::FieldPath;
-use scandal_next::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
 use scandal_next::condition::InclusiveUpper;
 use scandal_next::plan::Span;
+use scandal_next::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
 use vortex_array::aggregate_fn::fns::{max::Max, sum::Sum};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::dtype::FieldPath;
 use vortex_array::scalar::Scalar;
 use vortex_error::vortex_err;
 use vortex_expr::{Lambda, get_item, not, pack, root, var};

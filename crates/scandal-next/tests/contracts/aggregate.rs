@@ -1,7 +1,7 @@
 use super::*;
 use rustc_hash::FxHashSet as HashSet;
-use scandal_next::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
 use scandal_next::condition::InclusiveUpper;
+use scandal_next::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
 use scandal_next::plan::{Span, Step};
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::fns::{

@@ -3,9 +3,9 @@
 mod image;
 use std::sync::Arc;
 
+use scandal_next::fields::Path;
 use scandal_next::kernel::RowSet;
 use scandal_next::plan::FieldOrdinal;
-use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
 use scandal_next::scan::{Query, Wanted};
 use vortex_array::IntoArray;

@@ -10,8 +10,8 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
+use scandal_next::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::scan::Config;
 use scandal_next::scan::{LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next_tablet::{plan, schema};

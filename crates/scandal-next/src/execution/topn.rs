@@ -1,8 +1,8 @@
 //! A seat and the inclusive predicate sent to the lattice use the same
 //! lexicographic order. A predicate always sees one complete tuple.
+use crate::kernel::RowSet;
 use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap;
-use crate::kernel::RowSet;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;

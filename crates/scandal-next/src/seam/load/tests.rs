@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-use futures::FutureExt;
 use crate::session::new_scan_session;
+use futures::FutureExt;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 

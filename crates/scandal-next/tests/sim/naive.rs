@@ -6,9 +6,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use scandal_next::plan::RowSet;
 use scandal_next::condition::{Conditions, ZoneTable};
 use scandal_next::fields::Path;
+use scandal_next::plan::RowSet;
 use scandal_next::plan::*;
 use scandal_next::scan::{Batch, Stats};
 use vortex_array::arrays::bool::BoolArrayExt;

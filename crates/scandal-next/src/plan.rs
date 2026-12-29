@@ -31,13 +31,12 @@ pub use schema_evolution::{FieldMapping, SchemaEvolution, TargetField};
 use smallvec::SmallVec;
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use vortex_array::aggregate_fn::{
-    Accumulator, AccumulatorRef, AggregateArgs, AggregateDTypes, AggregateFn, AggregateFnId,
-    AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable, AggregateFnVTableExt,
-    DynAccumulator, EmptyOptions as AggregateEmptyOptions, NumericalAggregateOpts,
+    AccumulatorRef, AggregateArgs, AggregateFnId, AggregateFnRef, AggregateFnVTable,
+    AggregateFnVTableExt, EmptyOptions as AggregateEmptyOptions,
 };
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::{DType, Nullability};
-pub use vortex_array::dtype::{Field, FieldMask, FieldName, FieldPathSet};
+pub use vortex_array::dtype::Field;
 pub use vortex_array::expr::BoundExpression;
 pub use vortex_array::scalar::NumericOperator;
 pub use vortex_array::scalar_fn::builtin::operators::{
@@ -51,11 +50,9 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 pub use vortex_expr::{
-    ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
-    col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
-    not, not_eq, numeric, or, or_collect, pack, root, var,
+    ArrayExprExt, Expression, ScalarFnExprExt, and, col, compare_with_mode, eq, get_item, gt, lit,
+    numeric, or,
 };
-pub use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
 pub use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;

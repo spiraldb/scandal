@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
-use scandal_next::plan::RowSet;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
+use scandal_next::plan::RowSet;
 use scandal_next::plan::*;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, PType};
