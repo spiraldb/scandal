@@ -1,9 +1,8 @@
 //! Drive path requests on the session's stores. Keep byte ranges in Load.
 use std::sync::Arc;
 
-use crate::files::Version;
 use datafusion::catalog::Session;
-use datafusion::common::{Result, plan_datafusion_err, plan_err};
+use datafusion::common::{Result, plan_datafusion_err};
 use datafusion::datasource::listing::ListingTableUrl;
 use futures::{TryStreamExt, future::try_join_all};
 use object_store::ObjectStoreExt;
@@ -17,7 +16,7 @@ use scandal_next::values::Store;
 use tokio::sync::Notify;
 use vortex_session::VortexSession;
 
-use crate::files::{Files, Location};
+use crate::files::{Files, Location, Version};
 use crate::sources::expand;
 use crate::{NextTable, to_df};
 
@@ -128,18 +127,7 @@ impl Resolver<'_> {
     }
 
     fn snapshot(&self, plan: Arc<Plan>) -> Result<NextTable> {
-        let paths = plan
-            .objects()
-            .iter()
-            .enumerate()
-            .map(|(i, (number, object))| {
-                if *number as usize != i {
-                    return plan_err!("missing table object {i}");
-                }
-                String::from_utf8(object.name.clone())
-                    .map_err(|_| plan_datafusion_err!("invalid object path"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let paths = plan.table_paths().map_err(to_df)?;
         let files = self.files(&paths)?;
         for (slot, (_, object)) in files.0.pinned.iter().zip(plan.objects().iter()) {
             slot.get_or_init(|| Arc::new(object.clone()));

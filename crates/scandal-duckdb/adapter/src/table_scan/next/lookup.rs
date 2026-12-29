@@ -62,20 +62,7 @@ impl Files {
         {
             return Ok(Arc::clone(self));
         }
-        let paths = plan
-            .objects()
-            .iter()
-            .enumerate()
-            .map(|(index, (number, object))| {
-                vortex_ensure!(
-                    index == *number as usize,
-                    "non-contiguous table object {number}"
-                );
-                String::from_utf8(object.name.clone())
-                    .map_err(|e| vortex_err!("invalid table object path: {e}"))
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
-        let files = self.related(paths);
+        let files = self.related(plan.table_paths()?);
         for (slot, (_, object)) in files.list.pinned.iter().zip(plan.objects().iter()) {
             slot.get_or_init(|| Arc::new(object.clone()));
         }

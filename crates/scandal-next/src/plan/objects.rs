@@ -2,7 +2,7 @@
 //! that a plan read from a manifest brings the files it names.
 use std::sync::Arc;
 
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{Children, Plan, Shape};
 
@@ -55,6 +55,23 @@ impl Plan {
         );
         self.objects = objects.into();
         Ok(self)
+    }
+
+    /// A table names its files by path and assigns consecutive object numbers
+    /// starting at zero. Hosts use the resulting order for reads and revisions.
+    pub fn table_paths(&self) -> VortexResult<Vec<String>> {
+        self.objects()
+            .iter()
+            .enumerate()
+            .map(|(index, (number, object))| {
+                vortex_ensure!(
+                    index == *number as usize,
+                    "non-contiguous table object {number}"
+                );
+                String::from_utf8(object.name.clone())
+                    .map_err(|e| vortex_err!("invalid table object path: {e}"))
+            })
+            .collect()
     }
 
     /// The objects this node lists, in the order of their numbers.
