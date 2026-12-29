@@ -1,7 +1,7 @@
 //! Apply one resolved schema to the row tree and each selected column.
 use std::sync::Arc;
 
-use crate::condition::Dictionary;
+use crate::condition::{Dictionary, ZoneTable};
 use smallvec::SmallVec;
 use vortex_array::arrays::{
     ConstantArray, FixedSizeListArray, ListViewArray, MapArray, StructArray,
@@ -19,7 +19,7 @@ use super::{
 type Mapping = [FieldMapping];
 
 impl Plan {
-    pub fn project_file(
+    pub(super) fn project_file(
         self: &Arc<Self>,
         dtype: &DType,
         mapping: Vec<FieldMapping>,
@@ -304,17 +304,24 @@ fn zones(get: &FieldZones, from: &DType, to: &DType, map: &Arc<Mapping>) -> Fiel
             target = target.as_struct_fields_opt()?.field_by_index(field.0)?;
             physical.push(index);
         }
-        let table = get(&physical)?;
-        if source.eq_ignore_nullability(&target) {
-            return Some(table);
+        Some(get(&physical)?.promote(&source, &target))
+    })
+}
+
+impl Cell<ZoneTable> {
+    /// A typed decoder can supply wider values than its physical statistics.
+    pub fn promote(self, source: &DType, target: &DType) -> Self {
+        if source.eq_ignore_nullability(target) {
+            return self;
         }
-        Some(Cell::bind(table, move |zones, session| {
+        let target = target.clone();
+        Cell::bind(self, move |zones, session| {
             let target = target.union_nullability(zones.dtype().nullability());
             let table = zones.widen(&target, &mut ColumnPlan::context(session))?;
             let weight = table.weight();
             Ok(Step::Ready(table, weight))
-        }))
-    })
+        })
+    }
 }
 
 // Keep the input recipe and row selection of an indivisible physical leaf.

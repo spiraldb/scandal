@@ -26,9 +26,10 @@ use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, FieldOrdinal, St
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
 use crate::ParquetBloom;
+use crate::dictionary::Dictionary;
 use crate::footer::Footer;
 use crate::levels::Node;
 
@@ -65,34 +66,10 @@ struct Nested<'a> {
     rows: u64,
 }
 
-/// The exact same cell must be held above the struct and used by both
-/// the projected value and every nullable ancestor on this path.
-enum Anchor {
-    Batch(Cell<RecordBatch>),
-    Levels(Cell<streams::Column>),
-}
-
-impl Anchor {
-    fn validity(&self, rows: u64, depth: usize) -> Plan {
-        let dtype = DType::Bool(Nullability::NonNullable);
-        match self {
-            Self::Batch(cell) => Plan::array(rows, dtype, cell.clone(), move |batch| {
-                let array = descend(&batch, depth);
-                Ok(BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i))).into_array())
-            }),
-            Self::Levels(cell) => streams::Column::flags(cell.clone(), depth, rows),
-        }
-    }
-
-    fn hold(&self, plan: Plan) -> Plan {
-        match self {
-            Self::Batch(cell) => plan.holding(cell),
-            Self::Levels(cell) => plan.holding(cell),
-        }
-    }
-}
-
-type Witnesses = Vec<(Vec<FieldOrdinal>, Anchor)>;
+// A window supplies all enclosing validity streams with its values. They
+// have the same page boundaries and depend on the same level decoder.
+type Columns = (Plan, Vec<Plan>);
+type Witnesses = Vec<(Vec<FieldOrdinal>, Vec<Plan>)>;
 
 impl Nested<'_> {
     /// Every non-repeated path can supply its enclosing validity streams.
@@ -156,6 +133,7 @@ impl Nested<'_> {
                         leaves[start],
                         self.rows,
                         plan.dtype(),
+                        plan.dtype(),
                     ) {
                     plan.with_evidence(bloom)
                 } else {
@@ -169,11 +147,11 @@ impl Nested<'_> {
             } else if nullability.is_nullable() {
                 Some(Plan::struct_flags(
                     sources
-                        .iter()
-                        .map(|(path, cell)| {
+                        .iter_mut()
+                        .map(|(path, flags)| {
                             (
                                 path.clone(),
-                                Arc::new(cell.validity(self.rows, ancestors.len())),
+                                Arc::new(flags.pop().vortex_expect("struct flags")),
                             )
                         })
                         .collect(),
@@ -181,12 +159,14 @@ impl Nested<'_> {
             } else {
                 None
             };
-            let mut plan = Plan::structure(self.rows, dtype, Children::resident(plans), validity)?;
             if !share {
-                for (_, cell) in sources.drain(..) {
-                    plan = cell.hold(plan);
+                sources.clear()
+            } else if complete || !nullability.is_nullable() {
+                for (_, flags) in &mut sources {
+                    flags.pop();
                 }
             }
+            let plan = Plan::structure(self.rows, dtype, Children::resident(plans), validity)?;
             return Ok((plan, sources));
         }
 
@@ -211,6 +191,7 @@ impl Nested<'_> {
             dtype: dtype.clone(),
             anchor: cheapest,
             ancestors: ancestors.to_vec(),
+            flags: if share { ancestors.len() } else { 0 },
             levels,
             chunks,
             apart: false,
@@ -227,49 +208,16 @@ impl Nested<'_> {
             .iter()
             .map(|range| self.footer.need(range))
             .collect::<VortexResult<Vec<_>>>();
-        if share && pack.apart {
-            let (plan, path) = whole.apart(
-                inputs?.into_iter().map(Buffer::Read).collect(),
-                pack.chunks.clone(),
-                &[],
-            );
-            return Ok((plan, vec![(vec![], Anchor::Levels(path))]));
-        }
-        if share {
-            let cell = Cell::read(inputs?, move |inputs| {
-                let batch = whole.decode(
-                    whole
-                        .pack
-                        .chunks
-                        .iter()
-                        .cloned()
-                        .zip(inputs.map(|bytes| bytes.clone().into_bytes())),
-                )?;
-                let weight = batch.get_array_memory_size();
-                Ok(Step::Ready(batch, weight))
-            });
-            // One physical leaf determines its ancestor path. A list of
-            // structs can instead have a different projection at each bind.
-            let cell = match leaves {
-                &[leaf] => cell.keyed::<RecordBatch>(
-                    self.footer.object,
-                    self.footer.len,
-                    self.footer.ordinal(self.group, leaf),
-                ),
-                _ => cell,
-            };
-            let plan = Plan::array(self.rows, dtype, cell.clone(), move |batch| {
-                pack.import(&batch)
-            });
-            return Ok((plan, vec![(vec![], Anchor::Batch(cell))]));
-        }
         let coarse = inputs.map(|inputs| {
             whole.plan(
                 inputs.into_iter().map(Buffer::Read).collect(),
                 pack.chunks.clone(),
+                &[],
             )
         });
-        Ok((pack.refine(coarse)?, vec![]))
+        let (values, flags) = pack.refine(coarse)?;
+        let sources = if share { vec![(vec![], flags)] } else { vec![] };
+        Ok((values, sources))
     }
 }
 
@@ -283,6 +231,7 @@ struct Pack {
     dtype: DType,
     anchor: usize,
     ancestors: Vec<Node>,
+    flags: usize,
     levels: FieldLevels,
     /// Whether the lists are planned as offsets and elements.
     apart: bool,
@@ -307,20 +256,59 @@ struct Window {
 }
 
 impl Window {
-    fn plan(self, inputs: Vec<Buffer<Cell<Bytes>>>, ranges: Vec<Range<u64>>) -> Plan {
-        if self.pack.apart {
-            return self.apart(inputs, ranges, &[]).0;
-        }
+    fn plan(
+        self,
+        inputs: Vec<Buffer<Cell<Bytes>>>,
+        ranges: Vec<Range<u64>>,
+        dicts: &[Option<Dictionary>],
+    ) -> Columns {
         let rows = self.rows.end - self.rows.start;
-        let dtype = self.pack.dtype.clone();
-        Plan::array(rows, dtype, inputs, move |inputs| {
+        let pack = Arc::clone(&self.pack);
+        if pack.apart {
+            let (plan, levels) = self.apart(inputs, ranges, dicts);
+            let flags = (0..pack.flags)
+                .map(|depth| streams::Column::flags(levels.clone(), depth, rows))
+                .collect();
+            return (plan, flags);
+        }
+        let whole = self.indexes.is_empty();
+        let batch = Cell::read(inputs, move |inputs| {
             let bytes = inputs.map(|input| match input {
                 Buffer::Read(bytes) => bytes.clone().into_bytes(),
                 Buffer::Shared(bytes) => Bytes::clone(&bytes),
             });
             let batch = self.decode(ranges.iter().cloned().zip(bytes))?;
-            self.pack.import(&batch)
-        })
+            let weight = batch.get_array_memory_size();
+            Ok(Step::Ready(batch, weight))
+        });
+        let batch = match pack.leaves.as_slice() {
+            &[leaf] if whole => batch.keyed::<RecordBatch>(
+                pack.footer.object,
+                pack.footer.len,
+                pack.footer.ordinal(pack.group, leaf),
+            ),
+            _ => batch,
+        };
+        let flags = (0..pack.flags)
+            .map(|depth| {
+                Plan::array(
+                    rows,
+                    DType::Bool(Nullability::NonNullable),
+                    batch.clone(),
+                    move |batch| {
+                        let array = descend(&batch, depth);
+                        Ok(
+                            BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i)))
+                                .into_array(),
+                        )
+                    },
+                )
+            })
+            .collect();
+        let plan = Plan::array(rows, pack.dtype.clone(), batch, move |batch| {
+            pack.import(&batch)
+        });
+        (plan, flags)
     }
 
     fn decode(

@@ -182,8 +182,12 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
     }
     children[3].initial_default = Some(Scalar::from(fallback));
     let table = SchemaEvolution::from_fields(vec![target], NonNullable);
-    let map = table.resolve_fields(file.dtype(), &[physical], Names::Exact)?;
-    let bound = file.project_file(table.table_dtype(), map)?;
+    let file = Arc::new(
+        Arc::into_inner(file)
+            .unwrap()
+            .with_field_ids(vec![physical])?,
+    );
+    let bound = table.bind_file(&file, Names::Exact, &[])?;
     let filter = if mode <= 1 && rng.yes() {
         let value = get_item("a", get_item("x", col("s")));
         Some(eq(value, lit(i64::from(nums[rng.draw(4)]))))

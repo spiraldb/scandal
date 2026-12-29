@@ -449,20 +449,20 @@ fn column_chunk(
         (whole, None) => whole?,
     })?;
     if ParquetBloom::leaf(&footer.schema, FieldOrdinal(field)) == Some(leaf)
-        && let Some(filter) = bloom(footer, group, leaf, chunk.rows, &chunk.output)
+        && let Some(filter) = bloom(footer, group, leaf, chunk.rows, &chunk.dtype, &chunk.output)
     {
         plan = plan.with_evidence(filter);
     }
-    if chunk.dtype == chunk.output {
-        let page_zones = index
-            .as_ref()
-            .map(|index| stats::pages(&chunk, FieldOrdinal(field), index))
-            .transpose()?
-            .flatten();
-        if let (Some(zones), Some(index)) = (page_zones, index) {
-            // Both the zones and the finer layout use these offsets.
-            plan = plan.holding(&index).with_evidence(Evidence::zones(zones));
-        }
+    let page_zones = index
+        .as_ref()
+        .map(|index| stats::pages(&chunk, FieldOrdinal(field), index))
+        .transpose()?
+        .flatten();
+    if let (Some(zones), Some(index)) = (page_zones, index) {
+        // Both the zones and the finer layout use these offsets.
+        plan = plan
+            .holding(&index)
+            .with_evidence(Evidence::zones(zones.promote(&chunk.dtype, &chunk.output)));
     }
     Ok(plan)
 }
@@ -486,6 +486,7 @@ pub(crate) fn bloom(
     leaf: usize,
     rows: u64,
     dtype: &DType,
+    output: &DType,
 ) -> Option<Evidence> {
     let column = footer.column(group, leaf).ok()?;
     let start = u64::try_from(column.bloom_filter_offset()?).ok()?;
@@ -498,7 +499,7 @@ pub(crate) fn bloom(
     }
     let span = footer.need(&(start..end)).ok()?;
     let owner = Arc::clone(footer);
-    let dtype = dtype.clone();
+    let physical = dtype.clone();
     let session = footer.session.clone();
     let parsed = Cell::read(span, move |bytes| {
         let filter = ParquetBloom::decode(bytes, owner.column(group, leaf)?)?;
@@ -507,13 +508,14 @@ pub(crate) fn bloom(
     .keyed_range::<ParquetBloom>(span, footer.ordinal(group, leaf));
     let cell = Cell::read(parsed, move |filter| {
         let table = ZoneTable::try_new(
-            dtype.clone(),
+            physical.clone(),
             [rows].into(),
             ZoneColumns::default(),
             &mut session.create_execution_ctx(),
         )?;
         Ok(Step::Ready(table.with_membership(Bloom(filter)), 0))
     });
+    let cell = cell.promote(dtype, output);
     Some(Evidence::Membership(Arc::new(move |path| {
         path.is_empty().then(|| cell.clone())
     })))

@@ -186,10 +186,9 @@ fn mapped_paths_share_evidence_and_skip_unselected_siblings() -> VortexResult<()
             }))),
     );
     let same = SchemaEvolution::new(file.dtype().clone())?;
-    let map = same.resolve_fields(file.dtype(), &[], Names::Exact)?;
     assert!(Arc::ptr_eq(
         &file,
-        &file.project_file(same.table_dtype(), map)?
+        &same.bind_file(&file, Names::Exact, &[])?
     ));
 
     let dtype = DType::struct_(
@@ -203,8 +202,7 @@ fn mapped_paths_share_evidence_and_skip_unselected_siblings() -> VortexResult<()
     field.children[0].physical_name = Some("y".into());
     field.children[1].physical_name = Some("x".into());
     let table = SchemaEvolution::from_fields(vec![field], Nullability::NonNullable);
-    let map = table.resolve_fields(file.dtype(), &[], Names::Exact)?;
-    let plan = file.project_file(table.table_dtype(), map)?;
+    let plan = table.bind_file(&file, Names::Exact, &[])?;
     let emit = Path::project(
         plan.dtype(),
         vec![Path::from(&[FieldOrdinal(0), FieldOrdinal(0)][..])],
