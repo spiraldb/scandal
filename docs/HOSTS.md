@@ -277,7 +277,7 @@ the first data column still reads its values.
 | `pl.scan_external_reader` | Public, with unstable file readers. Both engines pass a projection, optional row index and signed pre-slice, filters, and pipeline count. The Top-N filter serializes as a display expression with one column and a `dynamic_pred` ID; Python cannot read the bound or evaluate the marker. |
 | `LazyFrameResolver.lazy()` | Public, unstable. Both engines resolve a schema, projection, limit, filters, filter-only columns, and version to another `LazyFrame` before execution. Empty projection requests height; no parent or runtime filters are exposed. |
 | `lazyframe_resolver.v1` and `file_reader.v1` | Private Python constructor, versioned C contracts. Both engines pull Arrow streams on blocking threads. Polars 2.2.0 sends no source-count hint and discards `row_estimate`. Join ordering runs before resolver expansion. |
-| `PythonDatasetProvider` | Internal Rust dataset expansion at planning time, shared by local plans. Takes schema, projection, limit, filter columns, PyArrow predicate, and version. No public Python registration. |
+| `PyLazyFrame.new_from_dataset_object` | Private. Polars calls `to_dataset_scan` before join ordering and can use statistics from `new_from_external_reader_builder`. All readers of a physical scan share a fresh `multi_scan_context` per execution. |
 | `LazyFrame.set_sorted` | Public assertion on both engines. ScanDAL sets it when the whole bound input proves a compatible leading order with known null placement or proof of no nulls. The IO plugin has no cardinality, statistics, or per-column order callback. |
 | `LazyFrame.collect(engine=...)` | Public engine selection, unstable engine API (also selectable via `pl.Config(engine_affinity=...)`). The private `post_opt_callback` receives an optimized `NodeTraverser`; its `set_udf` returns a `DataFrame` and runs on the in-memory executor even when streaming is requested. |
 
@@ -287,6 +287,15 @@ A first visit can also hold the GIL while a resolver worker needs it to
 load the reader plugin. The v1 filter document omits arithmetic, struct
 fields, NaN tests, temporal functions and regex searches. A Python
 `LazyFrameResolver` receives the full expression through `FilterExpr.expr`.
+
+For a Python dataset, Polars treats `ScanOptions.row_count` as exact and can
+answer a count without opening the reader. It can use the `len` column in `table_statistics`
+for an estimate, but even loose min/max must cover every file because Polars
+uses them to skip reads. A listing's endpoint samples cannot prove those bounds.
+Polars preserves join order when coalescing differently named keys. Only
+its Parquet reader advertises batch skipping for runtime join filters.
+The post-optimization callback exposes the Python reader builder. Calling
+`PyLazyFrame.visit()` directly can hang while dataset expansion needs the GIL.
 
 #### Join planning and synchronous pushdowns
 
