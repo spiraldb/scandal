@@ -115,28 +115,54 @@ pub(super) fn field(
     }
     let mut ids = Vec::new();
     leaves(field, &mut ids);
-    let mut by_file = BTreeMap::new();
-    for (leaf, (id, path)) in ids.iter().enumerate() {
-        if let Some(&(file, column)) = owners.get(id) {
-            let (layout, paths) = by_file
-                .entry(file)
+    // A row path ends at the first list or scalar. Leaves below a list
+    // must agree on offsets, so bind their pages together. Group paths
+    // with identical inputs to keep unrelated footers out of a projection.
+    let mut groups = BTreeMap::new();
+    let mut start = 0;
+    for group in ids.chunk_by(|a, b| a.1 == b.1) {
+        let mut inputs = group
+            .iter()
+            .filter_map(|(id, _)| owners.get(id).map(|o| o.0))
+            .collect::<Vec<_>>();
+        inputs.sort_unstable();
+        inputs.dedup();
+        if !inputs.is_empty() {
+            let (layout, paths) = groups
+                .entry(inputs.clone())
                 .or_insert_with(|| (vec![None; ids.len()], Vec::new()));
-            layout[leaf] = Some(column);
-            if paths.last() != Some(path) {
-                paths.push(path.clone());
+            paths.push(group[0].1.clone());
+            for (i, (id, _)) in group.iter().enumerate() {
+                if let Some(&(file, column)) = owners.get(id) {
+                    layout[start + i] = Some((
+                        inputs
+                            .binary_search(&file)
+                            .map_err(|_| vortex_err!("missing Lance source"))?,
+                        column,
+                    ));
+                }
             }
         }
+        start += group.len();
     }
-    let sources = by_file
+    let sources = groups
         .into_iter()
-        .map(|(file, (layout, paths))| {
+        .map(|(inputs, (layout, paths))| {
             let target = dtype.clone();
-            let plan = Cell::read(files[file].clone(), move |file| {
+            let files = inputs
+                .into_iter()
+                .map(|i| files[i].clone())
+                .collect::<Vec<_>>();
+            let plan = Cell::read(files, move |files| {
+                let files = files.map(|p| Arc::clone(p.as_ref())).collect::<Vec<_>>();
                 vortex_ensure!(
-                    file.rows() == rows,
+                    files.iter().all(|file| file.rows() == rows),
                     "Lance fragment and file row counts differ"
                 );
-                Ok(Step::Ready(file.physical_field(&layout, &target)?, 0))
+                Ok(Step::Ready(
+                    Plan::physical_field(&files, &layout, &target)?,
+                    0,
+                ))
             });
             Source { plan, paths }
         })

@@ -113,13 +113,12 @@ fn nullable_parent_without_pages_still_has_validity() -> VortexResult<()> {
     let plan = Binding {
         rows: 0,
         session: &data.session,
-        columns: &[Some(0)],
-        leaf: &|_, _| {
-            Ok(Leaf {
+        leaf: &mut |_| {
+            Ok(Some(Leaf {
                 pages: data.clone(),
                 sizes: vec![],
                 metadata: column.clone(),
-            })
+            }))
         },
     }
     .bind(&dtype)?;

@@ -18,6 +18,7 @@ pub(crate) fn arrow_field(field: &arrow58::datatypes::Field) -> VortexResult<Fie
         unsafe { std::mem::transmute::<arrow58::ffi::FFI_ArrowSchema, FFI_ArrowSchema>(schema) };
     Field::try_from(&field).map_err(external)
 }
+
 /// The logical schema in this workspace's Arrow release.
 pub fn arrow_schema(schema: &lance_core::datatypes::Schema) -> VortexResult<Schema> {
     schema.validate().map_err(external)?;

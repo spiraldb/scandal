@@ -260,7 +260,7 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
         let fields = Children::typed(move |field, target| file.field(field, target).map(Arc::new));
         let mut plan = Plan::group(rows, dtype, fields)?.with_physical_columns(columns)?;
         if let Some(nested) = nested {
-            plan = plan.with_physical_fields(move |indexes, ty| nested.nested(indexes, ty));
+            plan = plan.with_physical_fields(nested, File::nested);
         }
         Ok(Arc::new(plan.holding_bytes(object, start, tail)))
     })
@@ -292,9 +292,9 @@ impl File {
                 .leaves
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (top, _))| (*top == field).then_some(Some(i)))
+                .filter_map(|(i, (top, _))| (*top == field).then_some(Some((self, i))))
                 .collect::<Vec<_>>();
-            return self.nested(&columns, &dtype);
+            return Self::nested(&columns, &dtype);
         }
         let column = *self
             .columns
@@ -318,38 +318,47 @@ impl File {
         Ok(Plan::unopened(self.rows, dtype, refine))
     }
 
-    fn nested(
-        self: &Arc<Self>,
-        columns: &[Option<usize>],
-        dtype: &DType,
-    ) -> VortexResult<Plan<false>> {
-        Binding {
-            session: &self.session,
-            rows: self.rows,
-            columns,
-            leaf: &|column, ty| {
-                let (root, field) = self
+    fn nested(columns: &[Option<(&Arc<Self>, usize)>], dtype: &DType) -> VortexResult<Plan<false>> {
+        let (first, _) = columns
+            .iter()
+            .flatten()
+            .next()
+            .ok_or_else(|| vortex_err!("no Lance leaves"))?;
+        let mut columns = columns.iter();
+        let plan = Binding {
+            session: &first.session,
+            rows: first.rows,
+            leaf: &mut |ty| {
+                let Some((file, column)) = *columns
+                    .next()
+                    .ok_or_else(|| vortex_err!("missing physical Lance index"))?
+                else {
+                    return Ok(None);
+                };
+                let (root, field) = file
                     .leaves
                     .get(column)
                     .ok_or_else(|| vortex_err!("missing Lance leaf {column}"))?;
-                let stored = self.session.arrow().from_arrow_field(field)?;
+                let stored = file.session.arrow().from_arrow_field(field)?;
                 vortex_ensure!(
                     stored.eq_ignore_nullability(ty),
                     "Lance leaf {column} has type {stored}, expected {ty}"
                 );
-                Ok(Leaf {
+                Ok(Some(Leaf {
                     pages: Pages {
-                        object: self.object,
+                        object: file.object,
                         field: field.clone().with_nullable(ty.is_nullable()),
                         dtype: ty.clone(),
-                        session: self.session.clone(),
+                        session: file.session.clone(),
                     },
-                    metadata: self.metadata_cell(*root, column)?,
+                    metadata: file.metadata_cell(*root, column)?,
                     sizes: Vec::new(),
-                })
+                }))
             },
         }
-        .bind(dtype)
+        .bind(dtype)?;
+        vortex_ensure!(columns.len() == 0, "extra physical Lance columns");
+        Ok(plan)
     }
 
     fn metadata_cell(

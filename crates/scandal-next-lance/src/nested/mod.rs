@@ -55,14 +55,12 @@ fn absent(dtype: &DType, rows: u64) -> VortexResult<Plan> {
 pub(crate) struct Binding<'a> {
     pub session: &'a VortexSession,
     pub rows: u64,
-    pub columns: &'a [Option<usize>],
-    pub leaf: &'a dyn Fn(usize, &DType) -> VortexResult<Leaf>,
+    pub leaf: &'a mut dyn FnMut(&DType) -> VortexResult<Option<Leaf>>,
 }
 
 impl Binding<'_> {
     pub fn bind(&mut self, dtype: &DType) -> VortexResult<Plan> {
         let (plan, _) = self.field(dtype, 0)?;
-        vortex_ensure!(self.columns.is_empty(), "extra physical Lance columns");
         plan.ok_or_else(|| vortex_err!("no Lance columns for {dtype}"))
     }
 
@@ -149,13 +147,7 @@ impl Binding<'_> {
             }
             DType::Map(map, _) => children.push(self.node(&map.entries_dtype(), sizes, leaves)?),
             _ => {
-                let (column, rest) = self
-                    .columns
-                    .split_first()
-                    .ok_or_else(|| vortex_err!("missing physical Lance index"))?;
-                self.columns = rest;
-                if let Some(column) = column {
-                    let mut leaf = (self.leaf)(*column, dtype)?;
+                if let Some(mut leaf) = (self.leaf)(dtype)? {
                     leaf.sizes.clone_from(sizes);
                     leaves.push(leaf);
                 }
