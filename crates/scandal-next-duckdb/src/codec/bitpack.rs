@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_error::{VortexExpect, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal_next::kernel::RowSet;
 
@@ -91,9 +91,9 @@ macro_rules! packed_word {
                 let extract = |bytes: &[u8], bit: usize| {
                     let pos = bit >> 3;
                     let shift = bit & 7;
-                    let mut lane = [0; LOAD];
-                    lane.copy_from_slice(&bytes[pos..pos+LOAD]);
-                    let word = <$window>::from_le_bytes(lane);
+                    let lane = bytes[pos..].first_chunk::<LOAD>()
+                        .vortex_expect("full window in the input or padded suffix");
+                    let word = <$window>::from_le_bytes(*lane);
                     #[allow(clippy::cast_possible_truncation)]
                     let value = (word >> shift) as Self;
                     // HugeInt has no wider native load. At most seven high
