@@ -98,10 +98,9 @@ fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             "items",
-            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
-                rows.clone()
-                    .map(|i| (i % 5 != 0).then_some([Some(i64::from(i)), None, Some(2)])),
-            )),
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows.map(
+                |i| (i % 5 != 0).then_some([Some(i64::from(i)), None, Some(2)]),
+            ))),
         ),
     ])?;
     for compression in [
@@ -190,7 +189,7 @@ fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         assert_eq!(n, input.num_rows());
-        assert!(count >= input.num_columns() + 1);
+        assert!(count > input.num_columns());
     }
     Ok(())
 }
