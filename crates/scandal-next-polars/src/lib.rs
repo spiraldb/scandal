@@ -8,6 +8,7 @@ use arrow_schema::{Field, Schema};
 use scandal_next::fields::Path;
 use scandal_next::files::Reader;
 use scandal_next::format::Formats;
+use scandal_next::kernel::arrow::ScanArrowExt;
 use scandal_next::plan::FieldOrdinal;
 use scandal_next::scan::{Config, Memory, Progress, Query, Scan, Sources, Stats, Wanted};
 use scandal_next::values::Store;
@@ -15,7 +16,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use vortex_array::ExecutionCtx;
-use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
+use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -158,11 +159,7 @@ impl Table {
                             Progress::Done => return Ok(()),
                             Progress::Output(batch) => {
                                 worker.handoff(None);
-                                let frame = batch.array.execute_arrow_with_options(
-                                    Some(&export),
-                                    &opts,
-                                    &mut ctx,
-                                )?;
+                                let frame = batch.array.export_struct(&export, &opts, &mut ctx)?;
                                 if frame.null_count() != 0 {
                                     return Err(vortex_err!("null struct rows in scan output"));
                                 }
