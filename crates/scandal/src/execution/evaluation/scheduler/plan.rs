@@ -261,7 +261,7 @@ impl Program {
             let mut warm = vec![];
             for (i, kind, cell) in cells {
                 ordinal += 1;
-                if let Some(value) = at.scope.available(&cell) {
+                if let Ok(value) = at.scope.available(&cell) {
                     if let Ok(table) = value.downcast() {
                         warm.push((i, table, kind));
                     }

@@ -52,9 +52,9 @@ impl Window {
                     raw_pages.push((offset, raw, count));
                 } else {
                     let meta = pack.footer.metadata.row_group(pack.group).column(leaf);
-                    let owner = meta.clone();
+                    let compression = meta.compression();
                     let page = Cell::read(Vec::<scandal::plan::Span>::new(), move |_| {
-                        let page = Dictionary::page(&raw, offset, &owner)?;
+                        let page = head.decode(&raw, offset, compression)?;
                         let weight = page.buffer().len();
                         Ok(Step::Ready(page, weight))
                     });

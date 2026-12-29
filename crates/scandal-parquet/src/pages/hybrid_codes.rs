@@ -3,7 +3,7 @@
 
 use std::mem::MaybeUninit;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
@@ -30,6 +30,17 @@ pub enum PageValidity {
 }
 
 impl PageValidity {
+    fn from_bits(valid: BitBuffer, present_count: usize) -> Self {
+        if valid.len() == present_count {
+            Self::AllValid(present_count)
+        } else {
+            Self::Nullable {
+                valid,
+                present_count,
+            }
+        }
+    }
+
     /// Total logical rows in this page (null + non-null).
     #[inline]
     #[must_use]
@@ -63,84 +74,43 @@ impl PageValidity {
 pub struct DefLevelSplitter;
 
 impl DefLevelSplitter {
-    /// Splits `page` (`max_rep_level == 0`, `max_def_level <= 1`) into its raw value byte slice and
-    /// [`PageValidity`], applying the $O(1)$ single-present-run fast path before touching RLE.
-    pub fn split_flat_page(page: &Page, max_def_level: i16) -> VortexResult<(Bytes, PageValidity)> {
+    /// Consume the level prefix in place. Only an explicit bitmap needs
+    /// to share ownership of the page with the remaining values.
+    pub fn split_flat_page(page: Page, max_def_level: i16) -> VortexResult<(Bytes, PageValidity)> {
         vortex_ensure!(
             (0..=1).contains(&max_def_level),
             "Flat Parquet page decoder requires max_def_level in 0..=1, got {max_def_level}"
         );
-        match page {
+        let count = usize::try_from(page.num_values())?;
+        let (mut buf, end, expected) = match page {
+            Page::DictionaryPage { buf, .. } => return Ok((buf, PageValidity::NonNullable(count))),
             Page::DataPage {
-                buf,
-                num_values,
+                mut buf,
                 def_level_encoding,
                 ..
             } => {
-                let count = usize::try_from(*num_values)
-                    .map_err(|e| vortex_err!("DataPage num_values overflow: {e}"))?;
                 if max_def_level == 0 {
-                    return Ok((buf.clone(), PageValidity::NonNullable(count)));
+                    return Ok((buf, PageValidity::NonNullable(count)));
                 }
-                if let Some(values) = Self::try_single_present_run(page) {
-                    return Ok((values, PageValidity::AllValid(count)));
-                }
-                match *def_level_encoding {
+                match def_level_encoding {
                     Encoding::RLE => {
-                        let Some(len_bytes) = buf.first_chunk::<4>() else {
-                            vortex_bail!("Truncated Parquet v1 RLE definition-level length");
-                        };
-                        let level_len = usize::try_from(u32::from_le_bytes(*len_bytes))
-                            .map_err(|e| vortex_err!("RLE def-level length overflow: {e}"))?;
-                        let end = 4usize
-                            .checked_add(level_len)
-                            .ok_or_else(|| vortex_err!("RLE def-level end overflow"))?;
-                        vortex_ensure!(
-                            end <= buf.len(),
-                            "Parquet v1 RLE definition levels ({end}) exceed page buffer ({})",
-                            buf.len()
-                        );
-                        let (valid, present_count) =
-                            HybridRleDecoder::decode_bool_levels_bytes(buf, 4, end, count)?;
-                        if present_count == count {
-                            Ok((buf.slice(end..), PageValidity::AllValid(count)))
-                        } else {
-                            Ok((
-                                buf.slice(end..),
-                                PageValidity::Nullable {
-                                    valid,
-                                    present_count,
-                                },
-                            ))
-                        }
+                        let len = buf.try_get_u32_le().map_err(|_| {
+                            vortex_err!("Truncated Parquet v1 RLE definition-level length")
+                        })?;
+                        (buf, usize::try_from(len)?, None)
                     }
                     #[allow(deprecated)]
                     Encoding::BIT_PACKED => {
-                        let level_bytes = count.div_ceil(8);
-                        vortex_ensure!(
-                            level_bytes <= buf.len(),
-                            "Legacy BIT_PACKED definition levels ({level_bytes}) exceed page ({})",
-                            buf.len()
-                        );
-                        // The deprecated encoding stores the first level in
-                        // the high bit. Hybrid literal groups use the low bit.
-                        let bytes = buf[..level_bytes]
-                            .iter()
-                            .map(|b| b.reverse_bits())
-                            .collect::<Vec<_>>();
+                        // Legacy levels start in the high bit of each byte.
+                        let len = count.div_ceil(8);
+                        let levels = buf
+                            .get(..len)
+                            .ok_or_else(|| vortex_err!("Truncated BIT_PACKED definition levels"))?;
+                        let bytes = levels.iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
                         let valid = BitBuffer::new(ByteBuffer::from(bytes), count);
-                        let present_count = valid.count_range(0, count);
-                        if present_count == count {
-                            Ok((buf.slice(level_bytes..), PageValidity::AllValid(count)))
-                        } else {
-                            Ok((
-                                buf.slice(level_bytes..),
-                                PageValidity::Nullable {
-                                    valid,
-                                    present_count,
-                                },
-                            ))
-                        }
+                        let present = valid.count_range(0, count);
+                        buf.advance(len);
+                        return Ok((buf, PageValidity::from_bits(valid, present)));
                     }
                     other => vortex_bail!("Unsupported v1 definition-level encoding {other:?}"),
                 }
@@ -155,110 +125,35 @@ impl DefLevelSplitter {
                 ..
             } => {
                 vortex_ensure!(
-                    *rep_levels_byte_len == 0,
+                    rep_levels_byte_len == 0,
                     "Nested DataPageV2 (rep_levels_byte_len={rep_levels_byte_len}) reached flat decoder"
-                );
-                let count = usize::try_from(*num_values)
-                    .map_err(|e| vortex_err!("DataPageV2 num_values overflow: {e}"))?;
-                if max_def_level == 0 {
-                    vortex_ensure!(
-                        num_rows == num_values && *num_nulls == 0 && *def_levels_byte_len == 0,
-                        "Invalid required DataPageV2 counts"
-                    );
-                    return Ok((buf.clone(), PageValidity::NonNullable(count)));
-                }
-                let def_end = usize::try_from(*def_levels_byte_len)
-                    .map_err(|e| vortex_err!("DataPageV2 def_levels_byte_len overflow: {e}"))?;
-                vortex_ensure!(
-                    def_end <= buf.len(),
-                    "DataPageV2 def_levels_byte_len ({def_end}) exceeds page ({})",
-                    buf.len()
                 );
                 vortex_ensure!(
                     num_rows == num_values && num_nulls <= num_values,
-                    "Invalid optional DataPageV2 counts"
+                    "Invalid DataPageV2 counts"
                 );
-                if let Some(payload) = Self::try_single_present_run(page) {
-                    return Ok((payload, PageValidity::AllValid(count)));
+                if max_def_level == 0 {
+                    vortex_ensure!(
+                        num_nulls == 0 && def_levels_byte_len == 0,
+                        "Invalid required DataPageV2 counts"
+                    );
+                    return Ok((buf, PageValidity::NonNullable(count)));
                 }
-                let (valid, present_count) =
-                    HybridRleDecoder::decode_bool_levels_bytes(buf, 0, def_end, count)?;
-                vortex_ensure!(
-                    present_count == usize::try_from(num_values - num_nulls)?,
-                    "DataPageV2 null count disagrees with definition levels"
-                );
-                if present_count == count {
-                    return Ok((buf.slice(def_end..), PageValidity::AllValid(count)));
-                }
-                Ok((
-                    buf.slice(def_end..),
-                    PageValidity::Nullable {
-                        valid,
-                        present_count,
-                    },
-                ))
+                (
+                    buf,
+                    usize::try_from(def_levels_byte_len)?,
+                    Some(usize::try_from(num_values - num_nulls)?),
+                )
             }
-            Page::DictionaryPage {
-                buf, num_values, ..
-            } => {
-                let count = usize::try_from(*num_values)
-                    .map_err(|e| vortex_err!("DictionaryPage num_values overflow: {e}"))?;
-                Ok((buf.clone(), PageValidity::NonNullable(count)))
-            }
-        }
-    }
-
-    /// $O(1)$ fast-path recognizing a single canonical RLE definition-level run marking all rows present.
-    #[must_use]
-    pub fn try_single_present_run(page: &Page) -> Option<Bytes> {
-        let (buf, count, start, end) = match page {
-            Page::DataPage {
-                buf,
-                num_values,
-                def_level_encoding: Encoding::RLE,
-                ..
-            } => {
-                let length = u32::from_le_bytes(*buf.first_chunk::<4>()?);
-                let end = 4usize.checked_add(usize::try_from(length).ok()?)?;
-                (buf, *num_values, 4, end)
-            }
-            Page::DataPageV2 {
-                buf,
-                num_values,
-                def_levels_byte_len,
-                rep_levels_byte_len: 0,
-                num_rows,
-                num_nulls: 0,
-                ..
-            } if num_rows == num_values => (
-                buf,
-                *num_values,
-                0,
-                usize::try_from(*def_levels_byte_len).ok()?,
-            ),
-            _ => return None,
         };
-        if count == 0 {
-            return None;
-        }
-        let mut levels = buf.get(start..end)?;
-        let mut header = u64::from(count) << 1;
-        loop {
-            let mut expected = u8::try_from(header & 0x7f).ok()?;
-            header >>= 7;
-            if header != 0 {
-                expected |= 0x80;
-            }
-            let (&byte, rest) = levels.split_first()?;
-            if byte != expected {
-                return None;
-            }
-            levels = rest;
-            if header == 0 {
-                break;
-            }
-        }
-        (levels == [1]).then(|| buf.slice(end..))
+        vortex_ensure!(end <= buf.len(), "Definition levels exceed page buffer");
+        let validity = HybridRleDecoder::decode_bool_levels(&buf, end, count)?;
+        vortex_ensure!(
+            expected.is_none_or(|n| n == validity.present_count()),
+            "DataPageV2 null count disagrees with definition levels"
+        );
+        buf.advance(end);
+        Ok((buf, validity))
     }
 }
 
@@ -271,7 +166,6 @@ impl IndexStream for HybridRleDecoder {
         let (&width, input) = page
             .split_first()
             .ok_or_else(|| vortex_err!("Missing dictionary bit width"))?;
-        vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
         if width == 0 {
             return sink.repeat(0, count);
         }
@@ -522,93 +416,48 @@ impl HybridRleDecoder {
         Ok(())
     }
 
-    /// Decodes `count` 1-bit Hybrid RLE definition levels from a `Bytes` slice (`start..end`),
-    /// returning a zero-copy `BitBuffer` slice when a single bit-packed run covers all `count` rows.
-    pub fn decode_bool_levels_bytes(
+    /// Definition levels are one-bit hybrid runs. A single packed run
+    /// can share its bitmap with the page, including a partial last byte.
+    pub(super) fn decode_bool_levels(
         buf: &Bytes,
-        start: usize,
         end: usize,
         count: usize,
-    ) -> VortexResult<(BitBuffer, usize)> {
+    ) -> VortexResult<PageValidity> {
         if count == 0 {
-            return Ok((BitBuffer::empty(), 0));
+            return Ok(PageValidity::AllValid(0));
         }
-        let mut input = &buf[start..end];
-        let initial_len = input.len();
-        let header = Self::read_uleb_u32(&mut input)
-            .ok_or_else(|| vortex_err!("Truncated 1-bit Hybrid RLE header"))?;
-        let run =
-            usize::try_from(header >> 1).map_err(|_| vortex_err!("Hybrid RLE run overflow"))?;
-        vortex_ensure!(run > 0, "Zero-length 1-bit Hybrid RLE run");
-
-        if (header & 1) == 1 {
-            let vals_in_run = run
-                .checked_mul(8)
-                .ok_or_else(|| vortex_err!("1-bit bitpack count overflow"))?;
-            if vals_in_run >= count {
-                let min_bytes = count.div_ceil(8);
-                vortex_ensure!(
-                    input.len() >= min_bytes,
-                    "Truncated 1-bit bitpack run: need {min_bytes} bytes, have {}",
-                    input.len()
-                );
-                let hdr_len = initial_len - input.len();
-                let present = count_packed_ones(&input[..min_bytes], count);
-                let slice = buf.slice(start + hdr_len..start + hdr_len + min_bytes);
-                return Ok((BitBuffer::new(ByteBuffer::from(slice), count), present));
+        let mut input = &buf[..end];
+        let mut run = Self::read_run(&mut input, 1, count)?;
+        match run {
+            (Run::Repeated(1), n) if n == count => return Ok(PageValidity::AllValid(count)),
+            (Run::Packed(bytes), n) if n == count => {
+                let present = count_packed_ones(bytes, count);
+                let valid = BitBuffer::new(ByteBuffer::from(buf.slice_ref(bytes)), count);
+                return Ok(PageValidity::from_bits(valid, present));
             }
+            _ => {}
         }
-        Self::decode_bool_levels(&buf[start..end], count)
-    }
 
-    /// Decodes `count` 1-bit Hybrid RLE definition levels into `(valid, present_count)` with zero
-    /// intermediate per-run allocations.
-    pub fn decode_bool_levels(mut input: &[u8], count: usize) -> VortexResult<(BitBuffer, usize)> {
         let mut writer = RawBitWriter::with_capacity(count);
-        let mut present = 0usize;
-
-        while writer.bit_len < count {
-            let header = Self::read_uleb_u32(&mut input)
-                .ok_or_else(|| vortex_err!("Truncated 1-bit Hybrid RLE header"))?;
-            let run =
-                usize::try_from(header >> 1).map_err(|_| vortex_err!("Hybrid RLE run overflow"))?;
-            vortex_ensure!(run > 0, "Zero-length 1-bit Hybrid RLE run");
-
-            let rem = count - writer.bit_len;
-            if (header & 1) == 0 {
-                // RLE run: 1 byte (`0` or `1`).
-                let (&val_byte, rest) = input
-                    .split_first()
-                    .ok_or_else(|| vortex_err!("Truncated 1-bit RLE value byte"))?;
-                vortex_ensure!(val_byte <= 1, "Invalid 1-bit RLE level value {val_byte}");
-                input = rest;
-                let is_one = val_byte == 1;
-                let n = run.min(rem);
-                writer.append_n(is_one, n);
-                if is_one {
-                    present += n;
+        let mut present = 0;
+        loop {
+            match run {
+                (Run::Repeated(value), n) => {
+                    writer.append_n(value != 0, n);
+                    if value != 0 {
+                        present += n;
+                    }
                 }
-            } else {
-                // Bit-packed run: `run` groups of 8 bits (`run` bytes; last group may be truncated if `rem < run * 8`).
-                let vals_in_run = run
-                    .checked_mul(8)
-                    .ok_or_else(|| vortex_err!("1-bit bitpack count overflow"))?;
-                let take = vals_in_run.min(rem);
-                let min_bytes = take.div_ceil(8);
-                vortex_ensure!(
-                    input.len() >= min_bytes,
-                    "Truncated 1-bit bitpack run: need {min_bytes} bytes, have {}",
-                    input.len()
-                );
-                let consume = run.min(input.len());
-                let packed = &input[..min_bytes];
-                input = &input[consume..];
-
-                present += count_packed_ones(packed, take);
-                writer.append_packed(packed, take);
+                (Run::Packed(bytes), n) => {
+                    writer.append_packed(bytes, n);
+                    present += count_packed_ones(bytes, n);
+                }
             }
+            if writer.bit_len == count {
+                return Ok(PageValidity::from_bits(writer.finish(), present));
+            }
+            run = Self::read_run(&mut input, 1, count - writer.bit_len)?;
         }
-        Ok((writer.finish(), present))
     }
 
     fn decode_u32_into(

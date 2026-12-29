@@ -186,7 +186,7 @@ impl Program {
         let mut ctx = self.ctx.clone();
         let table = plan
             .zone_cells(&[], false)
-            .find_map(|(_, c)| at.scope.available(&c)?.downcast::<ZoneTable>().ok())?;
+            .find_map(|(_, c)| at.scope.available(&c).ok()?.downcast::<ZoneTable>().ok())?;
         if !table.covers(plan.rows()) || !table.dtype().eq_ignore_nullability(plan.dtype()) {
             return None;
         }
@@ -599,7 +599,7 @@ impl Program {
                     .filter(|(_, j, _, _)| **j == i)
                 {
                     let mut spans = vec![];
-                    let resident = at.scope.available(cell);
+                    let resident = at.scope.available(cell).ok();
                     if resident.is_none() {
                         needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
                     }
