@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render and validate the static Scandal benchmark pages from benchmarks/results.json."""
+"""Render and validate the static ScanDAL benchmark pages from benchmarks/results.json."""
 
 from __future__ import annotations
 

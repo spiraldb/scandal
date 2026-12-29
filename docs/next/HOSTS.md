@@ -1,13 +1,13 @@
 # Host integration guide
 
-A host bridges Scandal’s sans-I/O scan engine to a query engine, async runtime, or thread pool.
+A host bridges ScanDAL’s sans-I/O scan engine to a query engine, async runtime, or thread pool.
 
-Scandal owns every scan decision — predicate ordering, pruning, refinement, read-ahead, range coalescing, concurrency sizing, and decode scheduling — the same way across every host and format. A host owns resources and query semantics:
+ScanDAL owns every scan decision — predicate ordering, pruning, refinement, read-ahead, range coalescing, concurrency sizing, and decode scheduling — the same way across every host and format. A host owns resources and query semantics:
 
 - **Execution:** worker threads or async tasks that call `Worker::step(now)`.
 - **Storage:** performing the byte-range reads returned by `Scan::next_read(now)` (and `Load::next_read` / `Gather::next_read`) and returning bytes or errors.
 - **Time and memory:** a monotonic nanosecond clock (`fn() -> u64`) and an optional shared `Memory` bank + `values::Store`.
-- **Expressions and pushdowns:** lowering host filters, projections, aggregates, Top-N, `LIMIT`, `UNNEST`, dynamic join filters, and position joins into Scandal without pricing them in the adapter.
+- **Expressions and pushdowns:** lowering host filters, projections, aggregates, Top-N, `LIMIT`, `UNNEST`, dynamic join filters, and position joins into ScanDAL without pricing them in the adapter.
 
 ## Minimal pull-read host
 
@@ -92,7 +92,7 @@ sequenceDiagram
 2. **Configure `Scan` (`Config`):**
    - `workers`: maximum number of live `Worker` handles (`scan.worker()`). Each handle occupies one seat.
    - `batch_rows`: target output batch size.
-   - `reads`: upper bound on concurrent reads the host can support; Scandal chooses how many to keep in flight via `Scan::more_reads()` based on live `Link` measurements and queued work.
+   - `reads`: upper bound on concurrent reads the host can support; ScanDAL chooses how many to keep in flight via `Scan::more_reads()` based on live `Link` measurements and queued work.
    - `objects`: `Sources` mapping local object numbers to names and revisions (`Object { name, revision }`).
    - `clock`: monotonic nanosecond clock (`fn() -> u64`) used to time reads and CPU turns.
    - `link`: initial `LinkEstimate` (`LOCAL_DISK` or `OBJECT_STORE`), replaced once completions arrive.
@@ -102,21 +102,21 @@ sequenceDiagram
 3. **Step workers with latched wakes:** Latch the worker’s wake handle *before* calling `worker.step(now)`. Handle `Progress::Output(batch)`, `Progress::Continue`, `Progress::Idle` (park until the latched wake fires), and `Progress::Done`.
 4. **Pull reads as late as possible:** Call `Scan::next_read(now)` only when a reader slot is actually ready to start I/O. Use `ReaderQueue::fill` and `Scan::more_reads()` to bound how many reader tasks are spawned. Only a `None` return from `next_read` arms the `reader` wake; recheck after steps and read completions.
 5. **Complete or drop `Read` tokens:** Call `read.complete_timed(sent, now, result)` (or `read.complete(now, result)`) once per token so `Link` observes both latency and transfer bandwidth. Dropping an uncompleted `Read` returns still-needed spans to the queue and releases its memory charge.
-6. **Cancellation and panics:** Dropping `Scan` cancels unfinished work; late `Read` completions are safe and accounted as abandoned bytes. If a host callback unwinds while inside the scan, Scandal closes the live scan before resuming unwinding.
+6. **Cancellation and panics:** Dropping `Scan` cancels unfinished work; late `Read` completions are safe and accounted as abandoned bytes. If a host callback unwinds while inside the scan, ScanDAL closes the live scan before resuming unwinding.
 
 ## Memory, caching, and random access
 
-- **Shared soft memory (`Memory`):** Key one `Arc<Memory>` per host pool (`Memory::shared(pool_id, limit)`). Each active scan client can overdraw for its earliest unfinished delivery and its dependencies so concurrent scans do not deadlock. Decoded arrays keep their charge through handoff; host buffers that outlive handoff are outside Scandal’s accounting, so limits are soft.
+- **Shared soft memory (`Memory`):** Key one `Arc<Memory>` per host pool (`Memory::shared(pool_id, limit)`). Each active scan client can overdraw for its earliest unfinished delivery and its dependencies so concurrent scans do not deadlock. Decoded arrays keep their charge through handoff; host buffers that outlive handoff are outside ScanDAL’s accounting, so limits are soft.
 - **Cross-scan metadata store (`values::Store`):** Share one `Store` across scans to reuse parsed footers, page indexes, dictionaries, and delete pages across executions on the same `(name, revision)`. Shards rank entries by remake time saved per byte with frequency and aging.
 - **Random-access lookups (`Gather`):** For late materialization by physical position, index lookups, or shuffled training epochs, open `scandal_next::gather::Gather` (feature `gather`) on the same `Plan`, `Memory` bank, and `Store`. Callers announce batches of physical row positions in order; `Gather` uses the same pull-read loop, shares block decodes across overlapping batches, preserves repeats, and reports missing input ordinals (gaps or deleted positions).
 
 ## Pushing down host operators
 
-A host adapter should not price pushdowns or choose scan strategies. Where a query engine’s optimizer does not push an operator into a table scan by default, add a host optimizer rule that recognizes the shape and hands it to Scandal whole:
+A host adapter should not price pushdowns or choose scan strategies. Where a query engine’s optimizer does not push an operator into a table scan by default, add a host optimizer rule that recognizes the shape and hands it to ScanDAL whole:
 
-- **Filters (`Query::filter`) and dynamic advice (`Wanted::Candidates`):** Exact filters belong to Scandal alone; fallible subexpressions are evaluated behind guards. Monotone runtime bounds (such as hash-join build min/max or `IN` sets) attach as `Advice` so the host keeps responsibility for final rejection.
-- **Projections, aggregates, and `UNNEST` (`Query::emit`):** Hand computed projections, scalar/grouped/`DISTINCT` aggregates, and `UNNEST` directly to `Emit` so Scandal can fold exact zone statistics, skip unused columns, and prune list elements before decoding.
-- **Limits and Top-N (`Wanted::First`, `Wanted::TopN`):** Pass `ORDER BY … LIMIT K` as `Wanted::TopN` so Scandal visits promising zones first and tightens the cutoff dynamically.
+- **Filters (`Query::filter`) and dynamic advice (`Wanted::Candidates`):** Exact filters belong to ScanDAL alone; fallible subexpressions are evaluated behind guards. Monotone runtime bounds (such as hash-join build min/max or `IN` sets) attach as `Advice` so the host keeps responsibility for final rejection.
+- **Projections, aggregates, and `UNNEST` (`Query::emit`):** Hand computed projections, scalar/grouped/`DISTINCT` aggregates, and `UNNEST` directly to `Emit` so ScanDAL can fold exact zone statistics, skip unused columns, and prune list elements before decoding.
+- **Limits and Top-N (`Wanted::First`, `Wanted::TopN`):** Pass `ORDER BY … LIMIT K` as `Wanted::TopN` so ScanDAL visits promising zones first and tightens the cutoff dynamically.
 - **Physical positions and `Gather`:** Expose physical row addresses only when requested, and rewrite bare inner equality joins on that column into `Gather` / `Take`.
 
 ## Shipped hosts
@@ -135,7 +135,7 @@ Reference implementation: [`crates/scandal-next-datafusion/src/host.rs`](../../c
   - No `FileFormatFactory` / `CREATE EXTERNAL TABLE`.
   - Convenience methods `open`, `open_with_store`, `open_in_with_store`, and `open_partitioned` use `defaults()` directly (use `*_with_formats` for custom readers).
   - No nested struct subfield projection pushdown.
-  - Uses Scandal’s soft `Memory` bank rather than DataFusion’s `MemoryReservation`.
+  - Uses ScanDAL’s soft `Memory` bank rather than DataFusion’s `MemoryReservation`.
   - SQL table functions require a multi-thread Tokio runtime and do not expose Hive/`filename`/`allow_empty` options (`open_partitioned` is Rust-only).
 
 ### DuckDB (v2.0) — `crates/scandal-duckdb`

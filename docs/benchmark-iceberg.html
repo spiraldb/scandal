@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Per-query wall and CPU times for Scandal Iceberg vs Apache Iceberg Rust on DataFusion, locally and on a simulated object store.">
-<title>Iceberg · Scandal</title>
+<meta name="description" content="Per-query wall and CPU times for ScanDAL Iceberg vs Apache Iceberg Rust on DataFusion, locally and on a simulated object store.">
+<title>Iceberg · ScanDAL</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -22,20 +22,20 @@
 <a class="back" href="benchmarks.html">← All benchmarks</a>
 <h1>Iceberg</h1>
 <div class="run-info" id="overview"><div><span class="status-pill is-pending">Measurements pending</span> · SF10+ multi-file suites and Iceberg comparisons are running.</div><a href="benchmarks.html#method">Method and verification</a></div>
-<p>Comparisons of Scandal’s Iceberg reader against Apache Iceberg Rust on DataFusion over local storage and over a simulated object store, including a month-partitioned table. Every query answer is verified equal.</p>
+<p>Comparisons of ScanDAL’s Iceberg reader against Apache Iceberg Rust on DataFusion over local storage and over a simulated object store, including a month-partitioned table. Every query answer is verified equal.</p>
 
-<div class="bench-legend"><span><i class="swatch is-loss"></i>Slower (&lt; 0.97×)</span><span><i class="swatch is-parity"></i>Within 3% (0.97×–1.03×)</span><span><i class="swatch is-win"></i>Faster (&gt; 1.03×)</span><span class="legend-note">Speedup = baseline ÷ Scandal · higher is faster</span></div>
+<div class="bench-legend"><span><i class="swatch is-loss"></i>Slower (&lt; 0.97×)</span><span><i class="swatch is-parity"></i>Within 3% (0.97×–1.03×)</span><span><i class="swatch is-win"></i>Faster (&gt; 1.03×)</span><span class="legend-note">Speedup = baseline ÷ ScanDAL · higher is faster</span></div>
 <h2 id="summary">Summary</h2>
 <div class="study-scroll" tabindex="0" role="region" aria-label="Iceberg · geometric mean speedup across all queries in each pair"><table class="summary-table"><caption>Iceberg · geometric mean speedup across all queries in each pair</caption><thead><tr><th scope="col">Integration</th><th scope="col">Suite</th><th scope="col" class="num">Wall<small>geomean</small></th><th scope="col" class="num">CPU<small>geomean</small></th><th scope="col">Win / = / loss<small>wall</small></th><th scope="col" class="num">Slowest</th><th scope="col" class="num">Fastest</th><th scope="col" class="axis"><span><i>1/2×</i><i>1×</i><i>2×</i></span></th></tr></thead><tbody><tr class="is-pending-row" data-host="DataFusion" data-format="Iceberg"><th scope="row"><a href="benchmark-iceberg.html#iceberg-local-datafusion-iceberg">DataFusion · Iceberg</a><small>vs Apache Iceberg Rust</small></th><td><a href="benchmark-iceberg.html">Iceberg (local)</a></td><td class="num is-pending">pending</td><td class="num is-pending">pending</td><td class="is-pending">—</td><td class="num is-pending">—</td><td class="num is-pending">—</td><td class="axis"><span class="bench-bar is-pending" aria-hidden="true"></span></td></tr>
 <tr class="is-pending-row" data-host="DataFusion" data-format="Iceberg"><th scope="row"><a href="benchmark-iceberg.html#iceberg-object-store-datafusion-iceberg">DataFusion · Iceberg</a><small>vs Apache Iceberg Rust</small></th><td><a href="benchmark-iceberg.html">Iceberg (simulated object store)</a></td><td class="num is-pending">pending</td><td class="num is-pending">pending</td><td class="is-pending">—</td><td class="num is-pending">—</td><td class="num is-pending">—</td><td class="axis"><span class="bench-bar is-pending" aria-hidden="true"></span></td></tr></tbody></table></div>
 <h2 id="iceberg-local">Per-query results · Local storage</h2>
 <p class="conditions">DataFusion · unpartitioned &amp; month-partitioned tables</p>
-<p>Scandal Iceberg against Apache Iceberg Rust on DataFusion over local storage, covering manifest pruning, partition pruning on a month-partitioned table, position deletes, and aggregate pushdown.</p>
-<section class="pair-section is-pending-section" id="iceberg-local-datafusion-iceberg" data-host="DataFusion" data-format="Iceberg"><header class="pair-head"><h3>DataFusion · Iceberg</h3><span class="status-pill is-pending">Pending</span></header><p class="pending-note">Pending measurement against <strong>Apache Iceberg Rust</strong>. Once recorded, every query appears here with baseline and Scandal wall time, CPU time, speedup ratio, diverging bar, and run count — showing losses as plainly as wins.</p></section>
+<p>ScanDAL Iceberg against Apache Iceberg Rust on DataFusion over local storage, covering manifest pruning, partition pruning on a month-partitioned table, position deletes, and aggregate pushdown.</p>
+<section class="pair-section is-pending-section" id="iceberg-local-datafusion-iceberg" data-host="DataFusion" data-format="Iceberg"><header class="pair-head"><h3>DataFusion · Iceberg</h3><span class="status-pill is-pending">Pending</span></header><p class="pending-note">Pending measurement against <strong>Apache Iceberg Rust</strong>. Once recorded, every query appears here with baseline and ScanDAL wall time, CPU time, speedup ratio, diverging bar, and run count — showing losses as plainly as wins.</p></section>
 <h2 id="iceberg-object-store">Per-query results · Simulated object store</h2>
 <p class="conditions">DataFusion · unpartitioned &amp; month-partitioned tables</p>
-<p>Scandal Iceberg against Apache Iceberg Rust on DataFusion over a simulated object store (latency and bandwidth controlled locally), including a month-partitioned table where manifest and partition pruning reduce sequential waits and bytes read.</p>
-<section class="pair-section is-pending-section" id="iceberg-object-store-datafusion-iceberg" data-host="DataFusion" data-format="Iceberg"><header class="pair-head"><h3>DataFusion · Iceberg</h3><span class="status-pill is-pending">Pending</span></header><p class="pending-note">Pending measurement against <strong>Apache Iceberg Rust</strong>. Once recorded, every query appears here with baseline and Scandal wall time, CPU time, speedup ratio, diverging bar, and run count — showing losses as plainly as wins.</p></section>
+<p>ScanDAL Iceberg against Apache Iceberg Rust on DataFusion over a simulated object store (latency and bandwidth controlled locally), including a month-partitioned table where manifest and partition pruning reduce sequential waits and bytes read.</p>
+<section class="pair-section is-pending-section" id="iceberg-object-store-datafusion-iceberg" data-host="DataFusion" data-format="Iceberg"><header class="pair-head"><h3>DataFusion · Iceberg</h3><span class="status-pill is-pending">Pending</span></header><p class="pending-note">Pending measurement against <strong>Apache Iceberg Rust</strong>. Once recorded, every query appears here with baseline and ScanDAL wall time, CPU time, speedup ratio, diverging bar, and run count — showing losses as plainly as wins.</p></section>
 <div class="links"><a href="benchmarks.html">All benchmarks</a><a href="benchmark-tpch.html">TPC-H SF10</a><a href="benchmark-clickbench.html">ClickBench</a><a href="benchmark-tpcds.html">TPC-DS SF10</a><a href="benchmark-iceberg.html">Iceberg</a></div>
 </main>
 <nav class="contents" aria-label="On this page"></nav>

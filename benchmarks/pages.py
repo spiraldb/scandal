@@ -1,4 +1,4 @@
-"""Generate static Scandal benchmark pages from one small JSON data file.
+"""Generate static ScanDAL benchmark pages from one small JSON data file.
 
 Data file shape (`benchmarks/results.json`):
 
@@ -37,7 +37,7 @@ Data file shape (`benchmarks/results.json`):
       ]
     }
 
-Speedup is `baseline / scandal` (> 1 means Scandal is faster; < 1 means Scandal is slower).
+Speedup is `baseline / scandal` (> 1 means ScanDAL is faster; < 1 means ScanDAL is slower).
 Differences within +/-3% (0.97x to 1.03x) are classified as parity.
 """
 
@@ -148,7 +148,7 @@ SUITES: tuple[SuiteSpec, ...] = (
         storage="Local storage",
         scale="DataFusion · unpartitioned & month-partitioned tables",
         description=(
-            "Scandal Iceberg against Apache Iceberg Rust on DataFusion over local storage, "
+            "ScanDAL Iceberg against Apache Iceberg Rust on DataFusion over local storage, "
             "covering manifest pruning, partition pruning on a month-partitioned table, "
             "position deletes, and aggregate pushdown."
         ),
@@ -164,7 +164,7 @@ SUITES: tuple[SuiteSpec, ...] = (
         storage="Simulated object store",
         scale="DataFusion · unpartitioned & month-partitioned tables",
         description=(
-            "Scandal Iceberg against Apache Iceberg Rust on DataFusion over a simulated object "
+            "ScanDAL Iceberg against Apache Iceberg Rust on DataFusion over a simulated object "
             "store (latency and bandwidth controlled locally), including a month-partitioned "
             "table where manifest and partition pruning reduce sequential waits and bytes read."
         ),
@@ -505,7 +505,7 @@ def _page_shell(title: str, description: str, content: str, *, index: bool = Fal
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="{escape(description)}">
-<title>{escape(title)} · Scandal</title>
+<title>{escape(title)} · ScanDAL</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -805,17 +805,17 @@ def _render_query_table(suite: SuiteSpec, host: str, fmt: str, records: list[Rec
         f"{toolbar}"
         f'<div class="study-scroll" tabindex="0" role="region" aria-label="{escape(suite.title)} {escape(host)} {escape(fmt)} per-query results">'
         f'<table class="query-table" data-bound="{bound}">'
-        f"<caption>Median wall and CPU times in milliseconds · Speedup = baseline ÷ Scandal (&gt; 1× faster, &lt; 1× slower) · "
+        f"<caption>Median wall and CPU times in milliseconds · Speedup = baseline ÷ ScanDAL (&gt; 1× faster, &lt; 1× slower) · "
         f"Log scale 1/{limit}× to {limit}×</caption>"
         f"<thead><tr>"
         f'<th scope="col">Query</th>'
         f"{group_th}"
         f'<th scope="col" class="num">Base wall<small>ms</small></th>'
-        f'<th scope="col" class="num">Scandal wall<small>ms</small></th>'
+        f'<th scope="col" class="num">ScanDAL wall<small>ms</small></th>'
         f'<th scope="col" class="num">Wall<small>speedup</small></th>'
         f'<th scope="col" class="axis"><span><i>1/{limit}×</i><i>1×</i><i>{limit}×</i></span></th>'
         f'<th scope="col" class="num">Base CPU<small>ms</small></th>'
-        f'<th scope="col" class="num">Scandal CPU<small>ms</small></th>'
+        f'<th scope="col" class="num">ScanDAL CPU<small>ms</small></th>'
         f'<th scope="col" class="num">CPU<small>speedup</small></th>'
         f'<th scope="col" class="num">Runs</th>'
         f"</tr></thead><tbody>"
@@ -833,7 +833,7 @@ def _render_pending_pair(suite: SuiteSpec, host: str, fmt: str, reason: str | No
         body = (
             '<p class="pending-note">'
             f"Pending measurement against <strong>{escape(base_name)}</strong>. "
-            "Once recorded, every query appears here with baseline and Scandal wall time, "
+            "Once recorded, every query appears here with baseline and ScanDAL wall time, "
             "CPU time, speedup ratio, diverging bar, and run count — showing losses as plainly as wins."
             "</p>"
         )
@@ -899,7 +899,7 @@ def _render_suite_page(
         body_parts.append(f"<p>{escape(s.description)}</p>")
     else:
         body_parts.append(
-            "<p>Comparisons of Scandal’s Iceberg reader against Apache Iceberg Rust on DataFusion "
+            "<p>Comparisons of ScanDAL’s Iceberg reader against Apache Iceberg Rust on DataFusion "
             "over local storage and over a simulated object store, including a month-partitioned "
             "table. Every query answer is verified equal.</p>"
         )
@@ -910,7 +910,7 @@ def _render_suite_page(
         '<span><i class="swatch is-loss"></i>Slower (&lt; 0.97×)</span>'
         '<span><i class="swatch is-parity"></i>Within 3% (0.97×–1.03×)</span>'
         '<span><i class="swatch is-win"></i>Faster (&gt; 1.03×)</span>'
-        '<span class="legend-note">Speedup = baseline ÷ Scandal · higher is faster</span>'
+        '<span class="legend-note">Speedup = baseline ÷ ScanDAL · higher is faster</span>'
         "</div>"
     )
 
@@ -964,7 +964,7 @@ def _render_index(data: BenchmarkData, grouped: dict[tuple[str, str, str], list[
     parts = [
         _run_banner(data),
         (
-            "<p>Paired comparisons of Scandal against each query engine’s existing reader "
+            "<p>Paired comparisons of ScanDAL against each query engine’s existing reader "
             "on scale-factor 10+ analytical suites, 100 million-row ClickBench, and Iceberg tables. "
             "Every query answer is checked for equality, and both elapsed wall time and process "
             "CPU time are reported per query so losses stand out as plainly as wins.</p>"
@@ -979,13 +979,13 @@ def _render_index(data: BenchmarkData, grouped: dict[tuple[str, str, str], list[
             '<span><i class="swatch is-loss"></i>Slower (&lt; 0.97×)</span>'
             '<span><i class="swatch is-parity"></i>Within 3% (0.97×–1.03×)</span>'
             '<span><i class="swatch is-win"></i>Faster (&gt; 1.03×)</span>'
-            '<span class="legend-note">Speedup = baseline ÷ Scandal · higher is faster</span>'
+            '<span class="legend-note">Speedup = baseline ÷ ScanDAL · higher is faster</span>'
             "</div>"
         ),
         '<h2 id="sql-suites">Analytical SQL suites</h2>',
         (
             "<p>TPC-H SF10, ClickBench (all 100 million rows), and TPC-DS SF10 stored across "
-            "multiple files per table, comparing Scandal against DataFusion and DuckDB native "
+            "multiple files per table, comparing ScanDAL against DataFusion and DuckDB native "
             "Parquet, Vortex, and Lance readers where applicable.</p>"
         ),
         _render_overview_matrix(data, grouped),
@@ -1006,7 +1006,7 @@ def _render_index(data: BenchmarkData, grouped: dict[tuple[str, str, str], list[
         ),
         '<h2 id="iceberg">Iceberg on DataFusion</h2>',
         (
-            "<p>Scandal’s Iceberg reader against Apache Iceberg Rust on DataFusion, both on "
+            "<p>ScanDAL’s Iceberg reader against Apache Iceberg Rust on DataFusion, both on "
             "local storage and on a simulated object store, including a month-partitioned table.</p>"
         ),
         _render_pair_summary_table(
@@ -1033,7 +1033,7 @@ def _render_index(data: BenchmarkData, grouped: dict[tuple[str, str, str], list[
             "alongside the run count. Wall speedups can come from doing less work or from better "
             "parallelism; showing CPU time alongside wall time separates the two.</dd>"
             "<dt>Losses and parity</dt>"
-            "<dd>Speedup is <code>baseline ÷ Scandal</code> (higher is faster). Differences "
+            "<dd>Speedup is <code>baseline ÷ ScanDAL</code> (higher is faster). Differences "
             "within ±3% (0.97×–1.03×) are treated as parity. Every suite page lists every query "
             "with its worst loss highlighted at the top and one-click sorting by slowest first.</dd>"
             "<dt>Object storage</dt>"
@@ -1045,7 +1045,7 @@ def _render_index(data: BenchmarkData, grouped: dict[tuple[str, str, str], list[
     ]
     return _page_shell(
         "Benchmarks",
-        "Paired wall-time and CPU-time comparisons of Scandal against native Parquet, Vortex, Lance, and Iceberg readers on DataFusion and DuckDB.",
+        "Paired wall-time and CPU-time comparisons of ScanDAL against native Parquet, Vortex, Lance, and Iceberg readers on DataFusion and DuckDB.",
         "\n".join(parts),
         index=True,
     )
@@ -1060,28 +1060,28 @@ def render(docs: Path = DOCS, data: BenchmarkData | None = None) -> dict[Path, s
         docs / "benchmark-tpch.html": _render_suite_page(
             (SUITE_BY_ID["tpch-sf10"],),
             "TPC-H SF10",
-            "Per-query wall and CPU times for Scandal vs native readers on TPC-H SF10 in DataFusion and DuckDB.",
+            "Per-query wall and CPU times for ScanDAL vs native readers on TPC-H SF10 in DataFusion and DuckDB.",
             data,
             grouped,
         ),
         docs / "benchmark-clickbench.html": _render_suite_page(
             (SUITE_BY_ID["clickbench"],),
             "ClickBench",
-            "Per-query wall and CPU times for Scandal vs native readers on 100M-row ClickBench in DataFusion and DuckDB.",
+            "Per-query wall and CPU times for ScanDAL vs native readers on 100M-row ClickBench in DataFusion and DuckDB.",
             data,
             grouped,
         ),
         docs / "benchmark-tpcds.html": _render_suite_page(
             (SUITE_BY_ID["tpcds-sf10"],),
             "TPC-DS SF10",
-            "Per-query wall and CPU times for Scandal vs native readers on TPC-DS SF10 in DataFusion and DuckDB.",
+            "Per-query wall and CPU times for ScanDAL vs native readers on TPC-DS SF10 in DataFusion and DuckDB.",
             data,
             grouped,
         ),
         docs / "benchmark-iceberg.html": _render_suite_page(
             ICEBERG_SUITES,
             "Iceberg",
-            "Per-query wall and CPU times for Scandal Iceberg vs Apache Iceberg Rust on DataFusion, locally and on a simulated object store.",
+            "Per-query wall and CPU times for ScanDAL Iceberg vs Apache Iceberg Rust on DataFusion, locally and on a simulated object store.",
             data,
             grouped,
         ),

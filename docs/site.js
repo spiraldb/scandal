@@ -12,7 +12,7 @@
     ];
     const bar = document.createElement("div");
     bar.className = "topbar";
-    bar.innerHTML = `<a class="topbar-brand" href="index.html" aria-label="Scandal overview">${glyph}<span>Scandal</span></a>
+    bar.innerHTML = `<a class="topbar-brand" href="index.html" aria-label="ScanDAL overview">${glyph}<span>ScanDAL</span></a>
       <nav aria-label="Main">${pages.map(([id, title]) =>
         `<a href="${id}.html" ${id === document.body.dataset.site ? 'aria-current="page"' : ""}>${
           id === "docs"

@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Query Parquet, Vortex, Lance, Iceberg, DuckDB, and Arrow IPC files with Scandal in DataFusion or DuckDB, check format and host limits, or add a custom format or host.">
-<title>Documentation · Scandal</title>
+<meta name="description" content="Query Parquet, Vortex, Lance, Iceberg, DuckDB, and Arrow IPC files with ScanDAL in DataFusion or DuckDB, check format and host limits, or add a custom format or host.">
+<title>Documentation · ScanDAL</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -18,7 +18,7 @@
 <div class="layout">
 <main id="main">
 <h1>Documentation</h1>
-<p>Scandal lives in the <code>crates/scandal-next*</code> crates and the <code>next_*</code> integration in <code>crates/scandal-duckdb</code>. This page covers prerequisites, running queries in DataFusion and DuckDB, format and host support with current limits, extending Scandal with a new format or host, and running the test suites.</p>
+<p>ScanDAL lives in the <code>crates/scandal-next*</code> crates and the <code>next_*</code> integration in <code>crates/scandal-duckdb</code>. This page covers prerequisites, running queries in DataFusion and DuckDB, format and host support with current limits, extending ScanDAL with a new format or host, and running the test suites.</p>
 
 <h2 id="prerequisites">Prerequisites</h2>
 <ul>
@@ -29,7 +29,7 @@
 </ul>
 
 <h2 id="datafusion">Query files in DataFusion</h2>
-<p>Register Scandal’s physical rules and SQL table functions on a multi-thread Tokio runtime:</p>
+<p>Register ScanDAL’s physical rules and SQL table functions on a multi-thread Tokio runtime:</p>
 <pre><code>use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use scandal_next_datafusion::{register_rules, register_table_functions};
@@ -57,13 +57,13 @@ SELECT * FROM next_lance_file('data/fragment.lance') LIMIT 10;</code></pre>
 <pre><code># Shuffled epoch reads over physical row positions
 cargo run -p scandal-next-datafusion --release --example epoch -- data/lineitem.parquet 6001215
 
-# Compare DataFusion native reader vs Scandal on SQL queries
+# Compare DataFusion native reader vs ScanDAL on SQL queries
 cargo run -p scandal-next-datafusion --release --example compare -- \
     crates/scandal-next-datafusion/examples/queries/tpch.sql \
     lineitem=data/lineitem.parquet --partitions 8 --engines df,cursor</code></pre>
 
 <h2 id="duckdb">Query files in DuckDB</h2>
-<p>Open a DuckDB database and register Scandal’s functions through <code>scandal_duckdb::initialize</code> (or <code>DatabaseRef::register_next_formats</code> / <code>register_next_formats_with</code>):</p>
+<p>Open a DuckDB database and register ScanDAL’s functions through <code>scandal_duckdb::initialize</code> (or <code>DatabaseRef::register_next_formats</code> / <code>register_next_formats_with</code>):</p>
 <pre><code>use scandal_duckdb::Database;
 
 fn main() -&gt; vortex_error::VortexResult&lt;()&gt; {
@@ -197,12 +197,12 @@ db.register_next_formats_with(session, formats)?;</code></pre>
 <p>See the complete walkthrough of the 542-line reference reader (<code>crates/scandal-next-tablet</code>) in the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/next/FORMATS.md">Format author guide ↗</a>.</p>
 
 <h3 id="add-host">Integrating a host</h3>
-<p>A host connects Scandal’s sans-I/O state machine to its own workers and storage layer in four steps:</p>
+<p>A host connects ScanDAL’s sans-I/O state machine to its own workers and storage layer in four steps:</p>
 <ol>
   <li><strong>Load footers</strong> via <code>scandal_next::seam::Load</code> using the same pull-read loop (<code>Load::step</code>, <code>Load::next_read</code>) and optional shared <code>Memory</code> bank and <code>values::Store</code>.</li>
   <li><strong>Bind a query</strong> into <code>scandal_next::scan::Query</code> (<code>rows</code>, <code>filter</code>, <code>emit</code>, <code>ordered</code>, <code>wanted</code>) and <code>Config</code> (workers, batch rows, concurrency cap, shared <code>Store</code>, clock, memory bank, wake callbacks).</li>
   <li><strong>Drive execution</strong> with <code>Scan::open(plan, query, config)</code>: workers call <code>worker.step(now)</code> (handling <code>Output</code>, <code>Continue</code>, <code>Idle</code>, <code>Done</code>); storage tasks pull reads with <code>scan.next_read(now)</code> and finish each token via <code>read.complete_timed(sent, now, result)</code>.</li>
-  <li><strong>Push down operators</strong> via host optimizer rules that recognize aggregates, Top-N, <code>UNNEST</code>, dynamic join filters, and position joins and hand them to Scandal without duplicating scan pricing in the host.</li>
+  <li><strong>Push down operators</strong> via host optimizer rules that recognize aggregates, Top-N, <code>UNNEST</code>, dynamic join filters, and position joins and hand them to ScanDAL without duplicating scan pricing in the host.</li>
 </ol>
 <p>Reference hosts: <a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-next-datafusion/src/host.rs">Tokio / DataFusion ↗</a> and <a href="https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/next.rs">DuckDB pipeline + AsyncPool ↗</a>.</p>
 

@@ -156,8 +156,8 @@ def render_architecture(t: Theme) -> str:
     p: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
         f'viewBox="0 0 {w} {h}" role="img" aria-labelledby="t d">',
-        '<title id="t">Scandal architecture: N + M columnar scanning</title>',
-        '<desc id="d">Comparison of N by M bespoke readers against Scandal\'s N + M '
+        '<title id="t">ScanDAL architecture: N + M columnar scanning</title>',
+        '<desc id="d">Comparison of N by M bespoke readers against ScanDAL\'s N + M '
         "sans-I/O scan core connecting DataFusion, DuckDB, and custom Rust hosts to "
         "Iceberg, Lance tables, Parquet, Vortex, Lance files, Arrow IPC, DuckDB files, "
         "and custom formats.</desc>",
@@ -173,7 +173,7 @@ def render_architecture(t: Theme) -> str:
         f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="14" '
         f'fill="{t.bg}" stroke="{t.border}"/>',
         # Header
-        txt(28, 36, "SCANDAL · SANS-I/O COLUMNAR SCAN ENGINE", size=11, weight=700,
+        txt(28, 36, "ScanDAL · THE SCANNING DATA ACCESS LAYER", size=11, weight=700,
             fill=t.accent, mono=True, letter_spacing=1.1),
         txt(28, 64, "One shared scan engine turns N × M readers into N + M adapters",
             size=20, weight=700, fill=t.ink, max_width=1100),
@@ -234,7 +234,7 @@ def render_architecture(t: Theme) -> str:
         f'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
     )
 
-    # --- Right panel: N + M (Scandal) ---
+    # --- Right panel: N + M (ScanDAL) ---
     rx, ry, rw, rh = 292, 86, 860, 474
     p.append(
         f'<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" rx="12" '
@@ -262,13 +262,13 @@ def render_architecture(t: Theme) -> str:
         ("Custom Rust host", "Scan + Gather", "Any runtime or storage layer", 388),
     ]
 
-    # Column 2: Scandal core
+    # Column 2: ScanDAL core
     cx, cy, cw, ch = hx + hw + 38, 178, 286, 356
     p.append(
         f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="12" '
         f'fill="{t.core_bg}" stroke="{t.core_border}" stroke-width="1.5"/>'
     )
-    p.append(txt(cx + 16, cy + 28, "Scandal Core (sans-I/O)", size=14, weight=700, fill=t.core_ink, max_width=cw - 32))
+    p.append(txt(cx + 16, cy + 28, "ScanDAL Core (sans-I/O)", size=14, weight=700, fill=t.core_ink, max_width=cw - 32))
     p.append(txt(cx + 16, cy + 46, "scandal-next · scandal-next-core", size=10.5, fill=t.core_muted, mono=True, max_width=cw - 32))
 
     core_items = [

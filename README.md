@@ -1,12 +1,12 @@
-# Scandal
+# ScanDAL
 
-Scandal is [Vortex](https://github.com/vortex-data/vortex)’s sans-I/O columnar scan engine.
+ScanDAL, the **scan**ning **d**ata **a**ccess **l**ayer, is [Vortex](https://github.com/vortex-data/vortex)’s sans-I/O columnar scan engine.
 
 Many people know Vortex as a file format. Really, Vortex has always been a framework for late-materialized compute over compressed columnar data; the file format exists to use all of its features.
 
 Query engines put a lot of effort into joins and optimizers, yet table scanning — the interplay between I/O and CPU work — has a large impact on query performance. And very little of what makes a columnar scan fast is specific to one file format: zone-map and Bloom pruning, predicate reordering, dictionary and list pushdown, late materialization, range coalescing, dynamic filter feedback, and read-ahead bounded by memory.
 
-Normally those tricks get rebuilt for every engine and format pair (N × M), and secondary readers in each engine end up missing most of them. Scandal puts one sans-I/O scan core in the middle (N + M):
+Normally those tricks get rebuilt for every engine and format pair (N × M), and secondary readers in each engine end up missing most of them. ScanDAL puts one sans-I/O scan core in the middle (N + M):
 
 - **Formats** describe physical layout, dependencies, available evidence, legal split points, and pure synchronous decoding.
 - **Hosts** supply workers or async tasks, run the requested reads through their own storage layer, share a memory budget, lower expressions, and push down every operator they can.
@@ -17,7 +17,7 @@ The engine lives in `crates/scandal-next*` and the `next_*` integration in `crat
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/next/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/next/assets/architecture-light.svg">
-  <img alt="Scandal architecture turning N by M bespoke readers into N + M adapters over one sans-I/O scan core" src="docs/next/assets/architecture-light.svg">
+  <img alt="ScanDAL architecture turning N by M bespoke readers into N + M adapters over one sans-I/O scan core" src="docs/next/assets/architecture-light.svg">
 </picture>
 
 ## How it works
@@ -28,7 +28,7 @@ A format lowers a file or table into an immutable, reusable `Plan` tree (`Concat
 
 - Metadata parsing lives in pure synchronous `Cell<T>` recipes over byte `Span`s and other cells. A cell returns a value or asks for more inputs; it never touches a socket or a clock.
 - A `Leaf` pairs a one-time `open` step with a `Codec` that decodes selected rows across adjacent leaves and declares whether cuts inside a page are cheap (`Cuts::Anywhere`) or must decode whole (`Cuts::Whole`), with optional skippable block boundaries.
-- Coarse nodes can attach finer page layouts with `with_refine`. Scandal fetches a page index only when the cost model predicts refining beats reading the coarse chunk.
+- Coarse nodes can attach finer page layouts with `with_refine`. ScanDAL fetches a page index only when the cost model predicts refining beats reading the coarse chunk.
 - Deletes, separate validity bitmaps, dictionaries, and lists are first-class plan nodes rather than opaque blobs inside a decoder. `Plan::concat` combines same-schema plans from different sources (for example, an Iceberg snapshot, in-memory resident columns, and host-served byte buffers) into one scan.
 
 ### Filters, pruning, and indexes as one evidence lattice
@@ -49,13 +49,13 @@ Zone maps, page indexes, Bloom filters and hash buckets, sort order, shared dict
 
 ### One cost model, one unit: time
 
-Scandal compares optional work in nanoseconds. `Link` fits round-trip latency and transfer bandwidth online from host-supplied nanosecond timestamps, replacing its initial `LinkEstimate` after a few reads.
+ScanDAL compares optional work in nanoseconds. `Link` fits round-trip latency and transfer bandwidth online from host-supplied nanosecond timestamps, replacing its initial `LinkEstimate` after a few reads.
 
 One cost model drives every optional decision: ordering filter conjuncts (while keeping fallible expressions behind their guards), deciding whether to fetch optional evidence such as Bloom filters or dictionary entry tables, choosing coarse versus refined page grids, and gating speculative read-ahead under the memory budget. Bytes may be fetched ahead when link slack and memory allow; decoding waits for the decision.
 
 ### Sans-I/O execution and host-pulled reads
 
-Scandal spawns no threads, tasks, or runtimes and performs no I/O. Hosts supply workers, storage, a monotonic nanosecond clock, and a soft memory budget.
+ScanDAL spawns no threads, tasks, or runtimes and performs no I/O. Hosts supply workers, storage, a monotonic nanosecond clock, and a soft memory budget.
 
 ```mermaid
 sequenceDiagram
@@ -72,7 +72,7 @@ sequenceDiagram
     Note over S: Update Link, wake waiting workers
 ```
 
-- **Late request formation:** pending needs stay weak until the host calls `Scan::next_read(now)`. Only then does Scandal drop obsolete needs, coalesce adjacent spans of the same object revision, charge memory, and hand out a `Read` token. Dropping a `Read` returns still-wanted spans to the queue.
+- **Late request formation:** pending needs stay weak until the host calls `Scan::next_read(now)`. Only then does ScanDAL drop obsolete needs, coalesce adjacent spans of the same object revision, charge memory, and hand out a `Read` token. Dropping a `Read` returns still-wanted spans to the queue.
 - **Shared memory and metadata:** `Memory` enforces a soft budget shared across scans in a host pool; each scan can borrow for its earliest unfinished delivery and its dependencies so scans do not deadlock. `values::Store` caches reusable keyed metadata (footers, page indexes, dictionaries, delete pages) across scans under one evictable budget.
 - **Random access and point lookups:** `Gather` uses the same plans, memory bank, and pull-read protocol to fetch arbitrary batches of physical row positions — for index lookups, late materialization, and shuffled training epochs — while sharing block decodes across overlapping requests.
 
@@ -105,7 +105,7 @@ See [`docs/next/HOSTS.md`](docs/next/HOSTS.md) for the complete pushdown breakdo
 
 ### What is missing or out of scope
 
-- **Writes and compaction.** Scandal is read-only. Writes, sorted-run merges, and compaction are out of scope.
+- **Writes and compaction.** ScanDAL is read-only. Writes, sorted-run merges, and compaction are out of scope.
 - **Sorted streaming key probes.** Point lookups by position (`Gather`) and static/dynamic `IN` predicates exist; streaming sorted-key semi/anti-joins do not.
 - **Distributed split protocol.** `Query::rows` restricts a scan to a row set, but there is no serializable split descriptor protocol yet.
 - **C ABI / FFI.** No `scandal-next` C bindings yet.
@@ -147,7 +147,7 @@ Non-test Rust lines excluding blanks and comments (format adapters delegate deco
 
 ### Query files in DataFusion
 
-Register Scandal’s physical rules and SQL table functions on a multi-thread Tokio runtime:
+Register ScanDAL’s physical rules and SQL table functions on a multi-thread Tokio runtime:
 
 ```rust
 use datafusion::execution::SessionStateBuilder;

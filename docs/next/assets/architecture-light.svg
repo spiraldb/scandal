@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="588" viewBox="0 0 1180 588" role="img" aria-labelledby="t d">
-<title id="t">Scandal architecture: N + M columnar scanning</title>
-<desc id="d">Comparison of N by M bespoke readers against Scandal's N + M sans-I/O scan core connecting DataFusion, DuckDB, and custom Rust hosts to Iceberg, Lance tables, Parquet, Vortex, Lance files, Arrow IPC, DuckDB files, and custom formats.</desc>
+<title id="t">ScanDAL architecture: N + M columnar scanning</title>
+<desc id="d">Comparison of N by M bespoke readers against ScanDAL's N + M sans-I/O scan core connecting DataFusion, DuckDB, and custom Rust hosts to Iceberg, Lance tables, Parquet, Vortex, Lance files, Arrow IPC, DuckDB files, and custom formats.</desc>
 <defs>
 <marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9 z" fill="#1d4ed8"/></marker>
 <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9 z" fill="#0f766e"/></marker>
 </defs>
 <rect x="0.5" y="0.5" width="1179" height="587" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
-<text x="28.0" y="36.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#1d4ed8" text-anchor="start" letter-spacing="1.1">SCANDAL · SANS-I/O COLUMNAR SCAN ENGINE</text>
+<text x="28.0" y="36.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#1d4ed8" text-anchor="start" letter-spacing="1.1">ScanDAL · THE SCANNING DATA ACCESS LAYER</text>
 <text x="28.0" y="64.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0f172a" text-anchor="start">One shared scan engine turns N × M readers into N + M adapters</text>
 <rect x="28" y="86" width="224" height="474" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
 <rect x="44" y="102" width="64" height="22" rx="11" fill="#fff7ed" stroke="#fdba74"/>
@@ -55,7 +55,7 @@
 <text x="310.0" y="152.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="start">Hosts (N)</text>
 <text x="310.0" y="169.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Workers, I/O, pushdowns</text>
 <rect x="558" y="178" width="286" height="356" rx="12" fill="#1e293b" stroke="#0f172a" stroke-width="1.5"/>
-<text x="574.0" y="206.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#f8fafc" text-anchor="start">Scandal Core (sans-I/O)</text>
+<text x="574.0" y="206.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#f8fafc" text-anchor="start">ScanDAL Core (sans-I/O)</text>
 <text x="574.0" y="224.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">scandal-next · scandal-next-core</text>
 <rect x="572" y="242" width="258" height="48" rx="8" fill="#293548" stroke="#475569"/>
 <text x="582.0" y="262.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f8fafc" text-anchor="start">Evidence lattice</text>

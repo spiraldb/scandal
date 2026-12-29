@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Scandal is Vortex's sans-I/O columnar scan engine. One core brings pruning, late materialization, and adaptive I/O scheduling to Parquet, Vortex, Lance, Iceberg, DuckDB files, and Arrow IPC across DataFusion, DuckDB, and custom hosts.">
-<title>Scandal · A sans-I/O columnar scan engine</title>
+<meta name="description" content="ScanDAL, the scanning data access layer, is Vortex's sans-I/O columnar scan engine. One core brings pruning, late materialization, and adaptive I/O scheduling to Parquet, Vortex, Lance, Iceberg, DuckDB files, and Arrow IPC across DataFusion, DuckDB, and custom hosts.">
+<title>ScanDAL · The scanning data access layer</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
 <link rel="stylesheet" href="explainer/styles.css">
@@ -19,9 +19,9 @@
 <main id="main">
 <header class="intro">
   <div>
-    <h1>Scandal</h1>
-    <p class="lead">Vortex’s sans-I/O columnar scan engine.</p>
-    <p>Many people see <a href="https://github.com/vortex-data/vortex">Vortex</a> as a file format. Really it has always been a framework for late-materialized columnar compute — the file format exists to use all of those capabilities. Scandal takes the same scan engineering and puts it behind one embeddable core for Parquet, Vortex, Lance, Iceberg, DuckDB database files, Arrow IPC, and custom formats across DataFusion, DuckDB, and your own host.</p>
+    <h1>ScanDAL</h1>
+    <p class="lead">The scanning data access layer. Vortex’s sans-I/O columnar scan engine.</p>
+    <p>Many people see <a href="https://github.com/vortex-data/vortex">Vortex</a> as a file format. Really it has always been a framework for late-materialized columnar compute — the file format exists to use all of those capabilities. ScanDAL takes the same scan engineering and puts it behind one embeddable core for Parquet, Vortex, Lance, Iceberg, DuckDB database files, Arrow IPC, and custom formats across DataFusion, DuckDB, and your own host.</p>
     <div class="links">
       <a class="primary" href="docs.html">Get started</a>
       <a href="benchmarks.html">Benchmarks</a>
@@ -33,7 +33,7 @@
 
 <h2 id="why-n-plus-m">Why N + M</h2>
 <p>Query engine work spends a lot of attention on joins. Yet table scanning — the interplay between I/O latency, memory, pruning statistics, and CPU decoding — often decides how fast a query finishes. And very little of what makes a columnar scan fast is specific to any one file format.</p>
-<p>With N query engines and M storage or table formats, bespoke readers mean N × M copies of zone-map pruning, predicate ordering, late materialization, I/O coalescing, and concurrency control. Most pairs end up missing optimizations that only exist in one engine’s primary reader. Scandal turns N × M into N + M around one sans-I/O Rust core:</p>
+<p>With N query engines and M storage or table formats, bespoke readers mean N × M copies of zone-map pruning, predicate ordering, late materialization, I/O coalescing, and concurrency control. Most pairs end up missing optimizations that only exist in one engine’s primary reader. ScanDAL turns N × M into N + M around one sans-I/O Rust core:</p>
 
 <div class="split-grid">
   <div class="card">
@@ -48,7 +48,7 @@
 
 <figure class="diagram-card" data-diagram="mxn" id="diagram-mxn">
   <div class="diagram-stage">
-    <svg class="diagram-svg" viewBox="0 0 760 320" role="img" aria-label="N plus M architecture: seven storage formats connect through one Scandal sans-IO core to DataFusion, DuckDB, and custom Rust hosts">
+    <svg class="diagram-svg" viewBox="0 0 760 320" role="img" aria-label="N plus M architecture: seven storage formats connect through one ScanDAL sans-IO core to DataFusion, DuckDB, and custom Rust hosts">
       <text x="12" y="18" class="svg-kicker">Formats (M adapters)</text>
       <text x="380" y="18" text-anchor="middle" class="svg-kicker">One sans-I/O core</text>
       <text x="748" y="18" text-anchor="end" class="svg-kicker">Hosts (N adapters)</text>
@@ -104,10 +104,10 @@
         <text x="24" y="302" class="svg-sub">Format::new · ~500 LOC</text>
       </g>
 
-      <!-- Center: Scandal core -->
-      <g data-node="core" data-links="fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom host-df host-duck host-custom" data-title="Scandal core (scandal-next + scandal-next-core · 22.3k LOC)" data-detail="Zero threads, tasks, or syscalls. Owns Plan lowering, the evidence lattice, time-based cost pricing, pull-read coalescing, soft Memory budgets, values::Store, and Gather.">
+      <!-- Center: ScanDAL core -->
+      <g data-node="core" data-links="fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom host-df host-duck host-custom" data-title="ScanDAL core (scandal-next + scandal-next-core · 22.3k LOC)" data-detail="Zero threads, tasks, or syscalls. Owns Plan lowering, the evidence lattice, time-based cost pricing, pull-read coalescing, soft Memory budgets, values::Store, and Gather.">
         <rect class="node-core" x="272" y="76" width="216" height="186" rx="8"/>
-        <text x="380" y="106" text-anchor="middle" class="node-core-text" style="font-size:15px">Scandal core</text>
+        <text x="380" y="106" text-anchor="middle" class="node-core-text" style="font-size:15px">ScanDAL core</text>
         <text x="380" y="124" text-anchor="middle" class="node-core-sub">no threads · no I/O · no clock</text>
         <line x1="292" y1="138" x2="468" y2="138" stroke="currentColor" stroke-opacity="0.25" style="color:var(--sp-on-accent)"/>
         <text x="380" y="160" text-anchor="middle" class="node-core-sub">Immutable Plan trees &amp; Cells</text>
@@ -145,7 +145,7 @@
 </figure>
 
 <h2 id="how-it-works">How a scan runs</h2>
-<p>Instead of wiring a separate execution pipeline for each format or query shape, Scandal models every scan with four small, orthogonal pieces.</p>
+<p>Instead of wiring a separate execution pipeline for each format or query shape, ScanDAL models every scan with four small, orthogonal pieces.</p>
 
 <figure class="diagram-card" data-diagram="loop" id="diagram-loop">
   <div class="diagram-stage">
@@ -196,7 +196,7 @@
       </g>
 
       <!-- Stage 4 -->
-      <g data-node="s-host" data-links="s-price" data-title="4. Host pull-read loop" data-detail="Workers call Worker::step(now) → Output(Batch), Continue, Idle, or Done. Storage tasks call Scan::next_read(now) only when ready to start a read: Scandal drops cancelled needs, coalesces spans, charges soft Memory, and hands back a Read token.">
+      <g data-node="s-host" data-links="s-price" data-title="4. Host pull-read loop" data-detail="Workers call Worker::step(now) → Output(Batch), Continue, Idle, or Done. Storage tasks call Scan::next_read(now) only when ready to start a read: ScanDAL drops cancelled needs, coalesces spans, charges soft Memory, and hands back a Read token.">
         <rect class="node-box" x="582" y="22" width="164" height="92" rx="6"/>
         <text x="594" y="42" class="svg-kicker">4 · Host</text>
         <text x="594" y="62" class="svg-title">Pull reads &amp; step</text>
@@ -208,7 +208,7 @@
   <div class="diagram-readout" aria-live="polite">
     <strong>Execution loop</strong><span>Select any stage to trace how byte completions feed back into Link estimates, Cell resolution, and the evidence lattice.</span>
   </div>
-  <figcaption>Scandal spawns no threads, tasks, or timers. Coalescing, cancellation, and memory charging happen only when the host pulls a read.</figcaption>
+  <figcaption>ScanDAL spawns no threads, tasks, or timers. Coalescing, cancellation, and memory charging happen only when the host pulls a read.</figcaption>
 </figure>
 
 <dl class="topics">
@@ -219,7 +219,7 @@
   <dt>One cost unit: time</dt>
   <dd><code>Link</code> fits round-trip latency and transfer bandwidth live from host-supplied nanosecond timestamps, replacing its initial guess after a few reads. The same model orders filter conjuncts, decides whether to fetch optional evidence, picks coarse versus refined layouts, and gates read-ahead — bytes may be fetched ahead of a decision while decoding waits.</dd>
   <dt>Host pulls reads</dt>
-  <dd>Workers call <code>Worker::step(now)</code> and receive <code>Output(Batch)</code>, <code>Continue</code>, <code>Idle</code>, or <code>Done</code>. When storage capacity is free, the host calls <code>Scan::next_read(now)</code>: only then does Scandal drop cancelled needs, coalesce adjacent spans of the same object revision, charge soft <code>Memory</code>, and hand back a <code>Read</code> token. Nothing sits formed in an outbox queue.</dd>
+  <dd>Workers call <code>Worker::step(now)</code> and receive <code>Output(Batch)</code>, <code>Continue</code>, <code>Idle</code>, or <code>Done</code>. When storage capacity is free, the host calls <code>Scan::next_read(now)</code>: only then does ScanDAL drop cancelled needs, coalesce adjacent spans of the same object revision, charge soft <code>Memory</code>, and hand back a <code>Read</code> token. Nothing sits formed in an outbox queue.</dd>
   <dt>Reuse &amp; random access</dt>
   <dd><code>values::Store</code> caches keyed metadata (footers, page indexes, dictionaries, delete pages) across scans under one evictable budget. For point lookups and shuffled training epochs, <code>Gather</code> uses the same plans, memory bank, and pull-read protocol to fetch arbitrary physical row positions while sharing decodes across overlapping batches.</dd>
 </dl>
@@ -341,7 +341,7 @@
 <div class="links"><a href="benchmarks.html">Benchmark matrix &amp; method →</a></div>
 
 <h2 id="limits">What is not there yet</h2>
-<p>Scandal focuses on common columnar formats and read paths first. Several areas are intentionally out of scope or not yet built:</p>
+<p>ScanDAL focuses on common columnar formats and read paths first. Several areas are intentionally out of scope or not yet built:</p>
 <ul>
   <li><strong>Read-only.</strong> No writes, sorted-run merges, or compaction.</li>
   <li><strong>No sorted streaming key probes.</strong> Position lookups (<code>Gather</code>) and static/dynamic <code>IN</code> filters exist; streaming sorted-key semi/anti-joins do not.</li>
