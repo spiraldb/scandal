@@ -460,6 +460,21 @@ impl Files {
         reader.read(&self.0, self, span, wait)
     }
 
+    // Listings can carry subsecond modification times while GET sends an
+    // HTTP date. A strong validator identifies the bytes across both APIs.
+    fn pin_object(&self, i: usize, meta: ObjectMeta) -> VortexResult<&Version> {
+        if let Some(old @ Version::Store(listed)) = self.0.version(i)
+            && listed != &meta
+            && listed.size == meta.size
+            && listed.e_tag == meta.e_tag
+            && (listed.version.is_none() || listed.version == meta.version)
+            && !old.revision().is_empty()
+        {
+            return Ok(old);
+        }
+        self.0.pin(i, Version::Store(meta))
+    }
+
     pub async fn pin_positions(self: &Arc<Self>) -> VortexResult<()> {
         futures::future::try_join_all(self.0.locations.iter().enumerate().map(
             |(i, loc)| async move {
@@ -468,7 +483,7 @@ impl Files {
                         .head(url.prefix())
                         .await
                         .map_err(|_| vortex_err!("object read failed for {url}"))?;
-                    self.0.pin(i, Version::Store(meta))?;
+                    self.pin_object(i, meta)?;
                 } else if self.0.version(i).is_none() {
                     self.read(Span {
                         object: u32::try_from(i)?,
@@ -515,7 +530,7 @@ impl Files {
                     .head(url.prefix())
                     .await
                     .map_err(|_| vortex_err!("object read failed for {url}"))?;
-                self.0.pin(i, Version::Store(meta))?;
+                self.pin_object(i, meta)?;
             }
             return Ok(ByteBuffer::empty());
         }
@@ -531,7 +546,7 @@ impl Files {
             .get_opts(url.prefix(), options)
             .await
             .map_err(|_| vortex_err!("object read failed for {url}"))?;
-        let observed = Version::Store(result.meta.clone());
+        let observed = result.meta.clone();
         if result.range != range {
             vortex_bail!("{url}: {:?} came for {range:?}", result.range)
         }
@@ -539,7 +554,7 @@ impl Files {
             .bytes()
             .await
             .map_err(|_| vortex_err!("object read failed for {url}"))?;
-        let version = self.0.pin(i, observed)?;
+        let version = self.pin_object(i, observed)?;
         if self.0.pinned[i].get().is_none() {
             self.0.publish(i, version.revision());
         }
@@ -582,7 +597,7 @@ impl Files {
             if result.range != (span.offset..size) {
                 vortex_bail!("{url}: {:?} came for {span:?}", result.range)
             }
-            files.0.pin(i, Version::Store(result.meta.clone()))?;
+            files.pin_object(i, result.meta.clone())?;
             files.0.issue(span);
             let bytes = result
                 .bytes()

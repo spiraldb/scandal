@@ -76,7 +76,7 @@ def storage(a):
                 if not key.startswith(prefix) or not path.resolve().is_relative_to(root) or not path.is_file():
                     continue
                 stat = path.stat()
-                modified = datetime.fromtimestamp(int(stat.st_mtime), timezone.utc).isoformat()
+                modified = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
                 chunks.append(f"<Contents><Key>{escape(key)}</Key><Size>{stat.st_size}</Size>"
                               f'<ETag>"{stat.st_size:x}"</ETag><LastModified>{modified}</LastModified></Contents>')
             body = ("<ListBucketResult><IsTruncated>false</IsTruncated>"
