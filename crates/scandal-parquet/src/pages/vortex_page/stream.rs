@@ -143,6 +143,7 @@ impl SingleColumnRowGroup<'_> {
                 && selected == expected_count
                 && encoding == Encoding::PLAIN
                 && let Some(zero_copy) = try_decode_single_plain_zero_copy(
+                    allocator,
                     layout,
                     &bytes,
                     n,

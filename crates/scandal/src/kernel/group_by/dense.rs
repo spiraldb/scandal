@@ -79,12 +79,13 @@ impl Groups {
         if self.active.is_empty() {
             self.active.extend(0..len);
         }
-        let take = PrimitiveArray::from_iter(self.first.iter().copied()).into_array();
+        let take = output::primitive(ctx.allocator(), self.first.iter().copied()).into_array();
         let cols = keys
             .iter()
             .map(|key| key.take(take.clone()))
             .collect::<VortexResult<_>>()?;
         let slots = Slots {
+            alloc: ctx.allocator().clone(),
             rows: &self.rows,
             counts: &self.counts,
             active: &self.active,

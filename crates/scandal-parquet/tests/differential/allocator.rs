@@ -1,0 +1,194 @@
+//! Check the actual addresses, including sliced reads, variable-length
+//! payloads and child buffers, while the batch and its export are alive.
+use super::common::{Rng, drive, resolve};
+use allocator_api2::alloc::{AllocError, Allocator, Global, Layout};
+use arrow_array::types::Int64Type;
+use arrow_array::{
+    ArrayRef, BooleanArray, Decimal128Array, Int32Array, ListArray, RecordBatch, StringArray,
+};
+use parking_lot::Mutex;
+use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
+use parquet::schema::types::ColumnPath;
+use scandal::kernel::arrow::ScanArrowExt;
+use scandal::plan::{Emit, Object};
+use scandal::scan::{Config, Query, Scan, Wanted};
+use scandal::session::new_scan_session;
+use std::collections::BTreeMap;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::Constant;
+use vortex_array::dtype::Nullability;
+use vortex_array::memory::MemorySessionExt;
+use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers};
+use vortex_buffer::BufferAllocatorRef;
+use vortex_expr::{col, pack};
+use vortex_functions::expr::list_sum;
+
+#[derive(Debug, Clone, Default)]
+struct Tracking(Arc<Mutex<BTreeMap<usize, usize>>>);
+
+// SAFETY: each block comes from Global and is returned to it with its original layout.
+unsafe impl Allocator for Tracking {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let block = Global.allocate(layout)?;
+        let start = block.cast::<u8>().as_ptr() as usize;
+        self.0.lock().insert(start, start + block.len());
+        Ok(block)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        self.0.lock().remove(&(ptr.as_ptr() as usize));
+        // SAFETY: the caller returns a live block of this allocator.
+        unsafe { Global.deallocate(ptr, layout) }
+    }
+}
+
+impl Tracking {
+    fn owns(&self, bytes: &[u8]) -> bool {
+        let start = bytes.as_ptr() as usize;
+        bytes.is_empty()
+            || self
+                .0
+                .lock()
+                .range(..=start)
+                .next_back()
+                .is_some_and(|(_, &end)| start + bytes.len() <= end)
+    }
+}
+
+#[test]
+fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
+    let rows = 0..512;
+    let input = RecordBatch::try_from_iter([
+        (
+            "plain",
+            Arc::new(StringArray::from_iter_values(
+                rows.clone().map(|i| format!("plain string value {i}")),
+            )) as ArrayRef,
+        ),
+        (
+            "dict",
+            Arc::new(StringArray::from_iter_values(
+                rows.clone().map(|i| format!("dictionary value {}", i % 3)),
+            )),
+        ),
+        (
+            "number",
+            Arc::new(Int32Array::from_iter(
+                rows.clone().map(|i| (i % 3 != 0).then_some(i)),
+            )),
+        ),
+        (
+            "amount",
+            Arc::new(
+                Decimal128Array::from_iter_values(rows.clone().map(i128::from))
+                    .with_precision_and_scale(15, 2)?,
+            ),
+        ),
+        (
+            "flag",
+            Arc::new(BooleanArray::from_iter(
+                rows.clone().map(|i| (i % 7 != 0).then_some(i % 2 == 0)),
+            )),
+        ),
+        (
+            "items",
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                rows.clone()
+                    .map(|i| (i % 5 != 0).then_some([Some(i64::from(i)), None, Some(2)])),
+            )),
+        ),
+    ])?;
+    for compression in [
+        Compression::UNCOMPRESSED,
+        Compression::ZSTD(Default::default()),
+    ] {
+        let properties = WriterProperties::builder()
+            .set_compression(compression)
+            .set_column_dictionary_enabled(ColumnPath::from("plain"), false)
+            .set_dictionary_enabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), input.schema(), Some(properties))?;
+        writer.write(&input)?;
+        let tracker = Tracking::default();
+        let session = new_scan_session().with_allocator(BufferAllocatorRef::new(tracker.clone()));
+        let file = session
+            .allocator()
+            .copy_from(writer.into_inner()?)
+            .freeze()
+            .into_bytes();
+        let mut rng = Rng(42);
+        let plan = resolve(
+            &scandal_parquet::open(0, file.len() as u64, &session),
+            &file,
+            &mut rng,
+            &session,
+        )?;
+        let mut fields = ["plain", "dict", "number", "amount", "flag", "items"]
+            .map(|s| (s, col(s)))
+            .to_vec();
+        fields.push(("sum", list_sum(col("items"))));
+        let query = Query {
+            rows: None,
+            filter: None,
+            emit: Emit::Project(pack(fields, Nullability::NonNullable).bind(plan.dtype())?),
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        let mut config = Config::new(session.clone());
+        config.objects = vec![Object {
+            name: vec![0],
+            revision: vec![],
+        }]
+        .into();
+        let scan = Scan::open(plan, query, config)?;
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let opts = ArrowExportOptions::default().with(CompactBuffers(false));
+        let mut count = 0;
+        let mut n = 0;
+        for batch in drive(|_| {}, &mut rng, &scan, &[file])? {
+            n += batch.array.len();
+            for array in batch.array.depth_first_traversal() {
+                // Constant serializes its inline scalar on demand.
+                if array.is::<Constant>() {
+                    continue;
+                }
+                for handle in array.buffer_handles() {
+                    let buf = handle.as_host();
+                    assert!(
+                        tracker.owns(buf.as_slice()),
+                        "foreign {array} buffer of {} bytes",
+                        buf.len()
+                    );
+                }
+            }
+            let target = session
+                .arrow()
+                .default_arrow_export_field(batch.array.dtype())?;
+            let out = batch.array.export_struct(&target, &opts, &mut ctx)?;
+            let mut stack = vec![out.to_data()];
+            while let Some(data) = stack.pop() {
+                stack.extend_from_slice(data.child_data());
+                for buffer in data
+                    .buffers()
+                    .iter()
+                    .chain(data.nulls().map(|v| v.buffer()))
+                {
+                    assert!(
+                        tracker.owns(buffer.as_slice()),
+                        "foreign {} buffer of {} bytes",
+                        data.data_type(),
+                        buffer.len()
+                    );
+                    count += usize::from(!buffer.is_empty());
+                }
+            }
+        }
+        assert_eq!(n, input.num_rows());
+        assert!(count >= input.num_columns() + 1);
+    }
+    Ok(())
+}

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "linux")]
-use {std::os::fd::AsRawFd, std::os::unix::fs::FileExt, vortex_buffer::ByteBufferMut};
+use {std::os::fd::AsRawFd, std::os::unix::fs::FileExt};
 
 use crate::local::LocalFileDriver;
 use datafusion::catalog::Session;
@@ -22,7 +22,7 @@ use scandal::seam::Load;
 use scandal::values::Store;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
-use vortex_buffer::{Alignment, ByteBuffer};
+use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
@@ -167,7 +167,7 @@ impl FileOps for Local {
 
     fn read(
         &mut self,
-        _: &Self::Context,
+        files: &Self::Context,
         span: Span,
         wait: bool,
     ) -> VortexResult<Option<ByteBuffer>> {
@@ -178,7 +178,8 @@ impl FileOps for Local {
                 return Ok(None);
             }
             self.partial = None;
-            let mut buf = ByteBufferMut::with_capacity_aligned(len, self.alignment);
+            let mut buf =
+                ByteBufferMut::with_capacity_aligned_in(len, self.alignment, files.6.clone());
             let iov = libc::iovec {
                 iov_base: buf.spare_capacity_mut()[..len].as_mut_ptr().cast(),
                 iov_len: len,
@@ -226,6 +227,7 @@ impl FileOps for Local {
             span.offset,
             len,
             self.alignment,
+            files.6.clone(),
         )?))
     }
 }
@@ -272,6 +274,7 @@ pub struct Files(
     Footers,
     bool, // May a pull require blocking I/O?
     pub(crate) Formats,
+    BufferAllocatorRef,
 );
 
 impl Files {
@@ -292,7 +295,13 @@ impl Files {
 
     #[cfg(test)]
     pub(crate) async fn open(places: Vec<Location>) -> VortexResult<Arc<Self>> {
-        let files = Self::new(places, Store::new(usize::MAX), None, defaults())?;
+        let files = Self::new(
+            places,
+            Store::new(usize::MAX),
+            None,
+            defaults(),
+            BufferAllocatorRef::static_ref().clone(),
+        )?;
         files
             .read(Span {
                 object: 0,
@@ -308,6 +317,7 @@ impl Files {
         store: Arc<Store>,
         table: Option<Selection>,
         formats: Formats,
+        allocator: BufferAllocatorRef,
     ) -> VortexResult<Arc<Self>> {
         if places.is_empty() {
             vortex_bail!("a table needs a file")
@@ -322,6 +332,7 @@ impl Files {
             store,
             footers,
             formats,
+            allocator,
         ))
     }
 
@@ -331,15 +342,27 @@ impl Files {
             Location::Object(_, url) => object_name(url.to_string().as_bytes(), args),
         })
     }
-    pub(crate) fn snapshot(list: Directory, store: Arc<Store>, formats: Formats) -> Arc<Self> {
+    pub(crate) fn snapshot(
+        list: Directory,
+        store: Arc<Store>,
+        formats: Formats,
+        allocator: BufferAllocatorRef,
+    ) -> Arc<Self> {
         Self::build(
             list,
             store,
             Footers::Snapshot(formats.max_alignment()),
             formats,
+            allocator,
         )
     }
-    fn build(list: Directory, store: Arc<Store>, footers: Footers, formats: Formats) -> Arc<Self> {
+    fn build(
+        list: Directory,
+        store: Arc<Store>,
+        footers: Footers,
+        formats: Formats,
+        allocator: BufferAllocatorRef,
+    ) -> Arc<Self> {
         let places = &list.locations;
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
@@ -354,6 +377,7 @@ impl Files {
             footers,
             blocking,
             formats,
+            allocator,
         ))
     }
 
@@ -510,7 +534,16 @@ impl Files {
         if self.0.pinned[i].get().is_none() {
             self.0.publish(i, version.revision());
         }
-        Ok(ByteBuffer::from(bytes).aligned(alignment))
+        Ok(self.store_bytes(ByteBuffer::from(bytes), alignment))
+    }
+
+    fn store_bytes(&self, bytes: ByteBuffer, alignment: Alignment) -> ByteBuffer {
+        if self.6.ptr_eq(BufferAllocatorRef::static_ref()) {
+            bytes.aligned(alignment)
+        } else {
+            ByteBufferMut::copy_from_aligned_in(bytes.as_slice(), alignment, self.6.clone())
+                .freeze()
+        }
     }
 
     // Whole metadata and footer suffixes both discover the revision
@@ -560,9 +593,9 @@ impl Files {
             Ok((
                 span,
                 if suffix {
-                    bytes.aligned(files.alignment(location))
+                    files.store_bytes(bytes, files.alignment(location))
                 } else {
-                    bytes
+                    files.store_bytes(bytes, Alignment::none())
                 },
             ))
         })
@@ -1175,6 +1208,7 @@ fn positions_do_not_cross_tables_in_one_file() {
                 Options::from([(key.into(), name.into())]),
             )),
             defaults(),
+            BufferAllocatorRef::static_ref().clone(),
         )
         .unwrap();
         files

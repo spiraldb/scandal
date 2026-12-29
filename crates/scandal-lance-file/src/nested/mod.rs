@@ -13,8 +13,9 @@ pub(crate) use blocks::{Block, Blocks};
 pub(crate) use levels::Parts;
 use levels::Path;
 use scandal::plan::{Ancestors, Children, ColumnPlan as Plan, PhysicalPath, SchemaEvolution};
-use vortex_array::arrays::{FixedSizeListArray, ListViewArray, MapArray, PrimitiveArray};
+use vortex_array::arrays::{FixedSizeListArray, ListViewArray, MapArray};
 use vortex_array::dtype::DType;
+use vortex_array::memory::MemorySessionExt;
 
 use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -175,13 +176,11 @@ impl Node {
                 let elements = self.children[0].assemble(paths, depth + 1, count)?;
                 if let DType::Map(map, _) = &ty {
                     let map = map.clone();
-                    let offsets = PrimitiveArray::from_iter(
-                        layer.offsets[..usize::try_from(rows)?].iter().copied(),
-                    )
-                    .into_array();
-                    let sizes =
-                        PrimitiveArray::from_iter(layer.offsets.windows(2).map(|w| w[1] - w[0]))
-                            .into_array();
+                    let len = usize::try_from(rows)?;
+                    let offsets = layer.offsets.slice(..len).into_array();
+                    let mut sizes = self.session.allocator().with_capacity(len);
+                    sizes.extend(layer.offsets.windows(2).map(|w| w[1] - w[0]));
+                    let sizes = sizes.freeze().into_array();
                     let session = self.session.clone();
                     Plan::array(rows, ty, elements.array_value()?, move |a| {
                         let entries = ListViewArray::try_new(
@@ -194,9 +193,7 @@ impl Node {
                         Ok(MapArray::try_new(map.clone(), entries)?.into_array())
                     })
                 } else {
-                    let offsets = Plan::resident(
-                        PrimitiveArray::from_iter(layer.offsets.iter().copied()).into_array(),
-                    );
+                    let offsets = Plan::resident(layer.offsets.clone().into_array());
                     Plan::list(ty, offsets, elements, None)?
                 }
             }

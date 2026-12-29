@@ -41,9 +41,9 @@ fn constant_nulls_cover_each_repetition() -> VortexResult<()> {
         ]))
     })?;
     let path = Path::decode(&[parts], 0..3, &[(None, true); 2], &data)?;
-    assert_eq!(path.layers[0].offsets, [0, 2, 4, 6]);
+    assert_eq!(path.layers[0].offsets.as_slice(), [0, 2, 4, 6]);
     assert_eq!(path.values.rows(), 6);
-    assert_eq!(path.layers[1].valid, [false; 6]);
+    assert!(path.layers[1].valid.iter().eq([false; 6]));
     Ok(())
 }
 
@@ -97,7 +97,7 @@ fn empty_dictionary_list_needs_no_codes() -> VortexResult<()> {
         Some(dict),
     )?;
     let path = Path::decode(&[Arc::new(parts)], 0..1, &[(None, true); 2], &data)?;
-    assert_eq!(path.layers[0].offsets, [0, 0]);
+    assert_eq!(path.layers[0].offsets.as_slice(), [0, 0]);
     Ok(())
 }
 

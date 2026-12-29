@@ -261,13 +261,13 @@ impl<D: Driver> Flight<D> {
         // A closed shuffle has no unannounced user for a bridged gap.
         // Copy only when ordinary credit covers both allocations.
         let mut copies = d.reads().memory.empty();
-        let pack = d.pack_ranges() && {
+        let pack = d.pack_ranges().filter(|_| {
             let useful = pieces
                 .iter()
                 .map(|(a, _)| a.span.len as usize)
                 .sum::<usize>();
             useful < bytes.0.len() && copies.extend(useful)
-        };
+        });
         let share = 1. / pieces.len() as f64;
         let mut first = true;
         for (addr, piece) in pieces {
@@ -281,8 +281,13 @@ impl<D: Driver> Flight<D> {
             }
             let at = (s.offset - span.offset) as usize;
             let mut part = bytes.slice(at..at + s.len as usize);
-            if pack {
-                let copy = ByteBuffer::copy_from_aligned(part.0.as_slice(), part.0.alignment());
+            if let Some(allocator) = &pack {
+                let copy = vortex_buffer::ByteBufferMut::copy_from_aligned_in(
+                    part.0.as_slice(),
+                    part.0.alignment(),
+                    allocator.clone(),
+                )
+                .freeze();
                 part = d
                     .reads()
                     .paid(addr, copy, copies.split(s.len as usize).unwrap());
@@ -327,8 +332,8 @@ pub(crate) trait Driver: Sized {
     fn transfer_limit(&self) -> u64 {
         u64::MAX
     }
-    fn pack_ranges(&self) -> bool {
-        false
+    fn pack_ranges(&self) -> Option<vortex_buffer::BufferAllocatorRef> {
+        None
     }
     fn decode_room(&self) -> usize {
         self.reads().traffic.flying.load(Relaxed)

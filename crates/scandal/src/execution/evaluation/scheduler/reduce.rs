@@ -171,7 +171,11 @@ impl File {
                 let array = if program.projects_positions
                     || program.query.live() && crate::kernel::project::expr_contains_row_idx(expr)
                 {
-                    crate::kernel::project::execute_with(batch.apply(expr)?, &mut ctx, &mut values)?
+                    crate::kernel::project::execute_with(
+                        batch.apply(expr, ctx.allocator())?,
+                        &mut ctx,
+                        &mut values,
+                    )?
                 } else {
                     crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)?
                 };

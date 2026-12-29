@@ -5,7 +5,7 @@ use arrow_schema::{DataType, Field, extension::EXTENSION_TYPE_NAME_KEY};
 use vortex_array::arrays::{FixedSizeListArray, ListArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray};
+use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, IntoVortexArray, level_validity};
 use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -38,6 +38,18 @@ pub fn count_arrow_leaves(dt: &DataType) -> usize {
 /// DType::Binary` or pruned-shredded `Variant` overrides are needed, and recursively handles
 /// arbitrary nesting of `FixedSizeBinary(N)`, `Map`, `List`, `FixedSizeList`, `Struct`, and `Variant`.
 pub fn import_arrow_to_vortex(
+    array: ArrowArrayRef,
+    arrow_field: &Field,
+    target_dtype: &DType,
+    session: &VortexSession,
+) -> VortexResult<ArrayRef> {
+    // The nested Arrow reader owns the backing data and validity. Transfer
+    // the complete tree once, including any offsets rebased during import.
+    let array = import_node(array, arrow_field, target_dtype, session)?;
+    scandal::session::import_array(array, &session.create_execution_ctx())
+}
+
+fn import_node(
     array: ArrowArrayRef,
     arrow_field: &Field,
     target_dtype: &DType,
@@ -152,7 +164,7 @@ fn import_custom_node(
                 let child_dt = sf
                     .field_by_index(idx)
                     .ok_or_else(|| vortex_err!("Missing struct field {idx}"))?;
-                cols.push(import_arrow_to_vortex(
+                cols.push(import_node(
                     Arc::clone(col),
                     child_af.as_ref(),
                     &child_dt,
@@ -221,12 +233,8 @@ fn import_custom_node(
                 .as_any()
                 .downcast_ref::<arrow_array::FixedSizeListArray>()
                 .ok_or_else(|| vortex_err!("Expected Arrow FixedSizeListArray"))?;
-            let elements = import_arrow_to_vortex(
-                Arc::clone(fsl.values()),
-                elem_af.as_ref(),
-                elem_dt,
-                session,
-            )?;
+            let elements =
+                import_node(Arc::clone(fsl.values()), elem_af.as_ref(), elem_dt, session)?;
             let validity = level_validity(fsl.nulls(), nullability.is_nullable())?;
             Ok(
                 FixedSizeListArray::try_new(elements, *list_size, validity, fsl.len())?
@@ -246,13 +254,13 @@ fn import_custom_node(
             let last = usize::try_from(map.offsets()[map.offsets().len() - 1])
                 .map_err(|e| vortex_err!("Negative MapArray end offset: {e}"))?;
             let trimmed_entries = map.entries().slice(first, last - first);
-            let keys = import_arrow_to_vortex(
+            let keys = import_node(
                 Arc::clone(trimmed_entries.column(0)),
                 entry_fields[0].as_ref(),
                 &map_dtype.key_dtype(),
                 session,
             )?;
-            let vals = import_arrow_to_vortex(
+            let vals = import_node(
                 Arc::clone(trimmed_entries.column(1)),
                 entry_fields[1].as_ref(),
                 &map_dtype.value_dtype(),
@@ -305,7 +313,7 @@ where
     let first = raw_offs[0].as_usize();
     let last = raw_offs[raw_offs.len() - 1].as_usize();
     let sliced_values = list.values().slice(first, last - first);
-    let elements = import_arrow_to_vortex(sliced_values, elem_af, elem_dt, session)?;
+    let elements = import_node(sliced_values, elem_af, elem_dt, session)?;
     let offsets_arr = if first == 0 {
         raw_offs.clone().into_array()
     } else {
@@ -331,7 +339,7 @@ fn import_generic_list_view<O>(
 where
     O: arrow_array::OffsetSizeTrait + vortex_array::dtype::NativePType,
 {
-    let elements = import_arrow_to_vortex(Arc::clone(lv.values()), elem_af, elem_dt, session)?;
+    let elements = import_node(Arc::clone(lv.values()), elem_af, elem_dt, session)?;
     let offsets = lv.offsets().clone().into_array();
     let sizes = lv.sizes().clone().into_array();
     let validity = level_validity(lv.nulls(), nullable)?;
@@ -380,16 +388,11 @@ fn import_variant_struct(
             "metadata" => {
                 let meta_dt = DType::Binary(Nullability::NonNullable);
                 let meta_f = child_af.as_ref().clone().with_nullable(false);
-                metadata_arr = Some(import_arrow_to_vortex(
-                    Arc::clone(col),
-                    &meta_f,
-                    &meta_dt,
-                    session,
-                )?);
+                metadata_arr = Some(import_node(Arc::clone(col), &meta_f, &meta_dt, session)?);
             }
             "value" => {
                 let val_dt = DType::Binary(child_af.is_nullable().into());
-                value_arr = Some(import_arrow_to_vortex(
+                value_arr = Some(import_node(
                     Arc::clone(col),
                     child_af.as_ref(),
                     &val_dt,
@@ -398,7 +401,7 @@ fn import_variant_struct(
             }
             "typed_value" => {
                 let tv_dt = arrow_field_to_vortex_dtype(child_af.as_ref(), session)?;
-                typed_value_arr = Some(import_arrow_to_vortex(
+                typed_value_arr = Some(import_node(
                     Arc::clone(col),
                     child_af.as_ref(),
                     &tv_dt,

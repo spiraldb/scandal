@@ -19,7 +19,7 @@ fn extent(b: &ByteBuffer) -> Range<usize> {
 
 /// Walk buffers in Vortex order, borrowing the page and selection
 /// buffers of a packed stream. No array handles escape the visit.
-fn visit(array: &ArrayRef, owned: bool, f: &mut impl FnMut(&ByteBuffer)) {
+pub(crate) fn visit(array: &ArrayRef, owned: bool, f: &mut impl FnMut(&ByteBuffer)) {
     // Boolean constants serialize an inline scalar on each buffer access.
     if owned && array.dtype().is_boolean() && array.is::<vortex_array::arrays::Constant>() {
         return;

@@ -71,9 +71,9 @@ pub(in crate::kernel::group_by) fn ordered_sum(
             }),
             _ => return Ok(None),
         }
-        populated(sums, dt, plain)?
+        populated(ctx.allocator(), sums, dt, plain)?
     } else if matches!(column.source, Source::Values) {
-        populated(&column.values, dt, plain)?
+        populated(ctx.allocator(), &column.values, dt, plain)?
     } else {
         let mut values = Vec::with_capacity(n);
         let mut buffers = vec![[0; BLOCK]; inputs.columns.len()];
@@ -85,17 +85,19 @@ pub(in crate::kernel::group_by) fn ordered_sum(
             }
             values.extend_from_slice(&buffers[index][..size]);
         }
-        populated(&values, dt, plain)?
+        populated(ctx.allocator(), &values, dt, plain)?
     };
     Ok(Some(sum))
 }
 
 fn populated(
+    alloc: &BufferAllocatorRef,
     values: &[i64],
     dt: vortex_array::dtype::DecimalDType,
     plain: bool,
 ) -> VortexResult<ArrayRef> {
     let sum = narrow::wide_decimal(
+        alloc,
         values.iter().copied(),
         dt,
         if plain {

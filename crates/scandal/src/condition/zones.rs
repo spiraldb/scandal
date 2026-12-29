@@ -11,13 +11,13 @@ pub trait Membership: std::fmt::Debug + Send + Sync {
     }
 }
 
+use crate::kernel::output;
 use crate::operator::scan::ColumnFacts;
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_float_ptype};
-use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
@@ -382,8 +382,7 @@ impl ZoneTable {
         let scalars = |target: &DType,
                        get: fn(&Zone) -> Option<&Scalar>|
          -> VortexResult<ArrayRef> {
-            let mut out =
-                builder_with_capacity_in(target, zones.len(), BufferAllocatorRef::static_ref());
+            let mut out = builder_with_capacity_in(target, zones.len(), ctx.allocator());
             for zone in zones {
                 match get(zone) {
                     Some(value) if !value.is_null() => out.append_scalar(&value.cast(target)?)?,
@@ -393,7 +392,7 @@ impl ZoneTable {
             Ok(out.finish())
         };
         let counts = |get: fn(&Zone) -> Option<u64>| {
-            PrimitiveArray::from_option_iter(zones.iter().map(get)).into_array()
+            output::nullable(ctx.allocator(), zones.iter().map(get)).into_array()
         };
         let mut sums = zones.iter().filter_map(|z| z.sum.as_ref());
         let sum = if let Some(first) = sums.next() {
@@ -579,7 +578,8 @@ fn clean_bound(
                     .collect();
             }
             let clean = |value: T| if value == zero { zero } else { value };
-            PrimitiveArray::from_option_iter(
+            output::nullable(
+                ctx.allocator(),
                 source
                     .iter()
                     .zip(valid.iter())

@@ -504,17 +504,15 @@ impl Slots<'_> {
                     {
                         return Ok(None);
                     }
-                    let sum = if matches!(kind, SumKind::SumV2 { .. }) {
-                        DecimalArray::from_iter(values, dt).into_array()
-                    } else {
-                        DecimalArray::from_option_iter(values.map(Some), dt).into_array()
-                    };
+                    let sum =
+                        output::decimal(&self.alloc, values.map(Some), dt, kind.sum_nullability())
+                            .into_array();
                     self.populated(kind, sum)?
                 }
                 Some((index, kind, decimal)) => {
                     self.export_narrow(kind, |s| sums[s * width + index], decimal)?
                 }
-                None => PrimitiveArray::from_iter(self.active.iter().map(|&s| self.counts[s]))
+                None => output::primitive(&self.alloc, self.active.iter().map(|&s| self.counts[s]))
                     .into_array(),
             });
         }

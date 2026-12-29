@@ -1,7 +1,7 @@
 //! Decode dictionary codes for the selected rows.
 use crate::pages::{HybridRleDecoder, PageValidity};
 use vortex_buffer::filter::append_filtered;
-use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
+use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
@@ -30,6 +30,7 @@ pub fn append_dict_codes(
     slice_len: usize,
     mask: Option<&Mask>,
     expected_count: usize,
+    allocator: &BufferAllocatorRef,
     codes: &mut BufferMut<u32>,
     scratch: &mut BufferMut<u32>,
     validity: &mut Option<BitBufferMut>,
@@ -83,7 +84,7 @@ pub fn append_dict_codes(
             present_count,
         } => {
             let vbits = validity.get_or_insert_with(|| {
-                let mut b = BitBufferMut::with_capacity(expected_count);
+                let mut b = BitBufferMut::with_capacity_in(expected_count, allocator.clone());
                 b.append_n(true, prior);
                 b
             });

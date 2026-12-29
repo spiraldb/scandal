@@ -25,7 +25,10 @@ use parquet::file::page_index::offset_index::PageLocation;
 use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Step};
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
+use vortex_array::memory::MemorySessionExt;
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
+use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::ParquetBloom;
@@ -248,16 +251,22 @@ impl Window {
         };
         let flags = (0..pack.flags)
             .map(|depth| {
+                let allocator = pack.footer.session.allocator();
                 Plan::array(
                     rows,
                     DType::Bool(Nullability::NonNullable),
                     batch.clone(),
                     move |batch| {
                         let array = descend(&batch, depth);
-                        Ok(
-                            BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i)))
-                                .into_array(),
+                        Ok(BoolArray::new(
+                            BitBuffer::collect_bool_in(
+                                array.len(),
+                                |i| array.is_valid(i),
+                                allocator.clone(),
+                            ),
+                            Validity::NonNullable,
                         )
+                        .into_array())
                     },
                 )
             })

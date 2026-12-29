@@ -18,7 +18,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
-use vortex_array::{ArrayRef, Canonical, IntoArray};
+use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
@@ -93,6 +93,7 @@ impl Dictionary {
         meta: &ColumnChunkMetaData,
         dtype: &DType,
         output: &DType,
+        allocator: BufferAllocatorRef,
     ) -> Self {
         // A whole chunk already paid for the bytes. Its dictionary
         // has the same physical identity as a separately read page.
@@ -116,7 +117,7 @@ impl Dictionary {
             Ok(Step::Ready(page, weight))
         });
         let page = page.keyed_range::<Page>(span, ordinal);
-        Self::from_page(page, meta, dtype, output)
+        Self::from_page(page, meta, dtype, output, allocator)
     }
 
     pub(crate) fn from_page(
@@ -124,6 +125,7 @@ impl Dictionary {
         meta: &ColumnChunkMetaData,
         dtype: &DType,
         output: &DType,
+        allocator: BufferAllocatorRef,
     ) -> Self {
         let (column, target, ty) = (
             meta.column_descr_ptr(),
@@ -131,9 +133,15 @@ impl Dictionary {
             output.as_nonnullable(),
         );
         let values = ColumnPlan::read_entries(ty.clone(), page, move |page| {
-            let array = Self::decode(&page, &column, &target, &ty)?;
-            // BYTE_ARRAY views share the page payload.
-            let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY {
+            let mut array =
+                ParquetDictDecoder::decode_eager_values(&page, &column, &target, &allocator)?;
+            if array.dtype() != &ty {
+                array = array.cast(ty.clone())?;
+            }
+            // Only the default allocator can share the page payload.
+            let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY
+                && allocator.ptr_eq(BufferAllocatorRef::static_ref())
+            {
                 array.len() * size_of::<BinaryView>()
             } else {
                 usize::try_from(array.nbytes()).vortex_expect("buffer fits the address space")
@@ -141,26 +149,6 @@ impl Dictionary {
             Ok(Step::Ready(array, weight))
         });
         Self { values }
-    }
-
-    pub(crate) fn decode(
-        page: &Page,
-        column: &parquet::schema::types::ColumnDescPtr,
-        target: &DType,
-        ty: &DType,
-    ) -> VortexResult<ArrayRef> {
-        // The general decoder adds a placeholder for null codes. Keep the
-        // actual cardinality here for both evidence and code validation.
-        if matches!(page, Page::DictionaryPage { num_values: 0, .. }) {
-            ParquetDictDecoder::dictionary_payload(page)?;
-            return Ok(Canonical::empty(ty).into_array());
-        }
-        let array = ParquetDictDecoder::decode_eager_values(page, column, target)?;
-        if array.dtype() == ty {
-            Ok(array)
-        } else {
-            array.cast(ty.clone())
-        }
     }
 
     pub fn page(raw: &Bytes, offset: u64, meta: &ColumnChunkMetaData) -> VortexResult<Page> {
@@ -171,7 +159,7 @@ impl Dictionary {
 
 /// Codes of the selected rows of consecutive pages.
 pub(crate) struct Codes {
-    pooled: bool,
+    allocator: BufferAllocatorRef,
     codes: BufferMut<u32>,
     scratch: BufferMut<u32>,
     validity: Option<BitBufferMut>,
@@ -186,7 +174,7 @@ impl Codes {
         let capacity = expected + FILTER_SLACK_BYTES / size_of::<u32>();
         let pooled = allocator.ptr_eq(BufferAllocatorRef::static_ref());
         Self {
-            pooled,
+            allocator: allocator.clone(),
             codes: if pooled {
                 CodeStorage::acquire(capacity)
             } else {
@@ -214,6 +202,7 @@ impl Codes {
             len,
             mask,
             self.expected,
+            &self.allocator,
             &mut self.codes,
             &mut self.scratch,
             &mut self.validity,
@@ -223,7 +212,7 @@ impl Codes {
     pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
         let validity = finalize_validity(self.validity, dtype)?;
         CodeStorage::release(self.scratch);
-        let values = if self.pooled {
+        let values = if self.allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
             CodeStorage::share(self.codes)
         } else {
             self.codes.freeze()
@@ -286,7 +275,15 @@ mod tests {
             len: raw.len() as u32,
         };
         let ty = DType::Utf8(Nullability::NonNullable);
-        let dictionary = Dictionary::new(span, None, 0, meta, &ty, &ty);
+        let dictionary = Dictionary::new(
+            span,
+            None,
+            0,
+            meta,
+            &ty,
+            &ty,
+            BufferAllocatorRef::statically_allocated(),
+        );
         let extent = dictionary.values.refinement().unwrap().erase();
         let [Need::Value(values)] = extent.inputs() else {
             panic!()

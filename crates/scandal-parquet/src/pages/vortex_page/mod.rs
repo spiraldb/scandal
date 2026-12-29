@@ -763,7 +763,7 @@ impl LikeKernel for ParquetPage {
         array: ArrayView<'_, Self>,
         pattern: &ArrayRef,
         options: LikeOptions,
-        _: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let data = array.data();
         if data.encoding != Encoding::PLAIN || !array.dtype().is_utf8() {
@@ -784,6 +784,7 @@ impl LikeKernel for ParquetPage {
             array.len(),
             literal.as_bytes(),
             options.negated,
+            ctx.allocator(),
         )?;
         let nullable = array.dtype().is_nullable() || pattern.dtype().is_nullable();
         Ok(Some(

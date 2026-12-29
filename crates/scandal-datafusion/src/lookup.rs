@@ -17,6 +17,7 @@ use scandal::scan::LinkEstimate;
 use scandal::seam::Load;
 use scandal::values::Store;
 use tokio::sync::Notify;
+use vortex_array::memory::MemorySessionExt;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -124,6 +125,7 @@ impl<'a> Resolver<'a> {
             list,
             Arc::clone(&self.store),
             self.formats.clone(),
+            self.session.allocator(),
         ))
     }
 
@@ -131,7 +133,12 @@ impl<'a> Resolver<'a> {
         let list = Directory::from_plan(&plan, |p| self.location(&p))
             .map_err(to_df)?
             .with_metadata(metadata.map(|f| &f.0));
-        let files = Files::snapshot(list, Arc::clone(&self.store), self.formats.clone());
+        let files = Files::snapshot(
+            list,
+            Arc::clone(&self.store),
+            self.formats.clone(),
+            self.session.allocator(),
+        );
         ScandalTable::from_plan(files, plan, self.session.clone(), None)
     }
 

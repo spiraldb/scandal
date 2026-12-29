@@ -59,6 +59,7 @@ impl GroupLists {
 }
 
 pub(super) struct Slots<'a> {
+    pub(super) alloc: BufferAllocatorRef,
     pub(super) rows: &'a [u32],
     pub(super) counts: &'a [u64],
     pub(super) active: &'a [usize],
@@ -171,10 +172,12 @@ impl Integers {
         let names = group_by_field_names(cols.len(), aggs.len());
         let n = slots.active.len();
         let count = || {
-            PrimitiveArray::from_iter(slots.active.iter().map(|&s| slots.counts[s])).into_array()
+            output::primitive(&slots.alloc, slots.active.iter().map(|&s| slots.counts[s]))
+                .into_array()
         };
-        let column =
-            |v: &[i64]| PrimitiveArray::from_iter(slots.active.iter().map(|&s| v[s])).into_array();
+        let column = |v: &[i64]| {
+            output::primitive(&slots.alloc, slots.active.iter().map(|&s| v[s])).into_array()
+        };
         for req in aggs {
             cols.push(match FastAggKind::classify(req, &req.input_dtype()) {
                 Some(FastAggKind::Integer(IntegerOp::Min)) => {
@@ -385,14 +388,18 @@ pub(super) fn singleton_groups(
                     ConstantArray::new(Scalar::from(u64::from(valid.all_true() == count_valid)), n)
                         .into_array()
                 } else {
-                    PrimitiveArray::from_iter(valid.iter().map(|v| u64::from(v == count_valid)))
-                        .into_array()
+                    output::primitive(
+                        ctx.allocator(),
+                        valid.iter().map(|v| u64::from(v == count_valid)),
+                    )
+                    .into_array()
                 }
             }
             Some(kind @ (FastAggKind::MinF64 { .. } | FastAggKind::MaxF64 { .. }))
                 if n <= u32::MAX as usize =>
             {
                 Slots {
+                    alloc: ctx.allocator().clone(),
                     rows: &(0..n as u32).collect::<Vec<_>>(),
                     counts: &vec![1; n],
                     active: &(0..n).collect::<Vec<_>>(),
@@ -450,6 +457,7 @@ mod tests {
     fn byte_extrema_match_grouped_and_singleton_partials() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let slots = Slots {
+            alloc: ctx.allocator().clone(),
             rows: &[1, 3, 4, 3, 1, 4, 3, 1],
             counts: &[0, 3, 0, 3, 2],
             active: &[4, 1, 3],
@@ -516,6 +524,7 @@ mod tests {
     fn integer_sum_preserves_prefix_overflow_and_all_null_groups() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let slots = Slots {
+            alloc: ctx.allocator().clone(),
             rows: &[1, 0, 2, 1, 0, 2, 1],
             counts: &[2, 3, 2],
             active: &[2, 0, 1],
@@ -570,6 +579,7 @@ mod tests {
             let rows: Vec<_> = (0..n).flat_map(|_| [1u32, 4]).collect();
             let counts = [0, n as u64, 0, 0, n as u64];
             let slots = Slots {
+                alloc: ctx.allocator().clone(),
                 rows: &rows,
                 counts: &counts,
                 active: &[1, 4],
@@ -690,6 +700,7 @@ mod tests {
                 counts[r as usize] += 1;
             }
             let slots = Slots {
+                alloc: ctx.allocator().clone(),
                 rows: &rows,
                 counts: &counts,
                 active: &[0, 1, 2],
@@ -744,6 +755,7 @@ mod tests {
             counts[r as usize] += 1;
         }
         let slots = Slots {
+            alloc: ctx.allocator().clone(),
             rows: &rows,
             counts: &counts,
             active: &[0, 1, 2],
@@ -949,6 +961,7 @@ mod tests {
         let rows = [0_u32, 1, 0, 1, 0, 1];
         let counts = [3_u64, 3];
         let slots = Slots {
+            alloc: ctx.allocator().clone(),
             rows: &rows,
             counts: &counts,
             active: &[0, 1],
@@ -1040,6 +1053,7 @@ mod tests {
         let d_dict = DictArray::try_new(dict_codes, dict_vals)?.into_array();
 
         let slots = Slots {
+            alloc: ctx.allocator().clone(),
             rows: &[0, 1, 0, 2, 1, 0],
             counts: &[3, 2, 1],
             active: &[2, 0, 1],

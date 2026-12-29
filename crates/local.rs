@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::sync::Arc;
-use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
+use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
 pub(crate) struct LocalFileDriver;
 impl LocalFileDriver {
@@ -22,8 +22,9 @@ impl LocalFileDriver {
         offset: u64,
         length: usize,
         align: Alignment,
+        allocator: BufferAllocatorRef,
     ) -> SharedVortexResult<ByteBuffer> {
-        read_exact_positional_aligned(file, length, align, offset)
+        read_exact_positional_aligned(file, length, align, offset, allocator)
     }
 }
 
@@ -37,6 +38,7 @@ fn read_exact_positional_aligned(
     length: usize,
     align: Alignment,
     offset: u64,
+    allocator: BufferAllocatorRef,
 ) -> SharedVortexResult<ByteBuffer> {
     unsafe extern "C" {
         fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
@@ -45,7 +47,7 @@ fn read_exact_positional_aligned(
     if length == 0 {
         return Ok(ByteBufferMut::empty_aligned(align).freeze());
     }
-    let mut buf = ByteBufferMut::with_capacity_aligned(length, align);
+    let mut buf = ByteBufferMut::with_capacity_aligned_in(length, align, allocator);
     let spare = buf.spare_capacity_mut();
     if spare.len() < length {
         return Err(Arc::new(vortex_err!(
@@ -115,8 +117,9 @@ fn read_exact_positional_aligned(
     length: usize,
     align: Alignment,
     mut offset: u64,
+    allocator: BufferAllocatorRef,
 ) -> SharedVortexResult<ByteBuffer> {
-    let mut buf = ByteBufferMut::zeroed_aligned(length, align);
+    let mut buf = ByteBufferMut::zeroed_aligned_in(length, align, allocator);
     let mut dst = buf.as_mut_slice();
     #[cfg(windows)]
     {

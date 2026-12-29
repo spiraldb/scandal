@@ -187,7 +187,8 @@ pub(super) fn try_eval_dict_key_group_by(
             })?;
         }
 
-        let key_col = materialize_dict_hit_keys(&values, &hit_codes, saw_null, key_dtype)?;
+        let key_col =
+            materialize_dict_hit_keys(&values, &hit_codes, saw_null, key_dtype, ctx.allocator())?;
         let out_len = key_col.len();
         return Ok(Some(
             StructArray::try_new(names, vec![key_col], out_len, Validity::NonNullable)?
@@ -251,7 +252,8 @@ pub(super) fn try_eval_dict_key_group_by(
         return singleton_groups(batch, vec![key], aggs, ctx).map(Some);
     }
     let saw_null = null_slot.is_some();
-    let key_col = materialize_dict_hit_keys(&values, hit_codes, saw_null, key_dtype)?;
+    let key_col =
+        materialize_dict_hit_keys(&values, hit_codes, saw_null, key_dtype, ctx.allocator())?;
     // Codes need not be unique by logical value. For example a null code
     // and a code pointing at a null value belong to one group. Splitting a
     // group by code can reorder its rows even if each slot is stable.
@@ -264,6 +266,7 @@ pub(super) fn try_eval_dict_key_group_by(
         return Ok(None);
     }
     Slots {
+        alloc: ctx.allocator().clone(),
         rows: row_slots,
         counts: group_counts,
         active: active_slots,
@@ -277,11 +280,12 @@ fn materialize_dict_hit_keys(
     hit_codes: &[u32],
     saw_null: bool,
     out_dtype: &DType,
+    alloc: &BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
     let taken = if hit_codes.is_empty() {
         None
     } else {
-        let idx = PrimitiveArray::from_iter(hit_codes.iter().copied()).into_array();
+        let idx = output::primitive(alloc, hit_codes.iter().copied()).into_array();
         Some(values.take(idx)?)
     };
     let out = match (taken, saw_null) {

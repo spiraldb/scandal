@@ -8,7 +8,7 @@ use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, Scala
 use vortex_array::stats::{Precision, Stat};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_buffer::Buffer;
+use vortex_buffer::{BitBuffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
@@ -131,11 +131,12 @@ impl MinuteOp {
         let xs = values.as_slice::<i64>();
         let validity = values.validity()?;
         let finite = xs.iter().all(|&x| x != i64::MAX && x != -i64::MAX);
-        let mut result = match unit {
-            60 => self.divide::<60>(xs),
-            60_000 => self.divide::<60_000>(xs),
-            60_000_000 => self.divide::<60_000_000>(xs),
-            60_000_000_000 => self.divide::<60_000_000_000>(xs),
+        let mut result = ctx.allocator().with_capacity::<i64>(xs.len());
+        match unit {
+            60 => self.divide::<60>(xs, &mut result),
+            60_000 => self.divide::<60_000>(xs, &mut result),
+            60_000_000 => self.divide::<60_000_000>(xs, &mut result),
+            60_000_000_000 => self.divide::<60_000_000_000>(xs, &mut result),
             _ => unreachable!(),
         };
         let validity = match self {
@@ -145,15 +146,15 @@ impl MinuteOp {
             },
             Self::Extract => {
                 let mask = validity.execute_mask(xs.len(), ctx)?;
-                Validity::from_iter(
-                    xs.iter()
-                        .enumerate()
-                        .map(|(i, &v)| mask.value(i) && v != i64::MAX && v != -i64::MAX),
-                )
+                Validity::from(BitBuffer::collect_bool_in(
+                    xs.len(),
+                    |i| mask.value(i) && xs[i] != i64::MAX && xs[i] != -i64::MAX,
+                    ctx.allocator().clone(),
+                ))
             }
             Self::Truncate => {
                 if !finite {
-                    for (&x, value) in xs.iter().zip(&mut result) {
+                    for (&x, value) in xs.iter().zip(result.iter_mut()) {
                         if x == i64::MAX || x == -i64::MAX {
                             *value = x;
                         }
@@ -162,7 +163,7 @@ impl MinuteOp {
                 validity
             }
         };
-        let array = PrimitiveArray::new(Buffer::from(result), validity).into_array();
+        let array = PrimitiveArray::new(result.freeze(), validity).into_array();
         if self == Self::Extract {
             array.statistics().set(Stat::Min, Precision::inexact(0i64));
             array.statistics().set(Stat::Max, Precision::inexact(59i64));
@@ -170,13 +171,11 @@ impl MinuteOp {
         Ok(array)
     }
 
-    fn divide<const UNIT: i64>(self, xs: &[i64]) -> Vec<i64> {
+    fn divide<const UNIT: i64>(self, xs: &[i64], result: &mut BufferMut<i64>) {
+        let minutes = xs.iter().map(|&x| x.div_euclid(UNIT));
         match self {
-            Self::Extract => xs
-                .iter()
-                .map(|&x| x.div_euclid(UNIT).rem_euclid(60))
-                .collect(),
-            Self::Truncate => xs.iter().map(|&x| x.div_euclid(UNIT)).collect(),
+            Self::Extract => result.extend(minutes.map(|x| x.rem_euclid(60))),
+            Self::Truncate => result.extend(minutes),
         }
     }
 
@@ -196,19 +195,16 @@ impl MinuteOp {
         let values = keys.execute::<PrimitiveArray>(ctx)?;
         let validity = values.validity()?;
         let mask = validity.execute_mask(values.len(), ctx)?;
-        let result = values
-            .as_slice::<i64>()
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                if v == i64::MAX || v == -i64::MAX || !mask.value(i) {
-                    return Ok(v);
-                }
+        let mut result = ctx.allocator().with_capacity::<i64>(values.len());
+        for (i, &v) in values.as_slice::<i64>().iter().enumerate() {
+            result.push(if v == i64::MAX || v == -i64::MAX || !mask.value(i) {
+                v
+            } else {
                 v.checked_mul(unit)
-                    .ok_or_else(|| vortex_err!("timestamp overflow"))
-            })
-            .collect::<VortexResult<Buffer<i64>>>()?;
-        let storage = PrimitiveArray::new(result, validity).into_array();
+                    .ok_or_else(|| vortex_err!("timestamp overflow"))?
+            });
+        }
+        let storage = PrimitiveArray::new(result.freeze(), validity).into_array();
         Ok(ExtensionArray::try_new(ext.clone(), storage)?.into_array())
     }
 }

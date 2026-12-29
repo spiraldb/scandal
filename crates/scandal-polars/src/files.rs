@@ -12,7 +12,7 @@ use scandal::plan::{Cell, Directory, Names, Plan, Span};
 use scandal::scan::LinkEstimate;
 use scandal::seam::Load;
 use vortex_array::ExecutionCtx;
-use vortex_buffer::{Alignment, ByteBuffer};
+use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::{Host, now};
@@ -45,9 +45,9 @@ pub(crate) struct Local(File);
 impl FileOps for Local {
     type Location = PathBuf;
     type Version = Version;
-    type Context = Alignment;
+    type Context = Input;
 
-    fn open(_: &Alignment, path: &PathBuf) -> VortexResult<(Self, Version)> {
+    fn open(_: &Input, path: &PathBuf) -> VortexResult<(Self, Version)> {
         let file = Self(File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?);
         let version = file.version(path)?;
         Ok((file, version))
@@ -58,17 +58,13 @@ impl FileOps for Local {
         Version::new(&m)
     }
 
-    fn read(
-        &mut self,
-        alignment: &Alignment,
-        span: Span,
-        _: bool,
-    ) -> VortexResult<Option<ByteBuffer>> {
+    fn read(&mut self, input: &Input, span: Span, _: bool) -> VortexResult<Option<ByteBuffer>> {
         Ok(Some(LocalFileDriver::read_at(
             &self.0,
             span.offset,
             span.len as usize,
-            *alignment,
+            input.alignment,
+            input.allocator.clone(),
         )?))
     }
 }
@@ -76,19 +72,30 @@ impl FileOps for Local {
 pub(crate) struct Input {
     pub(crate) files: Files<PathBuf, Version>,
     pub(crate) alignment: Alignment,
+    pub(crate) allocator: BufferAllocatorRef,
 }
 
 impl Input {
-    pub fn new(paths: Vec<PathBuf>, alignment: Alignment) -> Arc<Self> {
-        Self::with_args(paths, alignment, &[])
+    pub fn new(
+        paths: Vec<PathBuf>,
+        alignment: Alignment,
+        allocator: BufferAllocatorRef,
+    ) -> Arc<Self> {
+        Self::with_args(paths, alignment, allocator, &[])
     }
 
-    pub fn with_args(paths: Vec<PathBuf>, alignment: Alignment, args: &[String]) -> Arc<Self> {
+    pub fn with_args(
+        paths: Vec<PathBuf>,
+        alignment: Alignment,
+        allocator: BufferAllocatorRef,
+        args: &[String],
+    ) -> Arc<Self> {
         Arc::new(Self {
             files: Files::new(paths, |p| {
                 object_name(p.as_os_str().as_encoded_bytes(), args)
             }),
             alignment,
+            allocator,
         })
     }
 
@@ -98,7 +105,7 @@ impl Input {
 
     pub(crate) fn read(&self, reader: &mut Reader<Local>, span: Span) -> VortexResult<ByteBuffer> {
         let bytes = reader
-            .read(&self.files, &self.alignment, span, true)?
+            .read(&self.files, self, span, true)?
             .ok_or_else(|| vortex_err!("incomplete read"))?;
         let i = span.object as usize;
         if self.pins()[i].get().is_none()

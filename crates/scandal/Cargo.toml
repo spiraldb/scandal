@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow"]
+arrow = ["dep:arrow-array", "dep:arrow-data", "dep:arrow-buffer", "dep:arrow-schema", "dep:vortex-arrow"]
 gather = []
 audit = []
 counters = ["scandal-core/counts"]
@@ -15,6 +15,8 @@ loom = ["dep:loom"]
 
 [dependencies]
 arrow-array = { workspace = true, optional = true }
+arrow-data = { workspace = true, optional = true }
+arrow-buffer = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 vortex-arrow = { workspace = true, optional = true }
 url = "2"
