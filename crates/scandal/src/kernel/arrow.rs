@@ -1,9 +1,5 @@
 //! Export a projected struct into the host's Arrow fields.
 use crate::destination::{Column, Packed};
-use arrow_array::make_array;
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
-use arrow_data::ArrayData;
-use smallvec::SmallVec;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
@@ -18,6 +14,7 @@ use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit};
 
+/// Arrow retains the owners of borrowed inputs and foreign conversions.
 /// Arrow hosts supply the physical schema, including the requested decimal widths.
 pub trait ScanArrowExt {
     fn export_struct(
@@ -36,11 +33,11 @@ impl ScanArrowExt for ArrayRef {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrowArray> {
         let DataType::Struct(fields) = target.data_type() else {
-            return export(self, target, options, ctx);
+            return self.execute_arrow_with_options(Some(target), options, ctx);
         };
         let rows = match self.try_downcast::<Struct>() {
             Ok(rows) => rows,
-            Err(array) => return export(array, target, options, ctx),
+            Err(array) => return array.execute_arrow_with_options(Some(target), options, ctx),
         };
         if target.extension_type_name().is_some()
             || !matches!(
@@ -48,7 +45,9 @@ impl ScanArrowExt for ArrayRef {
                 Validity::AllValid | Validity::NonNullable
             )
         {
-            return export(rows.into_array(), target, options, ctx);
+            return rows
+                .into_array()
+                .execute_arrow_with_options(Some(target), options, ctx);
         }
         let len = rows.len();
         let inputs = rows.into_data_parts().fields;
@@ -57,7 +56,7 @@ impl ScanArrowExt for ArrayRef {
         for (array, field) in inputs.into_iter().zip(fields) {
             let column = match direct(&array, field, ctx.allocator()) {
                 Some(values) => values?,
-                None => export(array, field, options, ctx)?,
+                None => array.execute_arrow_with_options(Some(field), options, ctx)?,
             };
             vortex_ensure!(
                 field.is_nullable() || column.null_count() == 0,
@@ -72,65 +71,6 @@ impl ScanArrowExt for ArrayRef {
             None,
             len,
         )?))
-    }
-}
-
-/// Vortex can delegate conversions to Arrow kernels without an allocator
-/// hook. Keep borrowed input slices and transfer only the new buffers.
-fn export(
-    array: ArrayRef,
-    field: &Field,
-    options: &ArrowExportOptions,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrowArray> {
-    if ctx.allocator().ptr_eq(BufferAllocatorRef::static_ref()) {
-        return array.execute_arrow_with_options(Some(field), options, ctx);
-    }
-    let output = array
-        .clone()
-        .execute_arrow_with_options(Some(field), options, ctx)?;
-    let mut inputs = SmallVec::<[_; 4]>::new();
-    crate::decode::backing::visit(&array, true, &mut |b| {
-        inputs.push(b.as_slice().as_ptr_range())
-    });
-    let mut changed = false;
-    let data = transfer(output.to_data(), &mut |buf| {
-        let range = buf.as_slice().as_ptr_range();
-        if buf.is_empty()
-            || inputs
-                .iter()
-                .any(|i| i.start <= range.start && range.end <= i.end)
-        {
-            return buf.clone();
-        }
-        changed = true;
-        ctx.allocator()
-            .copy_from(buf.as_slice())
-            .freeze()
-            .into_arrow_buffer()
-    });
-    Ok(if changed { make_array(data) } else { output })
-}
-
-fn transfer(data: ArrayData, copy: &mut impl FnMut(&Buffer) -> Buffer) -> ArrayData {
-    let buffers = data.buffers().iter().map(&mut *copy).collect();
-    let children = data
-        .child_data()
-        .iter()
-        .map(|child| transfer(child.clone(), copy))
-        .collect();
-    let nulls = data.nulls().map(|n| {
-        let bits = BooleanBuffer::new(copy(n.buffer()), n.offset(), n.len());
-        // SAFETY: copying the bytes preserves the number of nulls.
-        unsafe { NullBuffer::new_unchecked(bits, n.null_count()) }
-    });
-    // SAFETY: the new buffers have the same contents and preserve Arrow alignment.
-    unsafe {
-        data.into_builder()
-            .buffers(buffers)
-            .child_data(children)
-            .nulls(nulls)
-            .build_unchecked()
     }
 }
 

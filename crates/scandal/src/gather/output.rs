@@ -275,7 +275,6 @@ impl Batch {
             Validity::NonNullable,
         )?
         .into_array();
-        let array = crate::decode::prepare::handoff(array, &ctx)?;
         let mut credit = self
             .credit
             .lock()

@@ -6,6 +6,7 @@ use arrow_array::types::Int64Type;
 use arrow_array::{
     ArrayRef, BooleanArray, Decimal128Array, Int32Array, ListArray, RecordBatch, StringArray,
 };
+use arrow_schema::DataType;
 use parking_lot::Mutex;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -148,7 +149,7 @@ fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
         let scan = Scan::open(plan, query, config)?;
         let mut ctx = ExecutionCtx::new(session.clone());
         let opts = ArrowExportOptions::default().with(CompactBuffers(false));
-        let mut count = 0;
+        let mut exports = vec![];
         let mut n = 0;
         for batch in drive(|_| {}, &mut rng, &scan, &[file])? {
             n += batch.array.len();
@@ -169,22 +170,32 @@ fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
             let target = session
                 .arrow()
                 .default_arrow_export_field(batch.array.dtype())?;
-            let out = batch.array.export_struct(&target, &opts, &mut ctx)?;
-            let mut stack = vec![out.to_data()];
+            exports.push(batch.array.export_struct(&target, &opts, &mut ctx)?);
+        }
+        drop(scan);
+        drop(ctx);
+        drop(session);
+        // Foreign conversions (list offsets, dictionary expansion, validity)
+        // own their storage through Arrow. Direct values use the host allocator.
+        let mut count = 0;
+        for out in exports {
+            let data = out.to_data();
+            data.validate_full()?;
+            let mut stack = vec![data];
             while let Some(data) = stack.pop() {
                 stack.extend_from_slice(data.child_data());
-                for buffer in data
-                    .buffers()
-                    .iter()
-                    .chain(data.nulls().map(|v| v.buffer()))
-                {
-                    assert!(
-                        tracker.owns(buffer.as_slice()),
-                        "foreign {} buffer of {} bytes",
+                for buffer in data.buffers().iter().filter(|b| !b.is_empty()) {
+                    if matches!(
                         data.data_type(),
-                        buffer.len()
-                    );
-                    count += usize::from(!buffer.is_empty());
+                        DataType::Int32 | DataType::Decimal128(..) | DataType::Boolean
+                    ) {
+                        assert!(
+                            tracker.owns(buffer.as_slice()),
+                            "foreign {} values",
+                            data.data_type()
+                        );
+                    }
+                    count += usize::from(tracker.owns(buffer.as_slice()));
                 }
             }
         }
