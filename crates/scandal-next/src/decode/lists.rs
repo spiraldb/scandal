@@ -4,9 +4,8 @@ use super::*;
 use crate::condition::Conditions;
 use crate::execution::evaluation::Membership;
 use scandal_next_list::{Mapping, boundaries};
-use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, ConstantArray, ListArray, PrimitiveArray, StructArray};
+use vortex_array::arrays::{ConstantArray, ListArray, PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Field, FieldMask, Nullability::NonNullable, PType};
 use vortex_array::scalar::Scalar;
@@ -48,9 +47,13 @@ impl Keep {
         all: &[FieldMask],
         element: &DType,
     ) -> Self {
+        let covers = |seen: &[FieldMask], needed: &[FieldMask]| {
+            seen.contains(&FieldMask::All) || needed.iter().all(|m| seen.contains(m))
+        };
         let rest = match element.as_struct_fields_opt() {
             _ if reads.is_empty() => all.to_vec(),
-            None => vec![],
+            _ if covers(&reads, all) => vec![],
+            None => all.to_vec(),
             // A field is read in one go, so one that lacks a part comes whole.
             Some(fields) => fields
                 .names()
@@ -58,8 +61,7 @@ impl Keep {
                 .flat_map(|name| {
                     let field = Field::Name(name.clone());
                     let (seen, needed) = (reads.step(&field), all.step(&field));
-                    let covered =
-                        seen.contains(&FieldMask::All) || needed.iter().all(|m| seen.contains(m));
+                    let covered = covers(&seen, &needed);
                     needed
                         .into_iter()
                         .filter(move |_| !covered)
@@ -78,7 +80,7 @@ impl Keep {
 }
 
 /// Stands for values that no expression looks at, so that types stay whole.
-fn unread(dtype: &DType, rows: u64) -> ArrayRef {
+pub(super) fn unread(dtype: &DType, rows: u64) -> ArrayRef {
     ConstantArray::new(Scalar::default_value(dtype), rows as usize).into_array()
 }
 
@@ -179,11 +181,10 @@ impl<W> Arrived<'_, W> {
         Ok(Some((RowSet::union_all(kept), values)))
     }
 
-    /// The flags hide what the offsets of a null list say.
+    /// Only visible rows reach the offsets.
     pub(crate) fn lists(
         &self,
         plan: &ColumnPlan,
-        valid: Option<(u64, &Arc<ColumnPlan>)>,
         base: u64,
         rows: &RowSet,
         wanted: &Wanted<'_>,
@@ -205,32 +206,14 @@ impl<W> Arrived<'_, W> {
             boundaries(&own).map_err(|e| vortex_err!("offsets: {e:?}"))?
         };
         let whole = &vec![FieldMask::All].into();
-        let flags = valid
-            .map(|(origin, v)| self.chunk(v, origin, &selected, whole, ctx))
-            .transpose()?;
         let starts = self.chunk(offsets, 0, &at, whole, ctx)?;
         let lengths = sizes
             .as_ref()
             .map(|s| self.chunk(s, 0, &own, whole, ctx))
             .transpose()?;
-        let (Some(starts), false, false) = (
-            starts,
-            matches!(flags, Some(None)),
-            matches!(lengths, Some(None)),
-        ) else {
+        let (Some(starts), false) = (starts, matches!(lengths, Some(None))) else {
             return Ok(None);
         };
-        let flags = flags
-            .flatten()
-            .map(|f| {
-                VortexResult::Ok(
-                    f.execute::<BoolArray>(ctx)?
-                        .to_mask_fill_null_false(ctx)?
-                        .iter()
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .transpose()?;
         let starts = numbers(starts, ctx)?;
         let lengths = lengths.flatten().map(|l| numbers(l, ctx)).transpose()?;
         let mapping = match &lengths {
@@ -241,7 +224,7 @@ impl<W> Arrived<'_, W> {
             None => Mapping::Offsets(starts.as_slice::<u64>()),
         };
         let map = mapping
-            .resolve_packed(&own, flags.as_deref(), elements.rows())
+            .resolve_packed(&own, None, elements.rows())
             .map_err(|e| vortex_err!("invalid selected lists: {e:?}"))?;
         if let Some(test) = wanted.membership {
             return test.evaluate(
@@ -279,18 +262,16 @@ impl<W> Arrived<'_, W> {
                 wanted.masks.step(&Field::ElementType),
                 ctx,
             )?,
-            // A fieldless predicate has only a placeholder. The projected
-            // values carry the validity of the element itself.
-            Some((_, _, keep)) if keep.reads.is_empty() => {
+            Some((_, seen, keep)) if keep.rest.is_empty() => Some(seen),
+            // A fieldless predicate has only a placeholder. Lists, like
+            // scalar elements, are projected as a unit after filtering.
+            Some((_, _, keep)) if keep.reads.is_empty() || !elements.dtype().is_struct() => {
                 self.elements(elements, map.rows(), keep.rest.clone(), ctx)?
             }
-            Some((_, seen, keep)) if keep.rest.is_empty() => Some(seen),
             Some((_, seen, keep)) => self
                 .elements(elements, map.rows(), keep.rest.clone(), ctx)?
                 .map(|rest| {
-                    let Some(schema) = elements.dtype().as_struct_fields_opt() else {
-                        return Ok(rest);
-                    };
+                    let schema = elements.dtype().as_struct_fields();
                     let (seen, rest) = (
                         seen.execute::<StructArray>(ctx)?,
                         rest.execute::<StructArray>(ctx)?,
@@ -337,14 +318,11 @@ impl<W> Arrived<'_, W> {
                 PrimitiveArray::from_iter(map.lists().flat_map(|l| l.elements())).into_array(),
             )?;
         }
-        let validity = flags.map_or(Validity::NonNullable, |f| {
-            Validity::Array(BoolArray::from_iter(f).into_array())
-        });
         Ok(Some(
             ListArray::try_new(
                 values,
                 PrimitiveArray::from_iter(ends).into_array(),
-                validity,
+                Validity::NonNullable,
                 ctx,
             )?
             .into_array(),

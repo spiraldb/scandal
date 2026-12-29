@@ -12,6 +12,20 @@ use vortex_error::{VortexResult, vortex_ensure};
 use super::{ColumnPlan, Shape};
 
 impl ColumnPlan {
+    /// A field projected through a nullable parent keeps its physical type.
+    /// The parent still supplies its own flags when the struct is assembled.
+    pub(crate) fn under(self: &Arc<Self>, valid: Arc<Self>) -> Arc<Self> {
+        self.with_validity(self.clone(), valid)
+    }
+
+    pub(crate) fn with_validity(&self, child: Arc<Self>, valid: Arc<Self>) -> Arc<Self> {
+        Arc::new(Self::new(
+            child.rows(),
+            self.dtype().clone(),
+            Shape::Validity { child, valid },
+        ))
+    }
+
     pub(crate) fn mask(
         values: ArrayRef,
         flags: ArrayRef,

@@ -474,6 +474,7 @@ impl Program {
                             && !field.dtype.is_struct()
                             && let Some(p) = &part
                             && let Shape::Validity { child, valid } = p.shape()
+                            && child.dtype() != p.dtype()
                             && self.only_validity(i, false)
                         {
                             Some(Arc::new(ColumnPlan::nullable(

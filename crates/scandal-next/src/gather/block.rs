@@ -2,7 +2,7 @@
 //! across waits. Slots and the ready queue point back weakly.
 use super::*;
 use crate::decode::prepare::compact;
-use crate::decode::{Arrived, Shared, scope::Args};
+use crate::decode::{Arrived, Page, Shared, scope::Args};
 use crate::execution::evaluation::scheduler::Price;
 use crate::plan::{ColumnPlan, Cuts, Need};
 use rustc_hash::FxHashSet;
@@ -51,7 +51,7 @@ pub struct Block {
 
 #[derive(Clone)]
 enum Target {
-    Field(usize, Arc<ColumnPlan>, Option<(Arc<ColumnPlan>, u64)>),
+    Field(usize, Page),
     Open(Arc<Plan>),
     Deletes(Arc<Plan>, Arc<dyn crate::plan::AnyCell>),
 }
@@ -128,7 +128,7 @@ impl Block {
                         continue;
                     }
                     let local = Arc::new(Scope::below(&scope));
-                    let target = Target::Field(col, plan.field(field)?, None);
+                    let target = Target::Field(col, Page::new(plan.field(field)?));
                     Self::schedule(g, users, &local, target, hits.clone());
                 }
             }
@@ -175,8 +175,7 @@ impl Block {
             let Some(w) = slot.as_ref() else { return };
             // A single indivisible leaf input remains shared by every surviving lane.
             if w.args.len() == 1
-                && matches!(&w.target, Target::Field(_, p, None)
-                if matches!(p.shape(), Shape::Leaf(_)) && p.refinement().is_none())
+                && matches!(&w.target, Target::Field(_, page) if page.independent())
             {
                 return;
             }
@@ -390,8 +389,8 @@ impl Work {
         short: &Cell<bool>,
         hits: &mut Vec<Hit>,
     ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
-        let (column, mut plan, mut validity) = match self.target.clone() {
-            Target::Field(column, plan, validity) => (column, plan, validity),
+        let (column, mut page) = match self.target.clone() {
+            Target::Field(column, page) => (column, page),
             Target::Open(plan) => {
                 let Shape::Unopened(cell) = plan.shape() else {
                     unreachable!()
@@ -446,28 +445,20 @@ impl Work {
         let mut whole = false;
         let mut account = None;
         loop {
-            at.hold(&plan);
-            if let Shape::Validity { child, valid } = plan.shape() {
-                // The list decoder applies validity before accessing offsets.
-                if matches!(child.shape(), Shape::List { .. }) {
-                    break;
-                }
-                validity = Some((valid.clone(), 0));
-                plan = child.clone();
-                continue;
-            }
+            let plan = &page.values;
+            at.hold(plan);
             if let Shape::Unopened(cell) | Shape::Packed(cell) = plan.shape()
                 && (matches!(plan.shape(), Shape::Unopened(_)) || plan.refinement().is_none())
             {
                 let Some(open) = at.plan(cell)? else {
                     return Ok(None);
                 };
-                plan = plan.refined(open)?;
+                page = page.descend(plan.refined(open)?, 0);
                 continue;
             }
             let Some(cell) = plan.refinement() else { break };
             let width = &g.widths[column];
-            plan = match at.plan(cell) {
+            let next = match at.plan(cell) {
                 Ok(Some(fine)) => {
                     let fine = plan.refined(fine)?;
                     if let Shape::Concat { row_ends, .. } = fine.shape()
@@ -476,7 +467,7 @@ impl Work {
                         width.store(fine.rows().div_ceil(row_ends.len() as u64), Relaxed);
                         if matches!(plan.shape(), Shape::Leaf(_))
                             && let Some((key, visits)) =
-                                self.visits(g, &plan, row_ends, hits, column)
+                                self.visits(g, plan, row_ends, hits, column)
                         {
                             if Price::keep_leaf(plan.rows(), visits) {
                                 whole = true;
@@ -485,7 +476,7 @@ impl Work {
                             account = Some((key, 0u64));
                         }
                         if row_ends.len() as u64 == plan.rows()
-                            && !layout(g, at, &plan, selected.insert(selection()?), width)
+                            && !layout(g, at, plan, selected.insert(selection()?), width)
                         {
                             break;
                         }
@@ -493,7 +484,7 @@ impl Work {
                     fine
                 }
                 Err(e) if short.get() => return Err(e),
-                Ok(None) if layout(g, at, &plan, selected.insert(selection()?), width) => {
+                Ok(None) if layout(g, at, plan, selected.insert(selection()?), width) => {
                     return Ok(None);
                 }
                 _ => {
@@ -501,7 +492,9 @@ impl Work {
                     break;
                 }
             };
+            page = page.descend(next, 0);
         }
+        let plan = &page.values;
         if let Shape::Concat { row_ends, .. } = plan.shape()
             && row_ends.len() as u64 != plan.rows()
         {
@@ -531,14 +524,11 @@ impl Work {
                 {
                     *paid = paid.saturating_add(row_ends[i] - start);
                 }
-                let flags = validity
-                    .as_ref()
-                    .map(|(valid, base)| (valid.clone(), base + start));
                 Block::schedule(
                     g,
                     &self.users,
                     &scope,
-                    Target::Field(column, plan.get(i)?, flags),
+                    Target::Field(column, page.descend(plan.get(i)?, start)),
                     hits,
                 );
             }
@@ -560,20 +550,13 @@ impl Work {
             compact(a, ctx)
         };
         let mut decode = |rows: &RowSet| -> VortexResult<Option<ArrayRef>> {
-            let mut array = at.chunk(&plan, 0, rows, &wanted, &mut ctx)?;
-            if let Some((valid, base)) = &validity {
-                let lanes = rows.shifted_forward(*base)?;
-                array = array
-                    .zip(at.chunk(valid, 0, &lanes, &wanted, &mut ctx)?)
-                    .map(|(a, flags)| ColumnPlan::mask(a, flags, &mut ctx))
-                    .transpose()?;
-            }
+            let array = at.page(&page, rows, &wanted, &mut ctx)?;
             array.map(|a| pack(a, &mut ctx)).transpose()
         };
         let cover = if whole {
             Some(RowSet::from_range(0..plan.rows()))
         } else {
-            self.cover(g, &plan, &selected, hits)
+            self.cover(g, plan, &selected, hits)
         };
         if let Some(all) = cover {
             // Apply validity to the same lanes. A failure on a speculative
@@ -738,9 +721,10 @@ impl Work {
     }
 
     fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
-        let Target::Field(column, plan, _) = &self.target else {
+        let Target::Field(column, page) = &self.target else {
             unreachable!()
         };
+        let plan = &page.values;
         vortex_ensure!(
             array.len() as u64 == selected.len(),
             "wrong gather result length"

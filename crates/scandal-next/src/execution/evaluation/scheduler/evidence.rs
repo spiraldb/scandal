@@ -101,7 +101,7 @@ impl Inputs {
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
         let fine = match mask {
-            Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
+            Some(valid) => self.plan.with_validity(fine, valid.clone()),
             None => fine,
         };
         let mut next = Self::new(fine, self.base, &local, scope)?;
