@@ -102,13 +102,6 @@ pub fn try_from_grouped_expression(
     fields: &[DuckdbField],
 ) -> VortexResult<Option<Expression>> {
     if let Some([condition, yes, no]) = value.single_case() {
-        // Restrict branches to values that can safely be evaluated eagerly.
-        if ![yes, no]
-            .iter()
-            .all(|e| matches!(e.as_class(), Some(BoundColumnRef(_) | BoundConstant(_))))
-        {
-            return Ok(None);
-        }
         let (Some(test), Some(a), Some(b)) = (
             try_from_grouped_expression(condition, fields)?,
             try_from_grouped_expression(yes, fields)?,

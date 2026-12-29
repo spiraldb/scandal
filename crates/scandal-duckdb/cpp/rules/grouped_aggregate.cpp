@@ -320,11 +320,17 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     vector<LogicalType> measure_types;
     vector<PlannedAgg> planned;
     planned.reserve(agg.expressions.size());
+    const BoundAggregateExpression *distinct_input = nullptr;
     for (const auto &expr : agg.expressions) {
         if (expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) return false;
         const auto &a = expr->Cast<BoundAggregateExpression>();
         if (a.GetOrderBys() || a.StateExportMode() != AggregateStateExportMode::NONE ||
             !IsBuiltinAggregate(a)) return false;
+        // The scan emits distinct tuples. DuckDB can deduplicate separate sets directly.
+        if (a.IsDistinct()) {
+            if (distinct_input && !Expression::Equals(distinct_input->GetFilter(), a.GetFilter())) return false;
+            distinct_input = &a;
+        }
         // Scalar decimal AVG needs the same final division as grouped AVG.
         const auto &name = a.Function().GetName();
         if (keys.empty() && (name == "avg" || name == "mean") && a.GetChildren().size() == 1 &&
@@ -360,10 +366,9 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         if (!InlineProjectionRefs(child, proj, *get, true)) return false;
         const auto input_type = child->GetReturnType();
         if (a.GetFilter()) {
-            // A rejected row contributes NULL, including to DISTINCT. The
-            // adapter only accepts CASE branches safe to evaluate eagerly.
+            // A rejected row contributes NULL, including to DISTINCT.
             auto predicate = a.GetFilter()->Copy();
-            if (!InlineProjectionRefs(predicate, proj, *get, true) || child->CanThrow()) return false;
+            if (!InlineProjectionRefs(predicate, proj, *get, true)) return false;
             child = make_uniq<BoundCaseExpression>(std::move(predicate), std::move(child),
                                                   make_uniq<BoundConstantExpression>(Value(input_type)));
         }

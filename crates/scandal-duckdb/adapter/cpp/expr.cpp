@@ -213,8 +213,8 @@ extern "C" bool duckdb_vx_expr_single_case(duckdb_vx_expr ffi, duckdb_vx_expr *c
         return false;
     }
     auto &check = expr.CaseChecks().front();
-    // Grouped CASE and FILTER share this lowering. Their conditions can run eagerly.
-    if (check.when_expr->CanThrow()) {
+    // A CASE can also be a key or a DISTINCT argument, evaluated eagerly.
+    if (check.when_expr->CanThrow() || check.then_expr->CanThrow() || expr.ElseExpression()->CanThrow()) {
         return false;
     }
     children[0] = reinterpret_cast<duckdb_vx_expr>(check.when_expr.get());
