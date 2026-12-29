@@ -5427,6 +5427,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "bytes",
  "hashbrown 0.17.2",
+ "lance-core",
  "lance-table",
  "prost",
  "roaring",
