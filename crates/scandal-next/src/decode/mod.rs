@@ -413,13 +413,43 @@ impl<'a, W> Arrived<'a, W> {
         if !rows.overlaps_range(base..base + plan.rows()) {
             return Ok(Some(lists::empty(plan.dtype())));
         }
+        // Resolve layouts below the validity. Each list part needs its own
+        // flags before it can interpret spans or count toward a limit.
+        let (values, valid) = match plan.shape() {
+            Shape::Validity { child, valid } => (child, Some(valid)),
+            _ => (plan, None),
+        };
         let mut parts = vec![];
-        let mut all = self.parts(plan, base, rows, &mut parts)?;
+        let mut all = self.parts(values, base, rows, &mut parts)?;
         // Every run asks for what it lacks, even after one that has to wait.
         let arrays = parts
             .chunk_by(|(_, a), (_, b)| alike(a, b))
             .map(|run| {
-                let array = self.run(run, rows, wanted, ctx, all)?;
+                let (start, part) = &run[0];
+                let array = if matches!(part.shape(), Shape::List { .. }) {
+                    self.lists(part, valid.map(|v| (base, v)), *start, rows, wanted, ctx)?
+                } else {
+                    let array = self.run(run, rows, wanted, ctx, all)?;
+                    if let Some(valid) = valid {
+                        let (last, tail) = run.last().unwrap();
+                        let own;
+                        let selected = if *start == base
+                            && *last + tail.rows() == base + plan.rows()
+                        {
+                            rows
+                        } else {
+                            own = rows.intersect(&RowSet::from_range(*start..*last + tail.rows()));
+                            &own
+                        };
+                        let flags = self.chunk(valid, base, selected, wanted, ctx)?;
+                        array
+                            .zip(flags)
+                            .map(|(v, f)| ColumnPlan::mask(v, f, ctx))
+                            .transpose()?
+                    } else {
+                        array
+                    }
+                };
                 all &= array.is_some();
                 Ok(array)
             })
@@ -523,16 +553,7 @@ impl<'a, W> Arrived<'a, W> {
                     None => None,
                 }
             }
-            Shape::Validity { child, valid } if matches!(child.shape(), Shape::List { .. }) => {
-                self.lists(child, Some(valid), *base, rows, wanted, ctx)?
-            }
-            Shape::Validity { child, valid } => match self
-                .chunk(child, *base, rows, wanted, ctx)?
-                .zip(self.chunk(valid, *base, rows, wanted, ctx)?)
-            {
-                Some((values, flags)) => Some(ColumnPlan::mask(values, flags, ctx)?),
-                None => None,
-            },
+            Shape::Validity { .. } => self.chunk(plan, *base, rows, wanted, ctx)?,
             Shape::Leaf(first) => {
                 let (mut pieces, mut anywhere, mut count) = (vec![], true, 0);
                 for (base, plan) in run {
@@ -591,7 +612,7 @@ impl<'a, W> Arrived<'a, W> {
                     },
                 )
             }
-            Shape::List { .. } => self.lists(plan, None, *base, rows, wanted, ctx)?,
+            Shape::List { .. } => unreachable!("list parts take validity directly"),
             Shape::Struct { .. } => self.fields(plan, *base, rows, wanted, ctx)?,
             _ => unreachable!("column parts"),
         })

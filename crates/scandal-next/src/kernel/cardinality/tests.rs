@@ -282,16 +282,14 @@ fn disjoint_ranges_abandon_the_whole_set_at_the_planning_limit() {
 fn disjoint_files_require_complete_coverage_for_each_fact() {
     let first = ColumnFacts {
         nulls: Some(0),
-        exact_extrema: true,
         ..bounds(1, 10)
     };
     let other = ColumnFacts {
         nulls: Some(0),
-        exact_extrema: true,
         ..bounds(11, 20)
     };
     assert_eq!(
-        first.clone().concat(other.clone()).non_null_extrema(),
+        first.clone().concat(other.clone()).integer_bounds(),
         Some((1, 20))
     );
     let incomplete = first.clone().concat(ColumnFacts {
@@ -300,20 +298,12 @@ fn disjoint_files_require_complete_coverage_for_each_fact() {
     });
     assert_eq!(incomplete.null_count(), Some(0));
     assert_eq!(incomplete.integer_bounds(), None);
-    for partial in [
-        ColumnFacts {
-            nulls: None,
-            ..other.clone()
-        },
-        ColumnFacts {
-            exact_extrema: false,
-            ..other.clone()
-        },
-    ] {
-        let union = first.clone().concat(partial);
-        assert_eq!(union.integer_bounds(), Some((1, 20)));
-        assert_eq!(union.non_null_extrema(), None);
-    }
+    let union = first.concat(ColumnFacts {
+        nulls: None,
+        ..other
+    });
+    assert_eq!(union.integer_bounds(), Some((1, 20)));
+    assert_eq!(union.null_count(), None);
 }
 
 #[test]

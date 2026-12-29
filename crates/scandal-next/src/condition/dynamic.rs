@@ -2,86 +2,122 @@
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_expr::bound::{compare_with_mode as bound_cmp_mode, lit as bound_lit};
 use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder};
-use vortex_functions::dynamic::DynamicComparison;
+use vortex_functions::dynamic::{DynamicComparison, DynamicComparisonExpr};
 use vortex_functions::dynamic_expression::{DynamicExpression, input_field_name};
+use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 
-use crate::plan::DynamicExprUpdates;
+use std::sync::Arc;
+use vortex_error::{VortexResult, vortex_ensure};
+use vortex_functions::dynamic_expression::DynamicExpressionSource;
 
-/// Snapshots any live `DynamicComparison` or `DynamicExpression` nodes inside `expr` into
-/// their current concrete `BoundExpression`s at the time of the call.
-#[must_use]
-pub fn snapshot_dynamic_expr(expr: &BoundExpression) -> BoundExpression {
-    if DynamicExprUpdates::new(expr).is_none() {
-        return expr.clone();
-    }
-    snapshot_dynamic_node(expr)
+pub(crate) fn is_dynamic(expr: &BoundExpression) -> bool {
+    expr.is::<DynamicComparison>()
+        || expr.is::<DynamicExpression>()
+        || matches!(expr.as_opt::<ListTransform>(), Some(ListTransformOptions::Bound(lambda)) if is_dynamic(lambda.body()))
+        || expr.children().iter().any(is_dynamic)
 }
 
-fn snapshot_dynamic_node(node: &BoundExpression) -> BoundExpression {
-    if let Some(dyn_cmp) = node.as_opt::<DynamicComparison>()
-        && node.children().len() == 1
-    {
-        let lhs = snapshot_dynamic_node(node.child(0));
-        return match dyn_cmp.scalar() {
-            Some(scalar) => bound_cmp_mode(
-                dyn_cmp.operator(),
-                dyn_cmp.compare_mode(),
-                lhs,
-                bound_lit(scalar),
-            ),
-            None => bound_lit(Scalar::bool(dyn_cmp.default(), node.dtype().nullability())),
-        };
+/// Freeze every live input, including those supplied by another source.
+pub fn snapshot_dynamic_expr(expr: &BoundExpression) -> VortexResult<BoundExpression> {
+    Snapshot::default().freeze(expr)
+}
+
+pub(super) fn advice(expr: &BoundExpression) -> VortexResult<BoundExpression> {
+    Snapshot {
+        advice: true,
+        ..Default::default()
     }
-    if let Some(dyn_expr) = node.as_opt::<DynamicExpression>() {
-        let snapped_children: Vec<BoundExpression> =
-            node.children().iter().map(snapshot_dynamic_node).collect();
-        let child_dtypes: Vec<DType> = snapped_children.iter().map(|c| c.dtype().clone()).collect();
-        let names: FieldNames = (0..child_dtypes.len()).map(input_field_name).collect();
-        let input_scope = DType::Struct(
-            StructFields::new(names, child_dtypes),
-            Nullability::NonNullable,
-        );
-        if let Ok(cur_pred) = dyn_expr
-            .current(&input_scope)
-            .and_then(|e| e.optimize_recursive())
-            && let Ok(rebound) = cur_pred.transform_down(|sub| {
-                if let Some(fname) = sub.as_opt::<GetItem>()
-                    && sub.children().len() == 1
-                    && sub.child(0).is_root()
-                    && let Ok(idx) = fname.as_ref().parse::<usize>()
-                    && let Some(arg) = snapped_children.get(idx)
-                {
-                    // Numeric fields inside the input belong to the table.
-                    return Ok(Transformed {
-                        order: TraversalOrder::Skip,
-                        ..Transformed::yes(arg.clone())
-                    });
-                }
-                Ok(Transformed::no(sub))
-            })
-        {
-            return rebound.into_inner();
+    .freeze(expr)
+}
+
+#[derive(Default)]
+pub(crate) struct Snapshot {
+    advice: bool,
+    active: Vec<Arc<dyn DynamicExpressionSource>>,
+    values: rustc_hash::FxHashMap<DynamicComparisonExpr, Option<Scalar>>,
+}
+
+impl Snapshot {
+    pub(crate) fn freeze(&mut self, expr: &BoundExpression) -> VortexResult<BoundExpression> {
+        if !is_dynamic(expr) {
+            return Ok(expr.clone());
         }
+        self.node(expr)
     }
-    if node.children().is_empty() {
-        return node.clone();
-    }
-    let mut changed = false;
-    let mut new_children = Vec::with_capacity(node.children().len());
-    for child in node.children() {
-        let next = snapshot_dynamic_node(child);
-        if next != *child {
-            changed = true;
+
+    fn node(&mut self, node: &BoundExpression) -> VortexResult<BoundExpression> {
+        let children = node
+            .children()
+            .iter()
+            .map(|child| self.node(child))
+            .collect::<VortexResult<Vec<_>>>()?;
+        if let Some(cmp) = node.as_opt::<DynamicComparison>() {
+            let Some(value) = self
+                .values
+                .entry(cmp.clone())
+                .or_insert_with(|| cmp.scalar())
+                .clone()
+            else {
+                vortex_ensure!(!self.advice, "no comparison bound");
+                return Ok(bound_lit(Scalar::bool(
+                    cmp.default(),
+                    node.dtype().nullability(),
+                )));
+            };
+            return Ok(bound_cmp_mode(
+                cmp.operator(),
+                cmp.compare_mode(),
+                children[0].clone(),
+                bound_lit(value),
+            ));
         }
-        new_children.push(next);
+        if let Some(source) = node.as_opt::<DynamicExpression>() {
+            vortex_ensure!(
+                !self.active.iter().any(|s| Arc::ptr_eq(s, source.source())),
+                "recursive dynamic predicate"
+            );
+            let names: FieldNames = (0..children.len()).map(input_field_name).collect();
+            let types: Vec<_> = children.iter().map(|c| c.dtype().clone()).collect();
+            let scope = DType::Struct(StructFields::new(names, types), Nullability::NonNullable);
+            self.active.push(source.source().clone());
+            let predicate = self.node(&source.current(&scope)?)?.optimize_recursive()?;
+            self.active.pop();
+            let result = predicate
+                .transform_down(|sub| {
+                    if let Some((name, parent)) = crate::plan::field_step(&sub)
+                        && parent.is_root()
+                        && let Ok(i) = name.as_ref().parse::<usize>()
+                        && let Some(arg) = children.get(i)
+                    {
+                        return Ok(Transformed {
+                            order: TraversalOrder::Skip,
+                            ..Transformed::yes(arg.clone())
+                        });
+                    }
+                    vortex_ensure!(!sub.is_root(), "unbound dynamic predicate input");
+                    Ok(Transformed::no(sub))
+                })?
+                .into_inner();
+            return Ok(if !self.advice && result.dtype() != node.dtype() {
+                vortex_expr::bound::cast(result, node.dtype().clone())
+            } else {
+                result
+            });
+        }
+        if let Some(ListTransformOptions::Bound(lambda)) = node.as_opt::<ListTransform>() {
+            let body = self.node(lambda.body())?;
+            let function = crate::fields::mask::unbind_lambda(lambda, &body)?;
+            return BoundExpression::try_new(
+                ListTransform.bind(ListTransformOptions::Lambda(function)),
+                children,
+            );
+        }
+        if children.is_empty() {
+            return Ok(node.clone());
+        }
+        node.clone().with_children(children)
     }
-    if !changed {
-        return node.clone();
-    }
-    node.clone()
-        .with_children(new_children)
-        .unwrap_or_else(|_| node.clone())
 }

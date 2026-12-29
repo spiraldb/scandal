@@ -4,6 +4,7 @@ mod dynamic;
 mod intervals;
 pub mod membership;
 pub use dynamic::snapshot_dynamic_expr;
+pub(crate) use dynamic::{Snapshot, is_dynamic};
 pub use membership::MembershipClause;
 mod estimate;
 mod keys;
@@ -20,8 +21,10 @@ use domain::NULL;
 pub(crate) use domain::{Dictionary, Domain, Facts, Runs};
 use truth::Truth;
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 
 use crate::DynamicExprUpdates;
 #[cfg(test)]
@@ -30,7 +33,6 @@ use crate::condition::membership::prepare_membership;
 use crate::fields::ScanMasks;
 use crate::kernel::RowSet;
 use crate::kernel::dict_filter::eval_codes_mask;
-use crate::kernel::unnest::Expansion;
 use crate::plan::BoundFieldExt;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -133,7 +135,7 @@ pub struct Condition {
     lookup: Option<Lookup>,
     updates: Option<DynamicExprUpdates>,
     /// Instead of an expression, the rows that an UNNEST puts anything out for.
-    expands: Option<Arc<Expansion>>,
+    pub(crate) expands: bool,
     /// Proofs for the latest generation seen.
     membership: OnceLock<Option<MembershipClause>>,
     proofs: Mutex<Arc<Proofs>>,
@@ -216,21 +218,16 @@ impl Conditions {
     }
 
     /// Drop parents with no surviving occurrences before reading their siblings.
-    pub(crate) fn expand(
-        &mut self,
-        input: Input,
-        expansion: Arc<Expansion>,
-        fallible: bool,
-    ) -> VortexResult<ConditionId> {
+    pub(crate) fn expand(&mut self, input: Input, fallible: bool) -> VortexResult<()> {
         let mut test = Condition::compile(
             ConditionId(u32::try_from(self.0.len())?),
             &mut Fields::new(&DType::Null),
             vortex_expr::lit(true).bind(&DType::Null)?,
             None,
         )?;
-        (test.input, test.fallible, test.expands) = (input, fallible, Some(expansion));
+        (test.input, test.fallible, test.expands) = (input, fallible, true);
         self.0.push(test);
-        Ok(self.0.last().unwrap().id)
+        Ok(())
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Condition> {
@@ -252,7 +249,7 @@ impl Conditions {
 
 impl Condition {
     pub(crate) fn matches_index(&self, predicate: &BoundExpression) -> bool {
-        !self.is_advice && !self.fallible && self.expands.is_none() && &self.predicate == predicate
+        !self.is_advice && !self.fallible && !self.expands && &self.predicate == predicate
     }
 
     fn compile(
@@ -263,11 +260,11 @@ impl Condition {
     ) -> VortexResult<Self> {
         let is_advice = hint.is_some();
         let expr = prepare_membership(predicate.clone());
-        let updates = DynamicExprUpdates::new(&expr);
         vortex_ensure!(
-            is_advice || updates.is_none(),
+            is_advice || !is_dynamic(&expr),
             "a filter must not change, and may be given as advice instead: {expr}"
         );
+        let updates = is_advice.then(|| DynamicExprUpdates::new(&expr)).flatten();
         let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
         let fields = schema.read(ScanMasks::referenced_field_masks(&expr))?;
         let input = schema.input(&fields, &expr)?;
@@ -284,7 +281,7 @@ impl Condition {
             is_advice,
             lookup: hint.and_then(|a| a.lookup),
             updates,
-            expands: None,
+            expands: false,
             proofs: Mutex::new(Arc::new(proofs)),
         })
     }
@@ -460,7 +457,7 @@ impl Condition {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Conclusion> {
         let p = self.proofs();
-        if self.fallible || self.expands.is_some() || !p.is_usable {
+        if self.fallible || self.expands || !p.is_usable {
             return Ok(Conclusion::default());
         }
         if let [field] = &self.fields[..]
@@ -609,7 +606,7 @@ impl Condition {
     ) -> VortexResult<Mask> {
         let batch = |a: &ArrayRef| self.input.build(a.len(), |_| Ok(a.clone()));
         if !self.can_fail()
-            && self.expands.is_none()
+            && !self.expands
             && let Some(dict) = array.as_opt::<Dict>()
             && (dictionary.is_some() || dict.values().len() < array.len())
         {
@@ -669,18 +666,8 @@ impl Condition {
     pub fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
         #[cfg(test)]
         crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + rows.len());
-        if self.expands.is_none() {
-            return self.proofs().filter(rows, ctx);
-        }
-        let ends = self.expands.as_ref().unwrap().ends(rows.clone(), ctx)?;
-        let mut previous = 0;
-        Ok(Mask::from_indices(
-            rows.len(),
-            ends.into_iter().enumerate().filter_map(|(i, end)| {
-                let start = std::mem::replace(&mut previous, end);
-                (end > start).then_some(i)
-            }),
-        ))
+        debug_assert!(!self.expands);
+        self.proofs().filter(rows, ctx)
     }
 
     fn proofs(&self) -> Arc<Proofs> {
@@ -697,6 +684,21 @@ impl Condition {
             ));
         }
         Arc::clone(&proofs)
+    }
+}
+
+pub(crate) fn is_float(dtype: &DType) -> bool {
+    match dtype {
+        DType::Extension(ext) => is_float(ext.storage_dtype()),
+        _ => dtype.is_float(),
+    }
+}
+
+fn scalar_order(a: &Scalar, b: &Scalar, mode: FloatOrder) -> Option<Ordering> {
+    if mode != FloatOrder::TotalOrder && is_float(a.dtype()) && a.is_zero()? && b.is_zero()? {
+        Some(Ordering::Equal)
+    } else {
+        a.partial_cmp(b)
     }
 }
 
@@ -722,8 +724,11 @@ impl Proofs {
         generation: Generation,
         fields: &[Arc<Binding>],
     ) -> Self {
-        let has_values = has_values(expr);
-        let expr = crate::condition::snapshot_dynamic_expr(expr);
+        let expr = if is_advice {
+            dynamic::advice(expr).unwrap_or_else(|_| vortex_expr::bound::lit(true))
+        } else {
+            expr.clone()
+        };
         let mut sets = vec![];
         keys::Keys::collect(&expr, &mut sets);
         Self {
@@ -736,7 +741,7 @@ impl Proofs {
                 .flat_map(|f| f.nulls())
                 .map(|_| OnceLock::new())
                 .collect(),
-            is_usable: !is_advice || has_values && !may_fail(&expr) && !is_true(&expr),
+            is_usable: !is_advice || !may_fail(&expr) && !is_true(&expr),
             expr,
         }
     }
@@ -759,7 +764,7 @@ fn is_true(expr: &BoundExpression) -> bool {
 
 /// Whether it can only tighten when its dynamic parts do.
 fn is_monotone(expr: &BoundExpression) -> bool {
-    let is_static = |expr: &BoundExpression| DynamicExprUpdates::new(expr).is_none();
+    let is_static = |expr: &BoundExpression| !is_dynamic(expr);
     match expr.as_opt::<Boolean>() {
         Some(BooleanOperator::And | BooleanOperator::Or) => expr.children().iter().all(is_monotone),
         _ if expr.is::<DynamicComparison>() || expr.is::<DynamicExpression>() => {
@@ -767,13 +772,6 @@ fn is_monotone(expr: &BoundExpression) -> bool {
         }
         _ => is_static(expr),
     }
-}
-
-/// Whether every dynamic comparison has something to compare with.
-fn has_values(expr: &BoundExpression) -> bool {
-    expr.as_opt::<DynamicComparison>()
-        .is_none_or(|dynamic| dynamic.scalar().is_some())
-        && expr.children().iter().all(has_values)
 }
 
 #[cfg(test)]

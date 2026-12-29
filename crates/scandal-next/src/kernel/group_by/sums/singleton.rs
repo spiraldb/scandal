@@ -36,8 +36,8 @@ pub(in crate::kernel::group_by) fn singleton_sum(
 
     match kind {
         SumKind::Nullable { skip_nans } => {
-            if skip_nans && prim.dtype().is_float() {
-                let values = singleton_sum_v2_f64(&prim, &valid, widen_to_f64, true)?;
+            if prim.dtype().is_float() {
+                let values = singleton_sum_v2_f64(&prim, &valid, widen_to_f64, skip_nans)?;
                 return values.mask(prim.validity()?.to_array(n));
             }
             prim.into_array().cast(out.clone())

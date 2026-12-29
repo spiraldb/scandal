@@ -412,6 +412,10 @@ fn merge(g: &mut Groups, key: Option<i64>, (count, sum, min, max): State) {
     reason = "Compare corresponding rows across the fixture arrays."
 )]
 fn case(seed: u64, paged: bool) -> Result<(), String> {
+    evidence_cases::case(seed).map_err(|e| format!("evidence seed {seed}: {e}"))?;
+    aggregate_cases::case(seed).map_err(|e| format!("aggregate seed {seed}: {e}"))?;
+    list_cases::case(seed).map_err(|e| format!("list seed {seed}: {e}"))?;
+    dynamic_cases::case(seed).map_err(|e| format!("dynamic seed {seed}: {e}"))?;
     let mut rng = Random(seed ^ 0x31355ac2);
     let mut rows = vec![];
     let groups: Vec<_> = (0..1 + rng.draw(4))
@@ -762,3 +766,15 @@ fn rejected_groups_never_describe_columns() {
     .unwrap();
     assert_eq!(out.batches[0].positions(), [2]);
 }
+
+#[path = "generated/aggregate_cases.rs"]
+mod aggregate_cases;
+
+#[path = "generated/list_cases.rs"]
+mod list_cases;
+
+#[path = "generated/dynamic_cases.rs"]
+mod dynamic_cases;
+
+#[path = "generated/evidence_cases.rs"]
+mod evidence_cases;

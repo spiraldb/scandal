@@ -19,14 +19,15 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBuffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::condition::Conditions;
+use crate::condition::{Conditions, Snapshot, is_dynamic};
 use crate::fields::{Fields, Input};
 use crate::fields::{
     ScanMasks,
     mask::{UnnestMaskSplit, rebind_bound_expr_to_dtype},
 };
 use crate::kernel::RowSet;
-use crate::plan::{DynamicExprUpdates, FieldMaskExt, UnnestSpec};
+use crate::plan::{FieldMaskExt, UnnestSpec};
+use crate::scan::Batch;
 use filter::materialize_filter_preserving_encodings;
 use std::sync::Arc;
 use vortex_array::dtype::FieldMask;
@@ -35,6 +36,7 @@ use vortex_functions::list_transform::ListTransform;
 
 /// The predicate and output share the same element coordinates. Only the
 /// parent fields needed to decide a post-filter are required before a limit.
+#[derive(Clone)]
 pub(crate) struct Expansion {
     pub spec: UnnestSpec,
     pub element: DType,
@@ -64,10 +66,11 @@ impl Expansion {
         }
         let dynamic = spec
             .element_filter
-            .as_ref()
-            .and_then(DynamicExprUpdates::new)
-            .is_some();
-        let filter = spec.element_filter.as_ref().filter(|_| !dynamic);
+            .iter()
+            .chain(&spec.post_filter)
+            .chain([&spec.projection])
+            .any(is_dynamic);
+        let filter = spec.element_filter.as_ref().filter(|e| !is_dynamic(e));
         let predicates = Conditions::bind(&mut Fields::new(element), filter, &[])?;
         let post = spec
             .post_filter
@@ -93,6 +96,44 @@ impl Expansion {
         })
     }
 
+    pub fn snapshot(&self) -> VortexResult<Self> {
+        let mut snapshot = Snapshot::default();
+        let mut frozen = self.clone();
+        let spec = &mut frozen.spec;
+        if let Some(e) = &mut spec.element_filter
+            && is_dynamic(e)
+        {
+            *e = snapshot.freeze(e)?;
+            frozen.predicates = Arc::new(Conditions::bind(
+                &mut Fields::new(&self.element),
+                Some(e),
+                &[],
+            )?);
+        }
+        if let Some(e) = &mut spec.post_filter {
+            *e = snapshot.freeze(e)?;
+        }
+        spec.projection = snapshot.freeze(&spec.projection)?;
+        frozen.dynamic = false;
+        Ok(frozen)
+    }
+
+    /// Null and empty lists may contribute a synthetic null element.
+    pub fn null_passes(&self, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        if !self.spec.null_handling.preserves_nulls() {
+            return Ok(false);
+        }
+        if self.predicates.is_empty() {
+            return Ok(true);
+        }
+        let null = ConstantArray::new(Scalar::null(self.element.as_nullable()), 1).into_array();
+        Ok(!self
+            .predicates
+            .select_elements(RowSet::from_range(0..1), null, ctx)?
+            .0
+            .is_empty())
+    }
+
     fn input_dtype(&self, counting: bool) -> Option<&DType> {
         if counting {
             self.post_input.as_ref()
@@ -101,17 +142,13 @@ impl Expansion {
         }
     }
 
-    pub fn project(
-        &self,
-        decoded: ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+    pub fn project(&self, decoded: Batch, ctx: &mut ExecutionCtx) -> VortexResult<Option<Batch>> {
         self.expand(decoded, None, ctx)
     }
 
     /// Exclusive output end for each parent, including those with no occurrences.
-    pub fn ends(&self, decoded: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<u64>> {
-        let mut ends = Vec::with_capacity(decoded.len());
+    pub fn ends(&self, decoded: Batch, ctx: &mut ExecutionCtx) -> VortexResult<Vec<u64>> {
+        let mut ends = Vec::with_capacity(decoded.array.len());
         self.expand(decoded, Some(&mut ends), ctx)?;
         Ok(ends)
     }
@@ -160,17 +197,20 @@ impl Matcher for NonLazyListLike {
 impl Expansion {
     fn expand(
         &self,
-        decoded: ArrayRef,
+        decoded: Batch,
         counts: Option<&mut Vec<u64>>,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+    ) -> VortexResult<Option<Batch>> {
         let spec = &self.spec;
-        let m = decoded.len();
+        let m = decoded.array.len();
         if m == 0 {
             return Ok(None);
         }
-        let (list_arr, ancestor_valid_bits) =
-            extract_list_array_and_ancestor_validity(&decoded, spec.list_path.parts(), exec_ctx)?;
+        let (list_arr, ancestor_valid_bits) = extract_list_array_and_ancestor_validity(
+            &decoded.array,
+            spec.list_path.parts(),
+            exec_ctx,
+        )?;
         let list_resolved = if NonLazyListLike::matches(&list_arr) {
             list_arr
         } else {
@@ -226,27 +266,12 @@ impl Expansion {
                 elements.len() as u64,
             )
             .map_err(|e| vortex_err!("invalid UNNEST lists: {e:?}"))?;
-        let live;
-        let predicates = if self.dynamic {
-            let expr =
-                crate::condition::snapshot_dynamic_expr(spec.element_filter.as_ref().unwrap());
-            live = Conditions::bind(&mut Fields::new(elements.dtype()), Some(&expr), &[])?;
-            &live
-        } else {
-            self.predicates.as_ref()
-        };
+        let predicates = &self.predicates;
         let synthetic = spec.null_handling.preserves_nulls()
             && map.spans().any(|l| {
                 l.kind() != Kind::Elements && l.unnest_count(spec.null_handling, true) != 0
             })
-            && {
-                let null = ConstantArray::new(Scalar::null(elements.dtype().as_nullable()), 1)
-                    .into_array();
-                !predicates
-                    .select_elements(RowSet::from_range(0..1), null, exec_ctx)?
-                    .0
-                    .is_empty()
-            };
+            && self.null_passes(exec_ctx)?;
         let project = self.input_dtype(counts.is_some()).is_some() && self.masks.project_element;
         let (map, selected) = if map.rows().is_empty() || (!project && predicates.is_empty()) {
             (map, None)

@@ -57,6 +57,7 @@ pub struct Program {
     plan: Arc<Plan>,
     query: BoundQuery,
     decode: Vec<crate::plan::Decode>,
+    dynamic_projection: bool,
     membership: Option<evaluation::Membership>,
     // An attained integer bound from a seat, in scalar request order.
     extrema: Vec<arc_swap::ArcSwapOption<vortex_array::scalar::Scalar>>,
@@ -80,6 +81,7 @@ impl Program {
             decode: (0..query.columns.len())
                 .map(|i| query.decode(i, &session))
                 .collect(),
+            dynamic_projection: matches!(&query.projection,Some((_,Output::Project(e))) if crate::condition::is_dynamic(e)),
             query,
             membership,
             extrema,

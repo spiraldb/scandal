@@ -398,16 +398,19 @@ impl File {
                         if shared { visits } else { 1. },
                     );
                 }
-                for (index, table) in self.cold.iter().enumerate() {
-                    if table.col == col
-                        && !table.installed.load(Acquire)
-                        && table.applies(test)
-                        && state.0.overlaps_range(table.range.clone())
-                    {
-                        let count = table.left.load(Relaxed).max(1);
-                        let args = table.args.lock();
-                        if !table.installed.load(Acquire) {
-                            offer(Some(index), table.kind, &args, visits.min(count as f64));
+                for maps in self.maps(i) {
+                    for &index in &maps.cold {
+                        let table = &self.cold[index];
+                        if table.col == col
+                            && !table.installed.load(Acquire)
+                            && table.applies(test)
+                            && state.0.overlaps_range(table.range.clone())
+                        {
+                            let count = maps.left.load(Relaxed).max(1);
+                            let args = table.args.lock();
+                            if !table.installed.load(Acquire) {
+                                offer(Some(index), table.kind, &args, visits.min(count as f64));
+                            }
                         }
                     }
                 }

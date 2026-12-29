@@ -12,7 +12,7 @@ pub trait Membership: std::fmt::Debug + Send + Sync {
 }
 
 use crate::operator::scan::ColumnFacts;
-use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -85,7 +85,7 @@ pub struct Zone {
 impl Zone {
     pub fn from_constant(value: &Scalar, rows: u64) -> Self {
         let known = (!value.is_null()).then(|| value.clone());
-        let nan = value.dtype().is_float() && value.as_primitive().is_nan();
+        let nan = super::domain::nan(value);
         Self {
             upper: known.clone().map(InclusiveUpper),
             min: known,
@@ -192,7 +192,7 @@ impl ZoneTable {
         // Normalizing a zero for pruning can invent its sign. Float order
         // also differs across hosts in the presence of NaNs.
         let usable = |s: &Scalar| {
-            !self.dtype.is_float() || nan_count == Some(0) && s.is_zero() == Some(false)
+            !super::is_float(&self.dtype) || nan_count == Some(0) && s.is_zero() == Some(false)
         };
         Ok(Zone {
             min_exact: self.min_exact.value(i) && min.as_ref().is_some_and(usable),
@@ -454,7 +454,7 @@ impl ZoneTable {
             if !dtype.is_nullable() {
                 zone.null_count = Some(0);
             }
-            if !dtype.is_float() {
+            if !super::is_float(dtype) {
                 zone.nan_count = Some(0);
             }
             zone.distinct_count = self.distinct_count.as_ref().and_then(|c| c[i]);
@@ -479,7 +479,7 @@ impl ZoneTable {
 
     /// Directional bounds, which may be rounded outwards or truncated.
     pub fn bounds(&self) -> Option<(&ArrayRef, &ArrayRef)> {
-        if self.dtype.is_float() && !self.nan_count.as_ref()?.iter().all(|n| *n == Some(0)) {
+        if super::is_float(&self.dtype) && !self.nan_count.as_ref()?.iter().all(|n| *n == Some(0)) {
             return None;
         }
         Some((self.min.as_ref()?, self.max.as_ref()?))
@@ -511,6 +511,17 @@ fn clean_bound(
     exact: &mut Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    if let DType::Extension(ext) = bound.dtype()
+        && super::is_float(ext.storage_dtype())
+    {
+        let array = bound.clone().execute::<ExtensionArray>(ctx)?;
+        let clean = clean_bound(array.storage_array().clone(), is_min, exact, ctx)?;
+        return Ok(ExtensionArray::try_new(
+            ext.with_nullability(clean.dtype().nullability()),
+            clean,
+        )?
+        .into_array());
+    }
     Ok(if bound.dtype().is_float() {
         let values = bound.execute::<PrimitiveArray>(ctx)?;
         let valid = values.validity()?.execute_mask(values.len(), ctx)?;

@@ -6186,6 +6186,7 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-row",
+ "vortex-scan",
  "vortex-sequence",
  "vortex-session",
  "vortex-temporal",

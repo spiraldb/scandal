@@ -3,6 +3,7 @@
 use super::*;
 #[path = "memory.rs"]
 pub(super) mod memory;
+use crate::kernel::unnest::Expansion;
 use crate::plan::AnyCell;
 #[path = "advice.rs"]
 mod advice;
@@ -24,6 +25,14 @@ pub(super) use evidence::Inputs;
 #[path = "order.rs"]
 pub(super) mod order;
 
+/// Maps for a row range share the same last user. A cold map can become
+/// resident after some of those users have finished.
+struct Maps {
+    range: Range<u64>,
+    cold: smallvec::SmallVec<[usize; 1]>,
+    left: AtomicUsize,
+}
+
 struct Table {
     range: Range<u64>,
     col: usize,
@@ -33,7 +42,6 @@ struct Table {
     cell: Arc<dyn AnyCell>,
     args: Mutex<Args>,
     buyer: Mutex<std::sync::Weak<Purchase>>,
-    left: AtomicUsize,
     installed: AtomicBool,
 }
 
@@ -41,6 +49,7 @@ pub(super) struct File {
     visits: OnceLock<Vec<order::Visit>>,
     g: usize,
     base: u64,
+    partial: Option<ArrayRef>,
     end: u64,
     at: u64,
     rows: u64,
@@ -49,6 +58,8 @@ pub(super) struct File {
     strips: planning::Layout,
     tables: Mutex<plan::Tables>,
     cold: Vec<Table>,
+    maps: Vec<Maps>,
+    by_strip: Vec<smallvec::SmallVec<[usize; 1]>>,
     proofs: ArcSwapOption<Answers>,
     partition: OnceLock<Partition>,
     through: AtomicUsize,
@@ -61,6 +72,16 @@ pub(super) struct File {
     ranked: bool,
     pub(super) scope: Scope,
 }
+impl File {
+    fn maps(&self, i: usize) -> impl Iterator<Item = &Maps> {
+        self.by_strip.get(i).into_iter().flatten().map(|&j| {
+            #[cfg(test)]
+            super::tests::MAP_VISITS.set(super::tests::MAP_VISITS.get() + 1);
+            &self.maps[j]
+        })
+    }
+}
+
 struct Projection {
     rows: RowSet,
     spans: Vec<Range<u64>>,
@@ -72,6 +93,7 @@ pub(crate) struct Strip {
     missing: AtomicUsize,
     left: AtomicUsize,
     projection: OnceLock<Projection>,
+    expansion: Mutex<Option<VortexResult<Arc<Expansion>>>>,
     deferred: Mutex<Vec<(usize, Range<usize>)>>,
     ahead: Mutex<Option<bool>>,
     mark: Arc<AtomicU64>,
@@ -178,7 +200,7 @@ impl Scheduler {
             {
                 Event::rows_considered.add(program.plan.rows());
                 self.scan.partition().finish();
-                self.enqueue(0, 0., RowSet::empty(), answer, credit);
+                self.enqueue(0., Batch::new(0, RowSet::empty(), answer), credit);
             }
             return Ok(());
         }
@@ -236,12 +258,12 @@ impl Scheduler {
             }
         };
         let mut considered = 0;
+        let mut partial = None;
         let (mut rows, mut cols, mut strips, mut cold) = (0, vec![], vec![0..0], vec![]);
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s: &Address| io::bytes(&args, s);
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
-            let mut partial = None;
             loop {
                 if !self.prefix
                     && selected_rows.is_none()
@@ -384,7 +406,9 @@ impl Scheduler {
             }
             scope.hold(held);
             considered = root.rows();
-            if let Some(answer) = partial {
+            if !self.ordered
+                && let Some(answer) = partial.take()
+            {
                 let Some(credit) = self.output_credit(op, &answer, &[], || {
                     *self.opening[g].lock() = Some((
                         root,
@@ -396,7 +420,7 @@ impl Scheduler {
                 }) else {
                     return Ok(());
                 };
-                self.enqueue(base, 0., RowSet::empty(), answer, credit);
+                self.enqueue(0., Batch::new(base, RowSet::empty(), answer), credit);
             }
         }
         if program.query.conditions.is_empty() {
@@ -490,7 +514,7 @@ impl Scheduler {
                 }
             }
         }
-        let cold = cold
+        let cold: Vec<_> = cold
             .into_iter()
             // An already polled cell can have asked for More. Price
             // that wave, not the (possibly empty) initial declaration.
@@ -503,10 +527,6 @@ impl Scheduler {
                     .keyed(spans)
                     .0;
                 Table {
-                    left: AtomicUsize::new(
-                        strips.partition_point(|s| s.start < range.end)
-                            - strips.partition_point(|s| s.end <= range.start),
-                    ),
                     range,
                     col: i,
                     index,
@@ -536,6 +556,32 @@ impl Scheduler {
         };
         let proofs = ArcSwapOption::from(Some(answers));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
+        let mut ranges = BTreeMap::new();
+        for key in tables.bounds.by_range.keys() {
+            ranges.insert(*key, smallvec::SmallVec::<[usize; 1]>::new());
+        }
+        for (index, table) in cold.iter().enumerate() {
+            ranges
+                .entry((table.range.start, table.range.end))
+                .or_default()
+                .push(index);
+        }
+        let mut maps = Vec::with_capacity(ranges.len());
+        let mut by_strip = vec![];
+        if !ranges.is_empty() {
+            by_strip.resize_with(strips.len(), smallvec::SmallVec::new);
+            for ((start, end), cold) in ranges {
+                let range = start..end;
+                let users = overlaps(&strips, &range)
+                    .inspect(|&i| by_strip[i].push(maps.len()))
+                    .count();
+                maps.push(Maps {
+                    range,
+                    cold,
+                    left: AtomicUsize::new(users),
+                });
+            }
+        }
         let through = AtomicUsize::new(strips.len());
         let known: Arc<[_]> = cols
             .iter()
@@ -559,6 +605,7 @@ impl Scheduler {
             partition: OnceLock::new(),
             g,
             base,
+            partial,
             end,
             at,
             rows,
@@ -569,6 +616,8 @@ impl Scheduler {
             inputs,
             tables: Mutex::new(tables),
             cold,
+            maps,
+            by_strip,
             unvisited: AtomicUsize::new(strips.len()),
             remaining: AtomicUsize::new(strips.len()),
             strips,
@@ -633,6 +682,7 @@ impl File {
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
                 projection: Default::default(),
+                expansion: Default::default(),
                 deferred: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
@@ -1028,11 +1078,7 @@ impl File {
                     if i >= self.through.load(Acquire) {
                         continue;
                     }
-                    let Strip {
-                        decision: strip,
-                        state,
-                        ..
-                    } = self.strip(i);
+                    let state = &self.strip(i).state;
                     let facts = self.proofs.load();
                     let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
                     let live = state.lock().0.clone();
@@ -1056,8 +1102,8 @@ impl File {
                             facts.as_ref().unwrap().2[id.0 as usize].as_ref(),
                             ticket,
                         ),
-                        cols,
-                        &strip.rows,
+                        self,
+                        self.strip(i),
                         &under,
                         seat,
                         now,
@@ -1065,7 +1111,7 @@ impl File {
                         // The rows before the failure may be all that a limit needs.
                         Err(cause) if d.prefix => {
                             let (hits, end) =
-                                program.before_failure(id, cols, &strip.rows, &under)?;
+                                program.before_failure(id, self, self.strip(i), &under)?;
                             let mut state = state.lock();
                             state.0 = state.0.intersect(&RowSet::from_range(0..end));
                             state.3 = Some(cause);
@@ -1108,6 +1154,27 @@ impl File {
                     }
                 }
                 Goal::Groups => {
+                    // A file answered by metadata has one empty strip. Its
+                    // turn places the partial between its neighbours.
+                    if let Some(answer) = &self.partial {
+                        if let Some(serial) = &d.serial {
+                            let mut state = serial.pop().unwrap();
+                            state.merge(answer, &mut program.ctx.clone())?;
+                            serial.push(state).unwrap();
+                        } else {
+                            let op = (self.g, goal);
+                            let Some(credit) =
+                                d.output_credit(op, answer, &[], || after.delay((op, None), i))
+                            else {
+                                continue;
+                            };
+                            d.enqueue(
+                                0.,
+                                Batch::new(self.base, RowSet::empty(), answer.clone()),
+                                credit,
+                            );
+                        }
+                    }
                     // Transfer the survivors under the same lock as late advice.
                     // Neighbours now see no demand, even while output is parked.
                     let live =

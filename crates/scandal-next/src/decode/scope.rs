@@ -504,10 +504,9 @@ impl<W> Scope<W> {
                 let addr = self.short(&s);
                 let span = addr.span;
                 let mut keys = self.registry(&addr);
-                if addr.shared && keys.len() == keys.capacity() {
-                    keys.retain(|key, owner| {
-                        !key.shared
-                            || !matches!(owner, RangeOwner::Borrowed(w) if w.strong_count() == 0)
+                if keys.len() == keys.capacity() {
+                    keys.retain(|_, owner| {
+                        !matches!(owner, RangeOwner::Borrowed(w) if w.strong_count() == 0)
                     });
                     let live = keys.len();
                     keys.reserve(live);
@@ -588,6 +587,30 @@ mod tests {
     use crate::plan::{Cell, Step};
     use crate::scan::Config;
     use vortex_array::dtype::DType;
+
+    #[test]
+    fn retired_private_ranges_do_not_accumulate() {
+        let file = Scope::<()>::default();
+        let page = |offset| {
+            file.keyed(vec![file.bind(Span {
+                object: 0,
+                offset,
+                len: 1,
+            })])
+            .0
+        };
+        let first = page(0);
+        for i in 1..1024 {
+            drop(page(i));
+        }
+        let retained = file
+            .keys
+            .iter()
+            .map(|keys| keys.lock().len())
+            .sum::<usize>();
+        assert!(retained < 128, "{retained} ranges retained");
+        assert!(Arc::ptr_eq(&first[0].1, &page(0)[0].1));
+    }
 
     #[test]
     fn a_declared_block_survives_the_page_that_only_fetched_it() {

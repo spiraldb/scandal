@@ -1291,3 +1291,27 @@ fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_bound_in_list_lambda() -> VortexResult<()> {
+    let reads = Arc::new(AtomicI32::new(0));
+    let source = reads.clone();
+    let dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let check = dynamic(
+        CompareOperator::Lt,
+        move || Some(i64::from(source.fetch_add(1, Atomic::Relaxed)).into()),
+        dt.clone(),
+        false,
+        vortex_expr::var("x"),
+    );
+    let body = and(check.clone(), check);
+    let list = DType::List(Arc::new(dt), Nullability::NonNullable);
+    let expr = vortex_functions::expr::list_transform(
+        vortex_expr::root(),
+        vortex_expr::Lambda::new(["x"], body)?,
+    )
+    .bind(&list)?;
+    let _ = snapshot_dynamic_expr(&expr)?;
+    assert_eq!(reads.load(Atomic::Relaxed), 1);
+    Ok(())
+}

@@ -231,7 +231,7 @@ impl File {
         let early = self.rows > 0 && d.advice.contains(&true);
         let mut ready = vec![];
         let ends = if d.prefix && !state.0.is_empty() {
-            d.program.output_ends(cols, &strip.rows, &state.0)?
+            d.program.output_ends(self, self.strip(i), &state.0)?
         } else {
             None
         };
@@ -335,13 +335,13 @@ impl File {
         drop(state);
         drop(cancelled);
         drop(replaced);
-        for map in &self.cold {
-            if strip.rows.start < map.range.end
-                && map.range.start < strip.rows.end
-                && map.left.fetch_sub(1, AcqRel) == 1
-            {
-                let unused = std::mem::take(&mut *map.args.lock());
-                drop(unused);
+        for maps in self.maps(i) {
+            if maps.left.fetch_sub(1, AcqRel) == 1 {
+                self.tables.lock().bounds.retire(&maps.range);
+                for &index in &maps.cold {
+                    let unused = std::mem::take(&mut *self.cold[index].args.lock());
+                    drop(unused);
+                }
             }
         }
         if early {

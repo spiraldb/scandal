@@ -38,7 +38,7 @@ impl Condition {
         if self.fallible
             || field.path.len() != 1
             || field.nullable_parents().next().is_some()
-            || self.expands.is_some()
+            || self.expands
         {
             return None;
         }

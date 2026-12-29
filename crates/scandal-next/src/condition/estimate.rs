@@ -145,7 +145,7 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
                 .dtype
                 .as_struct_fields_opt()
                 .and_then(|s| s.field_by_index(field.0))
-                && !dtype.is_float()
+                && !super::is_float(&dtype)
             {
                 facts.domain.kinds &= !NAN;
             }

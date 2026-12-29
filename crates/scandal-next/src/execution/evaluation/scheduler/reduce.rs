@@ -74,6 +74,13 @@ impl File {
         let mut ctx = program.ctx.clone();
         let mut saved = 0;
         match out {
+            Output::Aggregate { .. } if let Some(serial) = &d.serial => {
+                let mut state = serial.pop().unwrap();
+                state.accumulate_batch(&batch, &mut ctx)?;
+                program.publish_extrema(&state);
+                serial.push(state).unwrap();
+                saved = rows.len();
+            }
             Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
                 // Reserve the batch when it first has rows. At the end a zero
                 // sequence then proves that even undrained seats are empty.
@@ -100,17 +107,27 @@ impl File {
                 d.records.group(array.len(), elapsed);
                 saved = rows.len().saturating_sub(array.len() as u64);
                 d.enqueue(
-                    self.base + span.start,
                     rows.len() as f64,
-                    RowSet::empty(),
-                    array,
+                    Batch::new(self.base + span.start, RowSet::empty(), array),
                     credit,
                 );
             }
             Output::Project(expr) => {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
+                let live;
+                let expr = if program.dynamic_projection {
+                    live = crate::condition::snapshot_dynamic_expr(expr)?;
+                    &live
+                } else {
+                    expr
+                };
                 let mut resume = Some(park);
                 let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
+                    // A live projection can have a different bound on every batch.
+                    // Keep only reusable expressions in the page and dictionary caches.
+                    if program.dynamic_projection {
+                        return Evaluated::new(child, ctx);
+                    }
                     for &page in &shared {
                         let mut slot = page.lock();
                         let source = slot.as_mut().unwrap();
@@ -152,7 +169,12 @@ impl File {
                     }
                     Evaluated::new(child, ctx)
                 };
-                let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut values)?;
+                let mut batch = self.positioned(&rows, batch)?;
+                let array = if crate::kernel::project::expr_contains_row_idx(expr) {
+                    crate::kernel::project::execute_with(batch.apply(expr)?, &mut ctx, &mut values)?
+                } else {
+                    crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)?
+                };
                 // A slice shares its prepared page with the other batches.
                 // Charging the whole backing to each slice would copy it repeatedly.
                 let array = if detach && spans.is_empty() {
@@ -164,38 +186,31 @@ impl File {
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
                 };
-                d.enqueue(
-                    self.base + span.start,
-                    rows.len() as f64,
-                    rows.shifted_forward(self.base)?,
-                    array,
-                    credit,
-                );
+                batch.array = array;
+                d.enqueue(rows.len() as f64, batch, credit);
             }
             // The last row before a limit may put out more than is left of it.
             Output::Unnest(expansion) => {
-                if let Some(mut array) = expansion.project(batch, &mut ctx)? {
+                let expansion = self.strip(index).expansion(expansion)?;
+                if let Some(output) = expansion.project(self.positioned(&rows, batch)?, &mut ctx)? {
+                    let mut len = output.array.len();
                     if d.prefix
                         && self.base + self.strip(index).decision.rows.end == d.until.load(Acquire)
                     {
-                        array = array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
+                        len = len.min(d.tail.load(Acquire) as usize);
                     }
-                    let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
+                    let Some(credit) = d.output_credit(op, &output.array, &inputs, park) else {
                         return Ok(false);
                     };
-                    for start in (0..array.len()).step_by(program.batch as usize) {
-                        let end = array
-                            .len()
-                            .min(start.saturating_add(program.batch as usize));
+                    for start in (0..len).step_by(program.batch as usize) {
+                        let end = len.min(start.saturating_add(program.batch as usize));
                         d.enqueue(
-                            self.base + span.start,
-                            rows.len() as f64 * (end - start) as f64 / array.len() as f64,
-                            RowSet::empty(),
-                            array.slice(start..end)?,
+                            rows.len() as f64 * (end - start) as f64 / len as f64,
+                            output.expanded_slice(start..end)?,
                             credit.clone(),
                         );
                     }
-                    if array.len() as u64 > program.batch {
+                    if len as u64 > program.batch {
                         (d.notify)()
                     }
                 }
@@ -238,6 +253,9 @@ impl File {
             projection,
             ..
         } = self.strip(i);
+        if d.program.query.expands() {
+            self.strip(i).expansion.lock().take();
+        }
         let end = if self.ranked {
             self.known.len()
         } else {

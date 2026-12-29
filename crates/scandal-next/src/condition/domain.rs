@@ -369,8 +369,8 @@ impl Domain {
     }
 }
 
-fn nan(s: &Scalar) -> bool {
-    s.as_primitive_opt().is_some_and(|p| p.is_nan())
+pub(super) fn nan(s: &Scalar) -> bool {
+    super::is_float(s.dtype()) && s.value().is_some_and(|v| v.as_primitive().is_nan())
 }
 
 #[derive(Clone)]
@@ -584,7 +584,7 @@ impl Facts {
                 .iter()
                 .map(|field| {
                     let mut d = next().cloned().unwrap_or_else(Domain::any);
-                    if !field.dtype.is_float() {
+                    if !super::is_float(&field.dtype) {
                         d.kinds &= !NAN
                     }
                     if !field.dtype.is_nullable() {

@@ -2,7 +2,9 @@
 mod tests;
 use crate::plan::ScalarFnVTableExt;
 use std::sync::Arc;
-use vortex_array::dtype::{DType, Field, FieldMask, FieldNames, FieldPath, StructFields};
+use vortex_array::dtype::{
+    DType, Field, FieldMask, FieldName, FieldNames, FieldPath, StructFields,
+};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_error::{VortexResult, vortex_bail};
@@ -136,50 +138,47 @@ pub trait BoundFieldExt {
     #[must_use]
     fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal>;
 }
+/// One named step towards the input of a field expression.
+pub(crate) fn field_step(expr: &BoundExpression) -> Option<(&FieldName, &BoundExpression)> {
+    let name = expr.as_opt::<GetItem>()?;
+    Some((name, expr.child(0)))
+}
+
+/// Visit the names from leaf to root, returning the schema that owns them.
+fn walk_field<'a>(
+    expr: &'a BoundExpression,
+    mut visit: impl FnMut(&'a FieldName),
+) -> Option<&'a DType> {
+    let mut cur = expr;
+    while !cur.is_root() {
+        let (name, parent) = field_step(cur)?;
+        visit(name);
+        cur = parent;
+    }
+    Some(cur.dtype())
+}
+
 impl BoundFieldExt for BoundExpression {
     fn pure_field_path(&self) -> Option<FieldPath> {
-        let mut cur = self;
-        let mut parts_rev = Vec::new();
-        loop {
-            if cur.is_root() {
-                parts_rev.reverse();
-                return Some(FieldPath::from(parts_rev));
-            }
-            if let Some(name) = cur.as_opt::<GetItem>()
-                && cur.children().len() == 1
-            {
-                parts_rev.push(Field::Name(name.clone()));
-                cur = cur.child(0);
-            } else {
-                return None;
-            }
-        }
+        let mut parts = vec![];
+        walk_field(self, |name| parts.push(Field::Name(name.clone())))?;
+        parts.reverse();
+        Some(FieldPath::from(parts))
     }
 
     fn top_field_ordinal(&self) -> Option<FieldOrdinal> {
-        let fp = self.pure_field_path()?;
-        let mut root = self;
-        while !root.is_root() {
-            root = root.children().first()?;
-        }
-        match fp.parts() {
-            [] => (!root.dtype().is_struct()).then_some(FieldOrdinal(0)),
-            [Field::Name(name), ..] => root
-                .dtype()
-                .as_struct_fields_opt()?
-                .find(name)
-                .map(FieldOrdinal),
-            _ => None,
+        let mut first = None;
+        let root = walk_field(self, |name| first = Some(name))?;
+        match first {
+            Some(name) => root.as_struct_fields_opt()?.find(name).map(FieldOrdinal),
+            None => (!root.is_struct()).then_some(FieldOrdinal(0)),
         }
     }
     fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal> {
         if self.is_root() {
             return (!physical.is_struct() && physical == self.dtype()).then_some(FieldOrdinal(0));
         }
-        let name = self.as_opt::<GetItem>()?;
-        let [root] = self.children() else {
-            return None;
-        };
+        let (name, root) = field_step(self)?;
         if !root.is_root() || root.dtype().is_nullable() || physical.is_nullable() {
             return None;
         }

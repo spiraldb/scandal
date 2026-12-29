@@ -155,7 +155,7 @@ use crate::plan::Plan;
 #[cfg(test)]
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
-use crossbeam_queue::SegQueue;
+use crossbeam_queue::{ArrayQueue, SegQueue};
 use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
@@ -217,6 +217,9 @@ pub(crate) struct Scheduler {
     scan: Arc<WorkCursor>,
     workers: usize,
     ordered: bool,
+    // The Groups gate admits exactly one ordered reducer. Hand its state
+    // to the next strip even when another worker takes the turn.
+    serial: Option<Box<ArrayQueue<AccumulatorSet>>>,
     prefix: bool,
     speculative: bool,
     advice: Vec<bool>,
@@ -340,6 +343,16 @@ impl Program {
         let records = Arc::new(Records::new(program.query.columns.len(), tests.len()));
         records.files.store(excluded, Relaxed);
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
+        let serial = if ordered
+            && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
+            && keys.is_empty()
+        {
+            let serial = Box::new(ArrayQueue::new(1));
+            serial.push(AccumulatorSet::try_new(requests)?).unwrap();
+            Some(serial)
+        } else {
+            None
+        };
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
             grouping: Default::default(),
             needed: AtomicU64::new(program.limit),
@@ -354,6 +367,7 @@ impl Program {
                 .map(|_| file::winners::Ranking::new(groups.len(), workers)),
             program,
             ordered,
+            serial,
             scan,
             workers,
             prefix,
@@ -697,25 +711,9 @@ impl Scheduler {
         }
         left == n
     }
-    fn enqueue(
-        &self,
-        start: u64,
-        inputs: f64,
-        rows: RowSet,
-        array: ArrayRef,
-        credit: Vec<Backing>,
-    ) {
-        let sequence = self.sequence.fetch_add(1, Relaxed);
-        self.output.push((
-            Batch {
-                start,
-                rows,
-                array,
-                sequence,
-            },
-            credit,
-            inputs,
-        ));
+    fn enqueue(&self, inputs: f64, mut batch: Batch, credit: Vec<Backing>) {
+        batch.sequence = self.sequence.fetch_add(1, Relaxed);
+        self.output.push((batch, credit, inputs));
         // The producer can leave after this turn. A parked peer must be
         // able to take the batch and return its memory grant.
         self.scan.nudge()
@@ -870,23 +868,23 @@ impl Scheduler {
             let i = self.drain.fetch_add(1, Relaxed);
             if i >= self.workers {
                 if i == self.workers && self.sequence.load(Relaxed) == 0 {
-                    let array = self.program.query.empty_group()?.unwrap();
-                    return Ok(Progress::Output(Batch {
-                        start: 0,
-                        rows: RowSet::empty(),
-                        array,
-                        sequence: 0,
-                    }));
+                    let array = if let Some(serial) = &self.serial {
+                        serial
+                            .pop()
+                            .unwrap()
+                            .flush_partials(group_by_field_names(0, requests.len()))?
+                    } else {
+                        self.program.query.empty_group()?.unwrap()
+                    };
+                    return Ok(Progress::Output(Batch::new(0, RowSet::empty(), array)));
                 }
                 return Ok(Progress::Done);
             }
             if let Some((sequence, mut acc)) = self.scan.drain(i).0 {
                 let array = acc.flush_partials(group_by_field_names(0, requests.len()))?;
                 return Ok(Progress::Output(Batch {
-                    start: 0,
-                    rows: RowSet::empty(),
-                    array,
                     sequence,
+                    ..Batch::new(0, RowSet::empty(), array)
                 }));
             }
         }

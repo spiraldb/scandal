@@ -11,7 +11,7 @@ use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::{
-    BooleanOperator, CompareMode as ScalarCompareMode, CompareOperator, FloatOrder,
+    BooleanOperator, CompareMode as ScalarCompareMode, CompareOperator,
 };
 use vortex_expr::ScalarFnExprExt;
 use vortex_expr::bound::{and as bound_and, compare_with_mode as bound_cmp_mode, or as bound_or};
@@ -110,18 +110,14 @@ impl Conditions {
             }
             let rebuilt = match (g.lo, g.hi) {
                 (Some(lo), Some(hi)) => {
-                    if Self::cmp_scalar_in_mode(&lo.scalar, &hi.scalar, g.key.mode)
+                    if super::scalar_order(&lo.scalar, &hi.scalar, g.key.mode.float_order())
                         == Some(Ordering::Equal)
                         && lo.inclusive
                         && hi.inclusive
                     {
                         bound_cmp_mode(CompareOperator::Eq, g.key.mode, g.key.target, lo.lit_expr)
                     } else {
-                        let non_float_total = !g.key.target.dtype().is_float()
-                            && !matches!(
-                                g.key.target.dtype(),
-                                DType::Extension(ext) if ext.storage_dtype().is_float()
-                            )
+                        let non_float_total = !super::is_float(g.key.target.dtype())
                             && g.key.mode
                                 == ScalarCompareMode::TOTAL_ORDER.for_dtype(g.key.target.dtype())
                             && g.key.lit_nullability == Nullability::NonNullable
@@ -442,12 +438,15 @@ impl Conditions {
             let mut swept: Vec<ParsedInterval> = Vec::with_capacity(ivs.len());
             for next in ivs {
                 if let Some(cur) = swept.last_mut() {
-                    let touches_or_overlaps =
-                        match Self::cmp_scalar_in_mode(&next.lo.scalar, &cur.hi.scalar, key.mode) {
-                            Some(Ordering::Less) => true,
-                            Some(Ordering::Equal) => cur.hi.inclusive || next.lo.inclusive,
-                            _ => false,
-                        };
+                    let touches_or_overlaps = match super::scalar_order(
+                        &next.lo.scalar,
+                        &cur.hi.scalar,
+                        key.mode.float_order(),
+                    ) {
+                        Some(Ordering::Less) => true,
+                        Some(Ordering::Equal) => cur.hi.inclusive || next.lo.inclusive,
+                        _ => false,
+                    };
                     if touches_or_overlaps {
                         if Self::cmp_upper(&next.hi, &cur.hi, key.mode) == Some(Ordering::Greater) {
                             cur.hi = next.hi;
@@ -465,35 +464,37 @@ impl Conditions {
                 if iv.merged_count == 1 {
                     positioned_out.push((iv.first_pos, iv.orig_expr));
                 } else {
-                    let rebuilt =
-                        if Self::cmp_scalar_in_mode(&iv.lo.scalar, &iv.hi.scalar, key.mode)
-                            == Some(Ordering::Equal)
-                            && iv.lo.inclusive
-                            && iv.hi.inclusive
-                        {
-                            bound_cmp_mode(
-                                CompareOperator::Eq,
-                                key.mode,
-                                key.target.clone(),
-                                iv.lo.lit_expr,
-                            )
+                    let rebuilt = if super::scalar_order(
+                        &iv.lo.scalar,
+                        &iv.hi.scalar,
+                        key.mode.float_order(),
+                    ) == Some(Ordering::Equal)
+                        && iv.lo.inclusive
+                        && iv.hi.inclusive
+                    {
+                        bound_cmp_mode(
+                            CompareOperator::Eq,
+                            key.mode,
+                            key.target.clone(),
+                            iv.lo.lit_expr,
+                        )
+                    } else {
+                        let lo_op = if iv.lo.inclusive {
+                            CompareOperator::Gte
                         } else {
-                            let lo_op = if iv.lo.inclusive {
-                                CompareOperator::Gte
-                            } else {
-                                CompareOperator::Gt
-                            };
-                            let hi_op = if iv.hi.inclusive {
-                                CompareOperator::Lte
-                            } else {
-                                CompareOperator::Lt
-                            };
-                            let lo_cmp =
-                                bound_cmp_mode(lo_op, key.mode, key.target.clone(), iv.lo.lit_expr);
-                            let hi_cmp =
-                                bound_cmp_mode(hi_op, key.mode, key.target.clone(), iv.hi.lit_expr);
-                            bound_and(lo_cmp, hi_cmp)
+                            CompareOperator::Gt
                         };
+                        let hi_op = if iv.hi.inclusive {
+                            CompareOperator::Lte
+                        } else {
+                            CompareOperator::Lt
+                        };
+                        let lo_cmp =
+                            bound_cmp_mode(lo_op, key.mode, key.target.clone(), iv.lo.lit_expr);
+                        let hi_cmp =
+                            bound_cmp_mode(hi_op, key.mode, key.target.clone(), iv.hi.lit_expr);
+                        bound_and(lo_cmp, hi_cmp)
+                    };
                     positioned_out.push((iv.first_pos, rebuilt));
                 }
             }
@@ -599,24 +600,13 @@ impl Conditions {
         }
     }
 
-    fn cmp_scalar_in_mode(a: &Scalar, b: &Scalar, mode: ScalarCompareMode) -> Option<Ordering> {
-        if a.dtype().is_float()
-            && mode.float_order() != FloatOrder::TotalOrder
-            && a.is_zero() == Some(true)
-            && b.is_zero() == Some(true)
-        {
-            return Some(Ordering::Equal);
-        }
-        a.partial_cmp(b)
-    }
-
     fn cmp_lower(
         a: &IntervalEndpoint,
         b: &IntervalEndpoint,
         mode: ScalarCompareMode,
     ) -> Option<Ordering> {
         Some(
-            match Self::cmp_scalar_in_mode(&a.scalar, &b.scalar, mode)? {
+            match super::scalar_order(&a.scalar, &b.scalar, mode.float_order())? {
                 Ordering::Equal => match (a.inclusive, b.inclusive) {
                     (true, false) => Ordering::Less,
                     (false, true) => Ordering::Greater,
@@ -633,7 +623,7 @@ impl Conditions {
         mode: ScalarCompareMode,
     ) -> Option<Ordering> {
         Some(
-            match Self::cmp_scalar_in_mode(&a.scalar, &b.scalar, mode)? {
+            match super::scalar_order(&a.scalar, &b.scalar, mode.float_order())? {
                 Ordering::Equal => match (a.inclusive, b.inclusive) {
                     (false, true) => Ordering::Less,
                     (true, false) => Ordering::Greater,
@@ -649,7 +639,7 @@ impl Conditions {
         hi: &IntervalEndpoint,
         mode: ScalarCompareMode,
     ) -> bool {
-        match Self::cmp_scalar_in_mode(&lo.scalar, &hi.scalar, mode) {
+        match super::scalar_order(&lo.scalar, &hi.scalar, mode.float_order()) {
             Some(Ordering::Less) => true,
             Some(Ordering::Equal) => lo.inclusive && hi.inclusive,
             _ => false,

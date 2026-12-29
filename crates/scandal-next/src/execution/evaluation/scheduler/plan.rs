@@ -1,6 +1,7 @@
 //! Visit each file or row group only on its planning turn.
 use super::file::order;
 use super::*;
+use crate::aggregate::ZoneFold;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Children, SortKey};
 use pages::Found;
@@ -22,7 +23,48 @@ pub(super) type Cold = Vec<(
     (usize, Vec<Address>),
 )>;
 
-type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
+type GroupBounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
+
+/// Sequence numbers let a conjunct resume after the last table it considered
+/// even when earlier tables have retired out of order.
+#[derive(Default)]
+pub(super) struct Bounds {
+    next: usize,
+    live: BTreeMap<usize, GroupBounds>,
+    pub(super) by_range: BTreeMap<(u64, u64), smallvec::SmallVec<[usize; 1]>>,
+}
+
+impl Bounds {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &GroupBounds> {
+        self.live.values()
+    }
+
+    pub(super) fn at(&self, range: &Range<u64>) -> impl Iterator<Item = &GroupBounds> {
+        self.by_range
+            .get(&(range.start, range.end))
+            .into_iter()
+            .flatten()
+            .map(|id| &self.live[id])
+    }
+
+    pub(super) fn push(&mut self, group: GroupBounds) {
+        let range = &group.0;
+        self.by_range
+            .entry((range.start, range.end))
+            .or_default()
+            .push(self.next);
+        self.live.insert(self.next, group);
+        self.next += 1;
+    }
+
+    pub(super) fn retire(&mut self, range: &Range<u64>) {
+        if let Some(ids) = self.by_range.remove(&(range.start, range.end)) {
+            for id in ids {
+                self.live.remove(&id);
+            }
+        }
+    }
+}
 
 /// Every new table adds independent evidence. Keep the prefix already
 /// considered by each conjunct, including inconclusive answers.
@@ -30,7 +72,7 @@ type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 pub(in crate::execution::evaluation) struct Tables {
     pub(super) probe: Ticket,
     pub(super) indexes: Vec<(Range<u64>, Arc<crate::plan::Index>)>,
-    pub(super) bounds: Vec<Bounds>,
+    pub(super) bounds: Bounds,
     pub(super) excluded: RowSet,
     through: Vec<(u64, usize)>,
     pub(super) answers: Arc<Answers>,
@@ -202,7 +244,6 @@ impl Program {
         early: bool,
         tables: &mut Tables,
     ) -> VortexResult<Option<Cold>> {
-        let previous = tables.bounds.len();
         let mut cold = vec![];
         let mut ordinal = 0;
         for (range, cells) in found {
@@ -232,9 +273,8 @@ impl Program {
                 }
             }
             if !warm.is_empty()
-                && !tables.bounds[..previous].iter().any(|(r, t)| {
-                    r == &range
-                        && t.len() == warm.len()
+                && !tables.bounds.at(&range).any(|(_, t)| {
+                    t.len() == warm.len()
                         && t.iter()
                             .zip(&warm)
                             .all(|((a, x, _), (b, y, _))| a == b && Arc::ptr_eq(x, y))
@@ -303,8 +343,9 @@ impl Program {
                 .iter()
                 .filter(|(r, _)| *r == (0..rows))
                 .flat_map(|(_, t)| t)
-                .find_map(|(i, t, _)| {
-                    (*i == col
+                .find_map(|(i, t, kind)| {
+                    (*kind != Kind::Membership
+                        && *i == col
                         && t.row_ends().as_ref() == [rows]
                         && t.dtype().eq_ignore_nullability(&field.dtype))
                     .then(|| t.claim(0, &mut ctx).ok())
@@ -343,75 +384,34 @@ impl Program {
             };
             columns.push(ConstantArray::new(value, 1).into_array());
         }
-        let mut state = AccumulatorSet::try_new(requests)?;
-        state.add_row_count(rows)?;
+        let mut fold = ZoneFold::new(requests, rows, self.plan.rows())?;
         for (slot, req) in requests
             .iter()
             .enumerate()
             .filter(|(_, r)| !r.is_row_count())
         {
-            let Some(field) = req.top_field_ordinal() else {
+            let Some((col, field)) = self
+                .query
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, f)| req.input().is_some_and(|input| f.matches(input)))
+            else {
                 return Ok(None);
             };
-            if !req.input_dtype().is_nullable()
-                && let Some(value) =
-                    crate::condition::Zone::default().partial(req, rows, self.plan.rows(), &mut ctx)
-            {
-                state.merge_partial(slot, &value)?;
-                continue;
-            }
-            // The table of the file, or else those of its parts one after the other.
-            let mut through = 0;
-            for (range, tables) in &tables.bounds {
-                let table = tables
+            let offers = tables.bounds.iter().flat_map(|(range, columns)| {
+                columns
                     .iter()
-                    .find(|(i, _, _)| *self.query.columns[*i].path == [field]);
-                let Some((_, table, _)) = table.filter(|(_, t, _)| {
-                    range.start == through && t.dtype().eq_ignore_nullability(&req.input_dtype())
-                }) else {
-                    continue;
-                };
-                if let Some(value) = self.winning_extremum(slot, req, table, &mut ctx) {
-                    state.merge_partial(slot, &value)?;
-                    through = range.end;
-                    continue;
-                }
-                let ends = table.row_ends();
-                let known: Option<Vec<_>> = (0..ends.len())
-                    .filter(|&i| table.zone_len(i) > 0)
-                    .map(|i| {
-                        table.claim(i, &mut ctx).ok()?.partial(
-                            req,
-                            table.zone_len(i),
-                            self.plan.rows(),
-                            &mut ctx,
-                        )
-                    })
-                    .collect();
-                // A checked sum proved by one zone is already the final partial.
-                // It cannot be appended to an accumulator in arbitrary order.
-                if !req.permits_reordered_partials() {
-                    let Some(values) = known.as_ref() else {
-                        continue;
-                    };
-                    if range.end != rows || through != 0 || values.len() != 1 {
-                        continue;
-                    }
-                    state.merge_planned_partial(slot, &values[0])?;
-                } else {
-                    for value in known.iter().flatten() {
-                        state.merge_partial(slot, value)?;
-                    }
-                }
-                if known.is_some() {
-                    through = range.end
-                }
-            }
-            if through != rows {
+                    .filter(move |(i, _, kind)| *i == col && *kind != Kind::Membership)
+                    .map(move |(_, table, _)| (range.clone(), table.as_ref()))
+            });
+            if !fold.add(slot, req, field, offers, &mut ctx, |table, ctx| {
+                self.winning_extremum(slot, req, table, ctx)
+            })? {
                 return Ok(None);
             }
         }
-        state.flush_group(names, columns).map(Some)
+        fold.state.flush_group(names, columns).map(Some)
     }
 
     pub(super) fn cause(&self, c: &crate::condition::Condition, kind: Kind) -> Event {
@@ -439,7 +439,7 @@ impl Program {
     pub(super) fn judge_in(
         &self,
         tables: &mut Tables,
-        live: Option<Range<u64>>,
+        focus: Option<(ConditionId, Range<u64>)>,
     ) -> VortexResult<Arc<Answers>> {
         let mut ctx = self.ctx.clone();
         let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
@@ -466,7 +466,7 @@ impl Program {
                 }
                 searches[i] = next;
             }
-            for (j, (range, group)) in tables.bounds.iter().enumerate().skip(*through) {
+            for (&j, (range, group)) in tables.bounds.live.range(*through..) {
                 let zones: Vec<_> = group
                     .iter()
                     .filter(|(i, _, _)| c.input.columns.contains(i))
@@ -486,8 +486,9 @@ impl Program {
                         // Only the incoming map has this focus. A generation
                         // refresh also revisits older maps on their own spans.
                         let mut span = 0..range.end - range.start;
-                        if let Some(live) = &live
-                            && j + 1 == tables.bounds.len()
+                        if let Some((buyer, live)) = &focus
+                            && c.id() == *buyer
+                            && j + 1 == tables.bounds.next
                         {
                             span = live.start - range.start..live.end - range.start;
                         }
@@ -517,7 +518,7 @@ impl Program {
                 *accept = accept.union(&proof.accept.shifted_forward(range.start)?);
                 *reject = reject.union(&rejected);
             }
-            *through = tables.bounds.len();
+            *through = tables.bounds.next;
         }
         Ok(tables.answers.clone())
     }
