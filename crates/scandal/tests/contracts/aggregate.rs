@@ -135,7 +135,12 @@ fn measure_conditions_do_not_request_zone_tables() {
         |_| Ok(Step::Ready(table(claim(1)), 0)),
     );
     let a = data(0, 1).with_evidence(Evidence::zones(zones));
-    let p = group(vec![Arc::new(a), Arc::new(data(5000, 10))]);
+    // Dropping an unused sibling changes the root dtype of the reduced batch.
+    let p = group(vec![
+        Arc::new(a),
+        Arc::new(data(5000, 10)),
+        Arc::new(data(10_000, 20)),
+    ]);
     let sum = |test, value| {
         AggRequest::expr(
             case_when(test, value, lit(0i64)).bind(p.dtype()).unwrap(),
@@ -150,6 +155,7 @@ fn measure_conditions_do_not_request_zone_tables() {
     ]);
     let (rows, reads) = run(p, emit, None, Wanted::All);
     assert!(!reads.contains(&20_000));
+    assert!(!reads.contains(&10_000));
     assert_eq!(
         rows[0]
             .iter()

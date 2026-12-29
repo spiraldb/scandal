@@ -256,11 +256,12 @@ impl Slots<'_> {
             if let Some(kind) = &kind
                 && let Some((mask, mut values, zero)) = cse.selected(batch, req, ctx)?
             {
-                let mut rows = Vec::with_capacity(mask.true_count());
-                let mut counts = vec![0; self.counts.len()];
+                let (mut rows, mut counts);
                 let slots = if mask.all_true() {
                     Slots { ..*self }
                 } else {
+                    rows = Vec::with_capacity(mask.true_count());
+                    counts = vec![0; self.counts.len()];
                     if let Mask::Values(bits) = &mask {
                         for &i in bits.indices() {
                             let id = self.rows[i];

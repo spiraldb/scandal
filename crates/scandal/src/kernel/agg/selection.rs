@@ -1,7 +1,8 @@
 //! One mask per distinct measure predicate in the current batch.
 use super::*;
 use crate::condition::{Conditions, is_dynamic};
-use crate::fields::rebind_bound_expr;
+use crate::fields::mask::rebind_bound_expr_to_dtype;
+use vortex_array::Canonical;
 use vortex_array::arrays::{BoolArray, bool::BoolArrayExt};
 use vortex_functions::case_when::CaseWhen;
 
@@ -60,7 +61,9 @@ impl AggregateExprCse<'_> {
         };
         // Keep fallible expressions behind their guard and out of the
         // full-batch expression cache.
-        let values = if mask.all_true() {
+        let values = if mask.all_false() {
+            Canonical::try_empty(expr.dtype())?.into_array()
+        } else if mask.all_true() {
             self.eval(batch, value, ctx)?
         } else if value.pure_field_path().is_some() || value.is::<Literal>() {
             self.eval(batch, value, ctx)?.filter(mask.clone())?
@@ -76,7 +79,7 @@ impl AggregateExprCse<'_> {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Mask> {
         if let Some(fields) = batch.as_opt::<Struct>() {
-            let test = rebind_bound_expr(test, batch.dtype())?;
+            let test = rebind_bound_expr_to_dtype(test, batch.dtype())?;
             let conditions = Conditions::compile(batch.dtype(), Some(&test), &[])?;
             if conditions.len() == 1 {
                 let condition = conditions.iter().next().unwrap();
