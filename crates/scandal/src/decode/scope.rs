@@ -313,22 +313,25 @@ impl<W> Scope<W> {
         Some((object, recipe))
     }
 
-    pub(crate) fn available(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::plan::Value> {
+    /// A miss names the scope that owns the cell's inputs.
+    pub(crate) fn available(&self, cell: &Arc<dyn AnyCell>) -> Result<plan::Value, &Self> {
         if let Some(value) = cell.ready() {
-            return Some(value);
+            return Ok(value);
         }
-        let found = self.find(cell).map(|(_, slot)| slot);
+        let (owner, found) = self.find(cell).unzip();
+        let owner = owner.unwrap_or(self);
         let slot = match found {
             Some(slot) if slot.1.get().is_some() => slot,
             other => super::reuse(self.store.as_ref().zip(self.key(cell)), || {
                 other.unwrap_or_else(|| self.intern(cell.clone()))
-            })?,
+            })
+            .ok_or(owner)?,
         };
         // A plan priced without these inputs must survive eviction and
         // the end of a sibling that first published this slot.
-        let value = slot.1.get()?.clone();
+        let value = slot.1.get().ok_or(owner)?.clone();
         self.keep(vec![slot]);
-        Some(value)
+        Ok(value)
     }
 
     fn id(&self, cell: &Arc<dyn AnyCell>) -> Id {

@@ -798,16 +798,12 @@ pub(crate) fn needs<W>(
         match input {
             Need::Bytes(span) => spans.extend([scope.bind(*span)]),
             Need::Value(cell)
-                if scope.available(cell).is_none()
+                if let Err(owner) = scope.available(cell)
                     && !cells.as_ref().iter().any(|c| Arc::ptr_eq(c, cell)) =>
             {
                 cells.extend([cell.clone()]);
-                // A value at hand asks for nothing more.
                 let before = spans.as_mut().len();
-                match scope.find(cell) {
-                    Some((owner, _)) => needs(cell.inputs(), owner, spans, cells),
-                    None => needs(cell.inputs(), scope, spans, cells),
-                }
+                needs(cell.inputs(), owner, spans, cells);
                 if cell.recipe().is_some() {
                     for addr in &mut spans.as_mut()[before..] {
                         addr.shared = true;
