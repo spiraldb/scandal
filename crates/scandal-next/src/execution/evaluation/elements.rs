@@ -138,6 +138,71 @@ impl Membership {
         let test = self.test.iter().next().unwrap();
         let path = test.decided_by().unwrap();
         let rest = &path[1..];
+        let Some((mut hits, unknown)) =
+            at.element_proofs(elements, map, test, rest, Some(self.positive), ctx)?
+        else {
+            return Ok(None);
+        };
+        let mut live = unknown.clone();
+        for page in element_pages(elements, &unknown, true) {
+            if live.is_empty() {
+                break;
+            }
+            let rows = page.intersect(&live);
+            if rows.is_empty() {
+                continue;
+            }
+            let Some(values) = at.elements(elements, &rows, masks.clone(), ctx)? else {
+                return Ok(None);
+            };
+            let args = StructArray::try_new(
+                self.args.names().clone(),
+                vec![values],
+                rows.len() as usize,
+                Validity::NonNullable,
+            )?
+            .into_array();
+            let passed = rows.try_intersect_by_rank(&test.filter(&args, ctx)?)?;
+            let found = if self.positive {
+                passed
+            } else {
+                rows.difference(&passed)
+            };
+            live = live.difference(&rows);
+            if !found.is_empty() {
+                hits = hits.union(&found);
+                live = live.intersect(&unwitnessed(map, &hits));
+            }
+        }
+        Ok(Some(
+            BoolArray::from_iter(map.spans().map(|l| hits.overlaps_range(l.elements())))
+                .into_array(),
+        ))
+    }
+}
+
+fn unwitnessed(map: &Resolved<'_, u64>, hits: &RowSet) -> RowSet {
+    RowSet::from_ranges(
+        map.spans()
+            .map(|l| l.elements())
+            .filter(|r| !hits.overlaps_range(r.clone())),
+    )
+}
+
+impl<W> crate::decode::Arrived<'_, W> {
+    /// A membership witness settles a parent. UNNEST needs every occurrence,
+    /// so only a rejection removes element demand there.
+    pub(crate) fn element_proofs(
+        &self,
+        elements: &Arc<ColumnPlan>,
+        map: &Resolved<'_, u64>,
+        test: &crate::condition::Condition,
+        rest: &crate::plan::FieldPath,
+        positive: Option<bool>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<(RowSet, RowSet)>> {
+        let at = self;
+        let path = test.decided_by().unwrap();
         let mut cells: Vec<_> = elements.zone_cells(rest, false).collect();
         if let [field] = rest
             && matches!(elements.shape(), Shape::Struct { .. })
@@ -149,13 +214,6 @@ impl Membership {
         let mut pending = at.probe.take();
         let mut hits = RowSet::empty();
         let mut unknown = map.rows().clone();
-        let needed = |hits: &RowSet| {
-            RowSet::from_ranges(
-                map.spans()
-                    .map(|l| l.elements())
-                    .filter(|r| !hits.overlaps_range(r.clone())),
-            )
-        };
         for (i, (_, cell)) in cells.into_iter().enumerate() {
             if unknown.is_empty() {
                 break;
@@ -181,13 +239,16 @@ impl Membership {
                 && table.covers(elements.rows())
                 && let Ok(proof) = test.prove(0..elements.rows(), &[(path, table)], ctx)
             {
-                let (yes, no) = if self.positive {
+                let (yes, no) = if positive.unwrap_or(true) {
                     (proof.accept, proof.reject)
                 } else {
                     (proof.reject, proof.accept)
                 };
-                hits = hits.union(&unknown.intersect(&yes));
-                unknown = unknown.difference(&no).intersect(&needed(&hits));
+                unknown = unknown.difference(&no);
+                if positive.is_some() {
+                    hits = hits.union(&unknown.intersect(&yes));
+                    unknown = unknown.intersect(&unwitnessed(map, &hits));
+                }
             }
             if bought {
                 let saved = (before - unknown.len()) as f64 / before as f64;
@@ -234,40 +295,6 @@ impl Membership {
                 }
             }
         }
-        let mut live = unknown.clone();
-        for page in element_pages(elements, &unknown, true) {
-            if live.is_empty() {
-                break;
-            }
-            let rows = page.intersect(&live);
-            if rows.is_empty() {
-                continue;
-            }
-            let Some(values) = at.elements(elements, &rows, masks.clone(), ctx)? else {
-                return Ok(None);
-            };
-            let args = StructArray::try_new(
-                self.args.names().clone(),
-                vec![values],
-                rows.len() as usize,
-                Validity::NonNullable,
-            )?
-            .into_array();
-            let passed = rows.try_intersect_by_rank(&test.filter(&args, ctx)?)?;
-            let found = if self.positive {
-                passed
-            } else {
-                rows.difference(&passed)
-            };
-            live = live.difference(&rows);
-            if !found.is_empty() {
-                hits = hits.union(&found);
-                live = live.intersect(&needed(&hits));
-            }
-        }
-        Ok(Some(
-            BoolArray::from_iter(map.spans().map(|l| hits.overlaps_range(l.elements())))
-                .into_array(),
-        ))
+        Ok(Some((hits, unknown)))
     }
 }

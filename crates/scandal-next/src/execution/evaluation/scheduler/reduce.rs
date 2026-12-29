@@ -166,9 +166,7 @@ impl File {
             }
             // The last row before a limit may put out more than is left of it.
             Output::Unnest(expansion) => {
-                if let Some(mut array) =
-                    expansion.unnest_decoded(batch, &RowSet::from_range(0..rows.len()), &mut ctx)?
-                {
+                if let Some(mut array) = expansion.project(batch, &mut ctx)? {
                     if d.prefix
                         && self.base + self.strip(index).decision.rows.end == d.until.load(Acquire)
                     {

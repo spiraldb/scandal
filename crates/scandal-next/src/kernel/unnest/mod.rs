@@ -1,136 +1,105 @@
 //! Expand a decoded list, keeping repeated parent values encoded as runs.
 mod filter;
-mod offsets;
 mod output;
 
-use std::ops::Range;
+use scandal_next_list::{Kind, Mapping};
 
-use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::fixed_size_list::{FixedSizeListArrayExt, FixedSizeListArraySlotsExt};
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
-use vortex_array::dtype::{DType, Field};
-use vortex_array::expr::BoundExpression;
+use vortex_array::arrays::{ConstantArray, PrimitiveArray, StructArray};
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::{DType, Field, Nullability, PType};
+
 use vortex_array::matcher::Matcher;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBuffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_expr::ArrayExprExt;
 
-use crate::compile::{CompiledUnnest, ScanProgram, apply_bound_rebound};
-use crate::kernel::project::apply_bound_with_row_idx;
-mod spans;
+use crate::compile::{ScanMasks, mask::UnnestMaskSplit};
+use crate::condition::Conditions;
+use crate::fields::Fields;
 use crate::kernel::RowSet;
-pub(crate) use filter::materialize_filter_preserving_encodings;
-pub(crate) use offsets::{
-    ParentListEntry, UnnestFinalPlan, UnnestOffsetsPlan, build_unnest_final_plan,
-};
-use spans::ListSelection;
+use crate::plan::{DynamicExprUpdates, FieldMaskExt, UnnestSpec};
+use filter::materialize_filter_preserving_encodings;
+use std::sync::Arc;
 
-impl ScanProgram {
-    fn row_indices(&self, start: u64, rows: &RowSet) -> VortexResult<ArrayRef> {
-        if let Some(bounds) = rows.bounds() {
-            start
-                .checked_add(bounds.end - 1)
-                .ok_or_else(|| vortex_err!("row index overflow"))?;
-        }
-        let mut ids = BufferMut::<u64>::with_capacity(usize::try_from(rows.len())?);
-        rows.visit_runs(|run| ids.extend(run.map(|row| start + row)));
-        Ok(PrimitiveArray::new(ids.freeze(), Validity::NonNullable).into_array())
-    }
-    fn project(
-        &self,
-        expr: &BoundExpression,
-        input: &ArrayRef,
-        ids: Option<&ArrayRef>,
-        _: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        match ids {
-            Some(ids) => apply_bound_with_row_idx(expr, input, ids),
-            None => input.clone().apply_bound(expr),
-        }
-    }
+/// The predicate and output share the same element coordinates. Only the
+/// parent fields needed to decide a post-filter are required before a limit.
+pub(crate) struct Expansion {
+    pub spec: UnnestSpec,
+    pub masks: UnnestMaskSplit,
+    pub predicates: Arc<Conditions>,
+    post_input: Option<DType>,
+    dynamic: bool,
 }
 
-impl ScanProgram {
-    /// Expand a batch whose rows are packed in the order of their parent addresses.
-    pub fn unnest_decoded(
+impl Expansion {
+    pub fn bind(
+        spec: UnnestSpec,
+        masks: UnnestMaskSplit,
+        row: &DType,
+        element: &DType,
+    ) -> VortexResult<Self> {
+        let dynamic = spec
+            .element_filter
+            .as_ref()
+            .and_then(DynamicExprUpdates::new)
+            .is_some();
+        let filter = spec.element_filter.as_ref().filter(|_| !dynamic);
+        let (predicates, _) = Conditions::bind(&mut Fields::new(element), filter, &[])?;
+        let post_input = spec
+            .post_filter
+            .as_ref()
+            .map(|expr| ScanMasks::referenced_field_masks(expr).project_dtype(row));
+        Ok(Self {
+            spec,
+            masks,
+            predicates: Arc::new(predicates),
+            post_input,
+            dynamic,
+        })
+    }
+
+    pub fn project(
         &self,
         decoded: ArrayRef,
-        rows: &RowSet,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        if rows.len() != decoded.len() as u64 {
-            vortex_bail!("UNNEST parent count mismatch")
-        }
-        execute_unnest_on_decoded_batch(decoded, rows, 0, self, ctx)
+        self.expand(decoded, None, ctx)
+    }
+
+    /// Exclusive output end for each parent, including those with no occurrences.
+    pub fn ends(&self, decoded: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<u64>> {
+        let mut ends = Vec::with_capacity(decoded.len());
+        self.expand(decoded, Some(&mut ends), ctx)?;
+        Ok(ends)
     }
 }
 
-/// Evaluates `elem_conjuncts` against a 1-row `NULL` element of `elem_dtype`.
-///
-/// Returns `Ok(true)` iff a synthesized `NULL` element row satisfies all `elem_conjuncts`
-/// (e.g. `elem IS NULL`), or `Ok(false)` when `element_filter` rejects `NULL`.
-pub(crate) fn synth_null_passes_elem_filter(
-    elem_dtype: &DType,
-    elem_conjuncts: &[BoundExpression],
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    if elem_conjuncts.is_empty() {
-        return Ok(true);
+impl Conditions {
+    /// Compact the selected physical positions in step with the packed values.
+    pub(crate) fn select_elements(
+        &self,
+        mut rows: RowSet,
+        mut values: ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(RowSet, ArrayRef)> {
+        for test in self.iter() {
+            if rows.is_empty() {
+                break;
+            }
+            let hits = test.filter(&values, ctx)?;
+            if !hits.all_true() {
+                rows = rows.try_intersect_by_rank(&hits)?;
+                values = values.filter(hits)?;
+            }
+        }
+        Ok((rows, values))
     }
-    let null_elem = ConstantArray::new(Scalar::null(elem_dtype.as_nullable()), 1).into_array();
-    for conj in elem_conjuncts {
-        let live_eval = ScanProgram::snapshot_dynamic_expr(conj);
-        let mask = apply_bound_rebound(null_elem.clone(), &live_eval)?
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx)?;
-        if mask.true_count() == 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Apply predicates only to referenced children. Keep the packed values and
-/// their physical positions in lockstep as each conjunct narrows the selection.
-pub(crate) fn filter_elements(
-    mut cur_elem_rows: RowSet,
-    mut elem_arr: ArrayRef,
-    cu: &CompiledUnnest,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<(RowSet, ArrayRef)> {
-    let has_dynamic = cu.updates().next().is_some();
-    for conj in &cu.elem_conjuncts {
-        let len = elem_arr.len();
-        if len == 0 {
-            return Ok((RowSet::empty(), elem_arr));
-        }
-        let mask = if has_dynamic {
-            let live_eval = ScanProgram::snapshot_dynamic_expr(conj);
-            apply_bound_rebound(elem_arr.clone(), &live_eval)?
-                .execute::<BoolArray>(exec_ctx)?
-                .to_mask_fill_null_false(exec_ctx)?
-        } else {
-            apply_bound_rebound(elem_arr.clone(), conj)?
-                .execute::<BoolArray>(exec_ctx)?
-                .to_mask_fill_null_false(exec_ctx)?
-        };
-        let surv = mask.true_count();
-        if surv == 0 {
-            return Ok((RowSet::empty(), elem_arr));
-        }
-        if surv < len {
-            elem_arr = elem_arr.filter(mask.clone())?;
-            cur_elem_rows = cur_elem_rows.try_intersect_by_rank(&mask)?;
-        }
-    }
-
-    Ok((cur_elem_rows, elem_arr))
 }
 
 struct NonLazyListLike;
@@ -151,125 +120,130 @@ impl Matcher for NonLazyListLike {
     }
 }
 
-/// Executes `Emit::Unnest` over an already-decoded parent batch `decoded` (handling `ListArray`,
-/// out-of-order / overlapping `ListViewArray`, and `FixedSizeListArray`, while still emitting
-/// repeated parent columns as `RunEndArray`).
-pub(crate) fn execute_unnest_on_decoded_batch(
-    decoded: ArrayRef,
-    parent_rows: &RowSet,
-    parent_start: u64,
-    snapshot: &ScanProgram,
-    exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    let spec = snapshot.unnest_spec();
-    let cu = snapshot.compiled_unnest();
-    let m = decoded.len();
-    if m == 0 {
-        return Ok(None);
-    }
-
-    let (list_arr, ancestor_valid_bits) =
-        extract_list_array_and_ancestor_validity(&decoded, spec.list_path.parts(), exec_ctx)?;
-    let list_resolved = if NonLazyListLike::matches(&list_arr) {
-        list_arr
-    } else {
-        list_arr.execute_until::<NonLazyListLike>(exec_ctx)?
-    };
-
-    // Decoded metadata is packed even when physical parent rows have gaps.
-    let list_valid = list_resolved.validity()?.execute_mask(m, exec_ctx)?;
-    let validity = match &ancestor_valid_bits {
-        Some(ancestors) => Some(ancestors & &list_valid.to_bit_buffer()),
-        None => (!list_valid.all_true()).then(|| list_valid.to_bit_buffer()),
-    };
-    let mut entries = Vec::with_capacity(m);
-    let mut push = |_: u64, span: Option<Range<u64>>| {
-        entries.push(ParentListEntry::new(span, spec, || 0));
-    };
-    let elements = if let Some(fsl) = list_resolved.as_opt::<vortex_array::arrays::FixedSizeList>()
-    {
-        let width = u64::from(fsl.list_size());
-        for i in 0..m {
-            let start = i as u64 * width;
-            push(
-                i as u64,
-                validity
-                    .as_ref()
-                    .is_none_or(|v| v.value(i))
-                    .then_some(start..start + width),
-            );
+impl Expansion {
+    fn expand(
+        &self,
+        decoded: ArrayRef,
+        counts: Option<&mut Vec<u64>>,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let spec = &self.spec;
+        let m = decoded.len();
+        if m == 0 {
+            return Ok(None);
         }
-        fsl.elements()
-    } else {
-        let (elements, offsets, sizes) =
-            if let Some(list) = list_resolved.as_opt::<vortex_array::arrays::List>() {
-                (list.elements(), list.offsets(), None)
-            } else if let Some(view) = list_resolved.as_opt::<vortex_array::arrays::ListView>() {
-                (view.elements(), view.offsets(), Some(view.sizes()))
-            } else {
-                vortex_bail!(
-                    "Expected list at {}, got {}",
-                    spec.list_path,
-                    list_resolved.encoding_id()
-                );
-            };
-        ListSelection {
-            parents: RowSet::from_range(0..m as u64),
-            offsets: RowSet::from_range(0..offsets.len() as u64),
-        }
-        .for_each_span(
-            offsets,
-            sizes,
-            validity.as_ref(),
-            elements.len() as u64,
-            exec_ctx,
-            push,
-        )?;
-        elements
-    };
-    let mut ordinals = Vec::with_capacity(m);
-    parent_rows.visit_runs(|run| ordinals.extend(run));
-    let offsets = UnnestOffsetsPlan::from_entries(ordinals, entries);
-
-    let keep_synth_nulls = offsets.has_any_synth_null
-        && synth_null_passes_elem_filter(elements.dtype(), &cu.elem_conjuncts, exec_ctx)?;
-    let rows = &offsets.raw_elem_rows;
-    let project = !cu.masks.elem_project_masks.is_empty();
-    let (rows, selected) = if rows.is_empty() || (!project && cu.elem_conjuncts.is_empty()) {
-        (rows.clone(), None)
-    } else {
-        let selected = select_elements(elements, rows)?;
-        let (rows, filtered) = filter_elements(rows.clone(), selected, cu, exec_ctx)?;
-        let selected = if project && !rows.is_empty() {
-            Some(materialize_filter_preserving_encodings(filtered, exec_ctx)?)
+        let (list_arr, ancestor_valid_bits) =
+            extract_list_array_and_ancestor_validity(&decoded, spec.list_path.parts(), exec_ctx)?;
+        let list_resolved = if NonLazyListLike::matches(&list_arr) {
+            list_arr
         } else {
-            None
+            list_arr.execute_until::<NonLazyListLike>(exec_ctx)?
         };
-        (rows, selected)
-    };
-    let Some(plan) = build_unnest_final_plan(&offsets, rows, keep_synth_nulls, cu)? else {
-        return Ok(None);
-    };
-    let element = project
-        .then(|| plan.assemble_elements(selected, elements.dtype(), spec, exec_ctx))
-        .transpose()?;
 
-    // With no projected siblings the decoded path still owns the validity
-    // of nullable structs along the list path.
-    let need_ancestors =
-        keep_synth_nulls && ancestor_valid_bits.is_some() && cu.masks.virtual_input.is_some();
-    let parent = if cu.masks.parent_masks.is_empty() && !need_ancestors {
-        None
-    } else if plan.surviving_parent_rows.len() == parent_rows.len() {
-        Some(decoded)
-    } else {
-        let mask = parent_rows.subset_positional_mask(&plan.surviving_parent_rows);
-        Some(materialize_filter_preserving_encodings(
-            decoded.filter(mask)?,
+        // Decoded metadata is packed even when physical parent rows have gaps.
+        let list_valid = list_resolved.validity()?.execute_mask(m, exec_ctx)?;
+        let validity = match &ancestor_valid_bits {
+            Some(ancestors) => Some(ancestors & &list_valid.to_bit_buffer()),
+            None => (!list_valid.all_true()).then(|| list_valid.to_bit_buffer()),
+        };
+        let valid = validity
+            .as_ref()
+            .map(|bits| bits.iter().collect::<Vec<_>>());
+        let numbers = |array: &ArrayRef, ctx: &mut ExecutionCtx| {
+            array
+                .clone()
+                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+                .execute::<PrimitiveArray>(ctx)
+        };
+        let (offsets, sizes, elements) =
+            if let Some(fsl) = list_resolved.as_opt::<vortex_array::arrays::FixedSizeList>() {
+                let width = u64::from(fsl.list_size());
+                (
+                    PrimitiveArray::from_iter((0..=m as u64).map(|i| i * width)),
+                    None,
+                    fsl.elements(),
+                )
+            } else if let Some(list) = list_resolved.as_opt::<vortex_array::arrays::List>() {
+                (numbers(list.offsets(), exec_ctx)?, None, list.elements())
+            } else if let Some(view) = list_resolved.as_opt::<vortex_array::arrays::ListView>() {
+                (
+                    numbers(view.offsets(), exec_ctx)?,
+                    Some(numbers(view.sizes(), exec_ctx)?),
+                    view.elements(),
+                )
+            } else {
+                vortex_bail!("expected list at {}", spec.list_path)
+            };
+        let offsets = offsets.as_slice::<u64>();
+        let mapping = match &sizes {
+            Some(sizes) => Mapping::Views {
+                offsets,
+                sizes: sizes.as_slice::<u64>(),
+            },
+            None => Mapping::Offsets(offsets),
+        };
+        let map = mapping
+            .resolve_packed(
+                &RowSet::from_range(0..m as u64),
+                valid.as_deref(),
+                elements.len() as u64,
+            )
+            .map_err(|e| vortex_err!("invalid UNNEST lists: {e:?}"))?;
+        let live;
+        let predicates = if self.dynamic {
+            let expr = crate::compile::snapshot_dynamic_expr(spec.element_filter.as_ref().unwrap());
+            live = Conditions::bind(&mut Fields::new(elements.dtype()), Some(&expr), &[])?.0;
+            &live
+        } else {
+            self.predicates.as_ref()
+        };
+        let synthetic = spec.null_handling.preserves_nulls()
+            && map.spans().any(|l| {
+                l.kind() != Kind::Elements && l.unnest_count(spec.null_handling, true) != 0
+            })
+            && {
+                let null = ConstantArray::new(Scalar::null(elements.dtype().as_nullable()), 1)
+                    .into_array();
+                !predicates
+                    .select_elements(RowSet::from_range(0..1), null, exec_ctx)?
+                    .0
+                    .is_empty()
+            };
+        let input = if counts.is_some() {
+            self.post_input.as_ref()
+        } else {
+            self.masks.virtual_input.as_ref()
+        };
+        let project = input.is_some() && !self.masks.elem_project_masks.is_empty();
+        let (map, selected) = if map.rows().is_empty() || (!project && predicates.is_empty()) {
+            (map, None)
+        } else {
+            let selected = select_elements(elements, map.rows())?;
+            let (rows, filtered) =
+                predicates.select_elements(map.rows().clone(), selected, exec_ctx)?;
+            let selected = if project && !rows.is_empty() {
+                Some(materialize_filter_preserving_encodings(filtered, exec_ctx)?)
+            } else {
+                None
+            };
+            let map = if rows.len() == map.rows().len() {
+                map
+            } else {
+                map.retain(&rows)
+            };
+            (map, selected)
+        };
+        self.assemble(
+            decoded,
+            &map,
+            synthetic,
+            selected,
+            elements.dtype(),
+            input,
+            counts,
             exec_ctx,
-        )?)
-    };
-    plan.finish(parent, element, parent_start, snapshot, exec_ctx)
+        )
+    }
 }
 
 /// Compact the physical union before filtering or replaying list views.

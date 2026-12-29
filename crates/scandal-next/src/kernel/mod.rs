@@ -15,7 +15,7 @@ pub mod minute;
 pub(crate) mod project;
 pub use row_set::RowSet;
 pub use scandal_next_core::row_set;
-mod unnest;
+pub(crate) mod unnest;
 
 /// Physical sort direction of a column.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

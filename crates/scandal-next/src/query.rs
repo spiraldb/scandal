@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::compile::{ScanMasks, ScanProgram};
+use crate::compile::ScanMasks;
+use crate::kernel::unnest::Expansion;
 use crate::kernel::{AccumulatorSet, RowSet};
 use crate::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::aggregate_fn::fns::count::Count;
@@ -19,7 +20,7 @@ use crate::scan::{Query, Wanted};
 
 pub(crate) enum Output {
     Project(BoundExpression),
-    Unnest(Box<ScanProgram>),
+    Unnest(Arc<Expansion>),
     Aggregate {
         keys: Vec<BoundExpression>,
         requests: Vec<AggRequest>,
@@ -131,11 +132,13 @@ impl BoundQuery {
                     "invalid UNNEST projection"
                 );
                 let masks = ScanMasks::split_unnest_masks(&spec);
-                let dependencies = fields_read(&mut fields, masks.physical_root_masks)?;
+                let dependencies = fields_read(&mut fields, masks.physical_root_masks.clone())?;
                 let input =
                     fields.input(&dependencies, &BoundExpression::new_root(root.clone()))?;
-                let program = ScanProgram::compile_emit_with_session(*spec);
-                (input, Output::Unnest(Box::new(program)))
+                (
+                    input,
+                    Output::Unnest(Arc::new(Expansion::bind(*spec, masks, &row, &element)?)),
+                )
             }
             Emit::Aggregate {
                 keys,

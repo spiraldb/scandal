@@ -485,3 +485,45 @@ fn post_filter_can_reject_the_entire_first_element_page() {
     let (rows, _) = run(p, emit, None, Wanted::First(2));
     assert_eq!(rows, vec![vec![5i64.into()], vec![6i64.into()]]);
 }
+
+#[test]
+fn unnest_limit_counts_repeated_views_after_post_filter() {
+    let values = ints([1, 2, 3, 4]);
+    let dtype = DType::List(Arc::new(values.dtype().clone()), Nullability::NonNullable);
+    let views = ColumnPlan::list(
+        dtype.clone(),
+        ints([1, 0, 1]),
+        values,
+        Some(ints([3, 2, 2])),
+    )
+    .unwrap();
+    let ids = ints([10, 20, 30]);
+    let schema = DType::struct_(
+        [("items", dtype), ("#row", ids.dtype().clone())],
+        Nullability::NonNullable,
+    );
+    let plan =
+        Arc::new(Plan::group(3, schema, Children::resident(vec![Arc::new(views), ids])).unwrap());
+    let path = FieldPath::from_name("items");
+    let row = UnnestSpec::virtual_row_dtype(plan.dtype(), &path, UnnestNullHandling::Drop).unwrap();
+    let project = pack(
+        [("id", col("#row")), ("item", col("items"))],
+        Nullability::NonNullable,
+    )
+    .bind(&row)
+    .unwrap();
+    let spec = UnnestSpec::new(path, project)
+        .with_post_filter(gt(col("items"), lit(1i64)).bind(&row).unwrap());
+    let (out, _) = run(plan, Emit::unnest(spec), None, Wanted::First(5));
+    let pair = |id: i64, item: i64| vec![Scalar::from(id), Scalar::from(item)];
+    assert_eq!(
+        out,
+        [
+            pair(10, 2),
+            pair(10, 3),
+            pair(10, 4),
+            pair(20, 2),
+            pair(30, 2)
+        ]
+    );
+}

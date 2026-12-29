@@ -6,10 +6,10 @@ use vortex_expr::traversal::{TraversalOrder, pre_order_visit_down};
 use vortex_functions::byte_length::ByteLength;
 use vortex_functions::is_negative_cost;
 
-use super::ScanProgram;
-impl ScanProgram {
-    /// Mirrors `v1` `DictReader::is_safe_on_values`: returns `true` when evaluating `node` on all
-    /// dictionary `values` (`0..D`) is infallible and (when `nullable_codes` is `true`) null-strict.
+use super::DictPushdownCompiler;
+
+impl DictPushdownCompiler {
+    /// Evaluating all entries must be infallible and strict when codes can be null.
     #[must_use]
     pub fn is_safe_dict_values_node(node: &BoundExpression, nullable_codes: bool) -> bool {
         let Some(scalar_fn) = node.as_scalar() else {

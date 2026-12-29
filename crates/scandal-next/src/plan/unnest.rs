@@ -5,45 +5,7 @@ use vortex_array::dtype::{DType, Field, FieldPath, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_bail};
 
-/// Null and empty-list row expansion mode for [`UnnestSpec`].
-///
-/// Matches both DuckDB `UNNEST` (`Drop`) and DataFusion 56's 3-way `NullHandling`
-/// (`Drop`, `Preserve`, `PreserveAndExpandEmpty`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum UnnestNullHandling {
-    /// Drop both `NULL` lists (including `NULL` ancestor structs along `list_path`) and empty `[]`
-    /// lists (`0` output rows).
-    #[default]
-    Drop,
-    /// Emit `1` row with unnested element `= NULL` when the list (or an enclosing struct along
-    /// `list_path`) is `NULL`, and `0` rows when the list is a valid empty `[]` list.
-    PreserveNulls,
-    /// Emit `1` row with unnested element `= NULL` for BOTH `NULL` lists and empty `[]` lists.
-    PreserveNullsAndEmpty,
-}
-
-impl UnnestNullHandling {
-    /// Returns `true` iff this mode is [`Self::Drop`].
-    #[inline]
-    #[must_use]
-    pub const fn is_drop(self) -> bool {
-        matches!(self, Self::Drop)
-    }
-
-    /// Returns `true` iff `NULL` lists emit a synthesized `NULL` element row.
-    #[inline]
-    #[must_use]
-    pub const fn preserves_nulls(self) -> bool {
-        !matches!(self, Self::Drop)
-    }
-
-    /// Returns `true` iff valid empty `[]` lists emit a synthesized `NULL` element row.
-    #[inline]
-    #[must_use]
-    pub const fn expands_empty(self) -> bool {
-        matches!(self, Self::PreserveNullsAndEmpty)
-    }
-}
+pub use scandal_next_list::Policy as UnnestNullHandling;
 
 /// Specification for [`super::Emit::Unnest`]: fused `UNNEST` over a single `List` / `FixedSizeList`
 /// column path with two-phase element filtering, subfield pruning, and `RunEnd`-encoded parent
@@ -100,94 +62,27 @@ impl UnnestSpec {
         self
     }
 
-    /// Resolves the raw element [`DType`] of the `List` or `FixedSizeList` field at `list_path`
-    /// inside `root_dtype` (validating a depth-1 struct-to-list path).
-    pub fn elem_dtype(root_dtype: &DType, list_path: &FieldPath) -> VortexResult<DType> {
-        let parts = list_path.parts();
-        if parts.is_empty() {
-            return match root_dtype {
-                DType::List(elem, _) | DType::FixedSizeList(elem, _, _) => {
-                    Ok(elem.as_ref().clone())
-                }
-                other => vortex_bail!(
-                    "UnnestSpec::elem_dtype expected List or FixedSizeList at empty path, got {other}"
-                ),
-            };
+    /// Element type and whether any ancestor or the list can be null.
+    fn resolve(root: &DType, path: &FieldPath) -> VortexResult<(DType, bool)> {
+        let field = crate::fields::Fields::new(root).named(path.parts())?;
+        if field.path.len() != path.parts().len() {
+            vortex_bail!("expected a path of struct fields to a list: {path}");
         }
-        Self::elem_dtype_parts(root_dtype, parts)
+        let element = Self::element(&field.dtype)?;
+        Ok((element, field.nulls().next().is_some()))
     }
 
-    fn elem_dtype_parts(cur: &DType, parts: &[Field]) -> VortexResult<DType> {
-        let Some((first, rest)) = parts.split_first() else {
-            vortex_bail!("UnnestSpec list_path must not be empty");
-        };
-        let Field::Name(fname) = first else {
-            vortex_bail!(
-                "UnnestSpec supports depth-1 struct-to-list paths of Field::Name steps, got {first:?}"
-            );
-        };
-        let DType::Struct(sf, _) = cur else {
-            vortex_bail!(
-                "UnnestSpec expected DType::Struct while resolving field '{fname}', got {cur}"
-            );
-        };
-        let Some(child_dt) = sf.field(fname) else {
-            vortex_bail!("UnnestSpec field '{fname}' not found in struct {cur}");
-        };
-        if rest.is_empty() {
-            match child_dt {
-                DType::List(elem, _) | DType::FixedSizeList(elem, _, _) => {
-                    Ok(elem.as_ref().clone())
-                }
-                other => vortex_bail!(
-                    "UnnestSpec target field '{fname}' must be List or FixedSizeList, got {other}"
-                ),
+    fn element(dtype: &DType) -> VortexResult<DType> {
+        match dtype {
+            DType::List(element, _) | DType::FixedSizeList(element, _, _) => {
+                Ok(element.as_ref().clone())
             }
-        } else {
-            Self::elem_dtype_parts(&child_dt, rest)
+            _ => vortex_bail!("expected a list, got {dtype}"),
         }
     }
 
-    /// Returns `true` if `root_dtype` or **any** step along `list_path` (including intermediate
-    /// enclosing `Struct` fields and the target `List` / `FixedSizeList` field itself) is nullable.
-    pub fn path_is_nullable(root_dtype: &DType, list_path: &FieldPath) -> VortexResult<bool> {
-        let mut nullable = root_dtype.is_nullable();
-        let parts = list_path.parts();
-        if parts.is_empty() {
-            return match root_dtype {
-                DType::List(..) | DType::FixedSizeList(..) => Ok(nullable),
-                other => vortex_bail!(
-                    "UnnestSpec::path_is_nullable expected List or FixedSizeList at root, got {other}"
-                ),
-            };
-        }
-        let mut cur = root_dtype.clone();
-        for (idx, part) in parts.iter().enumerate() {
-            let Field::Name(fname) = part else {
-                vortex_bail!(
-                    "UnnestSpec supports depth-1 struct-to-list paths of Field::Name steps, got {part:?}"
-                );
-            };
-            let DType::Struct(sf, _) = &cur else {
-                vortex_bail!(
-                    "UnnestSpec expected DType::Struct while resolving field '{fname}', got {cur}"
-                );
-            };
-            let Some(child_dt) = sf.field(fname) else {
-                vortex_bail!("UnnestSpec field '{fname}' not found in struct {cur}");
-            };
-            nullable |= child_dt.is_nullable();
-            if idx + 1 == parts.len() {
-                if !matches!(child_dt, DType::List(..) | DType::FixedSizeList(..)) {
-                    vortex_bail!(
-                        "UnnestSpec target field '{fname}' must be List or FixedSizeList, got {child_dt}"
-                    );
-                }
-            } else {
-                cur = child_dt;
-            }
-        }
-        Ok(nullable)
+    pub fn elem_dtype(root: &DType, path: &FieldPath) -> VortexResult<DType> {
+        Self::resolve(root, path).map(|(element, _)| element)
     }
 
     /// Computes the runtime-effective [`UnnestNullHandling`] on `root_dtype`, upgrading
@@ -199,7 +94,7 @@ impl UnnestSpec {
         null_handling: UnnestNullHandling,
     ) -> VortexResult<UnnestNullHandling> {
         if null_handling == UnnestNullHandling::PreserveNulls
-            && !Self::path_is_nullable(root_dtype, list_path)?
+            && !Self::resolve(root_dtype, list_path)?.1
         {
             Ok(UnnestNullHandling::Drop)
         } else {
@@ -215,22 +110,7 @@ impl UnnestSpec {
         list_path: &FieldPath,
         null_handling: UnnestNullHandling,
     ) -> VortexResult<DType> {
-        let parts = list_path.parts();
-        if parts.is_empty() {
-            return match root_dtype {
-                DType::List(elem, _) | DType::FixedSizeList(elem, _, _) => {
-                    Ok(if null_handling.preserves_nulls() {
-                        elem.as_nullable()
-                    } else {
-                        elem.as_ref().clone()
-                    })
-                }
-                other => vortex_bail!(
-                    "UnnestSpec::virtual_row_dtype expected List or FixedSizeList at empty path, got {other}"
-                ),
-            };
-        }
-        Self::virtual_row_dtype_parts(root_dtype, parts, null_handling)
+        Self::virtual_row_dtype_parts(root_dtype, list_path.parts(), null_handling)
     }
 
     fn virtual_row_dtype_parts(
@@ -239,48 +119,22 @@ impl UnnestSpec {
         null_handling: UnnestNullHandling,
     ) -> VortexResult<DType> {
         let Some((first, rest)) = parts.split_first() else {
-            vortex_bail!("UnnestSpec list_path must not be empty");
+            let element = Self::element(cur)?;
+            return Ok(if null_handling.preserves_nulls() {
+                element.as_nullable()
+            } else {
+                element
+            });
         };
-        let Field::Name(fname) = first else {
-            vortex_bail!(
-                "UnnestSpec supports depth-1 struct-to-list paths of Field::Name steps, got {first:?}"
-            );
-        };
-        let DType::Struct(sf, struct_nullability) = cur else {
-            vortex_bail!(
-                "UnnestSpec expected DType::Struct while resolving field '{fname}', got {cur}"
-            );
+        let (Field::Name(fname), DType::Struct(sf, struct_nullability)) = (first, cur) else {
+            vortex_bail!("expected a path of struct fields to a list");
         };
         let Some(target_idx) = sf.find(fname) else {
             vortex_bail!("UnnestSpec field '{fname}' not found in struct {cur}");
         };
-        let mut new_types = Vec::with_capacity(sf.nfields());
-        for idx in 0..sf.nfields() {
-            let Some(ft) = sf.field_by_index(idx) else {
-                vortex_bail!("Struct field index {idx} out of bounds");
-            };
-            if idx == target_idx {
-                let replaced = if rest.is_empty() {
-                    match &ft {
-                        DType::List(elem, _) | DType::FixedSizeList(elem, _, _) => {
-                            if null_handling.preserves_nulls() {
-                                elem.as_nullable()
-                            } else {
-                                elem.as_ref().clone()
-                            }
-                        }
-                        other => vortex_bail!(
-                            "UnnestSpec target field '{fname}' must be List or FixedSizeList, got {other}"
-                        ),
-                    }
-                } else {
-                    Self::virtual_row_dtype_parts(&ft, rest, null_handling)?
-                };
-                new_types.push(replaced);
-            } else {
-                new_types.push(ft);
-            }
-        }
+        let mut new_types: Vec<_> = sf.fields().collect();
+        new_types[target_idx] =
+            Self::virtual_row_dtype_parts(&new_types[target_idx], rest, null_handling)?;
         Ok(DType::Struct(
             StructFields::new(sf.names().clone(), new_types),
             *struct_nullability,

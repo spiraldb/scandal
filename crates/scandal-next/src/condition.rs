@@ -18,9 +18,10 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use crate::compile::membership::prepare_membership;
-use crate::compile::{DictPushdownCompiler, MembershipClause, ScanMasks, ScanProgram};
+use crate::compile::{Conjuncts, DictPushdownCompiler, MembershipClause, ScanMasks};
 use crate::kernel::RowSet;
 use crate::kernel::dict_filter::eval_codes_mask;
+use crate::kernel::unnest::Expansion;
 use crate::plan::BoundFieldExt;
 use crate::{DynamicExprUpdates, FieldOrdinal};
 use parking_lot::Mutex;
@@ -107,7 +108,7 @@ pub struct Condition {
     is_advice: bool,
     updates: Option<DynamicExprUpdates>,
     /// Instead of an expression, the rows that an UNNEST puts anything out for.
-    expands: Option<Box<ScanProgram>>,
+    expands: Option<Arc<Expansion>>,
     /// Proofs for the latest generation seen.
     membership: OnceLock<Option<MembershipClause>>,
     proofs: Mutex<Arc<Proofs>>,
@@ -144,6 +145,7 @@ impl Conditions {
         filter: Option<&BoundExpression>,
         advice: &[Advice],
     ) -> VortexResult<Self> {
+        vortex_ensure!(root.is_struct(), "conditions need a struct root");
         Self::bind(&mut Fields::new(root), filter, advice).map(|(conditions, _)| conditions)
     }
 
@@ -153,10 +155,6 @@ impl Conditions {
         advice: &[Advice],
     ) -> VortexResult<(Self, usize)> {
         let mut demanded = schema.columns.len();
-        vortex_ensure!(
-            schema.root.dtype.is_struct(),
-            "conditions need a struct root"
-        );
         vortex_ensure!(
             filter.is_none_or(|f| f.dtype().is_boolean()),
             "filter must be boolean"
@@ -171,7 +169,7 @@ impl Conditions {
                 whole.is_root_bound_to(&schema.root.dtype),
                 "condition is bound to a different root dtype"
             );
-            for expr in ScanProgram::split_conjuncts(Some(whole), None).0 {
+            for expr in Conjuncts::split_conjuncts(Some(whole), None).0 {
                 let id = ConditionId(u32::try_from(conditions.len())?);
                 conditions.push(Condition::compile(id, schema, expr, is_advice)?);
             }
@@ -196,12 +194,11 @@ impl Conditions {
         Ok(())
     }
 
-    /// One more test behind the others, for rows whose lists put nothing out. `program` gives the
-    /// place of the row for each occurrence.
+    /// Drop parents with no surviving occurrences before reading their siblings.
     pub(crate) fn expand(
         &mut self,
         input: Input,
-        program: ScanProgram,
+        expansion: Arc<Expansion>,
         fallible: bool,
     ) -> VortexResult<ConditionId> {
         let mut test = Condition::compile(
@@ -210,7 +207,7 @@ impl Conditions {
             vortex_expr::lit(true).bind(&DType::Null)?,
             false,
         )?;
-        (test.input, test.fallible, test.expands) = (input, fallible, Some(Box::new(program)));
+        (test.input, test.fallible, test.expands) = (input, fallible, Some(expansion));
         self.0.push(test);
         Ok(self.0.last().unwrap().id)
     }
@@ -624,18 +621,15 @@ impl Condition {
         if self.expands.is_none() {
             return self.proofs().filter(rows, ctx);
         }
-        let mut hits = self.occurrences(rows, ctx)?;
-        hits.dedup();
-        Ok(Mask::from_indices(rows.len(), hits))
-    }
-
-    /// The row of each occurrence in the output of an UNNEST.
-    pub(crate) fn occurrences(
-        &self,
-        rows: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Vec<usize>> {
-        crate::execution::evaluation::unnest::places(self.expands.as_ref().unwrap(), rows, ctx)
+        let ends = self.expands.as_ref().unwrap().ends(rows.clone(), ctx)?;
+        let mut previous = 0;
+        Ok(Mask::from_indices(
+            rows.len(),
+            ends.into_iter().enumerate().filter_map(|(i, end)| {
+                let start = std::mem::replace(&mut previous, end);
+                (end > start).then_some(i)
+            }),
+        ))
     }
 
     fn proofs(&self) -> Arc<Proofs> {
@@ -678,7 +672,7 @@ impl Proofs {
         fields: &[Arc<Binding>],
     ) -> Self {
         let has_values = has_values(expr);
-        let expr = ScanProgram::snapshot_dynamic_expr(expr);
+        let expr = crate::compile::snapshot_dynamic_expr(expr);
         let mut sets = vec![];
         keys::Keys::collect(&expr, &mut sets);
         Self {
@@ -741,7 +735,7 @@ pub(crate) fn fields_read(
             FieldMask::Exact(path) | FieldMask::Prefix(path) => schema.named(path.parts())?,
             FieldMask::All => schema.root.clone(),
         };
-        if field.path.is_empty() {
+        if field.path.is_empty() && schema.root.dtype.is_struct() {
             return (0..schema.root.dtype.as_struct_fields().nfields())
                 .map(|i| schema.get(&[FieldOrdinal(i)]))
                 .collect();

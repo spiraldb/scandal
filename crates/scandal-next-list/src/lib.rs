@@ -81,11 +81,44 @@ pub struct List {
     elements: Range<u64>,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Null and empty-list row expansion mode for list expansion.
+///
+/// Matches both DuckDB `UNNEST` (`Drop`) and DataFusion 56's 3-way `NullHandling`
+/// (`Drop`, `Preserve`, `PreserveAndExpandEmpty`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Policy {
+    /// Drop both `NULL` lists (including `NULL` ancestor structs along `list_path`) and empty `[]`
+    /// lists (`0` output rows).
+    #[default]
     Drop,
+    /// Emit `1` row with unnested element `= NULL` when the list (or an enclosing struct along
+    /// `list_path`) is `NULL`, and `0` rows when the list is a valid empty `[]` list.
     PreserveNulls,
+    /// Emit `1` row with unnested element `= NULL` for BOTH `NULL` lists and empty `[]` lists.
     PreserveNullsAndEmpty,
+}
+
+impl Policy {
+    /// Returns `true` iff this mode is [`Self::Drop`].
+    #[inline]
+    #[must_use]
+    pub const fn is_drop(self) -> bool {
+        matches!(self, Self::Drop)
+    }
+
+    /// Returns `true` iff `NULL` lists emit a synthesized `NULL` element row.
+    #[inline]
+    #[must_use]
+    pub const fn preserves_nulls(self) -> bool {
+        !matches!(self, Self::Drop)
+    }
+
+    /// Returns `true` iff valid empty `[]` lists emit a synthesized `NULL` element row.
+    #[inline]
+    #[must_use]
+    pub const fn expands_empty(self) -> bool {
+        matches!(self, Self::PreserveNullsAndEmpty)
+    }
 }
 
 impl List {
@@ -110,10 +143,8 @@ impl List {
     pub fn unnest_count(&self, policy: Policy, synthetic_passes: bool) -> u64 {
         match self.kind {
             Kind::Elements => self.elements.end - self.elements.start,
-            Kind::Null => u64::from(synthetic_passes && !matches!(policy, Policy::Drop)),
-            Kind::Empty => {
-                u64::from(synthetic_passes && matches!(policy, Policy::PreserveNullsAndEmpty))
-            }
+            Kind::Null => u64::from(synthetic_passes && policy.preserves_nulls()),
+            Kind::Empty => u64::from(synthetic_passes && policy.expands_empty()),
         }
     }
 }

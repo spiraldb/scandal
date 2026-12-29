@@ -678,17 +678,19 @@ impl Scheduler {
         }
         false
     }
-    /// `places` has the row of each occurrence, if a row can put out any other number than one.
-    fn rank(&self, rows: &mut RowSet, places: Option<&[usize]>) -> bool {
+    /// Cut at the parent whose exclusive output end first reaches the limit.
+    fn rank(&self, rows: &mut RowSet, ends: Option<&[u64]>) -> bool {
         if !self.prefix {
             return false;
         }
         let left = self.needed.load(Acquire);
-        let n = places.map_or(rows.len(), |p| p.len() as u64).min(left);
+        let n = ends
+            .map_or(rows.len(), |p| p.last().copied().unwrap_or(0))
+            .min(left);
         let last = if n == 0 {
             0
         } else {
-            places.map_or(n, |p| p[n as usize - 1] as u64 + 1)
+            ends.map_or(n, |p| p.partition_point(|&end| end < n) as u64 + 1)
         };
         *rows = rows.delivery_prefix(last, false);
         self.needed.store(left - n, Release);

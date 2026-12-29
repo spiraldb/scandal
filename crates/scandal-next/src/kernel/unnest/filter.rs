@@ -9,7 +9,7 @@ use vortex_buffer::{BitBuffer, BitBufferMut};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use super::offsets::build_ends_array;
+use super::output::build_ends_array;
 use super::output::wrap_in_run_end;
 
 fn compact_run_ends<E: Copy + TryInto<usize>>(ends: &[E], bits: &BitBuffer) -> (ArrayRef, Mask) {

@@ -4,70 +4,22 @@
 use super::lists::Keep;
 use super::*;
 use crate::DynamicExprUpdates;
-use crate::compile::{
-    ScanMasks, ScanProgram, apply_bound_rebound, mask::rebind_bound_expr_to_dtype,
-};
+use crate::compile::{ScanMasks, apply_bound_rebound};
 use crate::condition::may_fail;
 use crate::plan::UnnestSpec;
 use crate::query::BoundQuery;
-use vortex_array::arrays::{
-    BoolArray, ConstantArray, PrimitiveArray, StructArray, bool::BoolArrayExt,
-    struct_::StructArrayExt,
-};
-use vortex_array::dtype::{
-    DType, Field, FieldMask, FieldName, Nullability::NonNullable, PType, StructFields,
-};
+use vortex_array::arrays::{BoolArray, ConstantArray, bool::BoolArrayExt};
+use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::scalar::Scalar;
-use vortex_array::validity::Validity;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexExpect;
 use vortex_error::vortex_err;
-use vortex_expr::col;
 
 pub(crate) struct Unnest {
     pub column: usize,
     pub test: Option<ConditionId>,
     pub masks: Vec<FieldMask>,
     pub keep: Option<Keep>,
-}
-
-/// The place of the row, as a column beside those of the table.
-const ROW: &str = "#row";
-
-fn numbered(names: Vec<FieldName>) -> Vec<FieldName> {
-    names.into_iter().chain([ROW.into()]).collect()
-}
-
-/// The row of each occurrence, in order.
-pub(crate) fn places(
-    program: &ScanProgram,
-    rows: &ArrayRef,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Vec<usize>> {
-    let n = rows.len();
-    let rows = rows.clone().execute::<StructArray>(ctx)?;
-    let row = PrimitiveArray::from_iter(0..n as u64).into_array();
-    let fields = rows
-        .iter_unmasked_fields()
-        .cloned()
-        .chain([row])
-        .collect::<Vec<_>>();
-    let batch = StructArray::try_new(
-        numbered(rows.names().iter().cloned().collect()).into(),
-        fields,
-        n,
-        Validity::NonNullable,
-    )?
-    .into_array();
-    let Some(places) = program.unnest_decoded(batch, &RowSet::from_range(0..n as u64), ctx)? else {
-        return Ok(vec![]);
-    };
-    Ok(places
-        .execute::<PrimitiveArray>(ctx)?
-        .as_slice::<u64>()
-        .iter()
-        .map(|&i| i as usize)
-        .collect())
 }
 
 impl BoundQuery {
@@ -80,7 +32,7 @@ impl BoundQuery {
         let Some((input, Output::Unnest(program))) = &self.projection else {
             return Ok(());
         };
-        let spec = program.unnest_spec();
+        let spec = &program.spec;
         let path = spec.list_path.parts();
         let shares = |i: usize, parts: &[Field]| {
             parts
@@ -92,37 +44,19 @@ impl BoundQuery {
             .find(|&i| self.columns[i].names().len() == path.len() && shares(i, path))
             .ok_or_else(|| vortex_err!("no list to unnest"))?;
 
-        // The same lists, but each occurrence gives its row.
-        let fields = root.as_struct_fields();
-        let types = fields
-            .fields()
-            .chain([DType::Primitive(PType::U64, NonNullable)])
-            .collect();
-        let table = DType::Struct(
-            StructFields::new(
-                numbered(fields.names().iter().cloned().collect()).into(),
-                types,
-            ),
-            NonNullable,
-        );
-        let row = UnnestSpec::virtual_row_dtype(&table, &spec.list_path, spec.null_handling)?;
-        let mut count = spec.clone();
-        count.post_filter = spec
+        // Count only needs the list and the post-filter's parent fields.
+        let post = spec
             .post_filter
             .as_ref()
-            .map(|post| rebind_bound_expr_to_dtype(post, &row))
-            .transpose()?;
-        count.projection = col(ROW).bind(&row)?;
-        let split = ScanMasks::split_unnest_masks(&count);
+            .map(ScanMasks::referenced_field_masks)
+            .unwrap_or_default();
         let input = input.map(&|i| {
-            split
-                .physical_root_masks
-                .iter()
-                .any(|mask| match mask {
+            (shares(i, path)
+                || post.iter().any(|mask| match mask {
                     FieldMask::All => true,
-                    FieldMask::Exact(path) | FieldMask::Prefix(path) => shares(i, path.parts()),
-                })
-                .then_some(i)
+                    FieldMask::Exact(p) | FieldMask::Prefix(p) => shares(i, p.parts()),
+                }))
+            .then_some(i)
         });
         let fallible = spec
             .element_filter
@@ -133,7 +67,7 @@ impl BoundQuery {
         // A filter that can fail waits for the test, which sees only rows that all the others kept.
         // One that takes a null would no longer tell an empty list from one that it emptied.
         let element = UnnestSpec::elem_dtype(root, &spec.list_path)?;
-        let wanted = ScanMasks::split_unnest_masks(spec);
+        let wanted = &program.masks;
         let keep = match &spec.element_filter {
             Some(test) if !may_fail(test) && DynamicExprUpdates::new(test).is_none() => {
                 let null = ConstantArray::new(Scalar::null(element.as_nullable()), 1).into_array();
@@ -145,7 +79,7 @@ impl BoundQuery {
                         > 0;
                 (!taken).then(|| {
                     Keep::new(
-                        test.clone(),
+                        program.predicates.clone(),
                         wanted.elem_filter_masks.clone(),
                         &wanted.elem_total_masks,
                         &element,
@@ -156,7 +90,7 @@ impl BoundQuery {
         };
         let masks = wanted
             .elem_total_masks
-            .into_iter()
+            .iter()
             .map(|mask| {
                 let below = match mask {
                     FieldMask::All => vec![],
@@ -171,7 +105,6 @@ impl BoundQuery {
                 )
             })
             .collect();
-        let program = ScanProgram::compile_emit_with_session(count);
 
         // Tests see the whole list, in a column of its own.
         if self
@@ -201,7 +134,7 @@ impl BoundQuery {
             || fallible
             || spec.post_filter.is_some()
             || self.projected > 1 && spec.element_filter.is_some())
-        .then(|| self.conditions.expand(input, program, fallible))
+        .then(|| self.conditions.expand(input, program.clone(), fallible))
         .transpose()?;
         self.unnest = Some(Unnest {
             column: own,
@@ -214,20 +147,20 @@ impl BoundQuery {
 
     pub(super) fn spec(&self) -> Option<&UnnestSpec> {
         match &self.projection {
-            Some((_, Output::Unnest(program))) => Some(program.unnest_spec()),
+            Some((_, Output::Unnest(program))) => Some(&program.spec),
             _ => None,
         }
     }
 }
 
 impl Program {
-    /// The row of each occurrence that these rows put out. None if every row is one.
-    pub(super) fn occurrences(
+    /// Cumulative output lengths for the packed parents of a limited expansion.
+    pub(super) fn output_ends(
         &self,
         cols: &[Column],
         span: &Range<u64>,
         rows: &RowSet,
-    ) -> VortexResult<Option<Vec<usize>>> {
+    ) -> VortexResult<Option<Vec<u64>>> {
         let Some(unnest) = &self.query.unnest else {
             return Ok(None);
         };
@@ -238,7 +171,10 @@ impl Program {
         let batch = test
             .input
             .build(rows.len() as usize, |col| selected(&cols[col], span, rows))?;
-        test.occurrences(&batch, &mut self.ctx.clone()).map(Some)
+        let Some((_, Output::Unnest(expansion))) = &self.query.projection else {
+            unreachable!()
+        };
+        expansion.ends(batch, &mut self.ctx.clone()).map(Some)
     }
 }
 
