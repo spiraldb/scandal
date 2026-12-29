@@ -2,17 +2,18 @@
 use crate::pages::{HybridRleDecoder, PageValidity};
 use vortex_buffer::filter::append_filtered;
 use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
 use crate::pages::hybrid_codes::{SelectedCodes, scatter_slice_into};
+
+/// The engine validates codes when it binds the separately decoded dictionary.
 /// Appends the codes of selected rows of one dictionary-encoded page. Null rows get code zero.
 #[expect(clippy::too_many_arguments)]
 pub fn append_dict_codes(
     encoded: &[u8],
     page_rows: usize,
     page_valid: &PageValidity,
-    dict_len: usize,
     slice_offset: usize,
     slice_len: usize,
     mask: Option<&Mask>,
@@ -33,13 +34,7 @@ pub fn append_dict_codes(
                 let (&width, stream) = encoded
                     .split_first()
                     .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-                HybridRleDecoder::decode_u32_append(
-                    stream,
-                    width,
-                    page_rows,
-                    Some(dict_len),
-                    codes,
-                )?;
+                HybridRleDecoder::decode_u32_append(stream, width, page_rows, None, codes)?;
             } else if selected >= (slice_offset + slice_len).div_ceil(32) {
                 let unpack_end = slice_offset + slice_len;
                 let (&width, stream) = encoded
@@ -48,7 +43,6 @@ pub fn append_dict_codes(
                 scratch.clear();
                 HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
                 let span = &scratch.as_slice()[slice_offset..unpack_end];
-                let start = codes.len();
                 match mask {
                     None => codes.extend_from_slice(span),
                     Some(Mask::Values(values)) => {
@@ -57,33 +51,17 @@ pub fn append_dict_codes(
                     Some(Mask::AllTrue(_)) => codes.extend_from_slice(span),
                     Some(Mask::AllFalse(_)) => return Ok(()),
                 }
-                vortex_ensure!(
-                    codes.as_slice()[start..]
-                        .iter()
-                        .all(|&code| (code as usize) < dict_len),
-                    "Selected dictionary code out of bounds (dict_len = {dict_len})"
-                );
             } else {
                 let mut cursor = SelectedCodes::new(encoded, page_rows)?;
                 match mask {
                     None => {
                         for row in slice_offset..slice_offset + slice_len {
-                            let code = cursor.code(row)?;
-                            vortex_ensure!(
-                                (code as usize) < dict_len,
-                                "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                            );
-                            codes.push(code);
+                            codes.push(cursor.code(row)?);
                         }
                     }
                     Some(mask) => {
                         for i in mask.to_bit_buffer().set_indices() {
-                            let code = cursor.code(slice_offset + i)?;
-                            vortex_ensure!(
-                                (code as usize) < dict_len,
-                                "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                            );
-                            codes.push(code);
+                            codes.push(cursor.code(slice_offset + i)?);
                         }
                     }
                 }
@@ -110,7 +88,6 @@ pub fn append_dict_codes(
                 encoded,
                 valid,
                 *present_count,
-                dict_len,
                 slice_offset,
                 slice_len,
                 mask,
@@ -128,7 +105,6 @@ fn append_nullable_dict_codes(
     encoded: &[u8],
     valid: &BitBuffer,
     present_count: usize,
-    dict_len: usize,
     slice_offset: usize,
     slice_len: usize,
     mask: Option<&Mask>,
@@ -158,20 +134,9 @@ fn append_nullable_dict_codes(
                 .split_first()
                 .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
             scratch.clear();
-            HybridRleDecoder::decode_u32_append(
-                stream,
-                width,
-                unpack_end,
-                is_full.then_some(dict_len),
-                scratch,
-            )?;
+            HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
             let present = &scratch.as_slice()[p_start..unpack_end];
-            if !is_full {
-                vortex_ensure!(
-                    present.iter().all(|&c| (c as usize) < dict_len),
-                    "Dictionary code out of bounds (dict_len = {dict_len})"
-                );
-            }
+
             scatter_slice_into(&sub_valid, present, codes);
         } else {
             let mut cursor = SelectedCodes::new(encoded, present_count)?;
@@ -180,14 +145,7 @@ fn append_nullable_dict_codes(
                 0u32,
                 codes,
                 p_start,
-                |p| {
-                    let code = cursor.code(p)?;
-                    vortex_ensure!(
-                        (code as usize) < dict_len,
-                        "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                    );
-                    Ok(code)
-                },
+                |p| cursor.code(p),
             )?;
         }
         return Ok(());
@@ -197,13 +155,7 @@ fn append_nullable_dict_codes(
     let selection = mask.to_bit_buffer();
     let present = valid.slice(slice_offset..slice_offset + slice_len);
     let start = unpack_end - present.true_count();
-    let check = |code: u32| {
-        vortex_ensure!(
-            (code as usize) < dict_len,
-            "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-        );
-        Ok(code)
-    };
+
     if selected >= unpack_end.div_ceil(32) {
         let (&width, stream) = encoded
             .split_first()
@@ -212,12 +164,12 @@ fn append_nullable_dict_codes(
         HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
         let values = scratch.as_slice();
         gather_selected(&present, &selection, start, codes, out_valid, |i| {
-            check(values[i])
+            Ok(values[i])
         })
     } else {
         let mut cursor = SelectedCodes::new(encoded, present_count)?;
         gather_selected(&present, &selection, start, codes, out_valid, |i| {
-            check(cursor.code(i)?)
+            cursor.code(i)
         })
     }
 }

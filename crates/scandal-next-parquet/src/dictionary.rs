@@ -201,7 +201,6 @@ impl Codes {
             page,
             valid.logical_len(),
             valid,
-            usize::MAX,
             from,
             len,
             mask,
