@@ -1227,6 +1227,7 @@ fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()
             let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
             // DuckDB ranks rows after evaluating the residual modulo predicate.
             let plan = format!("{plan:?}");
+            assert!(plan.contains("HASH_JOIN"), "{sql}: {plan}");
             assert!(
                 plan.contains("TOP_N") && plan.contains("FILTER"),
                 "{sql}: {plan}"
