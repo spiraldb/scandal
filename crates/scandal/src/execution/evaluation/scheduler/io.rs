@@ -158,14 +158,15 @@ impl Driver for Scheduler {
         self.need()
     }
     fn gap_limit(&self) -> u64 {
-        let gap = self.io.pull_gap();
+        // An open scan has no gap reservation until a transfer lands.
+        // Scattered inputs reserve their share up front.
         if !self.scattered() {
-            return gap;
+            return if self.io.link.drain() == 0 { 0 } else { self.io.pull_gap() };
         }
         let growth = self.grown.iter().fold((0, 0), |(read, made), c| {
             (read + c[0].load(Relaxed), made + c[1].load(Relaxed))
         });
-        gap.min(self.io.spare_per_input(growth))
+        self.io.pull_gap().min(self.io.spare_per_input(growth))
     }
     fn priority(&self) -> impl Fn(&Self::User) -> bool {
         let path = self.history.lock();

@@ -737,7 +737,7 @@ impl Gather {
         // Reserve one link window, never more gaps than pending keys.
         let pending = self.io.count.load(Relaxed);
         if pending != 0 {
-            let price = self.io.link.gap(pending.min(self.depth)) as usize;
+            let price = self.io.pull_gap() as usize;
             let gaps = pending.min(self.depth).saturating_mul(price);
             self.make_room(
                 (self.io.bytes.load(Relaxed) as usize)

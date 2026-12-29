@@ -108,10 +108,6 @@ impl<W> Reads<W> {
     }
 
     pub fn pull_gap(&self) -> u64 {
-        // Spend extra bytes only after timing a transfer on this link.
-        if self.link.drain() == 0 {
-            return 0;
-        }
         self.link.gap(self.link.depth().max(self.link.flying().saturating_add(1)))
     }
 
@@ -432,13 +428,13 @@ pub(crate) trait Driver: Sized {
 
     // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
     fn form(self: &Arc<Self>, now: u64, object: Option<u32>) -> Option<Flight<Self>> {
+        let gap = self.gap_limit();
         let mut queue = self.reads().queue.lock();
         // Others may have taken what was left, or the last flight.
         let pulls = self.more();
         if pulls == 0 {
             return None;
         }
-        let gap = self.gap_limit();
         // With room for the queue, preserve physical order. Under
         // pressure look through it for a dependency of the first delivery.
         while queue
