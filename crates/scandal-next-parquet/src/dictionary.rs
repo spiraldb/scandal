@@ -12,6 +12,7 @@ use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
+use scandal_next::kernel::FILTER_SLACK_BYTES;
 use scandal_next::plan::{Buffer, Cell, ColumnPlan, Span, Step};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::varbinview::BinaryView;
@@ -182,7 +183,7 @@ impl Codes {
         // vortex_buffer::filter::append_filtered reserves one 64-byte SIMD
         // store past the selected rows. Leave it room on the last page so
         // the preceding pages never move to make space for that store.
-        let capacity = expected + 64 / size_of::<u32>();
+        let capacity = expected + FILTER_SLACK_BYTES / size_of::<u32>();
         let pooled = allocator.ptr_eq(BufferAllocatorRef::static_ref());
         Self {
             pooled,

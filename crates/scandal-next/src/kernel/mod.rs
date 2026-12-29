@@ -19,6 +19,9 @@ pub use row_set::RowSet;
 pub use scandal_next_core::row_set;
 mod unnest;
 
+/// One trailing vector reserved by vortex_buffer::filter::append_filtered.
+pub const FILTER_SLACK_BYTES: usize = 64;
+
 /// Physical sort direction of a column.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SortDirection {

@@ -1,5 +1,6 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
+use crate::kernel::FILTER_SLACK_BYTES;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
 };
@@ -175,7 +176,7 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, encoded: bool) -> VortexResul
     for b in &mut buffers {
         let bytes = b.as_host();
         // Vortex adds one alignment of padding to a fresh allocation.
-        // Copy only when detaching actually releases space.
+        // A filtered buffer can also have space for a final SIMD store.
         let padding = bytes
             .alignment()
             .max(Alignment::DEFAULT_ALIGNMENT)
@@ -183,7 +184,7 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, encoded: bool) -> VortexResul
         let detached = if bytes.is_empty() {
             0
         } else {
-            bytes.len().saturating_add(padding)
+            bytes.len().saturating_add(padding + FILTER_SLACK_BYTES)
         };
         if bytes.backing_capacity() > detached {
             *b = vortex_array::buffer::BufferHandle::new_host(bytes.detach());
@@ -195,5 +196,36 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, encoded: bool) -> VortexResul
         unsafe { array.with_buffers(buffers) }
     } else {
         Ok(array)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vortex_array::arrays::struct_::StructArrayExt;
+    use vortex_array::arrays::{Primitive, Struct, StructArray};
+    use vortex_array::validity::Validity;
+
+    #[test]
+    fn survivors_keep_filter_slack_but_detach_large_slices() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        for extra in [FILTER_SLACK_BYTES / size_of::<u32>(), 4096] {
+            let mut values = ctx.allocator().with_capacity(1024 + extra);
+            values.extend_trusted(0..1024u32);
+            let values = PrimitiveArray::new(values.freeze(), Validity::NonNullable).into_array();
+            let rows = StructArray::from_fields(&[("a", values.clone())])?.into_array();
+            let result = survivors(rows, &mut ctx)?;
+            let fields = result.as_::<Struct>();
+            let input = values.as_::<Primitive>();
+            let output = fields.unmasked_field(0).as_::<Primitive>();
+            let before = input.as_slice::<u32>();
+            let after = output.as_slice::<u32>();
+            assert_eq!(before, after);
+            assert_eq!(
+                before.as_ptr() == after.as_ptr(),
+                extra == FILTER_SLACK_BYTES / size_of::<u32>()
+            );
+        }
+        Ok(())
     }
 }

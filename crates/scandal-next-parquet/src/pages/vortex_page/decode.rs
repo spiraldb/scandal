@@ -3,6 +3,7 @@
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
+use scandal_next::kernel::FILTER_SLACK_BYTES;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
     BoolArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
@@ -255,14 +256,14 @@ impl PageAccumulator {
                 target: DecimalType::I32,
                 ..
             } => AccumulatorInner::Fixed4(
-                allocator.with_capacity(expected_count + 64 / size_of::<u32>()),
+                allocator.with_capacity(expected_count + FILTER_SLACK_BYTES / size_of::<u32>()),
             ),
             PageLayout::Fixed8
             | PageLayout::FlbaDecimal {
                 target: DecimalType::I64,
                 ..
             } => AccumulatorInner::Fixed8(
-                allocator.with_capacity(expected_count + 64 / size_of::<u64>()),
+                allocator.with_capacity(expected_count + FILTER_SLACK_BYTES / size_of::<u64>()),
             ),
             PageLayout::FlbaDecimal {
                 target: DecimalType::I128,
