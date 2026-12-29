@@ -98,7 +98,10 @@ impl AggRequest {
     fn conditional(&self) -> Option<(BoundExpression, Self, bool)> {
         let expr = self.input()?;
         let case = expr.as_opt::<CaseWhen>()?;
-        if case.num_when_then_pairs != 1 || is_dynamic(expr) {
+        if case.num_when_then_pairs != 1 || is_dynamic(expr)
+            // Changing lane positions changes the registered floating-point fold.
+            || self.is_floating_sum()
+        {
             return None;
         }
         let value = expr.child(1);

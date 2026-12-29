@@ -483,7 +483,7 @@ impl Program {
                         )))
                     } else if rest.is_empty()
                         && !tested(i)
-                        && !self.query.conditions.is_empty()
+                        && !self.query.conditions.all_tests().is_empty()
                         && !plan.dtype().is_struct()
                         && matches!(plan.shape(), Shape::Unopened(_))
                     {

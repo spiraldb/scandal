@@ -90,7 +90,16 @@ struct Projection {
     pending: Mutex<Vec<Delivery>>,
 }
 
+/// Page dependencies and result of one independent measure predicate.
+struct MeasureTest {
+    missing: AtomicUsize,
+    accepted: RowSet,
+    needed: RowSet,
+    selected: OnceLock<RowSet>,
+}
+
 pub(crate) struct Strip {
+    measures: OnceLock<Box<[MeasureTest]>>,
     decision: Decision,
     state: Mutex<Facts>,
     missing: AtomicUsize,
@@ -670,13 +679,8 @@ impl File {
                     rows: range,
                     claim: OnceLock::new(),
                 },
-                state: Mutex::new((
-                    live,
-                    vec![],
-                    vec![Seen::default(); self.conditions],
-                    None,
-                    vec![],
-                )),
+                measures: Default::default(),
+                state: Mutex::new((live, vec![], vec![Seen::default(); self.conditions], None)),
                 // The final selection is one more input to the projection.
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
@@ -864,10 +868,9 @@ impl File {
                 let mut used = false;
                 for k in self.users(page) {
                     let state = self.current(d, k, seat, now)?;
-                    used |= d
-                        .program
-                        .query
-                        .demand(col, &state)
+                    used |= self
+                        .strip(k)
+                        .demand(&d.program.query, col, &state.0)
                         .overlaps_range(page.rows.clone());
                 }
                 self.payload(push, fields, col, j, used);
@@ -925,10 +928,14 @@ impl File {
                         .users(page)
                         .map(|j| {
                             self.current(d, j, seat, now).map(|r| {
-                                program
-                                    .query
-                                    .demand(col, &r)
-                                    .intersect(&RowSet::from_range(page.rows.clone()))
+                                let span = RowSet::from_range(page.rows.clone());
+                                if self.strip(j).decision.decided().is_none() {
+                                    r.0.intersect(&span)
+                                } else {
+                                    self.strip(j)
+                                        .demand(&program.query, col, &r.0)
+                                        .intersect(&span)
+                                }
                             })
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
@@ -1088,20 +1095,20 @@ impl File {
                     let state = &self.strip(i).state;
                     let facts = self.proofs.load();
                     if id.0 as usize >= self.conditions {
-                        let under = state.lock().4.pop().unwrap();
+                        let strip = self.strip(i);
+                        let test = &strip.measures.get().unwrap()[id.0 as usize - self.conditions];
                         let hits = program.test_rows(
                             (id, None, ticket),
                             self,
-                            self.strip(i),
-                            &under,
+                            strip,
+                            &test.needed,
                             seat,
                             now,
                         )?;
-                        let mut locked = state.lock();
-                        let yes = locked.4.last_mut().unwrap();
-                        *yes = yes.union(&hits);
-                        drop(locked);
-                        self.choose(d, push, fields, false, i, None)?;
+                        assert!(test.selected.set(test.accepted.union(&hits)).is_ok());
+                        if strip.missing.fetch_sub(1, AcqRel) == 1 {
+                            self.choose(d, push, fields, false, i, None)?;
+                        }
                         continue;
                     }
                     let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;

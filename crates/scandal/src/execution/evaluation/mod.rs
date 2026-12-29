@@ -78,7 +78,6 @@ type Facts = (
     Vec<ConditionId>,
     Vec<Seen>,
     Option<vortex_error::VortexError>,
-    Vec<RowSet>, // one per distinct measure predicate, in binding order
 );
 struct Decision {
     rows: Range<u64>,

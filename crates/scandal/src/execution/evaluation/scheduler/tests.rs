@@ -1772,7 +1772,6 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
             entries: false,
         }],
         None,
-        vec![],
     );
     bound.store(101, Relaxed);
     let version = c.generation();

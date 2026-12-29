@@ -84,7 +84,12 @@ impl BoundQuery {
         if !field.dtype.is_list() || self.deletes && column + 1 == self.columns.len() {
             return vec![FieldMask::All].into();
         }
-        let mut exprs: Vec<_> = self.conditions.iter().map(|c| c.expr()).collect();
+        let mut exprs: Vec<_> = self
+            .conditions
+            .all_tests()
+            .iter()
+            .map(|c| c.expr())
+            .collect();
         match self.output() {
             Output::Project(expr) => exprs.push(expr),
             Output::Aggregate { keys, requests } => {

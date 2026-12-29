@@ -262,7 +262,7 @@ impl AccumulatorSet {
                     && values.len() < batch.len()
                     && let AccumulatorSlot::Accumulator { acc, .. } = slot
                 {
-                    let value = Scalar::from(0i64).cast(&request.input_dtype())?;
+                    let value = Scalar::zero_value(&request.input_dtype());
                     acc.accumulate(&ConstantArray::new(value, 1).into_array(), ctx)?;
                 }
             } else {

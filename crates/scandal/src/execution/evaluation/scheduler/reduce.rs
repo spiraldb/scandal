@@ -76,13 +76,12 @@ impl File {
         })?;
         let mut selected = Vec::new();
         if !program.query.selections.is_empty() {
-            let selections = self.strip(index).state.lock().4.clone();
             for (slot, selection) in program.query.selections.iter().enumerate() {
                 let Some(s) = selection else {
                     selected.push(None);
                     continue;
                 };
-                let wanted = rows.intersect(&selections[s.test]);
+                let wanted = rows.intersect(self.strip(index).selection(s.test));
                 let values = program.query.measures[slot].build(wanted.len() as usize, |col| {
                     planning::selected(&cols[col], &span, &wanted)
                 })?;

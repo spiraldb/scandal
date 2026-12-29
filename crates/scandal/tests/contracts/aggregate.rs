@@ -13,6 +13,7 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
+use vortex_functions::expr::case_when;
 
 fn data(offset: u64, base: i64) -> ColumnPlan {
     Plan::array(
@@ -121,6 +122,33 @@ fn partial_filter_or_deletes_invalidate_whole_answers() {
         assert_eq!(rows[0][4].as_primitive().as_::<i64>(), Some(2));
         assert_eq!(rows[0][5].as_primitive().as_::<i64>(), Some(3));
     }
+}
+
+#[test]
+fn a_measure_proof_skips_only_its_own_inputs() {
+    let a = data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(claim(1)))));
+    let p = group(vec![Arc::new(a), Arc::new(data(5000, 10))]);
+    let sum = |test, value| {
+        AggRequest::expr(
+            case_when(test, value, lit(0i64)).bind(p.dtype()).unwrap(),
+            scandal::plan::NullableSum.bind(Default::default()),
+        )
+    };
+    let emit = Emit::scalar_aggregate(vec![
+        sum(lt("a", 0), col("a")),
+        sum(lt("a", 0), col("b")),
+        sum(lt("a", 5), lit(1i64)),
+        AggRequest::row_count(),
+    ]);
+    let (rows, reads) = run(p, emit, None, Wanted::All);
+    assert_eq!(reads, Vec::<u64>::new());
+    assert_eq!(
+        rows[0]
+            .iter()
+            .map(|s| s.as_primitive().as_::<i64>())
+            .collect::<Vec<_>>(),
+        [Some(0), Some(0), Some(4), Some(4)]
+    );
 }
 
 #[test]

@@ -14,38 +14,34 @@ impl crate::condition::Condition {
     }
 }
 
-impl BoundQuery {
-    /// A shared page must cover the union of all its consumers. Before
-    /// settlement any row may still be needed by a test.
-    pub(super) fn demand(&self, col: usize, state: &Facts) -> RowSet {
-        if self.selections.is_empty()
-            || self.input.columns.contains(&col)
-            || col >= self.projected
-            || state.4.len() != self.conditions.selectors().len()
-            || self
-                .conditions
-                .all_tests()
-                .iter()
-                .any(|c| c.input.columns.contains(&col))
-        {
-            return state.0.clone();
-        }
-        RowSet::union_all(
-            self.measures
-                .iter()
-                .zip(&self.selections)
-                .filter_map(|(input, s)| {
-                    input
-                        .columns
-                        .contains(&col)
-                        .then(|| state.4[s.unwrap().test].clone())
-                }),
-        )
-        .intersect(&state.0)
-    }
-}
-
 impl Strip {
+    pub(super) fn selection(&self, test: usize) -> &RowSet {
+        self.measures.get().unwrap()[test].selected.get().unwrap()
+    }
+
+    /// Once settled, a page must cover the union of its consumers.
+    pub(super) fn demand<'a>(
+        &self,
+        query: &BoundQuery,
+        col: usize,
+        live: &'a RowSet,
+    ) -> std::borrow::Cow<'a, RowSet> {
+        if query.selections.is_empty()
+            || query.input.columns.contains(&col)
+            || col >= query.projected
+            || live.is_empty()
+        {
+            return std::borrow::Cow::Borrowed(live);
+        }
+        let wanted = query
+            .measures
+            .iter()
+            .zip(&query.selections)
+            .filter(|(input, _)| input.columns.contains(&col))
+            .map(|(_, s)| self.selection(s.unwrap().test).clone());
+        std::borrow::Cow::Owned(RowSet::union_all(wanted).intersect(live))
+    }
+
     // An expansion and any tests sharing sources with output bind at strip
     // granularity. Independent host batches may observe later values.
     pub(super) fn frozen(&self, query: &BoundQuery, batch: usize) -> Arc<Frozen> {
