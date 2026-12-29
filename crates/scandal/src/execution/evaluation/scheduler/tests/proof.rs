@@ -645,11 +645,12 @@ fn resident_file_rejection_needs_no_column_layout() {
 
 #[test]
 fn one_worker_can_fill_the_first_trip_from_independent_files() {
-    first_trip(8, false);
-    first_trip(16, true);
+    first_trip(8, false, false);
+    first_trip(16, true, false);
+    first_trip(16, true, true);
 }
 
-fn first_trip(bytes: u64, payload: bool) {
+fn first_trip(bytes: u64, payload: bool, advice: bool) {
     let files: Vec<_> = (0..8)
         .map(|i| {
             table(vec![
@@ -663,7 +664,14 @@ fn first_trip(bytes: u64, payload: bool) {
         rows: None,
         filter: Some(small_keys().bind(plan.dtype()).unwrap()),
         ordered: false,
-        wanted: Wanted::All,
+        // A test left out of the chosen order must not reserve its
+        // projected column or discount its chance of being needed.
+        wanted: if advice {
+            let hint = vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(2i64));
+            Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype()).unwrap()).unwrap()])
+        } else {
+            Wanted::All
+        },
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
     };
     let config = Config {
