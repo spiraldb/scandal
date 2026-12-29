@@ -1,22 +1,22 @@
 //! Epoch-checked waker registration (`Waiter`, `WaitRegistration`, and `WaitQueue`) with lock-free zero-waiter fast path.
 
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::Arc;
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::Mutex;
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use parking_lot::Mutex;
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use std::sync::Arc;
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use smallvec::SmallVec;
 use std::fmt;
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use std::sync::PoisonError;
 use std::task::Waker;
 
@@ -192,12 +192,12 @@ impl WaitQueue {
 }
 
 impl WaitQueueInner {
-    #[cfg(all(loom, feature = "loom"))]
+    #[cfg(all(scandal_loom, feature = "loom"))]
     fn lock_wakers(&self) -> loom::sync::MutexGuard<'_, WakerSlab> {
         self.wakers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(not(all(loom, feature = "loom")))]
+    #[cfg(not(all(scandal_loom, feature = "loom")))]
     fn lock_wakers(&self) -> parking_lot::MutexGuard<'_, WakerSlab> {
         self.wakers.lock()
     }

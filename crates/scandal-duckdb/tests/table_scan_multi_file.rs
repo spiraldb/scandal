@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use parquet::arrow::ArrowWriter;
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
+use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
 use tempfile::tempdir;
 use vortex_error::{VortexResult, vortex_err};
 
@@ -119,7 +120,7 @@ fn grouped_distinct_uses_parallel_scans_with_insertion_order_enabled() -> Vortex
         assert!(status.success());
         return Ok(());
     }
-    let workers = &scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS.next_workers;
+    let workers = &NATIVE_IO_STATS.next_workers;
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
