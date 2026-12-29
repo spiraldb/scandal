@@ -133,7 +133,7 @@ incremental = false
 debug = false
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(scandal_loom)'] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

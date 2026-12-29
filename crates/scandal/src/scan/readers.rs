@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::AcqRel;
 
 use super::{Read, Scan};
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::atomic::AtomicUsize;
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use std::sync::atomic::AtomicUsize;
 
 /// A host can queue the same pull for either driver.
@@ -112,7 +112,7 @@ impl QueuedReader {
     }
 }
 
-#[cfg(all(test, not(all(loom, feature = "loom"))))]
+#[cfg(all(test, not(all(scandal_loom, feature = "loom"))))]
 mod tests {
     use super::*;
 
@@ -153,7 +153,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, loom, feature = "loom"))]
+#[cfg(all(test, scandal_loom, feature = "loom"))]
 mod models {
     use super::*;
     use loom::thread;

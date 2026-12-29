@@ -105,7 +105,7 @@ jobs:
     timeout-minutes: 30
     env:
       # Target-scoped, not RUSTFLAGS: RUSTFLAGS would drop .cargo/config.toml's frame-pointer flag.
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg loom"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg scandal_loom"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
@@ -124,9 +124,6 @@ jobs:
             -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-core.log"
           scripts/check-loom-log.sh "$RUNNER_TEMP/loom-core.log" link work::tests::models
       - name: DuckDB adapter waiter models
-        # event-listener reserves cfg(loom) for its own test build.
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg scandal_loom"
         shell: bash
         run: |
           cargo test --manifest-path crates/scandal-duckdb/Cargo.toml --profile ci --locked -p scandal-duckdb-adapter --features loom --lib loom_ \

@@ -5,7 +5,7 @@
 //! Prefix work. A take may publish immediately or subscribe to a landing.
 //! Both the take and the landing stay counted as they publish.
 use crate::seam::Failure;
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use crossbeam_queue::SegQueue;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -13,12 +13,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 type SegQueue<T> = loom::sync::Mutex<std::collections::VecDeque<T>>;
 
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::atomic::AtomicUsize;
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use std::sync::atomic::AtomicUsize;
 
 const DONE: usize = 1;
@@ -119,9 +119,9 @@ impl<T, S, E> Cursor<T, S, E> {
     // atomics are invisible to Loom.
     fn push(&self, run: Run<T>) {
         let queue = &self.ready;
-        #[cfg(all(loom, feature = "loom"))]
+        #[cfg(all(scandal_loom, feature = "loom"))]
         queue.lock().unwrap().push_back(run);
-        #[cfg(not(all(loom, feature = "loom")))]
+        #[cfg(not(all(scandal_loom, feature = "loom")))]
         queue.push(run);
         // Both this wake and close exchange the first armed word. Either
         // cancellation sees this run or this publisher sees cancellation.
@@ -132,9 +132,9 @@ impl<T, S, E> Cursor<T, S, E> {
     }
 
     fn pop(&self) -> Option<Run<T>> {
-        #[cfg(all(loom, feature = "loom"))]
+        #[cfg(all(scandal_loom, feature = "loom"))]
         return self.ready.lock().unwrap().pop_front();
-        #[cfg(not(all(loom, feature = "loom")))]
+        #[cfg(not(all(scandal_loom, feature = "loom")))]
         self.ready.pop()
     }
 
@@ -143,9 +143,9 @@ impl<T, S, E> Cursor<T, S, E> {
     }
 
     pub fn available(&self) -> bool {
-        #[cfg(all(loom, feature = "loom"))]
+        #[cfg(all(scandal_loom, feature = "loom"))]
         return !self.ready.lock().unwrap().is_empty();
-        #[cfg(not(all(loom, feature = "loom")))]
+        #[cfg(not(all(scandal_loom, feature = "loom")))]
         {
             !self.ready.is_empty()
         }

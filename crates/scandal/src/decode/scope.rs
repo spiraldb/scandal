@@ -546,7 +546,7 @@ impl Source {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(scandal_loom)))]
 #[test]
 fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
     for revision in [vec![], vec![1]] {

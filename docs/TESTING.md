@@ -88,15 +88,15 @@ Format readers carry an ignored `damaged_files_are_errors` differential test (`C
 
 Every Loom model must count executed schedules and assert `schedules > 1` (and be verified against a planted bug) so misconfigured models cannot pass by exploring only one interleaving.
 
-Always pass `--cfg loom` through target-scoped `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` (not `RUSTFLAGS`, which drops `.cargo/config.toml`'s frame-pointer flag), and verify the output log with `scripts/check-loom-log.sh` so an empty test filter cannot silently succeed. `scandal-duckdb-adapter` uses `--cfg scandal_loom` because `event-listener` reserves `cfg(loom)`.
+Always pass `--cfg scandal_loom` through target-scoped `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` (not `RUSTFLAGS`, which drops `.cargo/config.toml`'s frame-pointer flag), and verify the output log with `scripts/check-loom-log.sh` so an empty test filter cannot silently succeed. The name is private because dependencies such as `concurrent-queue` and `event-listener` react to `cfg(loom)`.
 
 ```sh
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg loom" \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" \
   cargo test --profile ci --locked -p scandal --features loom --lib loom_ \
   -- values::models:: --format=pretty --color never 2>&1 | tee /tmp/loom-next.log
 scripts/check-loom-log.sh /tmp/loom-next.log scan::readers::models values::models
 
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg loom" \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" \
   cargo test --profile ci --locked -p scandal-core --features loom --lib loom_ \
   -- --format=pretty --color never 2>&1 | tee /tmp/loom-next-core.log
 scripts/check-loom-log.sh /tmp/loom-next-core.log link work::tests::models

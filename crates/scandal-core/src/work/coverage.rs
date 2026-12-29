@@ -9,9 +9,9 @@
 use super::{AcqRel, Arc, AtomicUsize, OnceLock, Range};
 use std::sync::atomic::AtomicU64;
 
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::Mutex;
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use std::sync::Mutex;
 
 type Pages<T, W> = Arc<[Slot<T, W>]>;

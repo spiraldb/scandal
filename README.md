@@ -252,8 +252,8 @@ cargo test -p scandal-parquet -p scandal-vortex -p scandal-iceberg -p scandal-ar
 cargo test -p scandal-datafusion --all-features
 
 # Loom concurrency models
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg loom" cargo test -p scandal-core --features loom --lib loom_
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg loom" cargo test -p scandal --features loom --lib loom_ -- values::models::
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" cargo test -p scandal-core --features loom --lib loom_
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" cargo test -p scandal --features loom --lib loom_ -- values::models::
 
 # DuckDB extension (separate Cargo workspace)
 cargo test --manifest-path crates/scandal-duckdb/Cargo.toml

@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn sleeping_seats_and_successors() {
     for workers in [1, 2, 8, 32] {
@@ -50,7 +50,7 @@ fn sleeping_seats_and_successors() {
     }
 }
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn panic_ends_before_last() {
     let scan = Cursor::<_, _, String>::new(vec![()], |_| {}, (), 0..1, 0);
@@ -64,7 +64,7 @@ fn panic_ends_before_last() {
     assert_eq!(scan.live.load(Acquire), 0);
 }
 
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 mod models {
     use super::*;
     use loom::thread;
@@ -619,7 +619,7 @@ mod models {
     }
 }
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn missing_rows_and_failed_take_are_terminal() {
     for fail in [false, true] {
@@ -644,7 +644,7 @@ fn missing_rows_and_failed_take_are_terminal() {
     }
 }
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn abandoned_delivery_refunds_the_memory() {
     let bank = Memory::new(100);
@@ -662,7 +662,7 @@ fn abandoned_delivery_refunds_the_memory() {
     assert_eq!(bank.drawn(), 0);
 }
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn a_prefetch_cannot_swallow_the_only_maker() {
     let scan = Arc::new(Cursor::<_, _, String>::new(vec![()], |_| {}, 0, 0..1, 0));
@@ -689,7 +689,7 @@ fn a_prefetch_cannot_swallow_the_only_maker() {
     assert!(matches!(resumed, Poll::Ready(Ok(true))));
 }
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn sampling_a_joinable_batch_cannot_consume_a_miss_wake() {
     let rings = Arc::new(AtomicUsize::new(0));
@@ -705,7 +705,7 @@ fn sampling_a_joinable_batch_cannot_consume_a_miss_wake() {
     assert_eq!(rings.load(Relaxed), 1);
 }
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn replaying_the_first_half_cannot_credit_the_second() {
     let scan = Arc::new(Cursor::<_, _, String>::new(vec![()], |_| {}, 0, 0..1, 8));
@@ -726,7 +726,7 @@ fn replaying_the_first_half_cannot_credit_the_second() {
     assert!(matches!(turn,Poll::Ready(Err(Failure::Lost(rows))) if rows==(0..4)));
 }
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn one_landing_followed_by_one_successor() {
     for seats in [1, 8, 32, 64, 128] {
@@ -768,7 +768,7 @@ fn one_landing_followed_by_one_successor() {
     }
 }
 
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 #[test]
 fn cancellation_during_suffix_publication_drains_the_tail() {
     struct Stop(Arc<OnceLock<std::sync::Weak<Cursor<Stop, (), String>>>>);

@@ -3,9 +3,9 @@
 
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::{Mutex, atomic::AtomicU64};
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use std::sync::{Mutex, atomic::AtomicU64};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -259,7 +259,7 @@ impl Link {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(scandal_loom)))]
 mod tests {
     use super::*;
 
@@ -440,7 +440,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, loom, feature = "loom"))]
+#[cfg(all(test, scandal_loom, feature = "loom"))]
 #[test]
 fn loom_landing() {
     loom::model(|| {

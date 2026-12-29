@@ -116,7 +116,7 @@ jobs:
         timeout-minutes: 30
         shell: bash
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg loom"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg scandal_loom"
         run: |
           cargo test --profile ci --locked -p scandal --features loom --lib loom_ \
             -- values::models:: --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/execution/loom.log"

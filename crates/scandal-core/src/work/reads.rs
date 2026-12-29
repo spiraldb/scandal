@@ -181,7 +181,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, E: Clone + Send + Sync
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(scandal_loom)))]
 #[test]
 fn cancellation_can_inspect_subscribers() {
     let slot = Arc::new(Slot::<(), Resume>::new(0..1));

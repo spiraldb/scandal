@@ -1,26 +1,26 @@
 //! Completed, immutable cell values. A host chooses the store and its byte
 //! budget. Only an individual execution owns waiters and work in progress.
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::atomic::{AtomicU64, AtomicUsize};
 use std::any::TypeId;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use crate::plan::{Object, Value};
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 pub(crate) use loom::sync::{Mutex, MutexGuard};
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 pub(crate) use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 
 pub(crate) fn lock<T>(shard: &Mutex<T>) -> MutexGuard<'_, T> {
-    #[cfg(all(loom, feature = "loom"))]
+    #[cfg(all(scandal_loom, feature = "loom"))]
     return shard.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(not(all(loom, feature = "loom")))]
+    #[cfg(not(all(scandal_loom, feature = "loom")))]
     shard.lock()
 }
 
@@ -217,7 +217,7 @@ impl Recipe {
     }
 }
 
-#[cfg(all(test, loom, feature = "loom"))]
+#[cfg(all(test, scandal_loom, feature = "loom"))]
 mod models {
     use super::*;
     use loom::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -316,7 +316,7 @@ mod models {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(scandal_loom)))]
 mod tests {
     use super::*;
 

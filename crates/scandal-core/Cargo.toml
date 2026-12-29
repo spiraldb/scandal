@@ -20,7 +20,7 @@ row-set-work = []
 counts = []
 loom = ["dep:loom"]
 
-[target.'cfg(loom)'.dependencies]
+[target.'cfg(scandal_loom)'.dependencies]
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]

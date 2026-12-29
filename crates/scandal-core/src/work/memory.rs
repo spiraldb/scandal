@@ -5,14 +5,14 @@
 )]
 //! Each client identifies one delivery head and the work it needs.
 //! That path can always borrow. Only speculative work waits for room.
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 use loom::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize},
 };
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::{Arc, Weak};
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize},
@@ -266,7 +266,7 @@ impl Drop for Charge {
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(scandal_loom)))]
 #[test]
 fn parking_can_return_the_last_credit() {
     let bank = Memory::new(1);
@@ -285,7 +285,7 @@ fn parking_can_return_the_last_credit() {
     assert_eq!(calls.load(Relaxed), 1);
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(scandal_loom)))]
 #[test]
 fn a_live_pool_observes_smaller_and_larger_limits() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -310,7 +310,7 @@ fn a_live_pool_observes_smaller_and_larger_limits() {
     assert_eq!(bank.available(), 12);
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(test, not(scandal_loom)))]
 #[test]
 fn retries_in_debt_keep_the_unpublished_wake_separate() {
     let bank = Memory::new(1);

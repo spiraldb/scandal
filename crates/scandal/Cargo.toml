@@ -42,7 +42,7 @@ vortex-row = { workspace = true }
 vortex-sequence = { workspace = true }
 vortex-session = { workspace = true }
 
-[target.'cfg(loom)'.dependencies]
+[target.'cfg(scandal_loom)'.dependencies]
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -51,4 +51,4 @@ bolero = "0.13"
 scandal-core = { path = "../scandal-core", features = ["counts", "row-set-work"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(scandal_loom)"] }
