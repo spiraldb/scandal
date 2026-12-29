@@ -13,8 +13,11 @@ check_tree() {
         scandal-next-duckdb) own=scandal-duckdb-format ;;
     esac
     graph=$("${cargo_cmd[@]}" tree --locked -p "$root" --edges normal --prefix none "$@")
-    forbidden='^(scandal-next-(formats|parquet|lance|vortex|arrow|tablet|iceberg|duckdb|lance-table)|scandal-(parquet|lance-file|vortex|duckdb-format|iceberg)|parquet|lance|lance-table|lance-file|vortex-file|iceberg|duckdb)$'
-    if awk -v own="$own" 'NR>1 && $1 != own {print $1}' <<<"$graph" | sort -u | grep -E "$forbidden"; then
+    forbidden='^(scandal-next-.*|scandal-(parquet|lance-file|lance-table|vortex|duckdb-format|iceberg)|parquet|lance|lance-table|lance-file|vortex-file|iceberg|duckdb)$'
+    # DataFusion itself uses IPC for interchange and spilling.
+    if [[ "$root" != scandal-next-datafusion ]]; then forbidden+='|^arrow-ipc$'; fi
+    if awk -v own="$own" 'NR>1 && $1 != own && $1 !~ /^scandal-next-(core|list)$/ { print $1 }' \
+        <<<"$graph" | sort -u | grep -E "$forbidden"; then
         echo "Unexpected format dependency of $root" >&2
         exit 1
     fi
