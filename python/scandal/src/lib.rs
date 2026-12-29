@@ -146,6 +146,11 @@ impl Binding {
         PyCapsule::new_with_value(py, schema, c"arrow_schema")
     }
 
+    #[getter]
+    fn sorted(&self) -> Option<(String, bool, bool)> {
+        self.0.sorted()
+    }
+
     fn prepare(&self, request: &str) -> Option<Pushdown> {
         self.0.prepare(request).map(|plan| Pushdown(Some(plan)))
     }

@@ -47,7 +47,9 @@ def _expr(v, i):
 def _input(v, index):
     v.set_node(index)
     node = v.view_current_node()
-    while isinstance(node, ir.SimpleProjection):
+    while isinstance(node, ir.SimpleProjection) or (
+        isinstance(node, ir.MapFunction) and node.function[0] == "hint_sorted"
+    ):
         v.set_node(node.input)
         node = v.view_current_node()
     if not isinstance(node, ir.PythonScan):
@@ -285,12 +287,20 @@ def _rewrite(v):
         return _gather(v, node, schema)
     if isinstance(node, ir.Join):
         return _semi(v, node, schema)
-    if isinstance(node, ir.Slice) and node.offset >= 0:
+    if isinstance(node, ir.Slice):
+        try:
+            return _batches(_rows(v, node.input, schema, {"Slice": [node.offset, node.len]}))
+        except Unsupported:
+            if node.offset < 0:
+                raise
         first = {"First": node.offset + node.len}
         frame = _batches(_rows(v, node.input, schema, first))
         return frame.slice(node.offset, node.len)
     if isinstance(node, ir.MapFunction):
         match node.function:
+            case ("hint_sorted", [(name, desc, last)]):
+                v.set_node(node.input)
+                return _rewrite(v).set_sorted(name, descending=desc, nulls_last=last)
             case ("explode", [name], empty, nulls):
                 spec = dict(columns=list(schema), name=name, empty=empty, nulls=nulls)
                 return _batches(_prepare(v, node.input, {"Explode": spec}))

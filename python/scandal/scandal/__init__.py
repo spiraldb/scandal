@@ -83,7 +83,7 @@ def _scan(name, paths, **options):
             yield pl.concat([empty, *frames], rechunk=False).filter(predicate)
 
     source._scandal_table = table
-    return register_io_source(
+    frame = register_io_source(
         source,
         schema=schema,
         validate_schema=True,
@@ -91,6 +91,10 @@ def _scan(name, paths, **options):
         explain_name="ScanDAL",
         explain_detail=name,
     ).drop(height)
+    if (order := table.sorted) is not None:
+        key, descending, last = order
+        return frame.set_sorted(key, descending=descending, nulls_last=last)
+    return frame
 
 
 def _files(name, path, **options):

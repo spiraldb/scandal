@@ -105,7 +105,8 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.filter(col("k") == 1).head(32))
         self.compare(lambda q: q.filter(col("k") > 0).slice(20, 67))
         self.compare(lambda q: q.slice(504, 20).select("f", "k"))
-        self.compare(lambda q: q.slice(-10, 5), pushed=False)
+        self.compare(lambda q: q.slice(-10, 5))
+        self.compare(lambda q: q.filter(col("k") == 1).slice(-10, 5), pushed=False)
 
     def test_project(self):
         self.compare(lambda q: q.select(

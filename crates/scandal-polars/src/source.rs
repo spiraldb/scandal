@@ -9,7 +9,9 @@ use arrow_schema::Schema;
 use scandal::files::{Files, Reader};
 use scandal::format::{Options, Source, Table as Snapshot, cache_args};
 use scandal::lookup::{Entry, Host as LookupHost, Parser, Value};
-use scandal::plan::{Cell, Plan, Span};
+use scandal::plan::{
+    Cell, Evidence, FieldOrdinal, FloatOrder, NullsOrder, Plan, SortDirection, Span,
+};
 use scandal::scan::LinkEstimate;
 use std::time::UNIX_EPOCH;
 use url::Url;
@@ -181,5 +183,49 @@ impl Host {
             bound,
             schema,
         })
+    }
+}
+
+impl Table {
+    /// Only a declaration on the entire pinned input can justify a Polars hint.
+    /// A per-group order says nothing about the next group's first row.
+    pub fn sorted(&self) -> Option<(String, bool, bool)> {
+        let Bound::Files(_, plan) = &self.bound else {
+            return None;
+        };
+        for offer in plan.evidence() {
+            for (i, field) in self.schema.fields.iter().enumerate() {
+                let key = match offer {
+                    Evidence::Sorted(key) if key.field.0 == i => *key,
+                    Evidence::FieldOrder(get) => match get(FieldOrdinal(i)) {
+                        Some(key) => key,
+                        None => continue,
+                    },
+                    Evidence::Sorted(_) => continue,
+                    _ => break,
+                };
+                let ty = field.data_type();
+                if ty.is_nested() || ty.is_floating() && key.comparator != FloatOrder::Canonical {
+                    continue;
+                }
+                if key.nulls.is_none() && field.is_nullable() {
+                    let proven = plan
+                        .resident_zones(key.field, &self.host.session)
+                        .is_some_and(|z| {
+                            z.null_counts()
+                                .is_some_and(|ns| ns.iter().all(|n| *n == Some(0)))
+                        });
+                    if !proven {
+                        continue;
+                    }
+                }
+                return Some((
+                    field.name().clone(),
+                    key.direction == SortDirection::Descending,
+                    key.nulls == Some(NullsOrder::Last),
+                ));
+            }
+        }
+        None
     }
 }

@@ -6,7 +6,7 @@ use scandal::condition::Advice;
 use scandal::fields::Path;
 use scandal::kernel::group_by::group_by_field_names;
 use scandal::plan::{
-    AggRequest, AggregateFnVTableExt, Emit, FieldOrdinal, FloatOrder, IntegerSum, SumWidth,
+    AggRequest, AggregateFnVTableExt, Emit, FieldOrdinal, FloatOrder, IntegerSum, RowSet, SumWidth,
     UnnestNullHandling, UnnestSpec,
 };
 use scandal::scan::{OrderKey, Query, TopN, Wanted};
@@ -52,6 +52,7 @@ enum Operation {
 
 #[derive(Deserialize)]
 enum Rows {
+    Slice(i64, u64),
     First(u64),
     All,
     Top {
@@ -112,6 +113,7 @@ impl Table {
                 .0?,
             ),
         };
+        let mut rows = None;
         let (emit, wanted, schema, ordered) = match req.operation {
             Operation::Gather { columns, positions } => {
                 // Polars indexes visible rows. Only a proven dense prefix has
@@ -235,6 +237,22 @@ impl Table {
                     .collect();
                 let emit = Path::project(dtype, paths).ok()?;
                 let (wanted, ordered) = match wanted {
+                    Rows::Slice(offset, length) => {
+                        let Bound::Files(_, plan) = &self.bound else {
+                            return None;
+                        };
+                        if filter.is_some() || !plan.is_dense() {
+                            return None;
+                        }
+                        let start = if offset < 0 {
+                            plan.rows().checked_sub(offset.unsigned_abs())?
+                        } else {
+                            (offset as u64).min(plan.rows())
+                        };
+                        let end = start.saturating_add(length).min(plan.rows());
+                        rows = Some(RowSet::from_range(start..end));
+                        (Wanted::All, true)
+                    }
                     Rows::First(n) => (Wanted::First(n), true),
                     Rows::All => (Wanted::All, true),
                     Rows::Top {
@@ -274,7 +292,7 @@ impl Table {
         Some(Prepared {
             table: Arc::clone(self),
             job: Job::Scan(Query {
-                rows: None,
+                rows,
                 filter,
                 emit,
                 ordered,
