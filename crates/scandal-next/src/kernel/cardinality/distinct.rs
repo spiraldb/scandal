@@ -1,7 +1,7 @@
 //! Distinct non-null keys. An inferred population may affect join order,
 //! but it never supplies bounds, proves uniqueness or authorizes pruning.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Cardinality, ColumnFacts, Selection};
 use crate::plan::FieldOrdinal;
@@ -102,9 +102,17 @@ pub struct ScanEstimate {
     pub(crate) input: Cardinality,
     pub(crate) output: Cardinality,
     pub(crate) fields: FxHashMap<FieldOrdinal, Selection>,
+    pub(crate) non_null: FxHashSet<FieldOrdinal>,
 }
 
 impl ScanEstimate {
+    /// Whether the exact predicates exclude nulls in this input field on
+    /// every surviving row. Independent of population estimates and hints.
+    #[must_use]
+    pub fn rejects_null(&self, field: FieldOrdinal) -> bool {
+        self.non_null.contains(&field)
+    }
+
     /// Surviving rows before any host limit.
     #[must_use]
     pub fn cardinality(&self) -> Cardinality {

@@ -146,111 +146,69 @@ impl RowSet {
     }
 }
 
-#[inline]
-#[allow(
-    unsafe_code,
-    reason = "BMI2 is checked at runtime before calling the intrinsic."
-)]
-fn compress_word(data: u64, mut mask: u64) -> (u64, u32) {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("bmi2") {
-        // SAFETY: the runtime check above guarantees BMI2.
-        return (
-            unsafe { std::arch::x86_64::_pext_u64(data, mask) },
-            mask.count_ones(),
-        );
-    }
-    let mut out = 0u64;
-    let mut bit = 0u32;
-    while mask != 0 {
-        let tz = mask.trailing_zeros();
-        out |= ((data >> tz) & 1) << bit;
-        mask &= mask - 1;
-        bit += 1;
-    }
-    (out, bit)
-}
-
-#[inline]
-fn push_bits(out_words: &mut [u64], out_bit: &mut usize, bits: u64, count: u32) {
-    if count == 0 {
-        return;
-    }
-    let word_idx = *out_bit / 64;
-    let bit_off = (*out_bit % 64) as u32;
-    out_words[word_idx] |= bits << bit_off;
-    if bit_off != 0 && bit_off + count > 64 {
-        out_words[word_idx + 1] |= bits >> (64 - bit_off);
-    }
-    *out_bit += count as usize;
-}
-
-/// Word-level 64-bit compression of `sub` at the set bit positions of `sup`.
-pub(super) fn compress_bitmap_subset(sup: &BitBuffer, sub: &BitBuffer, total: usize) -> Mask {
-    debug_assert_eq!(sup.len(), sub.len());
-    let len = sup.len();
-    if total == 0 || len == 0 {
-        return Mask::new_false(total);
-    }
-    let n_words = len.div_ceil(64);
-    let tail_bits = len % 64;
-    let tail_mask = if tail_bits == 0 {
-        u64::MAX
-    } else {
-        (1u64 << tail_bits) - 1
-    };
-
-    let mut out_words = BufferMut::<u64>::zeroed(total.div_ceil(64));
-    let mut out_bit = 0usize;
-    let mut out_ones = 0usize;
-    let out_slice = out_words.as_mut_slice();
-
-    for (word_idx, (raw_sup, raw_sub)) in sup
-        .chunks()
-        .iter_padded()
-        .take(n_words)
-        .zip(sub.chunks().iter_padded().take(n_words))
-        .enumerate()
-    {
-        let valid_mask = if word_idx + 1 == n_words {
-            tail_mask
-        } else {
-            u64::MAX
-        };
-        let sup_w = raw_sup & valid_mask;
-        if sup_w == 0 {
+/// Project the subset into the positions of its parent. Padded input words
+/// contribute no extra positions. At most one complete word lands per step.
+#[inline(always)]
+fn pack_subset(
+    sup: &BitBuffer,
+    sub: &BitBuffer,
+    total: usize,
+    extract: impl Fn(u64, u64) -> u64,
+) -> Mask {
+    let mut words = BufferMut::<u64>::with_capacity(total.div_ceil(64));
+    let mut pending = 0u128;
+    let mut bits = 0;
+    for (mask, data) in sup.chunks().iter_padded().zip(sub.chunks().iter_padded()) {
+        if mask == 0 {
             continue;
         }
-        let sub_w = raw_sub & sup_w;
-        if sup_w == u64::MAX {
-            out_ones += sub_w.count_ones() as usize;
-            push_bits(out_slice, &mut out_bit, sub_w, 64);
-        } else if sub_w == 0 {
-            out_bit += sup_w.count_ones() as usize;
-        } else if sub_w == sup_w {
-            let count = sup_w.count_ones();
-            let ones = if count == 64 {
-                u64::MAX
-            } else {
-                (1u64 << count) - 1
-            };
-            out_ones += count as usize;
-            push_bits(out_slice, &mut out_bit, ones, count);
-        } else {
-            let (packed, count) = compress_word(sub_w, sup_w);
-            out_ones += sub_w.count_ones() as usize;
-            push_bits(out_slice, &mut out_bit, packed, count);
+        pending |= u128::from(extract(data, mask)) << bits;
+        bits += mask.count_ones();
+        if bits >= 64 {
+            words.push((pending as u64).to_le());
+            pending >>= 64;
+            bits -= 64;
         }
     }
-
-    debug_assert_eq!(out_bit, total);
-    if out_ones == 0 {
-        Mask::new_false(total)
-    } else if out_ones == total {
-        Mask::new_true(total)
-    } else {
-        Mask::from_buffer(BitBuffer::new(out_words.freeze().into_byte_buffer(), total))
+    if bits != 0 {
+        words.push((pending as u64).to_le());
     }
+    Mask::from_buffer(BitBuffer::new(words.freeze().into_byte_buffer(), total))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2,popcnt")]
+fn pack_bmi2(sup: &BitBuffer, sub: &BitBuffer, total: usize) -> Mask {
+    pack_subset(sup, sub, total, |data, mask| {
+        std::arch::x86_64::_pext_u64(data, mask)
+    })
+}
+
+#[allow(unsafe_code, reason = "The CPU features are checked before dispatch.")]
+fn compress_bitmap_subset(sup: &BitBuffer, sub: &BitBuffer, total: usize) -> Mask {
+    debug_assert_eq!(sup.len(), sub.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("popcnt") {
+        // SAFETY: both features were checked above.
+        return unsafe { pack_bmi2(sup, sub, total) };
+    }
+    pack_subset(sup, sub, total, |data, mut mask| {
+        let data = data & mask;
+        if data == 0 || mask == u64::MAX {
+            return data;
+        }
+        if data == mask {
+            return (1 << mask.count_ones()) - 1;
+        }
+        let mut out = 0;
+        let mut bit = 0;
+        while mask != 0 {
+            out |= ((data >> mask.trailing_zeros()) & 1) << bit;
+            mask &= mask - 1;
+            bit += 1;
+        }
+        out
+    })
 }
 
 fn compress_runs_subset(sup_runs: &[Range<u64>], sub_runs: &[Range<u64>], total: usize) -> Mask {

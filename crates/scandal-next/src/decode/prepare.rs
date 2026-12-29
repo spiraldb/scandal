@@ -5,9 +5,11 @@ use crate::kernel::FILTER_SLACK_BYTES;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
 };
+use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd};
 use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
 use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
+use vortex_array::stats::{Stat, StatsProviderExt};
 use vortex_buffer::Alignment;
 
 /// Share boundary values and cut only the piecewise run indices.
@@ -133,7 +135,20 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         if bytes == 0 {
             continue;
         }
-        let logical = field.statistics().compute_uncompressed_size_in_bytes(ctx);
+        // Computing a missing size can execute a deferred decoder and discard
+        // its result. Use resident sizes or the output layout to price a copy.
+        // Views exclude their variable payload. Check actual retention below.
+        let logical = field
+            .statistics()
+            .get_as::<usize>(Stat::UncompressedSizeInBytes)
+            .as_exact()
+            .or_else(|| match field.dtype() {
+                DType::Bool(_) => Some(field.len().div_ceil(8)),
+                DType::Utf8(_) | DType::Binary(_) => {
+                    field.len().checked_mul(size_of::<BinaryView>())
+                }
+                dtype => field.len().checked_mul(dtype.element_size()?),
+            });
         if logical.is_some_and(|n| n >= bytes) {
             continue;
         }

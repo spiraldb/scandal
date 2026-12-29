@@ -52,7 +52,9 @@ impl TableBindState {
             distinct: scan
                 .distinct(field, &facts, None)
                 .map_or(0, |count| count.rows()),
-            no_nulls: !dtype.is_nullable() || facts.null_count() == Some(0),
+            no_nulls: !dtype.is_nullable()
+                || facts.null_count() == Some(0)
+                || scan.rejects_null(field),
             ..Default::default()
         };
         if numeric && let Some((lo, hi)) = facts.integer_bounds() {
