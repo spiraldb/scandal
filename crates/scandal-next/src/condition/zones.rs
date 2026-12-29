@@ -25,6 +25,7 @@ use vortex_mask::Mask;
 /// built, so binding a bound to a proof is a pointer copy.
 #[derive(Clone, Debug)]
 pub struct ZoneTable {
+    pub(crate) includes_parent_nulls: bool,
     pub(super) membership: Option<Arc<dyn Membership>>,
     dtype: DType,
     row_ends: Arc<[u64]>,
@@ -99,6 +100,14 @@ impl Zone {
 }
 
 impl ZoneTable {
+    /// The format computes every statistic on the logical field. An
+    /// absent enclosing struct contributes a null and hides its child.
+    #[must_use]
+    pub fn including_parent_nulls(mut self) -> Self {
+        self.includes_parent_nulls = true;
+        self
+    }
+
     /// A safe numeric widening is injective and preserves order. Sums may
     /// have a different accumulator type and membership tests use physical keys.
     pub(crate) fn widen(&self, target: &DType, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
@@ -118,7 +127,10 @@ impl ZoneTable {
                 Ok(zone)
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        Self::from_zones(target.clone(), Arc::clone(&self.row_ends), &zones, ctx)
+        let mut widened =
+            Self::from_zones(target.clone(), Arc::clone(&self.row_ends), &zones, ctx)?;
+        widened.includes_parent_nulls = self.includes_parent_nulls;
+        Ok(widened)
     }
 
     /// Retained column and range storage, excluding shared row ends.
@@ -310,6 +322,7 @@ impl ZoneTable {
             start = end;
         }
         Ok(Self {
+            includes_parent_nulls: false,
             membership: None,
             dtype,
             row_ends,

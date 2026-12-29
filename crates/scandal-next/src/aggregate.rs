@@ -69,15 +69,13 @@ impl ZoneFold {
         ctx: &mut ExecutionCtx,
         winner: impl Fn(&ZoneTable, &mut ExecutionCtx) -> Option<Scalar>,
     ) -> VortexResult<bool> {
-        // Physical child statistics omit validity inherited from a struct.
-        if field.path.is_empty()
-            || field.nullable_parents().next().is_some()
-            || !(count_or_extremum(req) || uses_stats(req))
-        {
+        if field.path.is_empty() || !(count_or_extremum(req) || uses_stats(req)) {
             return Ok(false);
         }
+        let enclosing = field.nullable_parents().next().is_some();
         let dtype = req.input_dtype();
-        if !dtype.is_nullable()
+        if !enclosing
+            && !dtype.is_nullable()
             && matches!(req.reduction(), Reduction::Count { .. } | Reduction::Nulls)
             && let Some(value) = Zone::default().partial(req, self.rows, self.bound, ctx)
         {
@@ -87,7 +85,8 @@ impl ZoneFold {
 
         let mut through = 0;
         for (range, table) in tables {
-            if range.start != through
+            if enclosing && !table.includes_parent_nulls
+                || range.start != through
                 || range.end > self.rows
                 || !table.covers(range.end - range.start)
                 || !table.dtype().eq_ignore_nullability(&dtype)

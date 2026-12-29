@@ -1013,13 +1013,23 @@ fn shares_match_source() {
 
 #[test]
 fn timestamp_bounds_can_be_witnessed_in_other_groups() {
+    for statistics in [EnabledStatistics::Chunk, EnabledStatistics::Page] {
+        timestamp_bounds(statistics);
+    }
+}
+
+fn timestamp_bounds(statistics: EnabledStatistics) {
     let session = scandal_next::session::new_scan_session();
     let mut bytes = vec![];
     let batch = |lo, hi| {
         let values = TimestampMicrosecondArray::from(vec![lo, hi]);
         RecordBatch::try_from_iter([("ts", Arc::new(values) as ArrayRef)]).unwrap()
     };
-    let mut writer = ArrowWriter::try_new(&mut bytes, batch(1, 1).schema(), None).unwrap();
+    let properties = WriterProperties::builder()
+        .set_statistics_enabled(statistics)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(&mut bytes, batch(1, 1).schema(), Some(properties)).unwrap();
     for (lo, hi) in [(1, 1), (9, 9), (1, 9)] {
         writer.write(&batch(lo, hi)).unwrap();
         writer.flush().unwrap();
@@ -1044,9 +1054,13 @@ fn timestamp_bounds_can_be_witnessed_in_other_groups() {
     };
     let (expected, stats) = run(&bytes);
     assert_eq!(stats.pages_decoded, 0);
-    // A wider directional bound could still win. Read the actual values.
+    // A wider footer bound needs another witness. The page index can supply it.
     bytes[at + 2] = 0;
     let (actual, stats) = run(&bytes);
-    assert!(stats.pages_decoded > 0);
     assert_eq!(expected, actual);
+    assert_eq!(
+        stats.pages_decoded == 0,
+        statistics == EnabledStatistics::Page,
+        "{statistics:?}"
+    );
 }

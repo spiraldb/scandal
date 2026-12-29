@@ -57,13 +57,17 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
     if seed % 3 != 2 {
         return unavailable(seed, seed.is_multiple_of(3));
     }
-    let step = seed % 13 + 1;
+    let step = seed % 21 + 8;
     let distinct = (seed % 7 + 2) as i64;
-    let rows = (step * 3 + 1) as u32;
     let values = ColumnPlan::resident(PrimitiveArray::from_iter(0..distinct).into_array());
     let codes = ColumnPlan::resident(
-        PrimitiveArray::from_iter((0..rows).map(|i| i % distinct as u32)).into_array(),
+        PrimitiveArray::from_iter((0..step as u32).map(|i| i % distinct as u32)).into_array(),
     );
+    // Independent code pages share a dictionary across projection batches.
+    let codes = Arc::new(ColumnPlan::concat(
+        codes.dtype().clone(),
+        vec![codes; 2 + (seed % 5) as usize],
+    )?);
     let plan = group(&["x"], vec![Arc::new(ColumnPlan::dict(codes, values)?)]);
     let calls = Arc::new(AtomicI64::new(0));
     let reads = calls.clone();
