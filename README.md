@@ -1,106 +1,123 @@
-# Scandal
+# ScanDAL
 
-Scandal is [Vortex](https://github.com/vortex-data/vortex)’s sans-I/O columnar scan engine. Vortex is a framework for storing, scanning, and computing over compressed columnar data with late materialization. Scandal brings those techniques to Parquet, Vortex, Lance, Iceberg, DuckDB database files, Arrow IPC, and custom embedding-supplied formats behind one engine that plugs into DataFusion, DuckDB, and custom hosts.
+ScanDAL, the **scan**ning **d**ata **a**ccess **l**ayer, is [Vortex](https://github.com/vortex-data/vortex)’s sans-I/O columnar scan engine.
 
-The engine lives in the `crates/scandal-next*` crates and the `next_*` integration in `crates/scandal-duckdb`.
+Many people know Vortex as a file format. Really, Vortex has always been a framework for late-materialized compute over compressed columnar data; the file format exists to use all of its features.
 
-## A note on AI
+Query engines put a lot of effort into joins and optimizers, yet table scanning — the interplay between I/O and CPU work — has a large impact on query performance. And very little of what makes a columnar scan fast is specific to one file format: zone-map and Bloom pruning, predicate reordering, dictionary and list pushdown, late materialization, range coalescing, dynamic filter feedback, and read-ahead bounded by memory.
 
-I have long dreamt of this system. Vortex is an effort to build towards this system. But without AI a system that spans so many technical subjects, assembles them in interesting ways, and integrates with numerous query engines and file formats was simply going to take a very long time.
+Normally those tricks get rebuilt for every engine and format pair (N × M), and secondary readers in each engine end up missing most of them. ScanDAL puts one sans-I/O scan core in the middle (N + M):
 
-Working in a system like Vortex means making and merging incremental progress when I wasn’t even entirely sure of the end direction. The advances in AI this year have made it feasible to explore the space and build greenfield experiments at frankly absurd speed, allowing me to explore all sorts of competing architectural ideas that would previously have either taken me months, or I would have to opt for a direction without sufficient experimentation of the consequences.
+- **Formats** describe physical layout, dependencies, available evidence, legal split points, and pure synchronous decoding.
+- **Hosts** supply workers or async tasks, run the requested reads through their own storage layer, share a memory budget, lower expressions, and push down every operator they can.
+- **Table formats compose over file formats.** Iceberg and Lance tables open data files through the same `Formats` registry — which means you can read Vortex files inside an Iceberg table (or mix formats in one table) through the same engine.
 
-So yes, the repo is AI authored. But without AI I don’t think it would be able to exist. I will try to keep the book as close to my ideas as possible, and ask you please to excuse the sloppy code while I continue to experiment and iterate toward the system I believe scandal can be.
+The engine lives in `crates/scandal-next*` and the `next_*` integration in `crates/scandal-duckdb`.
 
-* Nicholas Gates
-
-## Why N + M
-
-With N query engines and M storage or table formats, bespoke readers mean N × M implementations of pruning, late materialization, I/O coalescing, and scheduling. Most pairs end up missing optimizations that only exist in one engine’s main reader.
-
-Scandal turns N × M into N + M around one sans-I/O Rust core (`crates/scandal-next` and `crates/scandal-next-core`):
-
-- **A format adapter** describes physical structure, dependencies, available evidence, legal split points, and pure decoding. It does not schedule I/O, reorder predicates, or manage threads.
-- **A host adapter** supplies worker threads or async tasks, runs requested reads through its own storage layer, lowers expressions, exports batches, and pushes down every filter, projection, aggregate, Top-N, or unnest it can.
-
-Scandal makes every scan decision the same way for every host and every format.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/next/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/next/assets/architecture-light.svg">
+  <img alt="ScanDAL architecture turning N by M bespoke readers into N + M adapters over one sans-I/O scan core" src="docs/next/assets/architecture-light.svg">
+</picture>
 
 ## How it works
 
-### Plans
+### Declarative plans, not imperative readers
 
-A format lowers a file or table into an immutable, reusable `Plan` tree ([`crates/scandal-next/src/plan.rs`](crates/scandal-next/src/plan.rs)). Shapes include `Concat`, `Struct`, `Leaf`, `Dict`, `List`, `Validity`, `Deletes`, `Unopened`, and `Packed`.
+A format lowers a file or table into an immutable, reusable `Plan` tree (`Concat`, `Struct`, `Leaf`, `Dict`, `List`, `Validity`, `Deletes`, `Unopened`, `Packed`).
 
-- `Cell<T>` declares a pure synchronous parse over byte `Span`s or other cells. It returns `Step::Ready(value, weight)` or asks for more inputs with `Step::More`.
-- `Leaf` pairs an open step with a `Codec` that decodes selected rows across consecutive leaves and states whether cuts inside a page are cheap (`Cuts::Anywhere`) or must decode whole (`Cuts::Whole`), with optional block boundaries (`Codec::block_end`).
-- `Plan::with_refine` lets a coarse chunk expose finer pages on demand without reading the index unless the scan decides it pays.
-- Table formats (Iceberg, Lance tables) build a `Plan` from registered file readers and deletion plans. `Plan::concat` combines same-schema plans of different kinds (such as a table snapshot, resident columns, and host-served byte buffers) into one scan.
+- Metadata parsing lives in pure synchronous `Cell<T>` recipes over byte `Span`s and other cells. A cell returns a value or asks for more inputs; it never touches a socket or a clock.
+- A `Leaf` pairs a one-time `open` step with a `Codec` that decodes selected rows across adjacent leaves and declares whether cuts inside a page are cheap (`Cuts::Anywhere`) or must decode whole (`Cuts::Whole`), with optional skippable block boundaries.
+- Coarse nodes can attach finer page layouts with `with_refine`. ScanDAL fetches a page index only when the cost model predicts refining beats reading the coarse chunk.
+- Deletes, separate validity bitmaps, dictionaries, and lists are first-class plan nodes rather than opaque blobs inside a decoder. `Plan::concat` combines same-schema plans from different sources (for example, an Iceberg snapshot, in-memory resident columns, and host-served byte buffers) into one scan.
 
-### Evidence
+### Filters, pruning, and indexes as one evidence lattice
 
-For each filtered column, runs of rows track what values remain possible: lower and upper bounds, dictionary entries, nulls, and NaNs ([`crates/scandal-next/src/condition/`](crates/scandal-next/src/condition/)).
+For each filtered column, runs of rows track what values remain possible: lower and upper bounds, dictionary vocabularies, nulls, and NaNs, respecting SQL three-valued logic, enclosing validity, and deletes.
 
-Zone maps (`ZoneTable`), page indexes, Bloom filters and bucket hashes (`Evidence::Membership`), sort order (`Evidence::Sorted` / `FieldOrder`), shared dictionaries (`Shape::Dict`), and snapshot-verified candidate indexes (`Evidence::Index`) all feed one lattice. Evidence can arrive in any order and only narrows what is possible:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/next/assets/evidence-lattice-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/next/assets/evidence-lattice-light.svg">
+  <img alt="Evidence lattice and time-based cost model turning zone maps, Bloom filters, dictionaries, sort order, and dynamic advice into per-segment decisions" src="docs/next/assets/evidence-lattice-light.svg">
+</picture>
 
-- Rows are dropped once the filter cannot be true.
-- The filter is skipped once it can only be true.
-- Output columns start for a segment once every row in that segment is decided.
-- Complete statistics can answer eligible aggregates without decoding data pages.
+Zone maps, page indexes, Bloom filters and hash buckets, sort order, shared dictionaries, snapshot-verified candidate indexes, and monotone dynamic advice (join bounds, Top-N cutoffs) all meet in one lattice in any order:
 
-### Prices
+- **Proven false:** drop the rows and withdraw pending reads before decoding.
+- **Proven true:** skip the exact filter and start output columns (or answer eligible aggregates directly from exact statistics).
+- **Still unresolved:** run the cheapest remaining proof or exact test. Output columns for a segment start once every row in that segment is decided.
 
-Scandal compares optional work in one unit: time ([`crates/scandal-next/src/execution/evaluation/scheduler/price.rs`](crates/scandal-next/src/execution/evaluation/scheduler/price.rs), [`finish.rs`](crates/scandal-next/src/execution/evaluation/scheduler/finish.rs)). `Link` ([`crates/scandal-next-core/src/link.rs`](crates/scandal-next-core/src/link.rs)) fits round-trip latency and transfer bandwidth live from host-supplied nanosecond timestamps, replacing the initial `LinkEstimate` after a few reads.
+### One cost model, one unit: time
 
-The same cost model orders exact filter conjuncts, decides whether to fetch optional evidence (zone maps, page indexes, Bloom filters, dictionary entry tables), chooses coarse versus refined layouts, and gates read-ahead. Speculative reads wait for memory; decoding waits for the decision.
+ScanDAL compares optional work in nanoseconds. `Link` fits round-trip latency and transfer bandwidth online from host-supplied nanosecond timestamps, replacing its initial `LinkEstimate` after a few reads.
 
-### Host pulls reads
+One cost model drives every optional decision: ordering filter conjuncts (while keeping fallible expressions behind their guards), deciding whether to fetch optional evidence such as Bloom filters or dictionary entry tables, choosing coarse versus refined page grids, and gating speculative read-ahead under the memory budget. Bytes may be fetched ahead when link slack and memory allow; decoding waits for the decision.
 
-Scandal spawns no threads, tasks, or runtimes and performs no I/O. Hosts supply workers, storage, memory limits, and a monotonic nanosecond clock:
+### Sans-I/O execution and host-pulled reads
 
-1. Each worker calls `Worker::step(now)` and gets `Output(Batch)`, `Continue`, `Idle`, or `Done`.
-2. When a host can start a read, it calls `Scan::next_read(now)`. Only at that moment does Scandal drop cancelled needs, coalesce adjacent spans of the same object revision, charge memory, and hand back a `Read` token. Nothing sits formed in an outbox queue.
-3. The host completes each `Read` once with bytes or an error (`complete` / `complete_timed`). Dropping a `Read` returns still-wanted spans to the queue.
-4. `Memory` enforces a soft budget shared across scans in a host pool. The earliest unfinished delivery and its dependencies can always borrow so scans do not deadlock.
-5. `values::Store` ([`crates/scandal-next/src/values.rs`](crates/scandal-next/src/values.rs)) caches reusable keyed metadata (footers, page indexes, dictionaries, delete pages) across scans under one evictable budget.
+ScanDAL spawns no threads, tasks, or runtimes and performs no I/O. Hosts supply workers, storage, a monotonic nanosecond clock, and a soft memory budget.
 
-For point lookups and shuffled training epochs, `Gather` ([`crates/scandal-next/src/gather/`](crates/scandal-next/src/gather/), feature `gather`) uses the same plans, memory bank, and pull-read protocol to fetch arbitrary batches of physical row positions while sharing decodes across overlapping requests.
+```mermaid
+sequenceDiagram
+    participant W as Host worker(s)
+    participant S as Scan (sans-I/O)
+    participant IO as Host storage
+    W->>S: worker.step(now)
+    S-->>W: Continue / Output(Batch) / Idle / Done
+    Note over W,IO: When storage capacity is free
+    IO->>S: scan.next_read(now)
+    Note over S: Drop cancelled needs, coalesce spans, charge Memory
+    S-->>IO: Some(Read)
+    IO->>S: read.complete_timed(sent, now, bytes)
+    Note over S: Update Link, wake waiting workers
+```
 
-## What is supported today
+- **Late request formation:** pending needs stay weak until the host calls `Scan::next_read(now)`. Only then does ScanDAL drop obsolete needs, coalesce adjacent spans of the same object revision, charge memory, and hand out a `Read` token. Dropping a `Read` returns still-wanted spans to the queue.
+- **Shared memory and metadata:** `Memory` enforces a soft budget shared across scans in a host pool; each scan can borrow for its earliest unfinished delivery and its dependencies so scans do not deadlock. `values::Store` caches reusable keyed metadata (footers, page indexes, dictionaries, delete pages) across scans under one evictable budget.
+- **Random access and point lookups:** `Gather` uses the same plans, memory bank, and pull-read protocol to fetch arbitrary batches of physical row positions — for index lookups, late materialization, and shuffled training epochs — while sharing block decodes across overlapping requests.
 
-### Formats
+See [`docs/next/DESIGN.md`](docs/next/DESIGN.md) for the full architecture and [`docs/next/MAP.md`](docs/next/MAP.md) for a module-by-module reading guide.
 
-Hosts take an explicit `Formats` list ([`crates/scandal-next-formats`](crates/scandal-next-formats)). The default list ships Arrow IPC, Lance, Parquet, and Vortex; an embedding program can extend it with its own `Format` readers.
+## What works today
+
+### File and table formats
+
+Hosts take an explicit `Formats` list ([`scandal-next-formats`](crates/scandal-next-formats)). The default list ships Arrow IPC, Lance, Parquet, and Vortex; an embedding program can add custom `Format` readers and use them anywhere, including inside Iceberg and Lance tables.
 
 | Format | Crate | Supported today | Current limits |
 | --- | --- | --- | --- |
-| **Parquet** | [`scandal-next-parquet`](crates/scandal-next-parquet) | V1 and V2 pages; page-by-page decoding for `PLAIN`, `RLE_DICTIONARY`, `PLAIN_DICTIONARY` (`PLAIN` for `Bool`), plus whole-chunk Arrow `ArrayReader` fallback for `DELTA_*`, `BYTE_STREAM_SPLIT`, and other flat encodings; uncompressed, Snappy, Zstd, LZ4 / LZ4_RAW, Gzip, Brotli; lazy footer parsing preserving exact min/max flags; Iceberg field IDs; row-group stats; Page Offset and Column Index refinement; Bloom filters (`Membership`); `sorting_columns` (`Sorted`); shared `ColumnPlan::dict`; nested `Struct`, `List`, `LargeList`, `Map` (`ColumnPlan::list` splitting for flat scalar lists); leaf projection (`open_projected`). | Rejects encrypted footers, external `file_path` chunks, byte ranges over 4 GiB, and nested column promotion. No shredded Variant path pruning. |
-| **Vortex** | [`scandal-next-vortex`](crates/scandal-next-vortex) | `Struct`, `Flat`, `Chunked`, `Zoned`, `Dict`, `List`, `vortex.listview`, `LegacyStats`, and `Indexed` layouts; 64-byte aligned reads; per-encoding cut classification (`Cuts::Anywhere` vs `Cuts::Whole` for frame compression such as Zstd); file-level stats and partials (including `IsSorted` and exact `Sum`) plus zoned maps; cross-scan `Store` caching. | Rejects unknown layouts, non-struct table roots, and structs stored directly in a `vortex.flat` layout. |
-| **Lance files** | [`scandal-next-lance`](crates/scandal-next-lance) | V2.1 and V2.2 structural files; `MiniBlock` (chunk index refinement, `block_end`, and per-page `ColumnPlan::dict`), `FullZip` (fixed and variable-width per-row refinement), and `Constant` layouts; primitives, booleans, strings, binaries, `FixedSizeBinary`, `FixedSizeList` vectors, and single-level nested `Struct`/`List`/`LargeList` (two layers total); `with_physical_columns`, tail byte retention, and cross-scan metadata caching. | Rejects V1, V2.0 legacy pages, V2.3 planar pages, `BlobLayout`, and nesting deeper than two layers. No min/max zone maps outside `Constant` layouts. |
-| **Lance tables** | [`scandal-next-lance-table`](crates/scandal-next-lance-table) | Pinned V1/V2 manifests by latest or explicit version; lazy multi-file fragments mapped by field ID, supporting any registered file format (selected by extension, defaulting to Lance when extensionless) including mixed formats in one table; flat schema evolution (renames, added nullable columns, nullability changes); Roaring bitmap and Arrow IPC array deletion files with exact delete-count evidence; file-local deletes hide positions across sibling files. | Flat schemas only (nested table schemas rejected). Rejects fragment overlays, external `base_id`, and missing required columns. |
-| **Iceberg** | [`scandal-next-iceberg`](crates/scandal-next-iceberg) | v2 and v3 snapshots by current, snapshot ID, ref, or timestamp; data files in any registered format (Parquet, Vortex, Lance, Arrow IPC by default, plus custom formats via `Formats`), looked up by the manifest’s format name; manifest-list and file-level pruning for `identity`, `truncate`, `year`/`month`/`day`/`hour`, and `bucket` (Murmur3 `Membership`); field-ID and `schema.name-mapping.default` schema evolution, scalar defaults, and exact numeric/decimal widening; Parquet position deletes (shared and page-index pruned) and v3 Puffin deletion vectors with manifest delete counts for zero-I/O `COUNT(*)` over dense formats. | Position delete files use Parquet. Rejects equality deletes and nested default constants. Files without embedded Iceberg field IDs require `schema.name-mapping.default` unless schema history has unambiguous consecutive IDs. No row-lineage columns or bundled catalog client (opens a metadata file or table directory). |
-| **DuckDB files** | [`scandal-next-duckdb`](crates/scandal-next-duckdb) | Flat tables (`table` or `schema.table`) in checkpointed `.duckdb` files; uncompressed (including overflow string chains), RLE, bitpacking, dictionary, FSST, ALP, ALPRD, Roaring, DictFSST, and Zstd strings/blobs; separate validity plans, `ColumnPlan::dict`, catalog and segment zone maps, row-group deletes, and shared block deduplication. | Flat columns only (nested columns rejected). Refuses uncheckpointed `.duckdb.wal` files. No encrypted databases. |
-| **Arrow IPC** | [`scandal-next-arrow`](crates/scandal-next-arrow) | Little-endian IPC files; uncompressed, `LZ4_FRAME`, and `ZSTD` body buffers; separate validity plans and `null_count` evidence; `Struct`, `List`, `LargeList`, `ListView`, `LargeListView`, `FixedSizeList` (flat child), flat `Dictionary` (with delta dictionaries), and flat extension types. | Rejects big-endian IPC, `Map`, `RunEndEncoded`, `Union`, and nested extension types. No min/max statistics. |
+| **Parquet** | [`scandal-next-parquet`](crates/scandal-next-parquet) | V1/V2 pages (`PLAIN`, `RLE_DICTIONARY`, `PLAIN_DICTIONARY` page-by-page; Arrow fallback for `DELTA_*`, `BYTE_STREAM_SPLIT`, etc.); Snappy, Zstd, LZ4, Gzip, Brotli; lazy footers; Iceberg field IDs; row-group stats; Page Offset/Column Index refinement; Bloom filters; `sorting_columns`; shared dicts; nested `Struct`, `List`, `LargeList`, `Map`. | No encrypted footers, external `file_path` chunks, byte ranges over 4 GiB, nested promotion, or shredded Variant path pruning. |
+| **Vortex** | [`scandal-next-vortex`](crates/scandal-next-vortex) | `Struct`, `Flat`, `Chunked`, `Zoned`, `Dict`, `List`, `vortex.listview`, `LegacyStats`, `Indexed`; 64-byte aligned reads; per-encoding cut classification; file-level stats (including `IsSorted`, exact `Sum`) and zoned maps; cross-scan `Store` caching. | Rejects unknown layouts, non-struct table roots, and structs stored directly in a `vortex.flat` layout. |
+| **Lance files** | [`scandal-next-lance`](crates/scandal-next-lance) | V2.1 and V2.2 structural files; `MiniBlock` (chunk index refinement, `block_end`, per-page dicts), `FullZip`, `Constant`; primitives, strings, binaries, `FixedSizeList` vectors, two-layer nested `Struct`/`List`/`LargeList`; `with_physical_columns`, tail retention, `Store` caching. | Rejects V1, V2.0, V2.3 planar, `BlobLayout`, and nesting deeper than two layers. No min/max zone maps outside `Constant`. |
+| **Lance tables** | [`scandal-next-lance-table`](crates/scandal-next-lance-table) | Pinned V1/V2 manifests (latest or version); lazy multi-file fragments over any registered `Format` (mixed formats supported); flat schema evolution; Roaring and Arrow IPC deletion files with exact delete counts. | Flat schemas only. Rejects fragment overlays, external `base_id`, and missing required columns. |
+| **Iceberg** | [`scandal-next-iceberg`](crates/scandal-next-iceberg) | v2 and v3 snapshots (current, ID, ref, timestamp); data files in **any registered `Format`** (Parquet, Vortex, Lance, Arrow IPC, or custom); manifest and partition pruning (`identity`, `truncate`, `year`/`month`/`day`/`hour`, Murmur3 `bucket`); field-ID and `schema.name-mapping.default` evolution; Parquet position deletes and v3 Puffin deletion vectors; zero-I/O `COUNT(*)` over dense formats. | Rejects equality deletes and nested default constants. Position deletes use Parquet. No row-lineage columns or bundled catalog client (opens a metadata file or table directory). |
+| **DuckDB files** | [`scandal-next-duckdb`](crates/scandal-next-duckdb) | Flat tables in checkpointed `.duckdb` files; uncompressed, RLE, bitpacking, dictionary, FSST, ALP, ALPRD, Roaring, DictFSST, Zstd strings/blobs; separate validity, dicts, catalog/segment zone maps, row-group deletes, shared block dedup. | Flat columns only. Refuses uncheckpointed `.duckdb.wal` files. No encrypted databases. |
+| **Arrow IPC** | [`scandal-next-arrow`](crates/scandal-next-arrow) | Little-endian IPC files; uncompressed, `LZ4_FRAME`, `ZSTD`; separate validity and `null_count`; `Struct`, `List`, `LargeList`, `ListView`, `LargeListView`, `FixedSizeList` (flat child), flat `Dictionary` (with deltas), flat extension types. | Rejects big-endian IPC, `Map`, `RunEndEncoded`, `Union`, and nested extension types. No min/max statistics. |
 
-### Hosts
+### Query engine hosts
 
-| Host | Crate | SQL functions & Rust entry points | Pushdowns & features today | Current limits |
+| Host | Crate | Entry points | Key pushdowns | Current limits |
 | --- | --- | --- | --- | --- |
-| **Apache DataFusion** (56) | [`scandal-next-datafusion`](crates/scandal-next-datafusion) | `register_table_functions(&ctx)?` (or `register_table_functions_with(&ctx, formats)?`) installs `next_parquet(path)`, `next_vortex(path)`, `next_arrow(path)`, `next_lance_file(path)`, `next_duckdb(path, table)`, `next_iceberg(path [, snapshot_id \| ref \| 'timestamp', epoch_ms])`, `next_lance(path [, version])`, plus `next_<format>(path)` for added readers. `NextTable` (`open`, `open_with_store`, `open_in`, `open_in_with_formats`, `open_in_with_store`, `open_partitioned`, `iceberg`, `iceberg_with_formats`, `lance`, `lance_with_formats`, `with_position`, `take`) + `register_rules`. | Exact and fallible-guarded filters, dynamic join filters with deferred probe fan-in, column and computed projections, scalar and grouped aggregates (`COUNT(DISTINCT)`, left-join right-side count preaggregation), Top-N (including expression keys), single-partition `LIMIT`, `UNNEST`, directories/globs/`object_store` URLs (with `If-Match`/version checks on `object_store` reads), union-by-name listings, cross-scan `Store`, cardinality/column stats, physical-position `Take` (`Gather`) and `PositionJoin`, cancellation. | No `FileFormatFactory` / `CREATE EXTERNAL TABLE`. Convenience methods `open`, `open_with_store`, `open_in_with_store`, and `open_partitioned` use `defaults()` directly (use `*_with_formats` for custom formats). No nested struct subfield projection pushdown. Soft memory bank (no `MemoryReservation`). SQL UDTFs require a multi-thread Tokio runtime and do not expose Hive/`filename`/`allow_empty` options (`open_partitioned` is Rust-only). |
-| **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)` / `DatabaseRef::register_next_formats` (or `register_next_formats_with(session, formats)`) installs `next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_iceberg`, `next_lance` (plus `next_<format>` for added readers); `next_revision_*` and `next_take_*` for every registered `next_*` function except `next_lance`. | Static, complex, and struct-extract filters; dynamic join prefix-range filters; computed projections and nested struct subfield projection; scalar, grouped, and `DISTINCT` aggregates plus metadata-only fast path; Top-N (column keys); `LIMIT`; `UNNEST`; late materialization (`file_row_number`) and `next_take_*` (`Gather`); DuckDB `FileSystem` (inline local reads on worker threads, remote reads on DuckDB `AsyncPool`); `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, and shared `Store` on all registered single-table file functions; `EXPLAIN ANALYZE` counters; query interrupts. | No progress bar (`progress()` returns `-1.0`). `next_lance` has no `next_take`/`next_revision`, list-of-paths, or `position`/`revision` options. `next_duckdb` and `next_iceberg` have no `filename`/Hive/`allow_empty`/`union_by_name` or shared `Store`. `next_take_*` runs synchronously. No Bloom table filter pushdown. Top-N skips computed sort keys and dynamic-filter queries. SQL and separately loaded extensions cannot add Rust formats at runtime. |
+| **Apache DataFusion** (56) | [`scandal-next-datafusion`](crates/scandal-next-datafusion) | `register_rules`, `register_table_functions` (`next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_iceberg`, `next_lance`, plus `next_<format>`), `NextTable` (`open*`, `iceberg*`, `lance*`, `take`). | Exact and guarded filters, dynamic join filters with deferred probe fan-in, computed projections, scalar/grouped/`COUNT(DISTINCT)` aggregates, Top-N (with expression keys), single-partition `LIMIT`, `UNNEST`, directories/globs/`object_store` with `If-Match`, `Gather` (`Take` / `PositionJoin`), cross-scan `Store`. | No `FileFormatFactory` / `CREATE EXTERNAL TABLE`. No nested struct subfield projection pushdown. Soft memory bank (not `MemoryReservation`). SQL UDTFs require multi-thread Tokio and do not expose Hive/`filename`/`allow_empty` (`open_partitioned` is Rust-only). |
+| **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)`, `register_next_formats[_with]` (`next_*`, `next_revision_*`, `next_take_*`). | Static/complex/struct-extract filters, dynamic join prefix-range filters, computed and nested struct subfield projections, scalar/grouped/`DISTINCT` aggregates + metadata fast path, Top-N (column keys), `LIMIT`, `UNNEST`, `file_row_number` + `next_take_*` (`Gather`), DuckDB `FileSystem` (local inline, remote via `AsyncPool`), `filename`/`hive_partitioning`/`allow_empty`/`union_by_name`, `EXPLAIN ANALYZE` counters, interrupts. | No progress bar (`-1.0`). `next_lance` has no `next_take`/`next_revision` or list-of-paths. `next_duckdb` and `next_iceberg` have no Hive/`filename`/shared `Store`. `next_take_*` is synchronous. No Bloom table filter pushdown. Top-N skips computed sort keys and dynamic-filter queries. |
 
-## What is not there yet
+See [`docs/next/HOSTS.md`](docs/next/HOSTS.md) for the complete pushdown breakdown, convenience-method details, and custom host guide.
 
-- **Writes and compaction.** Scandal is read-only. Sorted-run merge and compaction are out of scope.
-- **Sorted streaming key probes.** Point lookups by position (`Gather`) and static/dynamic `IN` set predicates exist in `scandal-next`; streaming sorted-key semi/anti-joins do not.
-- **Distributed split planner.** `Query::rows` restricts a scan to a row set, but there is no serializable split descriptor protocol yet.
+### What is missing or out of scope
+
+- **Writes and compaction.** ScanDAL is read-only. Writes, sorted-run merges, and compaction are out of scope.
+- **Sorted streaming key probes.** Point lookups by position (`Gather`) and static/dynamic `IN` predicates exist; streaming sorted-key semi/anti-joins do not.
+- **Distributed split protocol.** `Query::rows` restricts a scan to a row set, but there is no serializable split descriptor protocol yet.
 - **C ABI / FFI.** No `scandal-next` C bindings yet.
 - **Reverse physical scans.** Forward order and Top-N zone visit order only.
-- **Additional format and storage features:** file/footer encryption, Iceberg equality deletes, Parquet shredded Variant, Lance V2.0/V2.3/Blob and nested Lance table manifests, per-range remote conditional `If-Match` checks in DuckDB’s `FileSystem` bridge, strict hard memory limits, and GPU/device buffer placement.
-- **Hudi and Postgres connectors.** Not present.
+- **Other format and runtime gaps:** file/footer encryption, Iceberg equality deletes, Parquet shredded Variant, Lance V2.0/V2.3/Blob and nested Lance table schemas, per-range remote `If-Match` checks in DuckDB’s `FileSystem` bridge, hard memory enforcement, and GPU/device buffer placement.
+- **Not present:** Hudi reader, Postgres connector.
 
-## Results
+## Results and footprint
 
-Elapsed time speedup over each engine’s existing reader (geometric mean per suite, SF10 or larger, 8 workers, all answers verified equal; higher is faster):
+### Benchmarks
+
+Elapsed time speedup over each engine’s existing reader (geometric mean per suite, SF10 or larger, 8 workers, all answers verified equal; higher is faster). Remote storage has so far been measured only against a simulated store.
 
 | Engine & Format | TPC-H SF10 | ClickBench | TPC-DS SF10 |
 | --- | ---: | ---: | ---: |
@@ -111,11 +128,13 @@ Elapsed time speedup over each engine’s existing reader (geometric mean per su
 | DuckDB Vortex | pending | pending | pending |
 | DuckDB Lance | pending | pending | pending |
 
-Code size (lines of Rust excluding tests, blank lines, and comments; format adapters use existing decoding libraries—see [`docs/next/FORMATS.md`](docs/next/FORMATS.md#size-of-existing-readers) for the full breakdown):
+### Code size
 
-- **Core engine** (`scandal-next-core`, `scandal-next`, `scandal-next-list`, `scandal-next-formats`): 22.3k
-- **Format adapters:** Arrow IPC 0.7k, Vortex 1.1k, Iceberg 1.3k, DuckDB files 1.3k, Lance (files + table) 2.6k, Parquet 4.4k
-- **Host adapters:** DataFusion 4.0k; DuckDB `next_*` integration 1.8k Rust + 2.5k C++ (sharing DuckDB bindings and vector exporters with the extension crate)
+Non-test Rust lines excluding blanks and comments (format adapters delegate decoding to existing libraries — see [`docs/next/FORMATS.md`](docs/next/FORMATS.md#size-of-existing-readers) for the full breakdown):
+
+- **Core engine** (`scandal-next-core`, `scandal-next`, `scandal-next-list`, `scandal-next-formats`): **22.3k**
+- **Format adapters:** Arrow IPC **0.7k**, Vortex **1.1k**, Iceberg **1.3k**, DuckDB files **1.3k**, Lance (files + table) **2.6k**, Parquet **4.4k**
+- **Host adapters:** DataFusion **4.0k**; DuckDB `next_*` integration **1.8k** Rust + **2.5k** C++ (sharing bindings and vector exporters with the extension crate)
 
 ## How to try it
 
@@ -128,7 +147,7 @@ Code size (lines of Rust excluding tests, blank lines, and comments; format adap
 
 ### Query files in DataFusion
 
-Register Scandal’s physical rules and SQL table functions on a multi-thread Tokio runtime:
+Register ScanDAL’s physical rules and SQL table functions on a multi-thread Tokio runtime:
 
 ```rust
 use datafusion::execution::SessionStateBuilder;
@@ -149,26 +168,22 @@ async fn main() -> datafusion::common::Result<()> {
 }
 ```
 
-The other default DataFusion SQL functions follow the same pattern:
+The other shipped DataFusion SQL functions follow the same pattern:
 
 ```sql
 SELECT * FROM next_vortex('data/hits.vortex') LIMIT 10;
+SELECT * FROM next_iceberg('data/iceberg_table');          -- reads Parquet, Vortex, Lance, or Arrow IPC data files
 SELECT * FROM next_lance('data/lance_dataset', 4);
-SELECT * FROM next_iceberg('data/iceberg_table');
 SELECT * FROM next_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;
 SELECT * FROM next_arrow('data/events.arrow') LIMIT 10;
 SELECT * FROM next_lance_file('data/fragment.lance') LIMIT 10;
 ```
 
-For shuffled point lookups in DataFusion, see [`crates/scandal-next-datafusion/examples/epoch.rs`](crates/scandal-next-datafusion/examples/epoch.rs):
+Shuffled point lookups via `Gather` ([`examples/epoch.rs`](crates/scandal-next-datafusion/examples/epoch.rs)) and paired SQL comparisons against DataFusion’s native readers ([`examples/compare.rs`](crates/scandal-next-datafusion/examples/compare.rs)):
 
 ```bash
 cargo run -p scandal-next-datafusion --release --example epoch -- data/lineitem.parquet 6001215
-```
 
-To compare SQL queries across DataFusion’s native readers and Scandal, use [`crates/scandal-next-datafusion/examples/compare.rs`](crates/scandal-next-datafusion/examples/compare.rs):
-
-```bash
 cargo run -p scandal-next-datafusion --release --example compare -- \
     crates/scandal-next-datafusion/examples/queries/tpch.sql \
     lineitem=data/lineitem.parquet --partitions 8 --engines df,cursor
@@ -176,7 +191,7 @@ cargo run -p scandal-next-datafusion --release --example compare -- \
 
 ### Query files in DuckDB
 
-Open a DuckDB database and register Scandal’s extension functions via `scandal_duckdb::initialize`:
+Open a DuckDB database and register the extension functions via `scandal_duckdb::initialize`:
 
 ```rust
 use scandal_duckdb::Database;
@@ -193,13 +208,13 @@ fn main() -> vortex_error::VortexResult<()> {
 }
 ```
 
-SQL examples across the default DuckDB functions:
+SQL examples across the shipped DuckDB functions:
 
 ```sql
 SELECT COUNT(*) FROM next_parquet('data/*.parquet', hive_partitioning := true);
 SELECT * FROM next_vortex('data/hits.vortex', filename := true) LIMIT 10;
-SELECT * FROM next_lance('data/lance_dataset', version := 4);
 SELECT * FROM next_iceberg('data/iceberg_table', ref := 'main');
+SELECT * FROM next_lance('data/lance_dataset', version := 4);
 SELECT * FROM next_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;
 SELECT * FROM next_arrow('data/events.arrow') LIMIT 10;
 SELECT * FROM next_lance_file('data/fragment.lance') LIMIT 10;
@@ -242,35 +257,27 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg loom" cargo test -p scand
 cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
 ```
 
-## How to add a format or a host
+## Plug in a format or a host
 
-### Adding a format
+- **Add a format:** [`docs/next/FORMATS.md`](docs/next/FORMATS.md) walks through the smallest complete reader in the workspace ([`scandal-next-tablet`](crates/scandal-next-tablet), 542 lines), separates required hooks from optional optimizations (zone maps, membership filters, dictionaries, refinements, caching), explains how to audit a reader with `scandal_next::audit`, and shows how to register a reader in DataFusion, DuckDB, Iceberg, and Lance tables.
+- **Add a host:** [`docs/next/HOSTS.md`](docs/next/HOSTS.md) walks through a minimal pull-read host loop, bind-time loading with `seam::Load`, shared `Memory` and `values::Store`, `Gather` random-access lookups, and pushing down host operators without pricing them in the adapter.
 
-See [`docs/next/FORMATS.md`](docs/next/FORMATS.md) for the complete format author guide. It walks through the smallest working reader in the workspace ([`crates/scandal-next-tablet`](crates/scandal-next-tablet)), lists what is required versus optional and what each optional piece buys, explains how to test a reader with `scandal_next::audit` and scan tests, shows how to register a reader in DataFusion, DuckDB, Iceberg, and Lance tables, and gives the non-test line counts of every existing reader.
+## A note on AI
 
-### Adding a host
+I have long dreamt of this system. Vortex is an effort to build towards this system. But without AI a system that spans so many technical subjects, assembles them in interesting ways, and integrates with numerous query engines and file formats was simply going to take a very long time.
 
-A host bridges Scandal’s sans-I/O state machine to its own execution model and storage layer:
+Working in a system like Vortex means making and merging incremental progress when I wasn’t even entirely sure of the end direction. The advances in AI this year have made it feasible to explore the space and build greenfield experiments at frankly absurd speed, allowing me to explore all sorts of competing architectural ideas that would previously have either taken me months, or I would have to opt for a direction without sufficient experimentation of the consequences.
 
-1. **Load footers** with `scandal_next::seam::Load` using the same pull-read loop (`Load::step`, `Load::next_read`) and an optional shared `Memory` bank and `values::Store`.
-2. **Bind a query** into `scandal_next::scan::Query` (`rows`, `filter`, `emit`, `ordered`, `wanted`) and `Config` (`session`, `workers`, `batch_rows`, `reads`, `objects`, `store`, `clock`, `bank`/`memory`, `link`, and wake callbacks `notify`, `ring`, `reader`).
-3. **Open and drive the scan** with `Scan::open(plan, query, config)`:
-   - Create up to `Config.workers` handles via `scan.worker()`.
-   - Latch notifications, call `worker.step(now)`, and handle `Progress::{Output, Continue, Idle, Done}`.
-   - Whenever storage capacity is free (and after steps/landings), pull reads via `scan.next_read(now)` (optionally coordinated with `ReaderQueue`) and call `read.complete_timed(sent, now, result)` when bytes arrive.
-4. **Push down host operators** via host optimizer rules that recognize shapes (aggregates, Top-N, unnest, dynamic filters, position joins) and hand them to Scandal without pricing them in the adapter.
+So yes, the repo is AI authored. But without AI I don’t think it would be able to exist. I will try to keep the book as close to my ideas as possible, and ask you please to excuse the sloppy code while I continue to experiment and iterate toward the system I believe scandal can be.
 
-Reference host implementations:
-
-- **Tokio / DataFusion:** [`crates/scandal-next-datafusion/src/host.rs`](crates/scandal-next-datafusion/src/host.rs) (partitions share one `Scan`; local reads run on blocking workers with handle reuse; remote reads use `object_store`).
-- **DuckDB worker pool + async pool:** [`crates/scandal-duckdb/adapter/src/table_scan/next.rs`](crates/scandal-duckdb/adapter/src/table_scan/next.rs) (local reads inline on pipeline workers; remote reads on DuckDB `AsyncPool`).
+* Nicholas Gates
 
 ## Workspace layout
 
 | Layer | Crate | Role |
 | --- | --- | --- |
 | **Core** | [`scandal-next-core`](crates/scandal-next-core) | `no_std` + `alloc` scheduling primitives (`Cursor`, `Partition`, `Slot`, `Memory`, `Link`, `Ask`) |
-| **Core** | [`scandal-next`](crates/scandal-next) | Sans-I/O scan engine (`Plan`, `Format`/`Formats`, evidence lattice, cost model, pull-read `Driver`, `Scan`, `Gather`, `seam::Load`, `values::Store`, `audit`) |
+| **Core** | [`scandal-next`](crates/scandal-next) | Sans-I/O scan engine (`Plan`, `Format`/`Formats`, evidence lattice, cost model, pull-read `Scan`, `Gather`, `seam::Load`, `values::Store`, `audit`) |
 | **Core** | [`scandal-next-list`](crates/scandal-next-list) | Pure list/list-view offset mapping, element-predicate facts, and `UNNEST` policy kernel |
 | **Core** | [`scandal-next-formats`](crates/scandal-next-formats) | Default `Formats` list and SQL function naming shared by DataFusion and DuckDB |
 | **Formats** | [`scandal-next-parquet`](crates/scandal-next-parquet) | Parquet file lowerer |
@@ -287,9 +294,10 @@ Reference host implementations:
 
 ## Documentation
 
-- [`docs/next/FORMATS.md`](docs/next/FORMATS.md) — Format author guide: walkthrough, required vs. optional hooks, testing, host registration, table binding, combining sources, and reader sizes.
-- [`docs/next/DESIGN.md`](docs/next/DESIGN.md) — Engine architecture: plans, scheduling, evidence, pull-reads, memory, positions, and host bindings.
-- [`docs/next/MAP.md`](docs/next/MAP.md) — Codebase map of every core concept, its module, and approximate line count.
+- [`docs/next/DESIGN.md`](docs/next/DESIGN.md) — Architecture: declarative plans, evidence lattice, time-based cost model, scheduling, pull-reads, memory, positions, and host bindings.
+- [`docs/next/FORMATS.md`](docs/next/FORMATS.md) — Format author guide: walkthrough, required vs. optional hooks, testing, host and table registration, combining sources, and reader sizes.
+- [`docs/next/HOSTS.md`](docs/next/HOSTS.md) — Host integration guide: minimal pull-read loop, bind-time loading, `Gather`, pushdowns, and DataFusion / DuckDB reference.
+- [`docs/next/MAP.md`](docs/next/MAP.md) — Codebase map: every core concept, its module, and approximate line count.
 - [`docs/next/owner.md`](docs/next/owner.md) — Design requirements that changes are checked against.
 
 ## License

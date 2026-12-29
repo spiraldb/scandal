@@ -1,0 +1,156 @@
+# Host integration guide
+
+A host bridges ScanDAL’s sans-I/O scan engine to a query engine, async runtime, or thread pool.
+
+ScanDAL owns every scan decision — predicate ordering, pruning, refinement, read-ahead, range coalescing, concurrency sizing, and decode scheduling — the same way across every host and format. A host owns resources and query semantics:
+
+- **Execution:** worker threads or async tasks that call `Worker::step(now)`.
+- **Storage:** performing the byte-range reads returned by `Scan::next_read(now)` (and `Load::next_read` / `Gather::next_read`) and returning bytes or errors.
+- **Time and memory:** a monotonic nanosecond clock (`fn() -> u64`) and an optional shared `Memory` bank + `values::Store`.
+- **Expressions and pushdowns:** lowering host filters, projections, aggregates, Top-N, `LIMIT`, `UNNEST`, dynamic join filters, and position joins into ScanDAL without pricing them in the adapter.
+
+## Minimal pull-read host
+
+The smallest possible host runs on one thread against an in-memory byte slice. It binds a query into `scandal_next::scan::Query`, opens a `Scan`, steps one `Worker`, and services `Scan::next_read` whenever the worker goes `Idle`:
+
+```rust
+use std::sync::Arc;
+
+use scandal::plan::FieldOrdinal;
+use scandal_next::fields::Path;
+use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next_tablet::{plan, schema};
+use vortex_array::ArrayRef;
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+use vortex_expr::{col, gt, lit};
+
+pub fn scan_in_memory(bytes: &[u8]) -> VortexResult<Vec<ArrayRef>> {
+    let schema = schema();
+    let query = Query {
+        rows: None,
+        ordered: true,
+        wanted: Wanted::All,
+        filter: Some(gt(col("id"), lit(100i64)).bind(&schema)?),
+        emit: Path::project(&schema, vec![FieldOrdinal(0).into(), FieldOrdinal(2).into()])?,
+    };
+
+    let session = scandal::session::new_scan_session();
+    let mut config = Config::new(session);
+    config.link = LinkEstimate::LOCAL_DISK;
+
+    let scan = Scan::open(Arc::new(plan(0, bytes.len() as u64)?), query, config)?;
+    let mut worker = scan.worker();
+    let mut batches = Vec::new();
+
+    loop {
+        match worker.step(|| 0)? {
+            Progress::Output(batch) => batches.push(batch.array),
+            Progress::Continue => {}
+            Progress::Idle => {
+                while let Some(read) = scan.next_read(0) {
+                    let s = read.span();
+                    let start = usize::try_from(s.offset)?;
+                    let end = start + usize::try_from(s.len)?;
+                    read.complete(0, Ok(ByteBuffer::copy_from(&bytes[start..end])));
+                }
+            }
+            Progress::Done => break,
+        }
+    }
+    Ok(batches)
+}
+```
+
+A production multi-worker host keeps the same state transitions and adds four things: concurrent workers, asynchronous or pooled reads, wake notifications, and shared memory/metadata caches.
+
+## Driving a concurrent scan
+
+```mermaid
+sequenceDiagram
+    participant W as Worker seat
+    participant S as Scan
+    participant R as Reader task / pool
+    W->>S: Latch wake, call worker.step(now)
+    alt Output / Continue
+        S-->>W: Output(Batch) or Continue
+    else Idle
+        S-->>W: Idle (wait on latched wake)
+    end
+    R->>S: Latch reader wake, call scan.next_read(now)
+    alt Read ready
+        S-->>R: Some(Read)
+        Note over R: Perform byte-range I/O
+        R->>S: read.complete_timed(sent, now, result)
+        S-->>W: notify / ring(seat)
+    else No read wanted yet
+        S-->>R: None (wait until reader wake fires)
+    end
+```
+
+1. **Bind-time loading (`seam::Load`):** Before `Scan::open`, open file footers or table manifests using `scandal_next::seam::Load` (or the synchronous helper `seam::load`). `Load` exposes the same `Read` token and charges physical bytes against the host’s shared `Memory` bank (`Load::with_bank`).
+2. **Configure `Scan` (`Config`):**
+   - `workers`: maximum number of live `Worker` handles (`scan.worker()`). Each handle occupies one seat.
+   - `batch_rows`: target output batch size.
+   - `reads`: upper bound on concurrent reads the host can support; ScanDAL chooses how many to keep in flight via `Scan::more_reads()` based on live `Link` measurements and queued work.
+   - `objects`: `Sources` mapping local object numbers to names and revisions (`Object { name, revision }`).
+   - `clock`: monotonic nanosecond clock (`fn() -> u64`) used to time reads and CPU turns.
+   - `link`: initial `LinkEstimate` (`LOCAL_DISK` or `OBJECT_STORE`), replaced once completions arrive.
+   - `bank` / `memory`: shared `Arc<Memory>` for a host memory pool, or a private byte limit.
+   - `store`: optional shared `Arc<values::Store>` for cross-scan metadata caching.
+   - `notify`, `ring`, `reader`: non-reentrant wake callbacks. Never call back into `Scan` from inside a wake callback.
+3. **Step workers with latched wakes:** Latch the worker’s wake handle *before* calling `worker.step(now)`. Handle `Progress::Output(batch)`, `Progress::Continue`, `Progress::Idle` (park until the latched wake fires), and `Progress::Done`.
+4. **Pull reads as late as possible:** Call `Scan::next_read(now)` only when a reader slot is actually ready to start I/O. Use `ReaderQueue::fill` and `Scan::more_reads()` to bound how many reader tasks are spawned. Only a `None` return from `next_read` arms the `reader` wake; recheck after steps and read completions.
+5. **Complete or drop `Read` tokens:** Call `read.complete_timed(sent, now, result)` (or `read.complete(now, result)`) once per token so `Link` observes both latency and transfer bandwidth. Dropping an uncompleted `Read` returns still-needed spans to the queue and releases its memory charge.
+6. **Cancellation and panics:** Dropping `Scan` cancels unfinished work; late `Read` completions are safe and accounted as abandoned bytes. If a host callback unwinds while inside the scan, ScanDAL closes the live scan before resuming unwinding.
+
+## Memory, caching, and random access
+
+- **Shared soft memory (`Memory`):** Key one `Arc<Memory>` per host pool (`Memory::shared(pool_id, limit)`). Each active scan client can overdraw for its earliest unfinished delivery and its dependencies so concurrent scans do not deadlock. Decoded arrays keep their charge through handoff; host buffers that outlive handoff are outside ScanDAL’s accounting, so limits are soft.
+- **Cross-scan metadata store (`values::Store`):** Share one `Store` across scans to reuse parsed footers, page indexes, dictionaries, and delete pages across executions on the same `(name, revision)`. Shards rank entries by remake time saved per byte with frequency and aging.
+- **Random-access lookups (`Gather`):** For late materialization by physical position, index lookups, or shuffled training epochs, open `scandal_next::gather::Gather` (feature `gather`) on the same `Plan`, `Memory` bank, and `Store`. Callers announce batches of physical row positions in order; `Gather` uses the same pull-read loop, shares block decodes across overlapping batches, preserves repeats, and reports missing input ordinals (gaps or deleted positions).
+
+## Pushing down host operators
+
+A host adapter should not price pushdowns or choose scan strategies. Where a query engine’s optimizer does not push an operator into a table scan by default, add a host optimizer rule that recognizes the shape and hands it to ScanDAL whole:
+
+- **Filters (`Query::filter`) and dynamic advice (`Wanted::Candidates`):** Exact filters belong to ScanDAL alone; fallible subexpressions are evaluated behind guards. Monotone runtime bounds (such as hash-join build min/max or `IN` sets) attach as `Advice` so the host keeps responsibility for final rejection.
+- **Projections, aggregates, and `UNNEST` (`Query::emit`):** Hand computed projections, scalar/grouped/`DISTINCT` aggregates, and `UNNEST` directly to `Emit` so ScanDAL can fold exact zone statistics, skip unused columns, and prune list elements before decoding.
+- **Limits and Top-N (`Wanted::First`, `Wanted::TopN`):** Pass `ORDER BY … LIMIT K` as `Wanted::TopN` so ScanDAL visits promising zones first and tightens the cutoff dynamically.
+- **Physical positions and `Gather`:** Expose physical row addresses only when requested, and rewrite bare inner equality joins on that column into `Gather` / `Take`.
+
+## Shipped hosts
+
+### Apache DataFusion (56) — `crates/scandal-next-datafusion`
+
+Reference implementation: [`crates/scandal-next-datafusion/src/host.rs`](../../crates/scandal-next-datafusion/src/host.rs).
+
+- **Architecture:** Execution partitions share one `Scan`. Local reads run on Tokio blocking workers that pull again on completion and keep one checked handle per file (re-checking file revision before releasing bytes). Remote reads run as `object_store` futures with `If-Match`/version checks. Scans share a `Memory` bank keyed by the DataFusion task memory pool.
+- **Entry points:**
+  - `register_rules(builder)` installs physical and logical rules (`PositionJoin`, `ScandalUnnestRule`, `RestoreFetch`, `PushTopN`, `AggregatePushdownRule`, `ScalarInputs`, `DeferProbe`, `PreaggregateJoinCounts`).
+  - `register_table_functions(&ctx)` / `register_table_functions_with(&ctx, formats)` installs `next_parquet(path)`, `next_vortex(path)`, `next_arrow(path)`, `next_lance_file(path)`, `next_duckdb(path, table)`, `next_iceberg(path [, snapshot_id | ref | 'timestamp', epoch_ms])`, `next_lance(path [, version])`, plus `next_<format>(path)` for custom readers.
+  - `NextTable` provides `open`, `open_with_store`, `open_in`, `open_in_with_formats`, `open_in_with_store`, `open_partitioned`, `iceberg`, `iceberg_with_formats`, `lance`, `lance_with_formats`, `with_position`, and `take`.
+- **Pushdowns & features:** Exact and fallible-guarded filters; dynamic join filters with deferred probe fan-in; column and computed projections; scalar and grouped aggregates (`COUNT(DISTINCT)`, left-join right-side count preaggregation); Top-N (including expression keys); single-partition `LIMIT`; `UNNEST`; directories, globs, and `object_store` URLs; union-by-name listings; cross-scan `Store`; cardinality and column stats; physical-position `Take` (`Gather`) and `PositionJoin`; stream cancellation.
+- **Current limits:**
+  - No `FileFormatFactory` / `CREATE EXTERNAL TABLE`.
+  - Convenience methods `open`, `open_with_store`, `open_in_with_store`, and `open_partitioned` use `defaults()` directly (use `*_with_formats` for custom readers).
+  - No nested struct subfield projection pushdown.
+  - Uses ScanDAL’s soft `Memory` bank rather than DataFusion’s `MemoryReservation`.
+  - SQL table functions require a multi-thread Tokio runtime and do not expose Hive/`filename`/`allow_empty` options (`open_partitioned` is Rust-only).
+
+### DuckDB (v2.0) — `crates/scandal-duckdb`
+
+Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/next.rs`](../../crates/scandal-duckdb/adapter/src/table_scan/next.rs).
+
+- **Architecture:** Each DuckDB pipeline task owns a `Worker` seat across callbacks, including blocked returns resumed through DuckDB’s interrupt state. Local reads run inline on pipeline workers through DuckDB’s `FileSystem`; remote reads run on DuckDB’s `AsyncPool` (falling back to pipeline workers if no async threads are available). Scans share a `Memory` bank keyed by DuckDB’s buffer manager and its memory limit.
+- **Entry points:**
+  - `scandal_duckdb::initialize(&db)` / `DatabaseRef::register_next_formats(session)` / `register_next_formats_with(session, formats)` installs `next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_iceberg`, `next_lance` (plus `next_<format>` for added readers), along with `next_revision_*` and `next_take_*` for every registered `next_*` function except `next_lance`.
+- **Pushdowns & features:** Static, complex, and struct-extract filters; dynamic join prefix-range filters; computed projections and nested struct subfield projection; scalar, grouped, and `DISTINCT` aggregates plus metadata-only fast path; Top-N (column keys); `LIMIT`; `UNNEST`; late materialization (`file_row_number` / `position`) and `next_take_*` (`Gather`); `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, and shared `Store` on all registered single-table file functions; `EXPLAIN ANALYZE` counters; query interrupts.
+- **Current limits:**
+  - No progress bar (`progress()` returns `-1.0`).
+  - `next_lance` has no `next_take`/`next_revision`, list-of-paths, or `position`/`revision` options.
+  - `next_duckdb` and `next_iceberg` have no `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, or shared `Store`.
+  - `next_take_*` runs synchronously.
+  - No Bloom table filter pushdown.
+  - Top-N skips computed sort keys and dynamic-filter queries.
+  - SQL and separately loaded extensions cannot register Rust `Format` callbacks at runtime.

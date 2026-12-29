@@ -1,6 +1,23 @@
 # Format author guide
 
-A format reader describes a file as a typed `Plan` tree and provides pure, synchronous callbacks for parsing metadata and decoding selected rows. Scandal owns I/O scheduling, read coalescing, predicate ordering, evidence pricing, concurrency, and memory budgets. A reader never opens files, spawns threads, reads clocks, or schedules reads.
+A format reader describes a file as a typed `Plan` tree and provides pure, synchronous callbacks for parsing metadata and decoding selected rows. ScanDAL owns I/O scheduling, read coalescing, predicate ordering, evidence pricing, concurrency, and memory budgets. A reader never opens files, spawns threads, reads clocks, or schedules reads.
+
+## Start here: how a file maps to a `Plan`
+
+A minimal reader needs only three pieces: a `Format` value, a `Cell` that parses the footer into row groups, and a `ColumnPlan::array` per column. Everything else — custom `Codec` cuts, page-index refinements, separate validity, first-class dictionaries, zone maps, membership filters, and cross-scan caching — layers onto the same tree without changing the host or scheduler.
+
+```mermaid
+flowchart TD
+    Root["Plan::unopened (footer Cell)"] --> Concat["Plan::concat / Plan::groups"]
+    Concat --> Group["Plan::group (Struct row group)"]
+    Group -.->|"optional"| Del["Plan::deletes (Bool mask)"]
+    Group --> C1["ColumnPlan::leaf (Codec + Cuts)"]
+    Group --> C2["ColumnPlan::nullable (values + validity)"]
+    Group --> C3["ColumnPlan::dict (codes + entries)"]
+    Group --> C4["ColumnPlan::list (offsets + elements)"]
+    Group --> C5["ColumnPlan::packed + with_refine (page index)"]
+    Group -.->|"attached on any node"| Ev["Evidence (Zones, Membership, Sorted, Index)"]
+```
 
 This guide walks through the smallest complete reader in the workspace, [`crates/scandal-next-tablet`](../../crates/scandal-next-tablet), then lists what is required versus optional, how to test a reader, how to register it in hosts and table formats, and how much code each existing reader took.
 
@@ -178,7 +195,7 @@ impl Membership for Vocabulary {
 
 Returning `true` from `excludes` proves no matching value exists in that domain; returning `false` proves nothing. Never return `true` if a matching value could be present.
 
-For optional page-index refinement, see [`crates/scandal-next-toy/src/lib.rs`](../../crates/scandal-next-toy/src/lib.rs), which pairs a coarse `ColumnPlan::packed` stream with `.with_refine(...)` and `.holding(&index)` so Scandal fetches the page index only when the cost model predicts refining beats reading the coarse chunk.
+For optional page-index refinement, see [`crates/scandal-next-toy/src/lib.rs`](../../crates/scandal-next-toy/src/lib.rs), which pairs a coarse `ColumnPlan::packed` stream with `.with_refine(...)` and `.holding(&index)` so ScanDAL fetches the page index only when the cost model predicts refining beats reading the coarse chunk.
 
 ## Required vs. optional: what each piece buys
 
@@ -205,7 +222,7 @@ Every reader must provide:
 | Dense row promise | `Format::dense()`, `Plan::groups` | Lets tables and `COUNT(*)` answer from metadata without opening data pages or files. |
 | Buffer alignment | `Format::aligned(alignment)` | Requests aligned read buffers from hosts to avoid copies when zero-copy decoding requires alignment. |
 | Custom `Codec` + cuts | `Codec`, `Cuts::Anywhere`, `Codec::block_end` | Opens/decompresses a leaf once across batches, fuses adjacent leaves into one `Run`, lets workers split leaves without decoding whole pages, and lets `Gather` decode only touched blocks. |
-| Coarse/fine refinement | `ColumnPlan::packed`, `Plan::with_refine` | Exposes a coarse chunk and an optional finer page grid; Scandal fetches the index only when its price beats reading the coarse chunk (for example skipping the index on high-latency links when the whole chunk is cheap). |
+| Coarse/fine refinement | `ColumnPlan::packed`, `Plan::with_refine` | Exposes a coarse chunk and an optional finer page grid; ScanDAL fetches the index only when its price beats reading the coarse chunk (for example skipping the index on high-latency links when the whole chunk is cheap). |
 | First-class dictionaries | `ColumnPlan::dict`, `ColumnPlan::read_entries` | Evaluates predicates on the entry table first, pushes filters into codes, and skips reading codes or values when entries rule out all rows. |
 | Separate validity | `ColumnPlan::nullable` | Evaluates `IS NULL` / `IS NOT NULL` and null-only checks without reading value pages. |
 | Separate list offsets/elements | `ColumnPlan::list` | Answers list-length checks without reading elements, pushes element predicates down, and reads only needed element ranges for selective queries and `UNNEST`. |
@@ -297,7 +314,7 @@ files whose bounds differ.
 
 ## Combine sources
 
-Concatenate same-schema plans from different sources into one scan (for example an Iceberg snapshot, in-memory resident columns, and host-served byte buffers):
+Concatenate same-schema `Arc<Plan>` values from different sources into one scan (for example an Iceberg snapshot, in-memory resident columns, and host-served byte buffers):
 
 ```rust
 let plan = Plan::concat(dtype, vec![snapshot, resident, host_bytes])?;
@@ -324,4 +341,4 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,102 | Delegates protobuf/decompression to `lance-file`, `lance-encoding`, and `scandal-lance-file` (1,050 lines) |
 | [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 4,368 | Delegates page decompression, flat decoders, Bloom filters, and Arrow fallback to `parquet` and `scandal-parquet` (21,301 lines) |
 
-If your format already has a synchronous buffer decoder and metadata parser, expect roughly 500–1,300 lines of Scandal wiring for a flat or layout-tree format, and up to ~2,000–4,400 lines when exposing fine-grained page indexes, custom encodings, dictionaries, nested repetition/definition levels, and statistics.
+If your format already has a synchronous buffer decoder and metadata parser, expect roughly 500–1,300 lines of ScanDAL wiring for a flat or layout-tree format, and up to ~2,000–4,400 lines when exposing fine-grained page indexes, custom encodings, dictionaries, nested repetition/definition levels, and statistics.

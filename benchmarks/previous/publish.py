@@ -24,7 +24,7 @@ from measurements import (
 )
 from suites import SUITE_NAMES, jobs
 
-HERE = ROOT / "benchmarks"
+HERE = ROOT / "benchmarks/previous"
 INDEX = HERE / "published.json"
 ARCHIVE = HERE / "archive.json"
 RUNS = ROOT / "target/benchmarks"
