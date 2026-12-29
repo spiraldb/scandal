@@ -261,8 +261,8 @@ evaluates residuals on all required rows before applying that mask.
 
 The plugin slices oversized output batches after Arrow export and residual
 evaluation. This preserves the scan's page boundaries. Polars 2.2 has no row
-estimate slot on this source. An external reader can answer file heights but
-cannot publish a cardinality estimate for the filtered scan.
+estimate slot on the Python source. Its external readers can supply exact
+file heights for slicing and counting.
 
 For a height-only query Polars keeps the first field in the source schema. A
 private Null field occupies that position and is dropped from the public frame.
@@ -276,9 +276,17 @@ the first data column still reads its values.
 | `polars.io.plugins.register_io_source` | Public, unstable. Both local engines call the generator on ordinary collection. The wrapper exposes `io_source` to identify a binding; its private constructor `LazyFrame._scan_python_function` provides no parent plan. |
 | `pl.scan_external_reader` | Public, with unstable file readers. Both engines pass a projection, optional row index and signed pre-slice, filters, and pipeline count. The Top-N filter serializes as a display expression with one column and a `dynamic_pred` ID; Python cannot read the bound or evaluate the marker. |
 | `LazyFrameResolver.lazy()` | Public, unstable. Both engines resolve a schema, projection, limit, filters, filter-only columns, and version to another `LazyFrame` before execution. Empty projection requests height; no parent or runtime filters are exposed. |
+| `lazyframe_resolver.v1` and `file_reader.v1` | Private Python constructor, versioned C contracts. Both engines pull Arrow streams on blocking threads. Polars 2.2.0 sends no source-count hint and discards `row_estimate`. Join ordering runs before resolver expansion. |
 | `PythonDatasetProvider` | Internal Rust dataset expansion at planning time, shared by local plans. Takes schema, projection, limit, filter columns, PyArrow predicate, and version. No public Python registration. |
 | `LazyFrame.set_sorted` | Public assertion on both engines. ScanDAL sets it when the whole bound input proves a compatible leading order with known null placement or proof of no nulls. The IO plugin has no cardinality, statistics, or per-column order callback. |
 | `LazyFrame.collect(engine=...)` | Public engine selection, unstable engine API (also selectable via `pl.Config(engine_affinity=...)`). The private `post_opt_callback` receives an optimized `NodeTraverser`; its `set_udf` returns a `DataFrame` and runs on the in-memory executor even when streaming is requested. |
+
+Polars 2.2.0's optimized plan visitor exposes neither a resolver nor its
+FFI scan. This prevents the rules below from identifying the binding.
+A first visit can also hold the GIL while a resolver worker needs it to
+load the reader plugin. The v1 filter document omits arithmetic, struct
+fields, NaN tests, temporal functions and regex searches. A Python
+`LazyFrameResolver` receives the full expression through `FilterExpr.expr`.
 
 #### Join planning and synchronous pushdowns
 
