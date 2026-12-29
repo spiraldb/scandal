@@ -1,9 +1,9 @@
 //! From the header of a file to the row groups of one table.
 use std::sync::Arc;
 
-use scandal_duckdb_format::catalog::DirectoryCursor;
-use scandal_duckdb_format::deser::{MetaReadError, MetaResult};
-use scandal_duckdb_format::{
+use crate::catalog::DirectoryCursor;
+use crate::deser::{MetaReadError, MetaResult};
+use crate::{
     DuckDbCatalog, DuckDbFileHeader, DuckDbRowGroupMeta, DuckDbStats, DuckDbTableMeta,
     MetaBlockPointer, MetadataBlockStore,
 };
@@ -52,7 +52,6 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
             let mut stats = Vec::new();
             if meta.table_pointer.is_valid() {
                 let mut cursor = DirectoryCursor::default();
-                cursor.defer_deletes = true;
                 read(&store, &mut inputs, || {
                     cursor.read_table(
                         meta.table_pointer,

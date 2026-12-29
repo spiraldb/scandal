@@ -2,9 +2,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use scandal_duckdb_format::catalog::BlockRegistry;
-use scandal_duckdb_format::deser::{MetaReadError, MetaResult};
-use scandal_duckdb_format::{DuckDbFileHeader, MetadataBlockStore};
+use crate::catalog::BlockRegistry;
+use crate::deser::{MetaReadError, MetaResult};
+use crate::{DuckDbFileHeader, MetadataBlockStore};
 use scandal_next::plan::{Buffer, Cell, Plan, Span, Step};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;

@@ -23,11 +23,11 @@ use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use scandal::compile::apply_bound_rebound;
-use scandal::plan::FieldOrdinal;
-use scandal_duckdb_format::DuckDbChecksum;
+use scandal_next::compile::apply_bound_rebound;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Object, Plan, Shape, Span};
 use scandal_next::scan::{Config, Progress, Query, Scan, Stats, Wanted};
+use scandal_next_duckdb::DuckDbChecksum;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -400,7 +400,7 @@ fn oracle(file: Bytes, session: &VortexSession) -> Option<vortex_array::ArrayRef
 #[test]
 fn zstd_blocks_are_not_uncompressed_string_overflows() {
     let dir = tempfile::tempdir().unwrap();
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     // Seed 779 generated the ZSTD regression table before `"zstd"` was added to `force`.
     // First check that table, then check a multi-row-group, multi-segment table forced to ZSTD
     // with `PRAGMA force_compression = 'zstd'`, NULLs, empty strings, >1-block strings, deletes,
@@ -547,7 +547,7 @@ fn zstd_damaged_inputs_are_errors() {
         file.into()
     };
 
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let check_err = |corrupt: Bytes, needle: &str| {
         let err = scan(&mut Rng(0), &corrupt, None, &[0], &session)
             .map(|_| ())
@@ -611,7 +611,7 @@ fn matches_duckdb() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(or)
     };
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 60));
     let dir = tempfile::tempdir().unwrap();
     let (mut selected, mut skipped, mut twice, mut read) = (0, 0, 0, 0);
@@ -721,7 +721,7 @@ fn metadata_is_read_only_for_what_is_asked() {
     );
     duckdb(dir.path(), &sql);
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (plan, opening) = load(
         &scandal_next_duckdb::open(0, "t", &session),
         &file,
@@ -787,7 +787,7 @@ fn commits_outside_the_file_are_refused() {
                 )
             })
     };
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let rows = || {
         let file = Bytes::from(std::fs::read(&path).unwrap());
         scan(&mut Rng(0), &file, None, &[0], &session)
@@ -822,7 +822,7 @@ fn a_nested_column_is_an_error() {
         "ATTACH 'f.duckdb' AS f; CREATE TABLE f.t AS SELECT 1 AS a, [1, 2] AS b;",
     );
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let error = load(
         &scandal_next_duckdb::open(0, "t", &session),
         &file,
@@ -846,7 +846,7 @@ fn two_tables_of_one_file_are_apart() {
         ),
     );
     let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let dtype = load(
         &scandal_next_duckdb::open(0, names[0], &session),
         &file,
@@ -931,7 +931,7 @@ fn a_string_in_a_block_that_is_not_its_own_is_an_error() {
             .windows(12)
             .rposition(|word| word == marker)
             .unwrap();
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     // The number of the next block ends each block.
     for (block, at, to) in [
         (segment, marker, first(b'a').0),
@@ -988,7 +988,7 @@ fn a_long_string_in_a_segment_that_lists_none_is_an_error() {
         &file.into(),
         None,
         &[0],
-        &scandal::session::new_scan_session(),
+        &scandal_next::session::new_scan_session(),
     );
     let error = rows.map(|_| ()).unwrap_err().to_string();
     assert!(error.contains("lists no overflow blocks"), "{error}");
@@ -1014,13 +1014,13 @@ fn first_difference(a: &ArrayRef, b: &ArrayRef) -> Option<usize> {
 mod aggregate;
 #[path = "../../scandal-next/tests/support/image.rs"]
 mod image;
-use scandal::plan::{AggRequest, IntegerSum, SumWidth};
+use scandal_next::plan::{AggRequest, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 
 #[test]
 fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     for deleted in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let delete = if deleted {
@@ -1100,7 +1100,7 @@ mod shares;
 
 #[test]
 fn shares_match_source() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     for compression in ["uncompressed", "auto", "zstd"] {
         let dir = tempfile::tempdir().unwrap();
         let (pragma, pad) = if compression == "zstd" {

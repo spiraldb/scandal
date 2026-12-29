@@ -8,10 +8,10 @@
 use std::io::Read;
 use std::sync::Arc;
 
+use crate::codec::validity::{DecodedValidity, ValidityDecoder};
+use crate::{BlockPayloadMap, DuckDbCompression, DuckDbSegmentDesc};
 use rustc_hash::{FxHashMap, FxHashSet};
-use scandal::kernel::RowSet;
-use scandal_duckdb_format::codec::validity::{DecodedValidity, ValidityDecoder};
-use scandal_duckdb_format::{BlockPayloadMap, DuckDbCompression, DuckDbSegmentDesc};
+use scandal_next::kernel::RowSet;
 use scandal_next::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Cuts, Need, Opening, Run, Step};
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};

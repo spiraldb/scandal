@@ -11,7 +11,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::Span;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use vortex_buffer::ByteBuffer;
@@ -59,7 +59,7 @@ fn drive(scan: &Scan, file: &File) -> VortexResult<usize> {
 fn main() -> VortexResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let file = File::open(&args[0])?;
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let link = LinkEstimate {
         latency_ns: LATENCY_NS,
         bytes_per_s: 1 << 30,

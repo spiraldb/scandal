@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
+use crate::codec::string::OverflowStart;
 use rustc_hash::FxHashMap;
-use scandal_duckdb_format::codec::string::OverflowStart;
 use scandal_next::plan::{
     Bound, Cell, Codec, ColumnPlan as Plan, Need, Opening, Run as Pieces, Step,
 };

@@ -6,13 +6,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use vortex_error::VortexExpect;
 
-use scandal::kernel::RowSet;
-use scandal_duckdb_format::codec::string::StringDecoder;
-use scandal_duckdb_format::codec::validity::ValidityDecoder;
-use scandal_duckdb_format::{
+use crate::codec::string::StringDecoder;
+use crate::codec::validity::ValidityDecoder;
+use crate::{
     BlockPayloadMap, DuckDbColumnDecoder, DuckDbColumnDef, DuckDbColumnSegments, DuckDbCompression,
     DuckDbSegmentDesc, DuckDbType,
 };
+use scandal_next::kernel::RowSet;
 use scandal_next::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Opening, Run, Step};
 use smallvec::{SmallVec, smallvec};
 use vortex_array::dtype::{DType, Nullability, PType};

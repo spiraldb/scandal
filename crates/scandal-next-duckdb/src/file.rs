@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use scandal_duckdb_format::DuckDbSegmentDesc;
+use crate::DuckDbSegmentDesc;
 use scandal_next::plan::{Cell, Children, Evidence, Plan, Step};
 use vortex_error::{VortexResult, vortex_err};
 
@@ -66,8 +66,6 @@ fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Pla
         .ok_or_else(|| vortex_err!("DuckDB row group {ordinal} has no column {column}"))?;
     let segments = table.metadata(start, move |table, store| {
         let segments = table.meta.parse_column_segments(store, ordinal, column)?;
-        let segments =
-            segments.ok_or_else(|| vortex_err!("DuckDB column segments are cached elsewhere"))?;
         let weight =
             (segments.data.len() + segments.validity.len()) * size_of::<DuckDbSegmentDesc>();
         Ok((segments, weight))

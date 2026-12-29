@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use scandal_duckdb_format::{DuckDbColumnSegments, DuckDbStats};
+use crate::{DuckDbColumnSegments, DuckDbStats};
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
@@ -81,7 +81,7 @@ fn segment(data: &DuckDbStats, validity: &[DuckDbStats], rows: u64, dtype: &DTyp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scandal_duckdb_format::DuckDbStatValue;
+    use crate::types::DuckDbStatValue;
     use vortex_array::dtype::{DType, Nullability, PType};
 
     #[test]

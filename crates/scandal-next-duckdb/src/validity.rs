@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
-use scandal_duckdb_format::catalog::DuckDbColumnDef;
-use scandal_duckdb_format::codec::primitive::PrimitiveDecoder;
-use scandal_duckdb_format::codec::validity::{DecodedValidity, ValidityDecoder};
+use crate::catalog::DuckDbColumnDef;
+use crate::codec::primitive::PrimitiveDecoder;
+use crate::codec::validity::{DecodedValidity, ValidityDecoder};
 use scandal_next::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Run, Step};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, ExecutionCtx};

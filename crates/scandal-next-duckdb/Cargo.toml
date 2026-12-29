@@ -8,8 +8,9 @@ license.workspace = true
 
 [dependencies]
 rustc-hash = { workspace = true }
-scandal = { workspace = true }
-scandal-duckdb-format = { workspace = true }
+vortex-temporal.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
 scandal-next = { path = "../scandal-next" }
 smallvec = { workspace = true }
 vortex-array = { workspace = true }
@@ -25,7 +26,6 @@ arrow-array = { workspace = true }
 arrow-row = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
-bytes = { workspace = true }
 parquet = { workspace = true }
 tempfile = { workspace = true }
 vortex-arrow = { workspace = true }

@@ -1,0 +1,111 @@
+use super::{DuckDbStatValue, DuckDbStats};
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_err};
+
+fn make_float_seg(has_null: bool, has_no_null: bool, min: f64, max: f64) -> DuckDbStats {
+    DuckDbStats {
+        has_null,
+        has_no_null,
+        distinct_count: 0,
+        min_val: Some(DuckDbStatValue::F64(min)),
+        max_val: Some(DuckDbStatValue::F64(max)),
+        min_is_exact: true,
+        max_is_exact: true,
+        max_string_length: None,
+    }
+}
+
+#[test]
+fn duckdb_float_zone_stats_derives_zero_nan_count_and_suppresses_nan_bounds() -> VortexResult<()> {
+    let f64_dt = DType::Primitive(PType::F64, Nullability::Nullable);
+
+    // 1. Finite float segments -> `nan_count == Some(0)` and `is_exact_constant()` works!
+    let const_seg = make_float_seg(false, true, 12.5, 12.5);
+    let const_zs = DuckDbStats::merge_row_group_zone_stats(&[const_seg], &[], 1024, &f64_dt, false)
+        .ok_or_else(|| vortex_err!("constant float zone stats"))?;
+    assert_eq!(const_zs.nan_count, Some(0));
+    assert_eq!(const_zs.null_count, Some(0));
+    assert!(
+        const_zs.is_exact_constant(),
+        "non-NaN constant float RowGroup must satisfy is_exact_constant()"
+    );
+
+    // 2. Segment containing `NaN` in `max_val` (DuckDB orders `NaN > +Inf`) -> bounds
+    //    suppressed and `nan_count == None` so `NaN` rows are never dropped!
+    let nan_seg = make_float_seg(false, true, 1.0, f64::NAN);
+    let nan_zs = DuckDbStats::merge_row_group_zone_stats(&[nan_seg], &[], 1024, &f64_dt, false)
+        .ok_or_else(|| vortex_err!("NaN float zone stats"))?;
+    assert_eq!(nan_zs.min, None);
+    assert_eq!(nan_zs.max, None);
+    assert_eq!(nan_zs.nan_count, None);
+    assert!(!nan_zs.is_exact);
+
+    // 3. `+0.0` min widened to `-0.0` marks `is_exact = false` while keeping `nan_count = Some(0)`.
+    let zero_seg = make_float_seg(false, true, 0.0, 0.0);
+    let zero_zs = DuckDbStats::merge_row_group_zone_stats(&[zero_seg], &[], 1024, &f64_dt, false)
+        .ok_or_else(|| vortex_err!("zero float zone stats"))?;
+    assert_eq!(zero_zs.nan_count, Some(0));
+    assert!(!zero_zs.is_exact);
+    Ok(())
+}
+
+#[test]
+fn duckdb_uuid_zone_stats_preserve_rfc4122_ordering_across_sign_bit() -> VortexResult<()> {
+    let bin_dt = DType::Binary(Nullability::Nullable);
+    // Two RFC-4122 big-endian UUIDs spanning the sign-bit boundary (`0x7fff...` < `0x8000...`).
+    let lo_uuid: u128 = 0x7fff_ffff_ffff_ffff_0000_0000_0000_0001;
+    let hi_uuid: u128 = 0x8000_0000_0000_0000_0000_0000_0000_0002;
+    // DuckDB stores UUIDs as signed `hugeint_t` with bit 127 flipped.
+    let lo_raw = i128::from_ne_bytes((lo_uuid ^ (1u128 << 127)).to_ne_bytes());
+    let hi_raw = i128::from_ne_bytes((hi_uuid ^ (1u128 << 127)).to_ne_bytes());
+    assert!(lo_raw < hi_raw);
+
+    let seg = DuckDbStats {
+        has_null: false,
+        has_no_null: true,
+        distinct_count: 2,
+        min_val: Some(DuckDbStatValue::I128(lo_raw)),
+        max_val: Some(DuckDbStatValue::I128(hi_raw)),
+        min_is_exact: true,
+        max_is_exact: true,
+        max_string_length: None,
+    };
+    let zs = DuckDbStats::merge_row_group_zone_stats(&[seg], &[], 2, &bin_dt, false)
+        .ok_or_else(|| vortex_err!("uuid zone stats"))?;
+    assert_eq!(zs.null_count, Some(0));
+    assert_eq!(zs.nan_count, Some(0));
+    assert!(zs.is_exact);
+    assert_eq!(
+        zs.min
+            .as_ref()
+            .and_then(|s| s.as_binary().value())
+            .map(ByteBuffer::as_slice),
+        Some(lo_uuid.to_be_bytes().as_slice())
+    );
+    assert_eq!(
+        zs.max
+            .as_ref()
+            .and_then(|s| s.as_binary().value())
+            .map(ByteBuffer::as_slice),
+        Some(hi_uuid.to_be_bytes().as_slice())
+    );
+
+    // `UHugeInt` (`U128`) is decoded little-endian so bounds remain suppressed.
+    let u128_seg = DuckDbStats {
+        has_null: false,
+        has_no_null: true,
+        distinct_count: 1,
+        min_val: Some(DuckDbStatValue::U128(42)),
+        max_val: Some(DuckDbStatValue::U128(42)),
+        min_is_exact: true,
+        max_is_exact: true,
+        max_string_length: None,
+    };
+    let u128_zs = DuckDbStats::merge_row_group_zone_stats(&[u128_seg], &[], 1, &bin_dt, false)
+        .ok_or_else(|| vortex_err!("uhugeint zone stats"))?;
+    assert_eq!(u128_zs.min, None);
+    assert_eq!(u128_zs.max, None);
+    assert!(!u128_zs.is_exact);
+    Ok(())
+}
