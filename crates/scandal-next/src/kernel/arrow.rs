@@ -3,15 +3,17 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
 use arrow_schema::{DataType, Field};
+use smallvec::{SmallVec, smallvec};
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::decimal::DecimalArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{Chunked, Decimal, Dict, Primitive, Struct};
-use vortex_array::dtype::{DecimalType, PType};
+use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
+use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_ensure};
 
 /// Arrow hosts supply the physical schema, including the requested decimal widths.
@@ -40,9 +42,6 @@ impl ScanArrowExt for ArrayRef {
                 rows.struct_validity(),
                 Validity::AllValid | Validity::NonNullable
             )
-            || !fields
-                .iter()
-                .any(|f| matches!(f.data_type(), DataType::Decimal128(..)))
         {
             return self.execute_arrow_with_options(Some(target), options, ctx);
         }
@@ -52,7 +51,7 @@ impl ScanArrowExt for ArrayRef {
         );
         let mut columns = Vec::with_capacity(fields.len());
         for (array, field) in rows.iter_unmasked_fields().zip(fields) {
-            let column = match decimal(array, field) {
+            let column = match direct(array, field) {
                 Some(values) => values?,
                 None => array
                     .clone()
@@ -74,84 +73,111 @@ impl ScanArrowExt for ArrayRef {
     }
 }
 
-/// Gather and widen into a single final buffer, including a column that
-/// changes encoding between pages. Nulls and casts use the session exporter.
-fn decimal(array: &ArrayRef, field: &Field) -> Option<VortexResult<ArrowArray>> {
-    let DataType::Decimal128(precision, scale) = *field.data_type() else {
-        return None;
-    };
-    let dtype = array.dtype().as_decimal_opt()?;
-    if field.extension_type_name().is_some()
-        || (dtype.precision(), dtype.scale()) != (precision, scale)
-        || !matches!(
-            dtype.canonical_values_type(),
-            DecimalType::I8 | DecimalType::I16 | DecimalType::I32 | DecimalType::I64
-        )
-    {
+/// Join plain and dictionary pages at the output width. Check every page
+/// before allocating: a late null or cast needs the session exporter.
+fn direct(array: &ArrayRef, field: &Field) -> Option<VortexResult<ArrowArray>> {
+    if field.extension_type_name().is_some() {
         return None;
     }
-    let mut out = Vec::new();
-    append(array, array.len(), &mut out)?;
-    Some(
-        Decimal128Array::from(out)
-            .with_precision_and_scale(precision, scale)
-            .map(|values| Arc::new(values) as ArrowArray)
-            .map_err(Into::into),
-    )
+    match (array.dtype(), field.data_type()) {
+        (DType::Decimal(dtype, _), DataType::Decimal128(precision, scale))
+            if (dtype.precision(), dtype.scale()) == (*precision, *scale) =>
+        {
+            macro_rules! widen {
+                ($t:ty) => {
+                    collect(
+                        array,
+                        |a| Some(a.as_opt::<Decimal>()?.buffer::<$t>()),
+                        i128::from,
+                    )?
+                };
+            }
+            let out = match dtype.canonical_values_type() {
+                DecimalType::I8 => widen!(i8),
+                DecimalType::I16 => widen!(i16),
+                DecimalType::I32 => widen!(i32),
+                DecimalType::I64 => widen!(i64),
+                _ => return None,
+            };
+            Some(
+                Decimal128Array::from(out)
+                    .with_precision_and_scale(*precision, *scale)
+                    .map(|values| Arc::new(values) as ArrowArray)
+                    .map_err(Into::into),
+            )
+        }
+        (DType::Primitive(p, _), dt) if array.is::<Chunked>() => {
+            macro_rules! primitive {
+                ($t:ty, $array:ty) => {{
+                    let out = collect(
+                        array,
+                        |a| Some(a.as_opt::<Primitive>()?.to_buffer::<$t>()),
+                        std::convert::identity,
+                    )?;
+                    Some(Ok(Arc::new(<$array>::from(out))))
+                }};
+            }
+            match (p, dt) {
+                (PType::I64, DataType::Int64) => primitive!(i64, arrow_array::Int64Array),
+                (PType::I32, DataType::Int32) => primitive!(i32, arrow_array::Int32Array),
+                (PType::U64, DataType::UInt64) => primitive!(u64, arrow_array::UInt64Array),
+                (PType::U32, DataType::UInt32) => primitive!(u32, arrow_array::UInt32Array),
+                (PType::F64, DataType::Float64) => primitive!(f64, arrow_array::Float64Array),
+                (PType::F32, DataType::Float32) => primitive!(f32, arrow_array::Float32Array),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
-fn append(array: &ArrayRef, len: usize, out: &mut Vec<i128>) -> Option<()> {
-    if let Some(parts) = array.as_opt::<Chunked>() {
-        return parts
-            .iter_chunks()
-            .try_for_each(|part| append(part, len, out));
-    }
-    let dict = array.as_opt::<Dict>();
-    let (entries, codes) = if let Some(d) = &dict {
-        let codes = d.codes().as_opt::<Primitive>()?;
-        if codes.ptype() != PType::U32
-            || !matches!(
-                d.codes().validity().ok()?,
-                Validity::NonNullable | Validity::AllValid
-            )
-        {
-            return None;
-        }
-        (d.values(), Some(codes))
-    } else {
-        (array, None)
-    };
-    let values = entries.as_opt::<Decimal>()?;
-    if !matches!(
-        values.validity().ok()?,
-        Validity::NonNullable | Validity::AllValid
-    ) {
-        return None;
-    }
-    if out.is_empty() {
-        out.reserve_exact(len);
-    }
-    macro_rules! widen {
-        ($t:ty) => {{
-            let buffer = values.buffer::<$t>();
-            let slice = buffer.as_slice();
-            if let Some(codes) = codes {
-                for &index in codes.as_slice::<u32>() {
-                    out.push(i128::from(*slice.get(index as usize)?));
-                }
-            } else {
-                out.extend(slice.iter().copied().map(i128::from));
+fn collect<T: Copy, U>(
+    array: &ArrayRef,
+    buffer: impl Fn(&ArrayRef) -> Option<Buffer<T>>,
+    convert: impl Fn(T) -> U + Copy,
+) -> Option<Vec<U>> {
+    let page = |part: &ArrayRef| {
+        let (values, codes) = if let Some(d) = part.as_opt::<Dict>() {
+            let codes = d.codes().as_opt::<Primitive>()?;
+            if codes.ptype() != PType::U32 || !all_valid(d.codes()) {
+                return None;
             }
-        }};
+            if !all_valid(d.values()) {
+                return None;
+            }
+            (buffer(d.values())?, Some(codes.to_buffer::<u32>()))
+        } else {
+            if !all_valid(part) {
+                return None;
+            }
+            (buffer(part)?, None)
+        };
+        Some((values, codes))
+    };
+    let pages: SmallVec<[_; 1]> = if let Some(parts) = array.as_opt::<Chunked>() {
+        parts.iter_chunks().map(page).collect::<Option<_>>()?
+    } else {
+        smallvec![page(array)?]
+    };
+    let mut out = Vec::with_capacity(array.len());
+    for (entries, codes) in pages {
+        let values = entries.as_slice();
+        if let Some(codes) = codes {
+            for &index in codes.as_slice() {
+                out.push(convert(*values.get(index as usize)?));
+            }
+        } else {
+            out.extend(values.iter().copied().map(convert));
+        }
     }
-    match values.values_type() {
-        DecimalType::I8 => widen!(i8),
-        DecimalType::I16 => widen!(i16),
-        DecimalType::I32 => widen!(i32),
-        DecimalType::I64 => widen!(i64),
-        _ => return None,
-    }
-    Some(())
+    Some(out)
+}
+
+fn all_valid(array: &ArrayRef) -> bool {
+    matches!(
+        array.validity(),
+        Ok(Validity::NonNullable | Validity::AllValid)
+    )
 }
 
 #[cfg(test)]
@@ -182,13 +208,20 @@ mod tests {
                 ChunkedArray::try_new([dict, values.clone()], values.dtype().clone())?.into_array();
             let nulls =
                 DecimalArray::from_option_iter([Some(-1i64), None, Some(0)], ty).into_array();
-            let nullable = DictArray::try_new(
-                PrimitiveArray::from_iter([0u32, 1, 2, 1, 0, 2, 1]).into_array(),
-                nulls,
+            let prefix = DecimalArray::from_option_iter([Some(7i64); 4], ty).into_array();
+            let nullable =
+                ChunkedArray::try_new([prefix, nulls.clone()], nulls.dtype().clone())?.into_array();
+            let ints = PrimitiveArray::from_iter([-41_i64, 7, i64::MAX]).into_array();
+            let keys = DictArray::try_new(
+                PrimitiveArray::from_iter([1u32, 2, 2, 0]).into_array(),
+                ints.clone(),
             )?
             .into_array();
+            let mixed =
+                ChunkedArray::try_new([keys, ints.clone()], ints.dtype().clone())?.into_array();
             let rows =
-                Rows::from_fields(&[("mixed", chunks), ("nullable", nullable)])?.into_array();
+                Rows::from_fields(&[("mixed", chunks), ("nullable", nullable), ("ints", mixed)])?
+                    .into_array();
             let target = session.arrow().default_arrow_export_field(rows.dtype())?;
             let expected =
                 rows.clone()
