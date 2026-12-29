@@ -5,10 +5,13 @@ mod cuts;
 use std::sync::Arc;
 use vortex_error::VortexExpect;
 
-use scandal_next::plan::{Bound, Cell, Codec, Cuts, Opening, Run, Span, Step};
-use vortex_array::arrays::ChunkedArray;
+use scandal_next::plan::{
+    Bound, Cell, Children, Codec, ColumnPlan, Cuts, Opening, Plan, Run, Span, Step,
+};
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{ChunkedArray, StructArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::serde::SerializedArray;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
@@ -16,6 +19,7 @@ use vortex_error::VortexResult;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
+use vortex_session::VortexSession;
 
 use crate::column::child;
 use crate::file::File;
@@ -38,6 +42,65 @@ fn parse(
         &file.session,
     )?;
     Ok((array, parts))
+}
+
+/// Fields and validity share the serialized segment even when a predicate
+/// and its projection ask for them at different times.
+pub(crate) fn structure<const R: bool>(
+    file: &Arc<File>,
+    layout: &LayoutRef,
+) -> VortexResult<Plan<R>> {
+    let span = file.segment(layout.as_::<Flat>().segment_id())?;
+    let (file, block) = (Arc::clone(file), Arc::clone(layout));
+    let session = file.session.clone();
+    let data = Cell::read(span, move |bytes| {
+        let (array, _) = parse(&file, &block, bytes.clone())?;
+        Ok(Step::Ready(
+            array.execute::<StructArray>(&mut file.ctx())?,
+            bytes.len(),
+        ))
+    });
+    fields(layout.row_count(), layout.dtype().clone(), data, session)
+}
+
+fn fields<const R: bool>(
+    rows: u64,
+    dtype: DType,
+    data: Cell<StructArray>,
+    session: VortexSession,
+) -> VortexResult<Plan<R>> {
+    let validity = dtype.is_nullable().then(|| {
+        Arc::new(ColumnPlan::array(
+            rows,
+            DType::Bool(Nullability::NonNullable),
+            data.clone(),
+            |a| Ok(a.struct_validity().to_array(a.len())),
+        ))
+    });
+    let types = dtype.as_struct_fields().clone();
+    let parent = data.clone();
+    let children = Children::new(move |i| {
+        let ty = types
+            .field_by_index(i)
+            .vortex_expect("declared struct field");
+        let child = if ty.is_struct() {
+            let ctx = session.clone();
+            let nested = Cell::read(parent.clone(), move |a| {
+                let array = a
+                    .unmasked_field(i)
+                    .clone()
+                    .execute::<StructArray>(&mut ExecutionCtx::new(ctx.clone()))?;
+                Ok(Step::Ready(array, 0))
+            });
+            fields(rows, ty, nested, session.clone())?
+        } else {
+            ColumnPlan::array(rows, ty, parent.clone(), move |a| {
+                Ok(a.unmasked_field(i).clone())
+            })
+        };
+        Ok(Arc::new(child))
+    });
+    Ok(Plan::structure(rows, dtype, children, validity)?.holding(&data))
 }
 
 // Only flat statistics and their concatenation can become a zone

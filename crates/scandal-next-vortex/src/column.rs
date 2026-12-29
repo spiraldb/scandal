@@ -17,7 +17,7 @@ use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::zoned::{LegacyStats, Zoned};
 
 use crate::file::File;
-use crate::flat::Blocks;
+use crate::flat::{self, Blocks};
 use crate::stats;
 
 /// What holds for all layouts below a node.
@@ -166,6 +166,9 @@ impl Column {
         if layout.is::<Struct>() {
             return Self::structure(file, layout);
         }
+        if layout.is::<Flat>() && layout.dtype().is_struct() {
+            return flat::structure(file, layout);
+        }
         if layout.is::<Indexed>() || layout.is::<LegacyStats>() || layout.is::<Zoned>() {
             return Self::table(file, &child(layout, 0)?);
         }
@@ -207,7 +210,7 @@ impl Column {
 
     fn leaf(&self, codec: &Arc<Blocks>, part: usize, layout: &LayoutRef) -> VortexResult<Plan> {
         if self.dtype.is_struct() {
-            vortex_bail!("a struct in a vortex.flat layout is not supported");
+            return flat::structure(&self.file, layout);
         }
         let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
         Ok(Plan::leaf(
