@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use arrow_array::{Int64Array, StructArray};
+use arrow_array::{Int64Array, StructArray, UInt32Array};
 use arrow_schema::{DataType, Field};
 use arrow58::array::{ArrayRef, Int64Array as Input, RecordBatchIterator};
 use arrow58::record_batch::RecordBatch;
@@ -33,6 +33,8 @@ use scandal_next::format::{Cardinality, FileFormat, Formats, Lookup, TableFormat
 use scandal_next::lookup::Entry;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next::seam::Load;
+use scandal_next::values::Store;
 use scandal_next_lance_table::{Lance, Table};
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
@@ -115,17 +117,40 @@ fn manifest_lookup_and_shared_readers() -> Result<()> {
     let Lookup::Whole(path, cell, loaded) = listed(paths)? else {
         panic!("expected a manifest")
     };
-    let bytes = fs::read(path)?;
-    let mut reads = 0;
-    let manifest = scandal_next::seam::load(&cell(bytes.len() as u64)?, &session, |span| {
-        reads += 1;
-        assert_eq!(
-            (span.object, span.offset, span.len as usize),
-            (0, 0, bytes.len())
-        );
-        Ok(ByteBuffer::copy_from(&bytes))
-    })?;
-    assert_eq!(reads, 1);
+    let bytes = fs::read(&path)?;
+    let store = Store::new(usize::MAX);
+    let cell = cell(bytes.len() as u64, LinkEstimate::OBJECT_STORE)?;
+    let load = |name: &str, revision: &[u8], expected_reads| -> Result<_> {
+        let manifest = scandal_next::plan::Object {
+            name: name.as_bytes().to_vec(),
+            revision: revision.to_vec(),
+        };
+        let mut reads = 0;
+        let answer = Load::new(&cell, &session, &[manifest])
+            .with_store(
+                Some(Arc::clone(&store)),
+                LinkEstimate::OBJECT_STORE,
+                || 0,
+                Default::default(),
+            )
+            .run(
+                |span| {
+                    reads += 1;
+                    assert_eq!(
+                        (span.object, span.offset, span.len as usize),
+                        (0, 0, bytes.len())
+                    );
+                    Ok(ByteBuffer::copy_from(&bytes))
+                },
+                || unreachable!(),
+            )?;
+        assert_eq!(reads, expected_reads);
+        Ok(answer)
+    };
+    load(&path, b"first", 1)?;
+    let manifest = load(&path, b"first", 0)?;
+    load(&path, b"replacement", 1)?;
+    load("another-dataset", b"first", 1)?;
     let Lookup::Sizes(paths, sized) = loaded(manifest)? else {
         panic!("missing deletion length")
     };
@@ -397,6 +422,29 @@ fn check_count(
             "{path} read {reads} times"
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_deletion_batch_keeps_every_row() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut manifest = write(root, &[1, 2, 3, 4], 4, 2).await?;
+    let fragment = &mut Arc::make_mut(&mut manifest.fragments)[0];
+    let file = fragment.deletion_file.as_mut().unwrap();
+    file.file_type = DeletionFileType::Array;
+    file.num_deleted_rows = None;
+    let path = relative_deletion_file_path(fragment.id, file);
+    let offsets = Arc::new(UInt32Array::from(Vec::<u32>::new())) as arrow_array::ArrayRef;
+    let batch = arrow_array::RecordBatch::try_from_iter([("row_id", offsets)])?;
+    let mut writer =
+        arrow_ipc::writer::FileWriter::try_new(File::create(root.join(&path))?, &batch.schema())?;
+    writer.write(&batch)?;
+    writer.finish()?;
+
+    let result = scan(root, &manifest, &[manifest.schema.fields[0].id], None)?;
+    assert_eq!(result.columns[0], [Some(1), Some(2), Some(3), Some(4)]);
+    assert_eq!(result.reads[&path], 1);
     Ok(())
 }
 
