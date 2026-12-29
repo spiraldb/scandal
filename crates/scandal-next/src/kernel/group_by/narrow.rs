@@ -11,20 +11,18 @@ use vortex_buffer::Buffer;
 
 /// Every signed word fits a decimal of at least 19 digits. Write straight
 /// into canonical storage for runs, singletons and indexed groups.
-pub(super) fn wide_decimal(
-    values: impl Iterator<Item = i64>,
+pub(super) fn wide_decimal<T: Into<i64>>(
+    values: impl Iterator<Item = T>,
     dt: DecimalDType,
     validity: Validity,
 ) -> VortexResult<ArrayRef> {
     debug_assert!(dt.precision() >= 19);
+    let values = values.map(|v| i128::from(v.into()));
     let width = dt.canonical_values_type();
     let bytes = match width {
-        DecimalType::I128 => values
-            .map(i128::from)
-            .collect::<Buffer<_>>()
-            .into_byte_buffer(),
+        DecimalType::I128 => values.collect::<Buffer<_>>().into_byte_buffer(),
         DecimalType::I256 => values
-            .map(|v| i256::from_i128(i128::from(v)))
+            .map(i256::from_i128)
             .collect::<Buffer<_>>()
             .into_byte_buffer(),
         _ => vortex_bail!("expected wide decimal partial"),

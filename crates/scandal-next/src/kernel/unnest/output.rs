@@ -42,12 +42,11 @@ impl Expansion {
         map: &Resolved<'_, u64>,
         synthetic: bool,
         selected: Option<ArrayRef>,
-        dtype: &DType,
-        input: Option<&DType>,
         mut counts: Option<&mut Vec<u64>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let spec = &self.spec;
+        let input = self.input_dtype(counts.is_some());
         let mut total = 0u64;
         let mut ends = Vec::new();
         let mut parents = Vec::new();
@@ -95,7 +94,9 @@ impl Expansion {
             None
         } else {
             let mut array = match selected {
-                None => ConstantArray::new(Scalar::null(dtype.as_nullable()), len).into_array(),
+                None => {
+                    ConstantArray::new(Scalar::null(self.element.as_nullable()), len).into_array()
+                }
                 Some(array) if gather => {
                     let indices = if synthetic {
                         PrimitiveArray::from_option_iter(

@@ -53,11 +53,7 @@ pub(in crate::kernel::group_by) fn singleton_sum(
             };
             // Only signed inputs have a wide sum.
             match_each_signed_integer_ptype!(prim.ptype(), |T| {
-                narrow::wide_decimal(
-                    prim.as_slice::<T>().iter().copied().map(i64::from),
-                    *decimal,
-                    validity,
-                )
+                narrow::wide_decimal(prim.as_slice::<T>().iter().copied(), *decimal, validity)
             })
         }
         SumKind::Mean { .. } | SumKind::SumV2 { .. } => {

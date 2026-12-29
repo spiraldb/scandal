@@ -15,11 +15,14 @@ pub(crate) fn is_infallible_node(node: &BoundExpression) -> bool {
     if f.is::<Literal>() || f.signature().is_infallible() {
         return true;
     }
-    f.is::<Cast>()
-        && node.children().first().is_some_and(|child| {
-            (node.dtype().is_nullable() || !child.dtype().is_nullable())
-                && cast_is_infallible_for_values(child.dtype(), node.dtype())
-        })
+    f.is::<Cast>() && infallible_cast(node)
+}
+
+pub(crate) fn infallible_cast(node: &BoundExpression) -> bool {
+    node.children().first().is_some_and(|child| {
+        (node.dtype().is_nullable() || !child.dtype().is_nullable())
+            && cast_is_infallible_for_values(child.dtype(), node.dtype())
+    })
 }
 
 /// Hoisting an expression must not expose errors on previously guarded rows.

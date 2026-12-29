@@ -28,9 +28,7 @@ pub(crate) fn bitmap(expr: &BoundExpression, session: &VortexSession) -> Option<
     };
     // The opaque expression is remapped onto its compact input schema.
     // A cast or another calculation could change the bitmap's key domain.
-    let Some(column) = expr_any(column).downcast_ref::<PhysicalColumn>() else {
-        return None;
-    };
+    let column = expr_any(column).downcast_ref::<PhysicalColumn>()?;
     if column.index() != 0
         || column.name() != field.name()
         || !field.data_type().is_integer()

@@ -37,6 +37,7 @@ use vortex_functions::list_transform::ListTransform;
 /// parent fields needed to decide a post-filter are required before a limit.
 pub(crate) struct Expansion {
     pub spec: UnnestSpec,
+    pub element: DType,
     pub masks: UnnestMaskSplit,
     pub predicates: Arc<Conditions>,
     pub column: usize,
@@ -83,12 +84,21 @@ impl Expansion {
         Ok(Self {
             count,
             column: fields.take_list(list),
+            element: element.clone(),
             spec,
             masks,
             predicates: Arc::new(predicates),
             post_input,
             dynamic,
         })
+    }
+
+    fn input_dtype(&self, counting: bool) -> Option<&DType> {
+        if counting {
+            self.post_input.as_ref()
+        } else {
+            self.masks.virtual_input.as_ref()
+        }
     }
 
     pub fn project(
@@ -237,12 +247,7 @@ impl Expansion {
                     .0
                     .is_empty()
             };
-        let input = if counts.is_some() {
-            self.post_input.as_ref()
-        } else {
-            self.masks.virtual_input.as_ref()
-        };
-        let project = input.is_some() && self.masks.project_element;
+        let project = self.input_dtype(counts.is_some()).is_some() && self.masks.project_element;
         let (map, selected) = if map.rows().is_empty() || (!project && predicates.is_empty()) {
             (map, None)
         } else {
@@ -261,16 +266,7 @@ impl Expansion {
             };
             (map, selected)
         };
-        self.assemble(
-            decoded,
-            &map,
-            synthetic,
-            selected,
-            elements.dtype(),
-            input,
-            counts,
-            exec_ctx,
-        )
+        self.assemble(decoded, &map, synthetic, selected, counts, exec_ctx)
     }
 }
 

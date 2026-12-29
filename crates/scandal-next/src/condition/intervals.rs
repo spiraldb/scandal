@@ -6,7 +6,7 @@ use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -570,11 +570,7 @@ impl Conditions {
             return Self::is_pure_column_or_cast(node.child(0));
         }
         if node.is::<Cast>() && node.children().len() == 1 {
-            let from = node.child(0).dtype();
-            let to = node.dtype();
-            let null_safe = to.is_nullable() || !from.is_nullable();
-            return null_safe
-                && cast_is_infallible_for_values(from, to)
+            return crate::expr::infallible_cast(node)
                 && Self::is_pure_column_or_cast(node.child(0));
         }
         false

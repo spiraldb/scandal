@@ -35,11 +35,11 @@ impl BoundQuery {
 
         // A filter that can fail waits for the test, which sees only rows that all the others kept.
         // One that takes a null would no longer tell an empty list from one that it emptied.
-        let element = UnnestSpec::element(&self.columns[own].dtype)?;
         let wanted = &program.masks;
         let keep = match &spec.element_filter {
             Some(test) if !may_fail(test) && !program.dynamic => {
-                let null = ConstantArray::new(Scalar::null(element.as_nullable()), 1).into_array();
+                let null =
+                    ConstantArray::new(Scalar::null(program.element.as_nullable()), 1).into_array();
                 let taken = !spec.null_handling.is_drop()
                     && apply_bound_rebound(null, test)?
                         .execute::<BoolArray>(ctx)?
@@ -51,7 +51,7 @@ impl BoundQuery {
                         program.predicates.clone(),
                         wanted.elem_filter_masks.clone(),
                         &wanted.elem_total_masks,
-                        &element,
+                        &program.element,
                     )
                 })
             }
