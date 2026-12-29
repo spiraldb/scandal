@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use scandal::format::Options;
 use scandal::session::ScanSessionExt;
-use scandal_polars::{Batches, Host, Table};
+use scandal_polars::{Batches, Host, Prepared, Table};
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
@@ -109,13 +109,50 @@ impl Stream {
 }
 
 #[pyclass(frozen)]
-struct Binding(Table);
+struct Binding(Arc<Table>);
+
+#[pyclass]
+struct Pushdown(Option<Prepared>);
+
+#[pymethods]
+impl Pushdown {
+    fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        let plan = self
+            .0
+            .as_ref()
+            .ok_or_else(|| error("scan already started"))?;
+        let schema = FFI_ArrowSchema::try_from(&plan.schema).map_err(error)?;
+        PyCapsule::new_with_value(py, schema, c"arrow_schema")
+    }
+
+    #[pyo3(signature = (advice=None))]
+    fn start(&mut self, py: Python<'_>, advice: Option<Vec<Option<String>>>) -> PyResult<Stream> {
+        let mut plan = self.0.take().ok_or_else(|| error("scan already started"))?;
+        py.detach(move || {
+            if let Some(terms) = advice {
+                plan.advise(&terms);
+            }
+            plan.start()
+        })
+        .map(Stream)
+        .map_err(error)
+    }
+}
 
 #[pymethods]
 impl Binding {
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         let schema = FFI_ArrowSchema::try_from(&self.0.schema).map_err(error)?;
         PyCapsule::new_with_value(py, schema, c"arrow_schema")
+    }
+
+    #[getter]
+    fn sorted(&self) -> Option<(String, bool, bool)> {
+        self.0.sorted()
+    }
+
+    fn prepare(&self, request: &str) -> Option<Pushdown> {
+        self.0.prepare(request).map(|plan| Pushdown(Some(plan)))
     }
 
     fn scan(
@@ -143,7 +180,10 @@ fn bind(
     let buffers = allocator::polars(py)?;
     py.detach(move || {
         let host = host(workers, buffers)?;
-        host.open(&name, paths, options).map(Binding).map_err(error)
+        host.open(&name, paths, options)
+            .map(Arc::new)
+            .map(Binding)
+            .map_err(error)
     })
 }
 

@@ -24,6 +24,9 @@ use parquet::arrow::ArrowWriter;
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
 use tempfile::tempdir;
+use vortex::array::memory::MemorySessionExt;
+use vortex::buffer::BufferMut;
+use vortex::session::VortexSession;
 use vortex_error::{VortexResult, vortex_err};
 
 #[path = "table_scan_multi_file/estimates.rs"]
@@ -1855,5 +1858,204 @@ fn grouped_topn_dynamic_filter_does_not_misindex_physical_columns() -> VortexRes
     let actual = rows(&conn, &sql.replace("{t}", &src))?;
     assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
 
+    Ok(())
+}
+
+#[test]
+fn sparse_join_filters_on_logical_keys() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=2")?;
+    for (name, key) in [
+        ("strings", "md5(i::VARCHAR)"),
+        ("date", "DATE '2000-01-01' + (i * 1000)::INT"),
+        ("decimal", "(i * 10000)::DECIMAL(18,2)"),
+    ] {
+        let path = dir.path().join(format!("{name}.parquet"));
+        let path = path.display();
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE native AS SELECT i AS payload,
+             CASE WHEN i % 127 <> 0 THEN {key} END AS k FROM range(500000) t(i)"
+        ))?;
+        conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+        conn.query("CREATE OR REPLACE TABLE build AS SELECT k FROM native WHERE payload % 37 = 0")?;
+        let source = format!("scandal_parquet('{path}')");
+        let sql = "SELECT count(*), sum(payload) FROM {t} p JOIN build USING(k)";
+        assert_same(&conn, &source, sql)?;
+        let marker = "BF";
+        let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), marker)?;
+        assert!(scanned < 250000, "{name} emitted {scanned} probe rows");
+    }
+    Ok(())
+}
+
+#[test]
+fn filter_slots_survive_projection_and_grouping() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("slots.parquet");
+    let path = file.display();
+    conn.query("CREATE TABLE native AS SELECT i AS payload, i%71 AS b, CASE WHEN i%13<>0 THEN i%79 END AS a FROM range(80000) t(i)")?;
+    conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+    let source = format!("scandal_parquet('{path}')");
+    for sql in [
+        "SELECT payload FROM {t} WHERE a<b AND b<40 ORDER BY payload LIMIT 17",
+        "SELECT a, sum(payload) FROM {t} WHERE b<a GROUP BY a ORDER BY a LIMIT 9",
+        "SELECT * FROM (SELECT b, sum(payload) AS s FROM {t} GROUP BY b) JOIN range(8) r(k) ON b=k ORDER BY b",
+        "SELECT * FROM (SELECT a, sum(b) AS s FROM {t} GROUP BY a) JOIN range(30000,40000) r(k) ON s=k ORDER BY a",
+    ] {
+        assert_same(&conn, &source, sql)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_extrema_ignore_nan_sign_and_keep_all_nan_groups() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("extrema.parquet");
+    let path = file.display();
+    conn.query(
+        "CREATE TABLE native AS SELECT i%3 AS k,
+        CASE WHEN k=0 THEN NULL WHEN k=1 OR i%2=1 THEN -'NaN'::DOUBLE ELSE i::DOUBLE END AS x,
+        x::FLOAT AS y FROM range(30000) t(i)",
+    )?;
+    conn.query(&format!(
+        "COPY native TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
+    ))?;
+    let source = format!("scandal_parquet('{path}')");
+    check_reduction(&conn, &source, "min(x), max(x), min(y), max(y)", true)?;
+    assert_same(
+        &conn,
+        &source,
+        "SELECT k, min(x), max(x), min(y), max(y) FROM {t} GROUP BY k ORDER BY k",
+    )
+}
+
+#[test]
+fn computed_outputs_respect_nulls_guards_and_storage_filters() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("project.parquet");
+    let path = file.display();
+    conn.query("CREATE TABLE native AS SELECT i, i::DOUBLE AS a, CASE WHEN i%5>0 THEN i::DOUBLE/2 END AS b FROM range(3000) t(i)")?;
+    conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+    let source = format!("scandal_parquet('{path}')");
+    let sql = "SELECT a*b+b AS x, a>b AS flag FROM {t} WHERE a>3";
+    let plan = rows(
+        &conn,
+        &format!("EXPLAIN (FORMAT JSON) {}", sql.replace("{t}", &source)),
+    )?;
+    assert!(format!("{plan:?}").contains("expr_3"), "{plan:?}");
+    assert_same(&conn, &source, &format!("{sql} ORDER BY x,flag"))?;
+    assert_same(
+        &conn,
+        &source,
+        "SELECT CASE WHEN i<128 THEN i::TINYINT END, TRY_CAST(i AS TINYINT) FROM {t} ORDER BY i",
+    )?;
+    assert!(
+        conn.query(&format!("SELECT i::TINYINT FROM {source}"))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn insertion_order_spans_parallel_batches_and_export_slices() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    conn.query("SET preserve_insertion_order=true")?;
+    let file = dir.path().join("ordered.parquet");
+    let path = file.display();
+    conn.query(&format!("COPY (SELECT i, i%3 AS k FROM range(600000) t(i)) TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 8192)"))?;
+    let before = NATIVE_IO_STATS.scan_workers.load(Ordering::Relaxed);
+    conn.query(&format!(
+        "CREATE TABLE ordered AS SELECT i FROM scandal_parquet('{path}') WHERE k=1"
+    ))?;
+    let defects = rows(&conn, "SELECT count(*) FROM ordered WHERE i<>rowid*3+1")?;
+    assert_eq!(format!("{defects:?}"), "[[BigInt(0)]]");
+    assert!(NATIVE_IO_STATS.scan_workers.load(Ordering::Relaxed) - before > 1);
+    Ok(())
+}
+
+#[test]
+fn nul_in_bound_string() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("literal.parquet");
+    conn.query(
+        "CREATE TABLE native AS SELECT * FROM (VALUES (0,'a'), (1,'a'||chr(0)||'b')) t(i,s)",
+    )?;
+    conn.query(&format!("COPY native TO '{}'", file.display()))?;
+    assert_same(
+        &conn,
+        &format!("scandal_parquet('{}')", file.display()),
+        "SELECT i, s = ('a' || chr(0) || 'b') FROM {t} ORDER BY i",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn only_the_owning_database_counts_cached_storage() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    let other = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    let peer = other.connect()?;
+    let usage = "SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag='EXTENSION'";
+    let before = rows(&peer, usage)?;
+    let session = db.scan_allocator(VortexSession::empty());
+    let allocate = || BufferMut::<u8>::with_capacity_in(524288, session.allocator());
+    drop(allocate());
+    let after = rows(&conn, usage)?;
+    assert!(matches!(after[0][0], ExtractedValue::BigInt(n) if n>=524288));
+    assert_eq!(format!("{before:?}"), format!("{:?}", rows(&peer, usage)?));
+    let held = allocate();
+    assert_eq!(format!("{before:?}"), format!("{:?}", rows(&conn, usage)?));
+    drop(conn);
+    drop(db);
+    drop(held);
+    Ok(())
+}
+
+#[test]
+fn position_equality_join_reads_only_requested_rows() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("join.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY (SELECT i + 10 AS x FROM range(100000) t(i)) TO '{path}'"
+    ))?;
+    let table = format!("scandal_parquet('{path}', position='addr') t");
+    let keys =
+        "(SELECT i::UBIGINT AS p, s FROM (VALUES (6,1),(1,2),(6,3),(NULL,4),(100000,5)) v(i,s)) k";
+    let expected = rows(
+        &conn,
+        "VALUES (16::BIGINT,6::UBIGINT,1), (11,1,2), (16,6,3)",
+    )?;
+    for from in [
+        format!("{table} JOIN {keys}"),
+        format!("{keys} JOIN {table}"),
+    ] {
+        let sql = format!("SELECT x,addr,s FROM {from} ON addr=p ORDER BY s");
+        let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+        assert!(plan.to_lowercase().contains("take"), "{plan}");
+        assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
+    }
     Ok(())
 }

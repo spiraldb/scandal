@@ -4,7 +4,7 @@
 mod all_invalid;
 mod bool;
 mod cache;
-mod canonical;
+pub(crate) mod canonical;
 mod chunked;
 mod constant;
 mod decimal;

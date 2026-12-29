@@ -29,7 +29,7 @@
 </ul>
 
 <h2 id="datafusion">Query files in DataFusion</h2>
-<p>Register ScanDAL’s physical rules and SQL table functions on a multi-thread Tokio runtime:</p>
+<p>Register ScanDAL’s optimizer rules, SQL table functions, and external table factories on a multi-thread Tokio runtime. ScanDAL only reads; <code>CREATE EXTERNAL TABLE</code> registers existing files under a name:</p>
 <pre><code>use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use scandal::format::Formats;
@@ -42,14 +42,23 @@ async fn main() -&gt; datafusion::common::Result&lt;()&gt; {
     let ctx = SessionContext::new_with_state(state);
     register_table_functions(&amp;ctx, Formats::new().file(Parquet))?;
 
+    ctx.sql(
+        "CREATE EXTERNAL TABLE lineitem STORED AS SCANDAL_PARQUET LOCATION 'data/lineitem.parquet'",
+    )
+    .await?;
     let df = ctx
-        .sql("SELECT COUNT(*) FROM scandal_parquet('data/lineitem.parquet') WHERE l_quantity &lt; 24")
+        .sql("SELECT COUNT(*) FROM lineitem WHERE l_quantity &lt; 24")
         .await?;
     df.show().await?;
     Ok(())
 }</code></pre>
-<p>The other default DataFusion SQL functions follow the same pattern (and directories, globs, and registered <code>object_store</code> URLs work directly):</p>
-<pre><code>SELECT * FROM scandal_vortex('data/hits.vortex') LIMIT 10;
+<p>The other default DataFusion SQL functions and <code>SCANDAL_*</code> external table formats follow the same pattern (directories, globs, and registered <code>object_store</code> URLs work directly):</p>
+<pre><code>CREATE EXTERNAL TABLE events STORED AS SCANDAL_PARQUET
+  PARTITIONED BY (year INT)
+  LOCATION 'data/events/'
+  OPTIONS ('filename' 'path', 'position' 'pos');
+
+SELECT * FROM scandal_vortex('data/hits.vortex') LIMIT 10;
 SELECT * FROM scandal_delta('data/delta_table', 'version', 42);
 SELECT * FROM scandal_lance('data/lance_dataset', 4);
 SELECT * FROM scandal_iceberg('data/iceberg_table');
@@ -89,7 +98,7 @@ SELECT * FROM scandal_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;
 SELECT * FROM scandal_arrow('data/events.arrow') LIMIT 10;
 SELECT * FROM scandal_lance_file('data/fragment.lance') LIMIT 10;
 
--- Late materialization by physical position
+-- Late materialization by physical position (inner equality joins on `pos` also use Gather)
 CREATE TABLE hits AS
   SELECT pos FROM scandal_parquet('data/lineitem.parquet', position := 'pos')
   WHERE l_orderkey = 1;
@@ -104,17 +113,25 @@ python3 benchmarks/run.py --suite tpch --host duckdb --format parquet \
     --data data/tpch --workers 8 --queries Q6 --output duckdb.jsonl</code></pre>
 
 <h2 id="polars">Query files in Python Polars</h2>
-<p>Build <code>python/scandal</code> with <code>maturin develop --release</code> in an environment with Polars 2.2 installed. Each function returns a <code>pl.LazyFrame</code>:</p>
+<p>Build <code>python/scandal</code> with <code>maturin develop --release</code> in an environment with Polars 2.2 installed. Each function returns a <code>pl.LazyFrame</code> subclass. Ordinary <code>collect()</code> pushes projection, typed filters, prefix limits, and sliced sorts (Top-N); <code>scandal.collect</code>, <code>scandal.StreamingEngine</code>, and <code>scandal.InMemoryEngine</code> push aggregates, computed projections, slices, <code>explode</code>, semi-join bounds, and literal <code>gather</code>:</p>
 <pre><code>import polars as pl
 import scandal
 
 orders = scandal.scan_parquet("data/orders/*.parquet")
-totals = (
+top = (
     orders.filter(pl.col("o_orderstatus") == "F")
-    .group_by("o_custkey")
-    .agg(pl.col("o_totalprice").sum())
+    .sort("o_totalprice", "o_orderkey", descending=[True, False])
+    .head(100)
     .collect(engine="streaming")
-)</code></pre>
+)
+
+with pl.Config(engine_affinity=scandal.StreamingEngine()):
+    totals = (
+        orders.filter(pl.col("o_orderstatus") == "F")
+        .group_by("o_custkey")
+        .agg(pl.col("o_totalprice").sum())
+        .collect()
+    )</code></pre>
 <p>Available functions are <code>scan_parquet</code>, <code>scan_vortex</code>, <code>scan_arrow</code>, <code>scan_lance_file</code>, <code>scan_lance</code>, <code>scan_delta</code>, <code>scan_iceberg</code>, and <code>scan_duckdb</code>.</p>
 
 <h2 id="formats">Supported formats</h2>
@@ -183,38 +200,13 @@ totals = (
 </div>
 
 <h2 id="hosts">Supported hosts</h2>
-<div class="scroll">
-  <table>
-    <thead>
-      <tr>
-        <th scope="col">Host</th>
-        <th scope="col">Entry points</th>
-        <th scope="col">Pushdowns &amp; features</th>
-        <th scope="col">Current limits</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <th scope="row">Apache DataFusion 56<br><code>scandal-datafusion</code></th>
-        <td><code>register_table_functions</code> (<code>scandal_parquet</code>, <code>scandal_vortex</code>, <code>scandal_arrow</code>, <code>scandal_lance_file</code>, <code>scandal_duckdb</code>, <code>scandal_delta</code>, <code>scandal_iceberg</code>, <code>scandal_lance</code>, and <code>scandal_&lt;name&gt;</code> for custom readers); <code>ScandalTable</code>; <code>register_rules</code>.</td>
-        <td>Exact &amp; fallible-guarded filters, dynamic join filters with deferred probe fan-in, column, computed, and nested struct subfield projections, scalar &amp; grouped aggregates (<code>COUNT(DISTINCT)</code>, left-join count preaggregation), Top-N (including expression keys), single-partition <code>LIMIT</code>, <code>UNNEST</code>, directories/globs/<code>object_store</code> URLs (with <code>If-Match</code>/version checks), union-by-name listings, shared <code>Store</code>, cardinality/column stats, output ordering (<code>with_sort_order</code> plus inferred Parquet/Vortex orders), execution metrics, <code>Take</code> (<code>Gather</code>) &amp; <code>PositionJoin</code>, cancellation.</td>
-        <td>No <code>FileFormatFactory</code> / <code>CREATE EXTERNAL TABLE</code>. Soft memory bank (no <code>MemoryReservation</code>). SQL UDTFs require a multi-thread Tokio runtime and do not expose Hive/<code>filename</code>/<code>allow_empty</code> options (<code>open_partitioned</code> is Rust-only).</td>
-      </tr>
-      <tr>
-        <th scope="row">DuckDB v2.0<br><code>scandal-duckdb</code></th>
-        <td><code>scandal_duckdb::initialize(&amp;db)</code> / <code>DatabaseRef::register_formats</code> (<code>scandal_*</code>, plus <code>scandal_revision_*</code> and <code>scandal_take_*</code> for every registered function).</td>
-        <td>Static, complex, and struct-extract filters; dynamic join prefix-range and join Bloom filters; computed projections &amp; nested struct subfield projection; scalar, grouped, and <code>DISTINCT</code> aggregates plus metadata-only fast path; Top-N (column keys); <code>LIMIT</code>; <code>UNNEST</code>; late materialization (<code>file_row_number</code> / <code>position</code>) and <code>scandal_take_*</code>; DuckDB <code>FileSystem</code> (inline local reads, remote reads on <code>AsyncPool</code>); <code>filename</code>, <code>hive_partitioning</code>, <code>allow_empty</code>, <code>union_by_name</code> on file readers; connection-scoped shared <code>Store</code>; planner statistics; progress reporting; <code>EXPLAIN ANALYZE</code> counters; query interrupts.</td>
-        <td><code>scandal_delta</code>, <code>scandal_lance</code>, and <code>scandal_iceberg</code> take one location each; file listing options apply only to file readers. <code>scandal_take_*</code> runs synchronously. Direct Bloom table filters are unsupported (join Bloom filters are supported). Top-N skips computed sort keys and dynamic-filter queries. Scans declare <code>NO_ORDER</code>. SQL cannot add Rust formats at runtime. DuckDB picks a worse join order for TPC-DS Q17, Q25, Q29 and Q72 on Parquet when given more accurate estimates.</td>
-      </tr>
-      <tr>
-        <th scope="row">Python Polars 2.2<br><code>scandal-polars</code></th>
-        <td><code>python/scandal</code>: <code>scan_parquet</code>, <code>scan_vortex</code>, <code>scan_arrow</code>, <code>scan_lance_file</code>, <code>scan_lance</code>, <code>scan_delta</code>, <code>scan_iceberg</code>, <code>scan_duckdb</code>.</td>
-        <td>Column projection, typed filters over row-local conjunctions, prefix limits, height-only empty projections, ordered Arrow batches over the Arrow C Data Interface for streaming and in-memory engines.</td>
-        <td>Local files only. Nonzero slice offsets, computed projections, aggregates, Top-N, unnesting, dynamic join filters, and planner statistics stay in Polars.</td>
-      </tr>
-    </tbody>
-  </table>
-</div>
+<p>ScanDAL only reads. The three shipped host adapters drive the same core:</p>
+<ul>
+  <li><strong>Apache DataFusion 56</strong> (<code>scandal-datafusion</code>): <code>scandal_*</code> SQL table functions, <code>CREATE EXTERNAL TABLE ... STORED AS SCANDAL_*</code> (registering existing files under a name), and the Rust <code>ScandalTable</code> API, with local and <code>object_store</code> I/O, optimizer rules, and a task-pool <code>MemoryReservation</code>.</li>
+  <li><strong>DuckDB v2.0</strong> (<code>scandal-duckdb</code>): <code>scandal_*</code>, <code>scandal_revision_*</code>, and <code>scandal_take_*</code> table functions, DuckDB <code>FileSystem</code> and <code>AsyncPool</code> I/O, insertion-order delivery, optimizer rules, and automatic position-join lowering.</li>
+  <li><strong>Python Polars 2.2</strong> (<code>scandal-polars</code>, <code>python/scandal</code>): local <code>scan_*</code> LazyFrame sources with automatic Top-N plus opt-in pushdowns through <code>scandal.collect</code>, <code>StreamingEngine</code>, and <code>InMemoryEngine</code> over the Arrow C Data Interface.</li>
+</ul>
+<p>See the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/HOSTS.md">Host integration guide ↗</a> for the full pushdown reference, exact limits for every host, and the custom host guide.</p>
 
 <h2 id="extend">Add a format or a host</h2>
 

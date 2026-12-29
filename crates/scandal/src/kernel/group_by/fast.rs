@@ -38,8 +38,7 @@ pub(super) enum FastAggKind {
     Sum(SumKind),
     MinF64 { skip_nans: bool },
     MaxF64 { skip_nans: bool },
-    TotalMin,
-    TotalMax,
+    FloatExtremum { max: bool, canonical: bool },
 }
 
 impl FastAggKind {
@@ -55,9 +54,9 @@ impl FastAggKind {
             Reduction::Extremum { max, order } => (max, order),
             _ => return None,
         };
-        if let NanPolicy::Total(width) = order {
+        if let NanPolicy::Ordered { width, canonical } = order {
             return matches!(input_dtype, DType::Primitive(p, _) if *p == width)
-                .then_some(if max { Self::TotalMax } else { Self::TotalMin });
+                .then_some(Self::FloatExtremum { max, canonical });
         }
         let op = if max { IntegerOp::Max } else { IntegerOp::Min };
         match input_dtype {
@@ -366,18 +365,17 @@ impl Slots<'_> {
                     arr.cast(out_dt.clone())
                 }
             }
-            FastAggKind::TotalMin | FastAggKind::TotalMax => {
-                let max = matches!(kind, FastAggKind::TotalMax);
+            FastAggKind::FloatExtremum { max, canonical } => {
                 let prim = input_arr
                     .ok_or_else(|| vortex_err!("missing total-order input"))?
                     .execute::<PrimitiveArray>(ctx)?;
                 let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
                 Ok(match prim.ptype() {
                     PType::F32 => self.primitives(prim.as_slice::<f32>(), &valid, |a, b| {
-                        TotalOrderFloatPartial::choose_f32(a, b, max)
+                        TotalOrderFloatPartial::choose_f32(a, b, *max, *canonical)
                     }),
                     PType::F64 => self.primitives(prim.as_slice::<f64>(), &valid, |a, b| {
-                        TotalOrderFloatPartial::choose_f64(a, b, max)
+                        TotalOrderFloatPartial::choose_f64(a, b, *max, *canonical)
                     }),
                     other => vortex_bail!("expected float, got {other}"),
                 })

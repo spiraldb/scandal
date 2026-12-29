@@ -9,6 +9,8 @@
 //!
 //! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,v2,scandal,off] [--plan] [--reps n]`
 //!
+//! For the loopback mirror, set SCANDAL_S3 to its endpoint and pass explicit
+//! s3://bench/... object names. Count requests and bytes at the mirror.
 //! With --scan-only, collect each arm once without timing, formatting or comparing rows.
 //! Reads and bytes are those of the process, from `/proc/self/io`, footers included.
 //! Interleaved rounds after warm-up (skipped with off). Each column reports its median.
@@ -244,6 +246,13 @@ async fn context(args: &Args, engine: &str, sql: &str) -> Result<SessionContext>
                             &paths[0].display().to_string(),
                             format,
                             &Default::default(),
+                            scandal_formats::defaults(),
+                        )
+                        .await?
+                    } else if paths.iter().any(|p| p.starts_with("s3:")) {
+                        ScandalTable::open_in(
+                            &ctx.state(),
+                            paths.iter().map(|p| p.to_string_lossy()),
                             scandal_formats::defaults(),
                         )
                         .await?

@@ -6701,6 +6701,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "regex-syntax",
  "scandal",
+ "serde",
  "serde_json",
  "tokio",
  "url",

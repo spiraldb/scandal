@@ -96,7 +96,7 @@ impl Zone {
                                 _ => None,
                             };
                         }
-                        NanPolicy::Total(width) if !matches!(dt, DType::Primitive(p, _) if *p == width) =>
+                        NanPolicy::Ordered { width, .. } if !matches!(dt, DType::Primitive(p, _) if *p == width) =>
                         {
                             return None;
                         }

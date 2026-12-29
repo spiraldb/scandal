@@ -3,6 +3,7 @@
 
 mod grouped;
 mod lowering;
+pub(crate) use lowering::substitute_proj_expr;
 #[cfg(test)]
 mod tests;
 
@@ -89,8 +90,7 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                 let Some(agg_exec) = downcast_plan::<AggregateExec>(&node) else {
                     return Ok(Transformed::no(node));
                 };
-                if agg_exec.filter_expr().iter().any(Option::is_some) || agg_exec.fetch().is_some()
-                {
+                if agg_exec.fetch().is_some() {
                     return Ok(Transformed::no(node));
                 }
                 if !agg_exec.group_expr().is_true_no_grouping() {
@@ -167,7 +167,6 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                         if let Some(partial_agg) = downcast_plan::<AggregateExec>(&inner)
                             && *partial_agg.mode() == AggregateMode::Partial
                             && partial_agg.group_expr().is_true_no_grouping()
-                            && partial_agg.filter_expr().iter().all(Option::is_none)
                             && partial_agg.fetch().is_none()
                             && matching_aggregates(partial_agg, agg_exec)
                             && let Some((scandal_exec, proj_exprs)) =
@@ -177,7 +176,7 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                                 )
                             && scandal_exec.output_partitions() <= 1
                             && let Some(lowered) = try_lower_aggs_full(
-                                partial_agg.aggr_expr(),
+                                partial_agg,
                                 AggOutput::Final,
                                 scandal_exec.as_ref(),
                                 proj_exprs.as_deref(),
@@ -209,7 +208,7 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                             AggOutput::Final
                         };
                         let lowered = try_lower_aggs_full(
-                            agg_exec.aggr_expr(),
+                            agg_exec,
                             output,
                             scandal_exec.as_ref(),
                             proj_exprs.as_deref(),
@@ -229,7 +228,7 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                                 // followed by a 1-row DataFusion Final merge for exact DecimalAverager
                                 // precision/rounding parity.
                                 let Some(partial_lowered) = try_lower_aggs_full(
-                                    agg_exec.aggr_expr(),
+                                    agg_exec,
                                     AggOutput::Partial,
                                     scandal_exec.as_ref(),
                                     proj_exprs.as_deref(),
@@ -266,7 +265,7 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                                 AggregateMode::Final,
                                 PhysicalGroupBy::new_single(vec![]),
                                 agg_exec.aggr_expr().to_vec(),
-                                agg_exec.filter_expr().to_vec(),
+                                vec![None; agg_exec.aggr_expr().len()],
                                 Arc::new(partial),
                                 agg_exec.input_schema(),
                             )?;
@@ -318,7 +317,6 @@ fn stream_into_final<T: AggregateSource>(
     };
     if *partial.mode() != AggregateMode::Partial
         || !partial.group_expr().is_true_no_grouping()
-        || partial.filter_expr().iter().any(Option::is_some)
         || !matching_aggregates(partial, merge)
     {
         return Ok(None);
@@ -329,7 +327,7 @@ fn stream_into_final<T: AggregateSource>(
         return Ok(None);
     };
     let Some(lowered) = try_lower_aggs_full(
-        partial.aggr_expr(),
+        partial,
         AggOutput::Streamed,
         scan.as_ref(),
         projection.as_deref(),

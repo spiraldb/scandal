@@ -247,7 +247,7 @@ async fn signed_zeros_are_distinct_sort_keys_even_under_equality() {
         .into_predicate()
         .unwrap();
     let properties = encoded
-        .properties(encoded.schema(), &[0], &[predicate])
+        .properties(encoded.schema(), Some, &[predicate])
         .unwrap();
     let key = col("k", &encoded.schema()).unwrap();
     assert_eq!(properties.is_expr_constant(&key), None);
@@ -294,4 +294,57 @@ async fn snapshot_objects_do_not_define_file_boundaries() {
             .with_sort_order("key_id", SortOptions::default())
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn position_order_and_estimates_follow_the_selected_rows() -> datafusion::common::Result<()> {
+    let dir = TempDir::new()?;
+    let table = export_table(&dir).await.with_position("p").await?;
+    let state = crate::register_rules(
+        SessionStateBuilder::new()
+            .with_config(
+                SessionConfig::new()
+                    .with_target_partitions(1)
+                    .with_batch_size(2),
+            )
+            .with_default_features(),
+    )
+    .build();
+    let ctx = SessionContext::new_with_state(state);
+    ctx.register_table("t", Arc::new(table))?;
+    let plan = ctx
+        .sql("select p, b from t where p in (4, 19, 2, 4) order by p")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(!text.contains("SortExec"), "{text}");
+    assert!(text.contains("estimated_rows=Exact(3)"), "{text}");
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    let got = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(got, [2, 4, 19]);
+    let plan = ctx
+        .sql("select b from t order by b desc limit 5")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        text.contains("top_n=5") && text.contains("estimated_rows=Exact(5)"),
+        "{text}"
+    );
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+    Ok(())
 }

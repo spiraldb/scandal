@@ -57,7 +57,7 @@ class Tables(dict):
         self.reader = reader
 
     def __missing__(self, table):
-        fmt = "parquet" if self.reader == "native" else self.reader
+        fmt = "parquet" if self.reader in ("native", "plain") else self.reader
         path = self.root / fmt / "*" / f"{table}.{fmt}"
         if fmt == "lance":
             path = self.root / fmt / f"{table}.lance"
@@ -80,7 +80,10 @@ def measure(args, q, engine, reader):
     start = time.perf_counter_ns()
     lf = QUERIES[q](Tables(args.root, reader))
     planned = time.perf_counter_ns()
-    frame = lf.collect(engine=engine)
+    if reader in ("native", "plain"):
+        frame = lf.collect(engine=engine)
+    else:
+        frame = scandal.collect(lf, engine=engine)
     end = time.perf_counter_ns()
     return frame, {
         "wall": (end - start) / 1e6,

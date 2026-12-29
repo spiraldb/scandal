@@ -8,6 +8,6 @@ namespace duckdb {
 
 enum class ScanLimitPass { BeforeOptimization, AfterOptimization };
 
-void plan_table_scan_limits(LogicalOperator &plan, ScanLimitPass pass);
+void plan_table_scan_limits(unique_ptr<LogicalOperator> &plan, ScanLimitPass pass);
 
 } // namespace duckdb

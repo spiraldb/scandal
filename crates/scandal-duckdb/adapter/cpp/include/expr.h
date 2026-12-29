@@ -18,6 +18,7 @@ typedef struct duckdb_vx_expr_ *duckdb_vx_expr;
 
 uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls, bool *supports_range);
 // out is a zeroed, LSB-first bitmap of ceil(count / 8) bytes. Ignore it on failure.
+// width == 0 passes a borrowed DuckDB Vector instead of raw integers.
 bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const uint8_t *upper,
                            size_t count, size_t width, uint8_t *out);
 

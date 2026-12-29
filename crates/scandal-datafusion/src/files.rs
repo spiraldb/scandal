@@ -605,6 +605,7 @@ impl Files {
     pub(crate) async fn whole<T: Send + Sync + 'static>(
         self: &Arc<Self>,
         session: &VortexSession,
+        bank: Arc<Memory>,
         cell: impl FnOnce(u64, LinkEstimate) -> VortexResult<Cell<T>>,
     ) -> VortexResult<Arc<T>> {
         let body = match &self.0.locations[0] {
@@ -626,16 +627,29 @@ impl Files {
             .ok_or_else(|| vortex_err!("missing metadata version"))?;
         self.0.publish(0, version.revision());
         let root = cell(version.len(), self.2.estimate())?;
-        let mut load = Load::new(&root, session, &[]).with_link(
+        let (mut load, progress) = self.loader(&root, session, bank);
+        if let Some((span, body)) = body {
+            load.supply(span, body);
+        }
+        self.bind_load(load, progress).await
+    }
+
+    pub(crate) fn loader<T: Send + Sync + 'static>(
+        &self,
+        root: &Cell<T>,
+        session: &VortexSession,
+        bank: Arc<Memory>,
+    ) -> (Load<T>, Arc<Notify>) {
+        let progress = Arc::new(Notify::new());
+        let wake = Arc::clone(&progress);
+        let load = Load::with_bank(root, session, &[], bank, move || wake.notify_one());
+        let load = load.with_link(
             Some(Arc::clone(&self.1)),
             Arc::clone(&self.2),
             crate::host::now,
             Arc::clone(&self.0.pinned),
         );
-        if let Some((span, body)) = body {
-            load.supply(span, body);
-        }
-        self.bind_load(load, Arc::new(Notify::new())).await
+        (load, progress)
     }
 
     pub(crate) async fn bind_load<T: Send + Sync + 'static>(
@@ -731,15 +745,7 @@ impl Files {
         let root = self
             .open_footer(i, session, trailer.as_ref().map(|t| t.0))
             .ok_or_else(|| vortex_err!("missing schema footer"))?;
-        let progress = Arc::new(Notify::new());
-        let wake = Arc::clone(&progress);
-        let load = Load::with_bank(&root, session, &[], bank, move || wake.notify_one());
-        let mut load = load.with_link(
-            Some(Arc::clone(&self.1)),
-            Arc::clone(&self.2),
-            crate::host::now,
-            Arc::clone(&self.0.pinned),
-        );
+        let (mut load, progress) = self.loader(&root, session, bank);
         if let Some((span, bytes)) = trailer {
             load.supply(span, bytes);
         }

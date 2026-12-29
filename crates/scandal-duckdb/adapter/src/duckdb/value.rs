@@ -93,15 +93,13 @@ impl ValueRef {
                 ExtractedValue::Double(unsafe { cpp::duckdb_get_double(self.as_ptr()) })
             }
             DUCKDB_TYPE::DUCKDB_TYPE_VARCHAR => {
-                let ptr = unsafe { cpp::duckdb_get_varchar(self.as_ptr()) };
-                let cstr = unsafe { CStr::from_ptr(ptr) };
-                let string = BufferString::from(
-                    cstr.to_str()
+                // SQL strings may contain NUL. Copy the full length, including any suffix.
+                let bytes = unsafe { take_blob(cpp::duckdb_vx_value_get_bytes(self.as_ptr())) };
+                ExtractedValue::Varchar(BufferString::from(
+                    std::str::from_utf8(&bytes)
                         .map_err(|e| vortex_err!("Invalid UTF-8 string from DuckDB: {e}"))
                         .vortex_expect("Invalid UTF-8 string from DuckDB"),
-                );
-                unsafe { cpp::duckdb_free(ptr.cast()) };
-                ExtractedValue::Varchar(string)
+                ))
             }
             DUCKDB_TYPE::DUCKDB_TYPE_BLOB | DUCKDB_TYPE::DUCKDB_TYPE_UUID => {
                 ExtractedValue::Blob(unsafe { take_blob(cpp::duckdb_get_blob(self.as_ptr())) })
@@ -111,7 +109,7 @@ impl ValueRef {
                 // that bypasses the GEOMETRY -> BLOB default cast (which requires spatial loaded).
                 // CRS lives on the logical type and is not part of the extracted bytes.
                 ExtractedValue::Blob(unsafe {
-                    take_blob(cpp::duckdb_vx_value_get_geometry(self.as_ptr()))
+                    take_blob(cpp::duckdb_vx_value_get_bytes(self.as_ptr()))
                 })
             }
             DUCKDB_TYPE::DUCKDB_TYPE_DATE => {

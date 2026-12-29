@@ -16,6 +16,7 @@ pub(crate) mod integer;
 pub mod minute;
 pub(crate) mod output;
 pub(crate) mod project;
+pub mod wrapping_math;
 pub use row_set::RowSet;
 pub use scandal_core::row_set;
 pub(crate) mod unnest;

@@ -144,6 +144,8 @@ class Scan(unittest.TestCase):
         projections = []
 
         class Observe:
+            sorted = None
+
             def __init__(self, *params):
                 self.table = bind(*params)
 

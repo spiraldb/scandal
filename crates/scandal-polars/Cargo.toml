@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-scandal = { path = "../scandal", features = ["arrow"] }
+scandal = { path = "../scandal", features = ["arrow", "gather"] }
 arrow-array.workspace = true
 regex-syntax = "0.8"
 arrow-schema.workspace = true
@@ -18,6 +18,7 @@ vortex-expr.workspace = true
 vortex-functions.workspace = true
 vortex-temporal.workspace = true
 url = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
