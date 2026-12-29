@@ -345,7 +345,7 @@ impl State {
                 let piece = Piece {
                     opened,
                     rows: 0..plan.rows(),
-                    mask: Mask::new_true(plan.rows() as usize),
+                    mask: RowSet::from_range(0..plan.rows()),
                 };
                 Ok(Some(leaf.codec().decode_erased(&[piece], ctx)?))
             }
@@ -541,7 +541,7 @@ impl State {
             };
             let mid = rows / 2;
             for rows in [0..mid, mid..*rows] {
-                let mask = Mask::new_true((rows.end - rows.start) as usize);
+                let mask = RowSet::from_range(rows.clone());
                 run.push(Piece {
                     opened: opened.clone(),
                     rows,

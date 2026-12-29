@@ -38,6 +38,7 @@ use parquet::variant::{VariantArrayBuilder, VariantBuilderExt};
 use scandal::fields::Path;
 use scandal::plan::AggRequest;
 use scandal::plan::FieldOrdinal;
+use scandal::plan::RowSet;
 use scandal::plan::{
     ColumnPlan, Directory, Evidence, Inputs, Need, Object, Piece, Plan, Shape, Step,
 };
@@ -52,7 +53,6 @@ use vortex_array::aggregate_fn::{
 };
 use vortex_arrow::ExecuteArrowExt;
 use vortex_expr::{col, gt, lit};
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::common::{
@@ -687,7 +687,7 @@ fn resident_selection_skips_a_damaged_body_and_preserves_page_addresses() {
     let file = Bytes::from(bytes);
     let coarse = common::resolve(parts, &file, &mut rng, &session).unwrap();
     let fine = common::resolve(coarse.refinement().unwrap(), &file, &mut rng, &session).unwrap();
-    let decode = |plan: &ColumnPlan, mask: Mask| {
+    let decode = |plan: &ColumnPlan, mask: RowSet| {
         let Shape::Leaf(leaf) = plan.shape() else {
             panic!()
         };
@@ -704,14 +704,14 @@ fn resident_selection_skips_a_damaged_body_and_preserves_page_addresses() {
             .decode_erased(&pieces, &mut ctx)?
             .execute_arrow(None, &mut ctx)
     };
-    assert!(decode(&coarse, Mask::new_true(384)).is_err());
-    let rows = (0..384).map(|i| matches!(i, 0 | 127 | 256 | 383)).collect();
+    assert!(decode(&coarse, RowSet::from_range(0..384)).is_err());
+    let rows = RowSet::from_indices(vec![0, 127, 256, 383]).unwrap();
     let got = decode(&coarse, rows).unwrap();
     assert_eq!(
         got.as_primitive::<Int32Type>().values().as_ref(),
         [0, 127, 256, 383]
     );
-    let tail = decode(&fine.get(2).unwrap(), Mask::new_true(128)).unwrap();
+    let tail = decode(&fine.get(2).unwrap(), RowSet::from_range(0..128)).unwrap();
     assert_eq!(
         tail.as_primitive::<Int32Type>().values().as_ref(),
         (256..384).collect::<Vec<_>>()

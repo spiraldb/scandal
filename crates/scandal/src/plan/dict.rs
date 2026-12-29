@@ -13,7 +13,6 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
-use vortex_mask::Mask;
 
 use super::{
     Bound, Cell, Children, ColumnPlan, DType, Evidence, Piece, Requests, Shape, Span, Step,
@@ -168,7 +167,7 @@ impl ColumnPlan {
                     let piece = Piece {
                         opened,
                         rows: 0..rows,
-                        mask: Mask::new_true(usize::try_from(rows)?),
+                        mask: RowSet::from_range(0..rows),
                     };
                     let mut ctx = Self::context(session);
                     let array = leaf.codec.decode_erased(&[piece], &mut ctx)?;

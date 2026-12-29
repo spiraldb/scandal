@@ -699,8 +699,10 @@ impl<'a, W> Arrived<'a, W> {
                     } else {
                         anywhere = false
                     }
-                    let mask = rows.slice_to_mask(span.clone()).expect("page mask");
-                    count += mask.true_count();
+                    let mask = rows
+                        .intersect(&RowSet::from_range(span.clone()))
+                        .shifted_back(*base);
+                    count += mask.len() as usize;
                     pieces.push(Piece {
                         opened,
                         rows: span.start - base..span.end - base,

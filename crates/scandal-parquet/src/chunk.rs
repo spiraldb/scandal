@@ -445,12 +445,12 @@ impl Codec for Pages {
 
     fn decode(&self, run: Run<'_, Input>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let selected = run.selected();
-        let pages = run.iter().flat_map(|piece| {
-            let pages = match piece.opened {
+        let pages = run.blocks(|input| {
+            let pages = match input {
                 Input::Indexed(data) => std::slice::from_ref(data.as_ref()),
                 Input::Resident(first) => &self.pages[*first..],
             };
-            piece.blocks(pages.iter().map(|p| (p.rows(), p)))
+            pages.iter().map(|p| (p.rows(), p))
         });
         let chunk = &self.chunk;
         let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
