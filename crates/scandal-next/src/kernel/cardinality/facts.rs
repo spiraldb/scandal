@@ -15,7 +15,6 @@ pub struct ColumnFacts {
     pub(crate) domain: Domain,
     // Only for interpolation. Never a bound on unseen files.
     pub(crate) sampled_range: Option<(i128, i128)>,
-    pub(crate) exact_extrema: bool,
 }
 
 impl ColumnFacts {
@@ -54,7 +53,7 @@ impl ColumnFacts {
                     && !lo.is_null()
                     && !hi.is_null()
                     && lo <= hi
-                    && !dtype.is_float()
+                    && !crate::condition::is_float(dtype)
                 {
                     d.lo = Some(lo);
                     d.hi = Some(hi);
@@ -118,7 +117,6 @@ impl ColumnFacts {
                 .and_then(|(a, b)| a.checked_add(b)),
             domain: self.domain.union(other.domain),
             sampled_range: None,
-            exact_extrema: self.exact_extrema && other.exact_extrema,
         }
     }
 
@@ -139,17 +137,6 @@ impl ColumnFacts {
     pub fn integer_bounds(&self) -> Option<(i64, i64)> {
         let (lo, hi) = self.bounds()?;
         Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
-    }
-
-    /// Only exact extrema on a non-null column can supply both host extrema
-    /// and proof of zero nulls.
-    #[must_use]
-    pub fn non_null_extrema(&self) -> Option<(i64, i64)> {
-        if self.exact_extrema && self.nulls == Some(0) {
-            self.integer_bounds()
-        } else {
-            None
-        }
     }
 
     pub(crate) fn coordinate(dtype: &DType, value: &Scalar) -> Option<i128> {

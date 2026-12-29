@@ -381,7 +381,7 @@ pub(crate) fn nested(
         .transpose()?;
     Ok(Cell::read(index, move |index| {
         let offsets = if let Some(index) = index {
-            let width = index.len() / (rows as usize + 1);
+            let width = index.len() / usize::try_from(rows.saturating_add(1))?;
             vortex_ensure!(matches!(width, 1 | 2 | 4 | 8), "invalid Lance row index");
             index.chunks_exact(width).map(word).collect::<Vec<_>>()
         } else if let Kind::Fixed { stride, .. } = codec.kind {
@@ -399,8 +399,8 @@ pub(crate) fn nested(
         let weight = size_of_val(offsets.as_slice());
         let (codec, layers, required) = (Arc::clone(&codec), Arc::clone(&layers), required.clone());
         let records = Blocks::Records(Box::new(move |rows| {
-            let start = offsets[rows.start as usize];
-            let end = offsets[rows.end as usize];
+            let start = offsets[usize::try_from(rows.start)?];
+            let end = offsets[usize::try_from(rows.end)?];
             let (codec, layers, required) =
                 (Arc::clone(&codec), Arc::clone(&layers), required.clone());
             let parts = Cell::read(part(data, start..end)?, move |data| {

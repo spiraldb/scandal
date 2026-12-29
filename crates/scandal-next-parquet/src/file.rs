@@ -224,7 +224,8 @@ impl File {
                     Arc::clone(&self.row_ends),
                     &self.groups,
                 )
-                .ok()?,
+                .ok()?
+                .including_parent_nulls(),
             ))
         }))))
     }

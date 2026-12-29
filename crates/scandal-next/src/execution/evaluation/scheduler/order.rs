@@ -96,7 +96,7 @@ impl Scheduler {
         let mut runs = vec![];
         for file in &files {
             let tables = &file.tables.lock().bounds;
-            if tables.is_empty() {
+            if tables.by_range.is_empty() {
                 runs.push((None, (file.g, 0..file.strips.len())));
                 continue;
             }
@@ -113,8 +113,8 @@ impl Scheduler {
                 }
                 let rows = file.strips[start].0.start..span.end;
                 let key = tuple(&self.program, |_, k| {
-                    tables
-                        .iter()
+                    file.maps(start)
+                        .flat_map(|m| tables.at(&m.range))
                         .filter(|(r, _)| r.start <= rows.start && rows.end <= r.end)
                         .flat_map(|(r, t)| t.iter().map(move |p| (r.start, p)))
                         .filter(|(_, p)| p.0 == k.col)

@@ -1,10 +1,14 @@
+use crate::condition::{Zone, ZoneTable};
+use crate::fields::Field;
 use crate::kernel::AccumulatorSet;
 use crate::kernel::group_by::group_by_field_names;
 use crate::plan::{AggRequest, Plan, Reduction, SumKind};
 use crate::query::{BoundQuery, Output};
 use crate::scan::{Query, Wanted};
+use std::ops::Range;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::Dict;
+use vortex_array::scalar::Scalar;
 use vortex_array::vtable::ArrayVTable;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
@@ -36,9 +40,93 @@ pub(crate) fn uses_stats(req: &AggRequest) -> bool {
         .is_some_and(|path| path.parts().len() == 1)
         && match req.reduction() {
             Reduction::Sum(SumKind::Mean { .. }) => false,
-            Reduction::Sum(_) => !req.input_dtype().is_float(),
+            Reduction::Sum(_) => !crate::condition::is_float(&req.input_dtype()),
             _ => true,
         }
+}
+
+/// Fold a complete file in physical row order. The upper bound covers
+/// the whole scan, including any later additions to a checked sum.
+pub(crate) struct ZoneFold {
+    pub state: AccumulatorSet,
+    rows: u64,
+    bound: u64,
+}
+
+impl ZoneFold {
+    pub fn new(requests: &[AggRequest], rows: u64, bound: u64) -> VortexResult<Self> {
+        let mut state = AccumulatorSet::try_new(requests)?;
+        state.add_row_count(rows)?;
+        Ok(Self { state, rows, bound })
+    }
+
+    pub fn add<'a>(
+        &mut self,
+        slot: usize,
+        req: &AggRequest,
+        field: &Field,
+        tables: impl IntoIterator<Item = (Range<u64>, &'a ZoneTable)>,
+        ctx: &mut ExecutionCtx,
+        winner: impl Fn(&ZoneTable, &mut ExecutionCtx) -> Option<Scalar>,
+    ) -> VortexResult<bool> {
+        if field.path.is_empty() || !(count_or_extremum(req) || uses_stats(req)) {
+            return Ok(false);
+        }
+        let enclosing = field.nullable_parents().next().is_some();
+        let dtype = req.input_dtype();
+        if !enclosing
+            && !dtype.is_nullable()
+            && matches!(req.reduction(), Reduction::Count { .. } | Reduction::Nulls)
+            && let Some(value) = Zone::default().partial(req, self.rows, self.bound, ctx)
+        {
+            self.state.merge_partial(slot, &value)?;
+            return Ok(true);
+        }
+
+        let mut through = 0;
+        for (range, table) in tables {
+            if enclosing && !table.includes_parent_nulls
+                || range.start != through
+                || range.end > self.rows
+                || !table.covers(range.end - range.start)
+                || !table.dtype().eq_ignore_nullability(&dtype)
+            {
+                continue;
+            }
+            if let Some(value) = winner(table, ctx) {
+                self.state.merge_partial(slot, &value)?;
+            } else {
+                // A failed claim must leave no contribution if another
+                // table can supply the same interval.
+                let Some(values) = (0..table.row_ends().len())
+                    .filter(|&i| table.zone_len(i) > 0)
+                    .map(|i| {
+                        table
+                            .claim(i, ctx)
+                            .ok()?
+                            .partial(req, table.zone_len(i), self.bound, ctx)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                // A checked sum needs a single proof covering all rows.
+                if !req.permits_concatenated_partials()
+                    && (through != 0 || range.end != self.rows || values.len() != 1)
+                {
+                    continue;
+                }
+                for value in values {
+                    self.state.merge_planned_partial(slot, &value)?;
+                }
+            }
+            through = range.end;
+            if through == self.rows {
+                break;
+            }
+        }
+        Ok(through == self.rows)
+    }
 }
 
 impl Query {
@@ -82,51 +170,40 @@ impl Plan {
         } else {
             return None;
         };
-        let mut state = AccumulatorSet::try_new(requests).ok()?;
-        state.add_row_count(rows).ok()?;
+        let mut fold = ZoneFold::new(requests, rows, self.rows()).ok()?;
         let mut schema = crate::fields::Fields::new(self.dtype());
         let mut fields = std::collections::BTreeMap::new();
         for (slot, req) in requests.iter().enumerate() {
             if req.is_row_count() {
                 continue;
             }
-            if !req.permits_concatenated_partials()
-                || !(count_or_extremum(req) || uses_stats(req))
-                || !req.input()?.is_root_bound_to(self.dtype())
+            if !req.permits_concatenated_partials() || !req.input()?.is_root_bound_to(self.dtype())
             {
                 return None;
             }
-            // Only root evidence describes the entire logical path. Never
-            // substitute statistics on a child below a nullable struct.
             let input = req.pure_field_path()?;
             let field = schema.named(input.parts()).ok()?;
-            let path = field.path.clone();
-            if path.is_empty() || path.len() != input.parts().len() {
+            if field.path.len() != input.parts().len() {
                 return None;
             }
             let table = fields
-                .entry(path)
-                .or_insert_with_key(|path| self.resident_path(path, ctx.session()))
-                .as_ref()?
-                .as_ref();
-            if !table.dtype().eq_ignore_nullability(&req.input_dtype()) {
+                .entry(field.path.clone())
+                .or_insert_with_key(|path| self.resident_path(path, ctx.session()));
+            if !fold
+                .add(
+                    slot,
+                    req,
+                    &field,
+                    table.iter().map(|t| (0..rows, t.as_ref())),
+                    ctx,
+                    |_, _| None,
+                )
+                .ok()?
+            {
                 return None;
             }
-            let mut start = 0;
-            for (zone, &end) in table.row_ends().iter().enumerate() {
-                let rows = end.checked_sub(start)?;
-                start = end;
-                if rows == 0 {
-                    continue;
-                }
-                let value = table
-                    .claim(zone, ctx)
-                    .ok()?
-                    .partial(req, rows, self.rows(), ctx)?;
-                state.merge_partial(slot, &value).ok()?;
-            }
         }
-        Some(state)
+        Some(fold.state)
     }
 }
 

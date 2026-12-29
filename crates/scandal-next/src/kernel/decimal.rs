@@ -13,6 +13,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_decimal_value_t
 use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, ScalarFnExprExt};
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -146,8 +147,8 @@ impl ScalarFnVTable for DecimalMath {
         let validity = left.validity()?.and(right.validity()?)?;
         let mask = validity.execute_mask(args.row_count(), ctx)?;
         // Read narrow inputs in place. Only the arithmetic needs i128.
-        let l = Operand::new(&left)?;
-        let r = Operand::new(&right)?;
+        let l = Operand::new(&left, &mask)?;
+        let r = Operand::new(&right, &mask)?;
         let values = (0..args.row_count()).map(|i| {
             let (a, b) = (l.at(i), r.at(i));
             let value = match out.0 {
@@ -180,7 +181,7 @@ enum Operand {
 }
 
 impl Operand {
-    fn new(array: &DecimalArray) -> VortexResult<Self> {
+    fn new(array: &DecimalArray, valid: &Mask) -> VortexResult<Self> {
         match array.values_type() {
             DecimalType::I64 => Ok(Self::Narrow(array.buffer())),
             DecimalType::I128 => Ok(Self::Wide(array.buffer())),
@@ -188,8 +189,10 @@ impl Operand {
                 let values = array
                     .buffer::<T>()
                     .iter()
-                    .map(|&v| {
+                    .enumerate()
+                    .map(|(i, &v)| {
                         <i128 as BigCast>::from(v)
+                            .or_else(|| (!valid.value(i)).then_some(0))
                             .ok_or_else(|| vortex_err!("decimal exceeds i128"))
                     })
                     .collect::<VortexResult<_>>()?;

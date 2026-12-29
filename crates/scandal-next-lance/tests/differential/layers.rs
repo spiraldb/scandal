@@ -14,7 +14,7 @@ use lance_file::version::ConcreteFileVersion;
 use scandal_next::fields::Path;
 use scandal_next::kernel::RowSet;
 use scandal_next::plan::{Cell, FieldOrdinal, Object, Plan};
-use scandal_next::scan::{Config, Query, Scan, Wanted};
+use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use scandal_next_lance::open;
 use vortex_expr::{col, gt_eq, lit};
 
@@ -341,4 +341,76 @@ fn nested_schemas() {
             );
         }
     }
+}
+
+#[test]
+fn nullable_struct_releases_page_bytes_before_end_of_file() {
+    let session = super::session();
+    let mut rng = Rng(99);
+    let rows = 65536;
+    let child = numbers(&mut rng, rows);
+    let batch =
+        RecordBatch::try_from_iter_with_nullable([("data", pair(&mut rng, child), true)]).unwrap();
+    let file = write(
+        &batch,
+        &Options {
+            version: ConcreteFileVersion::V2_2,
+            rows: 1024,
+            page: 4096,
+            settings: vec![],
+        },
+    );
+    let plan = load(&mut rng, open, &file, &session).unwrap();
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: true,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = Scan::open(
+        plan,
+        query,
+        Config {
+            reads: 1,
+            workers: 1,
+            memory: 32768,
+            ..Config::new(session)
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    let mut delivered = 0;
+    let mut sent = Vec::<bytes::Bytes>::new();
+    let mut released = 0;
+    loop {
+        match worker.step(|| 0).unwrap() {
+            Progress::Continue => (),
+            Progress::Idle => {
+                let read = scan.next_read(0).unwrap();
+                let span = read.span();
+                let start = span.offset as usize;
+                let bytes = bytes::Bytes::copy_from_slice(&file[start..start + span.len as usize]);
+                sent.push(bytes.clone());
+                read.complete(0, Ok(bytes.into()));
+            }
+            Progress::Output(batch) => {
+                delivered += batch.array.len();
+                if delivered <= rows * 3 / 4 {
+                    released = sent
+                        .iter()
+                        .filter(|b| b.is_unique())
+                        .map(|b| b.len())
+                        .sum::<usize>();
+                }
+            }
+            Progress::Done => break,
+        }
+    }
+    assert_eq!(delivered, rows);
+    assert!(
+        released > file.len() / 4,
+        "{released} of {} bytes released",
+        file.len()
+    );
 }

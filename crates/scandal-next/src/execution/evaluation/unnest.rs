@@ -3,19 +3,14 @@
 //! The output repeats the other columns of what is left.
 use super::lists::Keep;
 use super::*;
-use crate::condition::may_fail;
-use crate::fields::apply_bound_rebound;
+use crate::condition::{is_dynamic, may_fail};
 use crate::plan::UnnestSpec;
 use crate::query::BoundQuery;
-use vortex_array::arrays::{BoolArray, ConstantArray, bool::BoolArrayExt};
+use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{Field, FieldMask};
-use vortex_array::scalar::Scalar;
-use vortex_array::{ExecutionCtx, IntoArray};
-use vortex_error::VortexExpect;
 
 pub(crate) struct Unnest {
     pub column: usize,
-    pub test: Option<ConditionId>,
     pub masks: Vec<FieldMask>,
     pub keep: Option<Keep>,
 }
@@ -37,24 +32,15 @@ impl BoundQuery {
         // One that takes a null would no longer tell an empty list from one that it emptied.
         let wanted = &program.masks;
         let keep = match &spec.element_filter {
-            Some(test) if !may_fail(test) && !program.dynamic => {
-                let null =
-                    ConstantArray::new(Scalar::null(program.element.as_nullable()), 1).into_array();
-                let taken = !spec.null_handling.is_drop()
-                    && apply_bound_rebound(null, test)?
-                        .execute::<BoolArray>(ctx)?
-                        .to_mask_fill_null_false(ctx)?
-                        .true_count()
-                        > 0;
-                (!taken).then(|| {
+            Some(test) if !may_fail(test) && !is_dynamic(test) => (!program.null_passes(ctx)?)
+                .then(|| {
                     Keep::new(
                         program.predicates.clone(),
                         wanted.elem_filter_masks.clone(),
                         &wanted.elem_total_masks,
                         &program.element,
                     )
-                })
-            }
+                }),
             _ => None,
         };
         let masks = wanted
@@ -78,18 +64,15 @@ impl BoundQuery {
         // Projection already drops empty lists and applies the element filter.
         // If the list is the only output input, expanding it to parent numbers
         // first cannot save any sibling reads. Preserve limit and error order.
-        let test = (limited
+        if limited
             || fallible
             || spec.post_filter.is_some()
-            || self.projected > 1 && spec.element_filter.is_some())
-        .then(|| {
-            self.conditions
-                .expand(program.count.clone(), program.clone(), fallible)
-        })
-        .transpose()?;
+            || self.projected > 1 && spec.element_filter.is_some()
+        {
+            self.conditions.expand(program.count.clone(), fallible)?;
+        }
         self.unnest = Some(Unnest {
             column: own,
-            test,
             masks,
             keep,
         });
@@ -101,31 +84,6 @@ impl BoundQuery {
             Some((_, Output::Unnest(program))) => Some(&program.spec),
             _ => None,
         }
-    }
-}
-
-impl Program {
-    /// Cumulative output lengths for the packed parents of a limited expansion.
-    pub(super) fn output_ends(
-        &self,
-        cols: &[Column],
-        span: &Range<u64>,
-        rows: &RowSet,
-    ) -> VortexResult<Option<Vec<u64>>> {
-        let Some(unnest) = &self.query.unnest else {
-            return Ok(None);
-        };
-        let test = self
-            .query
-            .conditions
-            .get(unnest.test.vortex_expect("limited expansion"));
-        let batch = test
-            .input
-            .build(rows.len() as usize, |col| selected(&cols[col], span, rows))?;
-        let Some((_, Output::Unnest(expansion))) = &self.query.projection else {
-            unreachable!()
-        };
-        expansion.ends(batch, &mut self.ctx.clone()).map(Some)
     }
 }
 

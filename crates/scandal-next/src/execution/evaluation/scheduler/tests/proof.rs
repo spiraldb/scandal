@@ -1045,3 +1045,63 @@ fn rejected_catalog_groups_need_no_worker_turns() {
     assert_eq!(visit(64, 41), (turns, vec![41]));
     assert_eq!(visit(64, 64), visit(2, 2));
 }
+
+#[test]
+fn evidence_outside_the_buyers_rows_reaches_sibling_conditions() -> VortexResult<()> {
+    let plan = table(vec![ints([2, 4], &[2], 1)]);
+    let hint = dynamic(
+        CompareOperator::Gt,
+        || Some(3_i64.into()),
+        DType::Primitive(PType::I64, NonNullable),
+        true,
+        vortex_expr::col("a"),
+    );
+    let query = Query {
+        filter: Some(
+            vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(5_i64)).bind(plan.dtype())?,
+        ),
+        rows: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let program = Program::new(plan, query, crate::session::new_scan_session())?;
+    let mut tables = plan::Tables::default();
+    let zones = Arc::new(ZoneTable::from_zones(
+        DType::Primitive(PType::I64, NonNullable),
+        [1, 2].into(),
+        &[2_i64, 4].map(|v| Zone::from_constant(&v.into(), 1)),
+        &mut program.ctx.clone(),
+    )?);
+    tables
+        .bounds
+        .push((0..2, vec![(0, zones, Kind::TreeZones)]));
+    let proof = program.judge_in(&mut tables, Some((ConditionId(0), 1..2)))?;
+    assert_eq!(proof.1[1].2.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn maps_retire_by_range() -> VortexResult<()> {
+    let root = table(vec![ints([0], &[1], 0)]).dtype().clone();
+    let n = 32;
+    let plan = Plan::groups(root.clone(), (1..=n).map(|x| 2 * x).collect(), move |g| {
+        let base = g as u64 * 100;
+        let column = Arc::try_unwrap(ints([0, 1], &[2], base)).ok().unwrap();
+        let column = zoned(column, base + 50, 1, [0, 1].into_iter());
+        Ok((Children::resident(vec![column]), vec![]))
+    })?;
+    let scan = Ask {
+        workers: 1,
+        plan: Arc::new(Plan::unopened(n * 2, root, Cell::ready(Arc::new(plan)))),
+        filter: Some(small_keys()),
+        rows: None,
+        wanted: Wanted::All,
+        emit: None,
+    };
+    let before = MAP_VISITS.get();
+    assert_eq!(scan.positions().unwrap().len(), n as usize);
+    let visits = MAP_VISITS.get() - before;
+    assert!(visits > 0 && visits < 8 * n as usize, "{visits} map visits");
+    Ok(())
+}

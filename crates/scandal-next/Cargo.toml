@@ -45,6 +45,7 @@ vortex-session = { workspace = true }
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
+vortex-scan.workspace = true
 bolero = "0.13"
 scandal-next-core = { path = "../scandal-next-core", features = ["counts", "row-set-work"] }
 

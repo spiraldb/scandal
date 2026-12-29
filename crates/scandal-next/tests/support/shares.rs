@@ -239,6 +239,7 @@ pub fn lists(
     let files = file(bytes);
     let mut ctx = session.create_execution_ctx();
     let mut expected = [vec![], vec![], vec![]];
+    let mut parents = vec![];
     for i in 0..source.len() {
         let list = source.execute_scalar(i, &mut ctx).unwrap();
         let items = list.as_list().elements().unwrap_or_default();
@@ -251,6 +252,9 @@ pub fn lists(
                 1,
                 Scalar::null(source.dtype().as_list_element_opt().unwrap().as_nullable()),
             )
+        }
+        if items.iter().any(|item| !item.is_null()) {
+            parents.push(i as u64);
         }
         for item in items {
             push(1, item.clone());
@@ -292,11 +296,10 @@ pub fn lists(
     };
     for (i, (rows, places)) in actual.into_iter().enumerate() {
         assert_eq!(rows, expected[i], "list query {i}");
-        // Only row-preserving projections carry source addresses.
-        let addresses = if i == 0 {
+        let addresses = if i < 2 {
             RowSet::from_range(0..source.len() as u64)
         } else {
-            RowSet::empty()
+            RowSet::from_indices(parents.clone()).unwrap()
         };
         assert_eq!(places, addresses, "list query {i}");
     }

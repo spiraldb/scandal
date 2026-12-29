@@ -143,7 +143,7 @@ pub(super) trait Reader {
                     Restriction::Between((op(lower), a), (op(upper), b), negated),
                 ));
             }
-            if !expr.child(0).dtype().is_float()
+            if !super::is_float(expr.child(0).dtype())
                 && let (Some(a), Some(b)) = (self.operand(lo), self.operand(hi))
             {
                 let d = self.domain(i);
@@ -297,12 +297,7 @@ pub(super) fn compare(a: &Domain, op: Op, mode: FloatOrder, b: &Domain) -> Truth
         return result;
     }
     let order = |x: &Option<Scalar>, y: &Option<Scalar>| {
-        let (x, y) = (x.as_ref()?, y.as_ref()?);
-        if mode != FloatOrder::TotalOrder && x.dtype().is_float() && x.is_zero()? && y.is_zero()? {
-            Some(Ordering::Equal)
-        } else {
-            x.partial_cmp(y)
-        }
+        super::scalar_order(x.as_ref()?, y.as_ref()?, mode)
     };
     let low = order(&a.lo, &b.hi);
     let high = order(&a.hi, &b.lo);

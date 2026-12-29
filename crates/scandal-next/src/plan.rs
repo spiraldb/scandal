@@ -24,6 +24,7 @@ pub use aggregate::AggRequest;
 pub(crate) use aggregate::{NanPolicy, Reduction, SumKind};
 pub use emit::Emit;
 pub(crate) use fields::FieldMaskExt;
+pub(crate) use fields::field_step;
 pub use fields::{BoundFieldExt, FieldOrdinal};
 pub use float_extremum::{TotalOrderFloatExtremum, TotalOrderFloatOpts};
 pub use integer_sum::{IntegerSum, SumWidth};

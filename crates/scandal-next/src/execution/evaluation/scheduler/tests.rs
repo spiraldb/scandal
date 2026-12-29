@@ -14,6 +14,7 @@ use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::expr::dynamic;
+thread_local!(pub(super) static MAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 mod index;
@@ -385,7 +386,6 @@ fn check_cases(expand: bool) {
         } else {
             Wanted::First(limit)
         };
-        let unnested = matches!(case.emit, Emit::Unnest(_));
         let query = Query {
             rows: case.given,
             filter: Some(case.filter),
@@ -430,13 +430,9 @@ fn check_cases(expand: bool) {
             match step {
                 Progress::Idle | Progress::Continue => (),
                 Progress::Output(batch) => {
-                    // The output of an UNNEST has no place in the table.
-                    let mut at = batch.positions().into_iter();
-                    out.extend(
-                        values(&batch.array, &mut ctx)
-                            .into_iter()
-                            .map(|row| (at.next(), row)),
-                    );
+                    let positions = batch.positions();
+                    assert_eq!(positions.len(), batch.array.len());
+                    out.extend(positions.into_iter().zip(values(&batch.array, &mut ctx)));
                 }
                 Progress::Done => break,
             }
@@ -459,12 +455,7 @@ fn check_cases(expand: bool) {
             case.fails.is_none() || case.rows.len() as u64 >= limit,
             "no failure at seed {seed}"
         );
-        let mut expected: Vec<_> = case
-            .rows
-            .into_iter()
-            .take(limit as usize)
-            .map(|(at, row)| ((!unnested).then_some(at), row))
-            .collect();
+        let mut expected: Vec<_> = case.rows.into_iter().take(limit as usize).collect();
         if !ordered {
             out.sort_unstable();
             expected.sort_unstable()

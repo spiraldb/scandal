@@ -32,7 +32,6 @@ impl ColumnFacts {
     pub fn after_deletes(mut self) -> Self {
         self.distinct = self.distinct.map(|n| Cardinality::Estimate(n.rows()));
         self.nulls = self.nulls.filter(|n| *n == 0);
-        self.exact_extrema = false;
         self
     }
 

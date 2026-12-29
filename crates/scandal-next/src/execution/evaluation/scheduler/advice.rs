@@ -1,26 +1,93 @@
 //! Settlement makes output eligible. A later hint may remove rows using
 //! only columns that have already arrived. Nothing waits for a hint.
 use super::*;
+use vortex_mask::Mask;
 
 impl crate::condition::Condition {
     // Neighbours share the answer. Cutting a stretch cannot split this test.
     pub(super) fn page_test(&self) -> Option<usize> {
         match self.input.columns[..] {
-            [col] if !self.is_advice() && !self.can_fail() => Some(col),
+            [col] if !self.expands && !self.is_advice() && !self.can_fail() => Some(col),
             _ => None,
         }
     }
 }
 
+impl Strip {
+    // All decisions and host slices for this batch use the same live inputs.
+    pub(super) fn expansion(&self, expansion: &Arc<Expansion>) -> VortexResult<Arc<Expansion>> {
+        if !expansion.dynamic {
+            return Ok(expansion.clone());
+        }
+        self.expansion
+            .lock()
+            .get_or_insert_with(|| expansion.snapshot().map(Arc::new))
+            .clone()
+    }
+}
+
+impl File {
+    pub(super) fn positioned(&self, rows: &RowSet, array: ArrayRef) -> VortexResult<Batch> {
+        let start = self.base + rows.bounds().unwrap().start;
+        Ok(Batch::new(start, rows.shifted_forward(self.base)?, array))
+    }
+}
+
 impl Program {
+    pub(super) fn output_ends(
+        &self,
+        file: &File,
+        strip: &Strip,
+        rows: &RowSet,
+    ) -> VortexResult<Option<Vec<u64>>> {
+        let Some((_, Output::Unnest(e))) = &self.query.projection else {
+            return Ok(None);
+        };
+        let array = e.count.build(rows.len() as usize, |col| {
+            selected(&file.cols[col], &strip.decision.rows, rows)
+        })?;
+        let batch = file.positioned(rows, array)?;
+        strip
+            .expansion(e)?
+            .ends(batch, &mut self.ctx.clone())
+            .map(Some)
+    }
+
+    fn test_batch(
+        &self,
+        id: ConditionId,
+        file: &File,
+        strip: &Strip,
+        rows: &RowSet,
+        array: ArrayRef,
+    ) -> VortexResult<Mask> {
+        let c = self.query.conditions.get(id);
+        if !c.expands {
+            return c.filter(&array, &mut self.ctx.clone());
+        }
+        let Some((_, Output::Unnest(e))) = &self.query.projection else {
+            unreachable!()
+        };
+        let batch = file.positioned(rows, array)?;
+        let ends = strip.expansion(e)?.ends(batch, &mut self.ctx.clone())?;
+        let mut previous = 0;
+        Ok(Mask::from_indices(
+            ends.len(),
+            ends.into_iter().enumerate().filter_map(|(i, end)| {
+                let start = std::mem::replace(&mut previous, end);
+                (end > start).then_some(i)
+            }),
+        ))
+    }
     /// What passes before the first row that fails, and that row.
     pub(super) fn before_failure(
         &self,
         id: ConditionId,
-        cols: &[Column],
-        span: &Range<u64>,
+        file: &File,
+        strip: &Strip,
         under: &RowSet,
     ) -> VortexResult<(RowSet, u64)> {
+        let (cols, span) = (&file.cols, &strip.decision.rows);
         let c = self.query.conditions.get(id);
         let batch = c.input.build(under.len() as usize, |col| {
             selected(&cols[col], span, under)
@@ -28,7 +95,13 @@ impl Program {
         let (mut passed, mut good, mut bad) = (vortex_mask::Mask::new_false(0), 0, batch.len());
         while bad - good > 1 {
             let middle = good.midpoint(bad);
-            match c.filter(&batch.slice(0..middle)?, &mut self.ctx.clone()) {
+            match self.test_batch(
+                id,
+                file,
+                strip,
+                &under.delivery_prefix(middle as u64, false),
+                batch.slice(0..middle)?,
+            ) {
                 Ok(hits) => (passed, good) = (hits, middle),
                 Err(_) => bad = middle,
             }
@@ -50,14 +123,15 @@ impl Program {
     pub(super) fn test_rows(
         &self,
         (id, search, ticket): (ConditionId, Option<&crate::condition::Search>, &Ticket),
-        cols: &[Column],
-        span: &Range<u64>,
+        file: &File,
+        strip: &Strip,
         under: &RowSet,
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
     ) -> VortexResult<RowSet> {
         let start = now();
         // A stable unary test on a whole page can serve both neighbours.
+        let (cols, span) = (&file.cols, &strip.decision.rows);
         let c = self.query.conditions.get(id);
         #[cfg(test)]
         if self.query.top.is_some() && c.is_advice() && c.input.columns.len() > 1 {
@@ -103,6 +177,7 @@ impl Program {
             }
             RowSet::union_all(hits)
         } else if let [col] = c.input.columns[..]
+            && !c.expands
             && (search.is_some() || !c.can_fail())
         {
             let array = selected(&cols[col], span, under)?;
@@ -112,7 +187,7 @@ impl Program {
                 selected(&cols[col], span, under)
             })?;
             evaluated = batch.len() as u64;
-            under.try_intersect_by_rank(&c.filter(&batch, &mut self.ctx.clone())?)?
+            under.try_intersect_by_rank(&self.test_batch(id, file, strip, under, batch)?)?
         };
         Event::values_tested.add(evaluated);
         let (n, cut, full, ns) = (
@@ -182,8 +257,8 @@ impl File {
                     d.program.query.conditions.get(id).search().as_ref(),
                     &ticket,
                 ),
-                cols,
-                rows,
+                self,
+                strip,
                 &facts.0,
                 seat,
                 now,

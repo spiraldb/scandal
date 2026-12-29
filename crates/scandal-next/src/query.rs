@@ -219,9 +219,17 @@ pub(crate) fn integer_storage(dtype: &DType) -> bool {
 }
 
 impl BoundQuery {
+    pub(crate) fn decodes(&self, session: &VortexSession) -> Vec<Decode> {
+        // Each projected expression has the same shape for every input column.
+        let direct_pack = matches!(&self.projection, Some((_, Output::Project(e))) if e.is::<Pack>() && e.children().iter().all(|f| f.pure_field_path().is_some()));
+        (0..self.columns.len())
+            .map(|i| self.decode(i, session, direct_pack))
+            .collect()
+    }
+
     /// Bind once per column. A domain predicate needs codes, a row comparison
     /// shares values across lanes, and a projection can wait for export.
-    pub(crate) fn decode(&self, i: usize, session: &VortexSession) -> Decode {
+    fn decode(&self, i: usize, session: &VortexSession, direct_pack: bool) -> Decode {
         let column = &self.columns[i];
         let tests = self
             .conditions
@@ -267,8 +275,7 @@ impl BoundQuery {
         match output {
             Some(Output::Project(e)) if e.is_root() => direct,
             Some(Output::Project(e))
-                if e.is::<Pack>()
-                    && e.children().iter().all(|f| f.pure_field_path().is_some())
+                if direct_pack
                     && e.children().iter().filter(|f| column.matches(f)).count() == 1 =>
             {
                 direct

@@ -17,9 +17,11 @@ use crate::fields::{apply_bound_rebound, rebind_bound_expr};
 use crate::kernel::project::{
     apply_bound_with_row_idx, execute_projected_array, expr_contains_row_idx,
 };
-use crate::plan::{RowSet, UnnestSpec};
+use crate::plan::UnnestSpec;
+use crate::scan::Batch;
 use scandal_next_list::{Kind, Resolved};
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::expr::BoundExpression;
 
 pub(super) fn build_ends_array(ends: &[u64], last: u64) -> ArrayRef {
     if last <= i32::MAX as u64 {
@@ -29,22 +31,35 @@ pub(super) fn build_ends_array(ends: &[u64], last: u64) -> ArrayRef {
     }
 }
 
-fn row_indices(rows: &RowSet) -> ArrayRef {
-    let mut ids = BufferMut::<u64>::with_capacity(rows.len() as usize);
-    rows.visit_runs(|run| ids.extend(run));
-    PrimitiveArray::new(ids.freeze(), Validity::NonNullable).into_array()
+impl Batch {
+    pub(crate) fn apply(&self, expr: &BoundExpression) -> VortexResult<ArrayRef> {
+        if !expr_contains_row_idx(expr) {
+            return apply_bound_rebound(self.array.clone(), expr);
+        }
+        let mut ids = BufferMut::<u64>::with_capacity(self.rows.len() as usize);
+        self.rows.visit_runs(|run| ids.extend(run));
+        let ids = PrimitiveArray::new(ids.freeze(), Validity::NonNullable).into_array();
+        let ids = if let Some((ends, offset)) = &self.runs {
+            debug_assert_eq!(*offset, 0);
+            wrap_in_run_end(ends.clone(), ids, self.array.len())
+        } else {
+            ids
+        };
+        let rebound = rebind_bound_expr(expr, self.array.dtype())?;
+        apply_bound_with_row_idx(&rebound, &self.array, &ids)
+    }
 }
 
 impl Expansion {
     pub(super) fn assemble(
         &self,
-        decoded: ArrayRef,
+        mut decoded: Batch,
         map: &Resolved<'_, u64>,
         synthetic: bool,
         selected: Option<ArrayRef>,
         mut counts: Option<&mut Vec<u64>>,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+    ) -> VortexResult<Option<Batch>> {
         let spec = &self.spec;
         let input = self.input_dtype(counts.is_some());
         let mut total = 0u64;
@@ -53,8 +68,8 @@ impl Expansion {
         let mut gather = false;
         let counting = counts.is_some() && spec.post_filter.is_none();
         if !counting {
-            ends.reserve(decoded.len());
-            parents.reserve(decoded.len());
+            ends.reserve(decoded.array.len());
+            parents.reserve(decoded.array.len());
         }
         for list in map.lists() {
             let n = list.unnest_count(spec.null_handling, synthetic);
@@ -77,19 +92,18 @@ impl Expansion {
         }
         let len = usize::try_from(total)?;
         let ends_arr = build_ends_array(&ends, total);
-        let surviving = RowSet::from_indices(parents)?;
-        let parent = if !self.masks.project_parent && !synthetic {
-            None
-        } else if surviving.len() == decoded.len() as u64 {
-            Some(decoded)
-        } else {
+        let mut parent = (self.masks.project_parent || synthetic).then(|| decoded.array.clone());
+        if parents.len() != decoded.array.len() {
             let mask =
-                RowSet::from_range(0..decoded.len() as u64).subset_positional_mask(&surviving);
-            Some(super::materialize_filter_preserving_encodings(
-                decoded.filter(mask)?,
-                ctx,
-            )?)
-        };
+                Mask::from_indices(decoded.array.len(), parents.into_iter().map(|i| i as usize));
+            decoded.rows = decoded.rows.try_intersect_by_rank(&mask)?;
+            if let Some(array) = parent {
+                parent = Some(super::materialize_filter_preserving_encodings(
+                    array.filter(mask)?,
+                    ctx,
+                )?);
+            }
+        }
         let element = if input.is_none() || !self.masks.project_element {
             None
         } else {
@@ -120,7 +134,8 @@ impl Expansion {
             len,
         }
         .assemble(parent, element, input, spec.list_path.parts(), ctx)?;
-        finish_unnest_virtual_row(row, &ends_arr, &surviving, spec, counts, ctx)
+        decoded.array = row;
+        finish_unnest_virtual_row(decoded, ends_arr, spec, counts, ctx)
     }
 }
 
@@ -227,30 +242,15 @@ fn expand_struct_validity_with_run_end(
 }
 
 fn finish_unnest_virtual_row(
-    mut virtual_row: ArrayRef,
-    ends_arr: &ArrayRef,
-    surviving_parent_rows: &RowSet,
+    mut batch: Batch,
+    ends_arr: ArrayRef,
     spec: &UnnestSpec,
     counts: Option<&mut Vec<u64>>,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    // Evaluate both expressions against the same physical parents. The
-    // post-filter sees the original runs and projection sees the survivors.
-    let mut active_ends = ends_arr.clone();
-    let mut post_run_keep: Option<Mask> = None;
+) -> VortexResult<Option<Batch>> {
+    batch.runs = Some((ends_arr.clone(), 0));
     if let Some(post_expr) = &spec.post_filter {
-        let live_post = crate::condition::snapshot_dynamic_expr(post_expr);
-        let post = if expr_contains_row_idx(&live_post) {
-            let row_ids = wrap_in_run_end(
-                ends_arr.clone(),
-                row_indices(surviving_parent_rows),
-                virtual_row.len(),
-            );
-            let rebound = rebind_bound_expr(&live_post, virtual_row.dtype())?;
-            apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids)?
-        } else {
-            apply_bound_rebound(virtual_row.clone(), &live_post)?
-        };
+        let post = batch.apply(post_expr)?;
         let post_mask = post
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -270,49 +270,21 @@ fn finish_unnest_virtual_row(
         if surv == 0 {
             return Ok(None);
         }
-        if surv < virtual_row.len() {
+        if surv < batch.array.len() {
             let (filtered, new_ends, run_keep_mask) = filter_virtual_row_preserving_run_end(
-                virtual_row,
-                ends_arr,
+                batch.array,
+                &ends_arr,
                 &post_mask,
                 surv,
                 exec_ctx,
             )?;
-            virtual_row = filtered;
-            active_ends = new_ends;
-            post_run_keep = Some(run_keep_mask);
+            batch.array = filtered;
+            batch.runs = Some((new_ends, 0));
+            batch.rows = batch.rows.try_intersect_by_rank(&run_keep_mask)?;
         }
     }
-
-    let proj_expr = &spec.projection;
-    let out_arr = if proj_expr.is_root() {
-        virtual_row
-    } else if expr_contains_row_idx(proj_expr) {
-        let selected;
-        let parents = if let Some(mask) = post_run_keep {
-            selected = surviving_parent_rows.try_intersect_by_rank(&mask)?;
-            &selected
-        } else {
-            surviving_parent_rows
-        };
-        let parent_ids_arr = row_indices(parents);
-        let row_ids_arr = if parent_ids_arr.len() == 1 {
-            let sc = parent_ids_arr.execute_scalar(0, exec_ctx)?;
-            ConstantArray::new(sc, virtual_row.len()).into_array()
-        } else {
-            wrap_in_run_end(active_ends, parent_ids_arr, virtual_row.len())
-        };
-        let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
-        let applied = apply_bound_with_row_idx(&rebound, &virtual_row, &row_ids_arr)?;
-        execute_projected_array(applied, exec_ctx)?
-    } else {
-        let applied = apply_bound_rebound(virtual_row, proj_expr)?;
-        execute_projected_array(applied, exec_ctx)?
-    };
-
-    if out_arr.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(out_arr))
+    if !spec.projection.is_root() {
+        batch.array = execute_projected_array(batch.apply(&spec.projection)?, exec_ctx)?;
     }
+    Ok(Some(batch))
 }

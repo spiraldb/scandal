@@ -496,11 +496,7 @@ pub fn run(engine: &dyn ScanSource, mut setup: Setup) -> Outcome {
                         last_output = busy;
                         out.elapsed = out.elapsed.max(end);
                         // Ordered output means the order in which steps returned batches.
-                        out.batches.push(Batch {
-                            array: batch.array.clone(),
-                            rows: batch.rows.clone(),
-                            ..batch
-                        });
+                        out.batches.push(batch.clone());
                         queue.push(end, Event::Deliver(batch));
                         queue.push(end, Event::Worker(worker));
                     }

@@ -3,9 +3,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Weak};
 
+use super::Batch;
 use crate::kernel::RowSet;
 use crate::plan::Emit;
-use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
@@ -130,29 +130,6 @@ pub enum Progress {
     Idle,
     /// There is no more output for any worker.
     Done,
-}
-
-pub struct Batch {
-    /// Root positions in array order. Empty for aggregates and unnest.
-    pub rows: RowSet,
-    /// Projected fields, or a row per partial group with keys k0.. and
-    /// states a0.. in request order. A global reduction over no surviving
-    /// rows emits one identity row. The host merges before finalizing.
-    pub array: ArrayRef,
-    /// First row of the region the batch came from.
-    pub start: u64,
-    /// Counts the batches of a scan from zero without gaps. It is the output order, for a host whose
-    /// workers get batches out of order.
-    pub sequence: u64,
-}
-
-impl Batch {
-    /// Materialize the virtual address column only when requested by a host.
-    pub fn positions(&self) -> Vec<u64> {
-        let mut ids = Vec::with_capacity(self.rows.len() as usize);
-        self.rows.visit_runs(|run| ids.extend(run));
-        ids
-    }
 }
 
 /// One physical read, which the host starts now. It may cover several needs. Dropped instead of

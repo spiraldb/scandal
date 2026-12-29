@@ -49,13 +49,8 @@ impl Keep {
         element: &DType,
     ) -> Self {
         let rest = match element.as_struct_fields_opt() {
-            None => {
-                if reads.is_empty() {
-                    all.to_vec()
-                } else {
-                    vec![]
-                }
-            }
+            _ if reads.is_empty() => all.to_vec(),
+            None => vec![],
             // A field is read in one go, so one that lacks a part comes whole.
             Some(fields) => fields
                 .names()
@@ -188,7 +183,7 @@ impl<W> Arrived<'_, W> {
     pub(crate) fn lists(
         &self,
         plan: &ColumnPlan,
-        valid: Option<&Arc<ColumnPlan>>,
+        valid: Option<(u64, &Arc<ColumnPlan>)>,
         base: u64,
         rows: &RowSet,
         wanted: &Wanted<'_>,
@@ -202,9 +197,8 @@ impl<W> Arrived<'_, W> {
         else {
             unreachable!()
         };
-        let own = rows
-            .intersect(&RowSet::from_range(base..base + plan.rows()))
-            .shifted_back(base);
+        let selected = rows.intersect(&RowSet::from_range(base..base + plan.rows()));
+        let own = selected.shifted_back(base);
         let at = if sizes.is_some() {
             own.clone()
         } else {
@@ -212,7 +206,7 @@ impl<W> Arrived<'_, W> {
         };
         let whole = &vec![FieldMask::All].into();
         let flags = valid
-            .map(|v| self.chunk(v, base, rows, whole, ctx))
+            .map(|(origin, v)| self.chunk(v, origin, &selected, whole, ctx))
             .transpose()?;
         let starts = self.chunk(offsets, 0, &at, whole, ctx)?;
         let lengths = sizes
@@ -285,6 +279,11 @@ impl<W> Arrived<'_, W> {
                 wanted.masks.step(&Field::ElementType),
                 ctx,
             )?,
+            // A fieldless predicate has only a placeholder. The projected
+            // values carry the validity of the element itself.
+            Some((_, _, keep)) if keep.reads.is_empty() => {
+                self.elements(elements, map.rows(), keep.rest.clone(), ctx)?
+            }
             Some((_, seen, keep)) if keep.rest.is_empty() => Some(seen),
             Some((_, seen, keep)) => self
                 .elements(elements, map.rows(), keep.rest.clone(), ctx)?

@@ -9,14 +9,13 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::{DType, Field, FieldMask, FieldName, FieldPath};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::traversal::{FoldDownContext, FoldUp, NodeExt, NodeFolderContext};
 use vortex_expr::{ArrayExprExt, BoundLambda, Expression, Lambda};
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
-use crate::plan::{FieldMaskExt, UnnestSpec};
+use crate::plan::{FieldMaskExt, UnnestSpec, field_step};
 
 /// Partitioned parent and element [`FieldMask`]s extracted for [`UnnestSpec`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,10 +176,7 @@ impl NodeFolderContext for ReferencedFieldPaths {
             return Ok(FoldDownContext::Skip(()));
         }
 
-        if let Some(field_name) = node
-            .as_scalar()
-            .and_then(|scalar_fn| scalar_fn.as_opt::<GetItem>())
-        {
+        if let Some((field_name, _)) = field_step(node) {
             let appended = requested
                 .iter()
                 .map(|path| path.clone().push(Field::Name(field_name.clone())))
@@ -347,7 +343,7 @@ fn rebind_bound_expr_inner(
         && let Some(DType::List(elem_dt, _)) = children.first().map(BoundExpression::dtype)
         && !bound_lambda.is_bound_to(std::slice::from_ref(elem_dt.as_ref()))
     {
-        let unbound_lambda = unbind_bound_lambda(bound_lambda)?;
+        let unbound_lambda = unbind_lambda(bound_lambda, bound_lambda.body())?;
         let rebound_sf = ListTransform.bind(ListTransformOptions::Lambda(unbound_lambda));
         return BoundExpression::try_new(rebound_sf, children);
     }
@@ -355,9 +351,12 @@ fn rebind_bound_expr_inner(
     BoundExpression::try_new(scalar_fn.clone(), children)
 }
 
-fn unbind_bound_lambda(bound_lambda: &BoundLambda) -> VortexResult<Lambda> {
+pub(crate) fn unbind_lambda(
+    bound_lambda: &BoundLambda,
+    body: &BoundExpression,
+) -> VortexResult<Lambda> {
     let param_names = bound_lambda.params().names();
-    let body = unbind_lambda_body(bound_lambda.body(), param_names.as_ref())?;
+    let body = unbind_lambda_body(body, param_names.as_ref())?;
     Lambda::new(param_names.iter().cloned(), body)
 }
 
@@ -365,9 +364,8 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
     if expr.is_root() {
         return Ok(Expression::Root);
     }
-    if let Some(field_name) = expr.as_opt::<GetItem>()
-        && expr.children().len() == 1
-        && expr.child(0).is_root()
+    if let Some((field_name, parent)) = field_step(expr)
+        && parent.is_root()
         && params.contains(field_name)
     {
         return Ok(vortex_expr::var(field_name.clone()));
@@ -381,7 +379,7 @@ fn unbind_lambda_body(expr: &BoundExpression, params: &[FieldName]) -> VortexRes
         .as_scalar()
         .ok_or_else(|| vortex_err!("Expected scalar node in unbind_lambda_body"))?;
     if let Some(ListTransformOptions::Bound(inner)) = scalar_fn.as_opt::<ListTransform>() {
-        let inner_lambda = unbind_bound_lambda(inner)?;
+        let inner_lambda = unbind_lambda(inner, inner.body())?;
         return Expression::try_new(
             ListTransform.bind(ListTransformOptions::Lambda(inner_lambda)),
             children,

@@ -46,12 +46,13 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | RowSet, RowRanks, Mask | Kernel sets use ranges, runs, bitmaps, Roaring, or indices. Rank maps physical selections onto compact arrays. A mask indexes the array it accompanies. | `execution/evaluation/planning.rs`, `K/row_set/` | 110 |
 | Wanted, Keep, Resolved | Apply element evidence and predicates in element coordinates. Map the selected positions back to lists, including overlaps. | `decode/lists.rs` | 360 |
 | Membership, Unnest | Stop on a membership witness or bind the parent test that counts surviving occurrences for LIMIT. | `execution/evaluation/{elements,unnest}.rs` | 450 |
-| Expansion | Repeat parent fields and evaluate the post-filter and projection on the expanded rows. | `kernel/unnest/` | 805 |
+| Expansion | Share the live predicate snapshot between counting and projection. Repeat parent fields on the surviving elements. | `kernel/unnest/` | 805 |
 
 ## Core concurrency, memory, and pull-reads
 
 | Concept | Job and consumer | Where | Lines |
 | --- | --- | --- | ---: |
+| Batch | Track physical positions through filtering, repeated list elements and host slices. | `scan/batch.rs` | 80 |
 | Scan, Worker, Progress | Host polls for Output, Continue, Idle, or Done. ScanState keeps terminal errors through drain. | `scan/host.rs` | 375 |
 | Cursor, Run, seats | A seat takes one unit and republishes the tail. Live units include suspended work. Completion and cancellation wake seats. | `K/work/mod.rs` | 290 |
 | Partition, Stretch, Slot | Verify contiguous claims and delivery, settle once, count coverage. Slots also serialize makers and collect waiters. | `K/work/coverage.rs` | 200 |
@@ -74,7 +75,7 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Group, Catalog, Tables | Visit file roots, test resident claims, and track how far each generation has judged them. | `S/catalog.rs`, `S/plan.rs` | 605 |
 | Column, PageData, Layout | Install page grids, share decoded arrays and evaluations, start stretches on the coarsest tested grid. | `execution/evaluation/{pages,mod}.rs` | 805 |
 | File, Strip, Decision | File owns inputs, pages, and tables. Each strip tracks live rows, remaining tests, versions, pending error, and settlement. | `S/file.rs` | 905 |
-| Table, Inputs | The map turn names its table. An entries turn carries its purchase. Install each proof once and refine a payload after selection. | `S/evidence.rs` | 455 |
+| Maps, Bounds, Inputs | Index evidence by the strips that can use it and retire tables after the last user. | `S/file.rs`, `S/plan.rs`, `S/evidence.rs` | 605 |
 | Question, Ledger, History, Purchase | Keep the first guess and samples by generation. A pending probe counts as a miss for competitors. Its last owner settles or returns the reservation. | `execution.rs`, `ledger.rs` | 165 |
 | Price, Trip, Offer, companions | Charge transfer, shared CPU, and remaining wait. A companion can spend the exposed part of a trip. | `S/price.rs`, `S/io.rs` | 805 |
 | Test, Order, rest | Price an ordered strip through delivery. Pay each input at first use. Compare advice, proofs, and refinements with that continuation. | `S/finish.rs` | 175 |
@@ -82,7 +83,7 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Visit, Order, Cut, Best, Ranking | Visit promising ranges first. Local winners tighten advice. Final merge determines payload rows and ties. | `S/{order,winners}.rs`, `execution/{topn,rank}.rs` | 800 |
 | Spans, pieces, Seat | Split survivors at batch and page ends, price handoffs, assemble or reduce, retire after the last piece. | `S/reduce.rs` | 285 |
 | AggRequest, Reduction | Identify specialized reductions and check which partials can be combined or reordered. | `plan/aggregate.rs` | 255 |
-| Partials, extrema | Answer measures from exact statistics. Attained bounds can eliminate later work. | `aggregate.rs`, `execution/evaluation/pages.rs` | 860 |
+| ZoneFold, extrema | Check coverage and enclosing validity before merging exact statistics in row order. Attained bounds can eliminate later work. | `aggregate.rs`, `execution/evaluation/pages.rs` | 860 |
 | AccumulatorSet, groups | Evaluate shared expressions and accumulate scalar and grouped partials per seat. | `kernel/agg.rs`, `kernel/group_by.rs` | 850 |
 | Traffic, Records, Event, Stats | Read bills, seat-local totals, and optional operator counters for the host and cost feedback. | `scan/profile.rs`, `S/records.rs` | 225 |
 

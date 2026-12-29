@@ -70,7 +70,7 @@ impl Parts {
         );
         let mut starts = Vec::new();
         if !rep.is_empty() {
-            let max_rep = meanings.iter().filter(|m| m.is_list()).count() as u16;
+            let max_rep = u16::try_from(meanings.iter().filter(|m| m.is_list()).count())?;
             let visible = lance_encoding::repdef::max_visible_level(&meanings);
             let mut slot = 0;
             for (i, &level) in rep.iter().enumerate() {
@@ -80,7 +80,7 @@ impl Parts {
                 slot += usize::from(def.get(i).is_none_or(|&d| d <= visible));
             }
             vortex_ensure!(
-                slot == values.rows() as usize,
+                slot as u64 == values.rows(),
                 "Lance repetition stream and value count disagree"
             );
         }
@@ -94,32 +94,24 @@ impl Parts {
         })
     }
 
-    fn rows_started(&self) -> usize {
-        if self.rep.is_empty() {
-            self.values.rows() as usize
-        } else {
-            self.starts.len()
-        }
-    }
-
-    fn position(&self, row: usize) -> (usize, usize) {
+    fn position(&self, row: usize, items: usize) -> (usize, usize) {
         if self.rep.is_empty() {
             (row, row)
         } else {
             self.starts
                 .get(row)
                 .copied()
-                .unwrap_or((self.rep.len(), self.values.rows() as usize))
+                .unwrap_or((self.rep.len(), items))
         }
     }
 
     /// Slice in physical value coordinates, before attaching validity and dictionary.
     fn slice(&self, range: Range<usize>) -> VortexResult<Arc<Plan>> {
         vortex_ensure!(
-            range.end <= self.values.rows() as usize,
+            range.end as u64 <= self.values.rows(),
             "Lance levels exceed values"
         );
-        if range.start == 0 && range.end == self.values.rows() as usize {
+        if range.start == 0 && range.end as u64 == self.values.rows() {
             return Ok(Arc::clone(&self.values));
         }
         Ok(Arc::new(Plan::array(
@@ -152,14 +144,20 @@ impl Path {
         let (mut levels, mut values) = (Vec::new(), Vec::new());
         let mut starts = 0;
         for block in blocks {
+            let items = usize::try_from(block.values.rows())?;
+            let count = if block.rep.is_empty() {
+                items
+            } else {
+                block.starts.len()
+            };
             // A continuation at the head of a block belongs to the last
             // row of its predecessor. Only the first block needs trimming.
             let (begin, from) = if starts > rows.start {
                 (0, 0)
             } else {
-                block.position(rows.start - starts)
+                block.position(rows.start - starts, items)
             };
-            let (end, to) = block.position((rows.end - starts).min(block.rows_started()));
+            let (end, to) = block.position((rows.end - starts).min(count), items);
             levels.extend((begin..end).map(|i| {
                 (
                     block.rep.get(i).copied().unwrap_or(0),
@@ -169,7 +167,7 @@ impl Path {
             if to > from {
                 values.push(block.slice(from..to)?);
             }
-            starts += block.rows_started();
+            starts += count;
             if starts > rows.end {
                 break;
             }
@@ -240,7 +238,7 @@ impl Path {
                 values.rows() == leaf.valid.len() as u64,
                 "Lance leaf length mismatch"
             );
-            if pages.dtype.is_nullable() {
+            if pages.dtype.is_nullable() && pages.dtype != vortex_array::dtype::DType::Null {
                 values = Arc::new(Plan::nullable(values, leaf.flags())?);
             }
             if let Some(table) = &first.dictionary {

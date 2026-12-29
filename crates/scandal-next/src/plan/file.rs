@@ -11,6 +11,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use super::{Children, ColumnPlan, FieldOrdinal, Plan, Shape};
 
+type BindFields<T> = fn(&[Option<(&T, usize)>], &DType) -> VortexResult<ColumnPlan>;
 type Layout = [Option<(usize, usize)>];
 type Bind = dyn Fn(&[Arc<Plan>], &Layout, &DType) -> VortexResult<ColumnPlan> + Send + Sync;
 
@@ -73,7 +74,7 @@ impl Plan {
     pub fn with_physical_fields<T: Any + Send + Sync>(
         mut self,
         file: T,
-        bind: fn(&[Option<(&T, usize)>], &DType) -> VortexResult<ColumnPlan>,
+        bind: BindFields<T>,
     ) -> Self {
         self.file_metadata.get_or_insert_default().physical = Some(PhysicalField {
             file: Box::new(file),
@@ -311,6 +312,9 @@ impl ColumnPlan {
                 {
                     return flags.clone();
                 }
+            }
+            if let Some((_, flags)) = metadata.validity_sources.first() {
+                return flags.clone();
             }
         }
         self.clone()

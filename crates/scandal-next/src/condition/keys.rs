@@ -93,7 +93,7 @@ impl Keys {
             null = raw.iter().any(Option::is_none);
             let mut v = list.elements()?;
             v.retain(|x| {
-                let is_nan = x.as_primitive_opt().is_some_and(|p| p.is_nan());
+                let is_nan = super::domain::nan(x);
                 nan |= is_nan;
                 !x.is_null() && !is_nan
             });
@@ -217,7 +217,7 @@ fn ordered(dtype: &DType, mode: FloatOrder) -> bool {
     match dtype {
         DType::Struct(fields, _) => fields
             .fields()
-            .all(|f| (mode == FloatOrder::TotalOrder || !f.is_float()) && ordered(&f, mode)),
+            .all(|f| (mode == FloatOrder::TotalOrder || !super::is_float(&f)) && ordered(&f, mode)),
         DType::Primitive(..)
         | DType::Decimal(..)
         | DType::Utf8(_)
@@ -232,13 +232,5 @@ fn ordered(dtype: &DType, mode: FloatOrder) -> bool {
 }
 
 fn cmp(a: &Scalar, b: &Scalar, mode: FloatOrder) -> Ordering {
-    if mode != FloatOrder::TotalOrder
-        && a.dtype().is_float()
-        && a.is_zero() == Some(true)
-        && b.is_zero() == Some(true)
-    {
-        Ordering::Equal
-    } else {
-        a.partial_cmp(b).expect("one ordered element type")
-    }
+    super::scalar_order(a, b, mode).expect("one ordered element type")
 }

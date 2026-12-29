@@ -6,6 +6,7 @@ use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::{PValue, ScalarValue};
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -172,6 +173,15 @@ impl MembershipClause {
     }
 
     fn collect(pred: &BoundExpression, out: &mut Vec<Self>) {
+        // A live source promises a nullable boolean even when its current
+        // predicate cannot return null. Widening validity preserves every match.
+        if pred.is::<Cast>()
+            && pred.dtype().is_boolean()
+            && pred.dtype().is_nullable()
+            && pred.child(0).dtype().is_boolean()
+        {
+            return Self::collect(pred.child(0), out);
+        }
         if let Some(clause) = Self::single(pred) {
             out.push(clause);
             return;

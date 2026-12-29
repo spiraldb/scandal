@@ -145,6 +145,25 @@ impl Decoder {
         let buffers = (0..self.buffers)
             .map(|_| next(word(&mut at, self.large)?))
             .collect::<VortexResult<Vec<_>>>()?;
+        // A legacy RLE frame can contain more levels than the 16-bit
+        // count records. Both streams describe the same set of levels.
+        let mut inferred = None;
+        for (codec, bytes) in [(&self.repetition, &rep), (&self.levels, &nulls)] {
+            if let (Some(codec), Some(bytes)) = (codec, bytes)
+                && let Some(n) = codec.infer_num_values(bytes).map_err(external)?
+            {
+                // An eight-byte frame header, then a u16 value and u8 length per run.
+                const MAX_LEVELS: u64 = ((u16::MAX as u64 - 8) / 3) * u8::MAX as u64;
+                vortex_ensure!(
+                    n <= MAX_LEVELS
+                        && n % (u64::from(u16::MAX) + 1) == count
+                        && inferred.is_none_or(|prev| n == prev),
+                    "inconsistent Lance level counts"
+                );
+                inferred = Some(n);
+            }
+        }
+        let count = inferred.unwrap_or(count);
         let stream = |encoding: &Option<Box<dyn BlockDecompressor>>, bytes| {
             encoding
                 .as_ref()
@@ -512,4 +531,45 @@ pub(crate) fn nested(
         let weight = size_of_val(blocks.as_slice());
         Ok(Step::Ready(Blocks::Chunks(blocks), weight))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_encoding::compression::BlockCompressor;
+    use lance_encoding::data::{BlockInfo, FixedWidthDataBlock};
+    use lance_encoding::encodings::physical::rle::{RleDecompressor, RleEncoder};
+    use lance_encoding::encodings::physical::value::ValueDecompressor;
+    use lance_encoding::format::metadata;
+
+    #[test]
+    fn wrapped_repetition_count() {
+        let levels = vec![1u16; 65536 + 7];
+        let block = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_slice(Arc::from(levels.clone())),
+            bits_per_value: 16,
+            num_values: levels.len() as u64,
+            block_info: BlockInfo::new(),
+        });
+        let rep = BlockCompressor::compress(&RleEncoder::new(), block)
+            .unwrap()
+            .0
+            .unwrap();
+        let mut chunk = vec![7, 0];
+        chunk.extend((rep.len() as u16).to_le_bytes());
+        chunk.resize(ALIGN, 0);
+        chunk.extend_from_slice(&rep);
+        let decoder = Decoder {
+            repetition: Some(Box::new(RleDecompressor::new(16))),
+            levels: None,
+            values: Box::new(ValueDecompressor::from_flat(&metadata::Flat {
+                bits_per_value: 16,
+                data: None,
+            })),
+            buffers: 0,
+            large: false,
+        };
+        let (_, actual, _) = decoder.split(&LanceBuffer::from(chunk)).unwrap();
+        assert_eq!(actual.unwrap(), levels);
+    }
 }

@@ -251,15 +251,17 @@ impl File {
             if let Some(entries) = at.value(&values.entries().erase())? {
                 let dict = entries.downcast::<Dictionary>().unwrap();
                 let zone = self.tables.try_lock().and_then(|t| {
-                    t.bounds.iter().find_map(|(r, group)| {
-                        if r.start > page.start || r.end < page.end {
-                            return None;
-                        }
-                        group
-                            .iter()
-                            .find(|(c, _, _)| *c == col)
-                            .map(|(_, table, _)| (r.start, table.clone()))
-                    })
+                    self.maps(i)
+                        .flat_map(|m| t.bounds.at(&m.range))
+                        .find_map(|(r, group)| {
+                            if r.start > page.start || r.end < page.end {
+                                return None;
+                            }
+                            group
+                                .iter()
+                                .find(|(c, _, _)| *c == col)
+                                .map(|(_, table, _)| (r.start, table.clone()))
+                        })
                 });
                 let proof = test.entries(
                     page.clone(),
@@ -383,7 +385,7 @@ impl File {
                         tables
                             .bounds
                             .push((range.clone(), vec![(*col, table, *kind)]));
-                        Some(program.judge_in(&mut tables, before.bounds())?)
+                        Some(program.judge_in(&mut tables, before.bounds().map(|r| (id, r)))?)
                     }
                 } else {
                     None

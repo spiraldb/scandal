@@ -1291,3 +1291,59 @@ fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_bound_in_list_lambda() -> VortexResult<()> {
+    let reads = Arc::new(AtomicI32::new(0));
+    let source = reads.clone();
+    let dt = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let check = dynamic(
+        CompareOperator::Lt,
+        move || Some(i64::from(source.fetch_add(1, Atomic::Relaxed)).into()),
+        dt.clone(),
+        false,
+        vortex_expr::var("x"),
+    );
+    let body = and(check.clone(), check);
+    let list = DType::List(Arc::new(dt), Nullability::NonNullable);
+    let expr = vortex_functions::expr::list_transform(
+        vortex_expr::root(),
+        vortex_expr::Lambda::new(["x"], body)?,
+    )
+    .bind(&list)?;
+    let _ = snapshot_dynamic_expr(&expr)?;
+    assert_eq!(reads.load(Atomic::Relaxed), 1);
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct Tightening(AtomicI32);
+
+impl std::fmt::Display for Tightening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tightening")
+    }
+}
+
+impl vortex_functions::dynamic_expression::DynamicExpressionSource for Tightening {
+    fn generation(&self) -> u64 {
+        self.0.load(Atomic::Relaxed) as u64
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        let limit = 10 - self.0.fetch_add(1, Atomic::Relaxed);
+        vortex_expr::lt(col("0"), lit(limit)).bind(scope)
+    }
+}
+
+#[test]
+fn shared_predicate_uses_one_bound_for_different_arguments() -> VortexResult<()> {
+    let source = Arc::new(Tightening::default());
+    let check = |arg| vortex_functions::expr::dynamic_expression(source.clone(), vec![col(arg)]);
+    let dtype = root_dtype(Nullability::NonNullable);
+    let expr = and(check("a"), check("b")).bind(&dtype)?;
+    let frozen = snapshot_dynamic_expr(&expr)?;
+    assert_eq!(source.0.load(Atomic::Relaxed), 1);
+    assert!(!is_dynamic(&frozen));
+    Ok(())
+}

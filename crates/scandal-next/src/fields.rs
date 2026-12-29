@@ -187,9 +187,8 @@ impl Field {
     pub(crate) fn matches(&self, expr: &BoundExpression) -> bool {
         match &self.parent {
             None => expr.is_root(),
-            Some(parent) => {
-                expr.as_opt::<GetItem>() == Some(&self.name) && parent.matches(expr.child(0))
-            }
+            Some(parent) => crate::plan::field_step(expr)
+                .is_some_and(|(name, child)| name == self.name && parent.matches(child)),
         }
     }
 }
