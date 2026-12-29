@@ -275,16 +275,25 @@ impl<W> Scope<W> {
     }
 
     pub(crate) fn hold(&mut self, cells: Vec<Arc<dyn AnyCell>>) {
-        let mut lent = std::mem::take(&mut self.lent);
+        let mut spans = vec![];
         for cell in cells {
-            self.declare(&cell, &mut lent);
+            self.declare(&cell, &mut spans);
         }
-        self.lent = lent;
+        // All retained tails must be known before choosing the key for a prefix.
+        for span in spans {
+            self.declared_ranges.get_or_init(|| ());
+            let addr = self.short(&self.bind(span));
+            self.ranges(&addr)
+                .lock()
+                .entry(addr)
+                .and_modify(|slot| *slot = RangeOwner::Declared(slot.get()))
+                .or_insert(RangeOwner::Declared(None));
+        }
     }
 
-    fn declare(&self, cell: &Arc<dyn AnyCell>, lent: &mut Vec<Retained>) {
+    fn declare(&mut self, cell: &Arc<dyn AnyCell>, spans: &mut Vec<Span>) {
         if let Some(value) = cell.ready() {
-            lent.extend(value.downcast_ref::<Retained>().cloned());
+            self.lent.extend(value.downcast_ref::<Retained>().cloned());
             return;
         }
         let shared = self.intern(cell.clone());
@@ -298,16 +307,8 @@ impl<W> Scope<W> {
         }
         for need in cell.inputs() {
             match need {
-                Need::Value(child) => self.declare(child, lent),
-                Need::Bytes(span) => {
-                    self.declared_ranges.get_or_init(|| ());
-                    let addr = self.bind(*span);
-                    self.ranges(&addr)
-                        .lock()
-                        .entry(addr)
-                        .and_modify(|slot| *slot = RangeOwner::Declared(slot.get()))
-                        .or_insert(RangeOwner::Declared(None));
-                }
+                Need::Value(child) => self.declare(child, spans),
+                Need::Bytes(span) => spans.push(*span),
             }
         }
     }
@@ -615,12 +616,22 @@ mod tests {
 
     #[test]
     fn a_declared_block_survives_the_page_that_only_fetched_it() {
+        for len in [1, 2] {
+            declared_prefix(len);
+        }
+    }
+    fn declared_prefix(len: u32) {
         let span = Span {
             object: 0,
             offset: 0,
-            len: 1,
+            len,
         };
         let mut file = Scope::<()>::default();
+        file.lent.push(Retained {
+            object: 0,
+            offset: 1,
+            bytes: vec![2].into(),
+        });
         let (args, _) = file.keyed(vec![file.bind(span)]);
         file.hold(vec![
             Cell::read(span, |_| Ok(Step::Ready(42usize, 1))).erase(),
