@@ -22,18 +22,17 @@ pub(super) fn options(format: &Source, args: &[String]) -> VortexResult<Options>
             options.insert(spec.name.to_owned(), value.clone());
             named = rest;
         }
-        let mut pairs = named.chunks_exact(2);
-        for pair in pairs.by_ref() {
-            let key = &pair[0];
+        let (pairs, remainder) = named.as_chunks::<2>();
+        for [key, value] in pairs {
             vortex_ensure!(
                 table.options().iter().any(|s| s.name == key)
-                    && options.insert(key.clone(), pair[1].clone()).is_none(),
+                    && options.insert(key.clone(), value.clone()).is_none(),
                 "invalid or duplicate {} option {key}",
                 table.name()
             );
         }
         vortex_ensure!(
-            pairs.remainder().is_empty(),
+            remainder.is_empty(),
             "missing {} option value",
             table.name()
         );
