@@ -92,6 +92,10 @@ struct Stream(Batches);
 
 #[pymethods]
 impl Stream {
+    fn validate(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.detach(move || self.0.validate()).map_err(error)
+    }
+
     #[getter]
     fn residual(&self) -> Vec<usize> {
         self.0.residual.clone()
@@ -157,6 +161,10 @@ impl Pushdown {
 
 #[pymethods]
 impl Binding {
+    fn validate(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(move || self.0.validate()).map_err(error)
+    }
+
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         let schema = FFI_ArrowSchema::try_from(&self.0.schema).map_err(error)?;
         PyCapsule::new_with_value(py, schema, c"arrow_schema")

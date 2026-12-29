@@ -64,7 +64,7 @@ def _partitions(paths, directory, schema, hive_schema):
     return pl.LazyFrame._from_pyldf(plan).collect(engine="streaming")
 
 
-def _align(paths, bind, physical, constants, missing, extra):
+def _align(paths, one, physical, constants, missing, extra):
     """Check changing schemas lazily, including files reached after a prefix."""
     schema = pl.Schema({**physical, **constants.schema})
 
@@ -77,10 +77,12 @@ def _align(paths, bind, physical, constants, missing, extra):
             yield from slices(pl.concat([empty, *frames], rechunk=False).filter(predicate), batch_size)
             return
         columns = list(schema) if columns is None else columns
+        used = []
         for i, path in enumerate(paths):
             if n_rows == 0:
-                return
-            frame = bind([path])
+                break
+            frame = one(path)
+            used.append(frame._io_source._scandal_table)
             fields = frame.collect_schema()
             if extra == "raise" and (other := fields.keys() - physical.keys()):
                 raise pl.exceptions.SchemaError(f"extra columns outside the schema: {sorted(other)}")
@@ -111,6 +113,8 @@ def _align(paths, bind, physical, constants, missing, extra):
                 if predicate is not None and pushed is None:
                     batch = batch.filter(predicate)
                 yield batch
+        for table in used:
+            table.validate()
 
     return register_io_source(source, schema=schema, validate_schema=True)
 
@@ -136,10 +140,17 @@ def scan_files(
     if n_rows is not None and (not isinstance(n_rows, int) or n_rows < 0):
         raise TypeError("n_rows must be a non-negative integer")
 
+    held = {}
+
+    def one(path):
+        if path not in held:
+            return held.setdefault(path, bind([path]))
+        return held[path]
+
     align = schema is not None or missing_columns == "insert" or extra_columns == "ignore"
     hive = hive_partitioning and "=" in paths[0]
     if align or hive or include_file_paths is not None:
-        expected = pl.Schema(schema) if schema is not None else bind(paths[:1]).collect_schema()
+        expected = pl.Schema(schema) if schema is not None else one(paths[0]).collect_schema()
         constants = pl.DataFrame(height=len(paths))
         if hive:
             constants = _partitions(paths, directory, expected, hive_schema)
@@ -156,8 +167,10 @@ def scan_files(
         frame = bind(paths, ipc)
     if frame is None:
         if schema is None:
-            expected = bind(paths[:1]).collect_schema()
-        frame = _align(paths, bind, expected, constants, missing_columns, extra_columns)
+            expected = one(paths[0]).collect_schema()
+        one(paths[0])
+        one(paths[-1])
+        frame = _align(paths, one, expected, constants, missing_columns, extra_columns)
     if n_rows is not None:
         frame = frame.head(n_rows)
     if row_index_name is not None:

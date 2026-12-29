@@ -11,7 +11,7 @@ use scandal::kernel::wrapping_math::WrappingIntMath;
 use scandal::plan::{Emit, FieldOrdinal, RowSet};
 use scandal::scan::{Config, Memory, Query, Sources, Stats, Wanted};
 use scandal::values::Store;
-use scandal_store::{Files,now};
+use scandal_store::{lookup::LocalCheck,now};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -97,11 +97,18 @@ impl Host {
 pub struct Table {
     host: Arc<Host>,
     bound: source::Bound,
-    checks: Vec<Arc<Files>>,
+    checks: Vec<LocalCheck>,
     pub schema: Schema,
 }
 
 impl Table {
+    pub fn validate(&self) -> VortexResult<()> {
+        if let source::Bound::Files(files, ..) = &self.bound {
+            files.check_local()?;
+        }
+        self.checks.iter().try_for_each(LocalCheck::validate)
+    }
+
     /// The plugin's prefix counts source rows, including rows rejected by a filter.
     /// Dense physical positions can restrict the scan before filtering.
     pub fn scan(
@@ -193,9 +200,9 @@ impl Table {
         };
         let mut checks = self.checks.clone();
         let (input, plan) = self.bound.resolve(&self.host, filter, columns, &mut checks)?;
-        checks.push(Arc::clone(&input));
-        for files in &checks {
-            files.check_local()?;
+        checks.push(LocalCheck::Files(Arc::clone(&input)));
+        for check in &checks {
+            check.validate()?;
         }
         let host = &self.host;
         let wake = Arc::new(Notify::new());
@@ -282,7 +289,7 @@ pub struct Batches {
     scan: Arc<Running>,
     receive: mpsc::Receiver<(u64, Delivery)>,
     tasks: JoinSet<VortexResult<()>>,
-    checks: Vec<Arc<Files>>,
+    checks: Vec<LocalCheck>,
     remote: bool,
     pending: BTreeMap<u64, Delivery>,
     sequence: u64,
@@ -292,6 +299,10 @@ pub struct Batches {
 }
 
 impl Batches {
+    pub fn validate(&self) -> VortexResult<()> {
+        self.checks.iter().try_for_each(LocalCheck::validate)
+    }
+
     pub fn stats(&self) -> Stats {
         self.scan.stats()
     }
@@ -316,7 +327,7 @@ impl Batches {
                         if !self.pending.is_empty() {
                             return Err(vortex_err!("missing output batch {}", self.sequence));
                         }
-                        for files in &self.checks { files.check_local()?; }
+                        self.validate()?;
                         return Ok(None);
                     }
                 }

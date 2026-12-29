@@ -11,8 +11,34 @@ use scandal::scan::Memory;
 use scandal::values::Store;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::path::PathBuf;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
+
+#[derive(Clone)]
+pub enum LocalCheck {
+    Files(Arc<Files>),
+    Size(PathBuf, Option<Arc<Version>>),
+}
+
+impl LocalCheck {
+    fn version(path: &PathBuf) -> VortexResult<Option<Arc<Version>>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(Arc::new(Version::local(meta)?))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn validate(&self) -> VortexResult<()> {
+        match self {
+            Self::Files(files) => files.check_local(),
+            Self::Size(path, version) if &Self::version(path)? != version =>
+                Err(vortex_err!("file changed since bind: {}", path.display())),
+            Self::Size(..) => Ok(()),
+        }
+    }
+}
 
 type Locate<'a> = dyn Fn(&str) -> VortexResult<Location> + Send + Sync + 'a;
 
@@ -22,7 +48,7 @@ pub struct Resolver<'a> {
     session: &'a VortexSession,
     store: Arc<Store>,
     bank: Arc<Memory>,
-    local: Mutex<Vec<Arc<Files>>>,
+    local: Mutex<Vec<LocalCheck>>,
     listed: Mutex<HashMap<String, ObjectMeta>>,
 }
 
@@ -45,7 +71,7 @@ impl<'a> Resolver<'a> {
         }
     }
     /// Include all local manifests in validation, even across deferred lookups.
-    pub fn take_local(&self) -> Vec<Arc<Files>> {
+    pub fn take_local(&self) -> Vec<LocalCheck> {
         std::mem::take(&mut *self.local.lock())
     }
 
@@ -132,13 +158,13 @@ impl<'a> Resolver<'a> {
 
     async fn size(&self, path: &str) -> VortexResult<Option<u64>> {
         match (self.locate)(path)? {
-            Location::Path(p) => match tokio::task::spawn_blocking(move || std::fs::metadata(p))
-                .await
-                .map_err(|e| vortex_err!("{e}"))?
-            {
-                Ok(meta) => Ok(Some(meta.len())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
+            Location::Path(p) => {
+                let (path, version) = tokio::task::spawn_blocking(move || {
+                    LocalCheck::version(&p).map(|version| (p,version))
+                }).await.map_err(|e| vortex_err!("{e}"))??;
+                let size = version.as_ref().map(|v| v.len());
+                self.local.lock().push(LocalCheck::Size(path,version));
+                Ok(size)
             },
             Location::Object(store, url) => match store.head(url.prefix()).await {
                 Ok(meta) => Ok(Some(meta.size)),
@@ -158,7 +184,7 @@ impl<'a> Resolver<'a> {
         let listed = self.listed.lock();
         files.pin_listing(paths.iter().map(|p| listed.get(p).cloned()))?;
         if files.4 {
-            self.local.lock().push(Arc::clone(&files));
+            self.local.lock().push(LocalCheck::Files(Arc::clone(&files)));
         }
         Ok(files)
     }

@@ -70,7 +70,8 @@ def _input(v, index):
 def _batches(plan, advice=None):
     # The finish can project or slice the intermediate output.
     def source(columns, predicate, n_rows, batch_size):
-        for batch in plan.start(advice):
+        stream = plan.start(advice)
+        for batch in stream:
             df = pl.DataFrame(batch)
             if columns is not None:
                 df = df.select(pl.selectors.by_name(columns))
@@ -79,6 +80,8 @@ def _batches(plan, advice=None):
                 n_rows -= df.height
             if predicate is not None:
                 df = df.filter(predicate)
+            if n_rows == 0:
+                stream.validate()
             yield from slices(df, batch_size)
             if n_rows == 0:
                 break

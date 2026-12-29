@@ -56,7 +56,7 @@ impl Bound {
         host: &Host,
         filter: Option<&BoundExpression>,
         columns: Option<Vec<String>>,
-        checks: &mut Vec<Arc<Files>>,
+        checks: &mut Vec<crate::LocalCheck>,
     ) -> VortexResult<(Arc<Files>, Arc<Plan>)> {
         match self {
             Self::Files(input, plan, project) => {
