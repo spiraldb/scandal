@@ -9,15 +9,21 @@ impl ColumnSelection {
     /// Check all explicit paths, including paths hidden by a wider selection.
     pub(crate) fn bind(&self, schema: &DType) -> VortexResult<()> {
         super::check_names(schema)?;
-        if let Some(&FieldOrdinal(last)) = self.indices().and_then(|ids| ids.last()) {
-            let count = schema
-                .as_struct_fields_opt()
-                .map_or(1, |fields| fields.nfields());
-            if last >= count {
-                vortex_bail!("projection ordinal {last} out of bounds for {count} fields");
+        let masks = match self {
+            Self::Masks(masks) => masks,
+            Self::Indices(ids) => {
+                if let Some(&FieldOrdinal(last)) = ids.last() {
+                    let count = schema
+                        .as_struct_fields_opt()
+                        .map_or(1, |fields| fields.nfields());
+                    if last >= count {
+                        vortex_bail!("projection ordinal {last} out of bounds for {count} fields");
+                    }
+                }
+                return Ok(());
             }
-        }
-        for mask in &self.to_field_masks(schema) {
+        };
+        for mask in masks {
             let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
                 continue;
             };

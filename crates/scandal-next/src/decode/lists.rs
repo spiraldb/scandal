@@ -174,17 +174,9 @@ impl<W> Arrived<'_, W> {
         let mut kept = vec![];
         let mut arrays = vec![];
         let mut remaining = limit.unwrap_or(u64::MAX);
-        let mut candidates = map.rows().clone();
-        if let Some((test, path)) = keep
-            .test
-            .iter()
-            .find_map(|t| t.decided_by().map(|p| (t, p)))
-        {
-            let Some((_, rows)) = self.element_proofs(plan, map, test, path, None, ctx)? else {
-                return Ok(None);
-            };
-            candidates = rows;
-        }
+        let Some((_, candidates)) = self.element_proofs(plan, map, &keep.test, None, ctx)? else {
+            return Ok(None);
+        };
         for page in element_pages(plan, &candidates, limit.is_some()) {
             if remaining == 0 {
                 break;

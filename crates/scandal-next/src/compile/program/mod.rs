@@ -1,5 +1,4 @@
 //! Predicate normalization.
 mod intervals;
 
-pub(crate) struct Conjuncts;
-use Conjuncts as ScanProgram;
+use crate::condition::Conditions as ScanProgram;

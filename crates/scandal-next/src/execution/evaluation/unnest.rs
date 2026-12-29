@@ -4,16 +4,15 @@
 use super::lists::Keep;
 use super::*;
 use crate::DynamicExprUpdates;
-use crate::compile::{ScanMasks, apply_bound_rebound};
+use crate::compile::apply_bound_rebound;
 use crate::condition::may_fail;
 use crate::plan::UnnestSpec;
 use crate::query::BoundQuery;
 use vortex_array::arrays::{BoolArray, ConstantArray, bool::BoolArrayExt};
-use vortex_array::dtype::{DType, Field, FieldMask};
+use vortex_array::dtype::{Field, FieldMask};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::VortexExpect;
-use vortex_error::vortex_err;
 
 pub(crate) struct Unnest {
     pub column: usize,
@@ -23,41 +22,12 @@ pub(crate) struct Unnest {
 }
 
 impl BoundQuery {
-    pub(super) fn unnest(
-        &mut self,
-        root: &DType,
-        limited: bool,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
-        let Some((input, Output::Unnest(program))) = &self.projection else {
+    pub(super) fn unnest(&mut self, limited: bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let Some((_, Output::Unnest(program))) = &self.projection else {
             return Ok(());
         };
         let spec = &program.spec;
-        let path = spec.list_path.parts();
-        let shares = |i: usize, parts: &[Field]| {
-            parts
-                .iter()
-                .zip(self.columns[i].names())
-                .all(|(part, name)| matches!(part,Field::Name(n) if n==name))
-        };
-        let own = (0..self.projected)
-            .find(|&i| self.columns[i].names().len() == path.len() && shares(i, path))
-            .ok_or_else(|| vortex_err!("no list to unnest"))?;
-
-        // Count only needs the list and the post-filter's parent fields.
-        let post = spec
-            .post_filter
-            .as_ref()
-            .map(ScanMasks::referenced_field_masks)
-            .unwrap_or_default();
-        let input = input.map(&|i| {
-            (shares(i, path)
-                || post.iter().any(|mask| match mask {
-                    FieldMask::All => true,
-                    FieldMask::Exact(p) | FieldMask::Prefix(p) => shares(i, p.parts()),
-                }))
-            .then_some(i)
-        });
+        let own = program.column;
         let fallible = spec
             .element_filter
             .iter()
@@ -66,7 +36,7 @@ impl BoundQuery {
 
         // A filter that can fail waits for the test, which sees only rows that all the others kept.
         // One that takes a null would no longer tell an empty list from one that it emptied.
-        let element = UnnestSpec::elem_dtype(root, &spec.list_path)?;
+        let element = UnnestSpec::element(&self.columns[own].dtype)?;
         let wanted = &program.masks;
         let keep = match &spec.element_filter {
             Some(test) if !may_fail(test) && DynamicExprUpdates::new(test).is_none() => {
@@ -106,27 +76,6 @@ impl BoundQuery {
             })
             .collect();
 
-        // Tests see the whole list, in a column of its own.
-        if self
-            .conditions
-            .iter()
-            .any(|c| c.input.columns.contains(&own))
-        {
-            let at = self.projected;
-            self.columns.insert(at, self.columns[own].clone());
-            self.demanded += 1;
-            for c in self.conditions.iter_mut() {
-                c.input = c.input.map(&|i| {
-                    Some(if i == own {
-                        at
-                    } else if i >= at {
-                        i + 1
-                    } else {
-                        i
-                    })
-                });
-            }
-        }
         // Projection already drops empty lists and applies the element filter.
         // If the list is the only output input, expanding it to parent numbers
         // first cannot save any sibling reads. Preserve limit and error order.
@@ -134,7 +83,10 @@ impl BoundQuery {
             || fallible
             || spec.post_filter.is_some()
             || self.projected > 1 && spec.element_filter.is_some())
-        .then(|| self.conditions.expand(input, program.clone(), fallible))
+        .then(|| {
+            self.conditions
+                .expand(program.count.clone(), program.clone(), fallible)
+        })
         .transpose()?;
         self.unnest = Some(Unnest {
             column: own,
@@ -198,6 +150,7 @@ impl crate::query::BoundQuery {
             if column == unnest.column {
                 let spec = self.spec().unwrap();
                 let limit = (cap != u64::MAX
+                    && field.nullable_parents().next().is_none()
                     && self.conditions.len() == 1
                     && self.rows.is_none()
                     && spec.null_handling.is_drop()

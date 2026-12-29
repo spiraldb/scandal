@@ -275,11 +275,9 @@ impl Program {
         if !program.plan.is_dense() {
             program.query.drop_deleted()?
         }
-        program.query.unnest(
-            &program.plan.dtype().clone(),
-            program.limit != u64::MAX,
-            &mut program.ctx.clone(),
-        )?;
+        program
+            .query
+            .unnest(program.limit != u64::MAX, &mut program.ctx.clone())?;
 
         let mut groups = program.enter(ordered, scope)?;
         let has_catalog = groups

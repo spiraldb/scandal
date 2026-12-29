@@ -35,6 +35,10 @@ Metadata parsing and shared inputs are expressed as `Cell<T>` values:
 
 `Advice` carries monotone runtime predicates (such as hash-join bounds or Top-N cutoffs) that may tighten during execution and can never fail. Because the host rechecks advisory candidates, a host using `Candidates` owns its final row limit; an exact `First(n)` scan ends as soon as its prefix holds enough survivors.
 
+`Fields` binds each requested struct path to its ordinals, nullable ancestors and column slot. An expression's masks describe which values it needs, including fields below list elements. Its `Input` assembles those columns in schema order. The expression determines output order. Schema evolution resolves a different question for each file, choosing a physical field by ID or name, checking promotion, or supplying a constant for a missing field.
+
+`UNNEST` binds its predicate against the element schema. Element zones can exclude positions before decoding. Offsets and sizes map surviving positions to parent occurrences, including overlaps. A limit counts occurrences after parent validity and post-filtering.
+
 ## 3. Evidence lattice
 
 For each filtered column path, runs of rows track a `Domain` of remaining possible values — lower and upper bounds, null and NaN presence flags, and dictionary vocabularies — evaluated under three-valued SQL `Truth` collapsed only at the `WHERE` boundary.

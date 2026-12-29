@@ -13,5 +13,4 @@ pub use evidence::EvidenceEvaluator;
 pub use mask::apply_bound_rebound;
 pub(crate) use mask::{ScanMasks, rebind_bound_expr};
 pub use membership::MembershipClause;
-pub(crate) use program::Conjuncts;
 pub use stats_expr::ZoneStats;

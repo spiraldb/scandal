@@ -19,13 +19,19 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBuffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::compile::{ScanMasks, mask::UnnestMaskSplit};
+use crate::compile::{
+    ScanMasks,
+    mask::{UnnestMaskSplit, rebind_bound_expr_to_dtype},
+};
 use crate::condition::Conditions;
-use crate::fields::Fields;
+use crate::fields::{Fields, Input};
 use crate::kernel::RowSet;
 use crate::plan::{DynamicExprUpdates, FieldMaskExt, UnnestSpec};
 use filter::materialize_filter_preserving_encodings;
 use std::sync::Arc;
+use vortex_array::dtype::FieldMask;
+use vortex_array::expr::BoundExpression;
+use vortex_functions::list_transform::ListTransform;
 
 /// The predicate and output share the same element coordinates. Only the
 /// parent fields needed to decide a post-filter are required before a limit.
@@ -33,29 +39,50 @@ pub(crate) struct Expansion {
     pub spec: UnnestSpec,
     pub masks: UnnestMaskSplit,
     pub predicates: Arc<Conditions>,
+    pub column: usize,
+    pub count: Input,
     post_input: Option<DType>,
     dynamic: bool,
 }
 
 impl Expansion {
     pub fn bind(
-        spec: UnnestSpec,
+        mut spec: UnnestSpec,
         masks: UnnestMaskSplit,
         row: &DType,
         element: &DType,
+        fields: &mut Fields,
+        list: &crate::fields::Field,
     ) -> VortexResult<Self> {
+        // Bind nested lambdas once to the element fields the projection reads.
+        if let Some(input) = &masks.virtual_input
+            && input != row
+            && spec.projection.contains::<ListTransform>()?
+        {
+            spec.projection = rebind_bound_expr_to_dtype(&spec.projection, input)?;
+        }
         let dynamic = spec
             .element_filter
             .as_ref()
             .and_then(DynamicExprUpdates::new)
             .is_some();
         let filter = spec.element_filter.as_ref().filter(|_| !dynamic);
-        let (predicates, _) = Conditions::bind(&mut Fields::new(element), filter, &[])?;
-        let post_input = spec
+        let predicates = Conditions::bind(&mut Fields::new(element), filter, &[])?;
+        let post = spec
             .post_filter
             .as_ref()
-            .map(|expr| ScanMasks::referenced_field_masks(expr).project_dtype(row));
+            .map(ScanMasks::referenced_field_masks);
+        let post_input = post.as_ref().map(|m| m.project_dtype(row));
+        let mut paths = post.unwrap_or_default();
+        paths.push(FieldMask::Exact(spec.list_path.clone()));
+        let dependencies = fields.read(paths)?;
+        let count = fields.input(
+            &dependencies,
+            &BoundExpression::new_root(fields.root.dtype.clone()),
+        )?;
         Ok(Self {
+            count,
+            column: fields.take_list(list),
             spec,
             masks,
             predicates: Arc::new(predicates),
@@ -192,7 +219,7 @@ impl Expansion {
         let live;
         let predicates = if self.dynamic {
             let expr = crate::compile::snapshot_dynamic_expr(spec.element_filter.as_ref().unwrap());
-            live = Conditions::bind(&mut Fields::new(elements.dtype()), Some(&expr), &[])?.0;
+            live = Conditions::bind(&mut Fields::new(elements.dtype()), Some(&expr), &[])?;
             &live
         } else {
             self.predicates.as_ref()

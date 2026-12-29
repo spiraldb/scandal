@@ -136,10 +136,8 @@ impl Membership {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let test = self.test.iter().next().unwrap();
-        let path = test.decided_by().unwrap();
-        let rest = &path[1..];
         let Some((mut hits, unknown)) =
-            at.element_proofs(elements, map, test, rest, Some(self.positive), ctx)?
+            at.element_proofs(elements, map, &self.test, Some(self.positive), ctx)?
         else {
             return Ok(None);
         };
@@ -196,25 +194,40 @@ impl<W> crate::decode::Arrived<'_, W> {
         &self,
         elements: &Arc<ColumnPlan>,
         map: &Resolved<'_, u64>,
-        test: &crate::condition::Condition,
-        rest: &crate::plan::FieldPath,
+        tests: &Conditions,
         positive: Option<bool>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(RowSet, RowSet)>> {
         let at = self;
-        let path = test.decided_by().unwrap();
-        let mut cells: Vec<_> = elements.zone_cells(rest, false).collect();
-        if let [field] = rest
-            && matches!(elements.shape(), Shape::Struct { .. })
-        {
-            let child = elements.field(field.0)?;
-            cells.extend(child.zone_cells(&[], false));
+        // A membership lambda has one argument enclosing the element.
+        // A single enumeration keeps a purchased map's index stable on resume.
+        let mut cells = vec![];
+        let mut inputs = vec![];
+        for test in tests.iter() {
+            let Some(path) = test.decided_by() else {
+                continue;
+            };
+            let rest = &path[usize::from(positive.is_some())..];
+            let bind = |(_, cell)| (test, path, cell);
+            cells.extend(elements.zone_cells(rest, false).map(bind));
+            let child = if let [field, ..] = rest
+                && matches!(elements.shape(), Shape::Struct { .. })
+            {
+                let child = elements.field(field.0)?;
+                cells.extend(child.zone_cells(&rest[1..], false).map(bind));
+                child
+            } else {
+                elements.clone()
+            };
+            if !inputs.iter().any(|c| Arc::ptr_eq(c, &child)) {
+                inputs.push(child);
+            }
         }
         let mut cold = vec![];
         let mut pending = at.probe.take();
         let mut hits = RowSet::empty();
         let mut unknown = map.rows().clone();
-        for (i, (_, cell)) in cells.into_iter().enumerate() {
+        for (i, (test, path, cell)) in cells.into_iter().enumerate() {
             if unknown.is_empty() {
                 break;
             }
@@ -266,22 +279,17 @@ impl<W> crate::decode::Arrived<'_, W> {
         {
             let mut data = vec![];
             let mut shared = vec![];
-            let child = match rest {
-                [field] if matches!(elements.shape(), Shape::Struct { .. }) => {
-                    elements.field(field.0)?
-                }
-                _ => elements.clone(),
-            };
-            if crate::decode::page_inputs(
-                &child,
-                &unknown,
-                at.scope,
-                &mut data,
-                &mut shared,
-                &mut vec![],
-            )
-            .is_ok()
-            {
+            if inputs.iter().all(|child| {
+                crate::decode::page_inputs(
+                    child,
+                    &unknown,
+                    at.scope,
+                    &mut data,
+                    &mut shared,
+                    &mut vec![],
+                )
+                .is_ok()
+            }) {
                 data.extend(shared);
                 let quote = scheduler::Price::of(io, workers, spans);
                 if let Some((buy, args)) =

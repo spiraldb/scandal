@@ -17,13 +17,15 @@ use truth::Truth;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use crate::DynamicExprUpdates;
+#[cfg(test)]
+use crate::FieldOrdinal;
 use crate::compile::membership::prepare_membership;
-use crate::compile::{Conjuncts, DictPushdownCompiler, MembershipClause, ScanMasks};
+use crate::compile::{DictPushdownCompiler, MembershipClause, ScanMasks};
 use crate::kernel::RowSet;
 use crate::kernel::dict_filter::eval_codes_mask;
 use crate::kernel::unnest::Expansion;
 use crate::plan::BoundFieldExt;
-use crate::{DynamicExprUpdates, FieldOrdinal};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -146,15 +148,14 @@ impl Conditions {
         advice: &[Advice],
     ) -> VortexResult<Self> {
         vortex_ensure!(root.is_struct(), "conditions need a struct root");
-        Self::bind(&mut Fields::new(root), filter, advice).map(|(conditions, _)| conditions)
+        Self::bind(&mut Fields::new(root), filter, advice)
     }
 
     pub(crate) fn bind(
         schema: &mut Fields,
         filter: Option<&BoundExpression>,
         advice: &[Advice],
-    ) -> VortexResult<(Self, usize)> {
-        let mut demanded = schema.columns.len();
+    ) -> VortexResult<Self> {
         vortex_ensure!(
             filter.is_none_or(|f| f.dtype().is_boolean()),
             "filter must be boolean"
@@ -169,15 +170,12 @@ impl Conditions {
                 whole.is_root_bound_to(&schema.root.dtype),
                 "condition is bound to a different root dtype"
             );
-            for expr in Conjuncts::split_conjuncts(Some(whole), None).0 {
+            for expr in Self::split_conjuncts(Some(whole), None).0 {
                 let id = ConditionId(u32::try_from(conditions.len())?);
                 conditions.push(Condition::compile(id, schema, expr, is_advice)?);
             }
-            if !is_advice {
-                demanded = schema.columns.len();
-            }
         }
-        Ok((Self(conditions), demanded))
+        Ok(Self(conditions))
     }
 
     /// One more test, before those that are there.
@@ -210,10 +208,6 @@ impl Conditions {
         (test.input, test.fallible, test.expands) = (input, fallible, Some(expansion));
         self.0.push(test);
         Ok(self.0.last().unwrap().id)
-    }
-
-    pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, Condition> {
-        self.0.iter_mut()
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Condition> {
@@ -251,7 +245,7 @@ impl Condition {
             "a filter must not change, and may be given as advice instead: {expr}"
         );
         let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
-        let fields = fields_read(schema, ScanMasks::referenced_field_masks(&expr))?;
+        let fields = schema.read(ScanMasks::referenced_field_masks(&expr))?;
         let input = schema.input(&fields, &expr)?;
         let fallible = !is_advice && may_fail(&expr);
         let proofs = Proofs::compile(&expr, is_advice, generation, &fields);
@@ -723,28 +717,6 @@ fn has_values(expr: &BoundExpression) -> bool {
     expr.as_opt::<DynamicComparison>()
         .is_none_or(|dynamic| dynamic.scalar().is_some())
         && expr.children().iter().all(has_values)
-}
-
-pub(crate) fn fields_read(
-    schema: &mut Fields,
-    masks: Vec<FieldMask>,
-) -> VortexResult<SmallVec<[Arc<Binding>; 2]>> {
-    let mut fields = SmallVec::<[Arc<Binding>; 2]>::new();
-    for mask in masks {
-        let field = match &mask {
-            FieldMask::Exact(path) | FieldMask::Prefix(path) => schema.named(path.parts())?,
-            FieldMask::All => schema.root.clone(),
-        };
-        if field.path.is_empty() && schema.root.dtype.is_struct() {
-            return (0..schema.root.dtype.as_struct_fields().nfields())
-                .map(|i| schema.get(&[FieldOrdinal(i)]))
-                .collect();
-        }
-        fields.push(field);
-    }
-    fields.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    fields.dedup_by(|part, field| part.path.starts_with(&field.path));
-    Ok(fields)
 }
 
 #[cfg(test)]

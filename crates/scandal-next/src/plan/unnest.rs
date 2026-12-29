@@ -72,7 +72,7 @@ impl UnnestSpec {
         Ok((element, field.nulls().next().is_some()))
     }
 
-    fn element(dtype: &DType) -> VortexResult<DType> {
+    pub(crate) fn element(dtype: &DType) -> VortexResult<DType> {
         match dtype {
             DType::List(element, _) | DType::FixedSizeList(element, _, _) => {
                 Ok(element.as_ref().clone())

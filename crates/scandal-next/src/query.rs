@@ -14,7 +14,7 @@ use vortex_expr::{col, eq, lit};
 
 use vortex_session::VortexSession;
 
-use crate::condition::{Conditions, fields_read};
+use crate::condition::Conditions;
 use crate::fields::{Field, Fields, Input};
 use crate::scan::{Query, Wanted};
 
@@ -41,8 +41,6 @@ pub(crate) struct BoundQuery {
     pub(crate) deletes: bool,
     /// How the scan evaluates UNNEST.
     pub(crate) unnest: Option<crate::execution::evaluation::unnest::Unnest>,
-    /// Projected columns plus required filter dependencies. Advice can use only what is available.
-    pub(crate) demanded: usize,
 }
 
 impl BoundQuery {
@@ -111,12 +109,11 @@ impl BoundQuery {
                     expr.is_root_bound_to(root),
                     "projection is bound to a different root dtype"
                 );
-                let masks = ScanMasks::compute_for_emit(&expr);
-                let dependencies = fields_read(&mut fields, masks.to_field_masks(root))?;
-                (fields.input(&dependencies, &expr)?, Output::Project(expr))
+                (fields.projection(&expr)?, Output::Project(expr))
             }
             Emit::Unnest(spec) => {
-                let element = UnnestSpec::elem_dtype(root, &spec.list_path)?;
+                let list = fields.named(spec.list_path.parts())?;
+                let element = UnnestSpec::element(&list.dtype)?;
                 let row = UnnestSpec::virtual_row_dtype(root, &spec.list_path, spec.null_handling)?;
                 for (filter, dtype) in [(&spec.element_filter, &element), (&spec.post_filter, &row)]
                 {
@@ -132,13 +129,11 @@ impl BoundQuery {
                     "invalid UNNEST projection"
                 );
                 let masks = ScanMasks::split_unnest_masks(&spec);
-                let dependencies = fields_read(&mut fields, masks.physical_root_masks.clone())?;
-                let input =
-                    fields.input(&dependencies, &BoundExpression::new_root(root.clone()))?;
-                (
-                    input,
-                    Output::Unnest(Arc::new(Expansion::bind(*spec, masks, &row, &element)?)),
-                )
+                let dependencies = fields.read(masks.physical_root_masks.iter().cloned())?;
+                let root_expr = BoundExpression::new_root(root.clone());
+                let input = fields.input(&dependencies, &root_expr)?;
+                let expansion = Expansion::bind(*spec, masks, &row, &element, &mut fields, &list)?;
+                (input, Output::Unnest(Arc::new(expansion)))
             }
             Emit::Aggregate {
                 keys,
@@ -175,19 +170,19 @@ impl BoundQuery {
                 let root_expr = BoundExpression::new_root(root.clone());
                 for req in &requests {
                     let refs = req.referenced_field_masks();
-                    let dependencies = fields_read(&mut fields, refs.clone())?;
                     if zones {
+                        let dependencies = fields.read(refs.iter().cloned())?;
                         measures.push(fields.input(&dependencies, &root_expr)?);
                     }
                     masks.extend(refs);
                 }
-                let dependencies = fields_read(&mut fields, masks)?;
+                let dependencies = fields.read(masks)?;
                 let input = fields.input(&dependencies, &root_expr)?;
                 (input, Output::Aggregate { keys, requests })
             }
         });
         let projected = fields.columns.len();
-        let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
+        let conditions = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
         let rows = if top.as_ref().is_some_and(|order| order.k() == 0) {
             Some(RowSet::empty())
         } else {
@@ -204,7 +199,6 @@ impl BoundQuery {
                 projected,
                 deletes: false,
                 unnest: None,
-                demanded,
             },
             limit,
         ))
