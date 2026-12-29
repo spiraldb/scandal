@@ -12,7 +12,7 @@ use vortex_array::arrays::{
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::scalar::Scalar;
-use vortex_array::{Array, ArrayParts, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{Array, ArrayParts, ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_temporal::datetime::{Date, TimeUnit};
 
