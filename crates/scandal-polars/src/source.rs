@@ -70,7 +70,7 @@ impl Bound {
                 let resolver = host.resolver(&input.storage, &input.store);
                 resolver.resume(&input.listed);
                 let (plan, metadata) = host
-                    .pool
+                    .pools.for_input(input.storage.remote())
                     .block_on(table.plan(filter)?.run_async(&resolver))?;
                 let files =
                     resolver.snapshot(&plan, metadata.as_ref().or(input.metadata.as_ref()))?;
@@ -99,7 +99,7 @@ impl Host {
         get: Option<crate::Credentials>,
         glob: bool,
     ) -> VortexResult<(Storage, Vec<String>)> {
-        self.pool
+        self.pools.remote
             .block_on(Storage::expand(paths, options, get, glob))
     }
 
@@ -119,6 +119,7 @@ impl Host {
         };
         let resolver = self.resolver(&storage, &store);
         let formats = &self.formats;
+        let pool = self.pools.for_input(storage.remote());
         let bound = match formats.source(name)?.bind(&options)? {
             Source::File(reader) => {
                 let places = paths
@@ -126,7 +127,7 @@ impl Host {
                     .map(|p| storage.location(p))
                     .collect::<VortexResult<_>>()?;
                 for path in &paths {
-                    self.pool
+                    pool
                         .block_on(reader.check(path)?.run_async(&resolver))?;
                 }
                 let files = Files::new(
@@ -137,8 +138,7 @@ impl Host {
                 )?;
                 files.pin_listing(paths.iter().map(|p| storage.meta(p)))?;
                 let load = |i| files.load(i, &self.session, Arc::clone(&self.bank));
-                let sample = self
-                    .pool
+                let sample = pool
                     .block_on(try_join_all(Directory::sample(files.len()).map(load)))?;
                 let session = self.session.clone();
                 let directory = Arc::clone(&files);
@@ -222,7 +222,7 @@ impl Host {
                     LinkEstimate::LOCAL_DISK
                 };
                 let open = reader.open(&paths[0], &options, formats, &self.session, link)?;
-                let (table, metadata) = self.pool.block_on(open.run_async(&resolver))?;
+                let (table, metadata) = pool.block_on(open.run_async(&resolver))?;
                 let listed = resolver.pending(&table.plan(None)?) ;
                 Bound::Table(
                     table,

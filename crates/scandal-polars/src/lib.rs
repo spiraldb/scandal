@@ -1,4 +1,4 @@
-//! A shared, bounded worker pool behind Polars' single ordered IO iterator.
+//! Bounded local and network runtimes behind Polars' ordered IO iterator.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -38,11 +38,29 @@ pub use files::{Credentials, Settings, Storage};
 /// Decode one Polars list literal into its constituent Arrow arrays.
 pub type DecodeList = fn(&[u8]) -> Option<Vec<ArrayRef>>;
 
+// Blocking positional reads and long runs of ready decode work must never
+// occupy the worker that polls network sockets.
+struct Pools {
+    local: Runtime,
+    remote: Runtime,
+}
+
+impl Pools {
+    fn new(workers: usize) -> VortexResult<Self> {
+        let build = |name| Builder::new_multi_thread().enable_all().worker_threads(workers).thread_name(name).build();
+        Ok(Self { local: build("scandal-local")?, remote: build("scandal-remote")? })
+    }
+
+    fn for_input(&self, remote: bool) -> &Runtime {
+        if remote { &self.remote } else { &self.local }
+    }
+}
+
 pub struct Host {
     formats: Formats,
     decode_list: DecodeList,
     pub session: VortexSession,
-    pool: Runtime,
+    pools: Pools,
     workers: usize,
     bank: Arc<Memory>,
     store: Arc<Store>,
@@ -64,16 +82,11 @@ impl Host {
         let workers = threads
             .max(1)
             .min(std::thread::available_parallelism()?.get());
-        let pool = Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(workers)
-            .thread_name("scandal")
-            .build()?;
         Ok(Arc::new(Self {
             formats,
             decode_list,
             session,
-            pool,
+            pools: Pools::new(workers)?,
             workers,
             bank: Memory::new(Config::DEFAULT_MEMORY),
             store: Store::with_workers(Config::DEFAULT_MEMORY, workers),
@@ -206,6 +219,7 @@ impl Table {
         config.notify = Arc::new(move || signal.notify_waiters());
         config.reader = Arc::clone(&config.notify);
         let scan = Arc::new(job.open(plan, config)?);
+        let remote = queue.is_some();
         let export = Field::new_struct("", schema.fields, false);
         let (send, receive) = mpsc::channel(host.workers);
         let mut tasks = JoinSet::new();
@@ -243,7 +257,7 @@ impl Table {
                     }
                     Ok(())
                 },
-                host.pool.handle(),
+                host.pools.for_input(remote).handle(),
             );
         }
         Ok(Batches {
@@ -252,6 +266,7 @@ impl Table {
             receive,
             tasks,
             checks,
+            remote,
             pending: BTreeMap::new(),
             sequence: 0,
             mask: None,
@@ -268,6 +283,7 @@ pub struct Batches {
     receive: mpsc::Receiver<(u64, Delivery)>,
     tasks: JoinSet<VortexResult<()>>,
     checks: Vec<Arc<Files>>,
+    remote: bool,
     pending: BTreeMap<u64, Delivery>,
     sequence: u64,
     /// Indices of the original conjuncts Polars must evaluate.
@@ -282,7 +298,7 @@ impl Batches {
 
     pub fn take_next(&mut self) -> VortexResult<Option<ArrayRef>> {
         let host = Arc::clone(&self.host);
-        host.pool.block_on(async {
+        host.pools.for_input(self.remote).block_on(async {
             loop {
                 if let Some((frame, consumed)) = self.pending.remove(&self.sequence) {
                     let _ = consumed.send(());
@@ -313,5 +329,30 @@ impl Drop for Batches {
     fn drop(&mut self) {
         self.scan.cancel();
         self.tasks.abort_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pools;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn local_read_does_not_block_network_progress() {
+        let pools = Pools::new(1).unwrap();
+        let (release, wait) = mpsc::channel();
+        let (started, busy) = mpsc::channel();
+        let local = pools.for_input(false).spawn(async move {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        busy.recv().unwrap();
+        let (reply, ready) = mpsc::channel();
+        pools.for_input(true).spawn(async move { let _ = reply.send(()); });
+        let progress = ready.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        pools.local.block_on(local).unwrap();
+        progress.unwrap();
     }
 }
