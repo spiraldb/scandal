@@ -96,8 +96,7 @@ impl TargetField {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaEvolution {
     file_defaults: FxHashMap<i32, Scalar>,
-    table_dtype: DType,
-    fields: Arc<[TargetField]>,
+    root: Arc<TargetField>,
 }
 
 impl SchemaEvolution {
@@ -116,8 +115,7 @@ impl SchemaEvolution {
         vortex_ensure!(table_dtype.is_struct(), "expected table struct");
         Ok(Self {
             file_defaults: FxHashMap::default(),
-            fields: TargetField::children_of(&table_dtype).into(),
-            table_dtype,
+            root: Arc::new(TargetField::new("", table_dtype)),
         })
     }
 
@@ -129,21 +127,27 @@ impl SchemaEvolution {
         let struct_fields = StructFields::new(names.into(), dtypes);
         Self {
             file_defaults: FxHashMap::default(),
-            table_dtype: DType::Struct(struct_fields, nullability),
-            fields: fields.into(),
+            root: Arc::new(TargetField {
+                name: "".into(),
+                physical_name: None,
+                field_id: None,
+                initial_default: None,
+                dtype: DType::Struct(struct_fields, nullability),
+                children: fields,
+            }),
         }
     }
 
     /// Returns the target logical `DType::Struct`.
     #[must_use]
-    pub const fn table_dtype(&self) -> &DType {
-        &self.table_dtype
+    pub fn table_dtype(&self) -> &DType {
+        &self.root.dtype
     }
 
     /// Returns the target field specifications.
     #[must_use]
     pub fn fields(&self) -> &[TargetField] {
-        &self.fields
+        &self.root.children
     }
 
     /// Fields in root row coordinates. Element statistics belong to a different domain.
@@ -173,8 +177,8 @@ impl SchemaEvolution {
         }
         let mut out = Vec::new();
         walk(
-            &self.fields,
-            self.table_dtype.nullability(),
+            self.fields(),
+            self.table_dtype().nullability(),
             &mut Vec::new(),
             &mut out,
         );
@@ -216,7 +220,7 @@ impl SchemaEvolution {
             identify: |_: Option<i32>, _: &str, id| Ok(id),
             seen: FxHashSet::default(),
         }
-        .resolve(None, &self.fields, &self.table_dtype, physical, ids, &[])
+        .resolve(&self.root, physical, ids, &[], false)
     }
 
     /// Bind a file schema without opening any child. Constants such as directory
@@ -240,7 +244,7 @@ impl SchemaEvolution {
     ) -> VortexResult<Arc<Plan>> {
         vortex_ensure!(
             constants.windows(2).all(|pair| pair[0].0 < pair[1].0)
-                && constants.last().is_none_or(|p| p.0 < self.fields.len()),
+                && constants.last().is_none_or(|p| p.0 < self.fields().len()),
             "expected unique partition constants in field order"
         );
         let mut binding = Binding {
@@ -250,14 +254,13 @@ impl SchemaEvolution {
             seen: FxHashSet::default(),
         };
         let fields = binding.resolve(
-            None,
-            &self.fields,
-            &self.table_dtype,
+            &self.root,
             file.dtype(),
             file.field_ids().unwrap_or_default(),
             constants,
+            false,
         )?;
-        file.project_file(&self.table_dtype, fields)
+        file.project_file(self.table_dtype(), fields)
     }
 
     pub fn missing(dtype: &DType) -> VortexResult<Scalar> {
@@ -279,13 +282,15 @@ struct Binding<'a, F> {
 impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding<'_, F> {
     fn resolve(
         &mut self,
-        parent: Option<i32>,
-        targets: &[TargetField],
-        to: &DType,
+        parent: &TargetField,
         from: &DType,
         ids: &[FieldIds],
         constants: &[(usize, Scalar)],
+        masked: bool,
     ) -> VortexResult<Vec<FieldMapping>> {
+        let targets = &parent.children;
+        let to = &parent.dtype;
+        let masked = masked || to.is_nullable();
         super::fields::check_names(to)?;
         super::fields::check_names(from)?;
         let names = self.names;
@@ -310,14 +315,21 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
             ids.is_empty() || ids.len() == fields.nfields(),
             "physical field ID count does not match schema"
         );
+        let arity = to
+            .as_struct_fields_opt()
+            .map_or(fields.nfields(), |f| f.nfields());
+        vortex_ensure!(targets.len() == arity, "expected {arity} children of {to}");
         let use_ids = targets.iter().any(|f| f.field_id.is_some());
         let use_names = targets.iter().any(|f| f.field_id.is_none());
         let mut by_id = FxHashMap::default();
         let mut by_name = FxHashMap::default();
         for (i, name) in fields.names().iter().enumerate() {
             if use_ids
-                && let Some(id) =
-                    (self.identify)(parent, name.as_ref(), ids.get(i).and_then(|f| f.id))?
+                && let Some(id) = (self.identify)(
+                    parent.field_id,
+                    name.as_ref(),
+                    ids.get(i).and_then(|f| f.id),
+                )?
             {
                 vortex_ensure!(self.seen.insert(id), "duplicate physical field ID {id}");
                 by_id.insert(id, i);
@@ -351,7 +363,9 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                 );
             }
             let ty = &target.dtype;
-            if *ty == DType::Null {
+            if *ty == DType::Null
+                && index.and_then(|i| fields.field_by_index(i)) != Some(DType::Null)
+            {
                 out.push(FieldMapping::Constant(Scalar::null(ty.clone())));
             } else if let Some(i) = index {
                 let source = fields.field_by_index(i).expect("physical field");
@@ -360,14 +374,15 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                     DType::Struct(..) | DType::List(..) | DType::FixedSizeList(..) | DType::Map(..)
                 ) {
                     let children = ids.get(i).map_or(&[][..], |f| f.children.as_slice());
-                    let nested = self.resolve(
-                        target.field_id,
-                        &target.children,
-                        ty,
-                        &source,
-                        children,
-                        &[],
-                    )?;
+                    let nested = self.resolve(target, &source, children, &[], masked)?;
+                    if let DType::Map(map, _) = ty
+                        && map.keys_sorted()
+                    {
+                        vortex_ensure!(
+                            matches!(&nested[0], FieldMapping::Physical(_)),
+                            "mapping changes sorted map keys"
+                        );
+                    }
                     if !SchemaEvolution::is_safe_promotion(&source, ty)
                         || !FieldMapping::identity(&nested)
                     {
@@ -388,13 +403,7 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                     .and_then(|id| self.schema.missing_default(id));
                 // A null identity partition for a required child proves that
                 // every parent is null. The child still needs a typed slot.
-                let value = if !ty.is_nullable()
-                    && supplied.is_some_and(Scalar::is_null)
-                    && self
-                        .schema
-                        .row_fields()
-                        .iter()
-                        .any(|(_, f)| f.field_id == target.field_id && f.dtype.is_nullable())
+                let value = if !ty.is_nullable() && supplied.is_some_and(Scalar::is_null) && masked
                 {
                     Scalar::default_value(ty)
                 } else {
