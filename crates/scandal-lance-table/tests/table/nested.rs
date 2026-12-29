@@ -297,5 +297,7 @@ async fn required_child_rejects_stored_nulls() -> Result<()> {
     // y is null only under a null parent. x also has a null in a present parent.
     assert_eq!(scan(&root, &manifest, &[y], None)?.columns[0][1], None);
     assert!(scan(&root, &manifest, &[x], None).is_err());
+    manifest.schema.fields[0].nullable = false;
+    assert!(scan(&root, &manifest, &[y], None).is_err());
     Ok(())
 }

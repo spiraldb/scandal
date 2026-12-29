@@ -55,7 +55,7 @@ impl Blocks {
 
 pub(crate) struct Leaf {
     pub pages: Pages,
-    pub sizes: Vec<Option<usize>>,
+    pub sizes: Vec<(Option<usize>, bool)>,
     pub metadata: Cell<Arc<ColumnInfo>>,
 }
 
@@ -67,7 +67,11 @@ struct Page {
 
 impl Leaf {
     fn stride(&self) -> u64 {
-        self.sizes.iter().flatten().map(|&n| n as u64).product()
+        self.sizes
+            .iter()
+            .filter_map(|p| p.0)
+            .map(|n| n as u64)
+            .product()
     }
 
     fn pages(&self, info: &ColumnInfo, rows: u64) -> VortexResult<Vec<Page>> {

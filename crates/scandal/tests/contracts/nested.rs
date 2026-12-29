@@ -325,7 +325,7 @@ fn required_empty_struct_needs_no_physical_values() -> VortexResult<()> {
         StructFields::new(Default::default(), vec![]),
         Nullability::NonNullable,
     );
-    let empty = TargetField::new("e", ty).bind_paths(2, |_, _| Ok(None))?;
+    let empty = scandal::plan::PhysicalPath::bind(&ty, 2, |_, _| Ok(None))?;
     let plan = group(vec![empty, ints([3, 4])]);
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()])?;
     let (rows, reads) = run(plan, emit, None, Wanted::All);

@@ -70,7 +70,7 @@ mod deletes;
 mod directory;
 mod file;
 pub use directory::Names;
-pub use file::{FieldIds, PhysicalPath};
+pub use file::{Ancestors, FieldIds, PhysicalPath};
 mod index;
 mod list;
 pub use index::{Candidates, Index};

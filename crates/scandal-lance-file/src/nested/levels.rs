@@ -7,8 +7,8 @@ use lance_encoding::format::EncodingUtils;
 use lance_encoding::repdef::DefinitionInterpretation as Meaning;
 use scandal::plan::{Children, ColumnPlan as Plan};
 use vortex_array::IntoArray;
-use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, Struct};
+use vortex_array::arrays::BoolArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::page::Pages;
@@ -118,15 +118,14 @@ impl Parts {
             let values = self.values.array_value()?;
             let n = range.len() as u64;
             let columns = fields
-                .fields()
-                .enumerate()
-                .map(|(i, ty)| {
+                .names()
+                .iter()
+                .cloned()
+                .zip(fields.fields())
+                .map(|(name, ty)| {
                     let range = range.clone();
                     Arc::new(Plan::array(n, ty, values.clone(), move |a| {
-                        a.as_opt::<Struct>()
-                            .ok_or_else(|| vortex_err!("expected packed Lance struct"))?
-                            .unmasked_field(i)
-                            .slice(range.clone())
+                        a.get_item(name.clone())?.slice(range.clone())
                     }))
                 })
                 .collect();
@@ -155,7 +154,7 @@ impl Path {
     pub fn decode(
         blocks: &[Arc<Parts>],
         rows: Range<usize>,
-        sizes: &[Option<usize>],
+        sizes: &[(Option<usize>, bool)],
         pages: &Pages,
     ) -> VortexResult<Self> {
         let first = blocks
@@ -198,20 +197,21 @@ impl Path {
                 break;
             }
         }
-        // A manifest can tighten nullability after verifying the data. Only
-        // level one denotes a null leaf here. Higher levels mask the parent.
-        if !pages.dtype.is_nullable() && matches!(meanings.first(), Some(Meaning::NullableItem)) {
-            vortex_ensure!(
-                !levels.iter().any(|&(_, def)| def == 1),
-                "null in a required Lance column"
-            );
-        }
         let mut layers = Vec::with_capacity(meanings.len());
         let mut base = 0;
         // Collapse one repeated domain at a time. Retain outer null/empty
         // markers until their own layer consumes them. Fixed lists group
         // only visible slots, so an empty parent never shifts the next row.
-        for (i, (&meaning, &size)) in meanings.iter().zip(sizes.iter().rev()).enumerate() {
+        for (i, (&meaning, &(size, nullable))) in
+            meanings.iter().zip(sizes.iter().rev()).enumerate()
+        {
+            // Only this layer's null marker is illegal. Null ancestors still mask it.
+            if !nullable && !meaning.is_all_valid() {
+                vortex_ensure!(
+                    !levels.iter().any(|&(_, def)| def == base + 1),
+                    "null in a required Lance field"
+                );
+            }
             let end = base + meaning.num_def_levels();
             let limit = end + lance_encoding::repdef::max_visible_level(&meanings[i + 1..]);
             let mut valid = Vec::new();

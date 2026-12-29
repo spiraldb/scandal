@@ -356,6 +356,8 @@ fn repeated_ids_follow_logical_elements() {
         optional group ys (LIST) = 5 { repeated group ys_tuple { optional int32 a = 6; } }
         optional group zs (LIST) = 7 { repeated group list = 99 { optional int32 element = 8; } }
         optional group m (MAP) = 9 { repeated group key_value = 98 { required int32 key = 10; optional int32 value = 11; } }
+        repeated group legacy = 12 { optional int32 a = 13; optional int32 b = 14; }
+        repeated int32 ids = 15;
     }").unwrap();
     let writer =
         SerializedFileWriter::new(Vec::new(), Arc::new(schema), Default::default()).unwrap();
@@ -377,7 +379,9 @@ fn repeated_ids_follow_logical_elements() {
             vec![None],
             vec![None],
             vec![Some(8)],
-            vec![Some(10), Some(11)]
+            vec![Some(10), Some(11)],
+            vec![None],
+            vec![None]
         ]
     );
     assert_eq!(children(&ids[0].children[0]), [Some(3), Some(4)]);

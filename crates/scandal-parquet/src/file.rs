@@ -90,12 +90,25 @@ fn has_ids(field: &Type) -> bool {
 
 // The repeated wrappers around a list element or map entry are storage
 // details. Only the logical fields have Iceberg identities.
-fn field_ids(field: &Type, leaf: &mut usize, selected: Option<&[usize]>) -> Option<FieldIds> {
+fn field_ids(
+    field: &Type,
+    repeated_parent: bool,
+    leaf: &mut usize,
+    selected: Option<&[usize]>,
+) -> Option<FieldIds> {
     let info = field.get_basic_info();
     let mut children = Vec::new();
     if field.is_group() {
         for child in field.get_fields() {
-            if let Some(node) = field_ids(child, leaf, selected) {
+            if let Some(node) = field_ids(
+                child,
+                matches!(
+                    info.converted_type(),
+                    ConvertedType::LIST | ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE
+                ),
+                leaf,
+                selected,
+            ) {
                 // Apply the Parquet LIST compatibility rules before projection.
                 // Two-level groups are elements in their own right.
                 let wrapper = child.is_group()
@@ -124,6 +137,9 @@ fn field_ids(field: &Type, leaf: &mut usize, selected: Option<&[usize]>) -> Opti
         if selected.is_some_and(|indices| indices.binary_search(&i).is_err()) {
             return None;
         }
+    }
+    if !repeated_parent && info.repetition() == Repetition::REPEATED {
+        children = vec![FieldIds { id: None, children }];
     }
     Some(FieldIds {
         id: info.has_id().then(|| info.id()),
@@ -204,6 +220,7 @@ impl File {
                         .start;
                     field_ids(
                         &fields[root],
+                        false,
                         &mut leaf,
                         self.projection.as_ref().map(|p| p.leaves[i].as_slice()),
                     )

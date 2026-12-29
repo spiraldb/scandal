@@ -17,7 +17,9 @@ use lance_file::reader::EncodedBatchReaderExt;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use prost::Message;
-use scandal::plan::{Bound, Cell, Children, PhysicalPath, Plan, SchemaEvolution, Span, Step};
+use scandal::plan::{
+    Ancestors, Bound, Cell, Children, PhysicalPath, Plan, SchemaEvolution, Span, Step,
+};
 use vortex_array::dtype::DType;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -330,7 +332,7 @@ impl File {
     fn nested(
         columns: &[Option<(&Arc<Self>, usize)>],
         dtype: &DType,
-        depth: usize,
+        depth: &Ancestors,
     ) -> VortexResult<PhysicalPath> {
         let (first, _) = columns
             .iter()

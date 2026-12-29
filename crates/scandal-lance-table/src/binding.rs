@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hashbrown::HashMap;
 use lance_core::datatypes::Field;
 use scandal::fields::Path;
-use scandal::plan::{Cell, ColumnPlan, FieldOrdinal, PhysicalPath, Plan, Step, TargetField};
+use scandal::plan::{Cell, ColumnPlan, FieldOrdinal, PhysicalPath, Plan, Step};
 use vortex_array::dtype::DType;
 
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -57,10 +57,9 @@ pub(super) fn field(
         });
         return Ok(Arc::new(ColumnPlan::unopened(rows, dtype, plan)));
     }
-    let target = TargetField::new(field.name.as_str(), dtype);
-    target.bind_paths(rows, |path, ty| {
+    PhysicalPath::bind(&dtype, rows, |path, ty| {
         let mut field = field;
-        for index in path {
+        for (index, _) in path {
             field = field
                 .children
                 .get(index.0)
@@ -70,6 +69,7 @@ pub(super) fn field(
             return Ok(None);
         }
         let depth = path.len();
+        let path = path.to_vec();
         let mut ids = vec![];
         leaves(field, &mut ids);
         let mut inputs = Vec::new();
@@ -102,7 +102,7 @@ pub(super) fn field(
                 "Lance fragment and file row counts differ"
             );
             Ok(Step::Ready(
-                Plan::physical_field(&files, &layout, &ty, depth)?,
+                Plan::physical_field(&files, &layout, &ty, &path)?,
                 0,
             ))
         });

@@ -22,7 +22,7 @@ use parquet::column::page::PageIterator;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Step, TargetField};
+use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Step};
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, IntoArray};
@@ -65,7 +65,7 @@ pub(super) fn plan(
     let mut start = 0;
     let mut parents: Vec<(usize, bool)> = vec![];
     let mut valid = None;
-    TargetField::new(root.name().as_str(), dtype).bind_paths(rows, |path, dtype| {
+    PhysicalPath::bind(&dtype, rows, |path, dtype| {
         if dtype.is_struct() {
             return Ok(None);
         }
@@ -74,7 +74,7 @@ pub(super) fn plan(
         // Each struct occupies a contiguous interval of leaves. One
         // non-repeated child with no nulls proves all its ancestors present.
         parents.retain(|&(end, _)| end > start);
-        for (depth, i) in path.iter().enumerate() {
+        for (depth, (i, _)) in path.iter().enumerate() {
             let DataType::Struct(fields) = field.data_type() else {
                 return Err(vortex_err!("expected Parquet struct"));
             };

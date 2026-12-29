@@ -12,7 +12,7 @@ pub(crate) use blocks::Leaf;
 pub(crate) use blocks::{Block, Blocks};
 pub(crate) use levels::Parts;
 use levels::Path;
-use scandal::plan::{Children, ColumnPlan as Plan, PhysicalPath, SchemaEvolution, TargetField};
+use scandal::plan::{Ancestors, Children, ColumnPlan as Plan, PhysicalPath, SchemaEvolution};
 use vortex_array::arrays::{FixedSizeListArray, ListViewArray, MapArray, PrimitiveArray};
 use vortex_array::dtype::DType;
 
@@ -52,13 +52,14 @@ pub(crate) struct Binding<'a> {
 
 impl Binding<'_> {
     pub fn bind(&mut self, dtype: &DType) -> VortexResult<Arc<Plan>> {
-        TargetField::new("", dtype.clone())
-            .bind_paths(self.rows, |path, ty| self.path(ty, path.len()))
+        PhysicalPath::bind(dtype, self.rows, |path, ty| self.path(ty, path))
     }
 
-    pub fn path(&mut self, dtype: &DType, depth: usize) -> VortexResult<Option<PhysicalPath>> {
+    pub fn path(&mut self, dtype: &DType, path: &Ancestors) -> VortexResult<Option<PhysicalPath>> {
         let mut leaves = Vec::new();
-        let node = self.node(dtype, &mut vec![None; depth], &mut leaves, true)?;
+        let depth = path.len();
+        let mut layers = path.iter().map(|(_, n)| (None, n.is_nullable())).collect();
+        let node = self.node(dtype, &mut layers, &mut leaves, true)?;
         if leaves.is_empty() {
             return Ok(None);
         }
@@ -73,7 +74,7 @@ impl Binding<'_> {
     fn node(
         &mut self,
         dtype: &DType,
-        sizes: &mut Vec<Option<usize>>,
+        sizes: &mut Vec<(Option<usize>, bool)>,
         leaves: &mut Vec<Leaf>,
         root: bool,
     ) -> VortexResult<Node> {
@@ -83,7 +84,7 @@ impl Binding<'_> {
             DType::FixedSizeList(child, width, _) if child.is_struct() => Some(*width as usize),
             _ => None,
         };
-        sizes.push(width);
+        sizes.push((width, dtype.is_nullable()));
         match dtype {
             DType::List(item, _) => children.push(self.node(item, sizes, leaves, false)?),
             DType::FixedSizeList(item, _, _) if width.is_some() => {

@@ -4,16 +4,19 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 
-use vortex_array::dtype::DType;
+use vortex_array::dtype::{DType, Nullability};
 
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::{Cell, Children, ColumnPlan, FieldOrdinal, FieldPath, Plan, Shape, Step, TargetField};
+use super::{Cell, Children, ColumnPlan, FieldOrdinal, Plan, SchemaEvolution, Shape, Step};
 
-type BindFields<T> = fn(&[Option<(&T, usize)>], &DType, usize) -> VortexResult<PhysicalPath>;
+/// Each step pairs the child ordinal with its enclosing struct’s nullability.
+pub type Ancestors = [(FieldOrdinal, Nullability)];
+
+type BindFields<T> = fn(&[Option<(&T, usize)>], &DType, &Ancestors) -> VortexResult<PhysicalPath>;
 type Layout = [Option<(usize, usize)>];
 type Bind =
-    dyn Fn(&[Arc<Plan>], &Layout, &DType, usize) -> VortexResult<PhysicalPath> + Send + Sync;
+    dyn Fn(&[Arc<Plan>], &Layout, &DType, &Ancestors) -> VortexResult<PhysicalPath> + Send + Sync;
 
 struct PhysicalField {
     file: Box<dyn Any + Send + Sync>,
@@ -104,7 +107,7 @@ impl Plan {
         files: &[Arc<Plan>],
         columns: &[Option<(usize, usize)>],
         target: &DType,
-        depth: usize,
+        depth: &Ancestors,
     ) -> VortexResult<PhysicalPath> {
         let first = files
             .first()
@@ -127,7 +130,7 @@ impl Plan {
         let [Some((0, index))] = columns else {
             vortex_bail!("file cannot bind nested physical columns")
         };
-        vortex_ensure!(depth == 0, "file has no ancestor validity");
+        vortex_ensure!(depth.is_empty(), "file has no ancestor validity");
         Ok(PhysicalPath {
             values: first.physical_column(*index, target)?,
             flags: vec![],
@@ -306,80 +309,76 @@ impl PhysicalPath {
     }
 }
 
-type Witnesses = Vec<(Vec<FieldOrdinal>, Vec<Arc<ColumnPlan>>)>;
-
-impl TargetField {
-    /// A manifest can locate a row path before opening any file. Repeated
-    /// values bind as a unit because their leaves share element coordinates.
-    /// Visit each path once in depth-first schema order.
-    pub fn bind_paths(
-        &self,
+type Witness = (Vec<FieldOrdinal>, Vec<Arc<ColumnPlan>>);
+impl PhysicalPath {
+    /// A format can store a struct as one column or expose its children separately.
+    /// Visit each physical path in depth-first order, stopping at repeated values.
+    pub fn bind(
+        ty: &DType,
         rows: u64,
-        mut locate: impl FnMut(&FieldPath, &DType) -> VortexResult<Option<PhysicalPath>>,
+        mut locate: impl FnMut(&Ancestors, &DType) -> VortexResult<Option<Self>>,
     ) -> VortexResult<Arc<ColumnPlan>> {
-        let (plan, _) = self.paths(rows, &mut Vec::new(), &mut locate)?;
-        plan.map_or_else(|| self.absent(rows), Ok)
+        let mut path = vec![];
+        let mut sources = vec![];
+        Self::visit(ty, rows, &mut path, &mut sources, &mut locate)?
+            .map_or_else(|| Self::missing(ty, rows), Ok)
     }
 
-    fn absent(&self, rows: u64) -> VortexResult<Arc<ColumnPlan>> {
+    fn missing(ty: &DType, rows: u64) -> VortexResult<Arc<ColumnPlan>> {
         Ok(Arc::new(ColumnPlan::constant(
             rows,
-            self.default_value(None)?,
+            SchemaEvolution::missing(ty)?,
         )))
     }
 
-    fn paths(
-        &self,
+    fn visit(
+        ty: &DType,
         rows: u64,
-        path: &mut Vec<FieldOrdinal>,
-        locate: &mut impl FnMut(&FieldPath, &DType) -> VortexResult<Option<PhysicalPath>>,
-    ) -> VortexResult<(Option<Arc<ColumnPlan>>, Witnesses)> {
-        let ty = &self.dtype;
+        path: &mut Vec<(FieldOrdinal, Nullability)>,
+        sources: &mut Vec<Witness>,
+        locate: &mut impl FnMut(&Ancestors, &DType) -> VortexResult<Option<Self>>,
+    ) -> VortexResult<Option<Arc<ColumnPlan>>> {
         let depth = path.len();
         if let Some(column) = locate(path, ty)? {
             vortex_ensure!(column.flags.len() == depth, "missing ancestor flags");
-            return Ok((
-                Some(column.values.promote(ty)?),
-                vec![(path.clone(), column.flags)],
-            ));
+            sources.push((path.iter().map(|p| p.0).collect(), column.flags));
+            return column.values.promote(ty).map(Some);
         }
-        if !ty.is_struct() {
-            return Ok((None, vec![]));
-        }
-        let mut witnesses = Vec::new();
-        let mut children = Vec::new();
-        for (i, field) in self.children.iter().enumerate() {
-            path.push(FieldOrdinal(i));
-            let (child, sources) = field.paths(rows, path, locate)?;
-            path.pop();
-            children.push(child);
-            witnesses.extend(sources);
-        }
-        if witnesses.is_empty() && (ty.is_nullable() || !children.is_empty()) {
-            return Ok((None, vec![]));
-        }
-        let valid = if ty.is_nullable() {
-            let sources = witnesses
-                .iter()
-                .map(|(p, flags)| (p[depth..].to_vec(), flags[depth].clone()))
-                .collect();
-            Some(ColumnPlan::struct_flags(sources)?)
-        } else {
-            None
+        let DType::Struct(fields, n) = ty else {
+            return Ok(None);
         };
+        let start = sources.len();
+        let mut children = Vec::with_capacity(fields.nfields());
+        for (i, child) in fields.fields().enumerate() {
+            path.push((FieldOrdinal(i), *n));
+            children.push(Self::visit(&child, rows, path, sources, locate)?);
+            path.pop();
+        }
+        let sources = &sources[start..];
+        if sources.is_empty() && (ty.is_nullable() || !children.is_empty()) {
+            return Ok(None);
+        }
+        let valid = ty
+            .is_nullable()
+            .then(|| {
+                ColumnPlan::struct_flags(
+                    sources
+                        .iter()
+                        .map(|(p, flags)| (p[depth..].to_vec(), flags[depth].clone()))
+                        .collect(),
+                )
+            })
+            .transpose()?;
         let children = children
             .into_iter()
-            .zip(&self.children)
-            .map(|(child, field)| child.map_or_else(|| field.absent(rows), Ok))
+            .zip(fields.fields())
+            .map(|(child, ty)| child.map_or_else(|| Self::missing(&ty, rows), Ok))
             .collect::<VortexResult<_>>()?;
-        Ok((
-            Some(Arc::new(ColumnPlan::structure(
-                rows,
-                ty.clone(),
-                Children::resident(children),
-                valid,
-            )?)),
-            witnesses,
-        ))
+        Ok(Some(Arc::new(ColumnPlan::structure(
+            rows,
+            ty.clone(),
+            Children::resident(children),
+            valid,
+        )?)))
     }
 }
