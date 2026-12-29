@@ -178,10 +178,31 @@ fn scan(shape: Shape, pages: u64) -> [usize; 7] {
     total
 }
 
-#[test]
-fn work_per_page() {
-    let mut growth = vec![];
-    for shape in [Shape::Counts, Shape::Disjoint, Shape::Project, Shape::Wait] {
+mod work_per_page {
+    use super::{Shape, scan};
+
+    #[test]
+    fn counts() {
+        check(Shape::Counts);
+    }
+
+    #[test]
+    fn disjoint() {
+        check(Shape::Disjoint);
+    }
+
+    #[test]
+    fn project() {
+        check(Shape::Project);
+    }
+
+    #[test]
+    fn wait() {
+        check(Shape::Wait);
+    }
+
+    fn check(shape: Shape) {
+        let mut growth = vec![];
         let base = scan(shape, 100);
         for pages in [1_000, 10_000] {
             let total = scan(shape, pages);
@@ -194,8 +215,8 @@ fn work_per_page() {
                 }
             }
         }
+        assert!(growth.is_empty(), "{growth:?}");
     }
-    assert!(growth.is_empty(), "{growth:?}");
 }
 
 #[test]
