@@ -14,8 +14,22 @@ use super::{ColumnPlan, Shape};
 impl ColumnPlan {
     /// A field projected through a nullable parent keeps its physical type.
     /// The parent still supplies its own flags when the struct is assembled.
-    pub(crate) fn under(self: &Arc<Self>, valid: Arc<Self>) -> Arc<Self> {
-        self.with_validity(self.clone(), valid)
+    pub(crate) fn under(self: Arc<Self>, valid: impl FnOnce() -> Arc<Self>) -> Arc<Self> {
+        if self.direct() {
+            return self;
+        }
+        self.with_validity(self.clone(), valid())
+    }
+
+    // Both the values and their flags can name entries in another column.
+    // Only direct streams need no parent mask before the struct is assembled.
+    fn direct(&self) -> bool {
+        self.refinement().is_none()
+            && match self.shape() {
+                Shape::Leaf(_) => true,
+                Shape::Validity { child, valid } => child.direct() && valid.direct(),
+                _ => false,
+            }
     }
 
     pub(crate) fn with_validity(&self, child: Arc<Self>, valid: Arc<Self>) -> Arc<Self> {

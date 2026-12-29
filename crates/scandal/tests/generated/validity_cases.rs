@@ -103,7 +103,7 @@ fn nested_lists(n: u64) -> VortexResult<()> {
 
 pub(super) fn case(seed: u64) -> VortexResult<()> {
     let mut rng = Random(seed);
-    let mode = seed % 7;
+    let mode = seed % 8;
     let n = 2 + rng.draw(10);
     if seed % 16 == 7 {
         return shared_flags(n as u64);
@@ -121,9 +121,14 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
     let mut child = match mode {
         3 | 5 => list(codes, ints([1]), Some(ints(vec![1; n])))?,
         6 => ints(vec![1; n]),
+        7 => {
+            let yes = ColumnPlan::resident(BoolArray::from_iter([true]).into_array());
+            let flags = Arc::new(ColumnPlan::dict(codes, yes)?);
+            Arc::new(ColumnPlan::nullable(ints(vec![1; n]), flags)?)
+        }
         _ => Arc::new(ColumnPlan::dict(codes, ints((!empty).then_some(1)))?),
     };
-    if seed > 6 && mode != 6 {
+    if seed > 6 && mode < 6 {
         if rng.yes() {
             child = Arc::new(ColumnPlan::concat(
                 child.dtype().clone(),
@@ -137,7 +142,7 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
             ColumnPlan::packed(child.rows(), child.dtype().clone(), Cell::ready(child))
         });
     }
-    let struct_parent = matches!(mode, 2..=5);
+    let struct_parent = matches!(mode, 2..=5 | 7);
     let column = if struct_parent {
         nested(child, present.clone())
     } else {

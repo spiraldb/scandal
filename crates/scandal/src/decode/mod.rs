@@ -447,17 +447,8 @@ impl<'a, W> Arrived<'a, W> {
                 self.reach(&flags(valid, 0), path, dtype, flags, false, None)
             }
             Shape::Validity { child, valid } if inner => {
-                Ok(descend(child, path, zones)?.map(|field| {
-                    let mut stream = &field;
-                    while let Shape::Validity { child, .. } = stream.shape() {
-                        stream = child;
-                    }
-                    if matches!(stream.shape(), Shape::Leaf(_)) && stream.refinement().is_none() {
-                        field
-                    } else {
-                        field.under(flags(valid, path.len()))
-                    }
-                }))
+                Ok(descend(child, path, zones)?
+                    .map(|field| field.under(|| flags(valid, path.len()))))
             }
             // Keep the field's own validity, including below nullable structs.
             // Its value stream is unnecessary even when the flags have pages.
