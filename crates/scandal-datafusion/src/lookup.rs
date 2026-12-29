@@ -205,6 +205,7 @@ impl ScandalTable {
             Some(f) => f,
             None => resolver.files(vec![]).map_err(to_df)?,
         };
+        drop(resolver);
         Self::from_plan(
             files,
             Arc::new(empty),

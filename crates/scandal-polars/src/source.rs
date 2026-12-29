@@ -2,7 +2,7 @@
 use arrow_array::RecordBatch;
 use futures::future::try_join_all;
 use object_store::ObjectMeta;
-use scandal::format::{Options, Source, Table as Snapshot};
+use scandal::format::{Lookup, Options, Source, Table as Snapshot};
 use scandal::plan::{
     Cell, Directory, Evidence, FieldOrdinal, FloatOrder, Names, NullsOrder, Plan, SortDirection,
     Step,
@@ -25,7 +25,7 @@ pub(crate) enum Bound {
 pub(crate) struct SnapshotInput {
     storage: Arc<Storage>,
     metadata: Option<Arc<Files>>,
-    listed: Vec<(String, ObjectMeta)>,
+    listed: Option<(String, ObjectMeta)>,
     store: Arc<Store>,
 }
 
@@ -174,7 +174,10 @@ impl Host {
                 };
                 let open = reader.open(&paths[0], &options, formats, &self.session, link)?;
                 let (table, metadata) = self.pool.block_on(open.run_async(&resolver))?;
-                let listed = resolver.listed.lock().drain().collect();
+                let listed = match table.plan(None)? {
+                    Lookup::Whole(path, ..) => resolver.listed.lock().remove_entry(&path),
+                    _ => None,
+                };
                 Bound::Table(
                     table,
                     Box::new(SnapshotInput {

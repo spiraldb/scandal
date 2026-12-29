@@ -15,6 +15,6 @@ pub(crate) fn location(
     }
     Ok(Location::Object(
         state.runtime_env().object_store(url.object_store())?,
-        ObjectUrl::new(url.get_url().clone(), url.prefix().clone()),
+        ObjectUrl::new(url.get_url().clone(), url.prefix().clone()).with_store_errors(),
     ))
 }

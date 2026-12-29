@@ -51,6 +51,10 @@ class Remote(unittest.TestCase):
             self.assertNotIn(secret, repr(frame) + frame.explain())
             assert_frame_equal(frame.collect(), pl.concat([self.frame] * 3))
         self.assertEqual(len(calls), 2)
+        (self.bucket / "with spaces").mkdir()
+        self.frame.write_parquet(self.bucket / "with spaces" / "x.parquet")
+        frame = scandal.scan_parquet("s3://bench/with spaces/*.parquet", **args)
+        assert_frame_equal(frame.collect(), self.frame)
 
         def failure():
             raise ValueError(secret)

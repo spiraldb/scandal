@@ -121,6 +121,27 @@ def _scan(name, paths, storage=None, constants=None, **options):
     return result
 
 
+def _auto_provider(paths, settings):
+    from polars.io.cloud.credential_provider._builder import _init_credential_provider_builder
+
+    cloud = [p for p in paths if p.startswith(("s3://", "gs://", "az://"))]
+    if not cloud or len({p.split(":", 1)[0] for p in cloud}) > 1:
+        return None
+    try:
+        builder = _init_credential_provider_builder("auto", cloud, settings, "scan_parquet")
+        if builder is None:
+            return None
+        provider = builder.credential_provider_init()
+        if hasattr(provider, "_can_use_as_provider") and not provider._can_use_as_provider():
+            return None
+        if provider is not None and cloud[0].startswith("s3://"):
+            settings.pop("aws_profile", None)
+            settings.pop("profile", None)
+        return provider
+    except Exception:
+        raise ValueError("cloud credential initialization failed") from None
+
+
 def _sources(source, storage_options, credential_provider, *, glob=True, table=False):
     sources = [source] if isinstance(source, (str, os.PathLike)) else list(source)
     paths = []
@@ -152,18 +173,18 @@ def _sources(source, storage_options, credential_provider, *, glob=True, table=F
             paths.append(path)
     if not paths:
         raise FileNotFoundError("no matching files")
-    if credential_provider == "auto":
-        credential_provider = None
-    if credential_provider is not None and not callable(credential_provider):
+    if credential_provider not in ("auto", None) and not callable(credential_provider):
         raise TypeError("expected a callable credential_provider, 'auto' or None")
     namespace = None
     if remote:
         settings = {k: str(v).lower() if isinstance(v, bool) else str(v)
                     for k, v in (storage_options or {}).items()}
+        if credential_provider == "auto":
+            credential_provider = _auto_provider(paths, settings)
         namespace, paths = _native.expand(
             paths, settings, glob and not table, pl.thread_pool_size(), credential_provider
         )
-    elif storage_options or credential_provider is not None:
+    elif storage_options or credential_provider not in (None, "auto"):
         raise ValueError("storage options require remote files")
     return paths, directory, namespace
 

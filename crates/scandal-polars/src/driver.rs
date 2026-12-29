@@ -156,7 +156,12 @@ impl Seat<'_> {
                 },
             };
             if !reads.poll()? && idle {
-                progress.await;
+                tokio::select! {
+                    _ = progress => {},
+                    Some(result) = reads.tasks.join_next(), if !reads.tasks.is_empty() => {
+                        result.map_err(|e| vortex_err!("reader task: {e}"))??;
+                    },
+                }
             }
         }
     }

@@ -221,7 +221,12 @@ impl Storage {
             if path.split_once('?').is_some_and(|(_, q)| q.contains('=')) {
                 vortex_bail!("supply credentials through storage_options")
             }
-            let first = glob.then(|| path.find(['*', '?', '['])).flatten();
+            let tail = path.split_once("://").unwrap().1;
+            let key = tail.split_once('/').map_or("", |(_, key)| key);
+            let first = glob
+                .then(|| key.find(['*', '?', '[']))
+                .flatten()
+                .map(|i| path.len() - key.len() + i);
             let prefix = first.map_or(path.as_str(), |i| {
                 &path[..path[..i].rfind('/').unwrap_or(0)]
             });
@@ -240,7 +245,7 @@ impl Storage {
                 unreachable!()
             };
             let pattern = first
-                .map(|_| Pattern::new(&path))
+                .map(|_| Pattern::new(&path[prefix.len() + 1..]))
                 .transpose()
                 .map_err(|_| vortex_err!("invalid glob"))?;
             let mut list = store.list(Some(root.prefix()));
@@ -258,7 +263,11 @@ impl Storage {
                 let name = u.to_string();
                 if pattern.as_ref().is_none_or(|p| {
                     p.matches_with(
-                        &name,
+                        meta.location
+                            .as_ref()
+                            .strip_prefix(root.prefix().as_ref())
+                            .unwrap_or_default()
+                            .trim_start_matches('/'),
                         MatchOptions {
                             require_literal_separator: true,
                             ..MatchOptions::new()

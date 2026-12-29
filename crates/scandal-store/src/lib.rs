@@ -25,12 +25,33 @@ pub fn now() -> u64 {
 }
 
 #[derive(Clone)]
-pub struct ObjectUrl(Url, object_store::path::Path);
+pub struct ObjectUrl(Url, object_store::path::Path, bool);
 
 impl ObjectUrl {
     pub fn new(url: Url, path: object_store::path::Path) -> Self {
-        Self(url, path)
+        Self(url, path, false)
     }
+
+    /// The host owns its store registry and its error reporting policy.
+    pub fn with_store_errors(mut self) -> Self {
+        self.2 = true;
+        self
+    }
+
+    fn error(&self, error: object_store::Error) -> vortex_error::VortexError {
+        if self.2 {
+            return vortex_err!("{self}: {error}");
+        }
+        let reason = match error {
+            object_store::Error::NotFound { .. } => "object not found",
+            object_store::Error::PermissionDenied { .. } => "access denied",
+            object_store::Error::Unauthenticated { .. } => "authentication failed",
+            object_store::Error::Precondition { .. } => "object revision changed",
+            _ => "object read failed",
+        };
+        vortex_err!("{reason} for {self}")
+    }
+
     pub fn prefix(&self) -> &object_store::path::Path {
         &self.1
     }
@@ -482,7 +503,7 @@ impl Files {
                     let meta = store
                         .head(url.prefix())
                         .await
-                        .map_err(|_| vortex_err!("object read failed for {url}"))?;
+                        .map_err(|e| url.error(e))?;
                     self.pin_object(i, meta)?;
                 } else if self.0.version(i).is_none() {
                     self.read(Span {
@@ -529,7 +550,7 @@ impl Files {
                 let meta = store
                     .head(url.prefix())
                     .await
-                    .map_err(|_| vortex_err!("object read failed for {url}"))?;
+                    .map_err(|e| url.error(e))?;
                 self.pin_object(i, meta)?;
             }
             return Ok(ByteBuffer::empty());
@@ -545,7 +566,7 @@ impl Files {
         let result = store
             .get_opts(url.prefix(), options)
             .await
-            .map_err(|_| vortex_err!("object read failed for {url}"))?;
+            .map_err(|e| url.error(e))?;
         let observed = result.meta.clone();
         if result.range != range {
             vortex_bail!("{url}: {:?} came for {range:?}", result.range)
@@ -553,7 +574,7 @@ impl Files {
         let bytes = result
             .bytes()
             .await
-            .map_err(|_| vortex_err!("object read failed for {url}"))?;
+            .map_err(|e| url.error(e))?;
         let version = self.pin_object(i, observed)?;
         if self.0.pinned[i].get().is_none() {
             self.0.publish(i, version.revision());
@@ -582,7 +603,7 @@ impl Files {
             let result = store
                 .get_opts(url.prefix(), options)
                 .await
-                .map_err(|_| vortex_err!("object read failed for {url}"))?;
+                .map_err(|e| url.error(e))?;
             let size = result.meta.size;
             let object = u32::try_from(i)?;
             let span = if suffix {
@@ -602,7 +623,7 @@ impl Files {
             let bytes = result
                 .bytes()
                 .await
-                .map_err(|_| vortex_err!("object read failed for {url}"))?;
+                .map_err(|e| url.error(e))?;
             files.2.land(span.len.into(), started, now());
             let bytes = ByteBuffer::from(bytes);
             Ok((

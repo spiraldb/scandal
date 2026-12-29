@@ -58,6 +58,7 @@ impl<'a> Resolver<'a> {
             };
             return tokio::task::spawn_blocking(move || {
                 std::fs::read_dir(p)?
+                    .filter(|e| e.as_ref().is_ok_and(|e| e.path().is_file()) || e.is_err())
                     .map(|e| {
                         let entry = e?;
                         let m = entry.metadata()?;
@@ -69,7 +70,11 @@ impl<'a> Resolver<'a> {
                             .and_then(|d| d.as_millis().try_into().ok());
                         let revision = Version::local(m)?.revision();
                         Ok(Entry {
-                            path: entry.path().to_string_lossy().into_owned(),
+                            path: entry
+                                .path()
+                                .into_os_string()
+                                .into_string()
+                                .map_err(|_| vortex_err!("non-UTF-8 file name"))?,
                             size,
                             modified_ms,
                             revision: (!revision.is_empty()).then_some(revision),
