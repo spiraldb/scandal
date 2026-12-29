@@ -9,7 +9,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_session::VortexSession;
 
 use super::{Children, ColumnPlan, Plan, Shape};
-use crate::format::Format;
+use crate::format::Reader;
 
 /// Physical records (or their ceiling) and inclusive limits on live rows.
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,8 +33,8 @@ impl Count {
         Self::new(rows).deleting(0, rows)
     }
     /// Account for any rows that an unopened file might hide.
-    pub fn file(self, format: Format) -> Self {
-        self.deleting(0, if format.dense { 0 } else { self.physical })
+    pub fn file(self, format: &Reader) -> Self {
+        self.deleting(0, if format.dense() { 0 } else { self.physical })
     }
     /// Add a mask with this inclusive size range. It can overlap every earlier mask.
     pub fn deleting(mut self, min: u64, max: u64) -> Self {

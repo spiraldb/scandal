@@ -14,12 +14,12 @@ roaring.workspace = true
 scandal.workspace = true
 scandal-iceberg = { workspace = true, features = ["lowering"] }
 scandal-next = { path = "../scandal-next" }
-scandal-next-parquet = { path = "../scandal-next-parquet" }
 vortex-array.workspace = true
 vortex-error.workspace = true
 vortex-session.workspace = true
 
 [dev-dependencies]
+scandal-next-parquet = { path = "../scandal-next-parquet" }
 arrow58.workspace = true
 arrow-ipc.workspace = true
 lance-io.workspace = true

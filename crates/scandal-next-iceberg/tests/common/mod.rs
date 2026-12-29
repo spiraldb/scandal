@@ -228,7 +228,7 @@ impl Table {
             manifests,
             |path| Ok(path.parse().unwrap()),
             session,
-            &scandal_next::format::Formats::new([
+            &scandal_next::format::Formats::from_files([
                 scandal_next_parquet::FORMAT,
                 scandal_next_vortex::FORMAT,
                 scandal_next_arrow::FORMAT,

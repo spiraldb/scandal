@@ -173,9 +173,10 @@ pub fn positions(
     object: u32,
     size: u64,
     count: u64,
+    format: scandal_next::format::Reader,
     session: &VortexSession,
 ) -> VortexResult<Positions> {
-    let file = scandal_next_parquet::FORMAT.open(Span::trailer(object, size), session);
+    let file = format.open(Span::trailer(object, size), session);
     let session = session.clone();
     let columns = Cell::read(file.clone(), move |plan| {
         vortex_ensure!(plan.rows() == count, "position delete count mismatch");

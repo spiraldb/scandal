@@ -174,21 +174,6 @@ impl Table {
         self.selected.as_ref()?.estimated_rows
     }
 
-    pub fn manifests(
-        &self,
-        size: u64,
-        filter: Option<&BoundExpression>,
-        session: &VortexSession,
-    ) -> VortexResult<Cell<Listing>> {
-        self.manifests_with_link(
-            size,
-            filter,
-            session,
-            Default::default(),
-            Formats::new([scandal_next_parquet::FORMAT])?,
-        )
-    }
-
     pub fn manifests_with_link(
         &self,
         size: u64,
