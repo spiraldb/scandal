@@ -16,15 +16,24 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_expr::{Expression, and, binary, col, compare_with_mode, get_item, lit, not, or};
 use vortex_functions::expr::{is_nan, is_null, like, select};
 
-pub struct Rng(u64);
+pub struct Rng {
+    state: u64,
+    pub choices: std::vec::IntoIter<u8>,
+}
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5851_F42D_4C95_7F2D)
+        Self {
+            state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5851_F42D_4C95_7F2D,
+            choices: Vec::new().into_iter(),
+        }
     }
     pub fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
+        if let Some(value) = self.choices.next() {
+            return u64::from(value);
+        }
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)

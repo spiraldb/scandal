@@ -9,8 +9,8 @@ use std::sync::{Arc, LazyLock, mpsc};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use scandal_next::plan::Emit;
 use scandal_next::condition::{Advice, Conditions};
+use scandal_next::plan::Emit;
 use scandal_next::scan::{Config, LinkEstimate, Query, Scan, Wanted};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -137,7 +137,12 @@ fn log_uniform(rng: &mut Rng, max_bits: usize) -> u64 {
 impl Case {
     /// Also what a query sees of the toy.
     fn random(seed: u64, host: Host) -> (Self, Table, Toy) {
+        Self::from_choices(seed, host, &[])
+    }
+
+    fn from_choices(seed: u64, host: Host, input: &[u8]) -> (Self, Table, Toy) {
         let mut rng = Rng::new(seed);
+        rng.choices = input.to_vec().into_iter();
         let rows = if Rng::new(seed ^ 0x51ae).one_in(256) {
             1 << rng.pick(&[13, 15, 17])
         } else if rng.one_in(20) {
@@ -374,7 +379,15 @@ pub struct Report {
 }
 
 fn run_case(seed: u64, host: Host) -> Report {
-    let (case, table, toy) = Case::random(seed, host);
+    run_input(Case::random(seed, host), host, |_| {})
+}
+
+fn run_input(
+    (case, table, toy): (Case, Table, Toy),
+    host: Host,
+    inject: impl FnOnce(&mut Outcome),
+) -> Report {
+    let seed = case.seed;
     let toy = Arc::new(toy);
     let session = scandal_next::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -507,11 +520,12 @@ fn run_case(seed: u64, host: Host) -> Report {
         }),
         on_batch: Box::new(|_| {}),
     };
-    let outcome = if host == Host::Threads {
+    let mut outcome = if host == Host::Threads {
         threads::run(&*engine, setup)
     } else {
         run(&*engine, setup)
     };
+    inject(&mut outcome);
     let bound = bound.load(SeqCst);
     let expected = check(&case, host, &table, &toy, &probe, &outcome, bound, &mut ctx);
     Report {
@@ -894,5 +908,61 @@ fn partial_refund_with_lent_outputs_makes_progress() {
 fn a_dictionary_cannot_settle_a_multi_input_test() {
     for seed in [210, 219] {
         run_case(seed, Host::Deterministic);
+    }
+}
+
+/// Interpret each byte directly so mutation can change one choice at a time.
+/// The scheduling switches are independent of the table generator.
+fn exercise(input: &[u8]) {
+    let mut bytes = input.iter().copied();
+    let flags = bytes.next().unwrap_or_default();
+    let workers = bytes.next().unwrap_or_default();
+    let limit = bytes.next().unwrap_or_default();
+    let cancel = bytes.next().unwrap_or_default();
+    let (mut case, table, toy) =
+        Case::from_choices(0, Host::Deterministic, input.get(4..).unwrap_or_default());
+    case.workers = 1 + usize::from(workers % 8);
+    case.ordered = flags & 1 != 0;
+    case.jitter = flags & 2 != 0;
+    case.fail = flags & 4 != 0;
+    case.limit = (flags & 8 != 0).then_some(u64::from(limit));
+    case.cancel_at_step = (flags & 16 != 0).then_some(u64::from(cancel));
+    case.lent = u64::from((flags >> 5) % 5);
+    run_input((case, table, toy), Host::Deterministic, |_| {});
+}
+
+#[test]
+fn fuzzed_cases() {
+    bolero::check!().for_each(|input: &[u8]| exercise(input));
+}
+
+#[test]
+fn replay_case() {
+    if let Some(file) = std::env::var_os("SCANDAL_REPLAY") {
+        exercise(&std::fs::read(file).expect("read simulator input"));
+    } else {
+        exercise(&[0b1010_1011, 3, 1, 20, 1, 3, 5, 8]);
+    }
+}
+
+#[test]
+#[should_panic(expected = "reads issued after cancel")]
+fn reject_read_after_cancel() {
+    let host = Host::Deterministic;
+    run_input(Case::random(1, host), host, |out| {
+        out.reads_after_cancel += 1
+    });
+}
+
+#[test]
+#[should_panic(expected = "batch sequence")]
+fn reject_wrong_sequence() {
+    let host = Host::Deterministic;
+    for seed in 0..100 {
+        run_input(Case::random(seed, host), host, |out| {
+            if let Some(batch) = out.batches.first_mut() {
+                batch.sequence += 1;
+            }
+        });
     }
 }

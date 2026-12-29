@@ -12,9 +12,9 @@ use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::{ExecutionCtx, IntoArray};
 
+use scandal_next::condition::{Advice, InclusiveUpper, Zone, ZoneTable};
 use scandal_next::kernel::RowSet;
 use scandal_next::plan::{AggRequest, Emit};
-use scandal_next::condition::{Advice, InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Evidence, Span};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -686,7 +686,6 @@ fn reuse_a_finished_input_with_other_pages_in_flight() {
 }
 
 #[test]
-#[ignore = "20k differential review, set START and CASES to replay"]
 fn mixed() {
     let var = |name, default| {
         std::env::var(name)
@@ -695,7 +694,7 @@ fn mixed() {
             .unwrap_or(default)
     };
     let start = var("START", 0);
-    let n = var("CASES", var("SCANDAL_CASE_COUNT", 20000));
+    let n = var("CASES", var("SCANDAL_CASE_COUNT", 100));
     let mut failed = 0;
     for seed in start..start + n {
         if seed % 1000 == 0 {
