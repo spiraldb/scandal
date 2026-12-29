@@ -257,6 +257,7 @@ impl PhysicalOptimizerRule for PositionJoin {
                             && matches!(file.emit, ScanEmit::Columns)
                             && file.addresses.is_none()
                             && file.limit.is_none()
+                            && file.skip == 0
                             && let Some(col) = addr.downcast_ref::<Column>()
                             && col.index() == slot
                             && let Some(col) = key.downcast_ref::<Column>()

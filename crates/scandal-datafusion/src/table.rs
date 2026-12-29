@@ -8,7 +8,7 @@ use crate::expr::is_infallible;
 use crate::{TranslatedFilter, default_scandal_session, translate_logical_expr};
 use arrow_schema::{DataType, Field, SchemaRef};
 use async_trait::async_trait;
-use datafusion::catalog::{Session, TableProvider};
+use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result, Statistics};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
@@ -410,6 +410,26 @@ impl TableProvider for ScandalTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let args = ScanArgs::default()
+            .with_projection(projection)
+            .with_filters(Some(filters))
+            .with_limit(limit);
+        Ok(self.scan_with_args(state, args).await?.into_inner())
+    }
+
+    fn supports_skip_pushdown(&self) -> bool {
+        true
+    }
+
+    async fn scan_with_args<'a>(
+        &self,
+        state: &dyn Session,
+        args: ScanArgs<'a>,
+    ) -> Result<ScanResult> {
+        let projection = args.projection();
+        let filters = args.filters().unwrap_or_default();
+        let limit = args.limit();
+        let skip = args.skip().unwrap_or_default();
         self.0.files.validate(None).await.map_err(to_df)?;
         let mut rows: Option<scandal::kernel::RowSet> = None;
         let mut predicates = Vec::new();
@@ -429,6 +449,9 @@ impl TableProvider for ScandalTable {
             let translated = self.translate(filter);
             // Rows that DataFusion still has to reject must not count.
             if !translated.is_exact() {
+                if skip != 0 {
+                    return datafusion::common::plan_err!("OFFSET requires exact scan filters");
+                }
                 limit = None;
             }
             predicates.extend(translated.into_predicate());
@@ -449,7 +472,7 @@ impl TableProvider for ScandalTable {
             state.config().target_partitions(),
         )?;
         scan.addresses = rows;
-        Ok(Arc::new(scan))
+        Ok(ScanResult::new(scan.with_skip(skip)))
     }
 }
 

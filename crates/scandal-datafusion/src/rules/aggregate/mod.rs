@@ -3,6 +3,7 @@
 
 mod grouped;
 mod lowering;
+pub(crate) use lowering::substitute_proj_expr;
 #[cfg(test)]
 mod tests;
 

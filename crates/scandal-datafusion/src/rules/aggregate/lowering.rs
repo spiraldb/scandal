@@ -186,7 +186,7 @@ fn compose_projection(
     Some(())
 }
 
-fn substitute_proj_expr(
+pub(crate) fn substitute_proj_expr(
     expr: &PhysicalExprRef,
     mapping: &[PhysicalExprRef],
 ) -> Option<PhysicalExprRef> {

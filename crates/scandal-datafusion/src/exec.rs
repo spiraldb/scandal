@@ -1,6 +1,7 @@
 //! The leaf of a physical plan.
 
 pub(crate) mod aggregate;
+mod filter;
 mod group_by;
 pub(crate) mod position;
 pub(crate) mod probe;
@@ -27,9 +28,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{
-    EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
-};
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, ReplaceChildrenOptions, SchedulingType, apply_expression_roots,
 };
@@ -87,6 +86,7 @@ pub struct ScandalExec {
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
     top_n: Option<TopN>,
     limit: Option<usize>,
+    skip: usize,
     aggregate_rows: Option<std::ops::Range<u64>>,
     pub(super) addresses: Option<RowSet>,
     // The Arrow output may insert an address absent from the physical projection.
@@ -137,6 +137,7 @@ impl ScandalExec {
             top_n: None,
             emit: ScanEmit::Columns,
             limit,
+            skip: 0,
             aggregate_rows: None,
             addresses: None,
             position_slot,
@@ -157,6 +158,7 @@ impl ScandalExec {
             top_n: self.top_n.clone(),
             emit: self.emit.clone(),
             limit: self.limit,
+            skip: self.skip,
             aggregate_rows: self.aggregate_rows.clone(),
             addresses: self.addresses.clone(),
             position_slot: self.position_slot,
@@ -255,7 +257,9 @@ impl ScandalExec {
             (None, None) => Wanted::Candidates(advice),
         };
         Ok(Query {
-            rows: rows.or_else(|| self.addresses.clone()),
+            rows: rows.or_else(|| self.addresses.clone()).or_else(|| {
+                (self.skip > 0).then(|| RowSet::from_range(self.skip as u64..table.plan.rows()))
+            }),
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())
                 .map_err(to_df)?,
             emit: self.bind_output()?,
@@ -338,10 +342,7 @@ impl AggregateSource for ScandalExec {
         let mut next = self.fresh();
         // Live expressions are bound to the old projection. Preserve
         // their subscriptions when partial states replace that schema.
-        if matches!(output, ScanEmit::GroupBy(_))
-            && self.aggregate_rows.is_none()
-            && !self.dynamic.is_empty()
-        {
+        if matches!(output, ScanEmit::GroupBy(_)) && self.aggregate_rows.is_none() {
             next.dynamic = self
                 .dynamic
                 .iter()
@@ -364,6 +365,7 @@ impl UnnestSource for ScandalExec {
     fn unnest_input(&self) -> Option<UnnestInput<'_>> {
         if !self.can_emit()
             || self.limit.is_some()
+            || self.skip != 0
             || self.filters.iter().any(PushedPredicate::has_residual)
         {
             return None;
@@ -468,6 +470,9 @@ impl DisplayAs for ScandalExec {
             let dynamic: Vec<_> = self.dynamic.iter().map(ToString::to_string).collect();
             write!(f, ", dynamic=[{}]", dynamic.join(", "))?;
         }
+        if self.skip > 0 {
+            write!(f, ", skip={}", self.skip)?;
+        }
         self.limit
             .map_or(Ok(()), |limit| write!(f, ", limit={limit}"))
     }
@@ -560,8 +565,8 @@ impl ExecutionPlan for ScandalExec {
         )
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        false
+    fn limit_behavior(&self) -> datafusion::physical_plan::LimitBehavior {
+        datafusion::physical_plan::LimitBehavior::Stops
     }
     fn fetch(&self) -> Option<usize> {
         self.limit.filter(|_| self.partitions() == 1)
@@ -569,7 +574,9 @@ impl ExecutionPlan for ScandalExec {
 
     /// A limit over all partitions together. Never below a dynamic filter, which would come first here.
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        if self.partitions() != 1
+        // A physical fetch applies separately to each partition. A global
+        // scan bound can subsume it, but a local fetch cannot tighten it.
+        if (self.partitions() != 1 && !matches!((self.limit, limit), (Some(n), Some(k)) if n <= k))
             || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
             || self.top_n.is_some()
             || !self.dynamic.is_empty()
@@ -587,81 +594,13 @@ impl ExecutionPlan for ScandalExec {
         Some(Arc::new(next))
     }
 
-    /// Takes dynamic filters as hints. Whoever owns them keeps them.
     fn handle_child_pushdown_result(
         &self,
         phase: FilterPushdownPhase,
         result: ChildPushdownResult,
         _: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        let answer = vec![PushedDown::No; result.parent_filters.len()];
-        let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
-        // They apply after the limit, and here they would come before it.
-        if phase != FilterPushdownPhase::Post
-            || self.positioned()
-            || self.limit.is_some()
-            || self.top_n.is_some()
-            || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
-        {
-            return Ok(answer);
-        }
-        let table_schema = &self.table.0.schema;
-        let mut next = self.fresh();
-        let mut extend = |expr: Arc<dyn PhysicalExpr>| {
-            if !next.dynamic.contains(&expr) {
-                next.dynamic.push(expr);
-            }
-        };
-        let incoming = result
-            .parent_filters
-            .iter()
-            .flat_map(|filter| split_conjunction(&filter.filter))
-            .flat_map(dynamic_conjuncts);
-        match &self.emit {
-            ScanEmit::Columns => {
-                for filter in incoming.filter(|filter| {
-                    remap_physical_expr_to_table(filter, &self.projection, table_schema).is_some()
-                }) {
-                    extend(Arc::clone(filter));
-                }
-            }
-            ScanEmit::Project(project) => {
-                let proj = project.df_projection();
-                let input = proj.input().schema();
-                for remapped in incoming.filter_map(|filter| {
-                    let remapped = rebind_columns(filter, &input, |slot| {
-                        proj.expr()
-                            .get(slot)?
-                            .expr
-                            .downcast_ref::<Column>()
-                            .map(Column::index)
-                    })
-                    .ok()?;
-                    remap_physical_expr_to_table(&remapped, &self.projection, table_schema)?;
-                    Some(remapped)
-                }) {
-                    extend(remapped);
-                }
-            }
-            ScanEmit::Unnest(unnest) => {
-                for remapped in incoming.filter_map(|filter| {
-                    let remapped = rebind_columns(filter, table_schema, |slot| {
-                        unnest.parent_table_column(slot)
-                    })
-                    .ok()?;
-                    remap_physical_expr_to_table(&remapped, &self.projection, table_schema)?;
-                    Some(remapped)
-                }) {
-                    extend(remapped);
-                }
-            }
-            ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_) => {}
-        }
-        Ok(if next.dynamic.len() > self.dynamic.len() {
-            answer.with_updated_node(Arc::new(next))
-        } else {
-            answer
-        })
+        self.push_filters(phase, result)
     }
 
     fn statistics_from_inputs(
@@ -688,13 +627,21 @@ impl ExecutionPlan for ScandalExec {
             return Ok(Arc::new(unknown()));
         }
         let input = |schema: &SchemaRef| {
-            Arc::new(self.table.scan_statistics(
+            let mut stats = self.table.scan_statistics(
                 &self.projection,
                 schema,
                 &self.filters,
                 !self.dynamic.is_empty(),
-                self.limit,
-            ))
+                self.limit.map(|n| n.saturating_add(self.skip)),
+            );
+            if self.skip > 0 {
+                stats.num_rows = stats.num_rows.map(|n| n.saturating_sub(self.skip));
+                for column in &mut stats.column_statistics {
+                    *column = column.clone().to_inexact();
+                }
+                stats.calculate_total_byte_size(schema);
+            }
+            Arc::new(stats)
         };
         match &self.emit {
             ScanEmit::Columns => Ok(input(&self.schema)),

@@ -391,7 +391,7 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
 
         // Hash-join dynamic filter remapping through pushed projection (`emit=project`):
         // - without limit, with outer limit, with nulls (`IS NOT DISTINCT FROM`), renamed &
-        //   reordered columns, same column projected twice, computed join key left out, and
+        //   reordered columns, same column projected twice, computed join key, and
         //   mixed plain + computed join keys across two joins.
         let full_plan = ours
             .sql("SELECT x > 10 AS cmp, k FROM p")
@@ -468,17 +468,11 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
                 .unwrap();
             let text = displayable(plan.as_ref()).indent(false).to_string();
             assert!(text.contains("emit=project"), "{sql}\n{text}");
-            if expect_pruned {
+            if expect_pruned || sql.contains("p_sub.shifted") {
                 assert!(
                     text.lines().any(|line| line.contains("emit=project")
                         && line.contains("dynamic=[DynamicFilter")),
                     "expected dynamic filter on projected scan for {sql}:\n{text}"
-                );
-            } else if sql.contains("p_sub.shifted") {
-                assert!(
-                    !text.lines().any(|line| line.contains("emit=project")
-                        && line.contains("dynamic=[DynamicFilter")),
-                    "computed join key must not attach dynamic filter to table column for {sql}:\n{text}"
                 );
             }
 

@@ -310,7 +310,10 @@ fn push_f64_sum(
     }
 }
 
-fn top_field_ordinal(expr: &BoundExpression, root_dtype: &DType) -> Option<FieldOrdinal> {
+pub(super) fn top_field_ordinal(
+    expr: &BoundExpression,
+    root_dtype: &DType,
+) -> Option<FieldOrdinal> {
     let name = expr.as_opt::<GetItem>()?;
     expr.child(0).is_root().then_some(())?;
     root_dtype
