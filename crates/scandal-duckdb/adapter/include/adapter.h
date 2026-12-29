@@ -69,6 +69,8 @@ extern bool duckdb_table_function_pushdown_expression(duckdb_vx_expr expr);
 
 extern bool duckdb_vx_scan_rows(const void *bind);
 
+extern bool duckdb_vx_exact_limit(const void *bind);
+
 extern
 bool duckdb_vx_project(void *bind,
                        const duckdb_vx_expr *expressions,
@@ -134,6 +136,7 @@ extern
 duckdb_vx_data duckdb_table_scan_init_global(const void *table,
                                              const duckdb_vx_tfunc_init_input *input,
                                              uint64_t output_limit,
+                                             bool ordered,
                                              duckdb_vx_error *error);
 
 extern idx_t duckdb_table_scan_max_threads(const void *global);
@@ -143,6 +146,8 @@ extern double duckdb_table_scan_progress(const void *global);
 extern void duckdb_table_scan_metrics(const void *global, duckdb_vx_string_map map);
 
 extern uint64_t duckdb_table_scan_files(const void *table);
+
+extern uint64_t duckdb_table_scan_sequence(const void *local);
 
 extern duckdb_vx_data duckdb_table_scan_init_local(const void *global, duckdb_vx_error *error);
 

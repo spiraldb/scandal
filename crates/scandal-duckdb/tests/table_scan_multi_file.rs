@@ -1964,3 +1964,22 @@ fn computed_outputs_respect_nulls_guards_and_storage_filters() -> VortexResult<(
     );
     Ok(())
 }
+
+#[test]
+fn insertion_order_spans_parallel_batches_and_export_slices() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    conn.query("SET preserve_insertion_order=true")?;
+    let file = dir.path().join("ordered.parquet");
+    let path = file.display();
+    conn.query(&format!("COPY (SELECT i, i%3 AS k FROM range(600000) t(i)) TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 8192)"))?;
+    let before = NATIVE_IO_STATS.scan_workers.load(Ordering::Relaxed);
+    conn.query(&format!("CREATE TABLE ordered AS SELECT i FROM scandal_parquet('{path}') WHERE k=1"))?;
+    let defects = rows(&conn,"SELECT count(*) FROM ordered WHERE i<>rowid*3+1")?;
+    assert_eq!(format!("{defects:?}"), "[[BigInt(0)]]");
+    assert!(NATIVE_IO_STATS.scan_workers.load(Ordering::Relaxed) - before > 1);
+    Ok(())
+}

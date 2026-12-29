@@ -323,6 +323,7 @@ impl Bound {
         input: &TableInitInput,
         output: &[u64],
         limit: Option<u64>,
+        ordered: bool,
     ) -> VortexResult<Engine> {
         let bind = input.bind_data();
         #[cfg(feature = "_test-harness")]
@@ -386,9 +387,7 @@ impl Bound {
             rows,
             emit,
             filter: filter.filter,
-            // MakeTableScan declares NO_ORDER. Wanted::First still selects
-            // the prefix of matching rows before workers deliver it.
-            ordered: false,
+            ordered: ordered && !bind.has_reduction() && !matches!(wanted, Wanted::TopN(_)),
             wanted,
         };
         let output = if query.emit.is_scalar_aggregate() {
@@ -823,6 +822,7 @@ pub(super) struct Local {
     // Withdraw a parked task before dropping the worker can notify its peers.
     wait: WorkerWaitState,
     worker: Worker,
+    pub(super) sequence: u64,
     #[cfg(feature = "_test-harness")]
     thread: ThreadId,
 }
@@ -904,6 +904,7 @@ impl Host {
     pub fn local(&self) -> Local {
         Local {
             worker: self.reading.scan.worker(),
+            sequence: 0,
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
             thread: thread::current().id(),
@@ -985,6 +986,7 @@ impl Host {
             });
             return Polled::Ready(result.as_ref().err().cloned().map(Err));
         };
+        local.sequence = batch.sequence;
         // A LIMIT can stop the pipeline without asking for Done.
         let index = if file.files.list.locations.len() == 1 {
             0

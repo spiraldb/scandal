@@ -166,6 +166,7 @@ pub(crate) fn table_scan_init_global(
     table: &TableBindState,
     init_input: &TableInitInput,
     output_limit: Option<u64>,
+    ordered: bool,
 ) -> VortexResult<TableGlobalState> {
     // A direct table function emits only the requested columns, in projection
     // order. Filters still address the complete scan column list.
@@ -201,7 +202,7 @@ pub(crate) fn table_scan_init_global(
             })
         })
         .collect::<Vec<_>>();
-    let engine = table.source.start(init_input, output, output_limit)?;
+    let engine = table.source.start(init_input, output, output_limit, ordered)?;
     Ok(TableGlobalState {
         max_threads: if matches!(engine, Engine::Metadata(_)) {
             1
@@ -224,6 +225,15 @@ enum LocalWorker {
 pub(crate) struct TableLocalState {
     worker: Option<LocalWorker>,
     output: Output,
+}
+
+impl TableLocalState {
+    pub(crate) fn sequence(&self) -> u64 {
+        match &self.worker {
+            Some(LocalWorker::Scan(worker)) => worker.sequence,
+            _ => 0,
+        }
+    }
 }
 
 struct Output {

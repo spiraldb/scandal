@@ -77,8 +77,6 @@ extern "C" duckdb_state duckdb_vx_register_scan_replacement(duckdb_database duck
 // buffer_ptr is shared_ptr, two pointers long, but duckdb_vx_reusable_dict is
 // one pointer long, so we need a wrapper.
 static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-    // Match before any reduction or UNNEST can be replaced by a scan.
-    plan_table_scan_limits(*plan, ScanLimitPass::AfterOptimization);
     bool aggregates = true;
     input.context.TryGetCurrentSetting(Identifier("scandal_aggregate_pushdown"), aggregates);
     if (aggregates) {
@@ -86,11 +84,12 @@ static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Lo
     }
     plan = TryPushdownUnnest(input.context, std::move(plan));
     plan_topn(*plan, false);
+    plan_table_scan_limits(plan, ScanLimitPass::AfterOptimization);
     plan_projections(*plan);
 }
 
 static void VortexPreOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-    plan_table_scan_limits(*plan, ScanLimitPass::BeforeOptimization);
+    plan_table_scan_limits(plan, ScanLimitPass::BeforeOptimization);
     plan_topn(*plan, true);
     RestoreSpatialOverrides(input.context, *plan);
     // DuckDB turns mixed DISTINCT into a shared CTE before the post pass.

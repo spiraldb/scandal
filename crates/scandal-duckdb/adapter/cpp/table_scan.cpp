@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include "duckdb/parallel/pipeline.hpp"
+#include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -83,7 +87,9 @@ struct TableScanBindData final : TableFunctionData {
 
     unique_ptr<FunctionData> Copy() const override {
         const duckdb_vx_data copy = duckdb_table_scan_bind_clone(ffi_table->DataPtr());
-        return make_uniq<TableScanBindData>(unique_ptr<CData>(reinterpret_cast<CData *>(copy)), source);
+        auto result = make_uniq<TableScanBindData>(unique_ptr<CData>(reinterpret_cast<CData *>(copy)), source);
+        result->output_limit = output_limit;
+        return result;
     }
 
     bool Equals(const FunctionData &other) const override {
@@ -95,8 +101,6 @@ struct TableScanBindData final : TableFunctionData {
     /// The scan bind state inside `ffi_table`, which the shared pushdowns take.
     void *ffi_bind = nullptr;
     shared_ptr<const TableScanSource> source;
-    // Only valid below this plan's LIMIT. A copied or deserialized scan can
-    // run without the optimization because DuckDB still applies the LIMIT.
     idx_t output_limit = DConstants::INVALID_INDEX;
 };
 
@@ -106,6 +110,8 @@ struct TableScanGlobalState final : GlobalTableFunctionState {
         return max_threads;
     }
 
+    std::once_flag open;
+    std::atomic<bool> ready {false};
     unique_ptr<CData> ffi_global;
     idx_t max_threads = 1;
 };
@@ -371,6 +377,7 @@ void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData>
     serialize_scan_state(serializer, bind.ffi_bind);
     serializer.WriteProperty(106, "constants", bind.source->constants);
     serializer.WriteProperty(107, "union_by_name", bind.source->union_by_name);
+    serializer.WriteProperty(108, "output_limit", bind.output_limit + 1);
 }
 
 unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
@@ -394,6 +401,7 @@ unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundT
     if (bind->source->types != expected_types || bind->source->names != expected_names) {
         throw SerializationException("ScanDAL table schema changed since the scan was bound");
     }
+    bind->output_limit = deserializer.ReadPropertyWithDefault<idx_t>(108, "output_limit") - 1;
     // Recover projected and unnested types from the expressions and physical schema.
     vector<LogicalType> projected_types;
     deserialize_scan_state(bind->ffi_bind, state, projected_types);
@@ -414,7 +422,20 @@ static void AppendProjection(const ColumnIndex &column, const LogicalType &type,
 }
 
 unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
-                                                         TableFunctionInitInput &input) {
+                                                         TableFunctionInitInput &) {
+    auto result = make_uniq<TableScanGlobalState>();
+    result->max_threads = TaskScheduler::GetScheduler(context).NumberOfThreads();
+    return result;
+}
+
+// The pipeline first becomes available when a local worker attaches. Open
+// once with the sink's order requirement before handing out worker seats.
+void OpenScan(ExecutionContext &execution, TableFunctionInitInput &input, TableScanGlobalState &global) {
+    auto &context = execution.client;
+    auto pipeline = execution.pipeline;
+    auto sink = pipeline ? pipeline->GetSink() : optional_ptr<PhysicalOperator>();
+    const bool ordered = !pipeline || pipeline->IsOrderDependent() ||
+                         (sink && sink->RequiredPartitionInfo().RequiresBatchIndex());
     const TableScanBindData &bind = input.bind_data->Cast<TableScanBindData>();
 
     vector<idx_t> column_ids(input.column_ids.begin(), input.column_ids.end());
@@ -440,25 +461,24 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
     };
 
     duckdb_vx_error error = nullptr;
-    auto result = make_uniq<TableScanGlobalState>();
     duckdb_vx_data ffi_global;
     {
-        JoinScope scope(result->filters, &result->filters);
+        JoinScope scope(global.filters, &global.filters);
         ffi_global = duckdb_table_scan_init_global(
-            bind.ffi_table->DataPtr(), &ffi_input, bind.output_limit, &error);
+            bind.ffi_table->DataPtr(), &ffi_input, bind.output_limit, ordered, &error);
     }
     if (error) {
         throw BinderException(IntoErrString(error));
     }
-    result->ffi_global = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_global));
-    result->max_threads = duckdb_table_scan_max_threads(result->ffi_global->DataPtr());
-    return result;
+    global.ffi_global = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_global));
+    global.ready.store(true);
 }
 
-unique_ptr<LocalTableFunctionState> TableScanInitLocal(ExecutionContext &,
-                                                       TableFunctionInitInput &,
+unique_ptr<LocalTableFunctionState> TableScanInitLocal(ExecutionContext &context,
+                                                       TableFunctionInitInput &input,
                                                        GlobalTableFunctionState *global_state) {
-    const TableScanGlobalState &global = global_state->Cast<TableScanGlobalState>();
+    auto &global = global_state->Cast<TableScanGlobalState>();
+    std::call_once(global.open, [&] { OpenScan(context, input, global); });
     duckdb_vx_error error = nullptr;
     const duckdb_vx_data ffi_local = duckdb_table_scan_init_local(global.ffi_global->DataPtr(), &error);
     if (error) {
@@ -716,6 +736,7 @@ double TableScanProgress(ClientContext &, const FunctionData *, const GlobalTabl
         return 0;
     }
     const auto &global = state->Cast<TableScanGlobalState>();
+    if (!global.ready.load()) return 0;
     return duckdb_table_scan_progress(global.ffi_global->DataPtr());
 }
 
@@ -725,6 +746,7 @@ void TableScanMetrics(TableFunctionGetMetricsInput &input) {
     }
     const auto &global = input.global_state->Cast<TableScanGlobalState>();
     InsertionOrderPreservingMap<string> result;
+    if (!global.ready.load()) return;
     duckdb_table_scan_metrics(global.ffi_global->DataPtr(), reinterpret_cast<duckdb_vx_string_map>(&result));
     for (const auto &entry : result) {
         input.operator_metrics.AddExtraInfo(entry.first, entry.second);
@@ -857,8 +879,11 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.function_info = info;
     fn.init_global = TableScanInitGlobal;
     fn.init_local = TableScanInitLocal;
-    // Claiming insertion order can force DuckDB to run the source on one worker.
-    fn.order_preservation_type = OrderPreservationType::NO_ORDER;
+    fn.order_preservation_type = OrderPreservationType::INSERTION_ORDER;
+    fn.get_partition_data = [](ClientContext &, TableFunctionGetPartitionInput &input) {
+        auto &local = input.local_state->Cast<TableScanLocalState>();
+        return OperatorPartitionData(duckdb_table_scan_sequence(local.ffi_local->DataPtr()));
+    };
     fn.projection_pushdown = true;
     fn.projection_expression_pushdown = TableScanPushdownProjectionExpression;
     fn.filter_pushdown = true;

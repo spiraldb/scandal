@@ -212,6 +212,14 @@ pub unsafe extern "C-unwind" fn duckdb_vx_scan_rows(bind: *const c_void) -> bool
 }
 
 /// # Safety
+/// DuckDB borrows a live scan binding.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_exact_limit(bind: *const c_void) -> bool {
+    let bind = unsafe { &*bind.cast::<BindState>() };
+    bind.filters.advisory.is_empty() && bind.top_n.is_none()
+}
+
+/// # Safety
 /// The optimizer owns the GET and borrows all expressions for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_vx_project(
@@ -508,13 +516,14 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_init_global(
     table: *const c_void,
     input: *const cpp::duckdb_vx_tfunc_init_input,
     output_limit: u64,
+    ordered: bool,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
     let input = unsafe { TableInitInput::new(&*input) };
     try_or_null(unsafe { &mut *error }, || {
         let limit = (output_limit != u64::MAX).then_some(output_limit);
-        let global = table_scan_init_global(table, &input, limit)?;
+        let global = table_scan_init_global(table, &input, limit, ordered)?;
         Ok(Data::from(Box::new(global)).as_ptr())
     })
 }
@@ -553,6 +562,13 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_files(table: *const c_void) ->
     unsafe { table.cast::<TableBindState>().as_ref() }
         .vortex_expect("null pointer")
         .file_count
+}
+
+/// # Safety
+/// The local state owns the batch whose current slice DuckDB is consuming.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_sequence(local: *const c_void) -> u64 {
+    unsafe { &*local.cast::<TableLocalState>() }.sequence()
 }
 
 #[unsafe(no_mangle)]
