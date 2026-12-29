@@ -35,6 +35,10 @@ Metadata parsing and shared inputs are expressed as `Cell<T>` values:
 
 `Advice` carries monotone runtime predicates (such as hash-join bounds or Top-N cutoffs) that may tighten during execution and can never fail. Because the host rechecks advisory candidates, a host using `Candidates` owns its final row limit; an exact `First(n)` scan ends as soon as its prefix holds enough survivors.
 
+`Fields` binds each requested struct path to its ordinals, nullable ancestors and column slot. An expression's masks describe which values it needs, including fields below list elements. Its `Input` assembles those columns in schema order. The expression determines output order. Schema evolution resolves a different question for each file, choosing a physical field by ID or name, checking promotion, or supplying a constant for a missing field.
+
+`UNNEST` binds its predicate against the element schema. Element zones can exclude positions before decoding. Offsets and sizes map surviving positions to parent occurrences, including overlaps. A limit counts occurrences after parent validity and post-filtering.
+
 ## 3. Evidence lattice
 
 For each filtered column path, runs of rows track a `Domain` of remaining possible values — lower and upper bounds, null and NaN presence flags, and dictionary vocabularies — evaluated under three-valued SQL `Truth` collapsed only at the `WHERE` boundary.
@@ -49,7 +53,7 @@ Every source of pruning or metadata feeds the same lattice in any order:
 
 - **Zone maps (`ZoneTable`):** min/max bounds with exact attainment flags (`min_exact`/`max_exact`), `null_count`, `nan_count`, and exact `sum`. Under `FloatOrder::Ieee754`, equality and ordering comparisons against non-NaN literals falsify zones without `nan_count` (treating `±0.0` as equal), whereas `!=`, `TotalOrder`/`Canonical`, and proving a comparison true require `nan_count == Some(0)`. `FloatOrder` is supplied per host.
 - **Membership exclusion (`Evidence::Membership`):** Bloom filters, dictionary vocabularies, and hash-bucket proofs that can exclude equality or `IN` clauses.
-- **Dictionaries (`ColumnPlan::dict`):** filters and projections push onto the entry table only when `DictPushdownCompiler::is_infallible_expr` proves evaluation cannot fail on unreferenced entries (and is null-strict when codes or enclosing parents are nullable), mapping into code masks and skipping codes or values when entries settle the rows.
+- **Dictionaries (`ColumnPlan::dict`):** predicates evaluate on the entry table first and map into code masks, skipping codes or values when entries settle the rows. The scan's dictionary holds whole-vocabulary verdicts and projected entries with their memory charges across code pages. A page-local encoding can share results only among slices of that page. The scan shares whole-dictionary verdicts and projected entries with their memory charges across code pages. A page-local encoding shares results among slices of that page.
 - **Sort order (`Evidence::Sorted`, `Evidence::FieldOrder`):** enables logarithmic zone-gallop and key search for ordered `IN` lists inside `Scan` (`condition/keys`), reusing visibility, deletes, and residuals for both ordered and unordered scans.
 - **Candidate indexes (`Evidence::Index`):** snapshot-verified candidate or exact row sets for bound predicates. An attached index must match the file scope’s `(name, nonempty revision)`, uses pre-delete zero-based local positions, excludes `coverage - candidates`, proves only its bound conjunct on exact hits, and is skipped if stale or unversioned.
 - **Dynamic advice (`Advice`):** monotone join and Top-N bounds that invalidate cached proof generations as they tighten.

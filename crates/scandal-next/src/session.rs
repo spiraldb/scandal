@@ -1,6 +1,6 @@
 //! ScanDAL scalar functions for Vortex sessions.
 
-use crate::expr::{Utf8PrefixIn, WrappingIntMath};
+use crate::expr::Utf8PrefixIn;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::MemorySession;
@@ -23,13 +23,12 @@ pub fn register_scan_plugins(session: &VortexSession) {
     session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
     session.register_scalar_fn(crate::kernel::minute::Minute);
     let kernels = session.kernels();
-    kernels.register_scalar_fn(WrappingIntMath);
     kernels.register_scalar_fn(Utf8PrefixIn);
 }
 
 /// Builds a fresh sans-IO core [`VortexSession`] with all standard ScanDAL registries
 /// (`ArraySession`, `KernelSession`, `ScalarFnSession`, `AggregateFnSession`, `StatsSession`,
-/// `temporal`, `WrappingIntMath` and `Utf8PrefixIn`).
+/// `temporal` and `Utf8PrefixIn`).
 #[must_use]
 pub fn new_scan_session() -> VortexSession {
     let session = VortexSession::empty()
@@ -46,7 +45,7 @@ pub fn new_scan_session() -> VortexSession {
 
 /// Install the scan functions on a host session.
 pub trait ScanSessionExt: SessionExt {
-    /// Registers ScanDAL's standard plugins (`temporal`, `uuid`, `WrappingIntMath`,
+    /// Registers ScanDAL's standard plugins (`temporal`, `uuid`,
     /// and `Utf8PrefixIn`) on this session and returns it.
     fn with_scan_plugins(self) -> VortexSession {
         let session = self.session();

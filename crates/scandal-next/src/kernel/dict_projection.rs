@@ -8,7 +8,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 
-use crate::compile::{DictPushdownCompiler, ScanProgram, apply_bound_rebound};
+use crate::compile::{DictPushdownCompiler, apply_bound_rebound};
 use crate::plan::{BoundFieldExt, Field};
 fn try_resolve_dict_target(
     node: &BoundExpression,
@@ -84,7 +84,7 @@ pub(crate) fn try_eval_dict_pushdown_canonical(
     let Some(dict) = target_arr.as_opt::<Dict>() else {
         return Ok(None);
     };
-    if !ScanProgram::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable()) {
+    if !DictPushdownCompiler::is_dict_pushable_col_expr(&col_expr, dict.codes().dtype().is_nullable()) {
         return Ok(None);
     }
 

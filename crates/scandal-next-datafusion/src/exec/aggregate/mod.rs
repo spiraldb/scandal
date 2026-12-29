@@ -10,6 +10,7 @@ use datafusion::common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
+use scandal_next::kernel::decimal::{DecimalMath, Output};
 use scandal_next::plan::{
     AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth, TotalOrderFloatExtremum,
     TotalOrderFloatOpts,
@@ -21,7 +22,7 @@ use vortex_array::aggregate_fn::{
     NumericalAggregateOpts,
 };
 use vortex_array::arrays::ConstantArray;
-use vortex_array::dtype::{DType, PType};
+use vortex_array::dtype::{DType, DecimalDType, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::{
@@ -30,7 +31,7 @@ use vortex_array::scalar_fn::{
 };
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_arrow::ExecuteArrowExt;
-use vortex_expr::Expression;
+use vortex_expr::{Expression, ScalarFnExprExt};
 
 use self::distinct::DistinctCount;
 use crate::to_df;
@@ -209,7 +210,7 @@ impl ScandalAggExpr {
             Self::SumExpr {
                 expr, data_type, ..
             } => {
-                let bound = scandal_next::kernel::decimal::i128_sum_input(expr)
+                let bound = i128_sum_input(expr)
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(to_df)?;
@@ -221,7 +222,7 @@ impl ScandalAggExpr {
                 sum_data_type,
                 ..
             } => {
-                let bound = scandal_next::kernel::decimal::i128_sum_input(expr)
+                let bound = i128_sum_input(expr)
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(to_df)?;
@@ -263,6 +264,21 @@ impl ScandalAggExpr {
             }
         }
         Ok(())
+    }
+}
+
+/// Arrow checks arithmetic against i128, which can produce 39 digits even
+/// when the SQL precision is capped at 38. Keep them until SUM exports its state.
+fn i128_sum_input(expr: &Expression) -> Expression {
+    match expr.as_opt::<DecimalMath>() {
+        Some(Output(op, d)) if d.precision() == 38 => DecimalMath.new_expr(
+            Output(*op, DecimalDType::new(39, d.scale())),
+            expr.children()
+                .iter()
+                .map(i128_sum_input)
+                .collect::<Vec<_>>(),
+        ),
+        _ => expr.clone(),
     }
 }
 

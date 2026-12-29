@@ -195,7 +195,7 @@ impl Field {
 /// Only used during binding. Each requested path and its prefixes have one definition.
 pub(crate) struct Fields {
     pub(crate) root: Arc<Field>,
-    paths: FxHashMap<Path, Arc<Field>>,
+    paths: FxHashMap<Path, (Arc<Field>, Option<usize>)>,
     pub(crate) columns: Vec<Arc<Field>>,
 }
 
@@ -207,9 +207,11 @@ impl Fields {
             name: "".into(),
             parent: None,
         });
+        let mut paths = FxHashMap::default();
+        paths.insert(root.path.clone(), (root.clone(), None));
         Self {
             root,
-            paths: FxHashMap::default(),
+            paths,
             columns: vec![],
         }
     }
@@ -218,7 +220,7 @@ impl Fields {
         let Some((last, prefix)) = path.split_last() else {
             return Ok(self.root.clone());
         };
-        if let Some(field) = self.paths.get(path) {
+        if let Some((field, _)) = self.paths.get(path) {
             return Ok(field.clone());
         }
         let parent = self.get(prefix)?;
@@ -236,7 +238,7 @@ impl Fields {
             dtype,
             parent: Some(parent),
         });
-        self.paths.insert(field.path.clone(), field.clone());
+        self.paths.insert(field.path.clone(), (field.clone(), None));
         Ok(field)
     }
 
@@ -258,15 +260,51 @@ impl Fields {
         Ok(field)
     }
 
-    /// A physical column holds either the value or a struct's validity.
-    pub(crate) fn column(&mut self, field: &Arc<Field>) -> usize {
-        self.columns
-            .iter()
-            .position(|other| Arc::ptr_eq(other, field))
-            .unwrap_or_else(|| {
-                self.columns.push(field.clone());
-                self.columns.len() - 1
-            })
+    pub(crate) fn projection(&mut self, expr: &BoundExpression) -> VortexResult<Input> {
+        let fields = self.read(ScanMasks::compute_for_emit(expr))?;
+        self.input(&fields, expr)
+    }
+
+    /// Schema order, with no descendants of an already requested field.
+    pub(crate) fn read(
+        &mut self,
+        masks: impl IntoIterator<Item = FieldMask>,
+    ) -> VortexResult<SmallVec<[Arc<Field>; 2]>> {
+        let mut fields = SmallVec::<[Arc<Field>; 2]>::new();
+        for mask in masks {
+            let field = match mask {
+                FieldMask::Exact(path) | FieldMask::Prefix(path) => self.named(path.parts())?,
+                FieldMask::All => self.root.clone(),
+            };
+            if field.path.is_empty() && self.root.dtype.is_struct() {
+                return (0..self.root.dtype.as_struct_fields().nfields())
+                    .map(|i| self.get(&[FieldOrdinal(i)]))
+                    .collect();
+            }
+            fields.push(field);
+        }
+        fields.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        fields.dedup_by(|part, field| part.path.starts_with(&field.path));
+        Ok(fields)
+    }
+
+    /// The expansion reads a filtered list. A predicate on the parent must
+    /// still see the original list, so it claims its own slot on first use.
+    pub(crate) fn take_list(&mut self, field: &Field) -> usize {
+        self.paths
+            .get_mut(&field.path)
+            .unwrap()
+            .1
+            .take()
+            .expect("bound list")
+    }
+
+    fn column(&mut self, field: &Arc<Field>) -> usize {
+        let (_, slot) = self.paths.get_mut(&field.path).expect("bound field");
+        *slot.get_or_insert_with(|| {
+            self.columns.push(field.clone());
+            self.columns.len() - 1
+        })
     }
 
     /// A bound expression sees a partial root with the enclosing structs intact.
@@ -279,12 +317,7 @@ impl Fields {
             && expr.child(0).dtype().is_struct()
             && fields.iter().any(|field| field.matches(expr.child(0)));
         let mut columns = SmallVec::new();
-        let include = |path: &Path| {
-            fields
-                .iter()
-                .any(|f| f.path.starts_with(path) || !validity_only && path.starts_with(&f.path))
-        };
-        let value = self.value(&self.root.clone(), &mut columns, &include)?;
+        let value = self.value(&self.root.clone(), &mut columns, fields, validity_only)?;
         Ok(Input { columns, value })
     }
 
@@ -292,7 +325,8 @@ impl Fields {
         &mut self,
         field: &Arc<Field>,
         columns: &mut SmallVec<[usize; 2]>,
-        include: &dyn Fn(&Path) -> bool,
+        requested: &[Arc<Field>],
+        validity_only: bool,
     ) -> VortexResult<Value> {
         let mut take = || {
             let at = self.column(field);
@@ -309,15 +343,25 @@ impl Fields {
         }
         let mut names = vec![];
         let mut fields = vec![];
-        let mut path = field.path.clone();
-        for index in 0..schema.nfields() {
-            path.0.push(FieldOrdinal(index));
-            if include(&path) {
-                let child = self.get(&path)?;
-                names.push(child.name.clone());
-                fields.push(self.value(&child, columns, include)?);
+        let depth = field.path.len();
+        let mut visit = |index, descendants: &[Arc<Field>]| -> VortexResult<()> {
+            let mut path = field.path.clone();
+            path.0.push(index);
+            let child = self.get(&path)?;
+            names.push(child.name.clone());
+            fields.push(self.value(&child, columns, descendants, validity_only)?);
+            Ok(())
+        };
+        if requested.first().is_some_and(|f| f.path.len() <= depth) {
+            if !validity_only {
+                for i in 0..schema.nfields() {
+                    visit(FieldOrdinal(i), requested)?;
+                }
             }
-            path.0.pop();
+        } else {
+            for group in requested.chunk_by(|a, b| a.path[depth] == b.path[depth]) {
+                visit(group[0].path[depth], group)?;
+            }
         }
         Ok(Value::Struct {
             names: names.into(),
@@ -358,14 +402,6 @@ impl Input {
         self.value.build(len, &mut |_, column| get(column), 0, None)
     }
 
-    /// The same rows with columns renumbered, and without those that get no number.
-    pub(crate) fn map(&self, to: &dyn Fn(usize) -> Option<usize>) -> Self {
-        Self {
-            columns: self.columns.iter().filter_map(|&i| to(i)).collect(),
-            value: self.value.map(to).expect("a struct root"),
-        }
-    }
-
     /// Substitute the one field's dictionary at its depth. Only ancestor validity remains.
     pub(crate) fn trial(
         &self,
@@ -381,28 +417,6 @@ impl Input {
 }
 
 impl Value {
-    fn map(&self, to: &dyn Fn(usize) -> Option<usize>) -> Option<Self> {
-        Some(match self {
-            Self::Column(i) => Self::Column(to(*i)?),
-            Self::Struct {
-                names,
-                fields,
-                validity,
-            } => {
-                let (names, fields): (Vec<_>, Vec<_>) = names
-                    .iter()
-                    .zip(fields)
-                    .filter_map(|(name, f)| Some((name.clone(), f.map(to)?)))
-                    .unzip();
-                Self::Struct {
-                    names: names.into(),
-                    fields,
-                    validity: validity.and_then(to),
-                }
-            }
-        })
-    }
-
     fn build(
         &self,
         len: usize,

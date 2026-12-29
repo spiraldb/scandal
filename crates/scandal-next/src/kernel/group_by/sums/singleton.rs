@@ -1,9 +1,8 @@
 //! Each input row is its own group. Construct columns directly, retaining
 //! original buffers for identity operations.
 use super::*;
-use num_traits::AsPrimitive;
-use vortex_array::match_each_signed_integer_ptype;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::match_each_signed_integer_ptype;
 
 fn counts(valid: &Mask) -> ArrayRef {
     if valid.all_true() || valid.all_false() {
@@ -55,7 +54,7 @@ pub(in crate::kernel::group_by) fn singleton_sum(
             // Only signed inputs have a wide sum.
             match_each_signed_integer_ptype!(prim.ptype(), |T| {
                 narrow::wide_decimal(
-                    prim.as_slice::<T>().iter().map(|&v| v.as_()),
+                    prim.as_slice::<T>().iter().copied().map(i64::from),
                     *decimal,
                     validity,
                 )

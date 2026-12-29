@@ -9,6 +9,7 @@ mod membership;
 mod opaque;
 mod string_prefix;
 mod topk;
+mod wrapping_math;
 
 #[cfg(test)]
 mod tests;
@@ -43,8 +44,7 @@ use membership::try_translate_pure_col_in_list;
 use opaque::DataFusionExprFn;
 pub(crate) use opaque::expr_contains_opaque;
 pub(crate) use opaque::opaque_expr;
-pub(crate) use scandal_next::expr::rewrite_wrapping_int_math;
-pub(crate) use scandal_next::expr::{WrappingIntMath, WrappingIntOp};
+pub(crate) use wrapping_math::{WrappingIntMath, WrappingIntOp, rewrite_wrapping_int_math};
 use string_prefix::{try_translate_substr_prefix, unwrap_lossless_string_binary_casts};
 
 #[inline]

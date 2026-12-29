@@ -230,15 +230,15 @@ impl File {
         let (cols, projected, strip) = (&self.cols, self.known.len(), &self.strip(i).decision);
         let early = self.rows > 0 && d.advice.contains(&true);
         let mut ready = vec![];
-        let places = if d.prefix && !state.0.is_empty() {
-            d.program.occurrences(cols, &strip.rows, &state.0)?
+        let ends = if d.prefix && !state.0.is_empty() {
+            d.program.output_ends(cols, &strip.rows, &state.0)?
         } else {
             None
         };
         if d.prefix {
             self.claim(d, i);
         }
-        let last = d.rank(&mut state.0, places.as_deref());
+        let last = d.rank(&mut state.0, ends.as_deref());
         if d.prefix && !state.0.is_empty() {
             d.ranked_prefix.fetch_add(1, Relaxed);
         }

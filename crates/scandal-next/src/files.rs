@@ -1,5 +1,4 @@
 //! A bind and its executions share pins. Only readers own open files.
-use crate::io::ObjectRevision;
 use once_cell::race::OnceBox;
 use rustc_hash::FxHashMap;
 use std::fmt::Write;
@@ -38,11 +37,15 @@ pub fn local_revision(len: u64, modified: SystemTime, id: [u64; 4], now: SystemT
     }
 }
 
-pub fn object_revision(len: u64, revision: &ObjectRevision) -> Vec<u8> {
-    revision
-        .validators()
-        .map(|v| format!("object:{:?}", (len, v.etag(), v.version())).into_bytes())
-        .unwrap_or_default()
+/// Preserve both storage validators in the cache key. A weak tag or wildcard
+/// cannot identify a particular representation.
+pub fn object_revision(len: u64, etag: Option<&str>, version: Option<&str>) -> Option<Vec<u8>> {
+    let etag = etag.filter(|tag| {
+        !tag.trim().is_empty() && tag.trim() != "*" && !tag.trim_start().starts_with("W/")
+    });
+    let version = version.filter(|version| !version.is_empty());
+    (etag.is_some() || version.is_some())
+        .then(|| format!("object:{:?}", (len, etag, version)).into_bytes())
 }
 
 pub type Pins = Arc<[std::sync::OnceLock<Arc<Object>>]>;

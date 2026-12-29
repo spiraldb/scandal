@@ -200,23 +200,11 @@ impl SchemaEvolution {
             }
         }
 
-        let mut name_to_ordinal = FxHashMap::default();
-        for (idx, name) in phys_fields.names().iter().enumerate() {
-            if name_to_ordinal
-                .insert(name.as_ref(), FieldOrdinal(idx))
-                .is_some()
-            {
-                vortex_bail!("ambiguous file field {name}");
-            }
-        }
-
-        let mut names = rustc_hash::FxHashSet::default();
+        super::fields::check_names(physical_dtype)?;
+        super::fields::check_names(&self.table_dtype)?;
         let mut ids = rustc_hash::FxHashSet::default();
         let mut mappings = Vec::with_capacity(self.fields.len());
         for target in self.fields.iter() {
-            if !names.insert(&target.name) {
-                vortex_bail!("ambiguous table field {}", target.name);
-            }
             if let Some(id) = target.field_id
                 && !ids.insert(id)
             {
@@ -234,7 +222,7 @@ impl SchemaEvolution {
                 Some(id) if authoritative || !id_to_ordinal.is_empty() => {
                     id_to_ordinal.get(&id).copied()
                 }
-                _ => name_to_ordinal.get(target.name.as_ref()).copied(),
+                _ => phys_fields.find(&target.name).map(FieldOrdinal),
             };
             if let Some(phys_ord) = matched {
                 let phys_dt = phys_fields.field_by_index(phys_ord.0).ok_or_else(|| {
@@ -248,8 +236,6 @@ impl SchemaEvolution {
                         target.dtype
                     );
                 }
-            }
-            if let Some(phys_ord) = matched {
                 mappings.push(FieldMapping::Physical(phys_ord));
             } else if let Some(default) = match default {
                 Some(FieldOverride::Missing(value)) => Some(value),

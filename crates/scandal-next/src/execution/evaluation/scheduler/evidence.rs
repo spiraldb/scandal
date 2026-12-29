@@ -228,9 +228,8 @@ impl File {
             return Ok(0.);
         };
         let column = &self.cols[col];
-        let shared = matches!(column.1.shape(), Shape::Dict { .. });
-        let domain = &self.domains[id.0 as usize];
-        if shared && let Some(&reject) = domain.get() {
+        let dictionary = self.dictionaries.get(&col);
+        if let Some(reject) = dictionary.and_then(|d| d.lock().rejects(id)) {
             if reject {
                 *live = RowSet::empty()
             }
@@ -257,9 +256,9 @@ impl File {
             let read = |s: &Address| io::bytes(&input.args, s);
             let at = Arrived::new(&read, &d.program.ctx, &self.scope);
             if let Some(entries) = at.value(&values.entries().erase())? {
-                let dict = entries.downcast::<Dictionary>().unwrap();
+                let dict = entries.downcast::<Entries>().unwrap();
                 // A shared verdict must hold for every page of this dictionary.
-                let zone = if shared {
+                let zone = if dictionary.is_some() {
                     None
                 } else {
                     self.tables.try_lock().and_then(|t| {
@@ -281,10 +280,10 @@ impl File {
                     false,
                     &mut d.program.ctx.clone(),
                 )?;
-                if shared
-                    && domain
-                        .set(proof.reject.len() == page.end - page.start)
-                        .is_err()
+                if let Some(dictionary) = dictionary
+                    && !dictionary
+                        .lock()
+                        .record(id, proof.reject.len() == page.end - page.start)
                 {
                     *live = live.difference(&proof.reject);
                     continue;

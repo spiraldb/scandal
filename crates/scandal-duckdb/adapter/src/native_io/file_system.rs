@@ -3,7 +3,7 @@
 
 //! Reading objects through a DuckDB client context's file system.
 
-use scandal_next::io::ObjectRevision;
+use scandal_next::files::object_revision;
 use scandal_next::lookup::Entry;
 use scandal_next::plan::Span;
 use std::ffi::c_void;
@@ -23,7 +23,7 @@ use crate::duckdb::check_vx_error;
 
 #[derive(Clone, PartialEq, Eq)]
 enum FooterVersion {
-    Remote(ObjectRevision, u64),
+    Remote(Vec<u8>, u64),
     Local(LocalFileIdentity),
 }
 
@@ -149,10 +149,11 @@ impl Snapshot {
 
     pub(crate) fn observe(file: &FsFile, path: &str) -> VortexResult<Self> {
         if !file.is_local_parallel_safe() {
+            let len = file.size()?;
             let version = file
-                .revision()?
+                .revision(len)?
                 .ok_or_else(|| vortex_err!("no stable version for {path}"))?;
-            return Ok(Self(FooterVersion::Remote(version, file.size()?), None));
+            return Ok(Self(FooterVersion::Remote(version, len), None));
         }
         #[cfg(unix)]
         return Self::at_path(path);
@@ -214,9 +215,7 @@ impl Snapshot {
                     std::time::SystemTime::now(),
                 )
             }
-            (FooterVersion::Remote(version, len), _) => {
-                scandal_next::files::object_revision(*len, version)
-            }
+            (FooterVersion::Remote(version, _), _) => version.clone(),
             _ => vec![],
         }
     }
@@ -348,7 +347,7 @@ impl FsFile {
         }))
     }
 
-    fn revision(&self) -> VortexResult<Option<ObjectRevision>> {
+    fn revision(&self, size: u64) -> VortexResult<Option<Vec<u8>>> {
         let mut error = ptr::null_mut();
         let mut tag = ptr::null();
         let mut len = 0;
@@ -362,10 +361,7 @@ impl FsFile {
                 return Ok(None);
             }
             let bytes = std::slice::from_raw_parts(tag.cast::<u8>(), len);
-            Ok(ObjectRevision::validated(
-                std::str::from_utf8(bytes).ok(),
-                None,
-            ))
+            Ok(object_revision(size, std::str::from_utf8(bytes).ok(), None))
         }
     }
 

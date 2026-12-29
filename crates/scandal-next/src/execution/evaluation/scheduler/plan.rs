@@ -324,7 +324,7 @@ impl Program {
                     .value(&values.entries().erase())
                     .ok()
                     .flatten()
-                    .and_then(|v| v.downcast::<Dictionary>().ok())
+                    .and_then(|v| v.downcast::<Entries>().ok())
                 && dict.array.len() as u64 == count
             {
                 let array = dict.array.as_ref().clone().cast(field.dtype.clone())?;

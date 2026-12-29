@@ -59,7 +59,7 @@ pub(super) struct File {
     selected: Option<RowSet>,
     conditions: usize,
     ranked: bool,
-    domains: Vec<OnceLock<bool>>,
+    dictionaries: rustc_hash::FxHashMap<usize, Mutex<Dictionary>>,
     pub(super) scope: Scope,
 }
 struct Projection {
@@ -563,6 +563,12 @@ impl Scheduler {
             end,
             at,
             rows,
+            dictionaries: cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches!(c.1.shape(), Shape::Dict { .. }))
+                .map(|(i, _)| (i, Mutex::default()))
+                .collect(),
             cols,
             known,
             through,
@@ -575,12 +581,6 @@ impl Scheduler {
             strips,
             proofs,
             selected: selected_rows,
-            domains: program
-                .query
-                .conditions
-                .iter()
-                .map(|_| OnceLock::new())
-                .collect(),
             conditions: program.query.conditions.iter().count(),
             ranked: self.top.is_some(),
             scope,

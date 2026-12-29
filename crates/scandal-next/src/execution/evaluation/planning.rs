@@ -85,7 +85,8 @@ pub(super) fn select<'a>(
                 ..
             } = value.as_mut().unwrap();
             if wanted == *under {
-                keep(held, None);
+                let shared = column.2.len() > 1 && matches!(column.1.shape(), Shape::Dict { .. });
+                keep(held, shared.then_some(slot));
                 parts.push(array.clone());
                 continue;
             }

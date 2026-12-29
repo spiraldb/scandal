@@ -68,7 +68,7 @@ fn numeric_column_name_does_not_alias_a_dynamic_input() -> Result<(), Box<dyn st
     let dynamic: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(keys, current));
     let pred = convert_dynamic_filter_to_vortex(&dynamic, &[0, 1], &schema, &schema, &session)
         .ok_or("missing dynamic expression")?;
-    let snapshot = scandal_next::compile::ScanProgram::snapshot_dynamic_expr(&pred.bind(&dtype)?);
+    let snapshot = scandal_next::compile::snapshot_dynamic_expr(&pred.bind(&dtype)?);
     let clauses = MembershipClause::extract_all(&snapshot);
     assert_eq!(clauses.len(), 2);
     assert_eq!(clauses[0].column, FieldOrdinal(0));
