@@ -3,10 +3,11 @@ use smallvec::smallvec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::arrays::{ConstantArray, PrimitiveArray};
+use vortex_array::arrays::{BoolArray, ConstantArray, ExtensionArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
-use vortex_array::{Array, ArrayParts, ExecutionCtx, IntoArray};
+use vortex_array::{Array, ArrayParts, Canonical, ExecutionCtx, IntoArray};
+use vortex_temporal::datetime::{Date, TimeUnit};
 
 #[derive(Debug)]
 struct Bytes(Arc<AtomicUsize>);
@@ -75,6 +76,38 @@ fn split_page_decodes_once_and_rejects_incompatible_dictionary_slots() -> Vortex
             .as_slice::<u32>(),
         [2, 0, 1, 2, 1, 0]
     );
+    Ok(())
+}
+
+#[test]
+fn nullable_dates_preserve_packed_storage_only_for_all_valid_rows() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let codes = Packed::encode(
+        Bytes(Arc::default()),
+        vec![EncodedPage {
+            bytes: ByteBuffer::from(vec![1, 0, 1]),
+            selection: Mask::new_true(3),
+        }],
+        DType::Primitive(PType::U32, Nullability::NonNullable),
+    )?;
+    let date = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();
+    let entries =
+        ExtensionArray::try_new(date, PrimitiveArray::from_iter([-7i32, 19]).into_array())?
+            .into_array();
+    let values = Packed::bind(&codes, &entries)?.unwrap();
+    for (flags, middle) in [
+        (ConstantArray::new(true, 3).into_array(), Some(-7)),
+        (BoolArray::from_iter([true, false, true]).into_array(), None),
+    ] {
+        let masked = crate::plan::ColumnPlan::mask(values.clone(), flags, &mut ctx)?;
+        assert_eq!(masked.is::<Packed>(), middle.is_some());
+        let output = masked.execute::<Canonical>(&mut ctx)?.into_array();
+        assert_eq!(output.dtype(), &entries.dtype().as_nullable());
+        for (row, day) in [Some(19i32), middle, Some(19)].into_iter().enumerate() {
+            let expected = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(day));
+            assert_eq!(output.execute_scalar(row, &mut ctx)?, expected);
+        }
+    }
     Ok(())
 }
 

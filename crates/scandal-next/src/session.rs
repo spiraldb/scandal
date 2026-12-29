@@ -29,7 +29,9 @@ pub fn register_scan_plugins(session: &VortexSession) {
     session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
     session.register_scalar_fn(crate::kernel::minute::Minute);
     let kernels = session.kernels();
-    kernels.register_reduce_parent_rule(Cast, Packed, &CastReduceAdaptor(Packed));
+    session.get::<ScanSession>().array_rules_once.call_once(|| {
+        kernels.register_reduce_parent_rule(Cast, Packed, &CastReduceAdaptor(Packed));
+    });
     kernels.register_scalar_fn(WrappingIntMath);
     kernels.register_scalar_fn(Utf8PrefixIn);
     EvidenceEvaluator::register_rules(session);
@@ -52,9 +54,10 @@ pub fn new_scan_session() -> VortexSession {
     session
 }
 
-/// Register pruning rules once per session, including across concurrent scans.
+/// Register rules once per session, including across concurrent scans.
 #[derive(Debug, Default)]
 pub(crate) struct ScanSession {
+    array_rules_once: Once,
     prune_rules_once: Once,
 }
 
