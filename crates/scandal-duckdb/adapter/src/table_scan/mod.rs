@@ -82,14 +82,8 @@ pub(crate) fn table_scan_bind(
         remote,
     };
     let Source { format, formats } = &registration.source;
-    let mut file = scan::Bound::bind(
-        format,
-        formats,
-        result,
-        input,
-        client_context,
-        allow_statistics,
-    )?;
+    let query = files::Query::current(client_context).filter(|_| allow_statistics);
+    let mut file = scan::Bound::bind(format, formats, result, input, client_context, query)?;
     if positioned {
         file.pin_positions(client_context)?;
     }
@@ -100,7 +94,7 @@ pub(crate) fn table_scan_bind(
     bind.multi_file = paths.len() > 1;
     if registration.replayable {
         static UNVERSIONED: AtomicU64 = AtomicU64::new(0);
-        bind.revision = file.revision().unwrap_or_else(|| {
+        bind.revision = file.revision(query).unwrap_or_else(|| {
             UNVERSIONED
                 .fetch_add(1, Ordering::Relaxed)
                 .to_le_bytes()

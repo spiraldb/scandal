@@ -5307,6 +5307,7 @@ dependencies = [
  "allocator-api2",
  "bindgen",
  "bitvec",
+ "blake3",
  "cbindgen",
  "cc",
  "geo-types",

@@ -47,7 +47,7 @@ mod lookup;
 
 pub(super) struct Bound {
     deferred: Option<Arc<dyn Table>>,
-    metadata: Option<Arc<Files>>,
+    metadata: Option<(Arc<Files>, Option<blake3::Hash>)>,
     pub plan: Arc<Plan>,
     pub(super) rows: Cardinality,
     files: Arc<Files>,
@@ -103,16 +103,16 @@ impl Bound {
         }
     }
 
-    pub(super) fn revision(&self) -> Option<Vec<u8>> {
-        if matches!(self.files.format, Source::Table(_)) {
-            return None;
-        }
+    pub(super) fn revision(&self, query: Option<super::files::Query>) -> Option<Vec<u8>> {
         // DuckDB serializes the ordered paths and arguments separately. Within
         // this query a common scan pins each unopened path on first use. Every
         // observation already used at bind must agree before scans can merge.
-        let query = self.query?;
+        let query = query?;
         let mut key = query.connection.to_le_bytes().to_vec();
         key.extend_from_slice(&query.active.to_le_bytes());
+        if matches!(self.files.format, Source::Table(_)) {
+            key.extend_from_slice(self.metadata.as_ref()?.1?.as_bytes());
+        }
         for i in 0..self.files.list.locations.len() {
             if let Some(snapshot) = self.files.list.version(i) {
                 let revision = snapshot.position_revision();
@@ -133,10 +133,9 @@ impl Bound {
         result: &BindResultRef,
         input: BindInput<'_>,
         context: cpp::duckdb_client_context,
-        allow_statistics: bool,
+        query: Option<super::files::Query>,
     ) -> VortexResult<Self> {
         let session = input.session.clone();
-        let current = super::files::Query::current(context);
         let options = format.parse_encoded(input.args)?;
         let format = format.bind(&options)?;
         let args = cache_args(&options);
@@ -182,14 +181,21 @@ impl Bound {
                 vortex_bail!("{} expects a single location", table.name());
             };
             let open = table.open(path, &options, formats, &session, link)?;
+            *file.opening.lock() = Some(Box::default());
             let (table, metadata) = open.run(&file)?;
+            let snapshot = file.opening.into_inner().map(|key| key.finalize());
+            let metadata = metadata.map(|files| (files, snapshot));
+            #[cfg(feature = "_test-harness")]
+            if let Some(commit) = crate::native_io::AFTER_TABLE_OPEN.take() {
+                commit();
+            }
             if let Lookup::Ready(plan) = table.plan(None)? {
                 let files = files.for_plan(&plan)?;
                 let rows = table
                     .count()
                     .or_else(|| plan.cardinality(&session))
                     .unwrap_or(Cardinality::Estimate(0));
-                let mut bound = Self::new(files, plan, rows, current.filter(|_| allow_statistics));
+                let mut bound = Self::new(files, plan, rows, query);
                 bound.metadata = metadata;
                 return Ok(bound);
             }
@@ -253,7 +259,6 @@ impl Bound {
         let estimated_rows = plan
             .cardinality(&files.session)
             .map_or(0, Cardinality::rows);
-        let query = current.filter(|_| allow_statistics);
         Ok(Self::new(files, plan, estimated_rows.into(), query))
     }
 
@@ -503,6 +508,7 @@ impl Files {
 }
 
 pub(crate) struct File {
+    opening: Mutex<Option<Box<blake3::Hasher>>>,
     // One slot per pipeline worker. A read guard pins the descriptor
     // across pread. Drop a displaced descriptor before opening its successor.
     handles: Vec<RwLock<Option<(u32, SharedLocalFsFile)>>>,
@@ -524,6 +530,7 @@ impl File {
         Self {
             allocator: DuckDbAllocator::session_read(&files.session),
             handles: Vec::new(),
+            opening: Mutex::default(),
             context: ClientContextPtr(context),
             files,
         }
@@ -666,6 +673,7 @@ impl File {
         {
             let file = Arc::new(File {
                 handles: Vec::new(),
+                opening: Mutex::default(),
                 files: Arc::clone(&self.files),
                 context: ClientContextPtr(self.context.0),
                 allocator: self.allocator.clone(),
@@ -1067,7 +1075,7 @@ impl super::TableBindState {
             .files
             .list
             .position_revision(Snapshot::position_revision)?;
-        if let Some(metadata) = &bound.metadata {
+        if let Some((metadata, _)) = &bound.metadata {
             metadata.validate_positions(&ClientContextPtr(context))?;
             token.push(':');
             token.push_str(
