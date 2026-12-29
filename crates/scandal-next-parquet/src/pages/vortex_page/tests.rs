@@ -20,7 +20,9 @@ use vortex_array::arrays::slice::SliceArray;
 use vortex_array::arrays::{
     BoolArray, ConstantArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
 };
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::stats::{Precision, Stat, StatsProviderExt};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -190,7 +192,9 @@ fn bit_packed_codes(bit_width: u8, codes: &[u32]) -> Bytes {
 
 #[test]
 fn plain_like_keeps_matches_inside_values() -> VortexResult<()> {
-    let mut ctx = ExecutionCtx::new(test_session());
+    let session = new_scan_session();
+    initialize_session(&session);
+    let mut ctx = ExecutionCtx::new(session);
     let rows = ["skip", "", "ab", "c", "abcabc", "é\0\0", "\0\0\0", "xyz"];
     let payload = plain_byte_array_bytes(&rows.map(str::as_bytes));
     let mut data = ParquetPageData::new(
@@ -203,7 +207,10 @@ fn plain_like_keeps_matches_inside_values() -> VortexResult<()> {
     );
     data.slice_offset = 1;
     let selected = &rows[1..rows.len() - 1];
-    let array = ParquetPage::try_new(data, DType::Utf8(Nullability::Nullable), selected.len())?;
+    let array = ParquetPage::try_new(data, DType::Utf8(Nullability::NonNullable), selected.len())?
+        .cast(DType::Utf8(Nullability::Nullable))?
+        .optimize_ctx(&mut ctx)?;
+    assert!(array.dtype().is_nullable());
     for needle in ["abc", "é", "\0\0\0", "b\x01", "xyz", "c"] {
         let pattern =
             ConstantArray::new(format!("%{needle}%").as_str(), selected.len()).into_array();

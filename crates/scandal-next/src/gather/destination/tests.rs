@@ -31,10 +31,14 @@ fn split_page_decodes_once_and_rejects_incompatible_dictionary_slots() -> Vortex
             bytes: ByteBuffer::from(vec![2, 3, 0, 1, 2, 1, 0]),
             selection: Mask::from_iter([true, false, true, true, true, true, true]),
         }],
-        DType::Primitive(PType::U32, Nullability::Nullable),
+        DType::Primitive(PType::U32, Nullability::NonNullable),
     )?;
     let entries = PrimitiveArray::from_iter([-1i32, 5, 13]).into_array();
-    let mut values = Packed::bind(&codes, &entries)?.unwrap();
+    let values = Packed::bind(&codes, &entries)?.unwrap();
+    let flags = ConstantArray::new(true, values.len()).into_array();
+    let mut values = crate::plan::ColumnPlan::mask(values, flags, &mut ctx)?;
+    assert_eq!(values.dtype(), &entries.dtype().as_nullable());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
     let data = values.as_::<Packed>().data().clone();
     for invalid in [
         PrimitiveArray::from_option_iter([Some(-1i32), None, Some(13)]).into_array(),

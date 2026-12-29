@@ -3,11 +3,13 @@ use std::any::Any;
 use std::sync::Once;
 
 use crate::compile::EvidenceEvaluator;
+use crate::destination::Packed;
 use crate::expr::{Utf8PrefixIn, WrappingIntMath};
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::{ArrayKernelsExt, KernelSession};
+use vortex_array::scalar_fn::builtin::cast::{Cast, CastReduceAdaptor};
 use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::{ArraySession, SessionRegisterExt};
 use vortex_expr::stats::StatsSession;
@@ -27,6 +29,7 @@ pub fn register_scan_plugins(session: &VortexSession) {
     session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
     session.register_scalar_fn(crate::kernel::minute::Minute);
     let kernels = session.kernels();
+    kernels.register_reduce_parent_rule(Cast, Packed, &CastReduceAdaptor(Packed));
     kernels.register_scalar_fn(WrappingIntMath);
     kernels.register_scalar_fn(Utf8PrefixIn);
     EvidenceEvaluator::register_rules(session);

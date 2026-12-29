@@ -32,6 +32,7 @@ use vortex_array::dtype::{DType, DecimalDType, DecimalType, PType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::cast::{Cast, CastReduce, CastReduceAdaptor};
 use vortex_array::validity::Validity;
 use vortex_array::vtable::{
     ArrayVTable, OperationsVTable, ValidityVTable, unsupported_buffer_replacement,
@@ -590,6 +591,7 @@ pub fn initialize_session(session: &VortexSession) {
             ParquetPage,
             LikeExecuteAdaptor(ParquetPage),
         );
+        kernels.register_reduce_parent_rule(Cast, ParquetPage, &CastReduceAdaptor(ParquetPage));
         kernels.register_reduce_parent_rule(Slice, ParquetPage, &SliceReduceAdaptor(ParquetPage));
     });
 }
@@ -716,6 +718,16 @@ impl OperationsVTable<ParquetPage> for ParquetPage {
 impl ValidityVTable<ParquetPage> for ParquetPage {
     fn validity(array: ArrayView<'_, ParquetPage>) -> VortexResult<Validity> {
         Ok(Validity::from(array.dtype().nullability()))
+    }
+}
+
+/// Keep byte kernels available when a listing widens nullability.
+impl CastReduce for ParquetPage {
+    fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        if array.dtype().is_nullable() || array.dtype().as_nullable() != *dtype {
+            return Ok(None);
+        }
+        Self::try_new(array.data().clone(), dtype.clone(), array.len()).map(Some)
     }
 }
 

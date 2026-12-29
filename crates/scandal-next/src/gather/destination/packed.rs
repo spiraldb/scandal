@@ -14,6 +14,7 @@ use vortex_array::arrays::{
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::{ArrayVTable, OperationsVTable, ValidityVTable};
 use vortex_array::{
@@ -334,5 +335,22 @@ impl OperationsVTable<Packed> for Packed {
             .execute::<vortex_array::Canonical>(ctx)?
             .into_array()
             .execute_scalar(index, ctx)
+    }
+}
+
+/// A listing can make a required column nullable without adding nulls.
+impl CastReduce for Packed {
+    fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        if array.dtype().is_nullable() || array.dtype().as_nullable() != *dtype {
+            return Ok(None);
+        }
+        let parts = ArrayParts::new(
+            Self,
+            dtype.clone(),
+            array.len(),
+            array.data().clone(),
+            array.slots().iter().cloned().collect(),
+        );
+        Ok(Some(Array::try_from_parts(parts)?.into_array()))
     }
 }
