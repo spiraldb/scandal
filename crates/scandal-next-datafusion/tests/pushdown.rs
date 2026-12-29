@@ -607,3 +607,6 @@ fn topk_rule_is_registered_at_most_once() {
         assert_eq!(count, 1, "enabled={enabled}, repeats={repeats}");
     }
 }
+
+#[path = "pushdown/payload.rs"]
+mod payload;
