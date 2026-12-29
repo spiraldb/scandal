@@ -162,3 +162,40 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/next.rs
   - No Bloom table filter pushdown.
   - Top-N skips computed sort keys and dynamic-filter queries.
   - SQL and separately loaded extensions cannot register Rust `FileFormat` or `TableFormat` implementations at runtime.
+
+### Python Polars (2.2)
+
+The [Python package](../../python/scandal) combines the registered formats with
+[`scandal-next-polars`](../../crates/scandal-next-polars). Each source binds a local
+listing or a table snapshot and returns a `pl.LazyFrame`. Polars receives the schema
+and the batch arrays through the Arrow C Data Interface. Buffer ownership passes to
+Polars without copying where the physical types agree.
+
+The process shares a scan pool sized from `pl.thread_pool_size()` and capped at
+available parallelism, a soft memory bank and a metadata store. Each worker pulls
+a read only when ready to perform it. Polars calls one generator serially per scan.
+Workers can scan and export concurrently, with one pending batch per seat.
+The iterator restores sequence order and cancels the scan on drop. Binding,
+starting a scan and waiting for batches release the GIL.
+
+Polars' `register_io_source` supplies projected names (including predicate inputs),
+a predicate, a prefix length and a batch size hint. The package splits top-level
+row-local conjunctions and retains the original Polars expressions for residuals.
+ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
+intervals, literal membership and string tests representable by LIKE. Decimal
+thresholds use the column scale. Float comparisons use canonical NaNs and equal
+signed zeros. Polars applies residuals to each batch or, for windows and reductions,
+to the whole input. A simultaneous prefix applies before the predicate.
+
+For a height-only query Polars keeps the first field in the source schema. A
+private Null field occupies that position and is dropped from the public frame.
+This lets `select(pl.len())` request an empty physical projection. A request for
+the first data column still reads its values.
+
+Nonzero slice offsets, computed projections, aggregates, group-by, Top-N,
+unnesting and dynamic join filters have no callback argument. The source cannot
+supply cardinality or column statistics.
+
+The [SF10 comparison](../../benchmarks/polars/README.md) measures both
+Polars engines, replays the actual callback outputs and reports how much
+work reaches the iterator for each query.

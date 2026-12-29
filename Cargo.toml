@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
+    "python/scandal",
+    "crates/scandal-next-polars",
     "crates/scandal-next",
     "crates/scandal-next-formats",
     "crates/scandal-next-tablet",
