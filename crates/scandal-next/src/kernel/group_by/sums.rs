@@ -643,11 +643,11 @@ impl Slots<'_> {
                 if active().any(|p| p.overflow || !decimal_fits_precision(p.sum, out_dec)) {
                     vortex_bail!("grouped decimal sum overflow");
                 }
-                return Ok(DecimalArray::from_option_iter(
+                Ok(DecimalArray::from_option_iter(
                     active().map(|p| (p.count != 0).then_some(p.sum)),
                     out_dec,
                 )
-                .into_array());
+                .into_array())
             }
             SumKind::SumV2 { .. } => {
                 let mut sums = BufferMut::<I>::with_capacity(n);

@@ -307,10 +307,8 @@ impl AccumulatorSet {
                                 vortex_bail!("Arithmetic overflow in SUM aggregate");
                             }
                         }
-                        Reduction::Sum(SumKind::Legacy) => {
-                            if acc.partial_scalar()?.is_null() {
-                                vortex_bail!("Arithmetic overflow in SUM aggregate");
-                            }
+                        Reduction::Sum(SumKind::Legacy) if acc.partial_scalar()?.is_null() => {
+                            vortex_bail!("Arithmetic overflow in SUM aggregate");
                         }
                         _ => {}
                     }
