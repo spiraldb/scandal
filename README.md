@@ -10,7 +10,7 @@ Normally those tricks get rebuilt for every engine and format pair (N × M), and
 
 - **Formats** describe physical layout, dependencies, available evidence, legal split points, and pure synchronous decoding.
 - **Hosts** supply workers or async tasks, run the requested reads through their own storage layer, share a memory budget, lower expressions, and push down every operator they can.
-- **Table formats compose over file formats.** Iceberg and Lance tables open data files through the same `Formats` registry — which means you can read Vortex files inside an Iceberg table (or mix formats in one table) through the same engine.
+- **Table formats compose over file formats.** Delta Lake, Iceberg and Lance tables open data files through the same `Formats` registry — which means you can read Vortex files inside an Iceberg table (or mix formats in one table) through the same engine.
 
 The engine lives in `crates/scandal-next*` and the `next_*` integration in `crates/scandal-duckdb`.
 
@@ -82,7 +82,7 @@ See [`docs/next/DESIGN.md`](docs/next/DESIGN.md) for the full architecture and [
 
 ### File and table formats
 
-Hosts take an explicit `Formats` list ([`scandal-next-formats`](crates/scandal-next-formats)). The default list ships Arrow IPC, Lance, Parquet, and Vortex; an embedding program can add custom `Format` readers and use them anywhere, including inside Iceberg and Lance tables.
+Hosts take an explicit `Formats` list ([`scandal-next-formats`](crates/scandal-next-formats)). The default list ships Arrow IPC, Lance, Parquet, and Vortex; an embedding program can add custom `Format` readers and use them anywhere, including inside Delta Lake, Iceberg and Lance tables.
 
 | Format | Crate | Supported today | Current limits |
 | --- | --- | --- | --- |
@@ -90,6 +90,7 @@ Hosts take an explicit `Formats` list ([`scandal-next-formats`](crates/scandal-n
 | **Vortex** | [`scandal-next-vortex`](crates/scandal-next-vortex) | `Struct`, `Flat`, `Chunked`, `Zoned`, `Dict`, `List`, `vortex.listview`, `LegacyStats`, `Indexed`; 64-byte aligned reads; per-encoding cut classification; file-level stats (including `IsSorted`, exact `Sum`) and zoned maps; cross-scan `Store` caching. | Rejects unknown layouts, non-struct table roots, and structs stored directly in a `vortex.flat` layout. |
 | **Lance files** | [`scandal-next-lance`](crates/scandal-next-lance) | V2.1 and V2.2 structural files; `MiniBlock` (chunk index refinement, `block_end`, per-page dicts), `FullZip`, `Constant`; primitives, strings, binaries, `FixedSizeList` vectors, two-layer nested `Struct`/`List`/`LargeList`; `with_physical_columns`, tail retention, `Store` caching. | Rejects V1, V2.0, V2.3 planar, `BlobLayout`, and nesting deeper than two layers. No min/max zone maps outside `Constant`. |
 | **Lance tables** | [`scandal-next-lance-table`](crates/scandal-next-lance-table) | Pinned V1/V2 manifests (latest or version); lazy multi-file fragments over any registered `Format` (mixed formats supported); flat schema evolution; Roaring and Arrow IPC deletion files with exact delete counts. | Flat schemas only. Rejects fragment overlays, external `base_id`, and missing required columns. |
+| **Delta Lake** | [`scandal-next-delta`](crates/scandal-next-delta) | Latest, version or timestamp snapshots. Classic, multipart and v2 checkpoints, partition and file pruning, schema evolution, inline and external deletion vectors, metadata-only row counts. | Requires the registered Parquet reader. Column mapping applies to top-level fields. Nested child schemas must match. |
 | **Iceberg** | [`scandal-next-iceberg`](crates/scandal-next-iceberg) | v2 and v3 snapshots (current, ID, ref, timestamp); data files in **any registered `Format`** (Parquet, Vortex, Lance, Arrow IPC, or custom); manifest and partition pruning (`identity`, `truncate`, `year`/`month`/`day`/`hour`, Murmur3 `bucket`); field-ID and `schema.name-mapping.default` evolution; Parquet position deletes and v3 Puffin deletion vectors; zero-I/O `COUNT(*)` over dense formats. | Rejects equality deletes and nested default constants. Position deletes use Parquet. No row-lineage columns or bundled catalog client (opens a metadata file or table directory). |
 | **DuckDB files** | [`scandal-next-duckdb`](crates/scandal-next-duckdb) | Flat tables in checkpointed `.duckdb` files; uncompressed, RLE, bitpacking, dictionary, FSST, ALP, ALPRD, Roaring, DictFSST, Zstd strings/blobs; separate validity, dicts, catalog/segment zone maps, row-group deletes, shared block dedup. | Flat columns only. Refuses uncheckpointed `.duckdb.wal` files. No encrypted databases. |
 | **Arrow IPC** | [`scandal-next-arrow`](crates/scandal-next-arrow) | Little-endian IPC files; uncompressed, `LZ4_FRAME`, `ZSTD`; separate validity and `null_count`; `Struct`, `List`, `LargeList`, `ListView`, `LargeListView`, `FixedSizeList` (flat child), flat `Dictionary` (with deltas), flat extension types. | Rejects big-endian IPC, `Map`, `RunEndEncoded`, `Union`, and nested extension types. No min/max statistics. |

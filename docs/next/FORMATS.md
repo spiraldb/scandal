@@ -276,6 +276,43 @@ In DataFusion, directory listings skip relative path components starting with `.
 
 Both hosts pass their `Formats` list to the table layers. Direct callers can use `scandal_next_iceberg::plan_with_formats` and `scandal_next_lance_table::Table::with_formats` (the convenience calls `scandal_next_iceberg::plan` and `scandal_next_lance_table::Table::new` select Parquet and Lance respectively).
 
+### Delta Lake
+
+Register `scandal_next_delta::Delta` and the file reader named `parquet` in the same list.
+
+```rust
+let formats = scandal_next::format::Formats::new()
+    .file(scandal_next_parquet::Parquet)
+    .table(scandal_next_delta::Delta);
+formats.validate()?;
+```
+
+Open the table root. Omit options for the latest snapshot, or pass one of
+`version` (unsigned) and `timestamp` (Unix milliseconds). In-commit timestamps
+take precedence over the commit files’ modification times. The log listing
+supplies lengths when available. ScanDAL reads the newest complete classic,
+multipart or v2 checkpoint and the subsequent JSON commits together. A
+`_last_checkpoint` hint can distinguish equivalent checkpoints. V2 sidecars
+form a further dependency. All checkpoint and data Parquet files use the
+registered reader. Checkpoint projection skips tombstones and transaction
+records and uses footer null counts to skip absent actions in each row group.
+
+Active files occupy directory slots in log path order. A row address is the
+slot number times `Directory::STRIDE` plus the physical row in the file.
+Replacing a deletion vector changes visibility while preserving file offsets.
+Inline Z85 vectors and file ranges supply delete masks. With `numRecords` and
+vector cardinalities, `COUNT(*)` needs neither data footers nor vector bytes.
+
+Partition constants and file statistics use physical column names.
+Directory evidence bounds live values, including with `tightBounds=false`.
+Wide null counts prove only all-null or no-null. Truncated string and timestamp
+bounds support exclusion without claiming that an extremum occurs.
+The reader maps top-level fields by physical name or Parquet field ID.
+Added nullable columns read as null. Supported promotions include wider signed
+integers, float to double, and decimal precision increases at fixed scale.
+Unmapped nested values require matching child layouts. Unsupported reader
+features fail at open with the feature name.
+
 ### Iceberg
 
 Iceberg looks up each data file by the manifest's `file_format` name (case-insensitive), including paths with no extension. Position delete files use Parquet; v3 Puffin deletion vectors use their own format. Manifest metrics, partition values, and deletes address the snapshot's fields and physical positions.
