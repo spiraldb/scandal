@@ -13,7 +13,7 @@ use arrow_ipc::{
 };
 use arrow_schema::{DataType, Field};
 use arrow_select::concat::concat;
-use scandal_next::format::Format;
+use scandal_next::format::FileFormat;
 use scandal_next::plan::{Cell, ColumnPlan, Plan, Span, Step};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_arrow::ArrowSessionExt;
@@ -23,7 +23,23 @@ use vortex_session::VortexSession;
 use codec::Column;
 use layout::{Batch, Dictionaries, Layout, Position};
 
-pub const FORMAT: Format = Format::new("arrow", &["arrow", "ipc", "feather"], open_tail).dense();
+#[derive(Debug, Clone, Copy)]
+pub struct Arrow;
+
+impl FileFormat for Arrow {
+    fn name(&self) -> &str {
+        "arrow"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["arrow", "ipc", "feather"]
+    }
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        open_tail(tail, session)
+    }
+    fn dense(&self) -> bool {
+        true
+    }
+}
 
 pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell<Arc<Plan>>> {
     vortex_ensure!(size >= 16, "short IPC file");

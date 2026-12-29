@@ -1,7 +1,7 @@
 //! File readers selected by a host. A table uses the same list as its host.
 pub use crate::lookup::Lookup;
-use crate::plan::Count;
 use crate::scan::LinkEstimate;
+pub use scandal::operator::scan::Cardinality;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::path::Path;
@@ -14,47 +14,7 @@ use vortex_session::VortexSession;
 
 use crate::plan::{Cell, Plan, Span, Step};
 
-type Open = fn(Span, &VortexSession) -> Cell<Arc<Plan>>;
-
-/// One single-table file reader. The engine supplies the initial suffix.
-#[derive(Clone, Copy, Debug)]
-pub struct Format {
-    pub name: &'static str,
-    pub extensions: &'static [&'static str],
-    pub alignment: Alignment,
-    pub dense: bool,
-    open: Open,
-}
-
-impl Format {
-    pub const fn new(name: &'static str, extensions: &'static [&'static str], open: Open) -> Self {
-        Self {
-            name,
-            extensions,
-            alignment: Alignment::none(),
-            dense: false,
-            open,
-        }
-    }
-
-    #[must_use]
-    pub const fn aligned(mut self, alignment: Alignment) -> Self {
-        self.alignment = alignment;
-        self
-    }
-
-    /// A manifest may count every physical position without reading the file.
-    #[must_use]
-    pub const fn dense(mut self) -> Self {
-        self.dense = true;
-        self
-    }
-
-    pub fn open(self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
-        checked(&self, tail, session)
-    }
-}
-
+/// Map one file to a plan. The tail ends at the object length.
 pub trait FileFormat: Debug + Send + Sync + 'static {
     fn name(&self) -> &str;
     fn extensions(&self) -> &[&str];
@@ -67,57 +27,36 @@ pub trait FileFormat: Debug + Send + Sync + 'static {
     }
 }
 
-impl FileFormat for Format {
+// A manifest can count physical positions without opening a dense file.
+#[derive(Debug)]
+struct Checked<F>(F);
+
+impl<F: FileFormat> FileFormat for Checked<F> {
     fn name(&self) -> &str {
-        self.name
-    }
-    fn extensions(&self) -> &[&str] {
-        self.extensions
-    }
-    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
-        (self.open)(tail, session)
-    }
-    fn alignment(&self) -> Alignment {
-        self.alignment
-    }
-    fn dense(&self) -> bool {
-        self.dense
-    }
-}
-
-fn checked(format: &dyn FileFormat, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
-    let file = format.open(tail, session);
-    if !format.dense() {
-        return file;
-    }
-    let name = format.name().to_owned();
-    Cell::read(file, move |plan| {
-        vortex_ensure!(
-            plan.is_dense(),
-            "{name} promised dense rows but opened a sparse file"
-        );
-        Ok(Step::Ready(Arc::clone(plan.as_ref()), 0))
-    })
-}
-
-/// A registered reader checks the physical row promise used by manifests.
-#[derive(Clone, Debug)]
-pub struct Reader(Arc<dyn FileFormat>);
-impl Reader {
-    pub fn name(&self) -> &str {
         self.0.name()
     }
-    pub fn extensions(&self) -> &[&str] {
+    fn extensions(&self) -> &[&str] {
         self.0.extensions()
     }
-    pub fn dense(&self) -> bool {
-        self.0.dense()
-    }
-    pub fn alignment(&self) -> Alignment {
+    fn alignment(&self) -> Alignment {
         self.0.alignment()
     }
-    pub fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
-        checked(&*self.0, tail, session)
+    fn dense(&self) -> bool {
+        self.0.dense()
+    }
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        let file = self.0.open(tail, session);
+        if !self.dense() {
+            return file;
+        }
+        let name = self.name().to_owned();
+        Cell::read(file, move |plan| {
+            vortex_ensure!(
+                plan.is_dense(),
+                "{name} promised dense rows but opened a sparse file"
+            );
+            Ok(Step::Ready(Arc::clone(plan.as_ref()), 0))
+        })
     }
 }
 
@@ -125,15 +64,21 @@ pub type Options = BTreeMap<String, String>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Argument {
-    RequiredString,
     String,
     Integer,
     Unsigned,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct OptionSpec {
+    pub name: &'static str,
+    pub kind: Argument,
+    pub required: bool,
+}
+
 pub trait TableFormat: Debug + Send + Sync + 'static {
     fn name(&self) -> &str;
-    fn options(&self) -> &[(&str, Argument)] {
+    fn options(&self) -> &[OptionSpec] {
         &[]
     }
     fn open(
@@ -144,6 +89,29 @@ pub trait TableFormat: Debug + Send + Sync + 'static {
         session: &VortexSession,
         link: LinkEstimate,
     ) -> VortexResult<Lookup<Arc<dyn Table>>>;
+    /// A table contained in one file can also participate in a host listing.
+    /// Each occurrence gets its own object number and the normal directory
+    /// sampling and revision checks apply.
+    fn file_extension(&self) -> Option<&str> {
+        None
+    }
+    fn open_file(
+        &self,
+        _at: &str,
+        _object: u32,
+        _options: &Options,
+        _session: &VortexSession,
+    ) -> VortexResult<Lookup<Cell<Arc<Plan>>>> {
+        Err(vortex_err!(
+            "{} does not support file listings",
+            self.name()
+        ))
+    }
+    /// Can a saved path and options reproduce this binding on replay?
+    fn replayable(&self) -> bool {
+        false
+    }
+    /// Expose SQL revision and take functions only for stable physical addresses.
     fn positions(&self) -> bool {
         true
     }
@@ -151,26 +119,22 @@ pub trait TableFormat: Debug + Send + Sync + 'static {
 
 pub trait Table: Send + Sync {
     fn dtype(&self) -> &DType;
-    fn count(&self) -> Count;
-    fn estimated_rows(&self) -> Option<u64> {
-        self.count().exact()
-    }
-    /// A complete plan already available at bind, if independent of filters.
-    fn resident(&self) -> Option<Arc<Plan>> {
-        None
-    }
+    /// Only facts known before the filter and any scan-time lookups.
+    fn count(&self) -> Option<Cardinality>;
+    /// Ready for no filter means the complete plan is available at bind.
+    /// Hosts leave any other request untouched until predicates are bound.
     fn plan(&self, filter: Option<&BoundExpression>) -> VortexResult<Lookup<Arc<Plan>>>;
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Formats {
-    readers: Arc<Vec<Reader>>,
+    readers: Arc<Vec<Arc<dyn FileFormat>>>,
     tables: Arc<Vec<Arc<dyn TableFormat>>>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Source {
-    File(Reader),
+    File(Arc<dyn FileFormat>),
     Table(Arc<dyn TableFormat>),
 }
 
@@ -180,23 +144,13 @@ impl Formats {
     }
     #[must_use]
     pub fn file(mut self, reader: impl FileFormat) -> Self {
-        Arc::make_mut(&mut self.readers).push(Reader(Arc::new(reader)));
+        Arc::make_mut(&mut self.readers).push(Arc::new(Checked(reader)));
         self
     }
     #[must_use]
     pub fn table(mut self, format: impl TableFormat) -> Self {
         Arc::make_mut(&mut self.tables).push(Arc::new(format));
         self
-    }
-    pub fn from_files(formats: impl IntoIterator<Item = Format>) -> VortexResult<Self> {
-        let list = formats.into_iter().fold(Self::new(), Self::file);
-        list.validate()?;
-        Ok(list)
-    }
-    pub fn with(&self, format: Format) -> VortexResult<Self> {
-        let list = self.clone().file(format);
-        list.validate()?;
-        Ok(list)
     }
     pub fn validate(&self) -> VortexResult<()> {
         let mut names = BTreeSet::new();
@@ -224,7 +178,8 @@ impl Formats {
                 "invalid or duplicate table format {name:?}"
             );
             let mut options = BTreeSet::new();
-            for &(key, _) in format.options() {
+            for option in format.options() {
+                let key = option.name;
                 vortex_ensure!(
                     !key.is_empty()
                         && !key.contains('\0')
@@ -235,7 +190,7 @@ impl Formats {
         }
         Ok(())
     }
-    pub fn all(&self) -> impl Iterator<Item = Reader> + '_ {
+    pub fn all(&self) -> impl Iterator<Item = Arc<dyn FileFormat>> + '_ {
         self.readers.iter().cloned()
     }
     pub fn tables(&self) -> impl Iterator<Item = Arc<dyn TableFormat>> + '_ {
@@ -244,17 +199,17 @@ impl Formats {
     pub fn max_alignment(&self) -> Alignment {
         self.readers
             .iter()
-            .map(Reader::alignment)
+            .map(|f| f.alignment())
             .fold(Alignment::none(), Alignment::max)
     }
-    pub fn named(&self, name: &str) -> VortexResult<Reader> {
+    pub fn named(&self, name: &str) -> VortexResult<Arc<dyn FileFormat>> {
         self.readers
             .iter()
             .find(|f| f.name().eq_ignore_ascii_case(name))
             .cloned()
             .ok_or_else(|| vortex_err!("unregistered file format {name}"))
     }
-    pub fn of(&self, path: &Path) -> Option<Reader> {
+    pub fn of(&self, path: &Path) -> Option<Arc<dyn FileFormat>> {
         let ext = path.extension()?.to_str()?;
         self.readers
             .iter()

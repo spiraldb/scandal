@@ -74,7 +74,7 @@ fn scan_suffix(bytes: &[u8], batch: &RecordBatch, start: usize) {
         offset: start as u64,
         len: (bytes.len() - start) as u32,
     };
-    let file = scandal_next_arrow::FORMAT.open(tail, &session);
+    let file = scandal_next::format::FileFormat::open(&scandal_next_arrow::Arrow, tail, &session);
     let plan = Arc::new(Directory::plan(dtype, vec![file]));
     let sources = vec![Object {
         name: b"file".to_vec(),
