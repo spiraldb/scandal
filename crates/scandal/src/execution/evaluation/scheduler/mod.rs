@@ -611,7 +611,7 @@ impl Scheduler {
         };
         // 4. Until a bound arrives, none of the observed work includes its
         // pruning. Replace a missing turn but risk only one further read.
-        let unpriced = self.speculative && self.advice.contains(&true) && self.proof_version() == 0;
+        let unpriced = self.top.is_none() && self.speculative && self.advice.contains(&true) && self.proof_version() == 0;
         let extra = if unpriced { extra.min(1) } else { extra };
         deficit
             .saturating_add(extra)

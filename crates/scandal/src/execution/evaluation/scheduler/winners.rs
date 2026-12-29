@@ -130,8 +130,8 @@ impl File {
             )?;
             // Amortize the shared selection over a round of local selections.
             let n = ranking.seats.len();
-            if n > 1 && !keep.is_empty() && order.k() <= span.end - span.start
-                && ranking.left.load(Relaxed).is_multiple_of(n)
+            if n > 1 && !keep.is_empty() && order.k() <= (span.end - span.start) / n as u64
+                && ranking.left.load(Relaxed) % n == seat.3
             {
                 Best::tighten(order, &ranking.seats, &mut program.ctx.clone())?;
             }

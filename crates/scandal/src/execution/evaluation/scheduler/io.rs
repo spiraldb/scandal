@@ -116,7 +116,7 @@ impl Driver for Scheduler {
         self.program.query.rows.is_some()
     }
     fn transfer_limit(&self) -> u64 {
-        if self.scattered() || self.workers == 1 || self.scan.stock() >= self.workers {
+        if self.scattered() || self.workers == 1 {
             return u64::MAX;
         }
         // Keep an extent together while its transfer fits behind the work
@@ -128,7 +128,8 @@ impl Driver for Scheduler {
             .mean_ns()
             .saturating_mul(self.workers as u64)
             .max(self.cover().0);
-        link.round_trip_bytes()
+        // Capacity belongs to the whole flight, not to each reader.
+        link.round_trip_bytes() / self.io.link.depth().max(self.io.link.flying() + 1) as u64
     }
     fn demand(&self) -> usize {
         if self.scan.ended() {
