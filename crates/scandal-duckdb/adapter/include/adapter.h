@@ -146,7 +146,9 @@ extern void duckdb_table_scan_metrics(const void *global, duckdb_vx_string_map m
 
 extern uint64_t duckdb_table_scan_files(const void *table);
 
-extern uint64_t duckdb_table_scan_sequence(const void *local);
+extern uint64_t duckdb_table_scan_sequence(const void *local, size_t *file);
+
+extern bool duckdb_vx_partition_key(const void *bind, size_t column);
 
 extern duckdb_vx_data duckdb_table_scan_init_local(const void *global, duckdb_vx_error *error);
 

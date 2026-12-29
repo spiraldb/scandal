@@ -823,6 +823,7 @@ pub(super) struct Local {
     wait: WorkerWaitState,
     worker: Worker,
     pub(super) sequence: u64,
+    pub(super) file: usize,
     #[cfg(feature = "_test-harness")]
     thread: ThreadId,
 }
@@ -905,6 +906,7 @@ impl Host {
         Local {
             worker: self.reading.scan.worker(),
             sequence: 0,
+            file: 0,
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
             thread: thread::current().id(),
@@ -993,6 +995,7 @@ impl Host {
         } else {
             (batch.start / Directory::STRIDE) as usize
         };
+        local.file = index;
         // Scalar partials stay inside the reduction until final validation.
         if matches!(self.output, Output::Rows(_))
             && let Err(e) = file.files.check(index, &file.context)

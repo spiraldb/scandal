@@ -565,8 +565,29 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_files(table: *const c_void) ->
 /// # Safety
 /// The local state owns the batch whose current slice DuckDB is consuming.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_table_scan_sequence(local: *const c_void) -> u64 {
-    unsafe { &*local.cast::<TableLocalState>() }.sequence()
+pub unsafe extern "C-unwind" fn duckdb_table_scan_sequence(
+    local: *const c_void,
+    file: *mut usize,
+) -> u64 {
+    let (sequence, index) = unsafe { &*local.cast::<TableLocalState>() }.partition();
+    unsafe { file.write(index) };
+    sequence
+}
+
+/// # Safety
+/// DuckDB holds the binding throughout the partition lookup.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_partition_key(
+    bind: *const c_void,
+    column: usize,
+) -> bool {
+    let state = unsafe { &*bind.cast::<BindState>() };
+    (unsafe { duckdb_vx_scan_rows(bind) })
+        && state.top_n.is_none()
+        && state
+            .columns
+            .get(column)
+            .is_some_and(|c| c.projection_expr.is_none())
 }
 
 #[unsafe(no_mangle)]

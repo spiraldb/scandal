@@ -228,10 +228,10 @@ pub(crate) struct TableLocalState {
 }
 
 impl TableLocalState {
-    pub(crate) fn sequence(&self) -> u64 {
+    pub(crate) fn partition(&self) -> (u64, usize) {
         match &self.worker {
-            Some(LocalWorker::Scan(worker)) => worker.sequence,
-            _ => 0,
+            Some(LocalWorker::Scan(worker)) => (worker.sequence, worker.file),
+            _ => (0, 0),
         }
     }
 }

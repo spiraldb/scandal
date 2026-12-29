@@ -448,3 +448,22 @@ fn extended_bounds_survive_wide_values_and_nan() -> Result<(), Box<dyn std::erro
     );
     Ok(())
 }
+
+#[test]
+fn partitioned_aggregate_uses_each_files_key() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    let path = dir.path().display();
+    conn.query(&format!("COPY (SELECT i + (i%3) * 1048576 AS i, ('part_' || (i % 3)) AS k FROM range(180000) t(i)) TO '{path}/parts' (FORMAT parquet, PARTITION_BY(k), ROW_GROUP_SIZE 4096)"))?;
+    let sql = format!(
+        "SELECT k, bit_or(i) FROM scandal_parquet('{path}/parts/*/*.parquet') GROUP BY k ORDER BY k"
+    );
+    let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+    assert!(plan.to_lowercase().contains("partitioned"), "{plan}");
+    let expected = rows(&conn, &sql.replace("scandal_parquet", "read_parquet"))?;
+    assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
+    Ok(())
+}

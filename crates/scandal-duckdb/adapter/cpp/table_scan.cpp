@@ -41,6 +41,7 @@
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/storage/statistics/struct_stats.hpp"
+#include "duckdb/function/partition_stats.hpp"
 
 namespace {
 
@@ -106,6 +107,7 @@ struct TableScanBindData final : TableFunctionData {
 };
 
 struct TableScanGlobalState final : GlobalTableFunctionState {
+    vector<column_t> partition_keys;
     vector<JoinFilter> filters;
     idx_t MaxThreads() const override {
         return max_threads;
@@ -439,6 +441,13 @@ void OpenScan(ExecutionContext &execution, TableFunctionInitInput &input, TableS
                          (sink && sink->RequiredPartitionInfo().RequiresBatchIndex());
     const TableScanBindData &bind = input.bind_data->Cast<TableScanBindData>();
 
+    if (sink) {
+        const auto required = sink->RequiredPartitionInfo();
+        for (auto slot : required.partition_columns) {
+            auto index = input.projection_ids.empty() ? slot : input.projection_ids.at(slot);
+            global.partition_keys.push_back(input.column_ids.at(index));
+        }
+    }
     vector<idx_t> column_ids(input.column_ids.begin(), input.column_ids.end());
     vector<idx_t> extracts;
     if (duckdb_vx_scan_rows(bind.ffi_bind)) {
@@ -873,6 +882,20 @@ void ScanOptions(TableFunction &fn, const shared_ptr<TableScanInfo> &info, bool 
     });
 }
 
+// A name is followed by one typed value per file. The first value's
+// offset is always positive. Each scan batch belongs to one file.
+static idx_t FileConstant(const TableScanBindData &bind, column_t column) {
+    const auto &source = *bind.source;
+    if (source.constants.empty() || column >= source.names.size() ||
+        !duckdb_vx_partition_key(bind.ffi_bind, column)) return 0;
+    for (idx_t i = 0; i < source.constants.size(); i += source.files.size() + 1) {
+        if (Identifier(source.names[column]) == Identifier(StringValue::Get(source.constants[i]))) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
 TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_args,
                             vector<LogicalType> arguments, bool replayable) {
     for (idx_t idx = 0; idx < extra_args; idx++) {
@@ -884,9 +907,24 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.init_global = TableScanInitGlobal;
     fn.init_local = TableScanInitLocal;
     fn.order_preservation_type = OrderPreservationType::INSERTION_ORDER;
+    fn.get_partition_info = [](ClientContext &, TableFunctionPartitionInput &input) {
+        const auto &bind = input.bind_data->Cast<TableScanBindData>();
+        for (auto column : input.partition_ids) {
+            if (!FileConstant(bind, column)) return TablePartitionInfo::NOT_PARTITIONED;
+        }
+        return TablePartitionInfo::SINGLE_VALUE_PARTITIONS;
+    };
     fn.get_partition_data = [](ClientContext &, TableFunctionGetPartitionInput &input) {
         auto &local = input.local_state->Cast<TableScanLocalState>();
-        return OperatorPartitionData(duckdb_table_scan_sequence(local.ffi_local->DataPtr()));
+        size_t file;
+        OperatorPartitionData result(duckdb_table_scan_sequence(local.ffi_local->DataPtr(), &file));
+        for (auto column : input.global_state->Cast<TableScanGlobalState>().partition_keys) {
+            const auto &bind = input.bind_data->Cast<TableScanBindData>();
+            auto offset = FileConstant(bind, column);
+            if (!offset) throw InternalException("Missing file partition key %llu", column);
+            result.partition_data.emplace_back(bind.source->constants.at(offset + file));
+        }
+        return result;
     };
     fn.projection_pushdown = true;
     fn.projection_expression_pushdown = TableScanPushdownProjectionExpression;
