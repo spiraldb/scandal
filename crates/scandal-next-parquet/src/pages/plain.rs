@@ -63,7 +63,7 @@ impl<'a> PlainByteArrays<'a> {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn advance(&mut self, validate: bool) -> VortexResult<(usize, u32)> {
         let end = self
             .offset
