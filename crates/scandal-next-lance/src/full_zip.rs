@@ -21,7 +21,7 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::external;
-use crate::nested::Parts;
+use crate::nested::{Block, Blocks, Parts};
 use crate::page::{Pages, check_flat, part};
 use crate::values::{Validity, array};
 
@@ -369,55 +369,79 @@ pub(crate) fn nested(
     pages: &Pages,
     page: &PageInfo,
     layout: &FullZipLayout,
-) -> VortexResult<Cell<Parts>> {
+) -> VortexResult<Cell<Blocks>> {
     let rows = page.num_rows;
-    let pages = pages.clone();
     let required = pages.required();
     let codec = Arc::new(zipped(&required, layout)?);
-    let layers = layout.layers.clone();
+    let layers: Arc<[i32]> = layout.layers.clone().into();
     let visible = Parts::visible(&layers);
-    let items = layout.num_items;
-    Ok(Cell::read(pages.buffer(page, 0)?, move |data| {
-        let (mut rep, mut def, mut at) = (Vec::new(), Vec::new(), 0);
-        let mut ranges = Vec::new();
-        for _ in 0..items {
-            if let Some(value) = codec.record(data, &mut at, &mut rep, &mut def, visible)? {
-                ranges.push(at - value.len()..at);
-            }
-        }
-        vortex_ensure!(at == data.len(), "incorrect Lance full zip extent");
-        let items = ranges.len() as u64;
-        let bytes = data.clone();
-        let codec = Arc::clone(&codec);
-        let values = Plan::array(
-            items,
-            required.dtype.clone(),
-            Vec::<Span>::new(),
-            move |_| {
-                let (mut data, mut offsets) = (vec![], vec![]);
-                for range in &ranges {
-                    if let Kind::Variable { width, .. } = codec.kind {
-                        offsets.extend_from_slice(&(data.len() as u64).to_le_bytes()[..width]);
+    let data = pages.buffer(page, 0)?;
+    let index = (page.buffer_offsets_and_sizes.len() > 1)
+        .then(|| pages.buffer(page, 1))
+        .transpose()?;
+    Ok(Cell::read(index, move |index| {
+        let width = index.map_or(0, |b| b.len() / (rows as usize + 1));
+        let mut blocks = Vec::new();
+        let mut start = 0;
+        for row in 0..rows {
+            let end = if let Some(index) = index {
+                vortex_ensure!(matches!(width, 1 | 2 | 4 | 8), "invalid Lance row index");
+                let i = (row as usize + 1) * width;
+                word(&index[i..i + width])
+            } else if let Kind::Fixed { stride, .. } = codec.kind {
+                start + stride as u64
+            } else {
+                vortex_bail!("missing Lance row index")
+            };
+            let (codec, layers, required) =
+                (Arc::clone(&codec), Arc::clone(&layers), required.clone());
+            let parts = Cell::read(part(data, start..end)?, move |data| {
+                let (mut rep, mut def, mut at) = (Vec::new(), Vec::new(), 0);
+                let mut ranges = Vec::new();
+                while at < data.len() {
+                    if let Some(value) = codec.record(data, &mut at, &mut rep, &mut def, visible)? {
+                        ranges.push(at - value.len()..at);
                     }
-                    data.extend_from_slice(&bytes[range.clone()]);
                 }
-                codec.values(items, data, offsets, Validity::default())
-            },
+                vortex_ensure!(at == data.len(), "incorrect Lance full zip extent");
+                let items = ranges.len() as u64;
+                let bytes = data.clone();
+                let codec = Arc::clone(&codec);
+                let values = Plan::array(
+                    items,
+                    required.dtype.clone(),
+                    Vec::<Span>::new(),
+                    move |_| {
+                        let (mut data, mut offsets) = (vec![], vec![]);
+                        for range in &ranges {
+                            if let Kind::Variable { width, .. } = codec.kind {
+                                offsets
+                                    .extend_from_slice(&(data.len() as u64).to_le_bytes()[..width]);
+                            }
+                            data.extend_from_slice(&bytes[range.clone()]);
+                        }
+                        codec.values(items, data, offsets, Validity::default())
+                    },
+                );
+                let levels = |v: Vec<u16>| (!v.is_empty()).then_some(v);
+                let parts = Parts::new(&layers, levels(rep), levels(def), values, None)?;
+                Ok(Step::Ready(
+                    parts,
+                    data.len() + usize::try_from(items)? * 16,
+                ))
+            });
+            blocks.push(Block {
+                rows: row..row + 1,
+                parts,
+            });
+            start = end;
+        }
+        vortex_ensure!(
+            start == u64::from(data.len),
+            "invalid Lance full zip extent"
         );
-        let levels = |v: Vec<u16>| (!v.is_empty()).then_some(v);
-        let parts = Parts::new(
-            &pages,
-            rows,
-            &layers,
-            levels(rep),
-            levels(def),
-            vec![values],
-            None,
-        )?;
-        Ok(Step::Ready(
-            parts,
-            data.len() + usize::try_from(items)? * 16 + (usize::try_from(rows)? + 1) * 8,
-        ))
+        let weight = size_of_val(blocks.as_slice());
+        Ok(Step::Ready(Blocks(blocks), weight))
     }))
 }
 

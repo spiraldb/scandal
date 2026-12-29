@@ -8,13 +8,17 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::{Children, ColumnPlan, Plan, Shape};
+use super::{Children, ColumnPlan, FieldOrdinal, Plan, Shape};
+type PhysicalField =
+    Box<dyn Fn(&[Option<usize>], &DType) -> VortexResult<ColumnPlan> + Send + Sync>;
 
 #[derive(Default)]
 pub(super) struct FileMetadata {
     pub(super) counts: Option<Arc<[super::Count]>>,
     field_ids: Option<Vec<FieldIds>>,
     columns: Option<Vec<Option<usize>>>,
+    physical: Option<PhysicalField>,
+    validity_sources: Vec<(Vec<FieldOrdinal>, Arc<ColumnPlan>)>,
 }
 
 /// Logical field IDs recorded in a file. Native storage IDs belong to the file reader.
@@ -55,6 +59,38 @@ impl Plan {
         }
         self.file_metadata.get_or_insert_default().columns = Some(columns);
         Ok(self)
+    }
+
+    /// A storage format whose nested fields span physical columns can
+    /// bind those leaves in the order requested by a table schema.
+    pub fn with_physical_fields(
+        mut self,
+        bind: impl Fn(&[Option<usize>], &DType) -> VortexResult<ColumnPlan> + Send + Sync + 'static,
+    ) -> Self {
+        self.file_metadata.get_or_insert_default().physical = Some(Box::new(bind));
+        self
+    }
+
+    /// Leaf indexes in target preorder. A missing index denotes an absent field.
+    pub fn physical_field(
+        &self,
+        columns: &[Option<usize>],
+        target: &DType,
+    ) -> VortexResult<Arc<ColumnPlan>> {
+        let Some(bind) = self
+            .file_metadata
+            .as_ref()
+            .and_then(|m| m.physical.as_ref())
+        else {
+            let [Some(index)] = columns else {
+                vortex_bail!("file cannot bind nested physical columns")
+            };
+            return self.physical_column(*index, target);
+        };
+        let mut plan = bind(columns, target)?;
+        plan.check(target, self.rows..=self.rows, "physical field")?;
+        plan.held.extend_from_slice(&self.held);
+        Ok(Arc::new(plan))
     }
 
     /// Visit the row tree in physical order, stopping at the first exclusion.
@@ -209,5 +245,41 @@ impl Plan {
                 move |array| array.as_ref().clone().cast(target.clone()),
             )))
         }
+    }
+}
+
+impl ColumnPlan {
+    /// A struct's validity may be repeated in each descendant stream.
+    /// Each path relative to the struct supplies the same flags.
+    pub fn struct_flags(sources: Vec<(Vec<FieldOrdinal>, Arc<Self>)>) -> VortexResult<Arc<Self>> {
+        let first = sources
+            .first()
+            .ok_or_else(|| vortex_err!("no validity source"))?;
+        let rows = first.1.rows();
+        let ty = DType::Bool(false.into());
+        for (_, plan) in &sources {
+            plan.check(&ty, rows..=rows, "struct flags")?;
+        }
+        if sources.len() == 1 {
+            return Ok(first.1.clone());
+        }
+        let mut plan = Self::packed(rows, ty, super::Cell::ready(first.1.clone()));
+        plan.file_metadata.get_or_insert_default().validity_sources = sources;
+        Ok(Arc::new(plan))
+    }
+
+    pub(crate) fn flags_for<'a>(
+        self: &Arc<Self>,
+        descendants: impl Iterator<Item = &'a [FieldOrdinal]>,
+    ) -> Arc<Self> {
+        if let Some(metadata) = &self.file_metadata {
+            for path in descendants {
+                if let Some((_, flags)) = metadata.validity_sources.iter().find(|(p, _)| p == path)
+                {
+                    return flags.clone();
+                }
+            }
+        }
+        self.clone()
     }
 }

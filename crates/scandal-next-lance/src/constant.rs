@@ -257,7 +257,6 @@ pub(crate) fn nested(
         .transpose()
         .map_err(external)?;
     let (nr, nd) = (layout.num_rep_values, layout.num_def_values);
-    let pages = pages.clone();
     let layers = layout.layers.clone();
     let visible = Parts::visible(&layers);
     Ok(Cell::read(inputs, move |(r, d)| {
@@ -288,7 +287,7 @@ pub(crate) fn nested(
                 Plan::array(items, ty, Vec::<Span>::new(), move |_| Ok(empty.clone()))
             }
         };
-        let parts = Parts::new(&pages, rows, &layers, rep, def, vec![values], None)?;
+        let parts = Parts::new(&layers, rep, def, values, None)?;
         Ok(Step::Ready(
             parts,
             (usize::try_from(rows)? + 1) * 8 + usize::try_from(items)?,
