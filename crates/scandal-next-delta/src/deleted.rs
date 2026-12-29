@@ -73,6 +73,7 @@ impl Vector {
                 } else {
                     number(dv, "offset")?
                 };
+                vortex_ensure!(offset > 0, "invalid Delta vector offset");
                 let len = size
                     .checked_add(8)
                     .ok_or_else(|| vortex_err!("oversized Delta vector"))?;
@@ -84,7 +85,16 @@ impl Vector {
                     offset,
                     len,
                 };
-                Cell::read(span, |bytes| {
+                let header = Span {
+                    object: id,
+                    offset: 0,
+                    len: 1,
+                };
+                Cell::read((header, span), |(version, bytes)| {
+                    vortex_ensure!(
+                        version.as_slice() == [1],
+                        "unsupported Delta deletion vector file version"
+                    );
                     let set = RowSet::framed_deletion_vector(bytes)?;
                     let weight = set.memory_bytes();
                     Ok(Step::Ready(set, weight))

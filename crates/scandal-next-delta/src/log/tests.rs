@@ -5,7 +5,8 @@ use super::*;
 fn entry(v: u64, suffix: &str) -> Entry {
     Entry {
         path: format!("{v:020}.{suffix}"),
-        size: 1,
+        size: Some(1),
+        actions: None,
         modified_ms: None,
     }
 }

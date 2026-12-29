@@ -2,7 +2,7 @@
 mod checkpoint;
 mod deleted;
 mod format;
-pub mod log;
+mod log;
 mod plan;
 mod schema;
 

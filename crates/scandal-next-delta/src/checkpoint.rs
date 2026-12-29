@@ -95,7 +95,7 @@ struct Groups<'a> {
 impl Groups<'_> {
     // Use only resident evidence. Asking for a page index would itself
     // introduce a dependency before the checkpoint columns could be read.
-    fn absent(&mut self, group: usize, path: &[FieldOrdinal]) -> bool {
+    fn nulls(&mut self, group: usize, path: &[FieldOrdinal]) -> Option<u64> {
         let counts = self.nulls.entry(path.to_vec()).or_insert_with(|| {
             self.file.evidence().iter().find_map(|e| {
                 let Evidence::Zones(zones) = e else {
@@ -109,10 +109,12 @@ impl Groups<'_> {
                 Some(table.null_counts()?.to_vec())
             })
         });
+        counts.as_ref()?[group]
+    }
+
+    fn absent(&mut self, group: usize, path: &[FieldOrdinal]) -> bool {
         let start = group.checked_sub(1).map_or(0, |i| self.ends[i]);
-        counts
-            .as_ref()
-            .is_some_and(|n| n[group] == Some(self.ends[group] - start))
+        self.nulls(group, path) == Some(self.ends[group] - start)
     }
 }
 
@@ -156,8 +158,22 @@ impl Checkpoint {
                     if field == "partitionValues" && child.is_none() {
                         child = children.find("partitionValues_parsed");
                     }
-                    if field == "stats" && child.is_none_or(|i| groups.absent(group, &path(i))) {
-                        child = children.find("stats_parsed");
+                    if field == "stats"
+                        && let Some(parsed) = children.find("stats_parsed")
+                    {
+                        // Both encodings may occur in one group. The same
+                        // number of nulls as add.path proves complete JSON.
+                        if child.is_none_or(|i| groups.absent(group, &path(i))) {
+                            child = Some(parsed);
+                        } else if let Some(i) = child
+                            && let (Some(empty), Some(no_stats)) = (
+                                groups.nulls(group, &path(witness)),
+                                groups.nulls(group, &path(i)),
+                            )
+                            && no_stats > empty
+                        {
+                            selected.push(parsed);
+                        }
                     }
                     let Some(i) = child else { continue };
                     if field == "deletionVector"
@@ -256,7 +272,17 @@ fn json(s: &Scalar) -> VortexResult<Value> {
         DType::Utf8(_) => Value::from(s.as_utf8().value().map(|s| s.as_str())),
         DType::Bool(_) => Value::from(s.as_bool().value()),
         DType::Primitive(..) if s.dtype().is_int() => Value::from(s.as_primitive().as_::<i64>()),
-        DType::Primitive(..) => Value::from(s.as_primitive().as_::<f64>()),
+        DType::Primitive(..) => {
+            let n = s
+                .as_primitive()
+                .as_::<f64>()
+                .ok_or_else(|| vortex_err!("invalid checkpoint float"))?;
+            if n.is_finite() {
+                Value::from(n)
+            } else {
+                Value::String(n.to_string())
+            }
+        }
         DType::List(..) => Value::Array(
             s.as_list()
                 .elements()

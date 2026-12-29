@@ -113,3 +113,39 @@ fn no_stats_and_pruning_before_open() -> VortexResult<()> {
     assert_eq!(rows.len(), 4);
     Ok(())
 }
+
+#[test]
+fn in_commit_time_and_protocol_at_the_requested_snapshot() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let log = root.join("_delta_log");
+    let info = |ms| json!({"commitInfo":{"inCommitTimestamp":ms,"timestamp":999}});
+    let file = json!({"add":{"path":"a","size":DATA.len(),"stats":"{\"numRecords\":4}"}});
+    write(root, "name", &[info(100), file])?;
+    for (version, actions) in [
+        (1, vec![info(110), json!({"remove":{"path":"a"}})]),
+        (
+            2,
+            vec![
+                info(120),
+                json!({"protocol":{"minReaderVersion":3,"readerFeatures":["variantType"]}}),
+            ],
+        ),
+    ] {
+        fs::write(
+            log.join(format!("{version:020}.json")),
+            actions
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+    }
+    let at = |ms: i64| open(root, Some(("timestamp", ms.to_string())));
+    assert!(at(99).is_err());
+    count(at(109)?, 4);
+    count(at(110)?, 0);
+    assert!(at(120).is_err_and(|e| e.to_string().contains("variantType")));
+    assert!(open(root, None).is_err_and(|e| e.to_string().contains("variantType")));
+    Ok(())
+}

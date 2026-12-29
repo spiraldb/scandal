@@ -111,7 +111,8 @@ impl TableFormat for Delta {
                     .map(|e| e.path.clone());
                 let log = Log::new(paths.into_iter().map(|e| Entry {
                     path: e.path,
-                    size: e.size.unwrap_or(0),
+                    size: e.size,
+                    actions: None,
                     modified_ms: e.modified_ms,
                 }));
                 if let Some(ms) = timestamp {
@@ -123,13 +124,7 @@ impl TableFormat for Delta {
                 // its parts. Consult the hint only to choose between alternatives.
                 let replay = log.select(version, None)?;
                 if let Some(path) = hint
-                    && let Some(first) = replay.checkpoint.first()
-                    && log
-                        .checkpoints
-                        .keys()
-                        .filter(|(v, _)| first.name().starts_with(&format!("{v:020}.")))
-                        .count()
-                        > 1
+                    && replay.alternatives
                 {
                     return Ok(Lookup::whole(
                         path,
@@ -160,7 +155,7 @@ impl TableFormat for Delta {
 impl Bind {
     fn as_of(
         self,
-        log: Log,
+        mut log: Log,
         ms: i64,
         versions: Vec<u64>,
         range: std::ops::Range<usize>,
@@ -169,19 +164,46 @@ impl Bind {
             vortex_ensure!(range.start > 0, "no Delta commit at or before {ms}");
             return self.sizes(log.select(Some(versions[range.start - 1]), None)?);
         }
-        let mid = range.start + range.len() / 2;
+        // The latest commit distinguishes legacy tables (all times may be
+        // available in the listing) from tables using in-commit timestamps.
+        let latest = range.end == versions.len() && range.start == 0;
+        let mid = if latest {
+            range.end - 1
+        } else {
+            range.start + range.len() / 2
+        };
         let mut entry = log.commits[&versions[mid]].clone();
         let modified = entry.modified_ms;
         Ok(Lookup::whole(
             entry.path.clone(),
             move |size| {
-                entry.size = size;
+                entry.size = Some(size);
                 entry.json(0)
             },
             move |actions| {
                 let info = actions.iter().find_map(|a| a.get("commitInfo"));
-                let time = info
-                    .and_then(|v| v["inCommitTimestamp"].as_i64())
+                let ict = info.and_then(|v| v["inCommitTimestamp"].as_i64());
+                if let Some(entry) = log.commits.get_mut(&versions[mid]) {
+                    entry.actions = Some(Arc::clone(&actions));
+                }
+                if latest && ict.is_none() && log.commits.values().all(|e| e.modified_ms.is_some())
+                {
+                    let mut previous = None::<i64>;
+                    let mut selected = None;
+                    for (&v, entry) in &log.commits {
+                        let time = entry.modified_ms.unwrap_or_default();
+                        let time = previous.map_or(time, |t| time.max(t.saturating_add(1)));
+                        if time > ms {
+                            break;
+                        }
+                        previous = Some(time);
+                        selected = Some(v);
+                    }
+                    let v =
+                        selected.ok_or_else(|| vortex_err!("no Delta commit at or before {ms}"))?;
+                    return self.sizes(log.select(Some(v), None)?);
+                }
+                let time = ict
                     .or(modified)
                     .or_else(|| info.and_then(|v| v["timestamp"].as_i64()))
                     .ok_or_else(|| {
@@ -205,7 +227,7 @@ impl Bind {
             .checkpoint
             .iter()
             .chain(&replay.commits)
-            .filter(|entry| entry.size == 0)
+            .filter(|entry| entry.size.is_none() && entry.actions.is_none())
             .map(|entry| entry.path.clone())
             .collect::<Vec<_>>();
         if unknown.is_empty() {
@@ -217,12 +239,14 @@ impl Bind {
                 .checkpoint
                 .iter_mut()
                 .chain(&mut replay.commits)
-                .filter(|e| e.size == 0)
+                .filter(|e| e.size.is_none() && e.actions.is_none())
             {
-                entry.size = sizes
-                    .next()
-                    .flatten()
-                    .ok_or_else(|| vortex_err!("missing Delta log file {}", entry.path))?;
+                entry.size = Some(
+                    sizes
+                        .next()
+                        .flatten()
+                        .ok_or_else(|| vortex_err!("missing Delta log file {}", entry.path))?,
+                );
             }
             self.read(replay)
         }))
@@ -231,16 +255,20 @@ impl Bind {
     fn read(self, replay: Replay) -> VortexResult<Open> {
         let mut paths = Vec::new();
         let mut cells = Vec::new();
-        for entry in replay.checkpoint.iter().chain(&replay.commits) {
+        let n = replay.checkpoint.len();
+        for entry in replay.checkpoint.into_iter().chain(replay.commits) {
+            if let Some(actions) = entry.actions {
+                cells.push(Cell::ready(Arc::unwrap_or_clone(actions)));
+                continue;
+            }
             let id = u32::try_from(paths.len())?;
             paths.push(entry.path.clone());
             cells.push(if entry.path.ends_with(".json") {
                 entry.json(id)?
             } else {
-                checkpoint::read(id, entry.size, &self.formats, &self.session, false)?
+                checkpoint::read(id, entry.length()?, &self.formats, &self.session, false)?
             });
         }
-        let n = replay.checkpoint.len();
         Ok(Lookup::read(paths, collect(cells), move |actions| {
             let (parts, commits) = actions.split_at(n);
             let mut paths = Vec::new();
@@ -249,9 +277,7 @@ impl Bind {
                 if !action["checkpointMetadata"].is_null() {
                     let version = number(&action["checkpointMetadata"], "version")?;
                     vortex_ensure!(
-                        replay.checkpoint[0]
-                            .name()
-                            .starts_with(&format!("{version:020}.")),
+                        replay.base == Some(version),
                         "Delta checkpoint version mismatch"
                     );
                 }

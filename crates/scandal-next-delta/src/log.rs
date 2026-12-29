@@ -10,7 +10,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub path: String,
-    pub size: u64,
+    pub size: Option<u64>,
+    pub actions: Option<Arc<Vec<Value>>>,
     pub modified_ms: Option<i64>,
 }
 
@@ -19,11 +20,16 @@ impl Entry {
         self.path.rsplit('/').next().unwrap_or_default()
     }
 
+    pub(crate) fn length(&self) -> VortexResult<u64> {
+        self.size
+            .ok_or_else(|| vortex_err!("missing length for {}", self.path))
+    }
+
     pub(crate) fn json(&self, object: u32) -> VortexResult<Cell<Vec<Value>>> {
         let span = Span {
             object,
             offset: 0,
-            len: self.size.try_into()?,
+            len: self.length()?.try_into()?,
         };
         Ok(Cell::read(span, |bytes| {
             let actions = serde_json::Deserializer::from_slice(bytes)
@@ -40,11 +46,12 @@ impl Entry {
 #[derive(Default)]
 pub struct Log {
     pub(crate) commits: BTreeMap<u64, Entry>,
-    pub(crate) checkpoints: BTreeMap<(u64, String), BTreeMap<u32, Entry>>,
+    checkpoints: BTreeMap<(u64, String), BTreeMap<u32, Entry>>,
 }
 
 pub struct Replay {
-    pub version: u64,
+    pub base: Option<u64>,
+    pub alternatives: bool,
     pub checkpoint: Vec<Entry>,
     pub commits: Vec<Entry>,
 }
@@ -124,7 +131,15 @@ impl Log {
             }
         }
         Ok(Replay {
-            version,
+            base,
+            alternatives: self
+                .checkpoints
+                .iter()
+                .filter(|((v, key), parts)| {
+                    Some(*v) == base && parts.len() == key.parse().unwrap_or(1)
+                })
+                .nth(1)
+                .is_some(),
             checkpoint,
             commits,
         })
@@ -202,6 +217,10 @@ impl Snapshot {
         vortex_ensure!(
             (1..=3).contains(&version),
             "unsupported Delta minReaderVersion {version}"
+        );
+        vortex_ensure!(
+            version != 3 || protocol["readerFeatures"].is_array(),
+            "Delta reader version 3 requires readerFeatures"
         );
         let provider = string(&state.metadata["format"], "provider")?;
         vortex_ensure!(

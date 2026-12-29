@@ -192,7 +192,7 @@ fn checkpoints() -> VortexResult<()> {
             .status()?
             .success()
     );
-    for variant in ["classic", "multipart", "json", "parquet"] {
+    for variant in ["classic", "multipart", "json", "parquet", "parsed"] {
         eprintln!("{variant}");
         let root = dir.path().join(variant);
         let plan = open(&root, None)?;

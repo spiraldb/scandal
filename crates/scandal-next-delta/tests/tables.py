@@ -65,3 +65,32 @@ for mode in ["multipart", "json", "parquet"]:
                  pa.field("checkpointMetadata", pa.struct([("version", pa.int64())])),
                  actions.schema.field("metaData"), actions.schema.field("protocol")]
         pq.write_table(pa.Table.from_pylist(entries, schema=pa.schema(types)), path)
+
+# Mixed encodings, with one group containing only tombstones. Poison pages
+# that a projected reader can rule out from the row-group statistics.
+dest = root / "parsed"
+shutil.copytree(table, dest)
+path = dest / "_delta_log" / cp.name
+records = actions.to_pylist()
+for i, action in enumerate(row for row in records if row["add"]):
+    add = action["add"]
+    add["stats_parsed"] = json.loads(add["stats"]) if i % 2 == 0 else None
+    if add["stats_parsed"]:
+        add["stats"] = None
+stats = pa.struct([("numRecords", pa.int64()), ("minValues", pa.struct([("id", pa.int64())])),
+                   ("maxValues", pa.struct([("id", pa.int64())]))])
+add = pa.struct([*actions.schema.field("add").type, pa.field("stats_parsed", stats)])
+schema = actions.schema.set(actions.schema.get_field_index("add"), pa.field("add", add))
+rows = pa.Table.from_pylist(records, schema=schema)
+with pq.ParquetWriter(path, schema) as writer:
+    writer.write_table(rows)
+    writer.write_table(pa.Table.from_pylist([{"remove": {"path": "old", "dataChange": True}}], schema=schema))
+footer = pq.ParquetFile(path).metadata
+with path.open("r+b") as f:
+    for i in range(footer.num_row_groups):
+        group = footer.row_group(i)
+        for j in range(group.num_columns):
+            column = group.column(j)
+            if i == 1 or column.path_in_schema in ("add.dataChange", "add.modificationTime"):
+                f.seek(column.data_page_offset)
+                f.write(b"\xff" * 5)
