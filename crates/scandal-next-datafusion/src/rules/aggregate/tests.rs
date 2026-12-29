@@ -119,17 +119,24 @@ async fn distinct_streams_only_into_an_uninterrupted_final_merge() -> TestResult
             .alias("n")
             .build()?,
     )];
-    let partial = aggregate(input, &schema, AggregateMode::Partial, aggs.clone())?;
+    let partial = || -> TestResult<Plan> {
+        aggregate(
+            Arc::clone(&input).reset_state()?,
+            &schema,
+            AggregateMode::Partial,
+            aggs.clone(),
+        )
+    };
     let rule = AggregatePushdownRule::<NextExec>::default();
     let config = ConfigOptions::default();
-    let standalone = rule.optimize(Arc::clone(&partial), &config)?;
+    let standalone = rule.optimize(partial()?, &config)?;
     assert!(standalone.is::<AggregateExec>());
     let rows = collect(standalone, ctx.task_ctx()).await?;
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
-    let local: Plan = Arc::new(LocalLimitExec::new(Arc::clone(&partial), 1));
-    let global: Plan = Arc::new(GlobalLimitExec::new(Arc::clone(&partial), 0, Some(1)));
-    let coalesced: Plan = Arc::new(CoalescePartitionsExec::new(partial));
+    let local: Plan = Arc::new(LocalLimitExec::new(partial()?, 1));
+    let global: Plan = Arc::new(GlobalLimitExec::new(partial()?, 0, Some(1)));
+    let coalesced: Plan = Arc::new(CoalescePartitionsExec::new(partial()?));
     for (child, streamed) in [(local, false), (global, false), (coalesced, true)] {
         let plan = aggregate(child, &schema, AggregateMode::Final, aggs.clone())?;
         let optimized = rule.optimize(plan, &config)?;
@@ -182,7 +189,7 @@ async fn same_named_udaf_keeps_its_own_accumulator() -> TestResult<()> {
             PhysicalGroupBy::new_single(keys),
             vec![Arc::clone(&measure)],
             vec![None],
-            Arc::clone(&input),
+            Arc::clone(&input).reset_state()?,
             Arc::clone(&schema),
         )?;
         let optimized = AggregatePushdownRule::<NextExec>::default()
@@ -252,7 +259,7 @@ async fn count_unwraps_infallible_widening_cast_only() -> TestResult<()> {
         ),
     ];
     let baseline = aggregate(
-        Arc::clone(&input),
+        Arc::clone(&input).reset_state()?,
         &schema,
         AggregateMode::Single,
         widen_aggs,
@@ -287,7 +294,7 @@ async fn count_unwraps_infallible_widening_cast_only() -> TestResult<()> {
         Some(safe_opts),
     ));
     let narrow_base = aggregate(
-        Arc::clone(&input),
+        Arc::clone(&input).reset_state()?,
         &schema,
         AggregateMode::Single,
         vec![Arc::new(

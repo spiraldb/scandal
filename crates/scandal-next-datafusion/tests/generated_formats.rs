@@ -2,6 +2,9 @@
 //! Neither file order nor a winning LIMIT subset is part of this test.
 #![allow(clippy::tests_outside_test_module, clippy::expect_used)]
 
+#[path = "generated_formats/expressions.rs"]
+mod expressions;
+
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
@@ -223,7 +226,7 @@ fn parquet(batch: &RecordBatch, indexed: bool) -> Result<Bytes> {
     Ok(bytes)
 }
 
-async fn vortex_bytes(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
+async fn write_vortex(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
     let session = VortexSession::default().with_tokio();
     let field = Field::new_struct("root", batch.schema().fields().clone(), false);
     let rows = session
@@ -240,8 +243,15 @@ async fn vortex_bytes(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
         .with_strategy(strategy)
         .write(&mut buffer, rows.to_array_stream())
         .await?;
-    let bytes = buffer.freeze();
-    let file = session.open_options().open_buffer(bytes.clone())?;
+    Ok(Bytes::copy_from_slice(buffer.freeze().as_slice()))
+}
+
+async fn vortex_bytes(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
+    let bytes = write_vortex(batch, zone).await?;
+    let session = VortexSession::default().with_tokio();
+    let file = session
+        .open_options()
+        .open_buffer(vortex_buffer::ByteBuffer::from(bytes.clone()))?;
     let score = file.footer().layout().slot(1)?.expect("score layout");
     let map = score.as_opt::<Zoned>().expect("zoned score");
     assert_eq!(map.zone_maps()[0].zone_len(), zone);
@@ -249,7 +259,7 @@ async fn vortex_bytes(batch: &RecordBatch, zone: usize) -> Result<Bytes> {
         score.slot(1)?.expect("zone table").row_count(),
         batch.num_rows().div_ceil(zone) as u64
     );
-    Ok(Bytes::copy_from_slice(bytes.as_slice()))
+    Ok(bytes)
 }
 
 async fn native(c: &Case, format: &str, bytes: Bytes) -> Result<Vec<RecordBatch>> {
