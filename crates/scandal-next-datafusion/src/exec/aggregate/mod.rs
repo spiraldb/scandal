@@ -592,7 +592,7 @@ fn output_sum(
     sum_array(array, target)
 }
 
-fn output_scalar(
+pub(crate) fn output_scalar(
     ctx: &mut ExecutionCtx,
     value: Option<&Scalar>,
     target: &DataType,

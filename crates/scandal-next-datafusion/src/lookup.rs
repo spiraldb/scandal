@@ -370,7 +370,6 @@ impl NextTable {
         if resolved.0.schema != self.0.schema {
             resolved = resolved.with_arrow_schema(Arc::clone(&self.0.schema))?;
         }
-        resolved.3 = self.3;
         Ok(resolved)
     }
 }

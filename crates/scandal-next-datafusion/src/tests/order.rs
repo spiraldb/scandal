@@ -215,7 +215,66 @@ async fn exact_equalities_are_uniform_across_partitions() {
         let key = col("b", &scan.schema()).unwrap();
         assert_eq!(
             scan.properties().eq_properties.is_expr_constant(&key),
-            constant.then_some(AcrossPartitions::Uniform(None))
+            constant.then_some(AcrossPartitions::Uniform(Some(ScalarValue::Int64(Some(
+                42
+            )))))
         );
     }
+}
+
+#[tokio::test]
+async fn signed_zeros_are_distinct_sort_keys_even_under_equality() {
+    let dir = TempDir::new().unwrap();
+    let path = file(
+        &dir,
+        "zeros",
+        Arc::new(Float64Array::from(vec![0., -0.])),
+        None,
+    );
+    let table = NextTable::open([path], scandal_next_formats::defaults())
+        .await
+        .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let rows = ctx
+        .sql("SELECT k FROM t WHERE k = 0.0 ORDER BY k")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let bits = rows
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .map(|v| v.to_bits())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(bits, [(-0.0f64).to_bits(), 0.0f64.to_bits()]);
+}
+
+#[tokio::test]
+async fn snapshot_objects_do_not_define_file_boundaries() {
+    let dir = TempDir::new().unwrap();
+    lance_fixture::stage(dir.path()).unwrap();
+    let ctx = SessionContext::new();
+    let table = NextTable::open_table(
+        &ctx.state(),
+        dir.path().to_str().unwrap(),
+        "lance",
+        &Default::default(),
+        scandal_next_formats::defaults(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        table
+            .with_sort_order("key_id", SortOptions::default())
+            .is_err()
+    );
 }

@@ -2,26 +2,27 @@
 //! subsequence of the same ordered handoff, so the proof spans the listing.
 use std::sync::Arc;
 
+use crate::{NextTable, PushedPredicate};
 use arrow_schema::{SchemaRef, SortOptions};
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     AcrossPartitions, ConstExpr, EquivalenceProperties, PhysicalSortExpr,
 };
+use scandal_next::compile::MembershipClause;
 use scandal_next::plan::{
-    CompareOperator, Directory, Evidence, FieldOrdinal, FloatOrder, NullsOrder, Plan, Shape,
-    SortDirection,
+    Evidence, FieldOrdinal, FloatOrder, NullsOrder, Plan, Shape, SortDirection,
 };
 use vortex_array::VortexSessionExecute;
-use vortex_array::scalar_fn::builtin::{compare::Compare, get_item::GetItem, literal::Literal};
-use vortex_expr::forms::conjuncts;
-
-use crate::{NextTable, PushedPredicate};
 
 impl NextTable {
     /// Assert a leading key within each file in DataFusion's order, including
-    /// null placement. File boundaries still require resident bounds.
+    /// null placement. Only available for file readers. Table snapshots supply
+    /// their own order evidence. File boundaries still require resident bounds.
     pub fn with_sort_order(mut self, column: &str, options: SortOptions) -> Result<Self> {
+        if !self.files().is_file_listing() {
+            return plan_err!("a per-file order requires a file reader");
+        }
         let index = self.0.schema.index_of(column)?;
         if self.0.schema.field(index).data_type().is_nested() {
             return plan_err!("expected a scalar sort column");
@@ -47,23 +48,29 @@ impl NextTable {
             }
         }
         for filter in predicates.iter().filter(|p| !p.has_residual()) {
-            for expr in conjuncts(filter.expr()) {
-                if let Some(cmp) = expr.as_opt::<Compare>()
-                    && cmp.operator() == CompareOperator::Eq
-                    && let [a, b] = expr.children()
-                {
-                    let (col, value) = if a.is::<Literal>() { (b, a) } else { (a, b) };
-                    if value.as_opt::<Literal>().is_some_and(|v| !v.is_null())
-                        && let Some(name) = col.as_opt::<GetItem>()
-                        && col.child(0).is_root()
-                        && let Ok(slot) = output.index_of(name.as_ref())
-                    {
-                        eq.add_constants([ConstExpr::new(
-                            Arc::new(Column::new(output.field(slot).name(), slot)),
-                            AcrossPartitions::Uniform(None),
-                        )])?;
-                    }
+            let bound = filter.bind(self.0.plan.dtype()).map_err(crate::to_df)?;
+            for clause in MembershipClause::extract_all(&bound) {
+                let [value] = clause.literals.as_slice() else {
+                    continue;
+                };
+                let Some(slot) = projection.iter().position(|i| *i == clause.column.0) else {
+                    continue;
+                };
+                let field = output.field(slot);
+                // Equality can match both signed zeros. Sorting distinguishes them.
+                if field.data_type().is_floating() || field.data_type().is_nested() {
+                    continue;
                 }
+                let literal = crate::exec::aggregate::output_scalar(
+                    &mut self.0.session.create_execution_ctx(),
+                    Some(value),
+                    field.data_type(),
+                )
+                .ok();
+                eq.add_constants([ConstExpr::new(
+                    Arc::new(Column::new(field.name(), slot)),
+                    AcrossPartitions::Uniform(literal),
+                )])?;
             }
         }
         Ok(eq)
@@ -77,8 +84,7 @@ impl NextTable {
     ) -> Option<SortOptions> {
         let plan = resident(plan)?;
         let column = self.0.schema.field(field.0);
-        let directory = matches!(plan.shape(), Shape::Concat { row_ends, .. } if row_ends.first() == Some(&Directory::STRIDE));
-        if !directory && declared.is_some() {
+        if declared.is_some() && self.files().len() == 1 {
             return declared;
         }
         for offer in plan.evidence() {
@@ -116,7 +122,8 @@ impl NextTable {
             if child.rows() == 0 {
                 continue;
             }
-            let options = self.order(child, field, declared)?;
+            // The ordinary listing has exactly one direct child per file.
+            let options = declared.or_else(|| self.order(child, field, None))?;
             if order.replace(options).is_some_and(|prior| prior != options) {
                 return None;
             }
