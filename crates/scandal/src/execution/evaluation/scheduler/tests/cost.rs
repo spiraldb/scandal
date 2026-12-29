@@ -291,8 +291,10 @@ fn a_residual_does_not_price_a_full_strip() {
     let file = d.active[0].load_full().unwrap();
     let [a, b] = [ConditionId(0), ConditionId(1)];
     let rate = |id| &d.program.rates[&Work(Goal::Test(id))];
-    // A clock tick can span a whole test.
+    // Equal trial counts keep page rejection prices equal even when a
+    // clock tick spans a whole test.
     rate(a).sample(0, 100, 50, 100, 100, 0);
+    rate(b).sample(0, 100, 50, 100, 100, 100);
     // Both halve the input. On full strips b costs half as much as a.
     rate(a).sample(0, 100, 50, 100, 100, 200);
     rate(b).sample(0, 100, 50, 100, 100, 100);
