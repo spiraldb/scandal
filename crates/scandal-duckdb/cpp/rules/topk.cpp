@@ -61,6 +61,11 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
             break;
         }
         if (before) {
+            // Keep DuckDB's deferred payload fetch if the leading key cannot
+            // be ranked by the scan. Never install a bound before filters settle.
+            auto probe = get.bind_data->Copy();
+            if (!duckdb_vx_topn_key(table_scan_ffi_bind(probe.get()), expr.get(), false, false,
+                                    limit, offset, 0, keys.size())) return false;
             get.function.late_materialization = false;
             return true;
         }
