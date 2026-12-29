@@ -8,6 +8,8 @@
 )]
 #[path = "../../scandal/tests/support/host_aggregates.rs"]
 mod cases;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use hashbrown::HashSet;
 use std::sync::Arc;
@@ -186,15 +188,17 @@ fn an_illegal_slice_is_seen() {
     assert!(legal_slice(&batch, seed, "", &wrong).is_err());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn generated_aggregates() {
+shards::tests!(generated_aggregates, super::cases::seeds());
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_aggregates(seeds: std::ops::Range<usize>) {
     let dir = tempdir().unwrap();
     let mut failures = 0;
     let mut errors = 0;
     let mut pushed = 0;
-    let seeds = cases::seeds();
     let comparisons = seeds.len() * (50 + cases::DECIMAL_QUERIES.len());
     for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let (batch, paths) = cases::files(seed, dir.path());
         let config = SessionConfig::new().with_target_partitions(if seed % 2 == 0 { 1 } else { 4 });
         let native = SessionContext::new_with_config(config.clone());
@@ -241,6 +245,7 @@ async fn generated_aggregates() {
                 continue;
             }
             if !cases::compare(seed * 50 + j, sql, expected, actual) {
+                eprintln!("failed SCANDAL_SEED={seed}, query {j}");
                 failures += 1;
             }
         }
@@ -251,6 +256,7 @@ async fn generated_aggregates() {
             assert_eq!(emitted, 1, "seed {seed} {sql}: {actual:?}");
             pushed += emitted;
             if !cases::compare(seed, sql, expected, actual) {
+                eprintln!("failed SCANDAL_SEED={seed}");
                 failures += 1;
             }
         }
@@ -383,10 +389,13 @@ async fn wrapping_sum() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn generated_join_counts() {
+shards::tests!(generated_join_counts, super::cases::seeds());
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_join_counts(seeds: std::ops::Range<usize>) {
     let dir = tempdir().unwrap();
-    for seed in cases::seeds() {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let path = dir.path().join(format!("{seed}.parquet"));
         let batch = cases::input(seed, &path);
         let config = SessionConfig::new().with_target_partitions(2);

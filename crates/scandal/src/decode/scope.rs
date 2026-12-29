@@ -19,7 +19,6 @@ pub(crate) enum Source {
 pub(crate) struct Address {
     /// A pull hint, deliberately outside the idempotency key.
     pub(crate) shared: bool,
-    pub(crate) record: bool,
     pub(crate) span: Span,
     pub(crate) source: Source,
 }
@@ -259,7 +258,6 @@ impl<W> Scope<W> {
     pub(crate) fn bind(&self, span: Span) -> Address {
         Address {
             shared: false,
-            record: false,
             span,
             source: self.names.resolve(span.object, span.len == 0),
         }
@@ -432,7 +430,6 @@ impl<W> Scope<W> {
         {
             return Address {
                 shared: addr.shared,
-                record: addr.record,
                 span: Span {
                     len: (r.offset - span.offset) as u32,
                     ..span

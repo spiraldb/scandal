@@ -21,6 +21,8 @@ mod points;
 mod random;
 #[path = "common/readers.rs"]
 mod readers;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use std::sync::Arc;
 
@@ -215,10 +217,11 @@ fn nested_file(rng: &mut Rng) -> (RecordBatch, Bytes) {
     (batch, Bytes::from(writer.into_inner().unwrap()))
 }
 
-fn nested_queries(fields: &[usize]) {
+fn nested_queries(seeds: std::ops::Range<u64>, fields: &[usize]) {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();
-    for seed in 0..100 {
+    for seed in seeds {
+        eprintln!("seed {seed}");
         let mut rng = Rng(seed);
         let (batch, file) = nested_file(&mut rng);
         let filter = lt(col("id"), lit(1 + rng.below(193) as i32));
@@ -230,9 +233,10 @@ fn nested_queries(fields: &[usize]) {
     println!("{total:?}");
 }
 
-#[test]
-fn serial_lists_and_maps() {
-    nested_queries(&[2, 3, 4, 5]);
+shards::tests!(serial_lists_and_maps, 0_u64..100);
+
+fn serial_lists_and_maps(seeds: std::ops::Range<u64>) {
+    nested_queries(seeds, &[2, 3, 4, 5]);
 }
 
 #[test]
@@ -246,9 +250,10 @@ fn serial_nullable_struct() {
     readers::Totals::default().check(&mut rng, open, &file, &filter, &[1], &session, &want);
 }
 
-#[test]
-fn serial_structs() {
-    nested_queries(&[1, 2, 3, 4]);
+shards::tests!(serial_structs, 0_u64..100);
+
+fn serial_structs(seeds: std::ops::Range<u64>) {
+    nested_queries(seeds, &[1, 2, 3, 4]);
 }
 
 #[test]

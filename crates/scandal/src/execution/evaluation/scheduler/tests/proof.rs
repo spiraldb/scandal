@@ -115,7 +115,7 @@ fn another_file_learns_from_the_single_cold_probe() {
                 }
                 assert!(!batch.is_empty());
                 for r in batch {
-                    offsets.push(r.span().offset);
+                    offsets.extend(r.span().offset..r.span().offset + u64::from(r.span().len));
                     now += LinkEstimate::OBJECT_STORE.latency_ns;
                     let len = r.span().len as usize;
                     r.complete(now, Ok(vec![0; len].into()));

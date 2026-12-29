@@ -21,6 +21,8 @@ mod dremel;
 mod readers;
 #[path = "differential/serial.rs"]
 mod serial;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use std::sync::Arc;
 
@@ -230,18 +232,14 @@ fn plain(batch: &RecordBatch) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
-#[test]
-fn matches_parquet_rs() {
-    let env = |name: &str, or: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(or)
-    };
+shards::tests!(matches_parquet_rs, 300);
+
+fn matches_parquet_rs(seeds: std::ops::Range<u64>) {
     let session = scandal::session::new_scan_session();
-    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 300));
+    let count = seeds.end - seeds.start;
     let (mut skipped, mut refined, mut selected, mut fallback) = (0, 0, 0, 0);
-    for seed in first..first + count {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 300, 3000, 6000]);
         let mut fields = vec![];
@@ -323,19 +321,15 @@ fn matches_parquet_rs() {
     );
 }
 
-/// Files of one type and different lengths, whose footers the scan reads itself.
-#[test]
-fn several_files_match_parquet_rs() {
-    let env = |name: &str, or: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(or)
-    };
+// Files of one type and different lengths, whose footers the scan reads itself.
+shards::tests!(several_files_match_parquet_rs, 150);
+
+fn several_files_match_parquet_rs(seeds: std::ops::Range<u64>) {
     let session = scandal::session::new_scan_session();
-    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 150));
+    let count = seeds.end - seeds.start;
     let (mut limited, mut selected) = (0, 0);
-    for seed in first..first + count {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let mut rng = Rng(seed ^ 0xD1);
         let fields: Vec<_> = (0..1 + rng.below(3))
             .map(|i| Field::new(format!("c{i}"), rng.pick(&types()), rng.below(3) > 0))

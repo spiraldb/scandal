@@ -1235,7 +1235,6 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
                 },
                 source: scope::Source::Number(0),
                 shared: false,
-                record: false,
             };
             d.subscribe(vec![(addr, slot.clone())]);
             let credit =
@@ -1286,7 +1285,6 @@ fn a_cpu_handoff_rechecks_non_head_retirement_and_withdrawal() {
                     },
                     source: scope::Source::Number(0),
                     shared: false,
-                    record: false,
                 };
                 d.subscribe(vec![(addr, slot.clone())]);
                 assert!(!d.schedule(true, None));
