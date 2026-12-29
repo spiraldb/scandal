@@ -173,7 +173,7 @@ def _aggregate(v, node, schema):
         if isinstance(e, ex.Len):
             value = partial("len", None).sum().cast(dtype)
         elif isinstance(e, ex.Agg) and len(e.arguments) == 1 and e.options is False:
-            name = _column(v, e.arguments[0])
+            name = _expr(v, e.arguments[0])
             part = partial(e.name, name)
             if e.name == "count":
                 value = part.sum().cast(dtype)
@@ -199,6 +199,25 @@ def _aggregate(v, node, schema):
     return frame.group_by(groups).agg(finish)
 
 
+def _project(v, node, schema):
+    exprs = node.expr if isinstance(node, ir.Select) else node.exprs
+    values = {e.output_name: _expr(v, e.node) for e in exprs}
+    if isinstance(node, ir.Select) and not any(_has_column(e) for e in values.values()):
+        # A select of scalar literals has one row even over an empty table.
+        raise Unsupported
+    entries = [(name, values.get(name, {"Column": name})) for name in schema]
+    plan = _prepare(v, node.input, {"Project": entries})
+    if pl.Schema(plan) != schema:
+        raise Unsupported
+    return _batches(plan)
+
+
+def _has_column(expr):
+    return isinstance(expr, dict) and ("Column" in expr or any(map(_has_column, expr.values()))) or (
+        isinstance(expr, list) and any(map(_has_column, expr))
+    )
+
+
 def _rewrite(v):
     node = v.view_current_node()
     schema = v.get_schema()
@@ -211,8 +230,21 @@ def _rewrite(v):
         first = {"First": node.offset + node.len}
         frame = _batches(_rows(v, node.input, schema, first))
         return frame.slice(node.offset, node.len)
-    if isinstance(node, (ir.Select, ir.GroupBy)):
+    if isinstance(node, ir.MapFunction):
+        match node.function:
+            case ("explode", [name], empty, nulls):
+                spec = dict(columns=list(schema), name=name, empty=empty, nulls=nulls)
+                return _batches(_prepare(v, node.input, {"Explode": spec}))
+            case _:
+                raise Unsupported
+    if isinstance(node, ir.GroupBy) or (
+        isinstance(node, ir.Select) and all(
+            isinstance(v.view_expression(e.node), (ex.Agg, ex.Len)) for e in node.expr
+        )
+    ):
         return _aggregate(v, node, schema)
+    if isinstance(node, (ir.Select, ir.HStack)):
+        return _project(v, node, schema)
     if not isinstance(node, ir.Sort):
         raise Unsupported
     stable, last, descending = node.sort_options

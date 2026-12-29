@@ -7,15 +7,17 @@ use scandal::fields::Path;
 use scandal::kernel::group_by::group_by_field_names;
 use scandal::plan::{
     AggRequest, AggregateFnVTableExt, Emit, FieldOrdinal, FloatOrder, IntegerSum, SumWidth,
+    UnnestNullHandling, UnnestSpec,
 };
 use scandal::scan::{OrderKey, Query, TopN, Wanted};
 use serde::Deserialize;
+use serde_json::Value;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min};
-use vortex_array::dtype::{DType, Nullability, StructFields};
+use vortex_array::dtype::{DType, FieldName, FieldPath, Nullability, StructFields};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
-use vortex_expr::col;
+use vortex_expr::{col, pack};
 
 use crate::{Batches, Table, predicate};
 
@@ -27,9 +29,16 @@ struct Request {
 
 #[derive(Deserialize)]
 enum Operation {
+    Project(Vec<(String, Value)>),
+    Explode {
+        columns: Vec<String>,
+        name: String,
+        empty: bool,
+        nulls: bool,
+    },
     Aggregate {
         keys: Vec<String>,
-        measures: Vec<(String, Option<String>)>,
+        measures: Vec<(String, Option<Value>)>,
     },
     Rows {
         columns: Vec<String>,
@@ -98,6 +107,47 @@ impl Table {
             ),
         };
         let (emit, wanted, schema, ordered) = match req.operation {
+            Operation::Project(entries) => {
+                let fields = entries
+                    .into_iter()
+                    .map(|(name, value)| Some((FieldName::from(name), self.output(&value)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                let projection = pack(fields, Nullability::NonNullable).bind(dtype).ok()?;
+                let schema = self
+                    .host
+                    .session
+                    .arrow()
+                    .to_arrow_schema(projection.dtype())
+                    .ok()?;
+                (Emit::Project(projection), Wanted::All, schema, true)
+            }
+            Operation::Explode {
+                columns,
+                name,
+                empty,
+                nulls,
+            } => {
+                let policy = match (empty, nulls) {
+                    (false, false) => UnnestNullHandling::Drop,
+                    (false, true) => UnnestNullHandling::PreserveNulls,
+                    (true, true) => UnnestNullHandling::PreserveNullsAndEmpty,
+                    (true, false) => return None,
+                };
+                let path = FieldPath::from_name(name);
+                let row = UnnestSpec::virtual_row_dtype(dtype, &path, policy).ok()?;
+                let fields = columns
+                    .into_iter()
+                    .map(|name| (FieldName::from(name.clone()), col(name)));
+                let projection = pack(fields, Nullability::NonNullable).bind(&row).ok()?;
+                let schema = self
+                    .host
+                    .session
+                    .arrow()
+                    .to_arrow_schema(projection.dtype())
+                    .ok()?;
+                let spec = UnnestSpec::new(path, projection).with_null_handling(policy);
+                (Emit::unnest(spec), Wanted::All, schema, true)
+            }
             Operation::Aggregate { keys, measures } => {
                 let keys = keys
                     .into_iter()
@@ -109,7 +159,7 @@ impl Table {
                         if kind == "len" {
                             return Some(AggRequest::row_count());
                         }
-                        let input = col(name?).bind(dtype).ok()?;
+                        let input = self.output(&name?)?.bind(dtype).ok()?;
                         let func = match kind.as_str() {
                             "count" => Count.bind(NumericalAggregateOpts { skip_nans: false }),
                             "min" => Min.bind(NumericalAggregateOpts::skip_nans()),

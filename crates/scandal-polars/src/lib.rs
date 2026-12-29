@@ -9,6 +9,7 @@ use scandal::fields::Path;
 use scandal::files::Reader;
 use scandal::format::Formats;
 use scandal::kernel::arrow::ScanArrowExt;
+use scandal::kernel::wrapping_math::WrappingIntMath;
 use scandal::plan::FieldOrdinal;
 use scandal::scan::{Config, Memory, Progress, Query, Scan, Sources, Stats, Wanted};
 use scandal::values::Store;
@@ -16,6 +17,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use vortex_array::ExecutionCtx;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
@@ -55,6 +57,7 @@ impl Host {
         decode_list: DecodeList,
     ) -> VortexResult<Arc<Self>> {
         formats.validate()?;
+        session.kernels().register_scalar_fn(WrappingIntMath);
         #[expect(
             clippy::disallowed_methods,
             reason = "The host caps its pool at the process CPU allocation"

@@ -31,6 +31,7 @@ class Pushdown(unittest.TestCase):
             "i": pl.Series(sample(2**31 - 1, 99, None), dtype=pl.Int32),
             "u": pl.Series(sample(2**64 - 1, 1, None), dtype=pl.UInt64),
             "t": pl.Series(sample(255, 1, None), dtype=pl.UInt8),
+            "items": sample(None, [], [2, None, 1], [0], [None]),
         })
         frame.write_parquet(path, row_group_size=23)
         cls.native = pl.scan_parquet(path)
@@ -105,3 +106,19 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.filter(col("k") > 0).slice(20, 67))
         self.compare(lambda q: q.slice(504, 20).select("f", "k"))
         self.compare(lambda q: q.slice(-10, 5), pushed=False)
+
+    def test_project(self):
+        self.compare(lambda q: q.select(
+            "id", (col("i") + 1).alias("overflow"), (col("f") * 2.5).alias("twice"),
+            col("s").is_null().alias("missing"), (col("k") > 1).alias("test"),
+        ))
+        self.compare(lambda q: q.with_columns((col("k") - col("id")).alias("k")))
+        self.compare(lambda q: q.select((col("i") * 3).sum()))
+        self.compare(lambda q: q.select(pl.lit(4)), pushed=False)
+
+    def test_explode(self):
+        for empty in (False, True):
+            for nulls in (False, True):
+                self.compare(lambda q: q.select("id", "items", "s").explode(
+                    "items", empty_as_null=empty, keep_nulls=nulls
+                ), pushed=not (empty and not nulls))

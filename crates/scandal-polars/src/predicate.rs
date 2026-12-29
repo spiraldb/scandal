@@ -3,6 +3,8 @@ mod decimal;
 mod pattern;
 
 use crate::DecodeList;
+use scandal::kernel::wrapping_math::rewrite_wrapping_int_math;
+use scandal::plan::{NumericOperator, numeric};
 use serde_json::Value;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, DecimalDType, Nullability};
@@ -145,6 +147,27 @@ fn compare(op: Op, a: Expression, b: Expression) -> Expression {
 }
 
 impl Binder<'_> {
+    fn output(&self, value: &Value) -> Option<Expression> {
+        if let Some(binary) = value.get("BinaryExpr") {
+            let op = match binary.get("op")?.as_str()? {
+                "Plus" => NumericOperator::Add,
+                "Minus" => NumericOperator::Sub,
+                "Multiply" => NumericOperator::Mul,
+                _ => return self.lower(value),
+            };
+            let left = self.output(binary.get("left")?)?;
+            let right = self.output(binary.get("right")?)?;
+            let ty = left.return_dtype(self.dtype).ok()?;
+            if !(ty.is_int() || ty.is_float())
+                || !ty.eq_ignore_nullability(&right.return_dtype(self.dtype).ok()?)
+            {
+                return None;
+            }
+            return Some(numeric(op, left, right));
+        }
+        self.lower(value)
+    }
+
     fn comparison(&self, op: Op, a: &Value, b: &Value) -> Option<Expression> {
         decimal::comparison(self.dtype, op, a, b)
             .or_else(|| Some(compare(op, self.lower(a)?, self.lower(b)?)))
@@ -268,5 +291,17 @@ impl Binder<'_> {
         } else {
             and(is_not_null(x), test)
         })
+    }
+}
+
+impl crate::Table {
+    pub(crate) fn output(&self, value: &Value) -> Option<Expression> {
+        let dtype = self.bound.dtype();
+        let binder = Binder {
+            dtype,
+            session: &self.host.session,
+            decode_list: self.host.decode_list,
+        };
+        rewrite_wrapping_int_math(binder.output(value)?, dtype)
     }
 }

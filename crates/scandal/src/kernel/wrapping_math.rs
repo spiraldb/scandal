@@ -13,7 +13,7 @@ use vortex_array::scalar_fn::builtin::numeric::Numeric;
 use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
-use vortex_buffer::BufferMut;
+use vortex_buffer::{BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, ScalarFnExprExt, root};
 use vortex_session::VortexSession;
@@ -184,7 +184,7 @@ fn execute_wrapping(
                 .as_primitive()
                 .typed_value::<T>()
                 .ok_or_else(|| vortex_err!("expected non-null integer scalar"))?;
-            apply_array_scalar(op, lp.as_slice::<T>(), rv, validity)
+            apply_array_scalar(op, lp.as_slice::<T>(), rv, validity, ctx.allocator())
         });
         return Ok(out);
     }
@@ -198,7 +198,7 @@ fn execute_wrapping(
                 .as_primitive()
                 .typed_value::<T>()
                 .ok_or_else(|| vortex_err!("expected non-null integer scalar"))?;
-            apply_scalar_array(op, lv, rp.as_slice::<T>(), validity)
+            apply_scalar_array(op, lv, rp.as_slice::<T>(), validity, ctx.allocator())
         });
         return Ok(out);
     }
@@ -207,7 +207,13 @@ fn execute_wrapping(
     let rp = rhs.execute::<PrimitiveArray>(ctx)?;
     let validity = normalize_validity(lp.validity()?.and(rp.validity()?)?, out_null);
     let out = match_each_integer_ptype!(ptype, |T| {
-        apply_array_array(op, lp.as_slice::<T>(), rp.as_slice::<T>(), validity)
+        apply_array_array(
+            op,
+            lp.as_slice::<T>(),
+            rp.as_slice::<T>(),
+            validity,
+            ctx.allocator(),
+        )
     });
     Ok(out)
 }
@@ -264,8 +270,9 @@ fn apply_array_scalar<T: WrappingInt>(
     lhs: &[T],
     rhs: T,
     validity: Validity,
+    allocator: &BufferAllocatorRef,
 ) -> ArrayRef {
-    let mut buf = BufferMut::<T>::with_capacity(lhs.len());
+    let mut buf = BufferMut::<T>::with_capacity_in(lhs.len(), allocator.clone());
     match op {
         WrappingIntOp::Add => buf.extend(lhs.iter().map(|&v| v.w_add(rhs))),
         WrappingIntOp::Sub => buf.extend(lhs.iter().map(|&v| v.w_sub(rhs))),
@@ -279,8 +286,9 @@ fn apply_scalar_array<T: WrappingInt>(
     lhs: T,
     rhs: &[T],
     validity: Validity,
+    allocator: &BufferAllocatorRef,
 ) -> ArrayRef {
-    let mut buf = BufferMut::<T>::with_capacity(rhs.len());
+    let mut buf = BufferMut::<T>::with_capacity_in(rhs.len(), allocator.clone());
     match op {
         WrappingIntOp::Add => buf.extend(rhs.iter().map(|&v| lhs.w_add(v))),
         WrappingIntOp::Sub => buf.extend(rhs.iter().map(|&v| lhs.w_sub(v))),
@@ -294,8 +302,9 @@ fn apply_array_array<T: WrappingInt>(
     lhs: &[T],
     rhs: &[T],
     validity: Validity,
+    allocator: &BufferAllocatorRef,
 ) -> ArrayRef {
-    let mut buf = BufferMut::<T>::with_capacity(lhs.len());
+    let mut buf = BufferMut::<T>::with_capacity_in(lhs.len(), allocator.clone());
     match op {
         WrappingIntOp::Add => buf.extend(lhs.iter().zip(rhs).map(|(&a, &b)| a.w_add(b))),
         WrappingIntOp::Sub => buf.extend(lhs.iter().zip(rhs).map(|(&a, &b)| a.w_sub(b))),
