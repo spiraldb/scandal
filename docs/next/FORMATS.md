@@ -2,6 +2,23 @@
 
 A format reader describes a file as a typed `Plan` tree and provides pure, synchronous callbacks for parsing metadata and decoding selected rows. Scandal owns I/O scheduling, read coalescing, predicate ordering, evidence pricing, concurrency, and memory budgets. A reader never opens files, spawns threads, reads clocks, or schedules reads.
 
+## Start here: how a file maps to a `Plan`
+
+A minimal reader needs only three pieces: a `Format` value, a `Cell` that parses the footer into row groups, and a `ColumnPlan::array` per column. Everything else — custom `Codec` cuts, page-index refinements, separate validity, first-class dictionaries, zone maps, membership filters, and cross-scan caching — layers onto the same tree without changing the host or scheduler.
+
+```mermaid
+flowchart TD
+    Root["Plan::unopened (footer Cell)"] --> Concat["Plan::concat / Plan::groups"]
+    Concat --> Group["Plan::group (Struct row group)"]
+    Group -.->|"optional"| Del["Plan::deletes (Bool mask)"]
+    Group --> C1["ColumnPlan::leaf (Codec + Cuts)"]
+    Group --> C2["ColumnPlan::nullable (values + validity)"]
+    Group --> C3["ColumnPlan::dict (codes + entries)"]
+    Group --> C4["ColumnPlan::list (offsets + elements)"]
+    Group --> C5["ColumnPlan::packed + with_refine (page index)"]
+    Group -.->|"attached on any node"| Ev["Evidence (Zones, Membership, Sorted, Index)"]
+```
+
 This guide walks through the smallest complete reader in the workspace, [`crates/scandal-next-tablet`](../../crates/scandal-next-tablet), then lists what is required versus optional, how to test a reader, how to register it in hosts and table formats, and how much code each existing reader took.
 
 ## Walkthrough: `scandal-next-tablet`
@@ -297,7 +314,7 @@ files whose bounds differ.
 
 ## Combine sources
 
-Concatenate same-schema plans from different sources into one scan (for example an Iceberg snapshot, in-memory resident columns, and host-served byte buffers):
+Concatenate same-schema `Arc<Plan>` values from different sources into one scan (for example an Iceberg snapshot, in-memory resident columns, and host-served byte buffers):
 
 ```rust
 let plan = Plan::concat(dtype, vec![snapshot, resident, host_bytes])?;
