@@ -24,11 +24,14 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 
 | Concept | Job and consumer | Where | Lines |
 | --- | --- | --- | ---: |
-| Query, Wanted, BoundQuery, Output | Bind exact filter, selection, All, First, Candidates, or TopN to projection, aggregate, or unnest. | `query.rs`, `scan/host.rs` | 230 |
-| Fields, Path, Input | Resolve shared column ordinals and enclosing validity; rebuild the partial structs expressions see. | `fields.rs` | 400 |
+| Query, Wanted, BoundQuery, Output | Bind a row selection and exact filter to a projection, aggregate or UNNEST. | `query.rs`, `scan/host.rs` | 560 |
+| Fields, Path, Input | Resolve struct paths once, assign column slots and rebuild partial structs with enclosing validity. | `fields.rs` | 410 |
+| FieldMask, FieldOrdinal | Trace expression demand through nested fields and list elements. Resolve direct fields against the schema that owns their statistics. | `fields/mask.rs`, `plan/fields.rs` | 530 |
 | Guarded expressions | Retry failed vector evaluation in demand order for Boolean and CASE branches. | `recipes.rs` | 74 |
-| Condition, Advice, Proofs | Conjuncts respect error guards. Each advice generation owns its integer lookup and proof state. | `condition.rs` | 630 |
-| Facts, Runs, Domain, Truth, Conclusion | Meet claims by path. One predicate walk tracks SQL outcomes and reports restrictions on surviving keys. | `condition/{domain,truth,prefix}.rs` | 920 |
+| Conditions, Advice, Proofs | Bind exact conjuncts and hints separately. Respect error guards and refresh the proof state when a hint tightens. | `condition.rs`, `condition/dynamic.rs` | 725 |
+| Intervals, MembershipClause | Combine compatible bounds and prepare literal sets for tests and membership evidence. | `condition/intervals.rs`, `condition/membership/` | 850 |
+| Facts, Runs, Domain, Truth, Conclusion | Meet claims by path. The same predicate walk reports possible SQL outcomes and restrictions on surviving keys. | `condition/{domain,truth,prefix}.rs` | 910 |
+| Dictionary | Evaluate an eligible condition once per entry table. Code pages share its mask and funded projection results. | `condition/domain.rs`, `decode/backing.rs`, `kernel/dict_projection.rs` | 900 |
 | Keys, Search, Layer | Restrict IN sets by inherited order and zones. Exact kernels check local order, time walking versus searching. | `condition/keys.rs`, `condition/keys/` | 740 |
 | ColumnFacts, Selection, ScanEstimate | Combine overlapping restrictions to estimate rows and distinct keys. Samples inform estimates only. | `condition/estimate.rs`, `kernel/cardinality/` | 860 |
 
@@ -40,8 +43,9 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Recipe, Store | Reuse completed pinned values across executions. Shards rank remake time saved per byte with frequency and aging. | `values.rs` | 185 |
 | Arrived, Shared | Scan, Gather, and Load resolve cells, detect cycles, and collect missing addresses. Scan and Gather share the decoder. | `decode/mod.rs` | 705 |
 | RowSet, RowRanks, Mask | Kernel sets use ranges, runs, bitmaps, Roaring, or indices. Rank maps physical selections onto compact arrays. A mask indexes the array it accompanies. | `execution/evaluation/planning.rs`, `K/row_set/` | 110 |
-| Wanted, Keep, Resolved | Map selected lists to element ranges and back, including overlapping lists. | `decode/lists.rs` | 375 |
-| Membership, Unnest | Stop on a witness or count repeated parent positions for expansion and LIMIT. | `execution/evaluation/{elements,unnest}.rs` | 525 |
+| Wanted, Keep, Resolved | Apply element evidence and predicates in element coordinates. Map the selected positions back to lists, including overlaps. | `decode/lists.rs` | 360 |
+| Membership, Unnest | Stop on a membership witness or bind the parent test that counts surviving occurrences for LIMIT. | `execution/evaluation/{elements,unnest}.rs` | 450 |
+| Expansion | Repeat parent fields and evaluate the post-filter and projection on the expanded rows. | `kernel/unnest/` | 805 |
 
 ## Core concurrency, memory, and pull-reads
 
@@ -76,7 +80,9 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Rank and output gates | Join prefix decisions, cut later reads, settle page users, recheck late advice, and separately order handoff. | `S/{decide,advice}.rs` | 560 |
 | Visit, Order, Cut, Best, Ranking | Visit promising ranges first. Local winners tighten advice. Final merge determines payload rows and ties. | `S/{order,winners}.rs`, `execution/{topn,rank}.rs` | 800 |
 | Spans, pieces, Seat | Split survivors at batch and page ends, price handoffs, assemble or reduce, retire after the last piece. | `S/reduce.rs` | 285 |
-| Partials, extrema | Answer measures from exact statistics or accumulate per seat. Attained bounds can eliminate later work. | `aggregate.rs`, `execution/evaluation/pages.rs` | 400 |
+| AggRequest, Reduction | Identify specialized reductions and check which partials can be combined or reordered. | `plan/aggregate.rs` | 255 |
+| Partials, extrema | Answer measures from exact statistics. Attained bounds can eliminate later work. | `aggregate.rs`, `execution/evaluation/pages.rs` | 860 |
+| AccumulatorSet, groups | Evaluate shared expressions and accumulate scalar and grouped partials per seat. | `kernel/agg.rs`, `kernel/group_by.rs` | 850 |
 | Traffic, Records, Event, Stats | Read bills, seat-local totals, and optional operator counters for the host and cost feedback. | `scan/profile.rs`, `S/records.rs` | 225 |
 
 ## Gather, bind-time loading, and host adapters
