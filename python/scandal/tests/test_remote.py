@@ -51,6 +51,10 @@ class Remote(unittest.TestCase):
             self.assertNotIn(secret, repr(frame) + frame.explain())
             assert_frame_equal(frame.collect(), pl.concat([self.frame] * 3))
         self.assertEqual(len(calls), 2)
+        with pl.Config(default_credential_provider=credentials):
+            options = dict(aws_endpoint=self.url, allow_http="true", AWS_PROFILE="test")
+            frame = scandal.scan_parquet("s3://bench/0.parquet", storage_options=options)
+            assert_frame_equal(frame.collect(), self.frame)
         (self.bucket / "with spaces").mkdir()
         self.frame.write_parquet(self.bucket / "with spaces" / "x.parquet")
         frame = scandal.scan_parquet("s3://bench/with spaces/*.parquet", **args)
@@ -63,6 +67,29 @@ class Remote(unittest.TestCase):
             scandal.scan_parquet("s3://bench/0.parquet", storage_options=self.options,
                                  credential_provider=failure)
         self.assertNotIn(secret, str(error.exception))
+
+    def test_hive_directory_with_spaces(self):
+        path = self.bucket / "outside=1" / "my dir" / "k=1"
+        path.mkdir(parents=True)
+        self.frame.write_parquet(path / "a.parquet")
+        frame = scandal.scan_parquet(
+            "s3://bench/outside=1/my dir/",
+            storage_options=dict(self.options, aws_skip_signature="true"),
+        )
+        assert_frame_equal(frame.collect(), pl.scan_parquet(path.parent).collect())
+
+    def test_url_validation_precedes_glob(self):
+        for path in ("0.parquet?secret", "*.parquet#secret"):
+            with self.assertRaisesRegex(RuntimeError, "queries or fragments") as error:
+                scandal.scan_parquet(self.url + "/bench/" + path)
+            self.assertNotIn("secret", str(error.exception))
+        self.assertFalse(self.requests)
+
+    def test_auto_tokens(self):
+        for key in ("token", "bearer_token", "BEARER_TOKEN"):
+            options = {"google_base_url": self.url, key: "test-only"}
+            frame = scandal.scan_parquet("gs://bench/0.parquet", storage_options=options)
+            assert_frame_equal(frame.collect(), self.frame)
 
     def test_snapshots(self):
         args = dict(storage_options=dict(self.options, aws_skip_signature="true"))

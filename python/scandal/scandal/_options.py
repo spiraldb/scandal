@@ -39,7 +39,10 @@ class _Paths(FileReaderBuilder, FileReader):
 def _partitions(paths, directory, schema, hive_schema):
     # A directory scan starts parsing below the directory supplied by the user.
     prefix = directory.rstrip("/") + "/" if directory else ""
-    sources = [p.removeprefix(prefix) for p in paths]
+    # Listing URLs escape path segments. The returned keys already share
+    # the requested directory, so skip the same number of segments.
+    depth = prefix.count("/")
+    sources = [p.split("/", depth)[-1] for p in paths]
     # A partition stored in the file inherits its physical type.
     names = {
         name for part in sources[0].split("/")[:-1]
@@ -61,8 +64,10 @@ def _partitions(paths, directory, schema, hive_schema):
     return pl.LazyFrame._from_pyldf(plan).collect(engine="streaming")
 
 
-def _align(paths, bind, schema, constants, missing, extra):
+def _align(paths, bind, physical, constants, missing, extra):
     """Check changing schemas lazily, including files reached after a prefix."""
+    schema = pl.Schema({**physical, **constants.schema})
+
     def source(columns, predicate, n_rows, batch_size):
         if predicate is not None and not predicate.meta.is_row_separable(schema=schema):
             empty = pl.DataFrame(schema=schema)
@@ -77,7 +82,7 @@ def _align(paths, bind, schema, constants, missing, extra):
                 return
             frame = bind([path])
             fields = frame.collect_schema()
-            if extra == "raise" and (other := fields.keys() - schema.keys()):
+            if extra == "raise" and (other := fields.keys() - physical.keys()):
                 raise pl.exceptions.SchemaError(f"extra columns outside the schema: {sorted(other)}")
             projected, fill = [], []
             for name in columns:
@@ -152,7 +157,6 @@ def scan_files(
     if frame is None:
         if schema is None:
             expected = bind(paths[:1]).collect_schema()
-        expected.update(constants.schema)
         frame = _align(paths, bind, expected, constants, missing_columns, extra_columns)
     if n_rows is not None:
         frame = frame.head(n_rows)

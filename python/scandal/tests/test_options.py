@@ -91,3 +91,5 @@ class FileOptions(unittest.TestCase):
         for scan in (pl.scan_parquet, scandal.scan_parquet):
             with self.assertRaises(pl.exceptions.SchemaError):
                 scan(self.paths).select("id").collect()
+            with self.assertRaises(pl.exceptions.SchemaError):
+                scan(self.paths, include_file_paths="more").collect()

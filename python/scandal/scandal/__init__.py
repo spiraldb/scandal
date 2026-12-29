@@ -140,6 +140,9 @@ def _auto_provider(paths, settings):
         if provider is not None and cloud[0].startswith("s3://"):
             settings.pop("aws_profile", None)
             settings.pop("profile", None)
+        if provider is not None and cloud[0].startswith("gs://"):
+            settings.pop("token", None)
+            settings.pop("bearer_token", None)
         return provider
     except Exception:
         raise ValueError("cloud credential initialization failed") from None
@@ -184,7 +187,7 @@ def _sources(source, storage_options, credential_provider, *, glob=True, table=F
         raise TypeError("expected a callable credential_provider, 'auto' or None")
     namespace = None
     if remote:
-        settings = {k: str(v).lower() if isinstance(v, bool) else str(v)
+        settings = {k.lower(): str(v).lower() if isinstance(v, bool) else str(v)
                     for k, v in (storage_options or {}).items()}
         if credential_provider == "auto":
             credential_provider = _auto_provider(paths, settings)

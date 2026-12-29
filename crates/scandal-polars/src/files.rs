@@ -218,13 +218,13 @@ impl Storage {
                 expanded.push(path);
                 continue;
             }
-            if path.split_once('?').is_some_and(|(_, q)| q.contains('=')) {
-                vortex_bail!("supply credentials through storage_options")
+            if path.contains(['?', '#']) {
+                vortex_bail!("storage URLs cannot contain queries or fragments")
             }
             let tail = path.split_once("://").unwrap().1;
             let key = tail.split_once('/').map_or("", |(_, key)| key);
             let first = glob
-                .then(|| key.find(['*', '?', '[']))
+                .then(|| key.find(['*', '[']))
                 .flatten()
                 .map(|i| path.len() - key.len() + i);
             let prefix = first.map_or(path.as_str(), |i| {
