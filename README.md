@@ -132,7 +132,7 @@ Elapsed wall-time speedup over each engine’s existing reader (geometric mean p
 
 | Engine | TPC-H SF10 (local) | TPC-H SF10 (simulated object store) | ClickBench | TPC-DS SF10 |
 | --- | ---: | ---: | ---: | ---: |
-| Polars Parquet | pending | pending | not measured | not measured |
+| Polars Parquet | 0.78× | 0.99× | not measured | not measured |
 
 #### Iceberg (DataFusion vs Apache Iceberg Rust)
 
@@ -146,10 +146,10 @@ Elapsed wall-time speedup over each engine’s existing reader (geometric mean p
 
 | Table | Local | Simulated object store |
 | --- | ---: | ---: |
-| DataFusion Delta | pending | pending |
+| TPC-H SF10 | 2.80× | 4.54× |
 <!-- END:BENCHMARKS -->
 
-Slow cases include TPC-DS Q72, Q17, Q25 and Q29 on DuckDB Parquet, from join orders DuckDB picks with ScanDAL’s estimates, and Polars’ streaming engine locally, where ScanDAL is slower on average. Full per-query wall and CPU times, methodology notes, and slower queries are in [`docs/benchmarks.html`](docs/benchmarks.html).
+Slow cases include TPC-DS Q72, Q17, Q25 and Q29 on DuckDB Parquet, from join orders DuckDB picks with ScanDAL’s estimates, Q72 and Q88 on DuckDB Vortex, and Polars’ streaming engine locally, where ScanDAL is slower on average. Full per-query wall and CPU times, methodology notes, and slower queries are in [`docs/benchmarks.html`](docs/benchmarks.html).
 
 ### Code size
 
