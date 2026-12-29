@@ -101,6 +101,10 @@ class Pushdown(unittest.TestCase):
             scandal.scan_parquet(self.path).filter(col("id") < 5).select("k"), on="k", how="semi", maintain_order="left"
         ))
 
+    def test_align_with_native(self):
+        scans = pl.align_frames(self.ours.as_polars(), self.native, on="id")
+        assert_frame_equal(*pl.collect_all(scans))
+
     def test_semi_through_inner(self):
         path = self.path.with_name("other.parquet")
         pl.DataFrame({"x": [0, 1, 1, None], "value": [2, 0, 1, None]}).write_parquet(path)

@@ -206,6 +206,22 @@ the first data column still reads its values.
 | `LazyFrame.set_sorted` | Public assertion on both engines. ScanDAL reports a compatible leading order declared for the whole input, with known null placement or proof of no nulls. The IO plugin has no cardinality, statistics or per-column order callback. |
 | `LazyFrame.collect(engine=...)` | Public engine selection, unstable engine API. A caller can also set `pl.Config(engine_affinity=...)`. The private `post_opt_callback` receives an optimized `NodeTraverser`. Its `set_udf` returns a DataFrame and uses the in-memory executor even when streaming is requested. |
 
+#### Join planning
+
+The package returns a LazyFrame subclass. When two direct scans with disjoint
+schemas join on same-type named columns, a following semi-join on a payload
+column can filter its owning input first. Both joins must be unordered and
+many-to-many. Construction sees validation and order options that the visitor
+omits. The rule leaves both joins lazy and preserves the original input sides.
+Polars can still share a common scan between the build and the probe.
+
+Polars streaming can publish a range, bitset or Bloom filter from the completed
+build to native Parquet readers. The Python source receives only static
+predicates. A file reader's row-count method supplies no equivalent planning
+hint. To avoid decoding unmatched payloads the plugin needs a probe-side
+callback carrying the build filter, key mapping, comparison semantics and
+readiness notification, plus a way to report scan cardinality to the planner.
+
 #### Synchronous collection
 
 `scandal.collect(lf, engine="streaming")` and `scandal.StreamingEngine()` inspect

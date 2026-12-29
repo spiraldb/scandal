@@ -19,6 +19,10 @@ class ScanFrame(pl.LazyFrame):
         result._source_schema = schema
         return result
 
+    def as_polars(self):
+        """Share the lazy plan with APIs that require the exact Polars class."""
+        return pl.LazyFrame._from_pyldf(self._ldf)
+
     def join(self, other, on=None, how="inner", **options):
         result = super().join(other, on, how, **options)
         left = options.get("left_on", on)
