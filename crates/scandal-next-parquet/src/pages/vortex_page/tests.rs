@@ -206,7 +206,7 @@ fn plain_like_keeps_matches_inside_values() -> VortexResult<()> {
     let array = ParquetPage::try_new(data, DType::Utf8(Nullability::Nullable), selected.len())?;
     for needle in ["abc", "é", "\0\0\0", "b\x01", "xyz", "c"] {
         let pattern =
-            ConstantArray::new(format!("%{needle}%").as_str().into(), selected.len()).into_array();
+            ConstantArray::new(format!("%{needle}%").as_str(), selected.len()).into_array();
         for negated in [false, true] {
             let result = ParquetPage::like(
                 array.as_opt::<ParquetPage>().unwrap(),
