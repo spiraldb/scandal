@@ -6299,6 +6299,7 @@ dependencies = [
  "blake3",
  "bolero",
  "bytes",
+ "crc32fast",
  "fsst-rs",
  "futures",
  "hashbrown 0.17.2",

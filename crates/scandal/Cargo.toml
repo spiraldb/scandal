@@ -21,6 +21,7 @@ alp = { workspace = true }
 arc-swap = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
+crc32fast = "1"
 fsst-rs = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
