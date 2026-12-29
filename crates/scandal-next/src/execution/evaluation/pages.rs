@@ -406,12 +406,20 @@ impl Program {
                     // struct's flags can live in the requested leaf stream.
                     let flags = |valid: &Arc<ColumnPlan>, remaining: usize| {
                         let prefix = &field.path[..field.path.len() - remaining];
+                        // A projected leaf can use its own stream. Sharing a
+                        // sibling's flags would couple unrelated page grids.
+                        if !field.dtype.is_struct() {
+                            return valid.flags_for(std::iter::once(&field.path[prefix.len()..]));
+                        }
                         let descendants = |predicate| {
                             fields[..data]
                                 .iter()
                                 .enumerate()
                                 .filter_map(move |(j, other)| {
-                                    if other.dtype.is_struct() || tested(j) != predicate {
+                                    if other.dtype.is_struct()
+                                        || tested(j) != predicate
+                                        || !other.path.starts_with(&field.path)
+                                    {
                                         return None;
                                     }
                                     other.path.strip_prefix(prefix)
