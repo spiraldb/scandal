@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::file::span;
-use crate::{constant, full_zip, mini_block};
+use crate::{blob, constant, full_zip, mini_block};
 
 /// What holds for all pages of a column.
 #[derive(Clone)]
@@ -62,8 +62,8 @@ impl Pages {
                 layout: Some(Layout::ConstantLayout(layout)),
             } => constant::plan(self, page, layout),
             PageLayout {
-                layout: Some(Layout::BlobLayout(_)),
-            } => vortex_bail!("Lance blobs are not supported"),
+                layout: Some(Layout::BlobLayout(layout)),
+            } => blob::plan(self, page, layout),
             PageLayout { layout: None } => vortex_bail!("a Lance page without a layout"),
         }
     }

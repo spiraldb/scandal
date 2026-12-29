@@ -14,6 +14,7 @@
 //! they are futures over its own I/O. What is used of Lance is its metadata parser and the
 //! decompressors of single buffers, which are pure functions.
 
+mod blob;
 mod constant;
 mod file;
 mod full_zip;

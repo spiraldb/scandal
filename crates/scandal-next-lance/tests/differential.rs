@@ -21,8 +21,12 @@ mod support;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
+use lance_encoding::decoder::{DecoderPlugins, EncodedBatchLayout, FilterExpression, decode_batch};
+use lance_encoding::encoder::EncodedBatch;
+use lance_file::reader::EncodedBatchReaderExt;
 use lance_file::version::ConcreteFileVersion;
 use scandal_next::plan::{Input, Inputs, Need, Shape};
 use scandal_next_lance::open;
@@ -151,6 +155,78 @@ fn matches_what_was_written() {
     println!(
         "{count} files: {selected} selective queries, {skipped} that opened no data, {away} that read after the footer; {seen:#?}"
     );
+}
+
+#[test]
+fn blob_layout_matches_lance() {
+    let session = session();
+    let payload = vec![42_u8; 100_000];
+    let values = LargeBinaryArray::from(vec![
+        Some(payload.as_slice()),
+        None,
+        Some(&[]),
+        Some(b"last"),
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        ("image", Arc::new(values) as ArrayRef),
+        ("id", Arc::new(Int64Array::from(vec![0, 1, 2, 3]))),
+    ])
+    .unwrap();
+    for (version, rows) in [
+        (ConcreteFileVersion::V2_1, 4),
+        (ConcreteFileVersion::V2_2, 1),
+    ] {
+        let file = write(
+            &batch,
+            &Options {
+                version,
+                rows,
+                page: 1 << 20,
+                settings: vec![
+                    [(String::from("lance-encoding:blob"), String::from("true"))].into(),
+                ],
+            },
+        );
+        let mut seen = BTreeMap::new();
+        layouts(&file, &mut seen);
+        assert!(seen.contains_key("blob"), "{seen:?}");
+        common::audit(open, &file, &batch, &session, 0);
+        let encoded = EncodedBatch::try_from_self_described_lance(file.clone()).unwrap();
+        let native = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(decode_batch(
+                &encoded,
+                &FilterExpression::no_filter(),
+                Arc::new(DecoderPlugins {}),
+                true,
+                EncodedBatchLayout::Structural,
+                None,
+            ))
+            .unwrap();
+        let native = native
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow58::array::LargeBinaryArray>()
+            .unwrap();
+        let filter = gt(col("id"), lit(0_i64));
+        for predicate in [None, Some(&filter)] {
+            let (got, stats) = scan(&mut Rng(0), open, &file, predicate, &[0], &session).unwrap();
+            assert_eq!(stats.bytes_overlapping, 0);
+            if predicate.is_some() {
+                assert!(stats.bytes_read < payload.len() as u64);
+            }
+            let rows = got
+                .into_iter()
+                .map(|a| common::arrow(a, &session))
+                .collect::<Vec<_>>();
+            let bytes = rows
+                .iter()
+                .flat_map(|a| a.as_struct().column(0).as_binary_view().iter());
+            assert!(bytes.eq(native.iter().skip(usize::from(predicate.is_some()))));
+        }
+    }
 }
 
 #[test]
