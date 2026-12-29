@@ -463,11 +463,26 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
         _ => Some(is_null(x())),
     };
     let count_only = aggregate && !grouped && seed.is_multiple_of(4);
+    let guarded = aggregate && !grouped && seed % 2 == 1;
     let else_zero = seed.is_multiple_of(2);
     let test_key = seed.is_multiple_of(3);
     let emit = if aggregate {
         let requests = if count_only {
             vec![AggRequest::row_count()]
+        } else if guarded {
+            let count = case_when(pos(), col("d"), lit(None::<i64>));
+            let sum = case_when(
+                if test_key { small() } else { pos() },
+                x(),
+                lit(None::<i64>),
+            );
+            vec![
+                AggRequest::expr(count.bind(schema).unwrap(), Count.bind(Default::default())),
+                AggRequest::expr(
+                    sum.bind(schema).unwrap(),
+                    scandal::plan::NullableSum.bind(Default::default()),
+                ),
+            ]
         } else {
             let conditional = |other| {
                 let (test, value) = if test_key {
@@ -586,6 +601,10 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
             if grouped { r.d } else { None },
             if count_only {
                 (1, 0, None, None, 0, None)
+            } else if guarded {
+                let count = i64::from(positive && r.d.is_some());
+                let amount = r.x.filter(|_| if test_key { small } else { positive });
+                (0, 0, None, None, count, amount)
             } else {
                 let (test, value) = if test_key {
                     (small, r.x)
@@ -636,6 +655,8 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
                     key,
                     if count_only {
                         (field(n).unwrap(), 0, None, None, 0, None)
+                    } else if guarded {
+                        (0, 0, None, None, field(0).unwrap(), field(1))
                     } else {
                         (
                             field(n).unwrap(),

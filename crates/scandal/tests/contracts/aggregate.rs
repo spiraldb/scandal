@@ -125,6 +125,56 @@ fn partial_filter_or_deletes_invalidate_whole_answers() {
 }
 
 #[test]
+fn scalar_measure_union_skips_payload_and_preserves_empty_state() {
+    let a = data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(claim(1)))));
+    let p = group(vec![Arc::new(a), Arc::new(data(5000, 10))]);
+    let count = |n| {
+        AggRequest::expr(
+            case_when(lt("a", n), lit(1i64), lit(None::<i64>))
+                .bind(p.dtype())
+                .unwrap(),
+            Count.bind(Default::default()),
+        )
+    };
+    for n in [0, 1] {
+        let sum = AggRequest::expr(
+            case_when(lt("a", n), col("b"), lit(None::<i64>))
+                .bind(p.dtype())
+                .unwrap(),
+            scandal::plan::NullableSum.bind(Default::default()),
+        );
+        let emit = Emit::scalar_aggregate(vec![count(0), sum]);
+        let (rows, reads) = run(p.clone(), emit, None, Wanted::All);
+        assert!(reads.is_empty(), "{reads:?}");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], 0u64.into());
+        assert!(rows[0][1].is_null());
+    }
+    let emit = Emit::scalar_aggregate(vec![count(5)]);
+    let (rows, reads) = run(p.clone(), emit, None, Wanted::All);
+    assert_eq!(rows, [vec![Scalar::from(4u64)]]);
+    assert!(reads.is_empty());
+}
+
+#[test]
+fn measure_conditions_follow_where_and_input_limits() {
+    let p = group(vec![ints([0, 2, 3])]);
+    let count = |test| {
+        let arg = case_when(test, lit(1i64), lit(None::<i64>))
+            .bind(p.dtype())
+            .unwrap();
+        Emit::scalar_aggregate(vec![AggRequest::expr(arg, Count.bind(Default::default()))])
+    };
+    let positive = gt(col("a"), lit(0i64));
+    let ratio = binary(NumericOperator::Div, lit(6i64), col("a"));
+    let emit = count(gt(ratio, lit(2i64)));
+    let (rows, _) = run(p.clone(), emit, Some(positive.clone()), Wanted::All);
+    assert_eq!(rows, [vec![Scalar::from(1u64)]]);
+    let (rows, _) = run(p.clone(), count(positive), None, Wanted::First(1));
+    assert_eq!(rows, [vec![Scalar::from(0u64)]]);
+}
+
+#[test]
 fn measure_conditions_do_not_request_zone_tables() {
     let zones = Cell::read(
         Span {

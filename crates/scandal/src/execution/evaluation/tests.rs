@@ -1100,27 +1100,33 @@ fn generated_cases() {
         let reduce = seed.is_multiple_of(7) && matches!(case.emit, Emit::Project(_));
         if reduce {
             let bound = pick(case.n + 1) as i64;
-            let test = lt(col("x"), lit(bound));
+            let other = if seed.is_multiple_of(3) {
+                pick(case.n + 1) as i64
+            } else {
+                bound
+            };
+            let zero = seed.is_multiple_of(2).then_some(0i64);
             let value = vortex_expr::get_item("a", col("s"));
-            let measure = |other| {
-                case_when(test.clone(), value.clone(), lit(other))
+            let measure = |limit, default| {
+                case_when(lt(col("x"), lit(limit)), value.clone(), lit(default))
                     .bind(case.plan.dtype())
                     .unwrap()
             };
             let sum = IntegerSum.bind(SumWidth::Wrapping);
             case.emit = Emit::scalar_aggregate(vec![
-                AggRequest::expr(measure(None::<i64>), Count.bind(Default::default())),
-                AggRequest::expr(measure(None), sum.clone()),
-                AggRequest::expr(measure(Some(0)), sum),
+                AggRequest::expr(measure(bound, None), Count.bind(Default::default())),
+                AggRequest::expr(measure(bound, None), sum.clone()),
+                AggRequest::expr(measure(other, zero), sum),
             ]);
             for (_, row) in &mut case.rows {
                 let matched = row[1].is_some_and(|x| x < bound);
                 let value = row[2].filter(|_| matched);
-                *row = vec![
-                    Some(i64::from(value.is_some())),
-                    value,
-                    value.or((!matched).then_some(0)),
-                ];
+                let last = if row[1].is_some_and(|x| x < other) {
+                    row[2]
+                } else {
+                    zero
+                };
+                *row = vec![Some(i64::from(value.is_some())), value, last];
             }
         }
         let query = Query {
