@@ -161,8 +161,13 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/scan.rs
 - **Current limits:**
   - `scandal_delta`, `scandal_lance` and `scandal_iceberg` take a single location. File listing options including `filename`, `hive_partitioning`, `allow_empty` and `union_by_name` apply only to file readers.
   - `scandal_take_*` shares one Gather and dispatches remote reads through DuckDB’s async pool. The table-in-out callback has no resumable interrupt state, so a worker waits for its requested batch.
+  - An inner equality join between an explicit position column and a UBIGINT input column uses the position reader. Other join conditions stay in DuckDB. A position identifies a row within a pinned snapshot.
   - DuckDB 2.0 converts legacy Bloom and prefix range filters to expression filters before execution. Only integer keys expose a range bitmap to ScanDAL. String, date and decimal keys use DuckDB’s vector lookup.
+  - A whole projection needs matching result types and scalar semantics for every expression. Checked integer arithmetic, narrowing casts and unsupported functions stay in DuckDB. A runtime hint on grouped output may remove groups by their keys. It cannot filter individual contributions to a measure.
   - Top-N requires stable, infallible keys. A partial order retains all boundary ties for DuckDB. A limit with advisory filters stays in DuckDB because only the host can count final matches.
+  - DuckDB receives single-value partitions for file names and Hive keys. Its `get_partition_stats` and `set_partitions_to_scan` callbacks work with an indexed partition list. Lazy listings have no complete resident list of per-file counts and bounds. DuckDB has no callback to request a missing partition statistic during optimization. ScanDAL prunes files at execution.
+  - `statistics_extended` exposes typed resident bounds, including struct children. Floating bounds need evidence excluding NaNs. Wide decimals and unsigned 64-bit integers use their DuckDB types. Vortex has no primitive 128-bit integer for a DuckDB HUGEINT key.
+  - `get_partition_data` supplies insertion order. DuckDB has no table function callback advertising a general sorted output. `set_scan_order` takes a row group traversal request.
   - SQL and separately loaded extensions cannot register Rust `FileFormat` or `TableFormat` implementations at runtime.
   - DuckDB picks a worse join order for TPC-DS Q17, Q25, Q29 and Q72 on Parquet when given more accurate estimates.
 
