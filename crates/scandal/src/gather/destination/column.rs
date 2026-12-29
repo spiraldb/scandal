@@ -116,13 +116,16 @@ impl<'a> Column<'a> {
         Some(Ok(out.freeze()))
     }
 
-    /// Write either the native storage or a typed Arrow buffer, never a
-    /// temporary value array for the dictionary prefix of a mixed column.
-    pub fn native(&self, dtype: &DType) -> Option<VortexResult<ArrayRef>> {
+    /// Use the input's validated type, including extension storage and view encoding.
+    pub fn native(&self) -> Option<VortexResult<ArrayRef>> {
+        self.storage(self.0.dtype())
+    }
+
+    fn storage(&self, dtype: &DType) -> Option<VortexResult<ArrayRef>> {
         let validity = Validity::from(dtype.nullability());
         match dtype {
             DType::Extension(t) => Some(
-                self.native(t.storage_dtype())?
+                self.storage(t.storage_dtype())?
                     .and_then(|a| Ok(ExtensionArray::try_new(t.clone(), a)?.into_array())),
             ),
             DType::Primitive(p, _) => match_each_native_ptype!(*p, |T| {
@@ -152,11 +155,7 @@ impl<'a> Column<'a> {
                 let [Some(values)] = self.0.slots() else {
                     return None;
                 };
-                let ext = values.as_opt::<Extension>();
-                let views = ext
-                    .as_ref()
-                    .map_or(values, |e| e.storage_array())
-                    .as_opt::<VarBinView>()?;
+                let views = values.as_opt::<VarBinView>()?;
                 let mut out = self.1.with_capacity(self.0.len());
                 let entries = views.views();
                 Some(

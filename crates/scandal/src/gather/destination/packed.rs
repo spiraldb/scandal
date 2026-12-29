@@ -5,7 +5,6 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use smallvec::smallvec;
-
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{Decimal, DictArray, Extension, Primitive, PrimitiveArray, VarBinView};
 use vortex_array::buffer::BufferHandle;
@@ -18,8 +17,7 @@ use vortex_array::{
     Array, ArrayEq, ArrayHash, ArrayId, ArrayParts, ArrayRef, ArrayView, EqMode, ExecutionCtx,
     ExecutionResult, IntoArray,
 };
-
-use vortex_buffer::BufferMut;
+use vortex_buffer::{BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
@@ -29,6 +27,14 @@ pub struct PackedData {
     pages: Arc<[EncodedPage]>,
 }
 impl PackedData {
+    pub(crate) fn buffers(&self) -> impl Iterator<Item = &ByteBuffer> {
+        self.pages.iter().map(|p| &p.bytes).chain(
+            self.pages
+                .iter()
+                .filter_map(|p| Some(p.selection.values()?.bit_buffer().inner())),
+        )
+    }
+
     pub fn append<T: Copy + 'static>(
         &self,
         out: &mut BufferMut<T>,
@@ -168,24 +174,11 @@ impl ArrayVTable for Packed {
         Ok(())
     }
     fn nbuffers(array: ArrayView<'_, Self>) -> usize {
-        let pages = &array.data().pages;
-        pages.len()
-            + pages
-                .iter()
-                .filter(|p| p.selection.values().is_some())
-                .count()
+        array.data().buffers().count()
     }
     fn buffer(array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
-        let pages = &array.data().pages;
-        if let Some(p) = pages.get(idx) {
-            return BufferHandle::new_host(p.bytes.clone());
-        }
-        let mask = pages
-            .iter()
-            .filter_map(|p| p.selection.values())
-            .nth(idx - pages.len())
-            .expect("selection buffer");
-        BufferHandle::new_host(mask.bit_buffer().inner().clone())
+        let bytes = array.data().buffers().nth(idx).expect("packed buffer");
+        BufferHandle::new_host(bytes.clone())
     }
     fn buffer_name(_: ArrayView<'_, Self>, _: usize) -> Option<String> {
         Some("indices".into())
@@ -232,7 +225,7 @@ impl ArrayVTable for Packed {
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         if !array.slots().is_empty() {
             let result = super::Column(array.as_array(), ctx.allocator())
-                .native(array.dtype())
+                .native()
                 .ok_or_else(|| vortex_err!("unsupported dictionary entries"))??;
             return Ok(ExecutionResult::done(result));
         }

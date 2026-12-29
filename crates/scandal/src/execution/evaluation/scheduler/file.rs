@@ -1028,7 +1028,7 @@ impl File {
                             continue;
                         };
                         *held = buffers;
-                        Event::bytes_decoded.add(array.nbytes());
+                        Event::bytes_decoded.add(crate::decode::backing::sizes(array).0);
                         Event::decode_ns.add(elapsed);
                         made as u64
                     };

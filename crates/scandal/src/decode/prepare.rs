@@ -107,16 +107,6 @@ pub(crate) fn selected(
 /// detached representation, so a compact dictionary in one column never
 /// prevents another column from releasing a large page.
 pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    fn held(a: &ArrayRef) -> usize {
-        a.depth_first_traversal()
-            .map(|part| {
-                part.buffers()
-                    .into_iter()
-                    .map(|b| b.backing_capacity())
-                    .sum::<usize>()
-            })
-            .sum()
-    }
     let mut slots = array.slots().to_vec();
     for field in slots.iter_mut().flatten() {
         // The output already has at least one code per domain entry.
@@ -131,7 +121,7 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
             *field = DictArray::try_new(codes, values)?.into_array();
             continue;
         }
-        let bytes = held(field);
+        let (visible, bytes) = backing::sizes(field);
         if bytes == 0 {
             continue;
         }
@@ -155,17 +145,17 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         // A compressed view can pin a coalesced read much larger than its
         // own buffers. Detach the slices in place when that is cheaper than
         // expanding the values. Count the resulting allocations either way.
-        let encoded = logical.is_some_and(|n| field.nbytes() < n as u64);
+        let encoded = logical.is_some_and(|n| visible < n as u64);
         let packed = if !encoded
             && field.is::<Chunked>()
             && matches!(field.dtype(), DType::Primitive(..) | DType::Decimal(..))
-            && let Some(out) = Column(field, ctx.allocator()).native(field.dtype())
+            && let Some(out) = Column(field, ctx.allocator()).native()
         {
             out?
         } else {
             detach(field.clone(), ctx, encoded)?
         };
-        if held(&packed) < bytes {
+        if backing::sizes(&packed).1 < bytes {
             *field = packed;
         }
     }
