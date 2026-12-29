@@ -137,12 +137,14 @@ pub(crate) struct History {
 impl History {
     pub fn sample(&mut self, rows: u64, cut: u64, full: u64, units: u64, ns: u64) {
         self.opportunities += 1;
-        self.record(
-            cut as f64 / rows.max(1) as f64,
-            ns,
-            units,
-            self.opportunities,
-        );
+        let hit = cut as f64 / rows.max(1) as f64;
+        self.record(hit, ns, units, self.opportunities);
+        // A residual can pay for gathering values and scattering hits.
+        // Only full strips measure the unmasked throughput.
+        if rows == full && units > 0 && ns > 0 {
+            let rate = ns as f64 / units as f64;
+            self.rate = Some(self.rate.unwrap_or(rate).min(rate));
+        }
         self.rows += rows;
         self.rejected += cut;
         if rows == cut {
@@ -158,8 +160,6 @@ impl History {
         if units > 0 {
             self.elapsed += ns as f64;
             self.units += units as f64;
-            let rate = ns as f64 / units as f64;
-            self.rate = Some(self.rate.unwrap_or(rate).min(rate));
         }
     }
 

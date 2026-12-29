@@ -313,6 +313,8 @@ impl File {
             step.wait = price.latency(work);
             work
         };
+        let span = &self.strips[i].0;
+        let full = state.0.len() == span.end - span.start;
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
             let rate = book[&Work(Goal::Test(id))].get(test.revision());
@@ -326,8 +328,10 @@ impl File {
             } else {
                 rate.rejection()
             };
+            let unmasked = rate.filter().0.unwrap_or_default();
+            let per_row = if full { unmasked } else { rate.recipe() };
             let mut step = Test {
-                cpu: rate.recipe() / workers * state.0.len() as f64,
+                cpu: per_row / workers * state.0.len() as f64,
                 cut,
                 reject,
                 guarded: test.must_follow().contains(&first),

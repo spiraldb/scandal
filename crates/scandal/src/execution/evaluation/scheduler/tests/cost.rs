@@ -267,3 +267,48 @@ fn review_advice_can_spare_a_required_test() {
         1
     );
 }
+
+#[test]
+fn a_residual_does_not_price_a_full_strip() {
+    let plan = table(vec![ints(0..100, &[100], 0), ints(0..100, &[100], 1)]);
+    let filter = and(lt(col("a"), lit(50i64)), lt(col("b"), lit(50i64)));
+    let query = Query {
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        emit: crate::fields::Path::project(plan.dtype(), vec![]).unwrap(),
+        rows: None,
+        ordered: false,
+        wanted: Wanted::All,
+    };
+    let session = crate::session::new_scan_session();
+    let scan = Program::new(plan, query, session.clone())
+        .unwrap()
+        .drive(Config::new(session), false)
+        .unwrap();
+    let mut driver = scan.driver().unwrap();
+    while !matches!(scan.step(&mut driver, &|| 0).unwrap(), Progress::Idle) {}
+    let root = scan.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    let file = d.active[0].load_full().unwrap();
+    let [a, b] = [ConditionId(0), ConditionId(1)];
+    let rate = |id| &d.program.rates[&Work(Goal::Test(id))];
+    // Equal trial counts keep page rejection prices equal even when a
+    // clock tick spans a whole test.
+    rate(a).sample(0, 100, 50, 100, 100, 0);
+    rate(b).sample(0, 100, 50, 100, 100, 100);
+    // Both halve the input. On full strips b costs half as much as a.
+    rate(a).sample(0, 100, 50, 100, 100, 200);
+    rate(b).sample(0, 100, 50, 100, 100, 100);
+    for _ in 0..10 {
+        rate(a).sample(0, 50, 25, 100, 50, 25);
+        rate(b).sample(0, 50, 25, 100, 50, 500);
+    }
+    let mut state = (
+        RowSet::from_range(0..100),
+        vec![a, b],
+        vec![Seen::default(); 2],
+        None,
+    );
+    assert_eq!(file.pick(d, 0, &mut state, None).unwrap().0, 1);
+    state.0 = RowSet::from_range(0..50);
+    assert_eq!(file.pick(d, 0, &mut state, None).unwrap().0, 0);
+}
