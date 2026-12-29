@@ -820,12 +820,8 @@ impl Scheduler {
                     seat,
                     now,
                 )?;
-                let companions = std::mem::take(&mut fields.companions);
-                if !fields.wants.is_empty() {
+                if !fields.wants.is_empty() || !fields.companions.is_empty() {
                     self.offer(file.offer(self, fields, after))
-                }
-                if !companions.is_empty() {
-                    self.ride(companions)
                 }
             }
             // The reads include file descriptions, so their work

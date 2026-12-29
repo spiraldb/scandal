@@ -363,7 +363,7 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let page = if input.finer.is_none() && order.contains(&k) {
+                let page = if order.contains(&k) {
                     price.inputs(&input.args, now)
                 } else {
                     Trip::default()
@@ -462,7 +462,13 @@ impl File {
                 return Some((head, ticket));
             }
         }
-        let trip = chosen.map_or_else(|| streams[head], |a| a.trip);
+        let mut trip = chosen.map_or_else(|| streams[head], |a| a.trip);
+        // Other groups can occupy readers, but cannot start a dependent
+        // read in this group. Charge the wait left after a worker refill.
+        let measured = !d.speculative && d.io.link.drain() > 0;
+        if measured {
+            trip.wait = (trip.delay - d.cover().1 as f64 / workers).max(0.);
+        }
         if let Some(out) = &mut fields
             && trip.wait > 0.
             && chosen.is_none_or(|a| !a.rate.2)
@@ -532,7 +538,9 @@ impl File {
                 // All companions share the same exposed wait.
                 let mut left = trip.wait;
                 // Reserve a payload share for peers still opening.
-                let peers = if d.io.landed.load(Relaxed) == 0 {
+                let peers = if measured {
+                    1
+                } else if d.io.landed.load(Relaxed) == 0 {
                     d.groups.len() - self.g
                 } else {
                     1 + d
@@ -558,6 +566,9 @@ impl File {
                     let dict = chosen.filter(|a| a.map.is_none() && a.key.1 == col);
                     if let Some(a) = dict {
                         page.exclude(a.trip);
+                    }
+                    if measured {
+                        page.wait = page.delay;
                     }
                     if page.slots <= room
                         && (k != streams.len() || page.work <= payload)

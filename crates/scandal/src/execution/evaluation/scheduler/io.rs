@@ -35,47 +35,6 @@ impl Scheduler {
         )
     }
 
-    // Only passive subscriptions here. Count all makers from this and
-    // concurrent turns under the same queue lock that admits the slots.
-    pub(super) fn ride(&self, companions: Vec<(u64, Args)>) {
-        self.add(true, |queued| {
-            let mut makers = vec![];
-            // Concurrent turns can have priced against the same slack.
-            let mut left = self
-                .io
-                .link
-                .estimate()
-                .round_trip_bytes()
-                .saturating_sub(self.outstanding());
-            for (from, args) in &companions {
-                if *from >= self.until.load(Acquire) {
-                    continue;
-                }
-                for (addr, slot) in args {
-                    if spare(self.reads, self.io.link.flying(), queued, makers.len()) == 0 {
-                        break;
-                    }
-                    let bytes = u64::from(addr.span.len);
-                    if bytes > left {
-                        continue;
-                    }
-                    let before = makers.len();
-                    slot.require(
-                        Resume::hint(*from),
-                        &mut makers,
-                        &(addr.clone(), Arc::downgrade(slot)),
-                        drop,
-                    );
-                    if makers.len() > before {
-                        left -= bytes;
-                    }
-                }
-            }
-            makers.into_iter()
-        });
-        self.changed();
-    }
-
     pub(super) fn offer(&self, args: Args) {
         // Joining an existing maker can make its read urgent. Recheck
         // once after the whole turn. New wants already do this in add.
