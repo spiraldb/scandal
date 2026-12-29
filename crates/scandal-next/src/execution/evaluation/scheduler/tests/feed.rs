@@ -908,11 +908,9 @@ fn only_projection_expands_runs_for_host_batches() {
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
     let ends = PrimitiveArray::from_iter([2048u32, 4100]).into_array();
     let entries = PrimitiveArray::from_iter([1i64, 2]).into_array();
-    let runs = RunEnd::try_new(ends, entries, &mut ctx)
+    let runs = RunEnd::try_new_offset_length(ends, entries, 3, 4096, &mut ctx)
         .unwrap()
-        .into_array()
-        .slice(3..4099)
-        .unwrap();
+        .into_array();
     for aggregate in [false, true] {
         PREPARED.set(0);
         let plan = table(vec![ColumnPlan::resident(runs.clone())]);
