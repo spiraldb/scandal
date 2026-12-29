@@ -1203,7 +1203,7 @@ fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexRes
         or(op(CompareOperator::Lt, 3), op(CompareOperator::Gt, 5)),
     )
     .bind(&root)?;
-    for (entries, probes) in [(16, 16), (4096, 0)] {
+    for (entries, probes) in [(16, 16), (1024, 0), (4096, 0)] {
         for zones in [1, 64, 4096] {
             for pieces in [1, 16] {
                 let conditions = Conditions::compile(&root, Some(&filter), &[])?;
