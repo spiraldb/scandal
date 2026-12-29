@@ -209,7 +209,7 @@ fn plain_like_keeps_matches_inside_values() -> VortexResult<()> {
     let selected = &rows[1..rows.len() - 1];
     let array = ParquetPage::try_new(data, DType::Utf8(Nullability::NonNullable), selected.len())?
         .cast(DType::Utf8(Nullability::Nullable))?
-        .optimize_ctx(&mut ctx)?;
+        .optimize_ctx(&ctx)?;
     assert!(array.dtype().is_nullable());
     for needle in ["abc", "é", "\0\0\0", "b\x01", "xyz", "c"] {
         let pattern =
