@@ -204,7 +204,7 @@ enum Want {
 struct Fields {
     at: u64,
     wants: Vec<Want>,
-    companions: Vec<(u64, Args)>,
+    companions: Vec<(u64, io::Arg)>,
 }
 
 fn halfway(mean: u64, ns: u64) -> u64 {
@@ -247,6 +247,7 @@ pub(crate) struct Scheduler {
     io: Reads<Resume<Op>>,
     reads: usize,
     spent: [AtomicU64; 2],
+    extent: AtomicU64,
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
     host: AtomicU64,
@@ -400,6 +401,7 @@ impl Program {
             ),
             notify,
             reads: config.reads.max(1),
+            extent: AtomicU64::default(),
             grown,
             spent: Default::default(),
             output: Default::default(),
@@ -560,6 +562,11 @@ impl Scheduler {
         (unit, read)
     }
 
+    fn streaming(&self) -> bool {
+        !self.speculative
+            || (!self.prefix && self.program.order.is_empty() && self.proof_version() != 0)
+    }
+
     fn first_trip(&self, flying: usize) -> bool {
         // Before the first landing there is no CPU sample per read.
         // An idle worker can still fill the exposed trip with independent
@@ -568,7 +575,7 @@ impl Scheduler {
             && !self.speculative
             && self.io.landed.load(Relaxed) == 0
             && self.scan.stock() < self.workers
-            && self.outstanding() < self.io.link.estimate().round_trip_bytes()
+            && self.io.outstanding() < self.io.link.estimate().round_trip_bytes()
     }
 
     fn need(&self) -> usize {
@@ -819,12 +826,8 @@ impl Scheduler {
                     seat,
                     now,
                 )?;
-                let companions = std::mem::take(&mut fields.companions);
-                if !fields.wants.is_empty() {
+                if !fields.wants.is_empty() || !fields.companions.is_empty() {
                     self.offer(file.offer(self, fields, after))
-                }
-                if !companions.is_empty() {
-                    self.ride(companions)
                 }
             }
             // The reads include file descriptions, so their work

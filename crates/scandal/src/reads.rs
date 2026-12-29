@@ -327,7 +327,7 @@ impl<D: Driver> Flight<D> {
                 slot.issued.store(0, Relaxed);
             }
         }
-        d.add(false, |_| self.pieces.into_iter());
+        d.add(false, self.pieces.into_iter());
         d.settle()
     }
 }
@@ -370,11 +370,7 @@ pub(crate) trait Driver: Sized {
         true
     }
 
-    fn add<I: Iterator<Item = Instance<Self::User>>>(
-        &self,
-        first: bool,
-        args: impl FnOnce(usize) -> I,
-    ) {
+    fn add<I: Iterator<Item = Instance<Self::User>>>(&self, first: bool, args: I) {
         let io = self.reads();
         let mut cancelled = vec![];
         let mut queue = io.queue.lock();
@@ -385,7 +381,7 @@ pub(crate) trait Driver: Sized {
                 .retain(|p| p.upgrade().is_some_and(|s| s.get().is_none()));
         }
         let mut added = 0;
-        for (key, piece) in args(queue.pending.len()) {
+        for (key, piece) in args {
             if !self.wanted(&piece, &mut cancelled) {
                 continue;
             }
@@ -401,10 +397,11 @@ pub(crate) trait Driver: Sized {
     }
 
     fn subscribe(&self, args: Args<Self::User>) {
-        self.add(true, |_| {
+        self.add(
+            true,
             args.into_iter()
-                .map(|(addr, slot)| (addr, Arc::downgrade(&slot)))
-        });
+                .map(|(addr, slot)| (addr, Arc::downgrade(&slot))),
+        );
         self.changed()
     }
 
@@ -487,8 +484,10 @@ pub(crate) trait Driver: Sized {
                 seed = key;
             }
         }
-        // Prefer a waiting continuation to read-ahead when both fit.
+        // Keep physical order when hints can ride and another reader is
+        // free. Give a waiting continuation the last reader.
         if !required
+            && (pulls == 1 || gap == 0 || self.constrained())
             && let Some(continuation) = Self::CONTINUATION
             && let Some((key, _)) = queue.pending.iter().find(|(k, slots)| {
                 k.span.len as usize <= room

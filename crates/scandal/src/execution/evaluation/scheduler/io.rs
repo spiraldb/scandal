@@ -11,7 +11,7 @@ pub(super) fn fetch(
     wants: &mut Args,
     op: Option<Op>,
     i: usize,
-    args: &Args,
+    args: &[Arg],
 ) {
     if from >= d.until.load(Acquire) {
         return;
@@ -35,47 +35,6 @@ impl Scheduler {
         )
     }
 
-    // Only passive subscriptions here. Count all makers from this and
-    // concurrent turns under the same queue lock that admits the slots.
-    pub(super) fn ride(&self, companions: Vec<(u64, Args)>) {
-        self.add(true, |queued| {
-            let mut makers = vec![];
-            // Concurrent turns can have priced against the same slack.
-            let mut left = self
-                .io
-                .link
-                .estimate()
-                .round_trip_bytes()
-                .saturating_sub(self.outstanding());
-            for (from, args) in &companions {
-                if *from >= self.until.load(Acquire) {
-                    continue;
-                }
-                for (addr, slot) in args {
-                    if spare(self.reads, self.io.link.flying(), queued, makers.len()) == 0 {
-                        break;
-                    }
-                    let bytes = u64::from(addr.span.len);
-                    if bytes > left {
-                        continue;
-                    }
-                    let before = makers.len();
-                    slot.require(
-                        Resume::hint(*from),
-                        &mut makers,
-                        &(addr.clone(), Arc::downgrade(slot)),
-                        drop,
-                    );
-                    if makers.len() > before {
-                        left -= bytes;
-                    }
-                }
-            }
-            makers.into_iter()
-        });
-        self.changed();
-    }
-
     pub(super) fn offer(&self, args: Args) {
         // Joining an existing maker can make its read urgent. Recheck
         // once after the whole turn. New wants already do this in add.
@@ -97,11 +56,6 @@ impl Scheduler {
         }
         self.subscribe(args)
     }
-
-    // Independent transfers can cover a wait until they land.
-    pub(super) fn outstanding(&self) -> u64 {
-        self.io.outstanding()
-    }
 }
 
 impl Driver for Scheduler {
@@ -119,9 +73,18 @@ impl Driver for Scheduler {
         if self.scattered() || self.workers == 1 {
             return u64::MAX;
         }
-        // Keep an extent together while its transfer fits behind the work
-        // of a turn or the observed duration of a wave of independent requests.
+        // When delivery can run in parallel, share a startup across
+        // one turn's inputs and leave the next turn to another reader.
         let mut link = self.io.link.capacity();
+        let extent = self.extent.load(Relaxed);
+        if extent > 0
+            && self.io.link.drain() > 0
+            && self.reads > self.workers
+            && !self.speculative
+            && link.latency_ns > self.cover().1 / self.workers as u64
+        {
+            return extent;
+        }
         link.latency_ns = self
             .io
             .link

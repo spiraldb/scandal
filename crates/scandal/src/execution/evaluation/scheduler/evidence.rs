@@ -202,6 +202,13 @@ impl File {
                 &guard.as_ref().unwrap().args,
             );
         }
+        // Publish passive inputs with their buyer so a pull can cover
+        // them in the same allocation. Only the buyer resumes work.
+        for (from, arg) in fields.companions {
+            if !matches!(arg.0.source, scope::Source::Missing(_)) {
+                io::fetch(d, from, after, &mut pending, None, 0, &[arg]);
+            }
+        }
         pending
     }
 }

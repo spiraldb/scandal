@@ -729,6 +729,7 @@ impl File {
         let span = &self.strips[i].0;
         let cols = &self.cols;
         let mut charge = 0;
+        let (mut object, mut start, mut end) = (None, u64::MAX, 0);
         for (col, column) in cols.iter().enumerate() {
             if d.program.winner_only(col) {
                 continue;
@@ -743,11 +744,20 @@ impl File {
                 if input.is_none() {
                     *input = Some(self.page_input(col, j, None)?);
                 }
-                let new_bytes = input.as_ref().unwrap().new_bytes;
+                let input = input.as_ref().unwrap();
+                for (addr, _) in &input.args[..input.direct] {
+                    if *object.get_or_insert(addr.span.object) != addr.span.object {
+                        continue;
+                    }
+                    start = start.min(addr.span.offset);
+                    end = end.max(addr.span.offset + u64::from(addr.span.len));
+                }
+                let new_bytes = input.new_bytes;
                 charge +=
                     new_bytes + (new_bytes as u128 * made as u128 / read.max(1) as u128) as usize;
             }
         }
+        d.extent.fetch_max(end.saturating_sub(start), Relaxed);
         Ok(charge.max(1))
     }
     fn plan(

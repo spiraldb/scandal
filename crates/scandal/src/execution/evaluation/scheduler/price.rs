@@ -40,20 +40,27 @@ pub(crate) struct Price {
     link: Estimate,
     spans: f64,
     depth: f64,
-    queued: u64,
+    cover: f64,
     piece: f64,
     workers: f64,
 }
 
 impl Price {
     pub(super) fn new(d: &Scheduler, per_file: usize) -> Self {
-        Self::of(&d.io, d.workers, d.spans(per_file))
+        let mut price = Self::of(&d.io, d.workers, d.spans(per_file));
+        // Another group can occupy readers, but cannot start a dependent
+        // read in this group. Charge the wait left after a worker refill.
+        if price.depth.is_finite() && d.streaming() {
+            price.cover = d.cover().1 as f64 / price.workers;
+        }
+        price
     }
 
     pub(crate) fn of<W>(io: &Reads<W>, workers: usize, open: usize) -> Self {
         let spans = open.max(1) as f64;
         let depth = io.link.depth(0).min(io.link.parallel());
         let workers = spans.min(workers as f64);
+        let link = io.link.capacity();
         Self {
             spans,
             depth: if io.link.drain() == 0 {
@@ -61,8 +68,8 @@ impl Price {
             } else {
                 depth.max(1) as f64
             },
-            link: io.link.capacity(),
-            queued: io.outstanding(),
+            link,
+            cover: link.cost_ns(io.outstanding() as f64, 0., 0, 0.),
             piece: io.traffic.piece_ns() / workers,
             workers,
         }
@@ -78,8 +85,8 @@ impl Price {
         trip.work + self.latency(trip)
     }
 
-    fn wait(&self, queued: u64, age: u64) -> f64 {
-        (self.link.cost_ns(0., 1., queued, 0.) - age as f64).max(0.)
+    fn wait(&self, age: u64) -> f64 {
+        (self.link.latency_ns.saturating_sub(age) as f64 - self.cover).max(0.)
     }
 
     fn transfer(&self, bytes: f64, slots: usize) -> Trip {
@@ -90,7 +97,7 @@ impl Price {
             slots,
             delay: self.link.latency_ns as f64,
             work: self.link.cost_ns(bytes, 0., 0, self.piece * slots as f64),
-            wait: self.wait(self.queued, 0),
+            wait: self.wait(0),
         }
     }
 
@@ -107,7 +114,7 @@ impl Price {
             .checked_sub(1)
             .map_or(0, |t| now.saturating_sub(t));
         Trip {
-            wait: self.wait(self.queued, age),
+            wait: self.wait(age),
             delay: self.link.latency_ns.saturating_sub(age) as f64,
             ..Default::default()
         }
@@ -363,7 +370,7 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let page = if input.finer.is_none() && order.contains(&k) {
+                let page = if order.contains(&k) {
                     price.inputs(&input.args, now)
                 } else {
                     Trip::default()
@@ -498,7 +505,8 @@ impl File {
                         (order.as_slice(), &[][..])
                     };
                     if gain(&steps, tail, keys, &[], a.k, a.rate, cost) > 0. {
-                        out.companions.push((from, a.args.clone()));
+                        out.companions
+                            .extend(a.args.iter().cloned().map(|arg| (from, arg)));
                         room -= a.trip.slots;
                     }
                 }
@@ -506,7 +514,7 @@ impl File {
                 // already share a trip, price those pages on the same flight.
                 if chosen.is_none()
                     && (d.io.link.flying() > 0 || rates[head].trials > 0)
-                    && !d.speculative
+                    && d.streaming()
                     && room > 0
                     && rates.iter().all(|r| r.filter().2 != Some(1.))
                 {
@@ -531,16 +539,14 @@ impl File {
                 }
                 // All companions share the same exposed wait.
                 let mut left = trip.wait;
-                // Reserve a payload share for peers still opening.
-                let peers = if d.io.landed.load(Relaxed) == 0 {
-                    d.groups.len() - self.g
+                // Before a transfer lands, leave one share of the first
+                // flight for each file that has yet to place a filter.
+                let peers = if price.depth.is_finite() {
+                    1
                 } else {
-                    1 + d
-                        .groups
-                        .len()
-                        .saturating_sub(d.records.files.load(Relaxed) as usize)
-                } as f64;
-                let mut payload = (left / peers - trip.work).max(0.);
+                    d.groups.len() - self.g
+                };
+                let mut payload = (left / peers as f64 - trip.work).max(0.);
                 let mut survive = live;
                 let mut next = 0;
                 for (k, col, j, mut page) in pages {
@@ -571,7 +577,8 @@ impl File {
                         } else {
                             &input.args
                         };
-                        out.companions.push((from, args.to_vec()));
+                        out.companions
+                            .extend(args.iter().cloned().map(|arg| (from, arg)));
                         left = (left - page.work).max(0.);
                         payload = (payload - page.work).max(0.);
                         room -= page.slots;
@@ -624,7 +631,7 @@ mod tests {
             link: Estimate::OBJECT_STORE,
             spans: 100.,
             depth: 100.,
-            queued: 0,
+            cover: 0.,
             workers: 1.,
             piece: 0.,
         };
@@ -648,14 +655,14 @@ mod tests {
                 latency_ns: 30,
                 bytes_per_s: 1_000_000_000,
             },
-            queued: 10,
+            cover: 10.,
             spans: 1.,
             depth: 1.,
             piece: 0.,
             workers: 1.,
         };
-        assert_eq!(price.wait(10, 15), 5.);
-        assert_eq!(price.wait(10, 25), 0.);
+        assert_eq!(price.wait(15), 5.);
+        assert_eq!(price.wait(25), 0.);
     }
     #[test]
     fn companions_share_capacity_with_pending_and_queued_work() {
@@ -681,7 +688,7 @@ mod review {
     fn review_started_wait() {
         let price = Price {
             link: Estimate::OBJECT_STORE,
-            queued: 100_000_000,
+            cover: 100_000_000.,
             spans: 10.,
             depth: 10.,
             piece: 0.,
