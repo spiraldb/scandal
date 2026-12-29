@@ -67,7 +67,7 @@ impl Table {
     pub fn scan(
         &self,
         columns: Option<Vec<String>>,
-        predicate: Option<&str>,
+        predicates: &[Option<String>],
         prefix: Option<u64>,
         batch_rows: Option<usize>,
     ) -> VortexResult<Batches> {
@@ -87,10 +87,11 @@ impl Table {
             .map(|i| FieldOrdinal(i).into())
             .collect();
         let dtype = self.bound.dtype();
-        let filter = predicate
-            .filter(|_| prefix.is_none())
-            .and_then(|p| predicate::bind(p, dtype));
-        let pushed = filter.is_some();
+        let (filter, residual) = if prefix.is_some() {
+            (None, (0..predicates.len()).collect())
+        } else {
+            predicate::bind(predicates, dtype, &self.host.session)
+        };
         let (input, plan) = self.bound.resolve(&self.host, filter.as_ref())?;
         let query = Query {
             rows: None,
@@ -181,7 +182,7 @@ impl Table {
             tasks,
             pending: BTreeMap::new(),
             sequence: 0,
-            pushed,
+            residual,
         })
     }
 }
@@ -195,7 +196,8 @@ pub struct Batches {
     tasks: JoinSet<VortexResult<()>>,
     pending: BTreeMap<u64, Delivery>,
     sequence: u64,
-    pub pushed: bool,
+    /// Indices of the original conjuncts Polars must evaluate.
+    pub residual: Vec<usize>,
 }
 
 impl Batches {

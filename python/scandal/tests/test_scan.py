@@ -34,12 +34,15 @@ class Scan(unittest.TestCase):
             {
                 "id": range(rows),
                 "i": sample(None, 0, -1, 4, 7),
-                "s": sample(None, "", "α", "a_b", "a%b", "a\nb", "xyz", "ábc"),
+                "s": sample(None, "", "α", "a_b", "a%b", "a\nb", "xyz", "ábc", "a.b", "a\\b", "a%b_c"),
                 "f": sample(None, -0.0, 0.0, 1.2, float("nan"), -float("nan"), float("inf")),
                 "b": sample(None, True, False),
                 "d": sample(None, date(1995, 3, 15), date(2000, 1, 1)),
                 "t": sample(None, datetime(2000, 1, 1), datetime(1995, 3, 15, 7, 8, 9)),
-                "x": sample(None, Decimal("-1.22"), Decimal("2.30"), Decimal("0.00")),
+                "x": pl.Series(
+                    sample(None, Decimal("-1.22"), Decimal("2.30"), Decimal("0.00")),
+                    dtype=pl.Decimal(9, 2),
+                ),
             }
         )
         for i, part in enumerate(frame.iter_slices(111)):
@@ -74,6 +77,30 @@ class Scan(unittest.TestCase):
             col("t") <= datetime(1999, 1, 1),
             col("x") < Decimal("2.30"),
             col("x") != Decimal("-1.225"),
+            col("x") < Decimal("2.301"),
+            col("x") >= Decimal("-1.221"),
+            col("x").cast(pl.Decimal(38, 2)).is_between(0, 3),
+            col("x").is_between(Decimal("-1.222"), Decimal("2.3"), closed="none"),
+            col("x") < pl.lit(3).cast(pl.Decimal(12, 1)),
+            pl.lit(Decimal("0.1")) >= col("x"),
+            col("s").str.starts_with("a%"),
+            col("s").str.ends_with("_b"),
+            col("s").str.contains("\\", literal=True),
+            col("s").str.contains(r"^a\.b$"),
+            col("s").str.contains(r"^a%"),
+            col("s").str.contains("(?s)a.*b"),
+            col("s").str.contains("a.*b"),
+            col("s").str.contains("(?s)^a.b$"),
+            col("i").is_in([]),
+            col("i").is_in([None]),
+            col("i").is_in([None, -1, 4], nulls_equal=True),
+            col("s").is_in([], nulls_equal=True),
+            col("s").is_in([None, "a_b"]),
+            col("s").is_in(["α", ""], nulls_equal=True),
+            col("f").is_in([float("nan"), -0.0, None]),
+            col("f").is_in([float("inf"), 1.2], nulls_equal=True),
+            (col("i") < 1) & col("s").str.contains("[ab]"),
+            (col("id") > 10) & (col("s").str.contains("[ab]") | col("b")),
         ]
 
         def generate(depth):
@@ -135,6 +162,30 @@ class Scan(unittest.TestCase):
             self.assertEqual(source.select("id").collect(engine=engine)["id"].to_list(), list(range(333)))
             self.assertEqual(projections.pop(), ["id"])
 
+    def test_partial_filter(self):
+        table = scandal._native.bind(
+            "parquet",
+            sorted(map(str, self.path.parent.glob("*.parquet"))),
+            {},
+            pl.thread_pool_size(),
+        )
+        terms = [
+            col("x") < Decimal("2.3"),
+            col("s").str.contains("a.*b"),
+            col("s").is_in(["a_b", "a\nb", "xyz", None]),
+            col("x").cast(pl.Decimal(38, 2)).is_between(Decimal("-2"), Decimal("3")),
+            col("s").str.contains("(?s)a.*b"),
+        ]
+        encoded = [term.meta.serialize(format="json") for term in terms]
+        stream = table.scan(["id"], encoded, None, 10)
+        self.assertEqual(stream.residual, [1])
+        expected = self.native.filter(terms[:1] + terms[2:]).select("id").collect()
+        assert_frame_equal(pl.concat([pl.DataFrame(b) for b in stream]), expected)
+        self.assertGreater(stream.stats()[3], 0)
+        assert_frame_equal(
+            self.ours.filter(terms).collect(), self.native.filter(terms).collect()
+        )
+
     def test_cancel_and_reuse(self):
         table = scandal._native.bind(
             "parquet",
@@ -143,12 +194,12 @@ class Scan(unittest.TestCase):
             pl.thread_pool_size(),
         )
         expr = (col("i") > pl.lit(0, dtype=pl.Int64)).meta.serialize(format="json")
-        stream = table.scan(["id"], expr, None, 2)
-        self.assertTrue(stream.pushed)
+        stream = table.scan(["id"], [expr], None, 2)
+        self.assertEqual(stream.residual, [])
         batch = next(stream)
         del stream
         expected = self.native.filter(col("i") > 0).select("id").collect()
-        actual = pl.concat([pl.DataFrame(b) for b in table.scan(["id"], expr, None, 2)])
+        actual = pl.concat([pl.DataFrame(b) for b in table.scan(["id"], [expr], None, 2)])
         assert_frame_equal(expected, actual)
         first = pl.DataFrame(batch)
         assert_frame_equal(expected.head(first.height), first)

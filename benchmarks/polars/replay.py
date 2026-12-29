@@ -72,8 +72,8 @@ def experiment(args, q):
                 "table": self.name,
                 "columns": params[0],
                 "prefix": params[2],
-                "pushed": stream.pushed,
-                "filtered": params[1] is not None,
+                "pushed": len(params[1]) - len(stream.residual),
+                "residual": len(stream.residual),
             }
             actual.append(metrics)
             return MeasureReads(stream, metrics)
@@ -82,7 +82,7 @@ def experiment(args, q):
         def __init__(self, stream, metrics):
             self.stream = stream
             self.metrics = metrics
-            self.pushed = stream.pushed
+            self.residual = stream.residual
 
         def __iter__(self):
             try:

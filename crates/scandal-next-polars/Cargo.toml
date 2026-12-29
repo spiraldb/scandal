@@ -8,6 +8,8 @@ license.workspace = true
 scandal-next = { path = "../scandal-next" }
 scandal.workspace = true
 arrow-array.workspace = true
+arrow-ipc.workspace = true
+regex-syntax = "0.8"
 arrow-schema.workspace = true
 vortex-array.workspace = true
 vortex-arrow.workspace = true

@@ -10,6 +10,24 @@ from polars.io.plugins import register_io_source
 from . import _native
 
 
+def _conjuncts(expr):
+    # Keep the original Polars objects, including literals that lose information
+    # when serialized. Only a top-level AND can be evaluated in stages.
+    inputs = expr.meta.pop()
+    if len(inputs) == 2 and expr.meta.eq(inputs[1] & inputs[0]):
+        yield from _conjuncts(inputs[1])
+        yield from _conjuncts(inputs[0])
+    else:
+        yield expr
+
+
+def _encode(expr):
+    try:
+        return expr.meta.serialize(format="json")
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _scan(name, paths, **options):
     options = {k: str(v) for k, v in options.items() if v is not None}
     table = _native.bind(name, paths, options, pl.thread_pool_size())
@@ -31,13 +49,13 @@ def _scan(name, paths, **options):
         else:
             physical = None
 
-        encoded = None
+        terms = []
         if predicate is not None:
-            try:
-                encoded = predicate.meta.serialize(format="json")
-            except Exception:  # noqa: BLE001
-                # An Expr can be executable without a JSON representation.
-                encoded = None
+            if predicate.meta.is_row_separable(schema=schema):
+                terms = list(_conjuncts(predicate))
+            else:
+                terms = [predicate]
+        encoded = [_encode(term) for term in terms]
         if physical == []:
             batch_size = None
         stream = table.scan(physical, encoded, n_rows, batch_size)
@@ -48,9 +66,11 @@ def _scan(name, paths, **options):
                 frame.insert_column(index, placeholder.new_from_index(0, frame.height))
                 for frame in frames
             )
-        if predicate is None or stream.pushed:
+        residual = [terms[i] for i in stream.residual]
+        if not residual:
             yield from frames
             return
+        predicate = pl.all_horizontal(residual) if len(residual) > 1 else residual[0]
         if predicate.meta.is_row_separable(schema=schema):
             for frame in frames:
                 yield frame.filter(predicate)

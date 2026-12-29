@@ -60,8 +60,8 @@ struct Stream(Batches);
 #[pymethods]
 impl Stream {
     #[getter]
-    fn pushed(&self) -> bool {
-        self.0.pushed
+    fn residual(&self) -> Vec<usize> {
+        self.0.residual.clone()
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -100,16 +100,13 @@ impl Binding {
         &self,
         py: Python<'_>,
         columns: Option<Vec<String>>,
-        predicate: Option<String>,
+        predicates: Vec<Option<String>>,
         prefix: Option<u64>,
         batch_size: Option<usize>,
     ) -> PyResult<Stream> {
-        py.detach(move || {
-            self.0
-                .scan(columns, predicate.as_deref(), prefix, batch_size)
-        })
-        .map(Stream)
-        .map_err(error)
+        py.detach(move || self.0.scan(columns, &predicates, prefix, batch_size))
+            .map(Stream)
+            .map_err(error)
     }
 }
 
