@@ -514,17 +514,18 @@ impl File {
                 }
                 // Projection follows the last test. When independent reads
                 // already share a trip, price those pages on the same flight.
+                // A skipped test has no claim on a projected input.
+                let active = &order[..order.len() - 1];
                 if chosen.is_none()
                     && (d.io.link.flying() > 0 || rates[head].trials > 0)
                     && d.streaming()
                     && room > 0
-                    && rates.iter().all(|r| r.filter().2 != Some(1.))
+                    && active.iter().all(|&k| rates[k].filter().2 != Some(1.))
                 {
                     for (col, column) in self.known.iter().enumerate() {
-                        if state
-                            .1
+                        if active
                             .iter()
-                            .any(|&id| tests.get(id).input.columns.contains(&col))
+                            .any(|&k| tests.get(state.1[k]).input.columns.contains(&col))
                         {
                             continue;
                         }

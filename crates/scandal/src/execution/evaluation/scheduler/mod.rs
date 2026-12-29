@@ -223,7 +223,7 @@ pub(crate) struct Scheduler {
     serial: Option<Mutex<AccumulatorSet>>,
     prefix: bool,
     speculative: bool,
-    advice: Vec<bool>,
+    projected_keys: Vec<usize>,
     records: Arc<Records>,
     groups: Vec<plan::Group>,
     active: Vec<ArcSwapOption<File>>,
@@ -296,16 +296,18 @@ impl Program {
             .collect();
         program.prepare_rates();
         let tests = &program.query.conditions;
-        let advice: Vec<_> = (0..program.query.projected)
-            .map(|col| {
-                tests.iter().any(|c| {
-                    program.query.top.is_none() && c.is_advice() && c.input.columns.contains(&col)
-                })
+        let projected_keys = (0..program.query.projected)
+            .filter(|col| {
+                tests
+                    .iter()
+                    .any(|c| c.is_advice() && c.input.columns.contains(col))
             })
             .collect();
         let prefix = program.limit != u64::MAX;
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
-        let width = AtomicUsize::new(if speculative {
+        // A cutoff can strand the suffix by position alone. A streaming
+        // scan limits exposure only after a tightening has wasted work.
+        let width = AtomicUsize::new(if prefix || program.query.top.is_some() {
             config.workers
         } else {
             usize::MAX
@@ -372,7 +374,7 @@ impl Program {
             workers,
             prefix,
             speculative,
-            advice,
+            projected_keys,
             records: records.clone(),
             layouts: AtomicUsize::new(0),
             ranked_prefix: AtomicUsize::new(0),
@@ -507,10 +509,13 @@ impl Scheduler {
         // test read from its neighbours. Give each worker a stretch, then
         // let the observed survival rate decide the next handoff.
         let tests = &self.program.query.conditions;
-        if !self.speculative
+        if self.streaming()
             && ahead >= self.workers
             && !(self.io.link.flying() > 0 && self.need() > 0)
-            && tests.len() > usize::from(self.program.query.deletes)
+            && tests
+                .iter()
+                .skip(usize::from(self.program.query.deletes))
+                .any(|c| !c.is_advice())
             && self.program.query.projected > 0
             && !self.first_trip(self.io.link.flying())
             && tests.iter().all(|t| {
@@ -563,8 +568,7 @@ impl Scheduler {
     }
 
     fn streaming(&self) -> bool {
-        !self.speculative
-            || (!self.prefix && self.program.order.is_empty() && self.proof_version() != 0)
+        !self.prefix && self.top.is_none()
     }
 
     fn first_trip(&self, flying: usize) -> bool {
@@ -572,7 +576,7 @@ impl Scheduler {
         // An idle worker can still fill the exposed trip with independent
         // work. Recheck queued and in-flight bytes after each turn.
         flying > 0
-            && !self.speculative
+            && self.streaming()
             && self.io.landed.load(Relaxed) == 0
             && self.scan.stock() < self.workers
             && self.io.outstanding() < self.io.link.estimate().round_trip_bytes()
@@ -616,13 +620,6 @@ impl Scheduler {
             let parallel = self.io.link.parallel();
             (uncovered.div_ceil(interval) as usize).min(parallel.saturating_add(parallel))
         };
-        // 4. Until a bound arrives, none of the observed work includes its
-        // pruning. Replace a missing turn but risk only one further read.
-        let unpriced = self.top.is_none()
-            && self.speculative
-            && self.advice.contains(&true)
-            && self.proof_version() == 0;
-        let extra = if unpriced { extra.min(1) } else { extra };
         deficit
             .saturating_add(extra)
             .min(self.reads)
@@ -661,7 +658,7 @@ impl Scheduler {
         }
     }
 
-    // 5. Refill together when demand exceeds queued spans. A bound can stop the next stretch.
+    // Refill together when demand exceeds queued spans. A bound can stop the next stretch.
     fn schedule(&self, idle: bool, last: Option<Role>) -> bool {
         let wants = self.io.count.load(Acquire);
         if wants > 0 {
@@ -676,7 +673,10 @@ impl Scheduler {
         let rank_starved = idle && self.top.is_some() && self.history.lock().is_empty();
         if !rank_starved
             && !self.io.blocked.load(Acquire)
-            && (!idle || self.io.link.flying() > 0 || (wants > 0 && self.io.has_subscriber()))
+            // A queued hint cannot borrow. With no credit, expose the
+            // decisions that can turn it into a dependency of the head.
+            && (!idle || self.io.link.flying() > 0
+                || (wants > 0 && self.io.memory.available() > 0 && self.io.has_subscriber()))
         {
             if !idle && self.stay(last, Role::Frontier) {
                 return false;
@@ -738,9 +738,12 @@ impl Scheduler {
         if !self.speculative {
             return;
         }
+        // On a loss halve the exposure actually reached. The allowance
+        // can be much larger when the link or memory limits the flight.
+        let exposed = (lost && self.streaming()).then(|| self.history.lock().len() + 1);
         let _ = self.width.try_update(AcqRel, Acquire, |w| {
             Some(if lost {
-                (w / 2).max(self.workers)
+                (w.min(exposed.unwrap_or(w)) / 2).max(self.workers)
             } else {
                 w.saturating_mul(2)
             })

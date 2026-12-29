@@ -1,6 +1,6 @@
 //! Until a slot is required, the coarse spans are a price, not a subscription.
 use super::*;
-use crate::plan::Cell;
+use crate::plan::{Cell, Need};
 
 pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) plan: Arc<ColumnPlan>,
@@ -30,6 +30,15 @@ impl Table {
 }
 
 impl Inputs {
+    // An empty first wave is inconclusive. A packed page or a codec
+    // can still ask for more. Whole arrays have exactly one set of inputs.
+    pub(super) fn resident_array(&self) -> bool {
+        matches!(self.plan.shape(), Shape::Leaf(leaf)
+            if self.finer.is_none()
+                && leaf.codec().array_cell().is_some()
+                && leaf.inputs().iter().all(|n| matches!(n, Need::Value(c) if c.ready().is_some())))
+    }
+
     pub(super) fn new(
         node: Arc<ColumnPlan>,
         base: u64,

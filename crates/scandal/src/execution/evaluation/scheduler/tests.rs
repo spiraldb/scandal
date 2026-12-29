@@ -764,7 +764,7 @@ fn restart_after_pending() {
 }
 
 #[test]
-fn bound_after_settlement_suppresses_payload_read() {
+fn a_resident_key_can_suppress_the_payload_read_before_settlement() {
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
         StructFields::new(["x", "y"].into(), vec![dtype.clone(); 2]),
@@ -825,7 +825,7 @@ fn bound_after_settlement_suppresses_payload_read() {
 }
 
 #[test]
-fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
+fn crossing_projections_progress_without_credit_or_advice() {
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
         StructFields::new(["x", "y"].into(), vec![dtype.clone(); 2]),
@@ -860,8 +860,8 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
             .collect();
         Arc::new(ColumnPlan::concat(dtype.clone(), chunks).unwrap())
     };
-    // The step is four. The payload at 0..5 needs the second
-    // decision. That decision's advice column at 4..9 needs the third.
+    // The payload at 0..5 spans two decisions. Its second user shares
+    // the key at 4..9 with a third. The head can proceed without that key.
     let fields = Children::resident(vec![pieces(0, &[4, 9, 12]), pieces(12, &[5, 12])]);
     let plan = Plan::group(12, root.clone(), fields).unwrap();
     let query = Query {
@@ -1046,7 +1046,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         }]
         .into(),
         memory: 4096,
-        reads: 8,
+        reads: 3,
         ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -1056,7 +1056,10 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
     let mut rows = vec![];
     for (turn, limit, expected) in [
         (None, -1, vec![0]),
-        (Some(0), 8, vec![1, 2]),
+        // A bound that kept every page leaves all three readers busy.
+        // Tightening it wastes page three. Do not refill its slot.
+        (Some(0), 8, vec![1, 2, 3]),
+        (Some(3), 2, vec![1, 2]),
         (Some(2), 2, vec![1]),
     ] {
         bound.store(limit, Relaxed);
