@@ -13,6 +13,7 @@ counters = ["scandal-next-core/counts"]
 loom = ["dep:loom"]
 
 [dependencies]
+url = "2"
 vortex-temporal.workspace = true
 vortex-uuid.workspace = true
 hashbrown.workspace = true

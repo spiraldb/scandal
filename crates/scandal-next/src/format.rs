@@ -118,6 +118,24 @@ pub trait Table: Send + Sync {
     fn plan(&self, filter: Option<&BoundExpression>) -> VortexResult<Lookup<Arc<Plan>>>;
 }
 
+/// A complete plan and its cardinality before any filter is bound.
+pub struct ReadyTable {
+    pub plan: Arc<Plan>,
+    pub count: Option<Cardinality>,
+}
+
+impl Table for ReadyTable {
+    fn dtype(&self) -> &DType {
+        self.plan.dtype()
+    }
+    fn count(&self) -> Option<Cardinality> {
+        self.count
+    }
+    fn plan(&self, _: Option<&BoundExpression>) -> VortexResult<Lookup<Arc<Plan>>> {
+        Ok(Lookup::Ready(Arc::clone(&self.plan)))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Formats {
     readers: Arc<Vec<Arc<dyn FileFormat>>>,

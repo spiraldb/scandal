@@ -1,0 +1,35 @@
+[package]
+name = "scandal-next-delta"
+description = "Delta Lake snapshots for ScanDAL"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow-schema.workspace = true
+vortex-arrow.workspace = true
+arrow-array.workspace = true
+arrow-cast.workspace = true
+chrono = { version = "0.4", default-features = false }
+percent-encoding = "2"
+scandal-next = { path = "../scandal-next" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+uuid = "1"
+vortex-array.workspace = true
+vortex-error.workspace = true
+vortex-session.workspace = true
+vortex-temporal.workspace = true
+z85 = "3"
+
+[dev-dependencies]
+crc32fast = "1"
+roaring.workspace = true
+scandal-next-parquet = { path = "../scandal-next-parquet" }
+vortex-buffer.workspace = true
+vortex-expr.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

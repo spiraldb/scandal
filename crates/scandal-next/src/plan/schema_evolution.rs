@@ -169,7 +169,8 @@ impl SchemaEvolution {
         self.resolve_fields(physical_dtype, physical_field_ids, false)
     }
 
-    pub(crate) fn resolve_fields(
+    /// With authoritative IDs a target carrying an ID never falls back to a name.
+    pub fn resolve_fields(
         &self,
         physical_dtype: &DType,
         physical_field_ids: Option<&[Option<i32>]>,

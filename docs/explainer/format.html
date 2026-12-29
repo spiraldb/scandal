@@ -86,7 +86,7 @@ impl FileFormat for Tablet {
           <tr><td data-th="Optional hook">Zone statistics</td><td data-th="API"><code>Evidence::Zones</code>, <code>ZoneTable</code></td><td data-th="What ScanDAL does with it">Prunes groups/pages, proves conjuncts true, folds aggregates and guides Top-N visit order.</td></tr>
           <tr><td data-th="Optional hook">Membership &amp; order</td><td data-th="API"><code>Evidence::Membership</code>, <code>Sorted</code>, <code>Index</code></td><td data-th="What ScanDAL does with it">Bloom/dictionary/bucket exclusions, sorted <code>IN</code> search, snapshot-verified candidate bitmaps.</td></tr>
           <tr><td data-th="Optional hook">Scoping &amp; cross-scan reuse</td><td data-th="API"><code>Plan::holding</code>, <code>Cell::keyed</code>, <code>keyed_range</code></td><td data-th="What ScanDAL does with it">Shares metadata across siblings and caches parsed values in <code>values::Store</code> across scans.</td></tr>
-          <tr><td data-th="Optional hook">Table-format bindings</td><td data-th="API"><code>with_iceberg_ids</code>, <code>with_physical_columns</code>, <code>Children::typed</code></td><td data-th="What ScanDAL does with it">Lets Iceberg bind by field ID, Lance tables by physical column, and decode directly into promoted types.</td></tr>
+          <tr><td data-th="Optional hook">Table-format bindings</td><td data-th="API"><code>with_field_ids</code>, <code>with_physical_columns</code>, <code>Children::typed</code></td><td data-th="What ScanDAL does with it">Lets Iceberg and Delta Lake bind by field ID, Lance tables by physical column, and decode directly into promoted types.</td></tr>
         </tbody>
       </table>
     </div>

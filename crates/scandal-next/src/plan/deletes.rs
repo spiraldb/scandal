@@ -3,15 +3,20 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use crate::condition::{InclusiveUpper, Zone, ZoneTable};
 use crate::kernel::RowSet;
+use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
+use vortex_session::VortexSession;
 
-use super::{Bound, Cell, Codec, ColumnPlan, Cuts, Need, Opening, Plan, Run, Shape, Step};
+use super::{
+    Bound, Cell, Codec, ColumnPlan, Cuts, Evidence, Need, Opening, Plan, Run, Shape, Step,
+};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
 type Select = dyn Fn(&RowSet) -> Cell<RowSet> + Send + Sync;
@@ -67,6 +72,46 @@ impl Codec for Flags {
 }
 
 impl ColumnPlan {
+    /// Check the decoded offsets against a manifest and expose its exact count, if present.
+    pub fn checked_flags(
+        rows: u64,
+        set: Cell<RowSet>,
+        count: Option<u64>,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        let checked = Cell::read(set, move |set| {
+            vortex_ensure!(
+                set.bounds().is_none_or(|r| r.end <= rows) && count.is_none_or(|n| n == set.len()),
+                "invalid deletion positions or cardinality"
+            );
+            Ok(Step::Ready(set.as_ref().clone(), 0))
+        });
+        let flags = Self::flags(rows, checked);
+        let Some(deleted) = count else {
+            return Ok(flags);
+        };
+        vortex_ensure!(deleted <= rows, "invalid deletion count");
+        if rows == 0 {
+            return Ok(flags);
+        }
+        let zone = Zone {
+            min: Some((deleted == rows).into()),
+            upper: Some(InclusiveUpper((deleted > 0).into())),
+            min_exact: true,
+            max_exact: true,
+            null_count: Some(0),
+            sum: Some(deleted.into()),
+            ..Zone::default()
+        };
+        let table = ZoneTable::from_zones(
+            DType::Bool(Nullability::NonNullable),
+            [rows].into(),
+            &[zone],
+            &mut session.create_execution_ctx(),
+        )?;
+        Ok(flags.with_evidence(Evidence::zones(Cell::ready(table))))
+    }
+
     /// Like flags, but the recipe may omit deletes outside the requested addresses.
     pub fn selected_flags(
         rows: u64,

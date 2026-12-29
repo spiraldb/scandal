@@ -3,9 +3,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::locations::IcebergLocations;
 use scandal_next::condition::{Conditions, Zone};
 use scandal_next::format::Formats;
+use scandal_next::location::TableLocation;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
@@ -92,29 +92,6 @@ pub struct Table {
     base: String,
 }
 
-// Snapshot entries cannot redirect a remote reader to another store or
-// a local file. Keep the original names for matching position deletes.
-fn resolve(base: &str, path: &str) -> VortexResult<String> {
-    let remote = |s: &str| s.contains("://") && !s.starts_with("file:");
-    if path.starts_with("file:") || path.contains("://") {
-        if remote(base) || remote(path) {
-            IcebergLocations::new(base)?.path(path)?;
-        } else {
-            IcebergLocations::new(path)?.path(path)?;
-        }
-        return Ok(path.to_owned());
-    }
-    IcebergLocations::new("")?.path(path)?;
-    if path.starts_with('/') && remote(base) {
-        vortex_bail!("absolute local path in remote Iceberg table")
-    }
-    Ok(if base.is_empty() || path.starts_with('/') {
-        path.into()
-    } else {
-        format!("{base}/{path}")
-    })
-}
-
 fn span(i: usize, size: u64) -> VortexResult<Span> {
     Ok(Span {
         object: i.try_into()?,
@@ -155,7 +132,7 @@ pub fn metadata(
         let dtype = schema.evolution(&session)?.table_dtype().clone();
         let list = selected
             .as_ref()
-            .map(|s| resolve(&base, &s.manifest_list))
+            .map(|s| TableLocation::resolve(&base, &s.manifest_list))
             .transpose()?;
         Ok(Step::Ready(
             Table {
@@ -208,7 +185,7 @@ impl Table {
             })?;
             let paths = manifests
                 .iter()
-                .map(|m| resolve(&base, &m.manifest_path))
+                .map(|m| TableLocation::resolve(&base, &m.manifest_path))
                 .collect::<VortexResult<_>>()?;
             let requests = manifests
                 .iter()
@@ -237,7 +214,7 @@ impl Table {
                         let next = u32::try_from(map.len())?;
                         Ok(*map.entry(name.to_owned()).or_insert(next))
                     },
-                    |path| resolve(&base, path),
+                    |path| TableLocation::resolve(&base, path),
                     &session,
                     link,
                     &formats,

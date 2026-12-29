@@ -67,14 +67,3 @@ pub fn cell(
         usize::from(matches!(file.file_type, DeletionFileType::Array)),
     ))
 }
-
-pub fn checked(offsets: Cell<RowSet>, count: Option<usize>, rows: u64) -> Cell<RowSet> {
-    Cell::read(offsets, move |set| {
-        vortex_ensure!(
-            set.bounds().is_none_or(|r| r.end <= rows)
-                && count.is_none_or(|n| n as u64 == set.len()),
-            "invalid Lance deletion offsets"
-        );
-        Ok(Step::Ready(set.as_ref().clone(), 0))
-    })
-}

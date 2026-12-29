@@ -12,6 +12,7 @@ members = [
     "crates/scandal-next-datafusion",
     "crates/scandal-next-parquet",
     "crates/scandal-next-iceberg",
+    "crates/scandal-next-delta",
     "crates/scandal-next-vortex",
     "crates/scandal-next-lance",
     "crates/scandal-next-lance-table",

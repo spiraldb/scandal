@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
-use vortex_array::arrays::{ChunkedArray, ConstantArray, DictArray, PrimitiveArray, ScalarFn};
+use vortex_array::arrays::{
+    ChunkedArray, ConstantArray, DictArray, ListArray, ListViewArray, PrimitiveArray, ScalarFn,
+};
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
@@ -206,9 +209,36 @@ impl ColumnPlan {
             ),
             Shape::Struct { .. } => vortex_bail!("dictionary of structs"),
             Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
-            Shape::List { .. } => {
-                vortex_bail!("a whole column of lists stored as offsets and elements")
-            }
+            Shape::List {
+                offsets,
+                elements,
+                sizes,
+            } => Cell::bind(
+                (
+                    sizes.as_ref().map(|s| s.array_value()).transpose()?,
+                    (offsets.array_value()?, elements.array_value()?),
+                ),
+                |(sizes, (offsets, elements)), session| {
+                    let mut ctx = Self::context(session);
+                    let offsets = offsets.as_ref().clone();
+                    let elements = elements.as_ref().clone();
+                    let array = match sizes {
+                        Some(sizes) => ListViewArray::try_new(
+                            elements,
+                            offsets,
+                            sizes.as_ref().clone(),
+                            Validity::NonNullable,
+                            &mut ctx,
+                        )?
+                        .into_array(),
+                        None => {
+                            ListArray::try_new(elements, offsets, Validity::NonNullable, &mut ctx)?
+                                .into_array()
+                        }
+                    };
+                    Dictionary::finish(array)
+                },
+            ),
             Shape::Validity { child, valid } => Cell::bind(
                 (child.materialize()?, valid.materialize()?),
                 |(values, flags), session| {
@@ -274,6 +304,41 @@ mod tests {
 
     use super::*;
     use crate::condition::{BITMAP_EVALS, Conditions};
+
+    #[test]
+    fn whole_list_views_keep_overlapping_values_and_parent_validity() -> VortexResult<()> {
+        let session = crate::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let column = |values: &[u64]| {
+            ColumnPlan::resident(PrimitiveArray::from_iter(values.iter().copied()).into_array())
+        };
+        let items = column(&[10, 20, 30]);
+        let lists = ColumnPlan::list(
+            DType::list(items.dtype().clone(), Nullability::NonNullable),
+            column(&[1, 0, 0, 3]),
+            items,
+            Some(column(&[2, 2, 3, 0])),
+        )?;
+        let flags = vortex_array::arrays::BoolArray::from_iter([true, true, false, true]);
+        let plan = ColumnPlan::nullable(Arc::new(lists), ColumnPlan::resident(flags.into_array()))?;
+        let values = crate::seam::load(&plan.array_value()?, &session, |_| unreachable!())?;
+        for (i, expected) in [
+            Some(vec![20u64, 30]),
+            Some(vec![10, 20]),
+            None,
+            Some(vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = values.execute_scalar(i, &mut ctx)?;
+            assert_eq!(
+                value.as_list().elements(),
+                expected.map(|v| v.into_iter().map(Scalar::from).collect())
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn integer_miss_needs_no_entry_bitmap() -> VortexResult<()> {

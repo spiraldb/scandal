@@ -3,9 +3,6 @@ use super::*;
 use scandal_next::plan::AggRequest;
 use scandal_next::plan::{Count, Directory, Span, Step};
 
-#[path = "../../../delete_flags.rs"]
-mod delete_flags;
-
 fn positions(bits: u8) -> RowSet {
     RowSet::from_indices((0..8).filter(|i| bits & (1 << i) != 0).collect()).unwrap()
 }
@@ -81,7 +78,7 @@ fn check(seed: u64) {
                 objects.push([bits]);
                 expected.push(usize::from(size != Some(0)));
                 let set = Cell::read(span, |b| Ok(Step::Ready(positions(b[0]), 0)));
-                let flags = Arc::new(delete_flags::flags(rows, set, size, &SESSION).unwrap());
+                let flags = Arc::new(ColumnPlan::checked_flags(rows, set, size, &SESSION).unwrap());
                 if draw(2) == 0 {
                     Arc::new(ColumnPlan::concat(flags.dtype().clone(), vec![flags]).unwrap())
                 } else {

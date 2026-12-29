@@ -238,7 +238,7 @@ Every reader must provide:
 | Membership exclusion | `Evidence::Membership`, `Membership` | Rules out whole chunks or files for equality and `IN` predicates using Bloom filters, dictionaries, or hash buckets without decoding values. |
 | Sort order | `Evidence::Sorted`, `Evidence::FieldOrder` | Enables binary/sorted search for `IN` lists and tighter range pruning. |
 | Secondary/candidate index | `Evidence::Index`, `Index`, `Candidates` | Supplies snapshot-verified candidate or exact row sets for specific bound predicates. |
-| Table-format bindings | `Plan::with_iceberg_ids`, `Plan::with_physical_columns`, `Children::typed` | Lets Iceberg bind by field ID, lets Lance tables bind by physical column index, and lets a reader decode directly into a promoted target type. |
+| Table-format bindings | `Plan::with_field_ids`, `Plan::with_physical_columns`, `Children::typed` | Lets Iceberg and Delta Lake bind by field ID, lets Lance tables bind by physical column index, and lets a reader decode directly into a promoted target type. |
 
 ## How to test a reader
 
@@ -294,11 +294,63 @@ Implement [`TableFormat`](../../crates/scandal-next/src/format.rs) for the catal
 3. Implement `Table::dtype` and `count` with the facts available at bind. Use `Cardinality::Exact`, `Cardinality::Estimate` or `None`. If `plan(None)` returns `Ready`, the plan is complete. Otherwise the host defers its requests until `plan(filter)` can prune them.
 4. Resolve file readers through `formats.named(name)` or `formats.of(path)`. Keep one opening cell per file. Use `Plan::with_objects` on the root to associate consecutive object numbers starting at zero with paths and revisions.
 
+### Delta Lake
+
+Register `scandal_next_delta::Delta` and the file reader named `parquet` in the same list.
+
+```rust
+let formats = scandal_next::format::Formats::new()
+    .file(scandal_next_parquet::Parquet)
+    .table(scandal_next_delta::Delta);
+formats.validate()?;
+```
+
+Open the table root. Omit options for the latest snapshot, or pass one of
+`version` (unsigned) and `timestamp` (Unix milliseconds). When in-commit
+timestamps are enabled, the enablement version and timestamp separate
+the two clocks. Earlier commits use file modification times adjusted to
+increase by at least one millisecond per version. With the feature disabled,
+all commits use adjusted modification times. Timestamp travel requires
+a contiguous history of original commits and the relevant file times.
+
+ScanDAL selects the newest complete checkpoint. A `_last_checkpoint` hint
+can distinguish equivalent checkpoints. Classic and multipart checkpoints
+load alongside the log tail. A UUID checkpoint supplies sidecar paths,
+so its sidecars load alongside the tail. Compacted JSON intervals can
+replace the commits they cover in replay. All checkpoint and data Parquet files use the
+registered reader. Checkpoint projection skips tombstones and transaction
+records and uses footer null counts to skip absent actions in each row group.
+
+Active files occupy directory slots in log path order. A row address is the
+slot number times `Directory::STRIDE` plus the physical row in the file.
+Replacing a deletion vector changes visibility while preserving file offsets.
+Inline Z85 vectors and file ranges supply delete masks. With `numRecords` and
+vector cardinalities, `COUNT(*)` needs neither data footers nor vector bytes.
+
+Partition constants and file statistics use physical column names.
+An omitted nullable partition key reads as null. Typed checkpoint values
+retain their physical units until conversion to the table schema.
+Directory evidence bounds live values, including with `tightBounds=false`.
+Wide null counts prove only all-null or no-null. Truncated string and timestamp
+bounds support exclusion without claiming that an extremum occurs.
+The reader maps top-level fields by physical name or Parquet field ID.
+Added nullable columns read as null. Supported promotions include wider signed
+integers, float to double, and decimal precision increases at fixed scale.
+Unmapped nested values require matching child layouts. Unsupported reader
+features and unsupported declared type changes fail at open by name.
+
+Both hosts expose `next_delta('table')`. To pin version 42, use
+`next_delta('table', 'version', 42)` in DataFusion or
+`next_delta('table', version=42)` in DuckDB.
+See the [snapshot tests](../../crates/scandal-next-delta/tests/snapshot.rs)
+for an example of driving the lookup directly and checking row counts
+without opening data files.
+
 ### Iceberg
 
 Iceberg looks up each data file by the manifest's `file_format` name (case-insensitive), including paths with no extension. Position deletes use the registered reader named by the delete manifest. The table decodes v3 Puffin deletion vectors. Manifest metrics, partition values, and deletes address the snapshot's fields and physical positions.
 
-A file reader that stores Iceberg field IDs attaches them with `Plan::with_iceberg_ids(Vec<IcebergField>)`. Each `IcebergField` has an optional root `id` and `child_ids` in schema preorder (including list elements and map keys and values).
+A file reader that stores logical field IDs for Iceberg or Delta Lake attaches them with `Plan::with_field_ids(Vec<FieldIds>)`. Each `FieldIds` has an optional root `id` and `child_ids` in schema preorder (including list elements and map keys and values).
 
 - Positive Iceberg field IDs in the file take precedence.
 - A field without an embedded ID uses the table property `schema.name-mapping.default` if present.
@@ -358,3 +410,4 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 610 | Manifests and deletions in `lance-table`, `arrow-ipc` and `roaring` |
 | [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,148 | Protobuf and decompression in `lance-file` and `lance-encoding` |
 | [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 14,526 | Page decompression and Arrow fallback in `parquet` |
+| [`scandal-next-delta`](../../crates/scandal-next-delta) | 2,117 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |

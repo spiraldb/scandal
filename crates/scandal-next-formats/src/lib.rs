@@ -10,6 +10,7 @@ pub fn defaults() -> Formats {
             .file(scandal_next_lance::Lance)
             .file(scandal_next_parquet::Parquet)
             .file(scandal_next_vortex::Vortex)
+            .table(scandal_next_delta::Delta)
             .table(scandal_next_iceberg::Iceberg)
             .table(scandal_next_lance_table::Lance)
             .file(scandal_next_duckdb::DuckDb)

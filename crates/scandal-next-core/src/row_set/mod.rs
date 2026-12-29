@@ -29,6 +29,7 @@ macro_rules! walked {
 
 mod bitmap;
 mod combine;
+mod deletion_vector;
 mod rank;
 pub use rank::RowRanks;
 mod shift;
