@@ -12,6 +12,10 @@ ScanDAL pairs deterministic unit and contract suites with generated differential
 
 ## Generators, simulator, and fuzzing
 
+### Running a sharded generator
+
+Select the test module to run every part. For example, `SCANDAL_SEED=50 SCANDAL_CASE_COUNT=1 cargo nextest run -p scandal-arrow --test read differential::` replays one case. The range applies to the whole module. A single case always runs in `part_0`, even if another part reported the failure. Fixed ranges such as the simulator repeatability check always run their full set.
+
 ### Mixed differential generator (`generated`)
 
 Checks scans across mixed layouts, filters, projections, aggregates, limits, and encodings against a scalar row oracle. Nested evolution cases compare a mapped file with an independent rewrite in table order. Set `START` to the first seed, `CASES` to override `SCANDAL_CASE_COUNT` (default `100`), and `PAGES` to toggle page-level checks. A single seed with `CASES=1` reproduces a failure.

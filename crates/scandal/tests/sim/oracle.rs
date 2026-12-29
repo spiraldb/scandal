@@ -1,5 +1,8 @@
 //! Random scans against a brute-force answer.
 
+#[path = "../support/shards.rs"]
+mod shards;
+
 use rustc_hash::FxHashMap as HashMap;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -870,8 +873,9 @@ fn oracle_on_threads() {
     run_cases(Host::Threads, 300);
 }
 
-#[test]
-fn same_seed_same_run() {
+shards::tests!(same_seed_same_run, 0_u64..40);
+
+fn same_seed_same_run(seeds: std::ops::Range<u64>) {
     let run = |seed| {
         let out = run_case(seed, Host::Naive).outcome;
         (
@@ -884,7 +888,8 @@ fn same_seed_same_run() {
             out.stalled_io,
         )
     };
-    for seed in 0..40 {
+    for seed in seeds {
+        eprintln!("seed {seed}");
         // Seeds that expect an error or cancel are as repeatable as the rest.
         assert_eq!(run(seed), run(seed), "seed {seed}");
     }

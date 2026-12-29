@@ -333,30 +333,36 @@ fn directory(
     }
 }
 
-/// `FILES` is the number of files, and 100,000 take minutes without optimization.
-#[test]
-fn a_file_costs_the_same_among_many() {
-    let few = std::env::var("FILES").map_or(20_000, |files| files.parse().expect("FILES")) / 10;
-    let cases = [
-        ("unordered", false, None, None, false),
-        ("ordered", true, None, None, false),
-        (
-            "ordered limit that is not met",
-            true,
-            Some(10),
-            Some(5),
-            false,
-        ),
-        (
-            "unordered limit that is not met",
-            false,
-            Some(10),
-            Some(5),
-            false,
-        ),
-        ("statistics of files", false, None, Some(1), true),
-    ];
-    for (name, ordered, limit, filter, catalog) in cases {
+mod a_file_costs_the_same_among_many {
+    use super::directory;
+
+    #[test]
+    fn unordered() {
+        check(false, None, None, false);
+    }
+
+    #[test]
+    fn ordered() {
+        check(true, None, None, false);
+    }
+
+    #[test]
+    fn ordered_limit_not_met() {
+        check(true, Some(10), Some(5), false);
+    }
+
+    #[test]
+    fn unordered_limit_not_met() {
+        check(false, Some(10), Some(5), false);
+    }
+
+    #[test]
+    fn file_statistics() {
+        check(false, None, Some(1), true);
+    }
+
+    fn check(ordered: bool, limit: Option<u64>, filter: Option<i64>, catalog: bool) {
+        let few = std::env::var("FILES").map_or(20_000, |files| files.parse().expect("FILES")) / 10;
         let run = |files: usize| {
             let run = (0..2)
                 .map(|_| directory(files, ordered, limit, filter, catalog))
@@ -370,27 +376,26 @@ fn a_file_costs_the_same_among_many() {
             assert_eq!(
                 (run.rows, run.footers),
                 (if limit.is_some() { 0 } else { opened * 10 }, opened),
-                "{name}"
             );
             run
         };
         let (small, large) = (run(few), run(few * 10));
         println!(
-            "{name}: construction {}, scan +{}, combined peak {} bytes",
+            "construction {}, scan +{}, combined peak {} bytes",
             large.construction, large.scan, large.peak
         );
         let exponent = (large.time / small.time).log10();
         println!(
-            "{name}: time grows by files^{exponent:.2}, {} reads, {} KB live at most, {} KB for a tenth of the files",
+            "time grows by files^{exponent:.2}, {} reads, {} KB live at most, {} KB for a tenth of the files",
             large.reads,
             large.peak >> 10,
             small.peak >> 10
         );
-        assert!(exponent < 1.4, "{name}: {exponent:.2}");
+        assert!(exponent < 1.4, "{exponent:.2}");
         // A table entry for each cell, and what the memory limit allows.
         assert!(
             large.peak < 600 * 10 * few as isize + (8 << 20),
-            "{name}: {} bytes",
+            "{} bytes",
             large.peak
         );
     }
