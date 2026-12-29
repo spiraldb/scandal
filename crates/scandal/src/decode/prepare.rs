@@ -2,6 +2,7 @@
 use super::*;
 use crate::destination::{Column, Packed};
 use crate::kernel::FILTER_SLACK_BYTES;
+use vortex_array::arrays::chunked::ChunkedSlots;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
 };
@@ -185,11 +186,26 @@ pub fn import_array(array: ArrayRef, ctx: &ExecutionCtx) -> VortexResult<ArrayRe
     detach(array, &mut ctx.clone(), Detach::Import)
 }
 
+/// Encoded pages used by a predicate or compacted into a column are
+/// scratch. Only the surviving index streams and Vortex chunk offsets
+/// need a session allocation when an encoded batch leaves the scan.
+pub(crate) fn handoff(array: ArrayRef, ctx: &ExecutionCtx) -> VortexResult<ArrayRef> {
+    if ctx.allocator().ptr_eq(BufferAllocatorRef::static_ref())
+        || !array
+            .depth_first_traversal()
+            .any(|a| a.is::<Packed>() || a.is::<Chunked>())
+    {
+        return Ok(array);
+    }
+    detach(array, &mut ctx.clone(), Detach::Output)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Detach {
     Canonical,
     Encoded,
     Import,
+    Output,
 }
 
 fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult<ArrayRef> {
@@ -213,9 +229,18 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult
         let children = array
             .slots()
             .iter()
-            .map(|slot| {
+            .enumerate()
+            .map(|(index, slot)| {
                 let Some(child) = slot else { return Ok(None) };
-                let packed = detach(child.clone(), ctx, mode)?;
+                let child_mode = if mode == Detach::Output
+                    && array.is::<Chunked>()
+                    && index == ChunkedSlots::CHUNK_OFFSETS
+                {
+                    Detach::Import
+                } else {
+                    mode
+                };
+                let packed = detach(child.clone(), ctx, child_mode)?;
                 // A map requires its entries to be a ListView even when
                 // compaction has made their offsets contiguous.
                 Ok::<_, vortex_error::VortexError>(Some(
@@ -229,6 +254,9 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult
             .collect::<VortexResult<_>>()?;
         // SAFETY: materialization preserves every child's values, type and length.
         array = unsafe { array.with_slots(children)? };
+    }
+    if mode == Detach::Output && !array.is::<Packed>() {
+        return Ok(array);
     }
     let mut buffers = array.buffer_handles();
     let mut copied = false;
@@ -245,7 +273,7 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult
         } else {
             bytes.len().saturating_add(padding + FILTER_SLACK_BYTES)
         };
-        if mode == Detach::Import || bytes.backing_capacity() > detached {
+        if matches!(mode, Detach::Import | Detach::Output) || bytes.backing_capacity() > detached {
             *b = vortex_array::buffer::BufferHandle::new_host(
                 ByteBufferMut::copy_from_aligned_in(
                     bytes.as_slice(),

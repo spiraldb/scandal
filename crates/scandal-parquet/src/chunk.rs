@@ -567,10 +567,7 @@ impl Codec for Pages {
         if self.codes {
             return match codes {
                 Some(out) => out.finish(&self.dtype),
-                None => scandal::session::import_array(
-                    Packed::encode(HybridRleDecoder, packed, self.dtype.clone())?,
-                    ctx,
-                ),
+                None => Packed::encode(HybridRleDecoder, packed, self.dtype.clone()),
             };
         }
         if byte_kernel {

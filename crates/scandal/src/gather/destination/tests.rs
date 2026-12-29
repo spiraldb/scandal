@@ -1,5 +1,6 @@
 use super::*;
 use smallvec::smallvec;
+use std::alloc::System;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -9,8 +10,10 @@ use vortex_array::arrays::{
     ChunkedArray, DictArray, FilterArray, Struct, StructArray, VarBinViewArray,
 };
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::{Array, ArrayParts, Canonical, ExecutionCtx, IntoArray};
+use vortex_buffer::BufferAllocatorRef;
 use vortex_temporal::datetime::{Date, TimeUnit};
 
 #[derive(Debug)]
@@ -254,4 +257,39 @@ mod decimal {
         }
         Ok(())
     }
+}
+
+#[test]
+fn encoded_handoff_moves_only_indices_and_offsets() -> VortexResult<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let session =
+        crate::session::new_scan_session().with_allocator(BufferAllocatorRef::new(System));
+    let mut ctx = ExecutionCtx::new(session);
+    let codes = Packed::encode(
+        Bytes(calls.clone()),
+        vec![EncodedPage {
+            bytes: ByteBuffer::from(vec![1, 0, 1]),
+            selection: Mask::from_indices(3, [0, 2]),
+        }],
+        DType::Primitive(PType::U32, Nullability::NonNullable),
+    )?;
+    let entries = crate::kernel::output::primitive(ctx.allocator(), [3i64, 7]).into_array();
+    let part = Packed::bind(&codes, &entries)?.unwrap();
+    let input = ChunkedArray::try_new([part], entries.dtype().clone())?.into_array();
+    let output = crate::decode::prepare::handoff(input.clone(), &ctx)?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let addresses = |a: &ArrayRef| {
+        a.depth_first_traversal()
+            .flat_map(|child| child.buffers())
+            .map(|b| b.as_ptr())
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (addresses(&input), addresses(&output));
+    assert_eq!(before.len(), 4);
+    assert_eq!(
+        before.iter().zip(after).filter(|(a, b)| **a == *b).count(),
+        1
+    );
+    assert_eq!(output.execute_scalar(1, &mut ctx)?, Scalar::from(7i64));
+    Ok(())
 }
