@@ -255,6 +255,26 @@ impl Host {
 }
 
 impl Table {
+    pub fn cardinality(&self) -> Option<(u64, bool)> {
+        let rows = match &self.bound {
+            Bound::Files(_, plan, _) => plan.cardinality(&self.host.session),
+            Bound::Table(table, _) => table.count(),
+        }?;
+        Some((rows.rows(), rows.exact_rows().is_some()))
+    }
+
+    pub fn ranges(&self, columns: &[String]) -> Vec<(String, i128, i128)> {
+        let Bound::Files(_, plan, _) = &self.bound else {
+            return vec![];
+        };
+        let mut ctx = ExecutionCtx::new(self.host.session.clone());
+        columns.iter().filter_map(|name| {
+            let field = FieldOrdinal(self.schema.index_of(name).ok()?);
+            let (lo, hi) = plan.column_facts(field, &mut ctx).estimated_range()?;
+            Some((name.clone(), lo, hi))
+        }).collect()
+    }
+
     /// Only a declaration on the entire pinned input can justify a Polars hint.
     /// A per-group order says nothing about the next group's first row.
     pub fn sorted(&self) -> Option<(String, bool, bool)> {

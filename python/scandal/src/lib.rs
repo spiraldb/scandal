@@ -161,6 +161,14 @@ impl Pushdown {
 
 #[pymethods]
 impl Binding {
+    fn cardinality(&self) -> Option<(u64, bool)> {
+        self.0.cardinality()
+    }
+
+    fn ranges(&self, columns: Vec<String>) -> Vec<(String, i128, i128)> {
+        self.0.ranges(&columns)
+    }
+
     fn validate(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(move || self.0.validate()).map_err(error)
     }
