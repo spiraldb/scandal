@@ -617,9 +617,23 @@ fn matches_duckdb() {
     };
     let session = scandal::session::new_scan_session();
     let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 60));
+    check_files(first..first + count, session);
+}
+
+#[test]
+fn shared_blocks_across_groups() {
+    check_files(
+        [605, 295, 846, 864, 1530, 1799],
+        scandal::session::new_scan_session(),
+    );
+}
+
+fn check_files(seeds: impl IntoIterator<Item = u64>, session: VortexSession) {
+    let mut count = 0;
     let dir = tempfile::tempdir().unwrap();
     let (mut selected, mut skipped, mut twice, mut read) = (0, 0, 0, 0);
-    for seed in first..first + count {
+    for seed in seeds {
+        count += 1;
         let mut rng = Rng(seed);
         let (file, exported, sql) = write(&mut rng, dir.path());
         let whole = oracle(exported, &session);
