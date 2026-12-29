@@ -16,6 +16,7 @@ mod common;
 use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, types::Int64Type};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::{
     ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
 };
@@ -273,6 +274,61 @@ fn an_unselective_equality_stops_buying_indexes() {
             (1..chunks.len()).contains(&probes),
             "{latency}: {probes} probes"
         );
+    }
+}
+
+#[test]
+fn logical_sort_keys_match_parquet_rs() {
+    let session = scandal_next::session::new_scan_session();
+    let columns: [ArrayRef; 3] = [
+        Arc::new(arrow_array::Date32Array::from(vec![
+            None,
+            Some(7),
+            Some(-1),
+        ])),
+        Arc::new(arrow_array::TimestampMicrosecondArray::from(vec![
+            None,
+            Some(7),
+            Some(-1),
+        ])),
+        Arc::new(
+            arrow_array::Decimal128Array::from(vec![None, Some(7), Some(-1)])
+                .with_precision_and_scale(24, 3)
+                .unwrap(),
+        ),
+    ];
+    for values in columns {
+        let batch = RecordBatch::try_from_iter([("x", values)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_sorting_columns(Some(vec![SortingColumn {
+                column_idx: 0,
+                descending: true,
+                nulls_first: true,
+            }]))
+            .build();
+        let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let bytes = Bytes::from(writer.into_inner().unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
+        let sorted = &reader.metadata().row_group(0).sorting_columns().unwrap()[0];
+        let file = common::load(&mut common::Rng(1), open, &bytes, &session).unwrap();
+        let group = file.get(0).unwrap();
+        let key = group
+            .evidence()
+            .iter()
+            .find_map(|e| match e {
+                Evidence::Sorted(key) => Some(key),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(key.field, FieldOrdinal(sorted.column_idx as usize));
+        assert_eq!(
+            key.direction == SortDirection::Descending,
+            sorted.descending
+        );
+        assert_eq!(key.nulls == Some(NullsOrder::First), sorted.nulls_first);
+        let expected = reader.build().unwrap().next().unwrap().unwrap();
+        common::audit(open, &bytes, &expected, &session, 0);
     }
 }
 

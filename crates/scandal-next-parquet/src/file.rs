@@ -21,6 +21,8 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
+use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata};
+
 use crate::chunk::Chunk;
 use crate::footer::Footer;
 use crate::nested;
@@ -311,7 +313,15 @@ impl File {
                     None => original,
                 };
                 let dtype = self.dtype.as_struct_fields().field_by_index(i)?;
-                if !dtype.is_int() && !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+                let ordered = match &dtype {
+                    DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..) => true,
+                    DType::Extension(ext) => matches!(
+                        ext.metadata_opt::<AnyTemporal>(),
+                        Some(TemporalMetadata::Date(_) | TemporalMetadata::Timestamp(..))
+                    ),
+                    _ => dtype.is_int(),
+                };
+                if !ordered {
                     return None;
                 }
                 Some(SortKey {
