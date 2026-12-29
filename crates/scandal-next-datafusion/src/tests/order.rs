@@ -235,6 +235,23 @@ async fn signed_zeros_are_distinct_sort_keys_even_under_equality() {
         .await
         .unwrap();
     let ctx = SessionContext::new();
+    let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64));
+    let encoded = table
+        .clone()
+        .with_arrow_schema(Arc::new(Schema::new(vec![Field::new(
+            "k", dictionary, true,
+        )])))
+        .unwrap();
+    let filter = datafusion::prelude::col("k").eq(datafusion::prelude::lit(0.0_f64));
+    let predicate = crate::translate_logical_expr(&filter, &table.schema(), &table.0.session)
+        .into_predicate()
+        .unwrap();
+    let properties = encoded
+        .properties(encoded.schema(), &[0], &[predicate])
+        .unwrap();
+    let key = col("k", &encoded.schema()).unwrap();
+    assert_eq!(properties.is_expr_constant(&key), None);
+
     ctx.register_table("t", Arc::new(table)).unwrap();
     let rows = ctx
         .sql("SELECT k FROM t WHERE k = 0.0 ORDER BY k")

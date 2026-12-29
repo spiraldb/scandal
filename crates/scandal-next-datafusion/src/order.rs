@@ -19,6 +19,12 @@ impl NextTable {
     /// Assert a leading key within each file in DataFusion's order, including
     /// null placement. Only available for file readers. Table snapshots supply
     /// their own order evidence. File boundaries still require resident bounds.
+    ///
+    /// ScanDAL also infers independent orders from resident metadata. Parquet
+    /// supplies the leading scalar key of a row group for integer, UTF-8,
+    /// binary, decimal, date and timestamp fields with sound bounds. Vortex
+    /// supplies ascending sorted fields where nulls can be ruled out. Every
+    /// run must agree on direction and null placement. Equal boundaries fit.
     pub fn with_sort_order(mut self, column: &str, options: SortOptions) -> Result<Self> {
         if !self.files().is_file_listing() {
             return plan_err!("a per-file order requires a file reader");
@@ -58,7 +64,7 @@ impl NextTable {
                 };
                 let field = output.field(slot);
                 // Equality can match both signed zeros. Sorting distinguishes them.
-                if field.data_type().is_floating() || field.data_type().is_nested() {
+                if value.dtype().is_float() || field.data_type().is_nested() {
                     continue;
                 }
                 let literal = crate::exec::aggregate::output_scalar(
