@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use chrono::NaiveDate;
+use scandal_next::destination::Packed;
 use scandal_next::kernel::arrow::ScanArrowExt;
 use scandal_next::plan::{AggRequest, Emit, Plan, Span};
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
@@ -26,18 +27,18 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_expr::{and, col, gt_eq, lit, lt, lt_eq, pack};
 use vortex_functions::expr::like;
 use vortex_temporal::datetime::{Date, TimeUnit};
 
 fn query(name: &str, schema: &DType) -> VortexResult<Query> {
-    let day = |y, m, d| {
-        let date = NaiveDate::from_ymd_opt(y, m, d).expect("TPC-H date");
-        lit(Scalar::extension::<Date>(
+    let day = |y, m, d| -> VortexResult<_> {
+        let date = NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| vortex_err!("invalid date"))?;
+        Ok(lit(Scalar::extension::<Date>(
             TimeUnit::Days,
             Scalar::from(date.to_epoch_days()),
-        ))
+        )))
     };
     let range = |start, end| {
         Some(and(
@@ -48,7 +49,7 @@ fn query(name: &str, schema: &DType) -> VortexResult<Query> {
     let (fields, filter) = match name {
         "q1" => (
             "l_quantity l_extendedprice l_discount l_tax l_returnflag l_linestatus l_shipdate",
-            Some(lt_eq(col("l_shipdate"), day(1998, 9, 2))),
+            Some(lt_eq(col("l_shipdate"), day(1998, 9, 2)?)),
         ),
         "q4" => (
             "l_orderkey l_commitdate l_receiptdate",
@@ -57,16 +58,16 @@ fn query(name: &str, schema: &DType) -> VortexResult<Query> {
         "q11" => ("ps_partkey ps_suppkey ps_availqty ps_supplycost", None),
         "q14" => (
             "l_partkey l_extendedprice l_discount l_shipdate",
-            range(day(1995, 9, 1), day(1995, 10, 1)),
+            range(day(1995, 9, 1)?, day(1995, 10, 1)?),
         ),
         "q15" => (
             "l_suppkey l_extendedprice l_discount l_shipdate",
-            range(day(1996, 1, 1), day(1996, 4, 1)),
+            range(day(1996, 1, 1)?, day(1996, 4, 1)?),
         ),
         "q18" => ("l_orderkey l_quantity", None),
         "q20" => (
             "l_partkey l_suppkey l_quantity l_shipdate",
-            range(day(1994, 1, 1), day(1995, 1, 1)),
+            range(day(1994, 1, 1)?, day(1995, 1, 1)?),
         ),
         "string" => (
             "l_orderkey l_comment",
@@ -98,7 +99,7 @@ fn query(name: &str, schema: &DType) -> VortexResult<Query> {
 
 fn now() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    u64::try_from(START.elapsed().as_nanos()).expect("elapsed nanoseconds")
+    u64::try_from(START.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn usage() -> (i64, i64, i64) {
@@ -147,6 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..reps {
         let mut kept = Vec::new();
         let mut indices = 0;
+        let mut packed = 0;
         let (u, s, f) = usage();
         let start = now();
         let files = paths
@@ -182,7 +184,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .default_arrow_export_field(batch.array.dtype())?;
                     let reference = if verify {
                         for part in batch.array.depth_first_traversal() {
-                            if let Some(dict) = part.as_opt::<Dict>()
+                            if part.is::<Packed>() {
+                                packed += part.len();
+                            } else if let Some(dict) = part.as_opt::<Dict>()
                                 && matches!(dict.codes().dtype(), DType::Primitive(PType::U32, _))
                             {
                                 indices += dict.codes().len();
@@ -222,7 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if verify {
             eprintln!(
-                "{name} verified {rows} rows in {batches} batches, {indices} u32 dictionary indices"
+                "{name} verified {rows} rows in {batches} batches, {indices} u32 dictionary indices, {packed} packed rows"
             );
             continue;
         }
