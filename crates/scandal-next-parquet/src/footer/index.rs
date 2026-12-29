@@ -70,6 +70,33 @@ impl Index {
         })
     }
 
+    /// Collect physical starts without constructing unrequested column statistics.
+    pub(super) fn boundaries(&self, offsets: &mut Vec<u64>) -> Option<()> {
+        for &start in &self.starts {
+            let mut input = Compact(&self.bytes[start as usize..]);
+            let mut id = 0;
+            while let Some(field) = input.field(&mut id)? {
+                match field {
+                    // ColumnMetaData within ColumnChunk.
+                    (3, STRUCT) => {
+                        let mut inner = 0;
+                        while let Some(field) = input.field(&mut inner)? {
+                            match field {
+                                // Data, index, dictionary and Bloom filter offsets.
+                                (9..=11 | 14, I64) => offsets.push(input.int()?.try_into().ok()?),
+                                (_, ty) => input.skip(ty)?,
+                            }
+                        }
+                    }
+                    // Offset and column indexes.
+                    (4 | 6, I64) => offsets.push(input.int()?.try_into().ok()?),
+                    (_, ty) => input.skip(ty)?,
+                }
+            }
+        }
+        Some(())
+    }
+
     pub fn weight(&self) -> usize {
         self.bytes.len()
             + self.rows.capacity() * 8

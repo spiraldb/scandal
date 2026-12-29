@@ -17,6 +17,7 @@ use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, typ
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{
     ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter, SortingColumn,
 };
@@ -220,6 +221,65 @@ fn a_sparse_selection_buys_the_index_and_only_its_page() {
         ),
         [offset..offset + len]
     );
+}
+
+#[test]
+fn lengthless_bloom_matches_parquet_rs_in_one_read() {
+    let (bytes, meta) = file(1, false);
+    let group = meta.row_group(0).clone();
+    let column = group
+        .column(0)
+        .clone()
+        .into_builder()
+        .set_bloom_filter_length(None)
+        .build()
+        .unwrap();
+    let start = column.bloom_filter_offset().unwrap() as u64;
+    let group = group
+        .into_builder()
+        .set_column_metadata(vec![column])
+        .build()
+        .unwrap();
+    let meta = meta.into_builder().set_row_groups(vec![group]).build();
+    let mut file = bytes.to_vec();
+    ParquetMetaDataWriter::new(&mut file, &meta)
+        .finish()
+        .unwrap();
+    let file = Bytes::from(file);
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();
+    let column = reader.metadata().row_group(0).column(0);
+    assert!(column.bloom_filter_length().is_none());
+    let filter = Sbbf::read_from_column_chunk(column, &file)
+        .unwrap()
+        .unwrap();
+    assert!(!filter.check(&101_i64));
+    assert!(filter.check(&102_i64));
+    let reads = ranges(&file, None, Some(101), 100_000, 0);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].start, start);
+    assert_eq!(reads[0].end, column.offset_index_offset().unwrap() as u64);
+    // When the extra wait costs more than scanning, the engine skips the filter.
+    let (offset, size) = column.byte_range();
+    let reads = ranges(&file, None, Some(101), 30_000_000, 0);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0], offset..offset + size);
+    let expected = reader
+        .build()
+        .unwrap()
+        .map(|batch| {
+            batch
+                .unwrap()
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .filter(|&&n| n == 102)
+                .count()
+        })
+        .sum();
+    ranges(&file, None, Some(102), 100_000, expected);
 }
 
 #[test]

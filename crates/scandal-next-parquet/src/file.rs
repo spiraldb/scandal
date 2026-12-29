@@ -441,31 +441,37 @@ fn column_chunk(
 }
 
 #[derive(Debug)]
-struct Bloom(Arc<ParquetBloom>);
+struct Bloom(Arc<Option<ParquetBloom>>);
 
 impl Membership for Bloom {
     fn excludes(&self, clause: &MembershipClause) -> bool {
-        self.0.excludes(clause)
+        self.0
+            .as_ref()
+            .as_ref()
+            .is_some_and(|filter| filter.excludes(clause))
     }
 }
 
-/// A length in the footer lets this index be priced independently of the chunk.
-fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
+/// One independently priced range covers the header and bitset.
+fn bloom(chunk: &Arc<Chunk>, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
     let footer = &chunk.footer;
     let column = chunk.meta();
     let start = u64::try_from(column.bloom_filter_offset()?).ok()?;
-    let len = u64::try_from(column.bloom_filter_length()?).ok()?;
-    let end = start.checked_add(len)?;
-    if len == 0 || end > footer.len || ParquetBloom::leaf(&footer.schema, field)? != chunk.leaf {
+    let end = match column.bloom_filter_length() {
+        Some(len) => start.checked_add(u64::try_from(len).ok()?)?,
+        None => footer.next_section(start)?,
+    };
+    if end <= start || end > footer.len || ParquetBloom::leaf(&footer.schema, field)? != chunk.leaf
+    {
         return None;
     }
     let span = footer.need(&(start..end)).ok()?;
-    let descriptor = column.column_descr_ptr();
+    let owner = Arc::clone(chunk);
     let dtype = chunk.dtype.clone();
     let rows = chunk.rows;
     let session = footer.session.clone();
     let parsed = Cell::read(span, move |bytes| {
-        let filter = ParquetBloom::decode(bytes, Arc::clone(&descriptor))?;
+        let filter = ParquetBloom::decode(bytes, owner.meta())?;
         Ok(Step::Ready(filter, bytes.len()))
     })
     .keyed_range::<ParquetBloom>(span, chunk.ordinal());
