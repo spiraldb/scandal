@@ -13,7 +13,7 @@ use vortex_error::VortexResult;
 use vortex_expr::{col, lit, lt};
 
 // PyArrow int32 "old", Parquet field ID 7, values 11..15 in two groups.
-const DATA: &[u8] = include_bytes!("../ids.parquet");
+const DATA: &[u8] = include_bytes!("../data/ids.parquet");
 
 fn write(root: &Path, mode: &str, entries: &[Value]) -> VortexResult<()> {
     let log = root.join("_delta_log");

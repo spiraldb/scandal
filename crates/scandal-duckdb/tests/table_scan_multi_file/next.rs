@@ -951,3 +951,24 @@ fn explicit_tablet_reader() -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn delta_snapshot() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-delta/tests/data"
+    );
+    let query = format!(
+        "select old, part from next_delta('{base}', version=0) where old=13
+         union all select old, part from next_delta('{base}')"
+    );
+    check_rows(
+        &rows(&conn, &query)?,
+        &rows(&conn, "select 13 as old, 7 as part")?,
+        &query,
+    );
+    Ok(())
+}

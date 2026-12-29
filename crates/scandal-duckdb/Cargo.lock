@@ -5382,6 +5382,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-delta"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-schema 60.2.0",
+ "chrono",
+ "percent-encoding",
+ "scandal",
+ "scandal-next",
+ "serde",
+ "serde_json",
+ "uuid",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-error",
+ "vortex-session",
+ "z85",
+]
+
+[[package]]
 name = "scandal-next-duckdb"
 version = "0.1.0"
 dependencies = [
@@ -5403,6 +5424,7 @@ version = "0.1.0"
 dependencies = [
  "scandal-next",
  "scandal-next-arrow",
+ "scandal-next-delta",
  "scandal-next-duckdb",
  "scandal-next-iceberg",
  "scandal-next-lance",
@@ -7911,6 +7933,12 @@ dependencies = [
  "syn 3.0.10",
  "synstructure",
 ]
+
+[[package]]
+name = "z85"
+version = "3.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6e61e59a957b7ccee15d2049f86e8bfd6f66968fcd88f018950662d9b86e675"
 
 [[package]]
 name = "zerocopy"
