@@ -6,6 +6,37 @@ use vortex_array::Canonical;
 use vortex_array::arrays::{BoolArray, bool::BoolArrayExt};
 use vortex_functions::case_when::CaseWhen;
 
+impl AggRequest {
+    pub(crate) fn conditional(&self) -> Option<(&BoundExpression, &BoundExpression, bool)> {
+        let expr = self.input()?;
+        let case = expr.as_opt::<CaseWhen>()?;
+        if case.num_when_then_pairs != 1 || self.is_floating_sum() || is_dynamic(expr) {
+            return None;
+        }
+        let zero = if case.has_else {
+            let other = expr.child(2).as_opt::<Literal>()?;
+            if !other.is_null() && other.is_zero() != Some(true) {
+                return None;
+            }
+            !other.is_null()
+        } else {
+            false
+        };
+        match self.reduction() {
+            Reduction::Count { .. }
+            | Reduction::Extremum { .. }
+            | Reduction::Sum(SumKind::Mean { .. }) => (!zero).then_some(())?,
+            Reduction::Sum(_) | Reduction::Wrapping => (),
+            _ => return None,
+        }
+        let value = expr.child(1);
+        value
+            .dtype()
+            .eq_ignore_nullability(expr.dtype())
+            .then(|| (expr.child(0), value, zero))
+    }
+}
+
 impl AggregateExprCse<'_> {
     pub(crate) fn selected(
         &mut self,
@@ -13,45 +44,10 @@ impl AggregateExprCse<'_> {
         req: &AggRequest,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(Mask, ArrayRef, bool)>> {
-        let Some(expr) = req.input() else {
+        let Some((test, value, zero)) = req.conditional() else {
             return Ok(None);
         };
-        let Some(case) = expr.as_opt::<CaseWhen>() else {
-            return Ok(None);
-        };
-        if case.num_when_then_pairs != 1 || req.is_floating_sum() || is_dynamic(expr) {
-            return Ok(None);
-        }
-        let zero = if case.has_else {
-            let Some(other) = expr.child(2).as_opt::<Literal>() else {
-                return Ok(None);
-            };
-            if !other.is_null() && other.is_zero() != Some(true) {
-                return Ok(None);
-            }
-            !other.is_null()
-        } else {
-            false
-        };
-        match req.reduction() {
-            Reduction::Count { .. }
-            | Reduction::Extremum { .. }
-            | Reduction::Sum(SumKind::Mean { .. })
-                if zero =>
-            {
-                return Ok(None);
-            }
-            Reduction::Sum(_)
-            | Reduction::Wrapping
-            | Reduction::Count { .. }
-            | Reduction::Extremum { .. } => {}
-            _ => return Ok(None),
-        }
-        let test = expr.child(0);
-        let value = expr.child(1);
-        if !value.dtype().eq_ignore_nullability(expr.dtype()) {
-            return Ok(None);
-        }
+        let expr = req.input().unwrap();
         let mask = if let Some(mask) = self.masks.get(test) {
             mask.clone()
         } else {

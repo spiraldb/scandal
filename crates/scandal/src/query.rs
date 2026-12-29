@@ -18,9 +18,10 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{col, eq, lit};
 
-use crate::condition::{Conditions, Proofs, Reading, Snapshot, is_dynamic};
+use crate::condition::{Conditions, Proofs, Reading, Snapshot, is_dynamic, may_fail};
 use crate::fields::{Field, Fields, Input};
 use crate::scan::{Query, Wanted};
+use vortex_expr::bound::{and_collect, or_collect};
 
 pub(crate) enum Output {
     Project(BoundExpression),
@@ -150,7 +151,32 @@ impl BoundQuery {
         matches!(self.output(), Output::Unnest(_))
     }
 
-    pub(crate) fn bind(root: &DType, query: Query) -> VortexResult<(Self, u64)> {
+    // Rows outside every measure contribute nothing. With one common
+    // predicate the scan also discharges the guard for every reduction.
+    fn measure_filter(requests: &mut [AggRequest]) -> Option<BoundExpression> {
+        let mut tests = Vec::new();
+        for req in requests.iter() {
+            let (test, _, zero) = req.conditional()?;
+            if zero || may_fail(test) {
+                return None;
+            }
+            if !tests.contains(test) {
+                tests.push(test.clone());
+            }
+        }
+        if tests.len() == 1 {
+            for req in requests {
+                let plain =
+                    AggRequest::expr(req.input().unwrap().child(1).clone(), req.func().clone());
+                if plain.partial_dtype() == req.partial_dtype() {
+                    *req = plain;
+                }
+            }
+        }
+        or_collect(tests)
+    }
+
+    pub(crate) fn bind(root: &DType, mut query: Query) -> VortexResult<(Self, u64)> {
         vortex_ensure!(
             root.is_struct() && !root.is_nullable(),
             "a scan needs a non-nullable struct root"
@@ -228,9 +254,17 @@ impl BoundQuery {
                         "aggregate bound to a different root dtype"
                     );
                 }
+                if keys.is_empty()
+                    && limit == u64::MAX
+                    && !query.filter.as_ref().is_some_and(may_fail)
+                    && let Some(test) = Self::measure_filter(&mut requests)
+                {
+                    query.filter = and_collect(query.filter.into_iter().chain([test]));
+                }
                 for req in &mut requests {
                     if req.func().is::<Count>()
-                        && req.top_field_ordinal().is_some()
+                        && (req.top_field_ordinal().is_some()
+                            || req.input().is_some_and(|e| e.is::<Literal>()))
                         && !req.input_dtype().is_nullable()
                         && !req.input_dtype().is_float()
                     {
