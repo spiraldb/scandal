@@ -8,9 +8,7 @@ impl crate::condition::Condition {
     // Neighbours share the answer. Cutting a stretch cannot split this test.
     pub(super) fn page_test(&self) -> Option<usize> {
         match self.input.columns[..] {
-            [col] if !self.local() && !self.expands && !self.is_advice() && !self.can_fail() => {
-                Some(col)
-            }
+            [col] if !self.expands && !self.is_advice() && !self.can_fail() => Some(col),
             _ => None,
         }
     }

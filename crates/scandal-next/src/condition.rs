@@ -123,7 +123,7 @@ impl Advice {
 pub struct Conditions(Vec<Condition>);
 
 #[derive(PartialEq, Eq, Clone, Copy)]
-enum Reading {
+pub(crate) enum Reading {
     Fixed,
     // An exact expression or a hint sharing its strip’s inputs.
     Strip,
@@ -190,32 +190,30 @@ impl Conditions {
         Self::build(&mut Fields::new(dtype), filter, &[], Reading::Fixed)
     }
 
-    pub(crate) fn scan(
-        schema: &mut Fields,
-        filter: Option<&BoundExpression>,
-        advice: &[Advice],
-        shared: bool,
-    ) -> VortexResult<Self> {
-        Self::build(
-            schema,
-            filter,
-            advice,
-            if shared {
-                Reading::Strip
-            } else {
-                Reading::Advice
-            },
-        )
-    }
-
+    /// A poll publishes all the independent hints from one snapshot. Take
+    /// their locks in query order so an older poll cannot overwrite a newer one.
     pub(crate) fn refresh(&self) {
+        let mut hints = self
+            .iter()
+            .filter(|c| c.reading == Reading::Advice)
+            .peekable();
+        if hints.peek().is_none() {
+            return;
+        }
         let mut snapshot = Snapshot::default();
-        for test in self.iter().filter(|c| c.reading == Reading::Advice) {
-            test.refresh(&mut snapshot);
+        let mut held = SmallVec::<[_; 2]>::new();
+        for c in hints {
+            let Some(proofs) = c.proofs.try_lock() else {
+                return;
+            };
+            held.push((c, proofs));
+        }
+        for (c, proofs) in &mut held {
+            c.refresh(&mut snapshot, proofs);
         }
     }
 
-    fn build(
+    pub(crate) fn build(
         schema: &mut Fields,
         filter: Option<&BoundExpression>,
         advice: &[Advice],
@@ -332,7 +330,7 @@ impl Condition {
         };
         let fields = schema.read(ScanMasks::referenced_field_masks(&expr))?;
         let input = schema.input(&fields, &expr)?;
-        let fallible = !is_advice && may_fail(&expr);
+        let fallible = !is_advice && (reading == Reading::Strip || may_fail(&expr));
         let initial = match reading {
             Reading::Strip => vortex_expr::bound::lit(true),
             Reading::Fixed => expr.clone(),
@@ -357,7 +355,6 @@ impl Condition {
 
     pub(crate) fn membership(&self) -> Option<&MembershipClause> {
         if self.is_advice
-            || self.local()
             || self.fallible
             || self.fields.len() != 1
             || self.fields[0].path.len() != 1
@@ -415,7 +412,7 @@ impl Condition {
 
     pub fn generation(&self) -> Generation {
         if self.reading == Reading::Advice {
-            self.refresh(&mut Snapshot::default());
+            self.refresh(&mut Snapshot::default(), &mut self.proofs.lock());
         }
         self.revision()
     }
@@ -764,8 +761,7 @@ impl Condition {
         self.proofs().filter(rows, ctx)
     }
 
-    fn refresh(&self, snapshot: &mut Snapshot) {
-        let mut proofs = self.proofs.lock();
+    fn refresh(&self, snapshot: &mut Snapshot, proofs: &mut Arc<Proofs>) {
         let expr = snapshot.advice(&self.expr);
         if proofs.expr != expr {
             *proofs = Arc::new(Proofs::compile(
@@ -779,7 +775,7 @@ impl Condition {
 
     fn proofs(&self) -> Arc<Proofs> {
         if self.reading == Reading::Direct {
-            self.refresh(&mut Snapshot::default());
+            self.refresh(&mut Snapshot::default(), &mut self.proofs.lock());
         }
         self.proofs.lock().clone()
     }

@@ -18,7 +18,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{col, eq, lit};
 
-use crate::condition::{Conditions, Proofs, Snapshot, is_dynamic};
+use crate::condition::{Conditions, Proofs, Reading, Snapshot, is_dynamic};
 use crate::fields::{Field, Fields, Input};
 use crate::scan::{Query, Wanted};
 
@@ -261,9 +261,13 @@ impl BoundQuery {
             }
         };
         let projected = fields.columns.len();
-        let live = output.live();
-        let shared = live || query.filter.as_ref().is_some_and(is_dynamic);
-        let conditions = Conditions::scan(&mut fields, query.filter.as_ref(), &advice, shared)?;
+        let shared = output.live() || query.filter.as_ref().is_some_and(is_dynamic);
+        let reading = if shared {
+            Reading::Strip
+        } else {
+            Reading::Advice
+        };
+        let conditions = Conditions::build(&mut fields, query.filter.as_ref(), &advice, reading)?;
         let rows = if top.as_ref().is_some_and(|order| order.k() == 0) {
             Some(RowSet::empty())
         } else {

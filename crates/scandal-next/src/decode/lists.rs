@@ -308,11 +308,12 @@ impl<W> Arrived<'_, W> {
         let ends = map
             .new_offsets()
             .map_err(|e| vortex_err!("list lengths: {e:?}"))?;
-        // Views can stand in any order and overlap.
-        if map
-            .lists()
-            .zip(&ends)
-            .any(|(list, &end)| list.elements().start != end && !list.elements().is_empty())
+        // Offset spans are already validated in order. Only views can overlap or run backwards.
+        if sizes.is_some()
+            && map
+                .lists()
+                .zip(&ends)
+                .any(|(list, &end)| list.elements().start != end && !list.elements().is_empty())
         {
             values = values.take(
                 PrimitiveArray::from_iter(map.lists().flat_map(|l| l.elements())).into_array(),

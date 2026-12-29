@@ -16,28 +16,27 @@ pub(crate) struct Unnest {
 
 impl BoundQuery {
     pub(super) fn unnest(&mut self, limited: bool, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        let Output::Unnest(program) = self.output() else {
+        let Output::Unnest(spec) = self.output() else {
             return Ok(());
         };
-        let spec = program;
-        let own = program.column;
+        let own = spec.column;
         let fallible = spec
             .element_filter
             .iter()
             .chain(spec.post_filter.iter().flatten())
             .any(may_fail)
-            || program.dynamic;
+            || spec.dynamic;
 
         // A filter that can fail waits for the test, which sees only rows that all the others kept.
         // One that takes a null would no longer tell an empty list from one that it emptied.
-        let wanted = &program.masks;
+        let wanted = &spec.masks;
         let keep = match &spec.element_filter {
-            Some(test) if !may_fail(test) && !is_dynamic(test) && !program.null_passes(ctx)? => {
+            Some(test) if !may_fail(test) && !is_dynamic(test) && !spec.null_passes(ctx)? => {
                 Some(Keep::new(
-                    program.predicates()?.clone(),
+                    spec.predicates()?.clone(),
                     wanted.elem_filter_masks.clone(),
                     &wanted.elem_total_masks,
-                    &program.element,
+                    &spec.element,
                 ))
             }
             _ => None,
@@ -68,7 +67,7 @@ impl BoundQuery {
             || spec.post_filter.is_some()
             || self.projected > 1 && spec.element_filter.is_some()
         {
-            self.conditions.expand(program.count.clone(), fallible)?;
+            self.conditions.expand(spec.count.clone(), fallible)?;
         }
         self.unnest = Some(Unnest {
             column: own,

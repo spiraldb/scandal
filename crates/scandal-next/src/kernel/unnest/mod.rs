@@ -211,14 +211,13 @@ impl Expansion {
         counts: Option<&mut Vec<u64>>,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Batch>> {
-        let spec = self;
         let m = decoded.array.len();
         if m == 0 {
             return Ok(None);
         }
         let (list_arr, ancestor_valid_bits) = extract_list_array_and_ancestor_validity(
             &decoded.array,
-            spec.list_path.parts(),
+            self.list_path.parts(),
             exec_ctx,
         )?;
         let list_resolved = if NonLazyListLike::matches(&list_arr) {
@@ -259,7 +258,7 @@ impl Expansion {
                     view.elements(),
                 )
             } else {
-                vortex_bail!("expected list at {}", spec.list_path)
+                vortex_bail!("expected list at {}", self.list_path)
             };
         let offsets = offsets.as_slice::<u64>();
         let mapping = match &sizes {
@@ -276,9 +275,9 @@ impl Expansion {
                 elements.len() as u64,
             )
             .map_err(|e| vortex_err!("invalid UNNEST lists: {e:?}"))?;
-        let synthetic = spec.null_handling.preserves_nulls()
+        let synthetic = self.null_handling.preserves_nulls()
             && map.spans().any(|l| {
-                l.kind() != Kind::Elements && l.unnest_count(spec.null_handling, true) != 0
+                l.kind() != Kind::Elements && l.unnest_count(self.null_handling, true) != 0
             })
             && self.null_passes(exec_ctx)?;
         let project = self.input_dtype(counts.is_some()).is_some() && self.masks.project_element;
