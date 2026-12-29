@@ -9,6 +9,9 @@
 #include "duckdb/common/vector/unified_vector_format.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/planner/binder.hpp"
 
 #include "data.hpp"
 #include "error.hpp"
@@ -864,6 +867,26 @@ OperatorResultType Take(ExecutionContext &ctx, TableFunctionInput &data, DataChu
     return OperatorResultType::NEED_MORE_INPUT;
 }
 
+void SetTakeCallbacks(TableFunction &fn) {
+    fn.projection_pushdown = true;
+    fn.init_global = [](ClientContext &ctx, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+        auto global = make_uniq<TakeGlobal>();
+        duckdb_vx_error error = nullptr;
+        auto workers = TaskScheduler::GetScheduler(ctx).NumberOfThreads();
+        global->shared.reset(reinterpret_cast<CData *>(duckdb_table_take_init(workers, &error)));
+        if (error) throw IOException(IntoErrString(error));
+        return global;
+    };
+    fn.init_local = TakeLocal;
+    fn.in_out_function = Take;
+    fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {
+        if (data.local_state->Cast<TakeState>().pending) {
+            Deliver(ctx, data, {}, output);
+        }
+        return OperatorFinalizeResultType::FINISHED;
+    };
+}
+
 void ScanOptions(TableFunction &fn, const shared_ptr<TableScanInfo> &info, bool revision = false) {
     for (idx_t i = 0; i < info->required.size(); ++i) {
         auto &parameter = fn.GetSignature().GetParameter(i + 1);
@@ -952,6 +975,80 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
 
 } // namespace
 
+// Before filter pushdown both sides still expose their original bindings.
+// Preserve the join layout so parent projection maps remain valid.
+void plan_position_joins(Binder &binder, unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &node) {
+    for (auto &child : node->children) plan_position_joins(binder, root, child);
+    if (node->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) return;
+    auto &join = node->Cast<LogicalComparisonJoin>();
+    if (join.join_type != JoinType::INNER || join.conditions.size() != 1 || !join.expressions.empty()) return;
+    auto &condition = join.conditions.front();
+    if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
+        condition.GetLHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        condition.GetRHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        condition.GetLHS().GetReturnType() != LogicalType::UBIGINT ||
+        condition.GetRHS().GetReturnType() != LogicalType::UBIGINT) return;
+    for (idx_t side = 0; side < 2; ++side) {
+        if (join.children[side]->type != LogicalOperatorType::LOGICAL_GET) continue;
+        auto &get = join.children[side]->Cast<LogicalGet>();
+        if (!is_table_scan(get.function) || !get.bind_data || has_ordinality(get) ||
+            get.extra_info.sample_options || get.table_filters.HasFilters() || get.has_pushed_projection ||
+            !get.projection_ids.empty() || !get.children.empty() || get.dynamic_filters) continue;
+        auto &bind = get.bind_data->Cast<TableScanBindData>();
+        if (bind.source->position.empty()) continue;
+        const auto &pos = (side ? condition.GetRHS() : condition.GetLHS()).Cast<BoundColumnRefExpression>().Binding();
+        const auto &key = (side ? condition.GetLHS() : condition.GetRHS()).Cast<BoundColumnRefExpression>().Binding();
+        const auto &ids = get.GetColumnIds();
+        if (pos.table_index != get.table_index || pos.column_index >= ids.size() ||
+            ids[pos.column_index].GetPrimaryIndex() != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) continue;
+
+        auto &input = join.children[1-side];
+        input->ResolveOperatorTypes();
+        auto inputs = input->GetColumnBindings();
+        auto found = std::find(inputs.begin(), inputs.end(), key);
+        if (found == inputs.end() || inputs.size() != input->types.size()) continue;
+        const idx_t key_slot = found - inputs.begin();
+        const auto old = join.GetColumnBindings();
+        vector<ColumnIndex> columns;
+        auto types = bind.source->types;
+        vector<Identifier> names;
+        for (auto &name : bind.source->names) names.emplace_back(name);
+        for (auto &column : old) {
+            if (column.table_index == get.table_index) {
+                const auto &id = ids.at(column.column_index);
+                if (id.HasChildren() || (id.IsVirtualColumn() && column != pos)) return;
+                columns.emplace_back(column == pos ? types.size() + key_slot : id.GetPrimaryIndex());
+            } else {
+                auto it = std::find(inputs.begin(), inputs.end(), column);
+                if (it == inputs.end()) return;
+                columns.emplace_back(types.size() + (it - inputs.begin()));
+            }
+        }
+        auto source = make_shared_ptr<TableScanSource>(*bind.source);
+        source->key = key_slot;
+        bind.source = std::move(source);
+        vector<Identifier> input_names;
+        for (idx_t i = 0; i < inputs.size(); ++i) input_names.emplace_back("input_" + to_string(i));
+        names.insert(names.end(), input_names.begin(), input_names.end());
+        types.insert(types.end(), input->types.begin(), input->types.end());
+        TableFunction fn(Identifier("scandal_take"), {LogicalType::TABLE}, nullptr, TableScanBind);
+        SetTakeCallbacks(fn);
+        fn.verify_serialization = false;
+        auto take = make_uniq<LogicalGet>(binder.GenerateTableIndex(), BoundTableFunction(fn),
+                                         std::move(get.bind_data), std::move(types), std::move(names));
+        take->input_table_types = input->types;
+        take->input_table_names = std::move(input_names);
+        take->SetColumnIds(std::move(columns));
+        take->children.push_back(std::move(input));
+        ColumnBindingReplacer remap;
+        remap.AddReplacements(old, take->GetColumnBindings());
+        remap.stop_operator = take.get();
+        node = std::move(take);
+        remap.VisitOperator(*root);
+        return;
+    }
+}
+
 void set_table_scan_limit(FunctionData *bind_data, idx_t output_limit) {
     auto &bind = bind_data->Cast<TableScanBindData>();
     bind.output_limit = output_limit;
@@ -1027,23 +1124,7 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         Identifier take_name("scandal_take_" + string(name));
         TableFunction fn(take_name, args, nullptr, TableScanBind);
         fn.function_info = info;
-        fn.projection_pushdown = true;
-        fn.init_global = [](ClientContext &ctx, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
-            auto global = make_uniq<TakeGlobal>();
-            duckdb_vx_error error = nullptr;
-            auto workers = TaskScheduler::GetScheduler(ctx).NumberOfThreads();
-            global->shared.reset(reinterpret_cast<CData *>(duckdb_table_take_init(workers, &error)));
-            if (error) throw IOException(IntoErrString(error));
-            return global;
-        };
-        fn.init_local = TakeLocal;
-        fn.in_out_function = Take;
-        fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {
-            if (data.local_state->Cast<TakeState>().pending) {
-                Deliver(ctx, data, {}, output);
-            }
-            return OperatorFinalizeResultType::FINISHED;
-        };
+        SetTakeCallbacks(fn);
         ScanOptions(fn, info);
         CreateTableFunctionInfo take_create(std::move(fn));
         catalog.CreateFunction(transaction, take_create);

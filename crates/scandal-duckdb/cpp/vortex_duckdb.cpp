@@ -89,6 +89,7 @@ static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Lo
 }
 
 static void VortexPreOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+    plan_position_joins(input.optimizer.binder, plan, plan);
     plan_table_scan_limits(plan, ScanLimitPass::BeforeOptimization);
     plan_topn(*plan, true);
     RestoreSpatialOverrides(input.context, *plan);

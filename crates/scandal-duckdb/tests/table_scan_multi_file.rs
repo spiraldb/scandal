@@ -2029,3 +2029,33 @@ fn only_the_owning_database_counts_cached_storage() -> VortexResult<()> {
     drop(held);
     Ok(())
 }
+
+#[test]
+fn position_equality_join_reads_only_requested_rows() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("join.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY (SELECT i + 10 AS x FROM range(100000) t(i)) TO '{path}'"
+    ))?;
+    let table = format!("scandal_parquet('{path}', position='addr') t");
+    let keys =
+        "(SELECT i::UBIGINT AS p, s FROM (VALUES (6,1),(1,2),(6,3),(NULL,4),(100000,5)) v(i,s)) k";
+    let expected = rows(
+        &conn,
+        "VALUES (16::BIGINT,6::UBIGINT,1), (11,1,2), (16,6,3)",
+    )?;
+    for from in [
+        format!("{table} JOIN {keys}"),
+        format!("{keys} JOIN {table}"),
+    ] {
+        let sql = format!("SELECT x,addr,s FROM {from} ON addr=p ORDER BY s");
+        let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+        assert!(plan.to_lowercase().contains("take"), "{plan}");
+        assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
+    }
+    Ok(())
+}
