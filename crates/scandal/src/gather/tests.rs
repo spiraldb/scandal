@@ -991,6 +991,7 @@ fn closed_wave_releases_bridged_bytes_before_decode() {
         Arc::new(col),
         Config::new(crate::session::new_scan_session()),
     );
+    g.io.link.land(4096, 0, 100_000);
     g.announce(0, Arc::from([1, 0])).unwrap();
     g.end();
     while g.turn().unwrap() {}

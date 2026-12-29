@@ -102,13 +102,6 @@ impl Scheduler {
     pub(super) fn outstanding(&self) -> u64 {
         self.io.outstanding()
     }
-
-    pub(super) fn gap(&self) -> u64 {
-        self.io
-            .link
-            .gap()
-            .max((self.movement.load(Relaxed) as f64 * self.io.link.drain() as f64 / 1e9) as u64)
-    }
 }
 
 impl Driver for Scheduler {
@@ -164,26 +157,15 @@ impl Driver for Scheduler {
         }
         self.need()
     }
-    fn gap_limit(&self) -> impl Fn(&scope::Address) -> u64 {
-        let scatter = self.scattered();
-        let gap = if scatter {
-            let growth = self.grown.iter().fold((0, 0), |(read, made), c| {
-                (read + c[0].load(Relaxed), made + c[1].load(Relaxed))
-            });
-            self.io.scatter_gap(growth)
-        } else {
-            self.gap()
-        };
-        let record = self.io.pull_gap();
-        move |a| {
-            if a.record {
-                record
-            } else if scatter {
-                gap
-            } else {
-                gap.min(a.span.len.into())
-            }
+    fn gap_limit(&self) -> u64 {
+        let gap = self.io.pull_gap();
+        if !self.scattered() {
+            return gap;
         }
+        let growth = self.grown.iter().fold((0, 0), |(read, made), c| {
+            (read + c[0].load(Relaxed), made + c[1].load(Relaxed))
+        });
+        gap.min(self.io.spare_per_input(growth))
     }
     fn priority(&self) -> impl Fn(&Self::User) -> bool {
         let path = self.history.lock();

@@ -1121,7 +1121,10 @@ fn a_live_trailer_slice_lends_a_bridged_payload_until_its_last_owner_drops() {
         let slice = held.clone();
         let root = crate::plan::Directory::plan(
             plan.dtype().clone(),
-            vec![Cell::read((byte(0), byte(2)), move |(a, _)| {
+            vec![Cell::read(vec![byte(3)], move |mut parts| {
+                let Some(a) = parts.nth(1) else {
+                    return Ok(Step::More(vec![byte(0), byte(2)]));
+                };
                 if keep {
                     *slice.lock() = Some(a.clone());
                 }
@@ -1146,11 +1149,13 @@ fn a_live_trailer_slice_lends_a_bridged_payload_until_its_last_owner_drops() {
         .unwrap();
         let mut worker = scan.worker();
         assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
-        let read = scan.next_read(0).unwrap();
+        scan.next_read(0).unwrap().complete(100, Ok(vec![0].into()));
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        let read = scan.next_read(100).unwrap();
         assert_eq!(read.span().len, 3);
-        read.complete(0, Ok(vec![1, 42, 3].into()));
+        read.complete(100, Ok(vec![1, 42, 3].into()));
         assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
-        assert_eq!(scan.stats().reads, if keep { 1 } else { 2 });
+        assert_eq!(scan.stats().reads, if keep { 2 } else { 3 });
         assert_eq!(bank.drawn(), if keep { 3 } else { 0 });
         held.lock().take();
         assert_eq!(bank.drawn(), 0);
@@ -1235,7 +1240,6 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
                 },
                 source: scope::Source::Number(0),
                 shared: false,
-                record: false,
             };
             d.subscribe(vec![(addr, slot.clone())]);
             let credit =
@@ -1286,7 +1290,6 @@ fn a_cpu_handoff_rechecks_non_head_retirement_and_withdrawal() {
                     },
                     source: scope::Source::Number(0),
                     shared: false,
-                    record: false,
                 };
                 d.subscribe(vec![(addr, slot.clone())]);
                 assert!(!d.schedule(true, None));

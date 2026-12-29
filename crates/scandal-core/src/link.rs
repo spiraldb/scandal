@@ -207,15 +207,15 @@ impl Link {
         f64::from_bits(self.told[i].load(Relaxed))
     }
 
-    /// Bytes that are worth reading to save a read, never more than reads have had so far.
-    pub fn gap(&self) -> u64 {
-        (self.told(0) * self.told(4)).min(self.told(1)) as u64
+    /// A wave shares one startup among the reads that can overlap.
+    /// At full depth each additional request occupies the same share.
+    pub fn gap(&self, depth: usize) -> u64 {
+        self.capacity().round_trip_bytes() / depth.max(1) as u64
     }
 
-    /// At full depth, removing one request saves a share of a round trip.
-    /// Use the same fitted latency and throughput as evidence pricing.
-    pub fn scatter_gap(&self, depth: usize) -> u64 {
-        self.estimate().round_trip_bytes() / depth.max(1) as u64
+    /// Mean simultaneous reads, counting overlapping busy intervals once.
+    pub fn depth(&self) -> usize {
+        (self.told(3) * self.told(2) / self.told(1)).round() as usize
     }
 
     /// Transfer capacity observed across streams. Only landings can
@@ -267,25 +267,35 @@ mod tests {
     const STORE: Estimate = Estimate::OBJECT_STORE;
 
     #[test]
-    fn scattered_reads_price_the_gap_at_shared_depth() {
-        let link = Link::new(STORE);
-        assert_eq!(link.scatter_gap(100), 300_000);
-        let mut now = 0;
-        // Repeat across waves to age the initial host observation.
-        for bytes in [10_000, 40_000, 20_000, 30_000]
-            .into_iter()
-            .cycle()
-            .take(24)
-        {
-            let end = now + 50_000 + bytes * 2;
-            link.land(bytes, now, end);
-            assert_eq!(
-                link.scatter_gap(10),
-                link.estimate().round_trip_bytes() / 10
-            );
-            now = end;
+    fn gap_minimizes_work_over_all_partitions_of_one_object() {
+        // Compare exact costs in byte-nanoseconds with the depth factored out.
+        for depth in [1, 4, 17, 256] {
+            let link = Link::new(STORE);
+            let gap = link.gap(depth);
+            for stride in [1, gap, gap + 1, 1_000_000] {
+                let starts = [0, 2, stride, 2 * stride, 2 * stride + gap, 30_000_000];
+                let mut spans = starts.map(|s| s..s + 1 + s % 7);
+                spans.sort_by_key(|r| r.start);
+                let price = |mask: Option<usize>| {
+                    let mut end = 0;
+                    let mut work = 0u128;
+                    for (i, r) in spans.iter().enumerate() {
+                        if i == 0 || mask.map_or_else(
+                            || r.start.saturating_sub(end) > gap,
+                            |m| m & (1 << (i - 1)) != 0,
+                        ) {
+                            work += u128::from(STORE.latency_ns) * u128::from(STORE.bytes_per_s);
+                            end = r.start;
+                        }
+                        work += u128::from(r.end.saturating_sub(end)) * 1_000_000_000 * depth as u128;
+                        end = end.max(r.end);
+                    }
+                    work
+                };
+                let best = (0..1 << (spans.len() - 1)).map(|m| price(Some(m))).min();
+                assert_eq!(Some(price(None)), best);
+            }
         }
-        assert!(link.scatter_gap(10).abs_diff(2500) <= 1);
     }
 
     // One reader at a time, with a delay that varies by 2%.
@@ -411,7 +421,7 @@ mod tests {
         for i in 0..4096 {
             let start = i * 40_000_000;
             link.land(16_384, start, start + 30_000_000 + i % 2);
-            assert_eq!(link.gap(), 16_384);
+            assert!(link.gap(1).abs_diff(STORE.round_trip_bytes()) < 20_000);
             assert!(link.estimate().latency_ns.abs_diff(30_000_000) < 20_000);
             assert!(link.estimate().bytes_per_s.abs_diff(STORE.bytes_per_s) < 1_000_000);
         }

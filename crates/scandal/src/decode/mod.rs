@@ -332,7 +332,7 @@ impl<'a, W> Arrived<'a, W> {
                         let estimate = link.estimate();
                         let remake = estimate.cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
                         let shared_wait =
-                            (own.0 == 0).then(|| link.scatter_gap(link.flying().saturating_add(1)));
+                            (own.0 == 0).then(|| link.gap(link.flying().saturating_add(1)));
                         store.insert(key, value.clone(), weight, remake, shared_wait);
                     }
                     return Ok(Some(value.clone()));
