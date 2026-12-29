@@ -14,6 +14,8 @@
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]
 #[allow(dead_code)]
 mod common;
+#[path = "compare/nested.rs"]
+mod nested;
 #[allow(dead_code)]
 mod support;
 
@@ -283,6 +285,55 @@ fn same_rows_as_the_current_reader() -> VortexResult<()> {
             }
             println!();
         }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "paired CPU measurement with benchmarks/ab.py"]
+fn flat_cpu() -> VortexResult<()> {
+    let session = scandal_next::session::new_scan_session();
+    let batch = table().project(&[0, 1, 2, 3, 4])?;
+    let file = write(
+        &batch,
+        &Options {
+            version: ConcreteFileVersion::V2_2,
+            rows: 4000,
+            page: 8 << 20,
+            settings: vec![],
+        },
+    );
+    let cpu = || {
+        std::fs::read_to_string("/proc/thread-self/schedstat")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let link = LinkEstimate {
+        latency_ns: 100_000,
+        bytes_per_s: 3_000_000_000,
+    };
+    for _ in 0..61 {
+        let disk = Disk {
+            file: file.clone(),
+            reads: Count::new(0),
+            bytes: Count::new(0),
+        };
+        let start = std::time::Instant::now();
+        let before = cpu();
+        let got = new(&disk, None, &[0, 1, 2, 3, 4], link, &session)?;
+        assert_eq!(got.iter().map(|a| a.len()).sum::<usize>(), ROWS);
+        println!(
+            "sample,{},{},{},{}",
+            start.elapsed().as_nanos(),
+            cpu() - before,
+            disk.reads.get(),
+            disk.bytes.get()
+        );
     }
     Ok(())
 }
