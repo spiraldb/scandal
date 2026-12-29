@@ -62,13 +62,16 @@
       { label: "scandal-formats", paths: ["crates/scandal-formats/"] },
       { label: "scandal-parquet", paths: ["crates/scandal-parquet/"] },
       { label: "scandal-vortex", paths: ["crates/scandal-vortex/"] },
-      { label: "scandal-lance-file", paths: ["crates/scandal-lance-file/", "crates/scandal-lance-table/"] },
+      { label: "scandal-lance-file", paths: ["crates/scandal-lance-file/"] },
+      { label: "scandal-lance-table", paths: ["crates/scandal-lance-table/"] },
+      { label: "scandal-delta", paths: ["crates/scandal-delta/"] },
       { label: "scandal-iceberg", paths: ["crates/scandal-iceberg/"] },
       { label: "scandal-duckdb-format", paths: ["crates/scandal-duckdb-format/"] },
       { label: "scandal-arrow", paths: ["crates/scandal-arrow/"] },
       { label: "scandal-tablet", paths: ["crates/scandal-tablet/", "crates/scandal-toy/"] },
       { label: "scandal-datafusion", paths: ["crates/scandal-datafusion/"] },
-      { label: "scandal-duckdb", paths: ["crates/scandal-duckdb/"] }
+      { label: "scandal-duckdb", paths: ["crates/scandal-duckdb/"] },
+      { label: "scandal-polars", paths: ["crates/scandal-polars/", "python/scandal/"] }
     ],
 
     // Nodes in the illustrative integration graph in Figure 1.3.

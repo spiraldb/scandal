@@ -18,7 +18,7 @@
     <header class="chapter-head">
       <p class="eyebrow">Preface</p>
       <h1>ScanDAL</h1>
-      <p class="lede">ScanDAL is Vortex’s sans-I/O columnar scan engine. One engine—and all the tricks of scanning columnar data—plugged into DataFusion, DuckDB and custom hosts across Parquet, Vortex, Lance, Iceberg, DuckDB files, Arrow IPC and custom formats.</p>
+      <p class="lede">ScanDAL is Vortex’s sans-I/O columnar scan engine. One engine—and all the tricks of scanning columnar data—plugged into DataFusion, DuckDB, Python Polars and custom hosts across Parquet, Vortex, Lance, Delta Lake, Iceberg, DuckDB files, Arrow IPC and custom formats.</p>
     </header>
   </div>
   <section class="prose">
@@ -70,7 +70,7 @@
     <h3 id="part-5">Part V — Integration</h3>
     <ol class="chapter-list">
       <li><a href="hosts.html"><span class="ch-num">18</span><span class="ch-title">Sans-IO execution</span><span class="ch-promise">One core driven by DataFusion’s Tokio tasks and by DuckDB’s pipeline workers.</span></a></li>
-      <li><a href="format.html"><span class="ch-num">19</span><span class="ch-title">Implementing a format</span><span class="ch-promise">Export one Format, parse footers in a Cell, and add structure as your format allows.</span></a></li>
+      <li><a href="format.html"><span class="ch-num">19</span><span class="ch-title">Implementing a format</span><span class="ch-promise">Implement FileFormat, parse footers in a Cell, and add structure as your format allows.</span></a></li>
       <li><a href="engine.html"><span class="ch-num">20</span><span class="ch-title">Integrating a query engine</span><span class="ch-promise">Hosts supply resources and push down everything without holding scan pricing or strategy.</span></a></li>
     </ol>
     <h3 id="part-6">Part VI — Understanding performance</h3>

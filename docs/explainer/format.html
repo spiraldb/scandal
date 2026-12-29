@@ -86,7 +86,7 @@ impl FileFormat for Tablet {
           <tr><td data-th="Optional hook">Zone statistics</td><td data-th="API"><code>Evidence::Zones</code>, <code>ZoneTable</code></td><td data-th="What ScanDAL does with it">Prunes groups/pages, proves conjuncts true, folds aggregates and guides Top-N visit order.</td></tr>
           <tr><td data-th="Optional hook">Membership &amp; order</td><td data-th="API"><code>Evidence::Membership</code>, <code>Sorted</code>, <code>Index</code></td><td data-th="What ScanDAL does with it">Bloom/dictionary/bucket exclusions, sorted <code>IN</code> search, snapshot-verified candidate bitmaps.</td></tr>
           <tr><td data-th="Optional hook">Scoping &amp; cross-scan reuse</td><td data-th="API"><code>Plan::holding</code>, <code>Cell::keyed</code>, <code>keyed_range</code></td><td data-th="What ScanDAL does with it">Shares metadata across siblings and caches parsed values in <code>values::Store</code> across scans.</td></tr>
-          <tr><td data-th="Optional hook">Table-format bindings</td><td data-th="API"><code>with_field_ids</code>, <code>with_physical_columns</code>, <code>Children::typed</code></td><td data-th="What ScanDAL does with it">Lets Iceberg and Delta Lake bind by field ID, Lance tables by physical column, and decode directly into promoted types.</td></tr>
+          <tr><td data-th="Optional hook">Table-format bindings</td><td data-th="API"><code>with_field_ids</code>, <code>with_physical_columns</code>, <code>with_physical_fields</code>, <code>Children::typed</code></td><td data-th="What ScanDAL does with it">Lets Iceberg and Delta Lake bind by field ID, Lance tables by physical column or nested field path, and decode directly into promoted types.</td></tr>
         </tbody>
       </table>
     </div>
@@ -99,7 +99,7 @@ impl FileFormat for Tablet {
       <li><strong>Sound evidence:</strong> lower bounds may round down and <code>InclusiveUpper</code> may round up; set <code>min_exact</code>/<code>max_exact</code> only when attained; supply <code>nan_count</code> before float comparisons can prove true; never let <code>Membership::excludes</code> reject a stored value. A format answers for its statistics.</li>
     </ol>
 
-    <h2 id="register">Registering a format and reader sizes</h2>
+    <h2 id="register">Registering a format</h2>
     <p>The application chooses the readers for each host. A table format uses the same list to resolve data and delete files.</p>
     <pre><code>use scandal::format::Formats;
 use scandal_parquet::Parquet;
@@ -110,8 +110,7 @@ let formats = Formats::new().file(Parquet).file(DuckDb).table(Iceberg);
 scandal_datafusion::register_table_functions(&amp;ctx, formats.clone())?;
 db.register_formats(session, formats)?;</code></pre>
     <p>A file reader can bind typed options. For example, <code>scandal_duckdb(path, table)</code> selects one catalog entry. The reader checks for pending logs through <code>check(path)</code> and sets <code>trailer()</code> to false so discovery skips the suffix.</p>
-    <p>A <code>TableFormat</code> declares typed options and returns a <code>Lookup</code> that asks for paths, sizes or file contents. A bound <code>Table</code> supplies its schema and count before the scan. Iceberg can therefore wait for a filter before requesting the manifest list and skip entire manifests.</p>
-    <p>How much code does a format reader take? Measured in non-test, non-comment lines of Rust (delegating low-level decompression/parsers to existing format crates where available): <code>scandal-tablet</code> (self-contained binary format with custom codecs, dicts, lists, validity, deletes and zones) is <strong>542 lines</strong>; Arrow IPC is <strong>687</strong>; Vortex is <strong>1,093</strong>; Iceberg table layer is <strong>1,276</strong>; DuckDB files is <strong>1,310</strong>; Lance files + table is <strong>2,639</strong>; and Parquet (with V1/V2 pages, page indexes, Bloom filters, nested structs/lists/maps and Arrow fallback) is <strong>4,368 lines</strong>.</p>
+    <p>A <code>TableFormat</code> declares typed options and returns a <code>Lookup</code> that asks for paths, sizes or file contents. A bound <code>Table</code> supplies its schema and count before the scan. Iceberg can therefore wait for a filter before requesting the manifest list and skip entire manifests. See the <a href="../docs.html#formats">format support table</a> for current capabilities and limits across all shipped readers.</p>
 
     <h2 id="test">Auditing and testing a reader</h2>
     <p>ScanDAL ships a built-in structural and statistical auditor behind the <code>audit</code> feature (<code>scandal::audit::file</code> / <code>audit</code>). It eagerly walks every node of your plan and verifies:</p>

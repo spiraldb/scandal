@@ -115,10 +115,10 @@ LIMIT 2</code></pre>
     <p>When a column carries <code>Evidence::Sorted</code> or <code>Evidence::FieldOrder</code>, ScanDAL accelerates <code>col IN (...)</code> predicates by narrowing the key set against each zone’s bounds and—inside a page—checking local order and adaptively timing sequential walking versus binary/gallop search (<code>condition/keys</code>).</p>
 
     <h2 id="deletes">Deletes without renumbering</h2>
-    <p>Both <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">position deletes</a> (Iceberg Parquet delete files, Lance Arrow IPC arrays) and <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vectors</a> (Iceberg v3 Puffin vectors, Lance Roaring bitmaps) lower into <code>Plan::deletes</code> or <code>Plan::deleting</code>. Physical addresses never shift when a row is deleted: deleting row 6 in file P removes it before Top-N ranking (making winners 5 and 3 instead of 6 and 5), before <code>SUM(price)</code> (dropping 2,000 to 1,300), and inside <code>Gather</code> (reporting row 6’s ordinal as missing).</p>
+    <p>Both <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">position deletes</a> (Iceberg position-delete files, Lance Arrow IPC arrays) and <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vectors</a> (Delta Lake inline and external deletion vectors, Iceberg v3 Puffin vectors, Lance Roaring bitmaps) lower into <code>Plan::deletes</code> or <code>Plan::deleting</code>. Physical addresses never shift when a row is deleted: deleting row 6 in file P removes it before Top-N ranking (making winners 5 and 3 instead of 6 and 5), before <code>SUM(price)</code> (dropping 2,000 to 1,300), and inside <code>Gather</code> (reporting row 6’s ordinal as missing).</p>
 
     <h2 id="deferred">What is not in the engine today</h2>
-    <p>Three adjacent patterns are intentionally absent or deferred in the current engine:</p>
+    <p>Two adjacent patterns are intentionally absent or deferred in the current engine:</p>
     <ul>
       <li><strong>Reverse physical scans:</strong> ScanDAL supports forward physical order and Top-N zone visit order; reverse physical traversal is not implemented.</li>
       <li><strong>Streaming sorted-key probes:</strong> static/dynamic <code>IN</code> filters and physical-position <code>Gather</code> exist; streaming sorted-key semi/anti-joins do not.</li>

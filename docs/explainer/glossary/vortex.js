@@ -13,5 +13,5 @@ SCANDAL_GLOSSARY.define("vortex", {
   "zone-map": { def: "A table of per-zone bounds, null/NaN counts and optional sums exposed as Evidence::Zones.", where: "vortex.html#layouts", code: "ZoneTable" },
   "compressed-domain": { def: "Evaluating predicates or projections on encoded representations—such as dictionary entries or run ends—without expanding every row.", where: "vortex.html#dict", code: "" },
   "vector": { def: "A query engine’s native column representation: Arrow arrays in DataFusion or DuckDB vectors.", where: "engine.html#embed", code: "" },
-  "lowerer": { def: "A Format implementation that parses a file’s metadata in a Cell and returns a declarative Plan tree.", where: "vortex.html#layouts", code: "format::Format" }
+  "lowerer": { def: "A FileFormat implementation that parses a file’s metadata in a Cell and returns a declarative Plan tree.", where: "vortex.html#layouts", code: "format::FileFormat" }
 });
