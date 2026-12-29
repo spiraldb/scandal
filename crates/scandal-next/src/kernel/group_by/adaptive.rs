@@ -42,16 +42,12 @@ pub fn eval_grouped_partials(
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let opts = GroupByExecOpts {
-        reorderable_floats: false,
-        scratch,
-    };
     let result = eval_group_by_chunk_inner(
         batch,
         keys,
         measures,
         &mut PolicyHandle::Adaptive,
-        opts,
+        scratch,
         ctx,
     );
     scratch.release();
@@ -255,7 +251,7 @@ pub(super) fn string_slots(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
-    opts: &mut GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
@@ -269,7 +265,7 @@ pub(super) fn string_slots(
         return Ok(None);
     }
     let mut size = 1usize;
-    let codes = &mut opts.scratch.codes;
+    let codes = &mut scratch.codes;
     codes.clear();
     codes.resize(n, 0);
     for key in keys {
@@ -322,14 +318,14 @@ pub(super) fn string_slots(
             }
         }
     }
-    let groups = &mut opts.scratch.groups;
+    let groups = &mut scratch.groups;
     if groups
         .indexed(size, codes.iter().copied(), (batch, aggs), |_, _| true)
         .is_none()
     {
         return Ok(None);
     }
-    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
+    groups.aggregate(batch, keys, aggs, ctx)
 }
 
 /// Repeated references to outlined bytes act like dictionary codes. Compare
@@ -419,7 +415,6 @@ fn emit_groups(
                 rows: &[],
                 counts,
                 active: &groups.active,
-                reorderable_floats: false,
             };
             let out = if let Some(outputs) =
                 slots.fused(fused::Layout::Runs, batch, aggs, &mut groups.sums, ctx)?

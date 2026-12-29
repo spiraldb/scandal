@@ -97,7 +97,7 @@ pub(super) fn integer(
                         groups.rows.push(id);
                     }
                 }
-                let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, false, ctx)?;
+                let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, ctx)?;
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
             }
             Shape::RepeatedRuns | Shape::Runs => {

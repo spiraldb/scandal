@@ -163,7 +163,7 @@ pub(super) fn indexed(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
-    opts: &mut GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
@@ -198,7 +198,6 @@ pub(super) fn indexed(
             return Ok(None);
         }
     }
-    let scratch = &mut opts.scratch;
     let mut size = 1usize;
     scratch.codes.clear();
     scratch.codes.resize(n, 0);
@@ -268,5 +267,5 @@ pub(super) fn indexed(
     {
         return Ok(None);
     }
-    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
+    groups.aggregate(batch, keys, aggs, ctx)
 }

@@ -652,32 +652,20 @@ fn sparse_big_dictionary_group_by_and_shared_hash_cache_match_oracle() -> Vortex
     let policy = AtomicGroupByCardinalityPolicy::new();
 
     // 1. Single-key sparse big-dict GROUP BY (6 groups: 5 codes + 1 null) & DISTINCT.
-    let single = eval_group_by_chunk_with_scan_state(
-        &batch,
-        std::slice::from_ref(&k0_e),
-        &aggs,
-        &policy,
-        true,
-        &mut ctx,
-    )?
-    .execute::<StructArray>(&mut ctx)?;
+    let single = policy
+        .group(&batch, std::slice::from_ref(&k0_e), &aggs, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
     assert_eq!(single.len(), 6);
 
-    let single_distinct = eval_group_by_chunk_with_scan_state(
-        &batch,
-        std::slice::from_ref(&k0_e),
-        &[],
-        &policy,
-        true,
-        &mut ctx,
-    )?
-    .execute::<StructArray>(&mut ctx)?;
+    let single_distinct = policy
+        .group(&batch, std::slice::from_ref(&k0_e), &[], &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
     assert_eq!(single_distinct.len(), 6);
 
     // 2. Multi-key with big-dict (`dict_len > n`) exercises lazy hashing in `hashed/key.rs`.
-    let multi =
-        eval_group_by_chunk_with_scan_state(&batch, &[k0_e, k1_e], &aggs, &policy, true, &mut ctx)?
-            .execute::<StructArray>(&mut ctx)?;
+    let multi = policy
+        .group(&batch, &[k0_e, k1_e], &aggs, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
     assert!(multi.len() <= 12);
     Ok(())
 }

@@ -427,36 +427,6 @@ impl<W: Word> Inputs<W> {
     }
 }
 
-impl GroupScratch {
-    /// Scalar aggregation is a single run. Retain the ordinary accumulator
-    /// for empty inputs, nullable values and arithmetic outside proven bounds.
-    pub fn scalar_partials(
-        &mut self,
-        batch: &ArrayRef,
-        requests: &[AggRequest],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let names = group_by_field_names(0, requests.len());
-        let slots = Slots {
-            rows: &[],
-            counts: &[batch.len() as u64],
-            active: &[0],
-            reorderable_floats: false,
-        };
-        if !batch.is_empty()
-            && let Some(cols) =
-                slots.fused(Layout::Runs, batch, requests, &mut self.groups.sums, ctx)?
-        {
-            return Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array());
-        }
-        let mut state = crate::kernel::AccumulatorSet::try_new(requests)?;
-        state.accumulate_batch(batch, ctx)?;
-        state.flush_partials(names)
-    }
-}
-
-impl AggRequest {}
-
 impl Slots<'_> {
     pub(super) fn fused(
         &self,

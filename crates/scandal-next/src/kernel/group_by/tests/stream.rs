@@ -278,15 +278,11 @@ fn local_slots_keep_equal_codes_from_distinct_domains_apart() -> VortexResult<()
     let key = ChunkedArray::try_new(parts, dtype)?.into_array();
     let batch = StructArray::from_fields(&[("s", key.clone())])?.into_array();
     let mut scratch = GroupScratch::default();
-    let mut opts = GroupByExecOpts {
-        scratch: &mut scratch,
-        reorderable_floats: false,
-    };
     let out = chunks::indexed(
         &batch,
         std::slice::from_ref(&key),
         &[AggRequest::row_count()],
-        &mut opts,
+        &mut scratch,
         &mut ctx,
     )?
     .unwrap()

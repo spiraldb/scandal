@@ -62,7 +62,6 @@ pub(super) struct Slots<'a> {
     pub(super) rows: &'a [u32],
     pub(super) counts: &'a [u64],
     pub(super) active: &'a [usize],
-    pub(super) reorderable_floats: bool,
 }
 
 fn unwrap_group_by_widened(req: &AggRequest) -> Option<&BoundExpression> {
@@ -271,19 +270,15 @@ impl Slots<'_> {
             }
             // Vortex groups SumV2 by contiguous valid runs, but Mean uses
             // masked lanes. Keep those distinct reduction orders for nulls
-            // only when float sums are not reorderable.
-            let masked_float = if self.reorderable_floats {
-                false
-            } else {
-                match (&kind, &input) {
-                    (
-                        Some(FastAggKind::Sum(SumKind::SumV2 { .. } | SumKind::Nullable { .. })),
-                        Some(arr),
-                    ) if (arr.dtype().is_float() || widen_to_f64) && arr.dtype().is_nullable() => {
-                        !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()
-                    }
-                    _ => false,
+            // to preserve the requested rounding.
+            let masked_float = match (&kind, &input) {
+                (
+                    Some(FastAggKind::Sum(SumKind::SumV2 { .. } | SumKind::Nullable { .. })),
+                    Some(arr),
+                ) if (arr.dtype().is_float() || widen_to_f64) && arr.dtype().is_nullable() => {
+                    !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()
                 }
+                _ => false,
             };
             let column = if let Some(kind) = kind
                 && !masked_float
@@ -401,7 +396,6 @@ pub(super) fn singleton_groups(
                     rows: &(0..n as u32).collect::<Vec<_>>(),
                     counts: &vec![1; n],
                     active: &(0..n).collect::<Vec<_>>(),
-                    reorderable_floats: false,
                 }
                 .accumulate(
                     &kind,
@@ -459,7 +453,6 @@ mod tests {
             rows: &[1, 3, 4, 3, 1, 4, 3, 1],
             counts: &[0, 3, 0, 3, 2],
             active: &[4, 1, 3],
-            reorderable_floats: false,
         };
         let opts = NumericalAggregateOpts::include_nans();
         for input in [
@@ -526,7 +519,6 @@ mod tests {
             rows: &[1, 0, 2, 1, 0, 2, 1],
             counts: &[2, 3, 2],
             active: &[2, 0, 1],
-            reorderable_floats: false,
         };
         for input in [
             PrimitiveArray::from_option_iter([
@@ -581,7 +573,6 @@ mod tests {
                 rows: &rows,
                 counts: &counts,
                 active: &[1, 4],
-                reorderable_floats: false,
             };
             for masked in [false, true] {
                 // The first three values cancel differently under a left
@@ -702,7 +693,6 @@ mod tests {
                 rows: &rows,
                 counts: &counts,
                 active: &[0, 1, 2],
-                reorderable_floats: false,
             };
             let keys = PrimitiveArray::from_iter([0u32, 1, 2]).into_array();
             let reqs = [
@@ -757,7 +747,6 @@ mod tests {
             rows: &rows,
             counts: &counts,
             active: &[0, 1, 2],
-            reorderable_floats: false,
         };
         let keys = PrimitiveArray::from_iter([0u32, 1, 2]).into_array();
 
@@ -956,24 +945,23 @@ mod tests {
             }
         }
 
-        // Verify reorderable masked floats + direct int->f64 widening on grouped `Slots`.
+        // Verify masked floats + direct int->f64 widening on grouped `Slots`.
         let rows = [0_u32, 1, 0, 1, 0, 1];
         let counts = [3_u64, 3];
-        let reorderable = Slots {
+        let slots = Slots {
             rows: &rows,
             counts: &counts,
             active: &[0, 1],
-            reorderable_floats: true,
         };
         let keys = PrimitiveArray::from_iter([0_u32, 1]).into_array();
-        let grouped = reorderable
+        let grouped = slots
             .aggregate(&batch, vec![keys], &reqs, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
         for (idx, req) in reqs.iter().enumerate() {
             let expanded = apply_bound_rebound(batch.clone(), req.input().unwrap())?
                 .execute::<Canonical>(&mut ctx)?
                 .into_array();
-            let groups = GroupLists::new(&reorderable).gather(expanded, &mut ctx)?;
+            let groups = GroupLists::new(&slots).gather(expanded, &mut ctx)?;
             let expected = aggregate_lists(req, groups, &mut ctx)?;
             for g in 0..2 {
                 assert_eq!(
@@ -981,7 +969,7 @@ mod tests {
                         .unmasked_field(idx + 1)
                         .execute_scalar(g, &mut ctx)?,
                     expected.execute_scalar(g, &mut ctx)?,
-                    "reorderable grouped mismatch agg={idx} group={g}"
+                    "grouped mismatch agg={idx} group={g}"
                 );
             }
         }
@@ -1055,7 +1043,6 @@ mod tests {
             rows: &[0, 1, 0, 2, 1, 0],
             counts: &[3, 2, 1],
             active: &[2, 0, 1],
-            reorderable_floats: false,
         };
 
         for input in [d8, d16, d32, d64, d128_nn, d128_wide, d_dict] {

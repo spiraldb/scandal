@@ -42,13 +42,7 @@ impl SumKind {
     pub(super) fn nonempty_v2(sum: ArrayRef) -> VortexResult<ArrayRef> {
         let n = sum.len();
         let no = ConstantArray::new(Scalar::from(false), n).into_array();
-        Ok(StructArray::try_new(
-            FieldNames::from(["sum", "is_overflow", "is_empty"]),
-            vec![sum, no.clone(), no],
-            n,
-            Validity::AllValid,
-        )?
-        .into_array())
+        Self::v2(sum, no.clone(), no)
     }
 }
 
@@ -119,20 +113,13 @@ impl Slots<'_> {
     }
 
     pub(super) fn populated(&self, kind: SumKind, sum: ArrayRef) -> VortexResult<ArrayRef> {
-        let n = self.active.len();
-        let out = match kind {
-            SumKind::Wide | SumKind::Legacy | SumKind::Nullable { .. } => return Ok(sum),
-            SumKind::Mean { .. } => {
-                let counts = PrimitiveArray::from_iter(self.active.iter().map(|&s| self.counts[s]));
-                StructArray::try_new(
-                    FieldNames::from(["sum", "count"]),
-                    vec![sum, counts.into_array()],
-                    n,
-                    Validity::NonNullable,
-                )?
-            }
-            SumKind::SumV2 { .. } => return SumKind::nonempty_v2(sum),
-        };
-        Ok(out.into_array())
+        match kind {
+            SumKind::Mean { .. } => SumKind::mean(
+                sum,
+                PrimitiveArray::from_iter(self.active.iter().map(|&s| self.counts[s])).into_array(),
+            ),
+            SumKind::SumV2 { .. } => SumKind::nonempty_v2(sum),
+            _ => Ok(sum),
+        }
     }
 }

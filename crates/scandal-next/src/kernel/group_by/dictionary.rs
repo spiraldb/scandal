@@ -125,7 +125,7 @@ pub(super) fn try_eval_dict_key_group_by(
     dict: ArrayView<'_, Dict>,
     key_dtype: &DType,
     aggs: &[AggRequest],
-    opts: &mut GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let raw_values = dict.values();
@@ -198,7 +198,7 @@ pub(super) fn try_eval_dict_key_group_by(
     }
 
     let track = aggs.iter().any(|a| !a.is_row_count());
-    let groups = &mut opts.scratch.groups;
+    let groups = &mut scratch.groups;
     groups.reset();
     let hit_codes = &mut groups.first;
     let row_slots = &mut groups.rows;
@@ -269,7 +269,6 @@ pub(super) fn try_eval_dict_key_group_by(
         rows: row_slots,
         counts: group_counts,
         active: active_slots,
-        reorderable_floats: opts.reorderable_floats,
     }
     .aggregate_with_sums(batch, vec![key_col], aggs, &mut groups.sums, ctx)
     .map(Some)

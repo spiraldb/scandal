@@ -254,7 +254,7 @@ pub(super) fn try_hash_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
-    opts: GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
@@ -269,13 +269,12 @@ pub(super) fn try_hash_groups(
         columns.push(column);
     }
     let track = aggs.iter().any(|a| !a.is_row_count());
-    let scratch = opts.scratch;
     let groups = &mut scratch.groups;
     if groups
         .tuple(&mut scratch.codes, keys, &columns, n, (batch, aggs))
         .is_some()
     {
-        return groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx);
+        return groups.aggregate(batch, keys, aggs, ctx);
     }
     if let [
         HashedKey::Bytes {
@@ -318,7 +317,7 @@ pub(super) fn try_hash_groups(
             |a, b| columns.iter().all(|c| c.eq_rows(a, b)),
         )
     };
-    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
+    groups.aggregate(batch, keys, aggs, ctx)
 }
 
 /// Assign a common digit to equal representatives from different dictionaries.

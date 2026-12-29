@@ -172,7 +172,7 @@ fn by_one_key(
 }
 
 #[test]
-fn scalar_products_promote_only_after_proving_each_operation_and_prefix() -> VortexResult<()> {
+fn run_products_promote_only_after_proving_each_operation_and_prefix() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let d = DecimalDType::new(38, 0);
     let wide = DecimalDType::new(39, 0);
@@ -189,7 +189,15 @@ fn scalar_products_promote_only_after_proving_each_operation_and_prefix() -> Vor
         let req = AggRequest::expr(expr.bind(batch.dtype())?, SumV2.bind(Default::default()));
         let mut scratch = GroupScratch::default();
         WIDE_CALLS.set(0);
-        let out = scratch.scalar_partials(&batch, std::slice::from_ref(&req), &mut ctx);
+        let key = PrimitiveArray::from_iter([0i32, 0]).into_array();
+        let out = adaptive::emit_runs(
+            &batch,
+            &[key],
+            std::slice::from_ref(&req),
+            &mut scratch,
+            vec![0],
+            &mut ctx,
+        );
         let Some(product) = x.checked_mul(y) else {
             assert!(
                 out.is_err(),
@@ -202,7 +210,7 @@ fn scalar_products_promote_only_after_proving_each_operation_and_prefix() -> Vor
         assert_eq!(WIDE_CALLS.get() == 0, product.checked_mul(2).is_some());
         let result = out?
             .execute::<StructArray>(&mut ctx)?
-            .unmasked_field(0)
+            .unmasked_field(1)
             .execute_scalar(0, &mut ctx)?;
         let mut acc = req.func().accumulator(&req.input_dtype())?;
         acc.combine_partials(&result)?;
