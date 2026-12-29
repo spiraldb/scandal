@@ -234,7 +234,7 @@ fn embedded_field_ids_precede_identity_partitions_then_aliases_then_defaults()
 
 #[test]
 fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexResult<()> {
-    let schema = crate::metadata::Schema {
+    let mut schema = crate::metadata::Schema {
         schema_id: 0,
         fields: vec![
             crate::metadata::Field {
@@ -288,6 +288,10 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
             },
         ],
     };
+    schema.fields.push(serde_json::from_value(json!({
+        "id":8,"name":"parent","required":false,
+        "type":{"type":"struct","fields":[{"id":9,"name":"required","type":"int","required":true}]}
+    })).map_err(|e|vortex_error::vortex_err!("{e}"))?);
     let session = &new_scan_session();
     let base_evolution = schema.evolution(session)?;
     let lowerer = schema.identity_partition_lowerer(&base_evolution);
@@ -300,6 +304,7 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
     identity_partitions.insert(5, AvroValue::TimestampNanos(1_700_000_000_000_000_000));
     identity_partitions.insert(6, AvroValue::String("us-east".into()));
     identity_partitions.insert(7, AvroValue::Null);
+    identity_partitions.insert(9, AvroValue::Null);
 
     let file = crate::metadata::DataFile {
         file_format: "PARQUET".into(),
@@ -324,6 +329,21 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
 
     let mut evo_fast = base_evolution.clone();
     lowerer.apply(&file, &mut evo_fast)?;
+    assert!(evo_fast.missing_default(9).is_some_and(Scalar::is_null));
+    let mut ids = (1..=8)
+        .map(|id| FieldIds {
+            id: Some(id),
+            children: vec![],
+        })
+        .collect::<Vec<_>>();
+    ids[7].children.push(FieldIds {
+        id: Some(10),
+        children: vec![],
+    });
+    let map = evo_fast.resolve_fields(evo_fast.table_dtype(), &ids, Names::Exact)?;
+    assert!(
+        matches!(&map[7],FieldMapping::Nested(_,children) if matches!(&children[0],FieldMapping::Constant(v) if !v.is_null()))
+    );
     for (id, expected) in (1..).zip([
         19_000i64,
         123_456,

@@ -11,20 +11,20 @@ use crate::metadata::{DataFile, Schema};
 
 /// Resolve an identity partition's ID once for the whole snapshot.
 pub struct IdentityPartitionLowerer<'a> {
-    fields: FxHashMap<i32, (&'a str, &'a DType)>,
+    fields: FxHashMap<i32, (&'a str, DType)>,
 }
 
 impl Schema {
     pub fn identity_partition_lowerer<'a>(
         &'a self,
-        evolution: &'a SchemaEvolution,
+        evolution: &SchemaEvolution,
     ) -> IdentityPartitionLowerer<'a> {
         let fields = evolution
             .row_fields()
             .into_iter()
             .filter_map(|(path, field)| {
                 let kind = self.field_type(&path)?.as_str()?;
-                (kind != "unknown").then_some((field.field_id?, (kind, &field.dtype)))
+                (kind != "unknown").then_some((field.field_id?, (kind, field.dtype)))
             })
             .collect();
         IdentityPartitionLowerer { fields }
@@ -34,7 +34,7 @@ impl Schema {
 impl IdentityPartitionLowerer<'_> {
     pub fn apply(&self, file: &DataFile, evolution: &mut SchemaEvolution) -> VortexResult<()> {
         for (&id, value) in &file.identity_partitions {
-            if let Some(&(kind, dtype)) = self.fields.get(&id) {
+            if let Some((kind, dtype)) = self.fields.get(&id) {
                 evolution.set_missing_default(id, partition_scalar(id, kind, dtype, value)?);
             }
         }

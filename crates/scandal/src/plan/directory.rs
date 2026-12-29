@@ -29,9 +29,9 @@ impl Names {
 
     // Struct children can be absent in another file. Repeated roles are
     // always present, and map keys must remain required.
-    fn merge(self, types: &[DType], optional: bool) -> VortexResult<DType> {
+    fn merge(self, types: &[DType], sampled: bool) -> VortexResult<DType> {
         let first = &types[0];
-        let nulls = (optional || types.iter().any(DType::is_nullable)).into();
+        let nulls = types.iter().any(DType::is_nullable).into();
         let mut items = Vec::new();
         Ok(match first {
             DType::Struct(..) => {
@@ -55,7 +55,14 @@ impl Names {
                 }
                 let children = fields
                     .iter()
-                    .map(|ts| self.merge(ts, true))
+                    .map(|ts| {
+                        let ty = self.merge(ts, sampled)?;
+                        Ok(if sampled || ts.len() < types.len() {
+                            ty.as_nullable()
+                        } else {
+                            ty
+                        })
+                    })
                     .collect::<VortexResult<_>>()?;
                 DType::Struct(StructFields::try_new(names.into(), children)?, nulls)
             }
@@ -71,7 +78,7 @@ impl Names {
                         _ => vortex_bail!("incompatible types {first} and {ty}"),
                     });
                 }
-                let item = Arc::new(self.merge(&items, false)?);
+                let item = Arc::new(self.merge(&items, sampled)?);
                 match first {
                     DType::FixedSizeList(_, n, _) => DType::FixedSizeList(item, *n, nulls),
                     _ => DType::List(item, nulls),
@@ -88,12 +95,10 @@ impl Names {
                     items.push(map.value_dtype());
                     sorted &= map.keys_sorted();
                 }
+                let key = self.merge(&keys, sampled)?;
+                sorted &= keys.iter().all(|k| k == &key);
                 DType::Map(
-                    MapDType::try_new(
-                        self.merge(&keys, false)?,
-                        self.merge(&items, false)?,
-                        sorted,
-                    )?,
+                    MapDType::try_new(key, self.merge(&items, sampled)?, sorted)?,
                     nulls,
                 )
             }
@@ -177,7 +182,7 @@ impl Directory {
         let mut dtype = first.dtype().clone();
         if files > 1 {
             // A later file can omit even a required field of the first file.
-            dtype = rule.merge(&[dtype], false)?;
+            dtype = rule.merge(&[dtype], true)?;
         }
         Self::bind(sample, files, footer, dtype, columns, ctx, rule)
     }

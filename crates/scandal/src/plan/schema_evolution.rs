@@ -147,24 +147,37 @@ impl SchemaEvolution {
     }
 
     /// Fields in root row coordinates. Element statistics belong to a different domain.
-    pub fn row_fields(&self) -> Vec<(Vec<FieldOrdinal>, &TargetField)> {
-        fn walk<'a>(
-            fields: &'a [TargetField],
+    pub fn row_fields(&self) -> Vec<(Vec<FieldOrdinal>, TargetField)> {
+        fn walk(
+            fields: &[TargetField],
+            enclosing: Nullability,
             path: &mut Vec<FieldOrdinal>,
-            out: &mut Vec<(Vec<FieldOrdinal>, &'a TargetField)>,
+            out: &mut Vec<(Vec<FieldOrdinal>, TargetField)>,
         ) {
             for (i, field) in fields.iter().enumerate() {
                 path.push(FieldOrdinal(i));
-                if field.dtype.is_struct() {
-                    walk(&field.children, path, out)
+                let dtype = field.dtype.union_nullability(enclosing);
+                if dtype.is_struct() {
+                    walk(&field.children, dtype.nullability(), path, out)
                 } else if !field.dtype.is_nested() {
-                    out.push((path.clone(), field))
+                    out.push((
+                        path.clone(),
+                        TargetField {
+                            dtype,
+                            ..field.clone()
+                        },
+                    ))
                 }
                 path.pop();
             }
         }
         let mut out = Vec::new();
-        walk(&self.fields, &mut Vec::new(), &mut out);
+        walk(
+            &self.fields,
+            self.table_dtype.nullability(),
+            &mut Vec::new(),
+            &mut out,
+        );
         out
     }
 
@@ -273,6 +286,8 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
         ids: &[FieldIds],
         constants: &[(usize, Scalar)],
     ) -> VortexResult<Vec<FieldMapping>> {
+        super::fields::check_names(to)?;
+        super::fields::check_names(from)?;
         let names = self.names;
         vortex_ensure!(
             !from.is_nullable() || to.is_nullable(),
@@ -368,11 +383,23 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                 }
                 out.push(FieldMapping::Physical(FieldOrdinal(i)));
             } else {
-                let value = target.default_value(
-                    target
-                        .field_id
-                        .and_then(|id| self.schema.missing_default(id)),
-                )?;
+                let supplied = target
+                    .field_id
+                    .and_then(|id| self.schema.missing_default(id));
+                // A null identity partition for a required child proves that
+                // every parent is null. The child still needs a typed slot.
+                let value = if !ty.is_nullable()
+                    && supplied.is_some_and(Scalar::is_null)
+                    && self
+                        .schema
+                        .row_fields()
+                        .iter()
+                        .any(|(_, f)| f.field_id == target.field_id && f.dtype.is_nullable())
+                {
+                    Scalar::default_value(ty)
+                } else {
+                    target.default_value(supplied)?
+                };
                 out.push(FieldMapping::Constant(value));
             }
         }

@@ -6,7 +6,7 @@ use lance_encoding::format::metadata::{ConstantLayout, PageLayout, RepDefLayer};
 use scandal::plan::Cell;
 use scandal::seam::load;
 use vortex_array::ExecutionCtx;
-use vortex_array::dtype::Nullability::Nullable;
+use vortex_array::dtype::Nullability::{NonNullable, Nullable};
 
 fn strings() -> Pages {
     Pages {

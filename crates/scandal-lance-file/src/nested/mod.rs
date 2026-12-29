@@ -14,7 +14,7 @@ pub(crate) use levels::Parts;
 use levels::Path;
 use scandal::plan::{Children, ColumnPlan as Plan, PhysicalPath, SchemaEvolution, TargetField};
 use vortex_array::arrays::{FixedSizeListArray, ListViewArray, MapArray, PrimitiveArray};
-use vortex_array::dtype::{DType, Nullability::NonNullable};
+use vortex_array::dtype::DType;
 
 use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};

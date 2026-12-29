@@ -209,7 +209,6 @@ fn plan_at(
         }
         let (ends, session) = (Arc::clone(&ends), session.clone());
         let key = path.clone();
-        let field = field.clone();
         let cell = Cell::zones(metrics.clone(), move |(data, schema, files)| {
             let kind = schema.field_type(&key);
             let zones = data
