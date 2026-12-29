@@ -6966,7 +6966,8 @@ dependencies = [
 name = "scandal-next-polars"
 version = "0.1.0"
 dependencies = [
- "arrow 60.2.0",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
  "scandal",
  "scandal-next",
  "serde_json",

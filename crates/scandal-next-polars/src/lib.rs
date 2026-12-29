@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use arrow::array::ArrayRef;
-use arrow::datatypes::{Field, Schema};
+use arrow_array::ArrayRef;
+use arrow_schema::{Field, Schema};
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::files::Reader;

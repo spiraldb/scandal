@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
+use arrow_schema::Schema;
 use scandal_next::format::{Formats, Lookup, Options, Source, Table as Snapshot};
 use scandal_next::lookup::Entry;
 use scandal_next::plan::Plan;
