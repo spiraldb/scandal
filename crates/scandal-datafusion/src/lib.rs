@@ -22,11 +22,6 @@ mod expr;
 mod files;
 mod host;
 mod join_counts;
-#[cfg(test)]
-#[path = "../../local.rs"]
-mod local;
-#[cfg(test)]
-mod local_tests;
 mod lookup;
 mod order;
 mod rules;

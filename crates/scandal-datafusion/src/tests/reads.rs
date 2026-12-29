@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 
 use crate::default_scandal_session;
 
-use scandal::lookup::Lookup;
+use scandal::lookup::{Lookup, AsyncHost};
 use scandal::scan::LinkEstimate;
 use scandal::values::Store;
 
@@ -112,6 +112,9 @@ impl ObjectStore for Gate {
             }
             tokio::task::yield_now().await;
         }
+        if options.head && self.fails.load(SeqCst) {
+            return Err(object_store::Error::Generic {store: "gate",source:"head unavailable".into()});
+        }
         if options.head {
             self.heads.fetch_add(1, SeqCst);
             return self.inner.get_opts(at, options).await;
@@ -139,6 +142,11 @@ impl ObjectStore for Gate {
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.lists.fetch_add(1, SeqCst);
         self.waits.fetch_add(1, SeqCst);
+        if self.fails.load(SeqCst) {
+            return Box::pin(futures::stream::iter([Err(object_store::Error::Generic {
+                store: "gate", source: "list unavailable".into(),
+            })]));
+        }
         self.inner.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -699,6 +707,18 @@ async fn lookup_link_follows_the_resolved_object() -> Result<()> {
             assert_ne!(link, LinkEstimate::OBJECT_STORE);
         }
     }
+    gate.put(&"folder/a b".into(), vec![1; 32].into()).await?;
+    let entries = host.list("gate://disk/folder").await.map_err(crate::to_df)?;
+    assert_eq!(entries[0].path, "gate://disk/folder/a%20b");
+    let lookup = Lookup::whole(entries[0].path.clone(), |_| Ok(Cell::ready(())), |_| Ok(Lookup::Ready(())));
+    let pending = host.pending(&lookup);
+    host.resume(&pending);
+    let files = host.files(vec![entries[0].path.clone()]).map_err(crate::to_df)?;
+    assert_eq!(files.0.pinned[0].get().unwrap().revision, entries[0].revision.clone().unwrap());
+    gate.fails.store(true, SeqCst);
+    let path = "gate://disk/list";
+    assert!(host.list(path).await.err().unwrap().to_string().contains("list unavailable"));
+    assert!(host.sizes(&[path.into()]).await.unwrap_err().to_string().contains("head unavailable"));
     Ok(())
 }
 

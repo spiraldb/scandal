@@ -197,8 +197,7 @@ impl ScandalTable {
         // Keep the validator of the pending lookup, not the whole listing.
         let first = match table.plan(None).map_err(to_df)? {
             Lookup::Ready(plan) => return snapshot(&resolver, plan, files.as_ref(), &session),
-            Lookup::Whole(path, ..) => resolver.listed.lock().remove_entry(&path),
-            _ => None,
+            lookup => resolver.pending(&lookup),
         };
         let empty = Plan::concat(table.dtype().clone(), vec![]).map_err(to_df)?;
         let files = match files {
@@ -224,9 +223,7 @@ impl ScandalTable {
         filters: &[PushedPredicate],
     ) -> Result<Self> {
         let resolver = resolver(state, &self.0.files.5, &self.0.session, &self.0.files.1);
-        if let Some((path, meta)) = &deferred.first {
-            resolver.listed.lock().insert(path.clone(), meta.clone());
-        }
+        resolver.resume(&deferred.first);
         let table = &deferred.table;
         let filter = PushedPredicate::bind_conjunction(filters, table.dtype()).map_err(to_df)?;
         let (plan, _) = table

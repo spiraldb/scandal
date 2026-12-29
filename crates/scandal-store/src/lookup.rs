@@ -1,5 +1,6 @@
 //! Resolve table lookups using the host's storage namespace.
-use crate::{Directory, Files, Location, Version};
+use crate::{Directory, Files, Location, ObjectUrl, Version};
+use scandal::lookup::Lookup;
 use futures::{TryStreamExt, future::try_join_all};
 use object_store::{ObjectMeta, ObjectStoreExt};
 use parking_lot::Mutex;
@@ -22,7 +23,7 @@ pub struct Resolver<'a> {
     store: Arc<Store>,
     bank: Arc<Memory>,
     local: Mutex<Vec<Arc<Files>>>,
-    pub listed: Mutex<HashMap<String, ObjectMeta>>,
+    listed: Mutex<HashMap<String, ObjectMeta>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -46,6 +47,19 @@ impl<'a> Resolver<'a> {
     /// Include all local manifests in validation, even across deferred lookups.
     pub fn take_local(&self) -> Vec<Arc<Files>> {
         std::mem::take(&mut *self.local.lock())
+    }
+
+    pub fn pending<T>(&self, plan: &Lookup<T>) -> Option<(String, ObjectMeta)> {
+        match plan {
+            Lookup::Whole(path, ..) => self.listed.lock().remove_entry(path),
+            _ => None,
+        }
+    }
+
+    pub fn resume(&self, first: &Option<(String, ObjectMeta)>) {
+        if let Some((path, meta)) = first {
+            self.listed.lock().insert(path.clone(), meta.clone());
+        }
     }
 
     pub fn snapshot(&self, plan: &Plan, metadata: Option<&Arc<Files>>) -> VortexResult<Arc<Files>> {
@@ -97,16 +111,10 @@ impl<'a> Resolver<'a> {
         while let Some(entry) = stream
             .try_next()
             .await
-            .map_err(|_| vortex_err!("object listing failed"))?
+            .map_err(|e| dir.error(e))?
         {
-            if let Some(name) = entry.location.filename()
-                && entry.location.parent().as_ref() == Some(dir.prefix())
-            {
-                let mut url = dir.get_url().clone();
-                url.path_segments_mut()
-                    .map_err(|_| vortex_err!("invalid directory {path}"))?
-                    .pop_if_empty()
-                    .push(name);
+            if entry.location.parent().as_ref() == Some(dir.prefix()) {
+                let url = ObjectUrl::listed_url(dir.get_url(), &entry)?;
                 let size = entry.size;
                 let modified_ms = entry.last_modified.timestamp_millis();
                 let revision = Version::Store(entry.clone()).revision();
@@ -135,7 +143,7 @@ impl<'a> Resolver<'a> {
             Location::Object(store, url) => match store.head(url.prefix()).await {
                 Ok(meta) => Ok(Some(meta.size)),
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(_) => Err(vortex_err!("object size lookup failed")),
+                Err(e) => Err(url.error(e)),
             },
         }
     }
@@ -146,16 +154,9 @@ impl<'a> Resolver<'a> {
             .map(|p| (self.locate)(p))
             .collect::<VortexResult<_>>()?;
         let list = Files::directory(locations, &[]);
-        let listed = self.listed.lock();
-        for (i, path) in paths.iter().enumerate() {
-            if matches!(list.locations[i], Location::Object(..))
-                && let Some(meta) = listed.get(path)
-            {
-                let v = list.pin(i, Version::Store(meta.clone()))?;
-                list.publish(i, v.revision());
-            }
-        }
         let files = Files::snapshot(list, Arc::clone(&self.store), self.formats.clone());
+        let listed = self.listed.lock();
+        files.pin_listing(paths.iter().map(|p| listed.get(p).cloned()))?;
         if files.4 {
             self.local.lock().push(Arc::clone(&files));
         }

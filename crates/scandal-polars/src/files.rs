@@ -255,12 +255,7 @@ impl Storage {
                 .await
                 .map_err(|_| vortex_err!("storage listing failed (HTTP requires WebDAV)"))?
             {
-                let mut u = dir.clone();
-                u.path_segments_mut()
-                    .map_err(|_| vortex_err!("invalid storage path"))?
-                    .clear()
-                    .extend(meta.location.parts().map(|s| s.as_ref().to_owned()));
-                let name = u.to_string();
+                let name = ObjectUrl::listed_url(&dir, &meta)?.to_string();
                 if pattern.as_ref().is_none_or(|p| {
                     p.matches_with(
                         meta.location

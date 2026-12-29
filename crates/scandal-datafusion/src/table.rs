@@ -26,7 +26,7 @@ use vortex_session::VortexSession;
 
 use crate::exec::ScandalExec;
 use crate::files::Selection;
-use crate::files::{Files, Location, Version};
+use crate::files::{Files, Location};
 use crate::lookup::Deferred;
 use crate::sources::{Input, expand};
 use crate::{Formats, to_df};
@@ -233,13 +233,7 @@ impl ScandalTable {
         let concurrency = state.map_or(1, |s| s.config().target_partitions());
         crate::lookup::check(state, &places, &formats, table.as_ref(), &session, &store).await?;
         let files = Files::new(places, store, table, formats).map_err(to_df)?;
-        for (i, meta) in metadata.into_iter().enumerate() {
-            if let Some(meta) = meta
-                && matches!(files.0.locations[i], Location::Object(..))
-            {
-                files.0.pin(i, Version::Store(meta)).map_err(to_df)?;
-            }
-        }
+        files.pin_listing(metadata).map_err(to_df)?;
         let mut ctx = ExecutionCtx::new(session.clone());
         let load = |i| files.load(i, &session, Arc::clone(&bank));
         let plan = if union {

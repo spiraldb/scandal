@@ -2,14 +2,14 @@
 use arrow_array::RecordBatch;
 use futures::future::try_join_all;
 use object_store::ObjectMeta;
-use scandal::format::{Lookup, Options, Source, Table as Snapshot};
+use scandal::format::{Options, Source, Table as Snapshot};
 use scandal::plan::{
     Cell, Directory, Evidence, FieldOrdinal, FloatOrder, Names, NullsOrder, Plan, SortDirection,
     Step,
 };
 use scandal::scan::{Config, LinkEstimate};
 use scandal::values::Store;
-use scandal_store::{Files, Version, lookup::Resolver};
+use scandal_store::{Files, lookup::Resolver};
 use std::sync::Arc;
 use vortex_array::{ExecutionCtx, dtype::DType, expr::BoundExpression};
 use vortex_arrow::ArrowSessionExt;
@@ -68,7 +68,7 @@ impl Bound {
             }
             Self::Table(table, input) => {
                 let resolver = host.resolver(&input.storage, &input.store);
-                resolver.listed.lock().extend(input.listed.iter().cloned());
+                resolver.resume(&input.listed);
                 let (plan, metadata) = host
                     .pool
                     .block_on(table.plan(filter)?.run_async(&resolver))?;
@@ -135,12 +135,7 @@ impl Host {
                     Some((reader, options)),
                     formats.clone(),
                 )?;
-                for (i, path) in paths.iter().enumerate() {
-                    if let Some(meta) = storage.meta(path) {
-                        let v = files.0.pin(i, Version::Store(meta))?;
-                        files.0.publish(i, v.revision());
-                    }
-                }
+                files.pin_listing(paths.iter().map(|p| storage.meta(p)))?;
                 let load = |i| files.load(i, &self.session, Arc::clone(&self.bank));
                 let sample = self
                     .pool
@@ -228,10 +223,7 @@ impl Host {
                 };
                 let open = reader.open(&paths[0], &options, formats, &self.session, link)?;
                 let (table, metadata) = self.pool.block_on(open.run_async(&resolver))?;
-                let listed = match table.plan(None)? {
-                    Lookup::Whole(path, ..) => resolver.listed.lock().remove_entry(&path),
-                    _ => None,
-                };
+                let listed = resolver.pending(&table.plan(None)?) ;
                 Bound::Table(
                     table,
                     Box::new(SnapshotInput {

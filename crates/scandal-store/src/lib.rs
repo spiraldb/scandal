@@ -12,6 +12,8 @@ use {std::os::fd::AsRawFd, std::os::unix::fs::FileExt, vortex_buffer::ByteBuffer
 use crate::local::LocalFileDriver;
 #[path = "../../local.rs"]
 mod local;
+#[cfg(test)]
+mod local_tests;
 pub mod lookup;
 #[cfg(test)]
 mod tests;
@@ -50,6 +52,15 @@ impl ObjectUrl {
             _ => "object read failed",
         };
         vortex_err!("{reason} for {self}")
+    }
+
+    pub fn listed_url(base: &Url, entry: &ObjectMeta) -> VortexResult<Url> {
+        let mut url = base.clone();
+        url.path_segments_mut()
+            .map_err(|_| vortex_err!("invalid storage path"))?
+            .clear()
+            .extend(entry.location.parts().map(|p| p.as_ref().to_owned()));
+        Ok(url)
     }
 
     pub fn prefix(&self) -> &object_store::path::Path {
@@ -381,6 +392,16 @@ impl Files {
             footers,
             formats,
         ))
+    }
+
+    pub fn pin_listing(&self, entries: impl IntoIterator<Item = Option<ObjectMeta>>) -> VortexResult<()> {
+        for (i, meta) in entries.into_iter().enumerate() {
+            if let Some(meta) = meta && matches!(self.0.locations.get(i), Some(Location::Object(..))) {
+                let version = self.0.pin(i, Version::Store(meta))?;
+                self.0.publish(i, version.revision());
+            }
+        }
+        Ok(())
     }
 
     pub fn directory(places: Vec<Location>, args: &[String]) -> Directory {

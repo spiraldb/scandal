@@ -78,11 +78,7 @@ pub(crate) async fn expand(
             }
             entries.sort_unstable_by(|a, b| a.location.cmp(&b.location));
             for meta in entries {
-                let mut file = url.get_url().clone();
-                file.path_segments_mut()
-                    .map_err(|_| datafusion::common::DataFusionError::Plan(pattern.into()))?
-                    .clear()
-                    .extend(meta.location.parts().map(|p| p.as_ref().to_owned()));
+                let file = scandal_store::ObjectUrl::listed_url(url.get_url(), &meta).map_err(to_df)?;
                 files.push((crate::files::location(state, file.as_str())?, Some(meta)));
             }
         }
