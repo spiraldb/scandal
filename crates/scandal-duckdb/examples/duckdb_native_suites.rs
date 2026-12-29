@@ -156,7 +156,7 @@ fn counters() -> [u64; 8] {
         &IO.next_migrations,
         &IO.next_rows,
         &IO.next_bytes,
-        &IO.blocked_on_reads,
+        &IO.reads_elsewhere,
     ]
     .map(|counter| counter.load(Ordering::Relaxed))
 }
@@ -189,7 +189,7 @@ fn run(
         moves,
         output,
         handed,
-        blocked,
+        remote,
     ] = delta;
     let answer = Answer::collect(result, id, engine)?;
     if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
@@ -212,7 +212,7 @@ fn run(
         expected.verify(&answer, id, engine)?;
     }
     println!(
-        "{id},{engine},{rep},{us},{cpu},{},{},{requests},{requested},{parks},{advice},{moves},{output},{handed},{blocked},{}",
+        "{id},{engine},{rep},{us},{cpu},{},{},{requests},{requested},{parks},{advice},{moves},{output},{handed},{remote},{}",
         reads - calls - 1,
         chars - bytes - overhead,
         answer.rows
@@ -347,7 +347,7 @@ fn main() -> VortexResult<()> {
     assert_eq!(queries.len(), if tpch { 22 } else { 43 });
     if phase.is_none() {
         println!(
-            "suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,handed,blocked,rows"
+            "suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,handed,remote,rows"
         );
     }
     let mut failed = false;

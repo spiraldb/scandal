@@ -8,8 +8,8 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
 
+use crate::native_io::WaitQueue;
 use parking_lot::{Condvar, Mutex};
-use scandal::sync::WaitQueue;
 use scandal_next::files::Reader as FileReader;
 use scandal_next::scan::{QueuedReader, Read, ReaderQueue, Scan};
 use vortex::error::{VortexResult, vortex_err};

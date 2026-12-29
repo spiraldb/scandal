@@ -214,7 +214,9 @@ mod tests {
         writer.write(&data).unwrap();
         writer.close().unwrap();
 
-        let table = NextTable::open([path]).await.unwrap();
+        let table = NextTable::open([path], scandal_next_formats::defaults())
+            .await
+            .unwrap();
         let io = table.files().io();
         // A filter on a field omitted from the output must also see
         // the footer and publish it. All four rows lie above zero.
@@ -259,7 +261,9 @@ mod tests {
         writer.write(&data).unwrap();
         writer.close().unwrap();
 
-        let mut table = NextTable::open([path]).await.unwrap();
+        let mut table = NextTable::open([path], scandal_next_formats::defaults())
+            .await
+            .unwrap();
         let io = table.files().io();
         let zone = Zone {
             min: Some(false.into()),

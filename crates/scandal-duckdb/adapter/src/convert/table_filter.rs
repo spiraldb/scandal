@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use itertools::Itertools;
-use scandal::compile::membership::in_list_of;
+use scandal_next::compile::membership::in_list_of;
 use tracing::debug;
 use vortex::buffer::Buffer;
 use vortex::dtype::DType;

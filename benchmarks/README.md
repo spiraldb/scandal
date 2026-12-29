@@ -18,5 +18,4 @@ Only publish results at scale factor 10 or larger, with every answer compared to
 
 Open `docs/index.html` directly, or run `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs`.
 
-The [arms](arms) folder drives the paired runs. [previous](previous) captures runs of the engine
-in `crates/scandal`.
+The [arms](arms) folder drives the paired runs.

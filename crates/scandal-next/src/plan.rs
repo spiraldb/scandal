@@ -35,8 +35,8 @@ pub use vortex_array::aggregate_fn::{
     AggregateFnVTableExt, EmptyOptions as AggregateEmptyOptions,
 };
 use vortex_array::arrays::ChunkedArray;
-use vortex_array::dtype::{DType, Nullability};
 pub use vortex_array::dtype::Field;
+use vortex_array::dtype::{DType, Nullability};
 pub use vortex_array::expr::BoundExpression;
 pub use vortex_array::scalar::NumericOperator;
 pub use vortex_array::scalar_fn::builtin::operators::{
@@ -58,7 +58,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::condition::ZoneTable;
-use crate::format::Format;
+use crate::format::FileFormat;
 use crate::ledger::Kind;
 
 mod count;
@@ -1050,9 +1050,9 @@ impl ColumnPlan {
 
 impl Plan {
     /// A file with an exact physical extent from a manifest.
-    pub fn file(rows: u64, dtype: DType, footer: Cell<Arc<Self>>, format: Format) -> Self {
+    pub fn file(rows: u64, dtype: DType, footer: Cell<Arc<Self>>, format: &dyn FileFormat) -> Self {
         let mut file = Self::unopened(rows, dtype, footer);
-        file.dense = format.dense;
+        file.dense = format.dense();
         file
     }
 

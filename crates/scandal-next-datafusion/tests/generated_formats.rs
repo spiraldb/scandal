@@ -310,7 +310,7 @@ async fn sql(cases: &[Case; 2], path: &Path, rules: bool) -> Result<()> {
         builder
     };
     let ctx = SessionContext::new_with_state(state.build());
-    let table = NextTable::open([path.to_path_buf()]).await?;
+    let table = NextTable::open([path.to_path_buf()], scandal_next_formats::defaults()).await?;
     ctx.register_table("scores", Arc::new(table))?;
 
     // The tag makes a binding swap observable even when the union is unchanged.

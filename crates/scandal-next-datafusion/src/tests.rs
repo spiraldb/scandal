@@ -51,7 +51,9 @@ pub(crate) async fn export_table(dir: &TempDir) -> NextTable {
         ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    NextTable::open([path]).await.unwrap()
+    NextTable::open([path], scandal_next_formats::defaults())
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -113,8 +115,15 @@ async fn narrow_build_side_can_be_collected() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
-    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(
+            NextTable::open([path], scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     let plan = ctx
         .sql("SELECT b.v FROM t a JOIN t b ON a.k = b.k WHERE a.v = 17")
         .await
@@ -158,11 +167,22 @@ async fn topn_preserves_winner_order_across_files() {
     let ctx = SessionContext::new_with_state(state.build());
     ctx.register_table(
         "single_file",
-        Arc::new(NextTable::open([paths[0].clone()]).await.unwrap()),
+        Arc::new(
+            NextTable::open([paths[0].clone()], scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
     )
     .unwrap();
-    ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(
+            NextTable::open(paths, scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     for (query, pushed) in [
         ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", true),
         ("SELECT * FROM t ORDER BY k DESC LIMIT 1025", true),
@@ -235,7 +255,9 @@ async fn equal_heap_keys_leave_the_tie_break_to_the_host() {
         writer.close().unwrap();
         path
     });
-    let table = NextTable::open(paths).await.unwrap();
+    let table = NextTable::open(paths, scandal_next_formats::defaults())
+        .await
+        .unwrap();
     let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
     ctx.register_table("t", Arc::new(table)).unwrap();
@@ -293,8 +315,15 @@ async fn a_limit_on_final_groups_allows_local_reduction() {
             .with_default_features(),
     );
     let ctx = SessionContext::new_with_state(state.build());
-    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(
+            NextTable::open([path], scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     for order in ["", "ORDER BY k, s"] {
         let sql = format!("SELECT k, s, count(*) FROM t GROUP BY k, s {order} LIMIT 3");
         let plan = ctx
@@ -333,7 +362,7 @@ async fn reduce_exact_physical_filters() -> datafusion::common::Result<()> {
     let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), None)?;
     writer.write(&batch)?;
     writer.close()?;
-    let table = NextTable::open([path]).await?;
+    let table = NextTable::open([path], scandal_next_formats::defaults()).await?;
     let task = SessionContext::new().task_ctx();
     let mut missed = vec![];
     let loose = binary(
@@ -539,7 +568,9 @@ async fn decimal_sums_do_not_require_manifest_counts() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     for bounded in [false, true] {
-        let mut table = NextTable::open([path.clone()]).await.unwrap();
+        let mut table = NextTable::open([path.clone()], scandal_next_formats::defaults())
+            .await
+            .unwrap();
         let inner = Arc::get_mut(&mut table.0).unwrap();
         let mut plan = Directory::plan(
             inner.plan.dtype().clone(),
@@ -598,6 +629,7 @@ async fn sources_partition_zones_precede_discovery() {
         [pattern],
         &[("part".into(), arrow_schema::DataType::Int64)],
         Some("path"),
+        scandal_next_formats::defaults(),
     )
     .await
     .unwrap();
@@ -685,8 +717,15 @@ async fn explain_scan_work() {
     }
 
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-    ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(
+            NextTable::open(paths, scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     for suffix in ["", " LIMIT 3"] {
         let sql = format!("EXPLAIN ANALYZE SELECT x FROM t WHERE x < 100{suffix}");
         let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
@@ -740,7 +779,7 @@ async fn lance_snapshot() {
     let dir = TempDir::new().unwrap();
     lance_fixture::stage(dir.path()).unwrap();
     let ctx = SessionContext::new();
-    crate::register_table_functions(&ctx).unwrap();
+    crate::register_table_functions(&ctx, scandal_next_formats::defaults()).unwrap();
     let source = format!("next_lance('{}')", dir.path().display());
     let sql = format!("SELECT derived FROM {source} ORDER BY key_id");
     let pinned = ctx.sql(&sql).await.unwrap();
@@ -785,10 +824,18 @@ async fn lance_snapshot_without_extent() {
     let dir = TempDir::new().unwrap();
     lance_fixture::stage(dir.path()).unwrap();
     let ctx = SessionContext::new();
-    crate::register_table_functions(&ctx).unwrap();
+    crate::register_table_functions(&ctx, scandal_next_formats::defaults()).unwrap();
     let path = dir.path().to_str().unwrap();
     lance_fixture::replace(dir.path(), "legacy").unwrap();
-    let table = NextTable::lance(&ctx.state(), path, None).await.unwrap();
+    let table = NextTable::open_table(
+        &ctx.state(),
+        path,
+        "lance",
+        &Default::default(),
+        scandal_next_formats::defaults(),
+    )
+    .await
+    .unwrap();
     let stats = table.statistics(&[], &Schema::empty(), &[], false, None);
     assert_eq!(stats.num_rows, datafusion::common::stats::Precision::Absent);
 }
@@ -799,7 +846,7 @@ async fn lance_snapshot_empty_survives_pruning() {
     lance_fixture::stage(dir.path()).unwrap();
     lance_fixture::replace(dir.path(), "empty").unwrap();
     let ctx = SessionContext::new();
-    crate::register_table_functions(&ctx).unwrap();
+    crate::register_table_functions(&ctx, scandal_next_formats::defaults()).unwrap();
     let sql = format!("SELECT key_id FROM next_lance('{}')", dir.path().display());
     let pinned = ctx.sql(&sql).await.unwrap();
     std::fs::remove_file(dir.path().join("_versions/18446744073709551611.manifest")).unwrap();
@@ -851,7 +898,9 @@ async fn repeated_key_ranges_choose_the_grouped_semi_join_build() {
             writer.close().unwrap();
             path
         });
-        let source = NextTable::open(paths).await.unwrap();
+        let source = NextTable::open(paths, scandal_next_formats::defaults())
+            .await
+            .unwrap();
         snapshots.push((source.clone(), source.files().io()));
         ctx.register_table(table, Arc::new(source)).unwrap();
     }

@@ -4,7 +4,9 @@
 //! Optional hash-join prefilter. Only DuckDB's hash table can confirm a match.
 
 use parking_lot::Mutex;
-use scandal::plan::{Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId, ScalarFnVTable};
+use scandal_next::plan::{
+    Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
+};
 use std::fmt;
 use std::ptr;
 use vortex::array::arrays::{BoolArray, PrimitiveArray};
@@ -88,7 +90,6 @@ pub(super) fn bind(expr: &ExpressionRef, column: &Expression) -> Option<Expressi
 }
 
 pub(crate) fn register(session: &VortexSession) {
-    // A session without statistics uses Scandal's built-in pruning rules.
     let Some(stats) = session.get_opt::<StatsSession>() else {
         return;
     };

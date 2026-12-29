@@ -96,7 +96,7 @@ pub(crate) fn try_or_else<T>(
     let result = catch_unwind(AssertUnwindSafe(|| function().map_err(|e| e.to_string())))
         .unwrap_or_else(|panic| {
             Err(format!(
-                "Scandal callback panicked: {}",
+                "ScanDAL callback panicked: {}",
                 panic_message(&*panic)
             ))
         });

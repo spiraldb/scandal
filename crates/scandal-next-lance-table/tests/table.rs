@@ -16,6 +16,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::{Int64Array, StructArray};
 use arrow_schema::{DataType, Field};
@@ -27,11 +28,12 @@ use lance_file::version::LanceFileVersion;
 use lance_table::format::{DeletionFileType, Manifest};
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
-use scandal_next::format::Formats;
-use scandal_next::plan::Plan;
+use scandal_next::format::{Cardinality, FileFormat, Formats, Lookup, TableFormat};
+use scandal_next::lookup::Entry;
+use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next::session::new_scan_session;
-use scandal_next_lance_table::Table;
+use scandal_next_lance_table::{Lance, Table};
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
@@ -56,12 +58,93 @@ fn object(root: &Path, path: &str) -> scandal_next::plan::Object {
     }
 }
 
-fn formats() -> vortex_error::VortexResult<Formats> {
-    Formats::new([
-        scandal_next_lance::FORMAT,
-        scandal_next_arrow::FORMAT,
-        scandal_next_tablet::FORMAT,
-    ])
+fn formats() -> Formats {
+    Formats::new()
+        .file(scandal_next_lance::Lance)
+        .file(scandal_next_arrow::Arrow)
+        .file(scandal_next_tablet::Tablet)
+}
+
+#[derive(Debug)]
+struct CountOpens<F>(F, Arc<AtomicUsize>);
+
+impl<F: FileFormat> FileFormat for CountOpens<F> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn extensions(&self) -> &[&str] {
+        self.0.extensions()
+    }
+    fn dense(&self) -> bool {
+        self.0.dense()
+    }
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        FileFormat::open(&self.0, tail, session)
+    }
+}
+
+#[test]
+fn manifest_lookup_and_shared_readers() -> Result<()> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    let session = new_scan_session();
+    let data = Arc::new(AtomicUsize::new(0));
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let formats = Formats::new()
+        .file(CountOpens(scandal_next_lance::Lance, Arc::clone(&data)))
+        .file(CountOpens(scandal_next_arrow::Arrow, Arc::clone(&deletes)))
+        .table(Lance);
+    let request = Lance.open(
+        root,
+        &Default::default(),
+        &formats,
+        &session,
+        LinkEstimate::OBJECT_STORE,
+    )?;
+    let Lookup::List(dir, listed) = request else {
+        panic!("expected a manifest listing")
+    };
+    let paths = fs::read_dir(dir)?
+        .map(|p| {
+            Ok(Entry {
+                path: p?.path().to_str().unwrap().to_owned(),
+                ..Default::default()
+            })
+        })
+        .collect::<std::io::Result<_>>()?;
+    let Lookup::Whole(path, cell, loaded) = listed(paths)? else {
+        panic!("expected a manifest")
+    };
+    let bytes = fs::read(path)?;
+    let mut reads = 0;
+    let manifest = scandal_next::seam::load(&cell(bytes.len() as u64)?, &session, |span| {
+        reads += 1;
+        assert_eq!(
+            (span.object, span.offset, span.len as usize),
+            (0, 0, bytes.len())
+        );
+        Ok(ByteBuffer::copy_from(&bytes))
+    })?;
+    assert_eq!(reads, 1);
+    let Lookup::Sizes(paths, sized) = loaded(manifest)? else {
+        panic!("missing deletion length")
+    };
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].starts_with(&format!("{root}/_deletions/")));
+    let Lookup::Ready(table) = sized(vec![Some(fs::metadata(&paths[0])?.len())])? else {
+        panic!("unexpected metadata read")
+    };
+    assert_eq!(table.count(), Some(Cardinality::Exact(2)));
+    let Lookup::Ready(plan) = table.plan(None)? else {
+        panic!("unexpected planning request")
+    };
+    assert_eq!(plan.objects().len(), 3);
+    for _ in 0..2 {
+        plan.get(0)?;
+    }
+    assert_eq!(data.load(Ordering::Relaxed), 2);
+    assert_eq!(deletes.load(Ordering::Relaxed), 1);
+    Ok(())
 }
 
 fn listing(
@@ -90,7 +173,7 @@ fn listing(
         },
         session,
         LinkEstimate::OBJECT_STORE,
-        formats()?,
+        formats(),
     )?;
     Ok((table, paths))
 }

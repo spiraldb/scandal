@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use scandal::kernel::decimal;
-use scandal::kernel::minute::{Minute, MinuteOp};
+use scandal_next::kernel::decimal;
+use scandal_next::kernel::minute::{Minute, MinuteOp};
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;

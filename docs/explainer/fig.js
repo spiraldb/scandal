@@ -93,7 +93,7 @@
   };
 
   // ---------------------------------------------------------------- Q6 zone verdicts (generator formula)
-  // Reproduces crates/scandal-bench/src/tpch_gen.rs: order o has (o % 7) + 1 line items, order date
+  // Order o has (o % 7) + 1 line items, order date
   // 8035 + floor(o * 2404 / num_orders) + o % 5, ship date = order date + 1..90.
   // A zone's l_shipdate range is taken as [min order date + 1, max order date + 90] (every zone of
   // 8,192 rows holds the full ship-offset range). verdict: "skip" (falsified), "contained" (every row

@@ -113,7 +113,7 @@ extern "C" duckdb_state duckdb_vx_optimizer_extension_register(duckdb_database f
         auto &config = DBConfig::GetConfig(db);
         const Identifier option("scandal_aggregate_pushdown");
         if (!config.HasExtensionOption(option)) {
-            config.AddExtensionOption(option, "Push aggregates into Scandal scans", LogicalType::BOOLEAN,
+            config.AddExtensionOption(option, "Push aggregates into ScanDAL scans", LogicalType::BOOLEAN,
                                       Value::BOOLEAN(true));
         }
         RegisterMergeAggregates(*wrapper.database->instance);

@@ -17,13 +17,6 @@ extern "C" bool duckdb_vx_next_rows(const void *bind);
 extern "C" bool duckdb_vx_topn_key(void *bind, size_t index, bool descending, bool nulls_first,
                                    uint64_t limit, uint64_t offset, size_t ordinal, size_t count);
 
-extern "C" void duckdb_vx_set_zone_order(void *bind,
-                                         const char *column,
-                                         size_t column_len,
-                                         bool descending,
-                                         bool nulls_first,
-                                         uint64_t fetch);
-
 namespace duckdb {
 
 namespace {
@@ -56,13 +49,9 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
         return false;
     }
     auto bind = table_scan_ffi_bind(get.bind_data.get());
-    const bool next = duckdb_vx_next_rows(bind);
-    if (!next && (before || order.type != LogicalOperatorType::LOGICAL_TOP_N)) {
-        return false;
-    }
-    if (next && ((!before && residual) || get.dynamic_filters ||
+    if (!duckdb_vx_next_rows(bind) || (!before && residual) || get.dynamic_filters ||
         get.table_filters.HasMultiColumnFilters() || get.extra_info.sample_options ||
-        get.row_group_order_options || has_ordinality(get))) {
+        get.row_group_order_options || has_ordinality(get)) {
         return false;
     }
     const auto &columns = get.GetColumnIds();
@@ -75,9 +64,6 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
             }
             auto &ref = expr->Cast<BoundColumnRefExpression>();
             auto binding = ref.Binding();
-            if (!next && binding.table_index != proj->table_index) {
-                continue;
-            }
             if (ref.Depth() != 0 || binding.table_index != proj->table_index ||
                 binding.column_index >= proj->expressions.size()) {
                 return n != 0;
@@ -107,14 +93,6 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
         const bool desc = key.type == OrderType::DESCENDING;
         const bool first = key.null_order == OrderByNullType::NULLS_FIRST;
         const idx_t field = col.GetPrimaryIndex();
-        if (!next) {
-            // Current Scandal uses only a visit hint. It can cross filters.
-            if (field < get.names.size()) {
-                const auto &name = get.names[field].GetIdentifierName();
-                duckdb_vx_set_zone_order(bind, name.data(), name.size(), desc, first, limit + offset);
-            }
-            return false;
-        }
         if (!duckdb_vx_topn_key(bind, field, desc, first, limit, offset, n, keys.size())) {
             break;
         }

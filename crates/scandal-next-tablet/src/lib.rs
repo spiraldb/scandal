@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use scandal_next::compile::MembershipClause;
 use scandal_next::condition::{InclusiveUpper, Membership, ZoneColumns, ZoneTable};
-use scandal_next::format::Format;
+use scandal_next::format::FileFormat;
 use scandal_next::plan::{Cell, Children, Codec, ColumnPlan, Evidence, Plan, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -23,6 +23,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_error::vortex_err;
 use vortex_error::{VortexResult, vortex_ensure};
+use vortex_session::VortexSession;
 
 use fixed::Fixed;
 use footer::{Cursor, Group, Range64, footer_len, parse_footer};
@@ -294,4 +295,17 @@ fn strings(b: &[u8]) -> VortexResult<Vec<String>> {
     Ok(out)
 }
 
-pub const FORMAT: Format = Format::new("tablet", &["tablet"], |tail, _| open_tail(tail));
+#[derive(Debug, Clone, Copy)]
+pub struct Tablet;
+
+impl FileFormat for Tablet {
+    fn name(&self) -> &str {
+        "tablet"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["tablet"]
+    }
+    fn open(&self, tail: Span, _session: &VortexSession) -> Cell<Arc<Plan>> {
+        open_tail(tail)
+    }
+}

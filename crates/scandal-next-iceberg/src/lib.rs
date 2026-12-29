@@ -1,5 +1,7 @@
 //! A pinned Iceberg snapshot as a directory of unopened files.
 mod deletes;
+mod format;
+pub use format::Iceberg;
 mod file;
 mod locations;
 mod lowering;
@@ -12,7 +14,7 @@ pub use puffin_dv::PuffinDv;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
@@ -24,21 +26,6 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
 
 /// The host resolves paths to stable object numbers without opening the objects.
-pub fn plan(
-    selected: SelectedSnapshot,
-    manifests: Vec<DecodedManifest>,
-    object: impl Fn(&str) -> VortexResult<u32>,
-    session: &VortexSession,
-) -> VortexResult<Arc<Plan>> {
-    plan_with_formats(
-        selected,
-        manifests,
-        object,
-        session,
-        &Formats::new([scandal_next_parquet::FORMAT])?,
-    )
-}
-
 pub fn plan_with_formats(
     selected: SelectedSnapshot,
     manifests: Vec<DecodedManifest>,
@@ -46,6 +33,7 @@ pub fn plan_with_formats(
     session: &VortexSession,
     formats: &Formats,
 ) -> VortexResult<Arc<Plan>> {
+    formats.validate()?;
     plan_at(
         selected,
         manifests,
@@ -101,6 +89,7 @@ fn plan_at(
             object(&delete.path)?,
             delete.file_size,
             delete.row_count,
+            formats.named(&delete.file_format)?,
             session,
         )?;
         for &index in &delete.targets {
@@ -123,7 +112,7 @@ fn plan_at(
                 || data.null_counts.contains_key(&id)
                 || data.nan_counts.contains_key(&id);
         }
-        let mut records = Count::new(data.row_count).file(format);
+        let mut records = Count::new(data.row_count).file(&*format);
         if let Some(dv) = &data.dv {
             records = records.deleting(dv.row_count, dv.row_count);
         }
@@ -159,12 +148,14 @@ fn plan_at(
     let footer_session = session.clone();
     let plan_session = session.clone();
     let table_dtype = table.table_dtype().clone();
+    let footers = vec![OnceLock::new(); count];
     let mut directory = Directory::lazy(table_dtype.clone(), count, move |i| {
         let (object, size, rows, format, evolution, deletes) = files[i].clone();
         let mapping = Arc::clone(&mapping);
         let bind_session = plan_session.clone();
         let tail = Span::first(object, size, count, link);
-        let footer = Cell::read(format.open(tail, &footer_session), move |file| {
+        let input = footers[i].get_or_init(|| format.open(tail, &footer_session));
+        let footer = Cell::read(input.clone(), move |file| {
             vortex_ensure!(
                 file.rows() == rows,
                 "manifest and footer disagree on row count"
@@ -174,7 +165,7 @@ fn plan_at(
         });
         let schema = table_dtype.clone();
         Cell::read(Vec::<Span>::new(), move |_| {
-            let unopened = Plan::file(rows, schema.clone(), footer.clone(), format);
+            let unopened = Plan::file(rows, schema.clone(), footer.clone(), &*format);
             let plan = Plan::deletes_over_exact(Arc::new(unopened), Arc::clone(&deletes))?;
             Ok(scandal_next::plan::Step::Ready(Arc::new(plan), 0))
         })

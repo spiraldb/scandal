@@ -23,7 +23,7 @@ struct VortexBindResult {
 
 bool has_ordinality(const LogicalGet &get);
 bool is_table_scan(const BoundTableFunction &function);
-void set_table_scan_limit(FunctionData *bind_data, idx_t output_limit, idx_t estimated_matches);
+void set_table_scan_limit(FunctionData *bind_data, idx_t output_limit);
 void *table_scan_ffi_bind(const FunctionData *bind_data);
 void serialize_scan_state(Serializer &serializer, void *ffi_bind);
 void deserialize_scan_state(void *ffi_bind, const string &state, vector<LogicalType> &types);

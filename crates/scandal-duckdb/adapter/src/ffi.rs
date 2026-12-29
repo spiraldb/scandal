@@ -5,7 +5,6 @@ use std::ffi::c_char;
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
-use std::ptr;
 
 use crate::convert::can_push_expression;
 use crate::cpp;
@@ -21,11 +20,8 @@ use crate::duckdb::TableInitInput;
 use crate::duckdb::try_or;
 use crate::duckdb::try_or_else;
 use crate::duckdb::try_or_null;
-use crate::native_io::DuckDbReadTask;
 use crate::native_io::DuckDbTask;
-use crate::native_io::IoWait;
 use crate::native_io::Waiting;
-use crate::native_io::panic_message;
 use crate::table_function::BindState;
 use crate::table_function::Cardinality;
 use crate::table_function::cardinality;
@@ -103,7 +99,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_projection_aggreg
     })
 }
 
-/// Push grouped / DISTINCT / COUNT(DISTINCT) aggregate specification onto a Scandal scan.
+/// Push grouped / DISTINCT / COUNT(DISTINCT) aggregate specification onto a ScanDAL scan.
 ///
 /// Output columns emitted by the scan are `[k0..k(K-1), a0..a(M-1)]`.
 ///
@@ -259,29 +255,6 @@ pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
     true
 }
 
-/// Records an advisory Top-N [`ZoneRankingHint`](scandal::format::ZoneRankingHint) on a scan.
-///
-/// # Safety
-/// `bind` must be a valid `BindState` pointer, and `(column, column_len)` must be valid UTF-8.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_vx_set_zone_order(
-    bind: *mut c_void,
-    column: *const c_char,
-    column_len: usize,
-    descending: bool,
-    nulls_first: bool,
-    fetch: u64,
-) {
-    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
-    if bind.unnest.is_some() || bind.has_reduction() {
-        return;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(column.cast::<u8>(), column_len) };
-    if let Ok(name) = std::str::from_utf8(bytes) {
-        bind.topk_zone_order = Some((name.to_owned(), descending, nulls_first, fetch));
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_function_cardinality(
     bind: *const c_void,
@@ -349,35 +322,6 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_deserialize(
     })
 }
 
-pub unsafe fn push_io_task(tasks: cpp::duckdb_vx_async_tasks, task: DuckDbReadTask, io_size: u64) {
-    let task = Box::into_raw(Box::new(task));
-    unsafe { cpp::duckdb_vx_async_tasks_push(tasks, task.cast(), io_size) };
-}
-
-/// Runs a task that [`duckdb_reader_scan`] pushed. A failed read fails the scans waiting on it,
-/// not the task. A panic fails the task, and so the query, through `error`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_io_task_execute(
-    task: *mut c_void,
-    error: *mut cpp::duckdb_vx_error,
-) {
-    let task = unsafe { task.cast::<DuckDbReadTask>().as_mut() }.vortex_expect("null pointer");
-    // A panic must not unwind into DuckDB, which aborts the process on a foreign exception.
-    match catch_unwind(AssertUnwindSafe(|| task.execute())) {
-        Ok(()) => unsafe { error.write(ptr::null_mut()) },
-        Err(panic) => {
-            let msg = format!("a Vortex read task panicked: {}", panic_message(&*panic));
-            unsafe { error.write(cpp::duckdb_vx_error_create(msg.as_ptr().cast(), msg.len())) };
-        }
-    }
-}
-
-/// Frees a task that [`duckdb_reader_scan`] pushed. A read that never ran fails.
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_io_task_free(task: *mut c_void) {
-    drop(unsafe { Box::from_raw(task.cast::<DuckDbReadTask>()) });
-}
-
 /// One read at most of a task on DuckDB's async pool.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_reader_execute(reader: *mut c_void) {
@@ -411,8 +355,7 @@ unsafe fn utf8_strings(
         .collect()
 }
 
-/// Binds a table scan using the factory `duckdb_vx_register_table_scan` was
-/// given, over `paths`, with the function's extra `VARCHAR` arguments in `args`.
+/// Bind resolved paths and positional and named arguments to this registration.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
@@ -424,8 +367,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
     args: *const *const c_char,
     arg_lens: *const usize,
     arg_count: usize,
-    uses_snapshot: *mut bool,
-    has_row_ids: *mut bool,
+    allow_statistics: bool,
     positioned: bool,
     result: cpp::duckdb_bind_result,
     error: *mut cpp::duckdb_vx_error,
@@ -441,22 +383,10 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
             client_context,
             paths,
             args,
-            !uses_snapshot.is_null(),
+            allow_statistics,
             positioned,
             result,
         )?;
-        // SAFETY: only a live binder can promise to rebind on EXECUTE.
-        // Deserialization supplies null and receives no optimizer proofs.
-        if let Some(uses_snapshot) = unsafe { uses_snapshot.as_mut() } {
-            *uses_snapshot = bind.bind.pinned_reader || bind.snapshot().is_some();
-            // SAFETY: the binder provides a second writable output flag.
-            unsafe {
-                *has_row_ids = bind.bind.pinned_reader
-                    || bind
-                        .snapshot()
-                        .is_some_and(|node| node.row_domain().exact_rows().is_some())
-            };
-        }
         Ok(Data::from(Box::new(bind)).as_ptr())
     })
 }
@@ -512,9 +442,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_cardinality(
     let table = unsafe { &*table.cast::<TableBindState>() };
     let stats = unsafe { &mut *stats };
     let rows = catch_unwind(AssertUnwindSafe(|| {
-        cardinality(&table.bind, table.cardinality_inputs(), |field| {
-            table.column_facts(field)
-        })
+        cardinality(&table.bind, 1, |field| table.column_facts(field))
     }));
     if let Ok(rows) = rows {
         report_cardinality(rows, stats);
@@ -530,14 +458,13 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_init_global(
     table: *const c_void,
     input: *const cpp::duckdb_vx_tfunc_init_input,
     output_limit: u64,
-    estimated_matches: u64,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
     let input = unsafe { TableInitInput::new(&*input) };
     try_or_null(unsafe { &mut *error }, || {
         let limit = (output_limit != u64::MAX).then_some(output_limit);
-        let global = table_scan_init_global(table, &input, limit, estimated_matches)?;
+        let global = table_scan_init_global(table, &input, limit)?;
         Ok(Data::from(Box::new(global)).as_ptr())
     })
 }
@@ -572,13 +499,6 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_files(table: *const c_void) ->
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_table_scan_progress(global: *const c_void) -> f64 {
-    let global =
-        unsafe { global.cast::<TableGlobalState>().as_ref() }.vortex_expect("null pointer");
-    global.progress()
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_scan_init_local(
     global: *const c_void,
     error: *mut cpp::duckdb_vx_error,
@@ -595,7 +515,6 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_scan(
     global: *const c_void,
     local: *mut c_void,
     chunk: cpp::duckdb_data_chunk,
-    tasks: cpp::duckdb_vx_async_tasks,
     interrupt: cpp::duckdb_vx_interrupt,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_scan_status {
@@ -620,16 +539,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_scan(
                 ReaderScan::HaveMoreOutput => {
                     cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_HAVE_MORE_OUTPUT
                 }
-                ReaderScan::Blocked(IoWait::Reads(reads)) => {
-                    for read in reads {
-                        let io_size = read.io_size();
-                        unsafe { push_io_task(tasks, read, io_size) };
-                    }
-                    cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_BLOCKED_ON_READS
-                }
-                ReaderScan::Blocked(IoWait::Parked) => {
-                    cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_PARKED
-                }
+                ReaderScan::Blocked => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_PARKED,
             })
         },
     );
@@ -724,7 +634,7 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
     };
     let rows = match ids {
         Selection::IncludeByIndex(ids) => {
-            let Ok(rows) = scandal::kernel::RowSet::from_indices(
+            let Ok(rows) = scandal_next::kernel::RowSet::from_indices(
                 ids.as_slice()
                     .iter()
                     .copied()
@@ -736,7 +646,7 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
             rows
         }
         _ => match range {
-            Some(r) => scandal::kernel::RowSet::from_range(r),
+            Some(r) => scandal_next::kernel::RowSet::from_range(r),
             None => return false,
         },
     };

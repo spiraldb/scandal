@@ -66,6 +66,7 @@ pub struct ArrayExporter {
 }
 
 impl ArrayExporter {
+    #[cfg(any(test, feature = "_extension"))]
     pub fn try_new(
         array: &StructArray,
         cache: &ConversionCache,

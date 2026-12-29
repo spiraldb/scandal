@@ -1,41 +1,18 @@
-//! Readers shipped with both SQL hosts.
-use std::collections::BTreeSet;
+//! Explicit bundle for executables and test fixtures.
 use std::sync::LazyLock;
 
-pub use scandal_next::format::{Format, Formats};
-pub use scandal_next_duckdb as duckdb;
-use vortex_error::{VortexExpect, VortexResult, vortex_ensure};
+use scandal_next::format::Formats;
 
 pub fn defaults() -> Formats {
     static DEFAULTS: LazyLock<Formats> = LazyLock::new(|| {
-        Formats::new([
-            scandal_next_arrow::FORMAT,
-            scandal_next_lance::FORMAT,
-            scandal_next_parquet::FORMAT,
-            scandal_next_vortex::FORMAT,
-        ])
-        .vortex_expect("distinct names and extensions in the shipped readers")
+        Formats::new()
+            .file(scandal_next_arrow::Arrow)
+            .file(scandal_next_lance::Lance)
+            .file(scandal_next_parquet::Parquet)
+            .file(scandal_next_vortex::Vortex)
+            .table(scandal_next_iceberg::Iceberg)
+            .table(scandal_next_lance_table::Lance)
+            .table(scandal_next_duckdb::DuckDb)
     });
     DEFAULTS.clone()
-}
-
-/// Check SQL names before installing the first function.
-pub fn functions(formats: &Formats) -> VortexResult<Vec<(String, Format)>> {
-    let mut names = BTreeSet::new();
-    formats
-        .all()
-        .map(|format| {
-            let name = format.name.to_ascii_lowercase();
-            let function = if matches!(name.as_str(), "lance" | "iceberg" | "duckdb") {
-                format!("next_{name}_file")
-            } else {
-                format!("next_{name}")
-            };
-            vortex_ensure!(
-                names.insert(function.clone()),
-                "ambiguous SQL function {function}"
-            );
-            Ok((function, format))
-        })
-        .collect()
 }

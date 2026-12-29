@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! One cooperative DuckDB scan over a supplied physical plan or a lazily opened directory.
+//! One cooperative DuckDB scan over the bound table.
 
 mod files;
 mod next;
@@ -28,20 +28,8 @@ use ::vortex::error::VortexResult;
 use ::vortex::error::vortex_bail;
 use ::vortex::error::vortex_err;
 
-use crate::ObjectReader;
 use crate::duckdb::duckdb_vector_size;
-use crate::scan_request::FileRows;
-use ::vortex::scan::selection::Selection;
-use scandal::format::ExpansionRequest;
-use scandal::operator::scan::Scan;
-use scandal::operator::scan::ScanOrder;
-use scandal::plan::{Emit, PartitionSequence, Plan, RowRestriction};
 use vortex::session::VortexSession;
-
-use self::files::BoundFiles;
-#[cfg(feature = "_extension")]
-pub use self::files::file_spec;
-pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
 
 pub(crate) use self::readers::Reader;
 pub(crate) type TakeState = Option<(
@@ -54,68 +42,28 @@ use crate::duckdb::DataChunkRef;
 use crate::duckdb::TableInitInput;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
-use crate::native_io::DuckDbFileSystem;
 use crate::native_io::ReaderScan;
-use crate::registration::{Root, Source};
+use crate::registration::Source;
 use crate::table_function::Cardinality;
-use crate::{BindInput, PlanBinding, TableScan};
+use crate::{BindInput, TableScan};
 
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
-use crate::scan_v3::ScandalTableScan;
-use crate::scan_v3::ScandalWorker;
-use crate::scan_v3::is_remote_path;
+use crate::native_io::is_remote_path;
 use crate::table_function::BindState;
-use crate::table_function::GlobalState;
-use crate::table_function::finalize_scan;
-use crate::table_function::init_scan_with_projection;
-
-/// Base rows per thread for narrow scans; scaled down by projected column count for wide scans.
-/// Kept modest because DuckDB's `MaxThreads()` caps the entire downstream pipeline
-/// (joins, aggregates, filters), not only scan I/O.
-const BASE_ROWS_PER_THREAD: u64 = 32_768;
-/// Floor on rows per thread so tiny dimension tables stay single-threaded while
-/// 100K-200K tables still fan out across workers.
-const MIN_ROWS_PER_THREAD: u64 = 16_384;
-
-enum BoundSource {
-    Next(next::Bound),
-    Plan(PlanBinding),
-    Files(BoundFiles),
-}
-
 #[derive(Clone)]
 pub(crate) struct TableBindState {
     pub bind: BindState,
-    source: Arc<BoundSource>,
+    source: Arc<next::Bound>,
     pub(crate) file_count: u64,
-    cleanup: Option<fn()>,
 }
 
 impl TableBindState {
     /// Holes in a directory make its address extent an upper bound,
     /// never an estimate. Only a pinned snapshot can prove it.
     pub(crate) fn max_rows(&self) -> Option<u64> {
-        match self.source.as_ref() {
-            BoundSource::Next(file)
-                if file.query.is_some()
-                    && self.bind.unnest.is_none()
-                    && !self.bind.has_reduction() =>
-            {
-                Some(file.plan.rows())
-            }
-            _ => None,
-        }
-    }
-
-    /// Next bound the entire concatenation. Only the lazy file source
-    /// estimates the table by multiplying the first file's row count.
-    pub(crate) fn cardinality_inputs(&self) -> u64 {
-        if self.bind.pinned_reader {
-            1
-        } else {
-            self.file_count
-        }
+        (self.source.query.is_some() && self.bind.unnest.is_none() && !self.bind.has_reduction())
+            .then(|| self.source.plan.rows())
     }
 }
 
@@ -136,66 +84,36 @@ pub(crate) fn table_scan_bind(
         session,
         remote,
     };
-    let (source, dtype, rows, is_remote) = match &registration.source {
-        Source::Next {
-            format,
-            formats,
-            plans,
-            extension,
-        } => {
-            let mut file = next::Bound::bind(
-                extension,
-                (*format, formats),
-                plans.as_ref(),
-                result,
-                input,
-                client_context,
-                allow_statistics,
-            )?;
-            if positioned {
-                file.pin_positions(client_context)?;
-            }
-            let dtype = file.plan.dtype().clone();
-            let rows = file.cardinality();
-            (BoundSource::Next(file), dtype, rows, remote)
-        }
-        Source::Files { bind, .. } => {
-            let reader = bind(input)?;
-            let (files, dtype, rows) = BoundFiles::bind(
-                reader,
-                &paths,
-                &args,
-                client_context,
-                registration,
-                remote,
-                allow_statistics,
-            )?;
-            (BoundSource::Files(files), dtype, rows, remote)
-        }
-        Source::Plan(bind) => {
-            let plan = bind(input)?;
-            let (dtype, rows) = match &plan.root {
-                Root::Snapshot(root) => (root.dtype().clone(), Cardinality::of(root)),
-                Root::Execution { dtype, .. } => (dtype.clone(), Cardinality::Estimate(1)),
-            };
-            let remote = plan
-                .objects
-                .iter()
-                .any(|spec| is_remote_path(&spec.identity.location));
-            (BoundSource::Plan(plan), dtype, rows, remote)
-        }
-    };
-    let mut bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
-    bind.pinned_reader = matches!(source, BoundSource::Next(_));
+    let Source {
+        format,
+        formats,
+        plans,
+    } = &registration.source;
+    let mut file = next::Bound::bind(
+        format,
+        formats,
+        plans.as_ref(),
+        result,
+        input,
+        client_context,
+        allow_statistics,
+    )?;
+    if positioned {
+        file.pin_positions(client_context)?;
+    }
+    let dtype = file.plan.dtype().clone();
+    let rows = file.cardinality();
+    let mut bind = BindState::from_dtype(dtype, rows, session.clone(), remote, result)?;
+    bind.pinned_reader = true;
     bind.multi_file = paths.len() > 1;
     if registration.replayable {
         // A lazy directory has no validator for its unopened siblings.
         // Copies share their binding, independent opens must stay separate.
         static UNVERSIONED: AtomicU64 = AtomicU64::new(0);
-        let revision = match &source {
-            BoundSource::Next(file) if !bind.multi_file => file.revision(),
-            BoundSource::Files(files) => files.revision(),
-            _ => None,
+        let revision = if bind.multi_file {
+            None
+        } else {
+            file.revision()
         };
         bind.revision = revision.filter(|r| !r.is_empty()).unwrap_or_else(|| {
             UNVERSIONED
@@ -206,9 +124,8 @@ pub(crate) fn table_scan_bind(
     }
     Ok(TableBindState {
         bind,
-        source: Arc::new(source),
+        source: Arc::new(file),
         file_count: paths.len() as u64,
-        cleanup: registration.cleanup,
     })
 }
 
@@ -219,11 +136,6 @@ pub(crate) fn table_scan_bind(
 enum Engine {
     Next(next::Host),
     Metadata(next::Metadata),
-    Legacy {
-        global: GlobalState,
-        scan: ScandalTableScan,
-        empty_projection_rows: Option<AtomicU64>,
-    },
 }
 
 pub(crate) struct TableGlobalState {
@@ -232,20 +144,13 @@ pub(crate) struct TableGlobalState {
     max_threads: u64,
     session: VortexSession,
     sums: Vec<(usize, bool)>,
-    cleanup: Option<fn()>,
 }
 
 impl TableGlobalState {
-    fn on_worker_idle(&self) {
-        if let Some(cleanup) = self.cleanup {
-            cleanup();
-        }
-    }
     pub(crate) fn cancel(&self) {
         match &self.engine {
             Engine::Metadata(_) => {}
             Engine::Next(host) => host.reading.scan.cancel(vortex_err!("DuckDB scan failed")),
-            Engine::Legacy { scan, .. } => scan.cancel(),
         }
     }
 
@@ -260,33 +165,12 @@ impl TableGlobalState {
             _ => None,
         }
     }
-
-    /// Approximate progress percentage (`0.0..=100.0`).
-    pub(crate) fn progress(&self) -> f64 {
-        match &self.engine {
-            Engine::Metadata(_) | Engine::Next(_) => -1.0,
-            Engine::Legacy { scan, .. } => scan.progress(),
-        }
-    }
 }
 
-fn all_answer_from_metadata(plan: &Plan, request: &ExpansionRequest) -> bool {
-    match plan {
-        Plan::Lazy(node) => request.can_answer_from_metadata(node.as_ref()),
-        Plan::Concat(PartitionSequence::Stored(parts)) => parts
-            .iter()
-            .all(|part| all_answer_from_metadata(part, request)),
-        _ => false,
-    }
-}
-
-/// Initializes one table-wide Scan v3 over a lazy plan per file, on DuckDB's `FileSystem`.
-/// Opens no file eagerly.
 pub(crate) fn table_scan_init_global(
     table: &TableBindState,
     init_input: &TableInitInput,
     output_limit: Option<u64>,
-    estimated_matches: u64,
 ) -> VortexResult<TableGlobalState> {
     // A direct table function emits only the requested columns, in projection
     // order. Filters still address the complete scan column list.
@@ -322,210 +206,17 @@ pub(crate) fn table_scan_init_global(
             })
         })
         .collect::<Vec<_>>();
-    let (reader, filesystem) = match table.source.as_ref() {
-        BoundSource::Next(file) => {
-            let engine = file.start(init_input, output, output_limit)?;
-            return Ok(TableGlobalState {
-                max_threads: if matches!(engine, Engine::Metadata(_)) {
-                    1
-                } else {
-                    init_input.max_threads() as u64
-                },
-                engine,
-                cache: Arc::default(),
-                session: table.bind.session.clone(),
-                sums,
-                cleanup: table.cleanup,
-            });
-        }
-        BoundSource::Plan(plan) => (plan.reader.clone(), None),
-        BoundSource::Files(files) => match files.snapshot_reader(init_input.client_context())? {
-            Some(reader) => (Some(reader), None),
-            None => {
-                // SAFETY: the client context outlives the query's global state, and DuckDB
-                // runs or destroys every async task of the query before it ends.
-                let fs = Arc::new(unsafe {
-                    DuckDbFileSystem::new(init_input.client_context(), table.bind.session.clone())
-                });
-                (Some(Arc::clone(&fs) as Arc<dyn ObjectReader>), Some(fs))
-            }
-        },
-    };
-    let global = init_scan_with_projection(init_input, true, reader, output, &[])?;
-    let io = global
-        .native_io
-        .as_ref()
-        .vortex_expect("table scan missing native_io")
-        .clone();
-    let file_plan;
-    let (plan, registered) = match table.source.as_ref() {
-        BoundSource::Next(_) => unreachable!("initialized above"),
-        BoundSource::Plan(plan) => {
-            let registered = plan
-                .objects
-                .iter()
-                .cloned()
-                .map(|spec| io.register_object(spec))
-                .collect();
-            (plan, registered)
-        }
-        BoundSource::Files(files) => {
-            let (bound, registered) = files.plan(
-                init_input.client_context(),
-                table.bind.dtype.clone(),
-                table.bind.first_cardinality.rows(),
-                &io,
-                filesystem.as_ref(),
-            )?;
-            file_plan = bound;
-            (&file_plan, registered)
-        }
-    };
-    let base = global
-        .base_request
-        .as_ref()
-        .vortex_expect("table scan missing base request");
-    let rows = table
-        .bind
-        .first_cardinality
-        .extrapolate(table.cardinality_inputs())
-        .rows();
-    let projected_dtype = match base.emit() {
-        Emit::Project(expr) => expr.dtype(),
-        _ => &table.bind.dtype,
-    };
-    let projected_cols = projected_dtype
-        .as_struct_fields_opt()
-        .map_or(1, |s| s.nfields().max(1)) as u64;
-    let rows_per_thread = (BASE_ROWS_PER_THREAD / projected_cols).max(MIN_ROWS_PER_THREAD);
-    // A complete resident answer has one partial to publish. Leave the
-    // actual reduction to Scan, including any fallback to physical work.
-    let metadata_only = base.emit().is_scalar_aggregate() && global.filter.filter.is_none() && {
-        let expanded = base.for_expansion(&table.bind.session);
-        match table.snapshot() {
-            Some(node) => expanded.can_answer_from_metadata(node),
-            None => match &plan.root {
-                Root::Snapshot(root) => all_answer_from_metadata(root, &expanded),
-                Root::Execution { .. } => false,
-            },
-        }
-    };
-    // A zero-column scan needs the live count, including any committed deletes.
-    let empty_projection_rows = if global.aggregates.is_empty()
-        && global.filter.filter.is_none()
-        && global.filter.row_range.is_none()
-        && matches!(global.filter.row_selection, Selection::All)
-        && projected_dtype
-            .as_struct_fields_opt()
-            .is_some_and(|s| s.nfields() == 0)
-        && let Root::Snapshot(root) = &plan.root
-        && let Some(exact_rows) = Cardinality::of(root).exact_rows()
-    {
-        let rows = output_limit.map_or(exact_rows, |limit| exact_rows.min(limit));
-        Some(AtomicU64::new(rows))
-    } else {
-        None
-    };
-    let max_threads = if metadata_only {
-        1
-    } else {
-        rows.div_ceil(rows_per_thread)
-            .max(table.file_count)
-            .min(global.max_threads.max(1) as u64)
-            .max(1)
-    };
-    // Cost the input needed for LIMIT + OFFSET, not the result size.
-    // Preserve full parallelism when selectivity is unknown or the scan
-    // may have to visit every row. The estimate never trims the input.
-    let max_threads = if let Some(limit) = output_limit
-        && limit < estimated_matches
-    {
-        let demand = (u128::from(rows) * u128::from(limit)).div_ceil(u128::from(estimated_matches));
-        max_threads.min(u64::try_from(demand)?.div_ceil(rows_per_thread).max(1))
-    } else {
-        max_threads
-    };
-    let expected_workers = usize::try_from(max_threads)
-        .unwrap_or(usize::MAX)
-        .min(global.max_threads)
-        .max(1);
-
-    let request = global.scan_request(expected_workers);
-    let scheduler = Arc::clone(io.scheduler());
-    let mut builder = match &plan.root {
-        Root::Snapshot(root)
-            if global.filter.row_range.is_some()
-                || !matches!(global.filter.row_selection, Selection::All) =>
-        {
-            // Row IDs belong to this execution, not the reusable snapshot.
-            let selected = restrict_rows(root, &global)?;
-            Scan::builder_with_scheduler(selected, request, scheduler, ScanOrder::Unordered)?
-        }
-        Root::Snapshot(root) => root
-            .prepare(request, ScanOrder::Unordered)?
-            .builder(scheduler),
-        Root::Execution { dtype, create } => {
-            let root = create(&scheduler)?;
-            if root.dtype() != dtype {
-                vortex_bail!("execution plan schema does not match the bound table");
-            }
-            Scan::builder_with_scheduler(root, request, scheduler, ScanOrder::Unordered)?
-        }
-    };
-    if let Some(limit) = output_limit {
-        builder = builder.with_row_limit(limit);
-    }
-    if let Some(binding) = &plan.binding {
-        builder = builder.with_object_binding(Arc::clone(binding));
-    }
-    // Decouple Scandal compute morsels from the slice handed to each DuckDB worker
-    // (32 x 2048-row DataChunks): natural 65K morsels pass through zero-copy without
-    // extra Frontier round-trips, while oversized compute morsels (131K-1M rows) are
-    // sliced and stolen across peer workers.
-    const DUCKDB_OUTPUT_BATCH_ROWS: usize = 65_536;
-
-    let mut builder = builder
-        .with_session(table.bind.session.clone())
-        .with_target_output_batch_rows(DUCKDB_OUTPUT_BATCH_ROWS)
-        .with_predicate_timing();
-    if io.has_remote_objects() {
-        let budget = io.scheduler().limits().concurrency.max(1);
-        builder = builder.map_options(|options| {
-            options
-                .with_target_pending_expansions_per_worker(budget.min(2))
-                .with_max_expansion_permits_per_scan(budget)
-        });
-    }
-    let scan = ScandalTableScan::new(builder.start(), registered, io);
+    let engine = table.source.start(init_input, output, output_limit)?;
     Ok(TableGlobalState {
-        engine: Engine::Legacy {
-            global,
-            scan,
-            empty_projection_rows,
+        max_threads: if matches!(engine, Engine::Metadata(_)) {
+            1
+        } else {
+            init_input.max_threads() as u64
         },
-        cache: Arc::new(ConversionCache::default()),
-        max_threads,
+        engine,
+        cache: Arc::default(),
         session: table.bind.session.clone(),
         sums,
-        cleanup: table.cleanup,
-    })
-}
-
-/// DuckDB's deferred fetch identifies rows in the original file domain.
-fn restrict_rows(root: &Arc<Plan>, global: &GlobalState) -> VortexResult<Arc<Plan>> {
-    let rows = root
-        .row_domain()
-        .exact_rows()
-        .ok_or_else(|| vortex_err!("row selection requires exact positions"))?;
-    Ok(match global.filter.file_rows(rows) {
-        FileRows::All => Arc::clone(root),
-        FileRows::None => Arc::new(Plan::Empty {
-            dtype: root.dtype().clone(),
-        }),
-        FileRows::Some(set) => Arc::new(Plan::selected(
-            Arc::clone(root),
-            RowRestriction::Include(set),
-        )),
     })
 }
 
@@ -534,7 +225,6 @@ fn restrict_rows(root: &Arc<Plan>, global: &GlobalState) -> VortexResult<Arc<Pla
     reason = "Keep worker state inline for the lifetime of the partition."
 )]
 enum LocalWorker {
-    Legacy(ScandalWorker),
     Next(next::Local),
     Metadata,
 }
@@ -555,7 +245,6 @@ struct Output {
 pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalState {
     TableLocalState {
         worker: Some(match &global.engine {
-            Engine::Legacy { scan, .. } => LocalWorker::Legacy(scan.worker()),
             Engine::Next(host) => {
                 #[cfg(feature = "_test-harness")]
                 crate::native_io::NATIVE_IO_STATS
@@ -584,74 +273,6 @@ pub(crate) fn table_scan_scan(
         return Ok(ReaderScan::Finished);
     };
     let result = match (&global.engine, worker) {
-        (
-            Engine::Legacy {
-                global: state,
-                scan,
-                empty_projection_rows,
-            },
-            LocalWorker::Legacy(worker),
-        ) => {
-            if let Some(remaining) = empty_projection_rows {
-                let batch = duckdb_vector_size() as u64;
-                let taken = remaining
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        (n > 0).then(|| n.saturating_sub(batch))
-                    })
-                    .ok()
-                    .map(|n| usize::try_from(n.min(batch)).unwrap_or(usize::MAX));
-                chunk.reset();
-                return Ok(match taken {
-                    Some(len) => {
-                        chunk.set_len(len);
-                        ReaderScan::HaveMoreOutput
-                    }
-                    None => {
-                        local.worker = None;
-                        global.on_worker_idle();
-                        ReaderScan::Finished
-                    }
-                });
-            }
-            if !state.aggregates.is_empty() {
-                loop {
-                    match scan.next_array(worker, waiting) {
-                        Polled::Ready(Some(res)) => {
-                            drop(res?);
-                        }
-                        Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
-                        Polled::Ready(None) => {
-                            // Publish the partial before surrendering membership. Any
-                            // worker observing a drained scan now sees every contribution.
-                            let merged = worker.take_accumulators().and_then(|mut partial| {
-                                let mut agg = state.aggregate_state.lock();
-                                if let Some(combined) = agg.v3_accumulators.as_mut() {
-                                    combined.merge_from(&mut partial)?;
-                                }
-                                Ok(())
-                            });
-                            if let Err(err) = merged {
-                                scan.cancel();
-                                return Err(err);
-                            }
-                            local.worker = None;
-                            global.on_worker_idle();
-                            return Ok(if scan.is_drained()? && finalize_scan(state, chunk)? {
-                                ReaderScan::HaveMoreOutput
-                            } else {
-                                ReaderScan::Finished
-                            });
-                        }
-                    }
-                }
-            }
-
-            local
-                .output
-                .export(global, chunk, state.file_row_number_column_pos, || {
-                    scan.next_array(worker, waiting)
-                })
-        }
         (Engine::Metadata(state), LocalWorker::Metadata) => state.emit(chunk),
         (Engine::Next(host), LocalWorker::Next(worker)) => match &host.output {
             next::Output::Scalar(state) => host.reduce(
@@ -670,7 +291,6 @@ pub(crate) fn table_scan_scan(
     }?;
     if matches!(result, ReaderScan::Finished) {
         local.worker = None;
-        global.on_worker_idle();
     }
     Ok(result)
 }
@@ -694,7 +314,7 @@ impl Output {
                             if !array.is_empty() {
                                 // A scan batch can join chunks from multiple layout chunks.
                                 // Canonicalizing it would decode their dictionaries, so export
-                                // each chunk individually (matching V1's `file_reader.rs`).
+                                // each chunk individually.
                                 break match array.as_opt::<Chunked>() {
                                     Some(chunked) => {
                                         self.pending.extend(chunked.chunks().into_iter().rev());
@@ -704,7 +324,7 @@ impl Output {
                                 };
                             }
                         }
-                        Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
+                        Polled::Blocked => return Ok(ReaderScan::Blocked),
                     }
                 },
             };

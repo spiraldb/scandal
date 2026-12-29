@@ -16,7 +16,6 @@ use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt, stream};
-use scandal_next as scandal;
 use scandal_next::operator::scan::ColumnFacts;
 use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::Memory;
@@ -28,8 +27,10 @@ use vortex_session::VortexSession;
 
 use crate::exec::NextExec;
 use crate::files::{Files, Location, Version};
+use crate::lookup::Selection;
 use crate::sources::{Input, expand};
-use crate::{Formats, defaults, to_df};
+use crate::{Formats, to_df};
+use scandal_next::format::Table;
 
 /// A pinned file collection or table snapshot.
 #[derive(Clone)]
@@ -37,7 +38,7 @@ pub struct NextTable(pub(crate) Arc<Inner>, bool, pub(super) Option<SchemaRef>);
 
 pub(crate) struct Inner {
     pub positions: tokio::sync::OnceCell<NextTable>,
-    pub iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
+    pub snapshot: Option<(Arc<dyn Table>, Arc<RuntimeEnv>)>,
     pub files: Arc<Files>,
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
@@ -55,28 +56,32 @@ impl fmt::Debug for NextTable {
 impl NextTable {
     /// A listing takes the union of file schemas. Explicit file lists keep
     /// the first schema and check subsequent files when scanned.
-    pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
+    pub async fn open(
+        paths: impl IntoIterator<Item = impl Into<PathBuf>>,
+        formats: Formats,
+    ) -> Result<Self> {
         // The runtime already knows its width. Rediscovering the machine
         // on each bind walks the cgroup hierarchy on Linux.
         let workers = tokio::runtime::Handle::try_current()
             .map_or(1, |runtime| runtime.metrics().num_workers());
         let store = Store::with_workers(scandal_next::scan::Config::DEFAULT_MEMORY, workers);
-        Self::open_with_store(paths, store).await
+        Self::open_with_store(paths, store, formats).await
     }
 
     /// Reuse completed metadata across binds of local tables.
     pub async fn open_with_store(
         paths: impl IntoIterator<Item = impl Into<PathBuf>>,
         store: Arc<Store>,
+        formats: Formats,
     ) -> Result<Self> {
-        let formats = defaults();
+        formats.validate().map_err(to_df)?;
         let mut inputs = Vec::new();
         for path in paths {
             let path = path.into();
             if path.is_dir() || path.to_string_lossy().contains(['*', '?', '[']) {
                 let state = datafusion::prelude::SessionContext::new().state();
                 inputs
-                    .extend(expand(&state, [path.to_string_lossy()], &formats, None, false).await?);
+                    .extend(expand(&state, [path.to_string_lossy()], &formats, None, None).await?);
             } else {
                 inputs.push((Location::Path(path), None));
             }
@@ -97,8 +102,9 @@ impl NextTable {
     pub async fn open_in(
         state: &dyn Session,
         locations: impl IntoIterator<Item = impl AsRef<str>>,
+        formats: Formats,
     ) -> Result<Self> {
-        Self::open_in_with_formats(state, locations, defaults()).await
+        Self::open_in_with_formats(state, locations, formats).await
     }
 
     pub async fn open_in_with_formats(
@@ -106,9 +112,10 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
         formats: Formats,
     ) -> Result<Self> {
+        formats.validate().map_err(to_df)?;
         Self::bind(
             state,
-            expand(state, locations, &formats, None, false).await?,
+            expand(state, locations, &formats, None, None).await?,
             None,
             None,
             formats,
@@ -121,11 +128,12 @@ impl NextTable {
         state: &dyn Session,
         locations: impl IntoIterator<Item = impl AsRef<str>>,
         store: Arc<Store>,
+        formats: Formats,
     ) -> Result<Self> {
-        let formats = defaults();
+        formats.validate().map_err(to_df)?;
         Self::bind(
             state,
-            expand(state, locations, &formats, None, false).await?,
+            expand(state, locations, &formats, None, None).await?,
             Some(store),
             None,
             formats,
@@ -137,7 +145,7 @@ impl NextTable {
         state: &dyn Session,
         inputs: Vec<Input>,
         store: Option<Arc<Store>>,
-        table: Option<String>,
+        table: Option<Selection>,
         formats: Formats,
     ) -> Result<Self> {
         let pool = &state.runtime_env().memory_pool;
@@ -162,9 +170,10 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
         keys: &[(String, DataType)],
         filename: Option<&str>,
+        formats: Formats,
     ) -> Result<Self> {
-        let formats = defaults();
-        let inputs = expand(state, locations, &formats, None, false).await?;
+        formats.validate().map_err(to_df)?;
+        let inputs = expand(state, locations, &formats, None, None).await?;
         let paths = inputs
             .iter()
             .map(|(place, _)| match place {
@@ -228,7 +237,7 @@ impl NextTable {
         inputs: Vec<Input>,
         bank: Arc<Memory>,
         store: Arc<Store>,
-        table: Option<String>,
+        table: Option<Selection>,
         columns: Vec<(String, Vec<Scalar>)>,
         concurrency: usize,
         formats: Formats,
@@ -283,7 +292,7 @@ impl NextTable {
         files: Arc<Files>,
         plan: Arc<Plan>,
         session: VortexSession,
-        iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
+        snapshot: Option<(Arc<dyn Table>, Arc<RuntimeEnv>)>,
     ) -> Result<Self> {
         let schema = Arc::new(
             session
@@ -294,7 +303,7 @@ impl NextTable {
         let columns = vec![OnceLock::new(); schema.fields().len()];
         Ok(Self(
             Arc::new(Inner {
-                iceberg,
+                snapshot,
                 positions: Default::default(),
                 files,
                 plan,
@@ -400,7 +409,7 @@ impl TableProvider for NextTable {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         self.0.files.validate(None).await.map_err(to_df)?;
-        let mut rows: Option<scandal::kernel::RowSet> = None;
+        let mut rows: Option<scandal_next::kernel::RowSet> = None;
         let mut predicates = Vec::new();
         let mut limit = limit;
         for filter in filters {
@@ -426,7 +435,7 @@ impl TableProvider for NextTable {
             || (0..self.schema().fields().len()).collect(),
             <[usize]>::to_vec,
         );
-        let table = match &self.0.iceberg {
+        let table = match &self.0.snapshot {
             Some((t, _)) => self.directory(state, t, &predicates).await?,
             _ => self.clone(),
         };
@@ -451,7 +460,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("bad-footer.parquet");
         std::fs::write(&file, b"invalid footer").unwrap();
-        let error = NextTable::open([file]).await.unwrap_err().to_string();
+        let error = NextTable::open([file], scandal_next_formats::defaults())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("bad-footer.parquet"), "{error}");
     }
 }

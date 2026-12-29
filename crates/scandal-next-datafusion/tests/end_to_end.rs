@@ -90,8 +90,15 @@ async fn contexts(
         SessionContext::new_with_config(config.clone()),
         SessionContext::new_with_config(config),
     );
-    ours.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
-        .unwrap();
+    ours.register_table(
+        "t",
+        Arc::new(
+            NextTable::open(paths, scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     theirs
         .register_table(
             "t",
@@ -161,8 +168,15 @@ async fn aggregate_partitions_merge_across_files() {
     );
     let ours = SessionContext::new_with_state(state.build());
     let native = SessionContext::new_with_config(config);
-    ours.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
-        .unwrap();
+    ours.register_table(
+        "t",
+        Arc::new(
+            NextTable::open(paths, scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     native
         .register_table(
             "t",
@@ -360,10 +374,14 @@ async fn a_filter_guards_the_next() {
 async fn planning_reads_only_the_listing_ends() {
     let dir = TempDir::new().unwrap();
     let (paths, batches) = write(&dir, 3, 20_001);
-    let single = NextTable::open(&paths[..1]).await.unwrap();
+    let single = NextTable::open(&paths[..1], scandal_next_formats::defaults())
+        .await
+        .unwrap();
     let schema_io = single.files().io();
     drop(single);
-    let table = NextTable::open(paths).await.unwrap();
+    let table = NextTable::open(paths, scandal_next_formats::defaults())
+        .await
+        .unwrap();
     let before = table.files().io();
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(table.clone())).unwrap();
@@ -423,7 +441,11 @@ async fn duckdb_with_wal_is_refused() {
     let (paths, _) = write(&dir, 1, 100);
     std::fs::rename(&paths[0], &path).unwrap();
     std::fs::write(dir.path().join("test.duckdb.wal"), []).unwrap();
-    assert!(NextTable::open([path]).await.is_err());
+    assert!(
+        NextTable::open([path], scandal_next_formats::defaults())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -455,7 +477,9 @@ async fn uncertain_bounds_cannot_answer_aggregates() {
         path
     });
     for n in 1..=2 {
-        let table = NextTable::open(&paths[..n]).await.unwrap();
+        let table = NextTable::open(&paths[..n], scandal_next_formats::defaults())
+            .await
+            .unwrap();
         let ctx = SessionContext::new();
         ctx.register_table("t", Arc::new(table)).unwrap();
         let plan = ctx
@@ -526,8 +550,15 @@ async fn mixed_projection_and_filtered_unnest() {
     let state =
         scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
-    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(
+            NextTable::open([path], scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     let oracle = SessionContext::new();
     oracle.register_batch("t", batch).unwrap();
     let slice = "SELECT id, s, xs FROM t WHERE id BETWEEN 3 AND 4 ORDER BY id";
@@ -604,8 +635,15 @@ async fn next_typed_partials() {
     let state =
         scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_default_features());
     let ours = SessionContext::new_with_state(state.build());
-    ours.register_table("t", Arc::new(NextTable::open(vec![path]).await.unwrap()))
-        .unwrap();
+    ours.register_table(
+        "t",
+        Arc::new(
+            NextTable::open(vec![path], scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     let mut missing = vec![];
     for sql in [
         "SELECT k, sum(p*(1-d)) FROM t GROUP BY k ORDER BY k",
@@ -646,8 +684,15 @@ async fn reductions_keep_their_input_domain() {
         );
         let ours = SessionContext::new_with_state(state.build());
         let native = SessionContext::new_with_config(config);
-        ours.register_table("t", Arc::new(NextTable::open(paths.clone()).await.unwrap()))
-            .unwrap();
+        ours.register_table(
+            "t",
+            Arc::new(
+                NextTable::open(paths.clone(), scandal_next_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
         native
             .register_table(
                 "t",
@@ -716,7 +761,9 @@ async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
             .with_default_features(),
     );
     let ctx = SessionContext::new_with_state(state.build());
-    let table = NextTable::open(paths).await.unwrap();
+    let table = NextTable::open(paths, scandal_next_formats::defaults())
+        .await
+        .unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let plan = ctx
         .sql("SELECT a FROM t WHERE a >= 17 ORDER BY a LIMIT 3 OFFSET 2")
@@ -747,7 +794,9 @@ async fn middle_files_are_pinned_only_when_requested() {
     let (paths, _) = write(&dir, 3, 100);
     let saved = dir.path().join("saved");
     std::fs::rename(&paths[1], &saved).unwrap();
-    let table = NextTable::open(&paths).await.unwrap();
+    let table = NextTable::open(&paths, scandal_next_formats::defaults())
+        .await
+        .unwrap();
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let sql = "SELECT a FROM t";
@@ -811,8 +860,15 @@ async fn null_group_with_raw_state_names_matches_native_readers() {
             )
             .build(),
         );
-        ours.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
-            .unwrap();
+        ours.register_table(
+            "t",
+            Arc::new(
+                NextTable::open([path], scandal_next_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
         let plan = ours
             .sql(sql)
             .await
@@ -843,7 +899,8 @@ async fn sources_directory_and_glob() {
     write(&dir, 3, 15);
     let path = dir.path().display();
     let ctx = SessionContext::new();
-    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
+    scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
+        .unwrap();
     ctx.register_parquet("native", path.to_string(), Default::default())
         .await
         .unwrap();
@@ -872,7 +929,8 @@ async fn sources_directory_and_glob() {
 async fn sources_union_by_name() {
     let dir = TempDir::new().unwrap();
     let ctx = SessionContext::new();
-    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
+    scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
+        .unwrap();
     let base = dir.path().display();
     for (i, select) in [
         "42::int AS id, 'a' AS v",
@@ -921,7 +979,8 @@ async fn sources_sql_formats() {
         .unwrap()
         .push(Arc::new(VortexFormatFactory::new_with_session(session)));
     let ctx = SessionContext::new_with_state(builder.build());
-    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
+    scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
+        .unwrap();
     let path = dir.path().join("t.vortex");
     ctx.sql(&format!(
         "copy (select 42 as id) to '{}' stored as vortex",
@@ -983,7 +1042,9 @@ async fn sources_first_schema_resolves_later_fields_lazily() {
         .await
         .unwrap();
     }
-    let table = NextTable::open(paths).await.unwrap();
+    let table = NextTable::open(paths, scandal_next_formats::defaults())
+        .await
+        .unwrap();
     ctx.register_table("files", Arc::new(table)).unwrap();
     let expected = text(
         &ctx,
@@ -1012,9 +1073,15 @@ async fn sources_partition_shadows_exact_name() {
     )
     .await
     .unwrap();
-    let ours = NextTable::open_partitioned(&ctx.state(), [base.to_string()], &keys, None)
-        .await
-        .unwrap();
+    let ours = NextTable::open_partitioned(
+        &ctx.state(),
+        [base.to_string()],
+        &keys,
+        None,
+        scandal_next_formats::defaults(),
+    )
+    .await
+    .unwrap();
     ctx.register_table("ours", Arc::new(ours)).unwrap();
     assert_eq!(
         text(&ctx, "select * from ours").await,
@@ -1023,9 +1090,32 @@ async fn sources_partition_shadows_exact_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn table_function_arguments_name_the_options() {
+    let ctx = SessionContext::new();
+    scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
+        .unwrap();
+    for (call, option) in [
+        (
+            "next_iceberg('path','unknown',1)",
+            "snapshot_id, ref, timestamp",
+        ),
+        ("next_lance('path','bad')", "version"),
+        ("next_duckdb('path',1)", "table"),
+    ] {
+        let err = ctx
+            .sql(&format!("select * from {call}"))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(option), "{call}: {err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn iceberg_address() {
     let ctx = SessionContext::new();
-    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
+    scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
+        .unwrap();
     let base = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../scandal-next-iceberg/tests/data/address"
@@ -1100,8 +1190,7 @@ async fn generated_streams() {
         let paths = paths.clone();
         tokio::spawn(async move {
             let table = NextTable::open_in_with_store(
-                &ctx.state(), paths.into_iter().map(|p| p.display().to_string()), store,
-            ).await.unwrap();
+                &ctx.state(), paths.into_iter().map(|p| p.display().to_string()), store, scandal_next_formats::defaults()).await.unwrap();
             ctx.register_table(format!("t{client}"), Arc::new(table)).unwrap();
             for case in (client..cases).step_by(8) {
                 let seed = (case as u64).wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1157,8 +1246,15 @@ async fn directory_nullability_includes_later_files() {
         paths.push(path);
     }
     let ctx = SessionContext::new();
-    ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(
+            NextTable::open(paths, scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     for field in ["l", "x"] {
         assert_eq!(
             text(
@@ -1186,7 +1282,8 @@ async fn directory_nullability_includes_later_files() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn iceberg_statistics_use_records_and_keep_deletes_uncertain() {
     let ctx = SessionContext::new();
-    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
+    scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
+        .unwrap();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../scandal-next-iceberg/tests/data/address/metadata/v2.metadata.json"
@@ -1233,6 +1330,7 @@ async fn partition_statistics_need_no_sibling_footer() {
         locations,
         &[("year".to_string(), arrow_schema::DataType::Int64)],
         None,
+        scandal_next_formats::defaults(),
     )
     .await
     .unwrap();
@@ -1278,7 +1376,9 @@ async fn a_listing_shows_a_column_of_any_file() {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
     }
-    let table = NextTable::open([dir.path()]).await.unwrap();
+    let table = NextTable::open([dir.path()], scandal_next_formats::defaults())
+        .await
+        .unwrap();
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let batches = ctx

@@ -1,7 +1,7 @@
 [package]
 name = "scandal-duckdb-adapter"
 version = "0.1.0"
-description = "DuckDB host adapter for Scandal plans and file formats"
+description = "DuckDB host adapter for ScanDAL file and table formats"
 license = "Apache-2.0"
 publish = false
 keywords = ["vortex", "duckdb", "scandal"]
@@ -30,19 +30,15 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-scandal-next-formats = { path = "../../scandal-next-formats" }
 allocator-api2 = "0.2.21"
-arc-swap = "1.9"
+smallvec = "1.15.2"
 bitvec = "1.0.1"
 itertools = "0.14.0"
 num-traits = "0.2.19"
 parking_lot = "0.12.5"
 paste = "1.0.15"
 prost = "0.14"
-scandal = { path = "../../scandal", default-features = false }
 scandal-next = { path = "../../scandal-next", features = ["gather"] }
-scandal-next-iceberg = { path = "../../scandal-next-iceberg" }
-scandal-next-lance-table = { path = "../../scandal-next-lance-table" }
 scandal-next-core = { path = "../../scandal-next-core" }
 static_assertions = "1.1"
 tracing = { version = "0.1.41", default-features = false }
@@ -50,7 +46,11 @@ vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb
 vortex-spatial = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-utils = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false, features = ["dashmap"] }
 
+[target.'cfg(loom)'.dependencies]
+loom = { version = "0.7.3", optional = true }
+
 [features]
+loom = ["dep:loom"]
 _extension = []
 _test-harness = []
 static-extensions = []
@@ -83,6 +83,7 @@ unused_lifetimes = "deny"
 unused_qualifications = "deny"
 unexpected_cfgs = { level = "deny", check-cfg = [
     "cfg(codspeed)",
+    "cfg(loom)",
     'cfg(target_os, values("unknown"))',
 ] }
 warnings = "warn"

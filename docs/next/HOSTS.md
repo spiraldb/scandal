@@ -16,7 +16,7 @@ The smallest possible host runs on one thread against an in-memory byte slice. I
 ```rust
 use std::sync::Arc;
 
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next_tablet::{plan, schema};
@@ -35,7 +35,7 @@ pub fn scan_in_memory(bytes: &[u8]) -> VortexResult<Vec<ArrayRef>> {
         emit: Path::project(&schema, vec![FieldOrdinal(0).into(), FieldOrdinal(2).into()])?,
     };
 
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut config = Config::new(session);
     config.link = LinkEstimate::LOCAL_DISK;
 
@@ -119,6 +119,14 @@ A host adapter should not price pushdowns or choose scan strategies. Where a que
 - **Limits and Top-N (`Wanted::First`, `Wanted::TopN`):** Pass `ORDER BY … LIMIT K` as `Wanted::TopN` so ScanDAL visits promising zones first and tightens the cutoff dynamically.
 - **Physical positions and `Gather`:** Expose physical row addresses only when requested, and rewrite bare inner equality joins on that column into `Gather` / `Take`.
 
+## Opening registered tables
+
+The embedding application passes a `scandal_next::format::Formats` value at registration. Each adapter uses `formats.functions()?` to validate the entire set and obtain the SQL names. Register a subset with `Formats::new().file(Parquet).table(Iceberg)` or take the executable bundle from `scandal_next_formats::defaults()`.
+
+Drive `TableFormat::open` synchronously between I/O steps. For `Lookup::List`, pass direct children and the metadata the store returned. For `Sizes`, preserve order and distinguish a missing object from an empty one. For `Whole`, supply any bytes fetched during discovery to the cell's `Load`. For `Read`, use one `Load` over all named objects so independent reads can overlap. Use the same store as the scan.
+
+Bind the schema from `Table::dtype`. A ready result from `plan(None)` gives a complete plan. Leave pending lookups untouched until the host has lowered the predicate, then drive `plan(filter)`. Resolve the unfiltered snapshot before issuing physical addresses. See the [DataFusion driver](../../crates/scandal-next-datafusion/src/lookup.rs) and the [DuckDB driver](../../crates/scandal-duckdb/adapter/src/table_scan/next/lookup.rs).
+
 ## Shipped hosts
 
 ### Apache DataFusion (56) — `crates/scandal-next-datafusion`
@@ -128,12 +136,11 @@ Reference implementation: [`crates/scandal-next-datafusion/src/host.rs`](../../c
 - **Architecture:** Execution partitions share one `Scan`. Local reads run on Tokio blocking workers that pull again on completion and keep one checked handle per file (re-checking file revision before releasing bytes). Remote reads run as `object_store` futures with `If-Match`/version checks. Scans share a `Memory` bank keyed by the DataFusion task memory pool.
 - **Entry points:**
   - `register_rules(builder)` installs physical and logical rules (`PositionJoin`, `ScandalUnnestRule`, `RestoreFetch`, `PushTopN`, `AggregatePushdownRule`, `ScalarInputs`, `DeferProbe`, `PreaggregateJoinCounts`).
-  - `register_table_functions(&ctx)` / `register_table_functions_with(&ctx, formats)` installs `next_parquet(path)`, `next_vortex(path)`, `next_arrow(path)`, `next_lance_file(path)`, `next_duckdb(path, table)`, `next_iceberg(path [, snapshot_id | ref | 'timestamp', epoch_ms])`, `next_lance(path [, version])`, plus `next_<format>(path)` for custom readers.
-  - `NextTable` provides `open`, `open_with_store`, `open_in`, `open_in_with_formats`, `open_in_with_store`, `open_partitioned`, `iceberg`, `iceberg_with_formats`, `lance`, `lance_with_formats`, `with_position`, and `take`.
+  - `register_table_functions(&ctx, scandal_next_formats::defaults())` installs `next_parquet(path)`, `next_vortex(path)`, `next_arrow(path)`, `next_lance_file(path)`, `next_duckdb(path, table)`, `next_iceberg(path [, snapshot_id | ref | 'timestamp', epoch_ms])`, `next_lance(path [, version])`, plus `next_<format>(path)` for custom readers.
+  - `NextTable` provides `open`, `open_with_store`, `open_in`, `open_in_with_formats`, `open_in_with_store`, `open_partitioned`, `open_table(state, path, name, &options, formats)`, `with_position`, and `take`.
 - **Pushdowns & features:** Exact and fallible-guarded filters; dynamic join filters with deferred probe fan-in; column and computed projections; scalar and grouped aggregates (`COUNT(DISTINCT)`, left-join right-side count preaggregation); Top-N (including expression keys); single-partition `LIMIT`; `UNNEST`; directories, globs, and `object_store` URLs; union-by-name listings; cross-scan `Store`; cardinality and column stats; physical-position `Take` (`Gather`) and `PositionJoin`; stream cancellation.
 - **Current limits:**
   - No `FileFormatFactory` / `CREATE EXTERNAL TABLE`.
-  - Convenience methods `open`, `open_with_store`, `open_in_with_store`, and `open_partitioned` use `defaults()` directly (use `*_with_formats` for custom readers).
   - No nested struct subfield projection pushdown.
   - Uses ScanDAL’s soft `Memory` bank rather than DataFusion’s `MemoryReservation`.
   - SQL table functions require a multi-thread Tokio runtime and do not expose Hive/`filename`/`allow_empty` options (`open_partitioned` is Rust-only).
@@ -144,7 +151,7 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/next.rs
 
 - **Architecture:** Each DuckDB pipeline task owns a `Worker` seat across callbacks, including blocked returns resumed through DuckDB’s interrupt state. Local reads run inline on pipeline workers through DuckDB’s `FileSystem`; remote reads run on DuckDB’s `AsyncPool` (falling back to pipeline workers if no async threads are available). Scans share a `Memory` bank keyed by DuckDB’s buffer manager and its memory limit.
 - **Entry points:**
-  - `scandal_duckdb::initialize(&db)` / `DatabaseRef::register_next_formats(session)` / `register_next_formats_with(session, formats)` installs `next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_iceberg`, `next_lance` (plus `next_<format>` for added readers), along with `next_revision_*` and `next_take_*` for every registered `next_*` function except `next_lance`.
+  - `scandal_duckdb::initialize(&db)` uses the executable bundle. Calling `db.register_next_formats(session, formats)` with that bundle installs `next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_iceberg`, `next_lance` (plus `next_<format>` for added readers), along with `next_revision_*` and `next_take_*` for every registered `next_*` function except `next_lance`.
 - **Pushdowns & features:** Static, complex, and struct-extract filters; dynamic join prefix-range filters; computed projections and nested struct subfield projection; scalar, grouped, and `DISTINCT` aggregates plus metadata-only fast path; Top-N (column keys); `LIMIT`; `UNNEST`; late materialization (`file_row_number` / `position`) and `next_take_*` (`Gather`); `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, and shared `Store` on all registered single-table file functions; `EXPLAIN ANALYZE` counters; query interrupts.
 - **Current limits:**
   - No progress bar (`progress()` returns `-1.0`).
@@ -153,4 +160,4 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/next.rs
   - `next_take_*` runs synchronously.
   - No Bloom table filter pushdown.
   - Top-N skips computed sort keys and dynamic-filter queries.
-  - SQL and separately loaded extensions cannot register Rust `Format` callbacks at runtime.
+  - SQL and separately loaded extensions cannot register Rust `FileFormat` or `TableFormat` implementations at runtime.

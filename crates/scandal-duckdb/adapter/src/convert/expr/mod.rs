@@ -13,7 +13,7 @@ pub use self::functions::try_from_projection_expression;
 use self::functions::integer_cast;
 use self::functions::try_from_bound_function;
 
-use scandal::compile::membership::in_list_of;
+use scandal_next::compile::membership::in_list_of;
 use tracing::debug;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
@@ -87,6 +87,7 @@ impl<'a> ConvertCtx<'a> {
     }
 }
 
+#[cfg(feature = "_extension")]
 pub fn try_from_bound_expression(
     value: &ExpressionRef,
     fields: &[DuckdbField],

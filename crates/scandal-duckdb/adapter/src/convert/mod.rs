@@ -16,6 +16,7 @@ pub use dtype::FromLogicalType;
 pub(crate) use expr::ConvertCtx;
 pub use expr::PushedAggregate;
 pub use expr::can_push_expression;
+#[cfg(feature = "_extension")]
 pub use expr::try_from_bound_expression;
 pub use expr::try_from_grouped_expression;
 pub use expr::try_from_projection_aggregate;

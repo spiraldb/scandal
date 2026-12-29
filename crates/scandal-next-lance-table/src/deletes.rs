@@ -1,28 +1,71 @@
 //! Physical row offsets local to one fragment.
-use std::io::Cursor;
-
-use arrow_array::{Array, UInt32Array};
-use arrow_ipc::reader::FileReader;
 use lance_table::format::{DeletionFile, DeletionFileType};
 use roaring::{RoaringBitmap, RoaringTreemap};
+use scandal_next::format::Formats;
 use scandal_next::kernel::RowSet;
-use scandal_next::plan::{Cell, Span, Step};
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use scandal_next::plan::{Cell, Shape, Span, Step};
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::{DType, PType};
+use vortex_error::{VortexResult, vortex_ensure};
+use vortex_session::VortexSession;
 
-pub fn cell(file: &DeletionFile, rows: u64, span: Span) -> Cell<RowSet> {
-    let (kind, count) = (file.file_type.clone(), file.num_deleted_rows);
-    let codec = usize::from(matches!(kind, DeletionFileType::Array));
-    let parsed = Cell::read(span, move |bytes| {
-        let bitmap = match kind {
-            DeletionFileType::Bitmap => RoaringBitmap::deserialize_from(&bytes[..])?,
-            DeletionFileType::Array => arrow(bytes)?,
-        };
-        let set = RowSet::from_roaring(RoaringTreemap::from_bitmaps([(0, bitmap)]))?;
-        let weight = set.memory_bytes();
-        Ok(Step::Ready(set, weight))
-    })
-    .keyed_range::<DeletionFile>(span, codec);
-    Cell::read(parsed, move |set| {
+fn set<T>(bitmap: RoaringBitmap) -> VortexResult<Step<RowSet, T>> {
+    let set = RowSet::from_roaring(RoaringTreemap::from_bitmaps([(0, bitmap)]))?;
+    let weight = set.memory_bytes();
+    Ok(Step::Ready(set, weight))
+}
+
+pub fn cell(
+    file: &DeletionFile,
+    tail: Span,
+    formats: &Formats,
+    session: &VortexSession,
+) -> VortexResult<Cell<RowSet>> {
+    let span = Span {
+        offset: 0,
+        len: u32::try_from(tail.offset + u64::from(tail.len))?,
+        ..tail
+    };
+    let offsets = match file.file_type {
+        DeletionFileType::Bitmap => Cell::read(span, |bytes| {
+            set(RoaringBitmap::deserialize_from(&bytes[..])?)
+        }),
+        DeletionFileType::Array => {
+            // Every offset is required. Supply the full file as the suffix
+            // so the column can borrow its payload from the opened plan.
+            let plan = formats.named("arrow")?.open(span, session);
+            let session = session.clone();
+            Cell::indexed(plan.clone(), plan, move |plan, mut arrays| {
+                let Some(array) = arrays.next() else {
+                    let fields = plan.dtype().as_struct_fields();
+                    vortex_ensure!(
+                        plan.is_dense()
+                            && fields.nfields() == 1
+                            && matches!(
+                                fields.field("row_id"),
+                                Some(DType::Primitive(PType::U32, _))
+                            )
+                            && matches!(plan.shape(), Shape::Concat {row_ends, ..} if row_ends.len()==1),
+                        "invalid Lance deletion file"
+                    );
+                    return Ok(Step::More(vec![plan.get(0)?.field(0)?.array_value()?]));
+                };
+                let mut ctx = ExecutionCtx::new(session.clone());
+                vortex_ensure!(array.all_valid(&mut ctx)?, "null Lance deletion offset");
+                let array = array.as_ref().clone().execute::<PrimitiveArray>(&mut ctx)?;
+                set(array.as_slice::<u32>().iter().copied().collect())
+            })
+        }
+    };
+    Ok(offsets.keyed_range::<DeletionFile>(
+        span,
+        usize::from(matches!(file.file_type, DeletionFileType::Array)),
+    ))
+}
+
+pub fn checked(offsets: Cell<RowSet>, count: Option<usize>, rows: u64) -> Cell<RowSet> {
+    Cell::read(offsets, move |set| {
         vortex_ensure!(
             set.bounds().is_none_or(|r| r.end <= rows)
                 && count.is_none_or(|n| n as u64 == set.len()),
@@ -30,26 +73,4 @@ pub fn cell(file: &DeletionFile, rows: u64, span: Span) -> Cell<RowSet> {
         );
         Ok(Step::Ready(set.as_ref().clone(), 0))
     })
-}
-
-fn arrow(bytes: &[u8]) -> VortexResult<RoaringBitmap> {
-    let mut reader = FileReader::try_new(Cursor::new(bytes), None)
-        .map_err(|e| vortex_err!("Lance deletion IPC: {e}"))?;
-    let batch = reader
-        .next()
-        .ok_or_else(|| vortex_err!("empty Lance deletion file"))?
-        .map_err(|e| vortex_err!("Lance deletion batch: {e}"))?;
-    vortex_ensure!(
-        reader.next().is_none()
-            && batch.num_columns() == 1
-            && batch.schema().field(0).name() == "row_id",
-        "invalid Lance deletion file"
-    );
-    let offsets = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<UInt32Array>()
-        .ok_or_else(|| vortex_err!("expected UInt32 Lance deletion offsets"))?;
-    vortex_ensure!(offsets.null_count() == 0, "null Lance deletion offset");
-    Ok(offsets.values().iter().copied().collect())
 }

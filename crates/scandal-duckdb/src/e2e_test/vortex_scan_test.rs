@@ -831,7 +831,7 @@ fn assert_local_native_io() {
         "local next_vortex must execute preads inline on the calling DuckDB worker thread"
     );
     assert_eq!(
-        NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed),
+        NATIVE_IO_STATS.reads_elsewhere.load(Ordering::Relaxed),
         0,
         "local next_vortex must not bounce local reads onto DuckDB TASK_EXECUTOR"
     );

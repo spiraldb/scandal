@@ -30,7 +30,7 @@ async fn independent_epochs() -> Result<()> {
         writer.write(&rows)?;
         writer.close()?;
     }
-    let table = NextTable::open(paths).await?;
+    let table = NextTable::open(paths, scandal_next_formats::defaults()).await?;
     let task = TaskContext::default();
     let (table, task) = (&table, &task);
     let epoch = |i: u64| async move {
@@ -132,7 +132,7 @@ async fn sql_positions() -> Result<()> {
         w.write(&b)?;
         w.close()?;
     }
-    let table = NextTable::open(paths.clone())
+    let table = NextTable::open(paths.clone(), scandal_next_formats::defaults())
         .await?
         .with_position("p")
         .await?;
@@ -236,10 +236,12 @@ async fn iceberg_keeps_physical_lanes() -> Result<()> {
         env!("CARGO_MANIFEST_DIR"),
         "/../scandal-next-iceberg/tests/data/address"
     );
-    let table = NextTable::iceberg(
+    let table = NextTable::open_table(
         &ctx.state(),
-        root.into(),
-        scandal_next_iceberg::open::Selector::Current,
+        root,
+        "iceberg",
+        &Default::default(),
+        scandal_next_formats::defaults(),
     )
     .await?
     .with_position("pos")
@@ -286,16 +288,16 @@ async fn saved_revision_includes_file_order() -> Result<()> {
     }
     // The local validator refuses identities within the filesystem clock tick.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    let token = NextTable::open(files.clone())
+    let token = NextTable::open(files.clone(), scandal_next_formats::defaults())
         .await?
         .position_revision()
         .await?;
-    NextTable::open(files.clone())
+    NextTable::open(files.clone(), scandal_next_formats::defaults())
         .await?
         .at_revision(&token)
         .await?;
     assert!(
-        NextTable::open(files.into_iter().rev())
+        NextTable::open(files.into_iter().rev(), scandal_next_formats::defaults())
             .await?
             .at_revision(&token)
             .await
@@ -322,7 +324,12 @@ async fn remote_revision_checks_already_pinned_files() -> Result<()> {
     writer.write(&batch)?;
     let path = Path::from("f.parquet");
     store.put(&path, writer.into_inner()?.into()).await?;
-    let table = NextTable::open_in(&ctx.state(), ["test://tables/f.parquet"]).await?;
+    let table = NextTable::open_in(
+        &ctx.state(),
+        ["test://tables/f.parquet"],
+        scandal_next_formats::defaults(),
+    )
+    .await?;
     let token = table.position_revision().await?;
     store.put(&path, vec![1].into()).await?;
     assert!(table.at_revision(&token).await.is_err());

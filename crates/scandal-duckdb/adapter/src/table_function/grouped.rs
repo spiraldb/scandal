@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use super::reduction::{Measure, Reduction};
-use scandal::plan::AggRequest;
-use scandal::plan::IntegerSum;
-use scandal::plan::NullableSum;
-use scandal::plan::SumWidth;
+use scandal_next::plan::AggRequest;
+use scandal_next::plan::IntegerSum;
+use scandal_next::plan::NullableSum;
+use scandal_next::plan::SumWidth;
 use tracing::debug;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::NumericalAggregateOpts;
@@ -166,7 +166,7 @@ impl GroupedMeasure {
     }
 }
 
-/// Returns true when DuckDB's logical type matches the physical type Scandal emits for `vortex_ty`.
+/// Returns true when DuckDB's logical type matches the physical type ScanDAL emits for `vortex_ty`.
 /// Guards against DuckDB's `compressed_materialization` narrowing integer/string columns before
 /// our optimizer extension runs (e.g. `INTEGER` -> `TINYINT` or `VARCHAR` -> `UBIGINT`).
 fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType) -> bool {

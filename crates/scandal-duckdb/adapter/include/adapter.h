@@ -80,14 +80,6 @@ bool duckdb_vx_topn_key(void *bind,
                         size_t count);
 
 extern
-void duckdb_vx_set_zone_order(void *bind,
-                              const char *column,
-                              size_t column_len,
-                              bool descending,
-                              bool nulls_first,
-                              uint64_t fetch);
-
-extern
 void duckdb_table_function_cardinality(const void *bind,
                                        uint64_t file_count,
                                        duckdb_vx_node_statistics *stats);
@@ -106,10 +98,6 @@ bool duckdb_table_function_deserialize(void *bind,
                                        size_t types_len,
                                        duckdb_vx_error *error_out);
 
-extern void duckdb_io_task_execute(void *task, duckdb_vx_error *error);
-
-extern void duckdb_io_task_free(void *task);
-
 extern void duckdb_reader_execute(void *reader);
 
 extern void duckdb_reader_free(void *reader);
@@ -123,8 +111,7 @@ duckdb_vx_data duckdb_table_scan_bind(const void *format,
                                       const char *const *args,
                                       const size_t *arg_lens,
                                       size_t arg_count,
-                                      bool *uses_snapshot,
-                                      bool *has_row_ids,
+                                      bool allow_statistics,
                                       bool positioned,
                                       duckdb_bind_result result,
                                       duckdb_vx_error *error);
@@ -141,7 +128,6 @@ extern
 duckdb_vx_data duckdb_table_scan_init_global(const void *table,
                                              const duckdb_vx_tfunc_init_input *input,
                                              uint64_t output_limit,
-                                             uint64_t estimated_matches,
                                              duckdb_vx_error *error);
 
 extern idx_t duckdb_table_scan_max_threads(const void *global);
@@ -150,15 +136,12 @@ extern void duckdb_table_scan_metrics(const void *global, duckdb_vx_string_map m
 
 extern uint64_t duckdb_table_scan_files(const void *table);
 
-extern double duckdb_table_scan_progress(const void *global);
-
 extern duckdb_vx_data duckdb_table_scan_init_local(const void *global, duckdb_vx_error *error);
 
 extern
 duckdb_vx_scan_status duckdb_table_scan_scan(const void *global,
                                              void *local,
                                              duckdb_data_chunk chunk,
-                                             duckdb_vx_async_tasks tasks,
                                              duckdb_vx_interrupt interrupt,
                                              duckdb_vx_error *error);
 

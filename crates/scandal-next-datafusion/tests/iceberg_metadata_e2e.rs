@@ -16,7 +16,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::variant::{VariantArray, VariantArrayBuilder, VariantBuilderExt};
 use roaring::RoaringTreemap;
 use scandal_next_datafusion::NextTable;
-use scandal_next_iceberg::{PuffinDv, open::Selector};
+use scandal_next_iceberg::PuffinDv;
 use serde_json::{Value, json};
 
 const METADATA: &str = r#"{
@@ -123,20 +123,30 @@ async fn empty_tables_preserve_schema_and_reject_unknown_references() -> Result<
         .await?;
     let ctx = context(Arc::clone(&store))?;
     let state = ctx.state();
-    let open = |selector| NextTable::iceberg(&state, "s3://bucket/empty.json".into(), selector);
-    ctx.register_table("t", Arc::new(open(Selector::Current).await?))?;
+    let defaults = Default::default();
+    let missing = [("ref".into(), "missing".into())].into();
+    let open = |options| {
+        NextTable::open_table(
+            &state,
+            "s3://bucket/empty.json",
+            "iceberg",
+            options,
+            scandal_next_formats::defaults(),
+        )
+    };
+    ctx.register_table("t", Arc::new(open(&defaults).await?))?;
     let rows = ctx
         .sql("SELECT old, renamed FROM t")
         .await?
         .collect()
         .await?;
     assert!(rows.iter().all(|batch| batch.num_rows() == 0));
-    assert!(open(Selector::Ref("missing".into())).await.is_err());
+    assert!(open(&missing).await.is_err());
     metadata["schemas"][0]["fields"][0]["type"] = json!("unsupported");
     store
         .put(&"empty.json".into(), metadata.to_string().into())
         .await?;
-    assert!(open(Selector::Current).await.is_err());
+    assert!(open(&defaults).await.is_err());
     Ok(())
 }
 
@@ -146,10 +156,12 @@ async fn assigned_snapshot_rejects_unassigned_manifest() -> Result<(), Box<dyn E
     install_snapshot(&store, 10, 20, false).await?;
     store.put(&"metadata.json".into(), METADATA.into()).await?;
     let ctx = context(store)?;
-    let table = NextTable::iceberg(
+    let table = NextTable::open_table(
         &ctx.state(),
-        "s3://bucket/metadata.json".into(),
-        Selector::Current,
+        "s3://bucket/metadata.json",
+        "iceberg",
+        &Default::default(),
+        scandal_next_formats::defaults(),
     )
     .await?;
     ctx.register_table("t", Arc::new(table))?;
@@ -233,10 +245,12 @@ async fn special_types() -> Result<SessionContext, Box<dyn Error>> {
     store.put(&"data.parquet".into(), data.into()).await?;
     store.put(&"data.puffin".into(), puffin.into()).await?;
     let ctx = context(store)?;
-    let provider = NextTable::iceberg(
+    let provider = NextTable::open_table(
         &ctx.state(),
-        "s3://bucket/metadata.json".into(),
-        Selector::Current,
+        "s3://bucket/metadata.json",
+        "iceberg",
+        &Default::default(),
+        scandal_next_formats::defaults(),
     )
     .await?;
     ctx.register_table("t", Arc::new(provider))?;

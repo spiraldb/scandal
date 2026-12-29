@@ -8,7 +8,6 @@
 //! for Vortex buffers and decoded arrays. Local positional reads and copies
 //! that inherit their allocator use DuckDB's process-wide default allocator.
 //! The C allocation API can route large buffers through a different heap.
-//! Neither API replaces Scandal's accounting for live segment memory.
 
 use std::alloc::Layout;
 use std::ffi::c_void;

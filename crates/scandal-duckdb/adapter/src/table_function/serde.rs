@@ -3,7 +3,7 @@
 
 use num_traits::AsPrimitive;
 use prost::Message;
-use scandal::plan::UnnestSpec;
+use scandal_next::plan::UnnestSpec;
 use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -47,7 +47,7 @@ pub(super) struct SerializedBindState {
     pub(super) unnest_projected_subfields: Vec<String>,
     #[prost(uint32, optional, tag = "13")]
     pub(super) extension_mode: Option<u32>,
-    // Reject plans from the old split aggregate encoding.
+    // A reduction must carry its own schema. Reject a separate schema at tag 14.
     #[prost(message, optional, tag = "14")]
     legacy_schema: Option<dtype_pb::DType>,
     #[prost(message, repeated, tag = "15")]

@@ -69,14 +69,23 @@ typedef struct {
     bool has_max_cardinality;
 } duckdb_vx_node_statistics;
 
-// Takes ownership of registration, including on failure. A null extension
-// registers one function without a path or file-list argument.
+typedef struct {
+    const char *name;
+    duckdb_type kind;
+    bool required;
+} duckdb_vx_table_option;
+
+// Takes ownership of registration, including on failure. Option names are copied.
+// A table without an extension accepts one location without glob expansion.
 duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                            const char *name,
                                            const char *extension,
                                            duckdb_vx_data registration,
                                            idx_t extra_args,
-                                           bool next,
+                                           bool positions,
+                                           bool table,
+                                           const duckdb_vx_table_option *options,
+                                           size_t option_count,
                                            bool replayable);
 
 typedef struct duckdb_vx_agg_input_ *duckdb_vx_agg_input;

@@ -222,7 +222,7 @@ typedef enum DUCKDB_VX_EXPR_TYPE {
 } duckdb_vx_expr_type;
 
 /// Returns INVALID for an expression that is not CONSISTENT, including in its children.
-/// DuckDB's error mode is not asked: only functions that Scandal implements itself convert, and
+/// DuckDB's error mode is not asked: only functions that ScanDAL implements itself convert, and
 /// DuckDB flags whole overload sets, such as every `array_length`.
 duckdb_vx_expr_class duckdb_vx_expr_get_class(duckdb_vx_expr expr);
 

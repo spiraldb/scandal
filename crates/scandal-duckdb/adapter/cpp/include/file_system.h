@@ -27,8 +27,22 @@ duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
 bool duckdb_vx_interrupted(duckdb_client_context context);
 // The `memory_limit` of the database, in bytes.
 uint64_t duckdb_vx_memory_limit(duckdb_client_context context, uintptr_t *manager);
-duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
-                                     idx_t *size, duckdb_vx_error *error_out);
+typedef struct {
+    const char *path;
+    size_t len;
+    bool has_size;
+    idx_t size;
+    bool has_time;
+    int64_t modified_ms;
+    const char *revision;
+    size_t revision_len;
+} duckdb_vx_entry;
+
+duckdb_state duckdb_vx_list(duckdb_client_context context, const char *path, size_t len,
+                             void *output, void (*append)(void *, const duckdb_vx_entry *),
+                             duckdb_vx_error *error_out);
+duckdb_state duckdb_vx_path_size(duckdb_client_context context, const char *path, size_t len,
+                                     idx_t *size, bool *exists, duckdb_vx_error *error_out);
 
 // Optional validation of a previously parsed footer, using an already-open handle.
 // The returned bytes are owned by the handle until the next call or close.
@@ -60,26 +74,7 @@ bool duckdb_vx_fs_local_stats(duckdb_vx_fs_file file,
                               uint64_t *file_id_out,
                               duckdb_vx_error *error_out);
 
-// Returns true iff `path` is handled directly by DuckDB's standard LocalFileSystem with external
-// access unrestricted (no allowed_directories/allowed_paths sandbox or custom/virtual FS handler),
-// so a direct OS stat() cannot bypass DuckDB filesystem semantics or sandboxing.
-bool duckdb_vx_fs_can_stat_local(duckdb_client_context client_context,
-                                 const char *path,
-                                 size_t path_len);
-
 void duckdb_vx_fs_close(duckdb_vx_fs_file file);
-
-// The tasks a scan returns with a blocked result.
-typedef struct duckdb_vx_async_tasks_ *duckdb_vx_async_tasks;
-
-// Adds a task that runs `duckdb_io_task_execute(task)` and then frees it with
-// `duckdb_io_task_free(task)`. `io_size` is the number of bytes the task reads, or 0.
-void duckdb_vx_async_tasks_push(duckdb_vx_async_tasks tasks, void *task, idx_t io_size);
-
-// Implemented in Rust: runs a task pushed by `duckdb_reader_scan`, setting `error_out` if it
-// fails, and frees it.
-void duckdb_io_task_execute(void *task, duckdb_vx_error *error_out);
-void duckdb_io_task_free(void *task);
 
 // The tasks that read for one scan on DuckDB's async pool, next to the tasks of the pipelines.
 // No scan waits for them as a whole: whoever needs what one has read is woken on its own.
@@ -121,8 +116,6 @@ typedef enum {
     DUCKDB_VX_SCAN_FINISHED,
     // The chunk holds rows, or is empty and the reader may produce more.
     DUCKDB_VX_SCAN_HAVE_MORE_OUTPUT,
-    // The scan waits on reads: run the pushed tasks on the async pool, then scan again.
-    DUCKDB_VX_SCAN_BLOCKED_ON_READS,
     // The scan waits on reads in flight elsewhere and has taken a copy of the task's interrupt
     // state: return a blocked result without tasks, and the copy reschedules the task.
     DUCKDB_VX_SCAN_PARKED,

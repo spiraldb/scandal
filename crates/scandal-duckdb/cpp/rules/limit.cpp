@@ -54,8 +54,7 @@ void ApplyScanLimit(LogicalLimit &limit, ScanLimitPass pass) {
     // output only after every required predicate has moved into the scan.
     const auto count = limit.limit_val.GetConstantValue();
     if (count < DConstants::INVALID_INDEX - offset) {
-        const idx_t estimated = get.has_estimated_cardinality ? get.estimated_cardinality : 0;
-        set_table_scan_limit(get.bind_data.get(), count + offset, estimated);
+        set_table_scan_limit(get.bind_data.get(), count + offset);
     }
 }
 

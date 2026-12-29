@@ -27,9 +27,28 @@ mod values;
 use vortex_error::{VortexError, vortex_err};
 
 pub use file::{open, open_tail};
-use scandal_next::format::Format;
+use scandal_next::format::FileFormat;
+use scandal_next::plan::{Cell, Plan, Span};
+use std::sync::Arc;
+use vortex_session::VortexSession;
 
-pub const FORMAT: Format = Format::new("lance", &["lance"], open_tail).dense();
+#[derive(Debug, Clone, Copy)]
+pub struct Lance;
+
+impl FileFormat for Lance {
+    fn name(&self) -> &str {
+        "lance"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["lance"]
+    }
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        open_tail(tail, session)
+    }
+    fn dense(&self) -> bool {
+        true
+    }
+}
 
 fn external(error: impl std::fmt::Display) -> VortexError {
     vortex_err!("Lance: {error}")

@@ -23,9 +23,7 @@ use crate::duckdb::Vector;
 
 use super::new_array_exporter_with_flatten;
 
-/// Default byte budget for cached conversions (`64 MiB`), matching Scandal's
-/// transient decoded/dictionary cache budgets so multi-file scans evict
-/// finished files' dictionaries instead of pinning gigabytes in RAM.
+/// Default byte budget for cached conversions.
 const DEFAULT_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 struct BoundedMap<K, T> {
@@ -45,8 +43,7 @@ impl<K, T> Default for BoundedMap<K, T> {
 }
 
 /// Pin the source alongside its conversion so its address cannot be reused.
-/// Legacy scans keep one cache per file; V3 scans share one byte-bounded cache
-/// across workers so stolen chunks from the same dictionary convert it once.
+/// Workers share conversions of the same dictionary.
 type Conversions<T, K = usize> = Mutex<BoundedMap<K, T>>;
 
 pub struct ConversionCache {

@@ -2,31 +2,33 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::borrow::Cow;
-use std::sync::Arc;
+#[cfg(feature = "_extension")]
 use std::sync::atomic::AtomicU64;
+#[cfg(feature = "_extension")]
 use std::sync::atomic::Ordering;
 
 use num_traits::AsPrimitive;
+#[cfg(feature = "_extension")]
 use parking_lot::Mutex;
-use scandal::ScanSessionExt;
-use scandal::format::ZoneRankingHint;
-use scandal::io::IoScheduler;
-use scandal::operator::scan::AccumulatorSet;
-use scandal::operator::scan::ScanRequest;
-use scandal::plan::AggRequest;
-use scandal::plan::BoundFieldExt;
-use scandal::plan::Emit;
-use scandal::plan::IntegerSum;
-use scandal::plan::UnnestNullHandling;
-use scandal::plan::UnnestSpec;
+use scandal_next::plan::AggRequest;
+use scandal_next::plan::Emit;
+use scandal_next::plan::IntegerSum;
+use scandal_next::plan::UnnestNullHandling;
+use scandal_next::plan::UnnestSpec;
 use tracing::debug;
+#[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;
 use vortex::aggregate_fn::combined::Combined;
 use vortex::aggregate_fn::fns::sum_v2::SumV2;
+#[cfg(feature = "_extension")]
 use vortex::array::ArrayRef;
+#[cfg(feature = "_extension")]
 use vortex::array::Canonical;
+#[cfg(feature = "_extension")]
 use vortex::array::ExecutionCtx;
+#[cfg(feature = "_extension")]
 use vortex::array::arrays::Struct;
+#[cfg(feature = "_extension")]
 use vortex::array::arrays::StructArray;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
@@ -40,9 +42,8 @@ use vortex::expr::lit;
 use vortex::expr::pack;
 use vortex::expr::root;
 use vortex::expr::{BoundExpression, Expression};
-use vortex::functions::dynamic::DynamicComparison;
 use vortex::scalar::Scalar;
-use vortex::scalar_fn::builtin::operators::CompareOperator;
+#[cfg(feature = "_extension")]
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::convert::integer_mean::IntegerMean;
@@ -51,23 +52,24 @@ use crate::duckdb::DataChunkRef;
 use crate::duckdb::LogicalTypeRef;
 use crate::duckdb::TableInitInput;
 use crate::duckdb::Value;
-use crate::native_io::DuckDbFileSystem;
-use crate::native_io::DuckDbIo;
+#[cfg(feature = "_extension")]
 use crate::projection::DuckdbField;
 use crate::projection::Filter;
 use crate::projection::Projection;
 use crate::projection::ProjectionInput;
-use crate::scan_v3::default_io_limits;
-use crate::scan_v3::default_segment_budget;
 
+#[cfg(feature = "_extension")]
 use super::AggregateState;
 use super::BindState;
 use super::ColumnAggregate;
+#[cfg(feature = "_extension")]
 use super::GlobalState;
 use super::UnnestPushdown;
+#[cfg(feature = "_extension")]
 use super::aggregate::aggregate_input_dtype;
 use super::optimize_and_bind;
 
+#[cfg(feature = "_extension")]
 /// Called by every thread when all work is done. May be called multiple times
 /// by same thread. Caller (us) must synchronize to ensure the final chunk
 /// population happens only once. Returns true if any data was appended to
@@ -81,10 +83,6 @@ pub fn finalize_scan(global: &GlobalState, chunk: &mut DataChunkRef) -> VortexRe
         return Ok(false);
     }
     state.output_row_written = true;
-
-    if let Some(mut v3_agg) = state.v3_accumulators.take() {
-        return write_aggregates(&global.aggregates, v3_agg.finish()?, chunk);
-    }
 
     let (base, rest) = state
         .partials
@@ -248,7 +246,7 @@ fn project_children(
     Ok(pack(children, dtype.nullability()))
 }
 
-/// DuckDB's output slots and filters bind before the choice of scan engine.
+/// Bind filters and output slots for ScanDAL or DuckDB’s native Vortex reader.
 pub(crate) fn bind_output(
     init_input: &TableInitInput,
     use_scandal: bool,
@@ -357,151 +355,41 @@ pub(crate) fn bind_output(
     ))
 }
 
-pub fn init_scan(
-    init_input: &TableInitInput,
-    use_scandal: bool,
-    reader: Option<Arc<dyn crate::ObjectReader>>,
-) -> VortexResult<GlobalState> {
-    // DuckDB's MultiFileReader expects a slot for each filter-only column.
-    init_scan_with_projection(
-        init_input,
-        use_scandal,
-        reader,
-        init_input.column_ids(),
-        init_input.projection_ids(),
-    )
-}
-
-pub(crate) fn init_scan_with_projection(
-    init_input: &TableInitInput,
-    use_scandal: bool,
-    reader: Option<Arc<dyn crate::ObjectReader>>,
-    output_columns: &[u64],
-    projection_ids: &[u64],
-) -> VortexResult<GlobalState> {
+#[cfg(feature = "_extension")]
+pub fn init_scan(init_input: &TableInitInput) -> VortexResult<GlobalState> {
     let bind_data = init_input.bind_data();
-
-    if !use_scandal {
-        build_partials(bind_data.aggregates(), &bind_data.columns, &bind_data.dtype)?;
-    }
-    #[cfg(feature = "_extension")]
+    build_partials(bind_data.aggregates(), &bind_data.columns, &bind_data.dtype)?;
     let has_count_star = bind_data
         .aggregates()
         .iter()
         .any(|a| matches!(a, ColumnAggregate::CountStar));
 
-    let (filter, advisory, emit, file_row_number_column_pos) =
-        bind_output(init_input, use_scandal, output_columns, projection_ids)?;
-    #[cfg(feature = "_extension")]
+    let (filter, _, emit, file_row_number_column_pos) = bind_output(
+        init_input,
+        false,
+        init_input.column_ids(),
+        init_input.projection_ids(),
+    )?;
     let projection = match &emit {
         Emit::Project(expr) => expr.clone(),
         Emit::Unnest(spec) => spec.projection.clone(),
         Emit::Aggregate { .. } => BoundExpression::new_root(bind_data.dtype.clone()),
     };
     let max_threads = init_input.max_threads();
-    let native_io = use_scandal.then(|| {
-        // SAFETY: the client context outlives the query's global state, and DuckDB runs or
-        // destroys every async task of the query before it ends.
-        let reader = reader.unwrap_or_else(|| {
-            Arc::new(unsafe {
-                DuckDbFileSystem::new(init_input.client_context(), bind_data.session.clone())
-            })
-        });
-        let budget = bind_data
-            .session
-            .scan_budget()
-            .unwrap_or_else(|| default_segment_budget(max_threads));
-        let limits = bind_data
-            .session
-            .scan_io_limits()
-            .unwrap_or_else(|| default_io_limits(bind_data.is_remote));
-        DuckDbIo::new(Arc::new(IoScheduler::new(limits, Some(budget))), reader)
-    });
-    let base_request = if use_scandal {
-        if matches!(emit, Emit::Unnest(_)) {
-            Some(ScanRequest::new_with_session(
-                filter.filter.clone(),
-                emit,
-                &bind_data.session,
-            ))
-        } else if emit.is_grouped_aggregate() {
-            Some(
-                ScanRequest::new_with_session(filter.filter.clone(), emit, &bind_data.session)
-                    .with_reorderable_aggregates(|request| {
-                        request.is_floating_sum() || request.input_dtype().is_signed_int()
-                    }),
-            )
-        } else if bind_data.aggregates().is_empty() {
-            // Prefer an explicit Top-N order hint (which carries exact NULLS FIRST/LAST);
-            // otherwise infer direction from a tightening dynamic bound comparison.
-            // Strictly advisory: DuckDB owns the comparison (including ties/NaNs) and final order.
-            let topk_hint = bind_data.topk_zone_order.as_ref().and_then(
-                |(name, descending, nulls_first, _)| {
-                    let bound = vortex::expr::col(name.as_str())
-                        .bind(&bind_data.dtype)
-                        .ok()?;
-                    Some(ZoneRankingHint {
-                        column: bound.physical_field(&bind_data.dtype)?,
-                        descending: *descending,
-                        nulls_first: *nulls_first,
-                    })
-                },
-            );
-            let zone_order = topk_hint.or_else(|| {
-                advisory.as_ref().and_then(|expr| {
-                    let descending = match expr.as_opt::<DynamicComparison>()?.operator() {
-                        CompareOperator::Lt | CompareOperator::Lte => false,
-                        CompareOperator::Gt | CompareOperator::Gte => true,
-                        _ => return None,
-                    };
-                    Some(ZoneRankingHint {
-                        column: expr.child(0).physical_field(&bind_data.dtype)?,
-                        descending,
-                        nulls_first: false,
-                    })
-                })
-            });
-            let mut request = ScanRequest::new_with_advisory_filter(
-                filter.filter.clone(),
-                advisory,
-                emit,
-                &bind_data.session,
-            );
-            request.hints.zone_order = zone_order;
-            Some(request)
-        } else {
-            let request =
-                ScanRequest::new_with_session(filter.filter.clone(), emit, &bind_data.session)
-                    .with_reorderable_aggregates(accepts_parallel);
-            Some(request)
-        }
-    } else {
-        None
-    };
-    let mut aggregate_state = AggregateState::default();
-    if let Some(request) = &base_request
-        && request.emit().is_scalar_aggregate()
-    {
-        aggregate_state.v3_accumulators = Some(AccumulatorSet::new(request.emit().aggregates()));
-    }
     Ok(GlobalState {
-        #[cfg(feature = "_extension")]
         projection,
         filter,
         aggregates: bind_data.aggregates().to_vec(),
-        #[cfg(feature = "_extension")]
         has_count_star,
-        #[cfg(feature = "_extension")]
         aggregate_schema: (!bind_data.aggregates().is_empty()).then(|| bind_data.dtype.clone()),
-        aggregate_state: Mutex::new(aggregate_state),
+        aggregate_state: Mutex::new(AggregateState::default()),
         row_count: AtomicU64::new(0),
         file_row_number_column_pos,
-        native_io,
-        base_request,
         max_threads,
     })
 }
 
+#[cfg(feature = "_extension")]
 pub fn build_partials(
     aggregates: &[ColumnAggregate],
     fields: &[DuckdbField],
@@ -527,6 +415,7 @@ pub fn build_partials(
     Ok(partials)
 }
 
+#[cfg(feature = "_extension")]
 pub fn convert_result(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<StructArray> {
     // By the time we got here, array is fully optimized, don't call
     // optimize_recursive or similar functions here.

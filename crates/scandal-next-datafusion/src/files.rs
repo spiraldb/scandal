@@ -4,19 +4,17 @@ use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "linux")]
 use {std::os::fd::AsRawFd, std::os::unix::fs::FileExt, vortex_buffer::ByteBufferMut};
 
-#[cfg(test)]
-use crate as scandal_datafusion;
 use crate::local::LocalFileDriver;
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
-use scandal_next as scandal;
 use scandal_next::files::{FileOps, Reader, object_name};
+use scandal_next::format::FileFormat;
 use scandal_next::link::Link;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{LinkEstimate, Memory};
@@ -28,10 +26,10 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
+use crate::Formats;
+use crate::lookup::Selection;
 #[cfg(test)]
-use crate::defaults;
-use crate::{Format, Formats};
-use scandal_next_formats::duckdb;
+use scandal_next_formats::defaults;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Version {
@@ -61,11 +59,12 @@ impl Version {
                 *id,
                 std::time::SystemTime::now(),
             ),
-            Version::Store(m) => {
-                scandal::io::ObjectRevision::validated(m.e_tag.as_deref(), m.version.as_deref())
-                    .map(|revision| scandal_next::files::object_revision(m.size, &revision))
-                    .unwrap_or_default()
-            }
+            Version::Store(m) => scandal_next::io::ObjectRevision::validated(
+                m.e_tag.as_deref(),
+                m.version.as_deref(),
+            )
+            .map(|revision| scandal_next::files::object_revision(m.size, &revision))
+            .unwrap_or_default(),
         }
     }
 
@@ -107,7 +106,7 @@ impl Location {
         ))
     }
 
-    pub(crate) fn format(&self, formats: &Formats) -> VortexResult<Format> {
+    pub(crate) fn format(&self, formats: &Formats) -> VortexResult<Arc<dyn FileFormat>> {
         let path = match self {
             Self::Path(path) => path.as_path(),
             Self::Object(_, url) => Path::new(url.prefix().as_ref()),
@@ -263,14 +262,19 @@ impl std::task::Wake for Progress {
     }
 }
 
+enum Footers {
+    Files(Vec<OnceLock<Cell<Arc<Plan>>>>),
+    Selected(Vec<Cell<Arc<Plan>>>),
+    Snapshot(Alignment),
+}
+
 pub struct Files(
     pub(crate) scandal_next::files::Files<Location, Version>,
     pub(crate) Arc<Store>,
     pub(crate) Arc<Link>,
-    Option<String>,
+    Footers,
     bool, // May a pull require blocking I/O?
     pub(crate) Formats,
-    Option<Alignment>, // A manifest can override file extensions.
 );
 
 impl Files {
@@ -301,13 +305,17 @@ impl Files {
     pub(crate) fn new(
         places: Vec<Location>,
         store: Arc<Store>,
-        table: Option<String>,
+        table: Option<Selection>,
         formats: Formats,
     ) -> VortexResult<Arc<Self>> {
         if places.is_empty() {
             vortex_bail!("a table needs a file")
         }
-        Ok(Self::build(places, store, table, formats, None))
+        let (footers, args) = match table {
+            Some(selection) => (Footers::Selected(selection.cells), selection.args),
+            None => (Footers::Files(vec![OnceLock::new(); places.len()]), vec![]),
+        };
+        Ok(Self::build(places, store, footers, formats, &args))
     }
 
     // A bound snapshot can have no data objects. Its manifest has already been read.
@@ -317,15 +325,15 @@ impl Files {
         formats: Formats,
     ) -> Arc<Self> {
         let alignment = formats.max_alignment();
-        Self::build(places, store, None, formats, Some(alignment))
+        Self::build(places, store, Footers::Snapshot(alignment), formats, &[])
     }
 
     fn build(
         places: Vec<Location>,
         store: Arc<Store>,
-        table: Option<String>,
+        footers: Footers,
         formats: Formats,
-        alignment: Option<Alignment>,
+        args: &[String],
     ) -> Arc<Self> {
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
@@ -335,19 +343,14 @@ impl Files {
         let blocking = places.iter().any(|p| matches!(p, Location::Path(_)));
         Arc::new(Self(
             scandal_next::files::Files::new(places, |location| match location {
-                Location::Path(path) => {
-                    object_name(path.as_os_str().as_encoded_bytes(), table.as_slice())
-                }
-                Location::Object(_, url) => {
-                    object_name(url.to_string().as_bytes(), table.as_slice())
-                }
+                Location::Path(path) => object_name(path.as_os_str().as_encoded_bytes(), args),
+                Location::Object(_, url) => object_name(url.to_string().as_bytes(), args),
             }),
             store,
             Arc::new(Link::new(link)),
-            table,
+            footers,
             blocking,
             formats,
-            alignment,
         ))
     }
 
@@ -373,20 +376,22 @@ impl Files {
             }
         });
         Some(match &self.3 {
-            Some(table) => duckdb::open(object, table, session),
-            None => self.0.locations[i]
-                .format(&self.5)
-                .ok()?
-                .open(tail, session),
+            Footers::Snapshot(_) => return None,
+            Footers::Selected(cells) => cells[i].clone(),
+            Footers::Files(cells) => {
+                let reader = self.0.locations[i].format(&self.5).ok()?;
+                cells[i].get_or_init(|| reader.open(tail, session)).clone()
+            }
         })
     }
 
     fn alignment(&self, location: &Location) -> Alignment {
-        self.6.unwrap_or_else(|| {
-            location
+        match self.3 {
+            Footers::Snapshot(alignment) => alignment,
+            _ => location
                 .format(&self.5)
-                .map_or(Alignment::none(), |f| f.alignment)
-        })
+                .map_or(Alignment::none(), |f| f.alignment()),
+        }
     }
 
     pub(crate) fn are_local(&self) -> bool {
@@ -570,7 +575,12 @@ impl Files {
                 .ok_or_else(|| vortex_err!("missing metadata version"))?
                 .len(),
         )?;
-        let mut load = Load::new(&root, session, &[]);
+        let mut load = Load::new(&root, session, &[]).with_link(
+            Some(Arc::clone(&self.1)),
+            Arc::clone(&self.2),
+            crate::host::now,
+            Arc::clone(&self.0.pinned),
+        );
         if let Some((span, body)) = body {
             load.supply(span, body);
         }
@@ -642,8 +652,7 @@ impl Files {
         }
     }
 
-    /// Both formats start with the same suffix. Its response pins the
-    /// revision just like HEAD. When the parsed footer might already be
+    /// A suffix response pins the revision just like HEAD. When the parsed footer might already be
     /// shared, discover only the revision and let Load check for reuse.
     pub(crate) async fn load(
         self: &Arc<Self>,
@@ -655,7 +664,7 @@ impl Files {
         let object = u32::try_from(i)?;
         let trailer = if matches!(location, Location::Object(..))
             && self.1.is_empty()
-            && self.3.is_none()
+            && matches!(self.3, Footers::Files(_))
             && self.0.version(i).is_none()
         {
             Some(self.discover(i, true).await?)
@@ -1039,7 +1048,7 @@ fn a_bind_takes_no_credit_in_the_pool_queue() {
         });
         let load = Load::with_bank(
             &root,
-            &scandal_datafusion::default_scandal_session(),
+            &crate::default_scandal_session(),
             &[],
             bank.clone(),
             || {},
@@ -1089,7 +1098,7 @@ fn a_dropped_bind_stops_between_local_reads() {
         });
         let load = Load::with_bank(
             &root,
-            &scandal_datafusion::default_scandal_session(),
+            &crate::default_scandal_session(),
             &[],
             bank.clone(),
             || {},
@@ -1144,9 +1153,12 @@ fn a_pending_bind_observes_runtime_shutdown() {
 fn positions_do_not_cross_tables_in_one_file() {
     let token = |name: &str| {
         let files = Files::new(
-            vec![Location::Path("one.duckdb".into())],
+            vec![Location::Path("one.db".into())],
             Store::new(usize::MAX),
-            Some(name.into()),
+            Some(Selection {
+                args: vec![name.into()],
+                cells: vec![],
+            }),
             defaults(),
         )
         .unwrap();

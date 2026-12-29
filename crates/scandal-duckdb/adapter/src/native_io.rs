@@ -1,142 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Performing sans-IO V3 scan reads through DuckDB's `FileSystem` as DuckDB async tasks.
-//!
-//! A V3 scan steps its [`ScanWorker`](scandal::operator::scan::ScanWorker) synchronously on the DuckDB
-//! thread with zero `block_on`. When the worker blocks on I/O:
-//!
-//! - If the query's [`IoScheduler`] has formable reads, the scan returns `BLOCKED` with one
-//!   [`DuckDbReadTask`] per read, executed on DuckDB's async task pool through pooled DuckDB
-//!   `FileHandle`s. Each task completes its read and drains any newly formable reads before
-//!   returning so no parked scan can wait on an unclaimed read.
-//! - If all reads are already in flight on other DuckDB tasks, the scan returns `BLOCKED` without
-//!   tasks (parking the DuckDB task while holding zero threads) and reschedules it via a copy of
-//!   the task's `InterruptState` when its worker is ready or it is selected to drive reads.
-//! - In DuckDB's synchronous mode (no interrupt state), the calling thread drains formable reads
-//!   and waits on a condvar latch until woken.
-
+//! Worker wakeups for DuckDB pipeline tasks and synchronous calls.
+mod callbacks;
+mod waiter;
+pub(crate) use self::file_system::{ClientContextPtr, FsFile, SharedLocalFsFile, Snapshot};
+pub(crate) use self::waiter::WaitQueue;
+use self::waiter::{WaitRegistration, Waiter};
 use std::any::Any;
-use std::fmt;
-use std::future::Future;
 use std::mem;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
-use std::pin::pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
-use std::thread;
-use std::thread::ThreadId;
 use std::time::Duration;
 
 use parking_lot::Condvar;
 use parking_lot::Mutex;
-use scandal::host::{IssuedReads, ReadCompletion};
-use scandal::io::ByteRead;
-use scandal::io::DispatchRegistration;
-use scandal::io::IoScheduler;
-use scandal::io::ObjectSpec;
-use scandal::io::PhysicalRead;
-use scandal::io::PhysicalReadResult;
-use scandal::io::{ObjectId, ObjectIdentity};
-use scandal::operator::scan::InlineExecutor;
-use scandal::operator::scan::ScanWorker;
-use scandal::operator::scan::ScanWorkerProgress;
-use scandal::sync::{WaitRegistration, Waiter};
-use vortex::array::ArrayRef;
-use vortex::array::ExecutionCtx;
-use vortex::array::buffer::BufferHandle;
-use vortex::array::memory::MemorySessionExt;
-use vortex::buffer::{Alignment, BufferMut};
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
-use vortex::error::vortex_err;
-use vortex::session::VortexSession;
-use vortex_utils::aliases::hash_map::HashMap;
 
-pub(crate) use self::file_system::{
-    ClientContextPtr, DuckDbFileSystem, FsFile, LocalFileIdentity, SharedLocalFsFile, Snapshot,
-    SnapshotReader,
-};
 use crate::cpp;
-use crate::scan_v3::is_remote_path;
 
-/// Outcome of [`DuckDbIo::try_drain_or_defer`].
-enum DrainOutcome<T> {
-    PerformedInline,
-    Blocked(Polled<T>),
-    Empty,
-}
-
-/// How many reads one blocked scan hands DuckDB at most.
-const MAX_READ_TASKS: usize = 64;
-
-/// Maximum number of additional formable reads a remote `DuckDbReadTask` drains after its own.
-const MAX_CHAINED_READS: usize = 4;
-
-/// Resolves reads against the full object identity, including revision and scope.
-pub trait ObjectReader: Send + Sync {
-    /// Reject a revision the reader cannot enforce, including on a cache hit.
-    /// A suffix result carries the object's length.
-    fn read(
-        &self,
-        object_id: ObjectId,
-        identity: &ObjectIdentity,
-        read: ByteRead,
-    ) -> VortexResult<PhysicalReadResult>;
-}
-
-/// Reads an object through positional reads of a handle that knows the object's length.
-pub fn read_with(
-    session: &VortexSession,
-    read: ByteRead,
-    object_len_bytes: impl FnOnce() -> VortexResult<u64>,
-    read_into: impl FnOnce(&mut [u8], u64) -> VortexResult<()>,
-) -> VortexResult<PhysicalReadResult> {
-    read_resolved(read, object_len_bytes, |offset, len, alignment| {
-        let mut buffer = BufferMut::<u8>::zeroed_aligned_in(len, alignment, session.allocator());
-        read_into(buffer.as_mut_slice(), offset)?;
-        Ok(buffer)
-    })
-}
-
-fn read_resolved(
-    read: ByteRead,
-    object_len_bytes: impl FnOnce() -> VortexResult<u64>,
-    read_at: impl FnOnce(u64, usize, Alignment) -> VortexResult<BufferMut<u8>>,
-) -> VortexResult<PhysicalReadResult> {
-    let (offset, len, alignment, object_len_bytes) = match read {
-        ByteRead::Range {
-            byte_offset: offset,
-            len_bytes: len,
-            alignment,
-        } => (offset, len, alignment, None),
-        ByteRead::Suffix { len_bytes: len } => {
-            let object_len_bytes = object_len_bytes()?;
-            let len = u64::from(len).min(object_len_bytes);
-            let len = u32::try_from(len)?;
-            (
-                object_len_bytes - u64::from(len),
-                len,
-                Alignment::none(),
-                Some(object_len_bytes),
-            )
-        }
-    };
-    let buffer = read_at(offset, usize::try_from(len)?, alignment)?;
-    Ok(PhysicalReadResult::new(
-        BufferHandle::new_host(buffer.freeze()),
-        object_len_bytes,
-    ))
+/// Returns `true` when `path` addresses a remote object store or HTTP endpoint (`s3://`, `gs://`,
+/// `http://`, `https://`, `az://`, `abfs://`, etc.) rather than a local filesystem path.
+pub fn is_remote_path(path: &str) -> bool {
+    // Absolute local paths and Windows drive paths cannot have a URI scheme.
+    if path.starts_with('/')
+        || (path.as_bytes().get(1) == Some(&b':') && !path.as_bytes()[2..].starts_with(b"//"))
+    {
+        return false;
+    }
+    match path.split_once("://") {
+        Some((scheme, _)) => !scheme.eq_ignore_ascii_case("file"),
+        None => false,
+    }
 }
 
 /// Counts of what the native DuckDB I/O path did in this process, for tests and diagnostics.
@@ -152,26 +54,25 @@ pub struct NativeIoStats {
     /// Requests reaching FileHandle::Read, including bind and pinned handles.
     pub file_reads: AtomicU64,
     pub file_bytes: AtomicU64,
+    /// Synchronous listings, optional length probes, and opens before a read.
+    #[cfg(feature = "_test-harness")]
+    pub path_requests: AtomicU64,
     /// Executions that accepted advice, changes of worker thread and rows handed to the exporter.
     pub next_advice: AtomicU64,
+    #[cfg(feature = "_test-harness")]
     pub next_migrations: AtomicU64,
+    #[cfg(feature = "_test-harness")]
     pub next_workers: AtomicU64,
     pub next_rows: AtomicU64,
     pub next_bytes: AtomicU64,
-    /// Reads performed.
-    pub reads: AtomicU64,
     /// Local reads executed synchronously inline on the calling DuckDB worker thread.
     pub inline_reads: AtomicU64,
     /// Reads performed on a thread other than the one that stepped the worker.
     pub reads_elsewhere: AtomicU64,
-    /// Scans that returned `BLOCKED` with read tasks.
-    pub blocked_on_reads: AtomicU64,
     /// Scans that parked their DuckDB task.
     pub parked: AtomicU64,
     /// Parked tasks that a waiter's waker rescheduled.
     pub rescheduled: AtomicU64,
-    /// Scans that waited for a waiter's waker on their own thread (synchronous mode).
-    pub blocked_waits: AtomicU64,
     /// Files open through DuckDB's file system now.
     pub open_files: AtomicU64,
     /// The most files open through DuckDB's file system at once.
@@ -297,41 +198,32 @@ impl Latch {
     fn reset(&self) {
         *self.is_set.lock() = false;
     }
-
-    fn wait(&self) {
-        let mut is_set = self.is_set.lock();
-        while !*is_set {
-            self.woken.wait(&mut is_set);
-        }
-    }
 }
 
 /// Reusable per-worker waker state so DuckDB threads do not heap-allocate a fresh `Arc<ParkWaker>`
 /// or `Arc<Latch>` on every blocked poll.
 #[derive(Default)]
 pub struct WorkerWaitState {
-    // A parked DuckDB task outlives step_worker. The next drive or task
-    // cancellation retires both subscriptions together.
-    parked: Option<(WaitRegistration, Option<DispatchRegistration>)>,
+    parked: Option<WaitRegistration>,
     park_waker: Option<Arc<ParkWaker>>,
     latch: Option<(Arc<Latch>, Waker)>,
 }
 
 impl Drop for WorkerWaitState {
     fn drop(&mut self) {
-        drop(self.withdraw());
+        self.withdraw();
     }
 }
 
 impl WorkerWaitState {
-    pub(crate) fn withdraw(&mut self) -> Option<DispatchRegistration> {
+    pub(crate) fn withdraw(&mut self) {
         if let Some(waker) = &self.park_waker {
             waker.withdraw();
         }
-        self.parked.take().and_then(|(_, dispatch)| dispatch)
+        self.parked = None;
     }
 
-    /// The next engine waits on this worker’s bell. A wake during
+    /// Wait on this worker’s bell. A wake during
     /// the step or registration means retry immediately.
     pub(crate) fn wait(
         &mut self,
@@ -345,7 +237,7 @@ impl WorkerWaitState {
                 if let Some(registration) = waiter.register_scoped(waker)
                     && target.park(task)
                 {
-                    self.parked = Some((registration, None));
+                    self.parked = Some(registration);
                     NATIVE_IO_STATS.parked.fetch_add(1, Ordering::Relaxed);
                     return Ok(true);
                 }
@@ -393,53 +285,12 @@ impl Wake for Latch {
     }
 }
 
-/// Performs a V3 [`IoScheduler`]'s reads through an [`ObjectReader`] on DuckDB's threads.
-#[derive(Clone)]
-pub struct DuckDbIo(Arc<Inner>);
-
-struct Inner {
-    scheduler: Arc<IoScheduler>,
-    reader: Arc<dyn ObjectReader>,
-    registered_refs: Mutex<HashMap<ObjectId, usize>>,
-    has_remote_objects: AtomicBool,
-}
-
-/// RAII lease on an [`ObjectId`] registered with [`DuckDbIo`]'s [`IoScheduler`].
-///
-/// Tracks concurrent references per `ObjectId` (so duplicate paths in one multi-file scan never
-/// prematurely unregister an active sibling) and calls `scheduler.unregister(object_id)` when the
-/// final lease drops.
-pub struct RegisteredObject {
-    io: DuckDbIo,
-    object_id: ObjectId,
-}
-
-impl RegisteredObject {
-    pub fn id(&self) -> ObjectId {
-        self.object_id
-    }
-}
-
-impl Drop for RegisteredObject {
-    fn drop(&mut self) {
-        let mut refs = self.io.0.registered_refs.lock();
-        let Some(count) = refs.get_mut(&self.object_id) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            refs.remove(&self.object_id);
-            self.io.0.scheduler.unregister_guarded(self.object_id, refs);
-        }
-    }
-}
-
 /// What one step of a worker produced.
 pub enum Polled<T> {
     /// The worker's next batch, or `None` at its end.
     Ready(Option<T>),
     /// The worker waits on reads, and the DuckDB scan returns `BLOCKED`.
-    Blocked(IoWait),
+    Blocked,
 }
 
 /// What one call of the DuckDB scan produced.
@@ -449,331 +300,9 @@ pub enum ReaderScan {
     /// The chunk holds rows, or is empty and the reader may produce more.
     HaveMoreOutput,
     /// The scan waits on DuckDB async I/O tasks or parked on reads in flight elsewhere.
-    Blocked(IoWait),
+    Blocked,
 }
 
-/// How a blocked scan waits.
-pub enum IoWait {
-    /// On reads to run on DuckDB's async pool.
-    Reads(Vec<DuckDbReadTask>),
-    /// Parked, on reads in flight elsewhere. The worker's waiter reschedules the task.
-    Parked,
-}
-
-impl DuckDbIo {
-    pub fn has_remote_objects(&self) -> bool {
-        self.0.has_remote_objects.load(Ordering::Relaxed)
-    }
-
-    /// Performs `scheduler`'s reads through `reader`.
-    pub fn new(scheduler: Arc<IoScheduler>, reader: Arc<dyn ObjectReader>) -> Self {
-        Self(Arc::new(Inner {
-            scheduler,
-            reader,
-            registered_refs: Mutex::default(),
-            has_remote_objects: AtomicBool::new(false),
-        }))
-    }
-
-    /// The scheduler whose reads this performs.
-    pub fn scheduler(&self) -> &Arc<IoScheduler> {
-        &self.0.scheduler
-    }
-
-    /// Registers `spec` with the query's [`IoScheduler`], returning an RAII [`RegisteredObject`]
-    /// that unregisters the object once all scans referencing it have dropped.
-    pub fn register_object(&self, spec: ObjectSpec) -> RegisteredObject {
-        if is_remote_path(&spec.identity.location) {
-            self.0.has_remote_objects.store(true, Ordering::Relaxed);
-        }
-        let mut refs = self.0.registered_refs.lock();
-        let object_id = self.0.scheduler.register(spec);
-        *refs.entry(object_id).or_insert(0) += 1;
-        drop(refs);
-        RegisteredObject {
-            io: self.clone(),
-            object_id,
-        }
-    }
-
-    /// Steps a sans-IO V3 [`ScanWorker`] until it produces an [`ArrayRef`], finishes, errors, or
-    /// blocks on reads that DuckDB executes on its async pool (or parks when reads are in flight
-    /// elsewhere).
-    pub(crate) fn step_worker(
-        &self,
-        worker: &mut ScanWorker,
-        exec_ctx: &mut ExecutionCtx,
-        wait_state: &mut WorkerWaitState,
-        waiting: Waiting<'_>,
-    ) -> Polled<VortexResult<ArrayRef>> {
-        let resumed = wait_state.withdraw();
-        // Selection can race the worker wake. Honor the global dispatch
-        // before the worker can return output, retire or park again.
-        if let Some(dispatch) = resumed {
-            let max = if self.has_remote_objects() {
-                MAX_READ_TASKS
-            } else {
-                1
-            };
-            if let DrainOutcome::Blocked(reads) = self.serve(dispatch.resume(max)) {
-                return reads;
-            }
-        }
-        loop {
-            match worker.drive(exec_ctx, &mut InlineExecutor) {
-                Ok(ScanWorkerProgress::Compute(_)) => unreachable!("drive executes inline"),
-                Ok(ScanWorkerProgress::Batch(array)) => return Polled::Ready(Some(Ok(array))),
-                Ok(ScanWorkerProgress::Done) => return Polled::Ready(None),
-                Err(err) => return Polled::Ready(Some(Err(err))),
-                Ok(progress @ (ScanWorkerProgress::Yield | ScanWorkerProgress::Blocked(_))) => {
-                    match self.try_drain_or_defer(worker.session_id()) {
-                        DrainOutcome::PerformedInline => continue,
-                        DrainOutcome::Blocked(polled) => return polled,
-                        DrainOutcome::Empty => {}
-                    }
-                    if !self.0.has_remote_objects.load(Ordering::Relaxed) {
-                        if self.perform_next_inline() {
-                            continue;
-                        }
-                    } else if let Some(reads) = self.blocked_on_reads() {
-                        return reads;
-                    }
-                    // Format operations can publish reads from a separate
-                    // session. Drain those too before resuming a yielded worker.
-                    let ScanWorkerProgress::Blocked(waiter) = progress else {
-                        continue;
-                    };
-                    // Register before checking globally. Even a format
-                    // session with no worker of its own must be serviced.
-                    match waiting {
-                        Waiting::Park(task) => {
-                            let (park_waker, waker) = wait_state.park_waker();
-                            let Some(worker_wait) = waiter.register_scoped(waker.clone()) else {
-                                continue;
-                            };
-                            let Some(dispatch) = self.0.scheduler.register_dispatch(waker) else {
-                                continue;
-                            };
-                            if !self.0.has_remote_objects.load(Ordering::Relaxed) {
-                                if self.perform_next_inline() {
-                                    continue;
-                                }
-                            } else if let Some(reads) = self.blocked_on_reads() {
-                                return reads;
-                            }
-                            if park_waker.park(task) {
-                                wait_state.parked = Some((worker_wait, Some(dispatch)));
-                                NATIVE_IO_STATS.parked.fetch_add(1, Ordering::Relaxed);
-                                return Polled::Blocked(IoWait::Parked);
-                            }
-                        }
-                        Waiting::Block => {
-                            let (latch, waker) = wait_state.latch();
-                            // This thread may occupy the last executor slot.
-                            // It must be able to drain independently of a
-                            // selected task waiting to be scheduled.
-                            let driver = self.0.scheduler.driver_waiter();
-                            let Some(_worker) = waiter.register_scoped(waker.clone()) else {
-                                continue;
-                            };
-                            let Some(_driver) = driver.register_scoped(waker.clone()) else {
-                                continue;
-                            };
-                            if !self.0.has_remote_objects.load(Ordering::Relaxed) {
-                                if self.perform_next_inline() {
-                                    continue;
-                                }
-                            } else if let Some(reads) = self.blocked_on_reads() {
-                                return reads;
-                            }
-                            NATIVE_IO_STATS
-                                .blocked_waits
-                                .fetch_add(1, Ordering::Relaxed);
-                            latch.wait();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Drains formable reads belonging to `session_id`.
-    ///
-    /// Local-filesystem reads are executed synchronously inline on the calling DuckDB worker
-    /// thread (`DrainOutcome::PerformedInline`). Remote VFS reads are wrapped in [`DuckDbReadTask`]
-    /// so DuckDB executes them on its async task pool (`DrainOutcome::Blocked`).
-    fn try_drain_or_defer<T>(&self, session_id: scandal::io::SessionId) -> DrainOutcome<T> {
-        let reads = self
-            .0
-            .scheduler
-            .issue_owned_reads(Some(session_id), MAX_READ_TASKS);
-        self.serve(reads)
-    }
-
-    fn serve<T>(&self, reads: IssuedReads<Arc<IoScheduler>>) -> DrainOutcome<T> {
-        if reads.len() == 0 {
-            return DrainOutcome::Empty;
-        }
-        if reads
-            .as_slice()
-            .iter()
-            .all(|(r, _)| !is_remote_path(&r.identity.location))
-        {
-            for read in reads {
-                self.perform_inline(read);
-            }
-            return DrainOutcome::PerformedInline;
-        }
-        let tasks = self.tasks(reads);
-        NATIVE_IO_STATS
-            .blocked_on_reads
-            .fetch_add(1, Ordering::Relaxed);
-        DrainOutcome::Blocked(Polled::Blocked(IoWait::Reads(tasks)))
-    }
-
-    /// The read tasks of a blocked worker, if the scheduler can form any.
-    fn blocked_on_reads<T>(&self) -> Option<Polled<T>> {
-        if !self.0.has_remote_objects.load(Ordering::Relaxed) {
-            return None;
-        }
-        let reads = self.take_tasks(MAX_READ_TASKS);
-        if reads.is_empty() {
-            return None;
-        }
-        NATIVE_IO_STATS
-            .blocked_on_reads
-            .fetch_add(1, Ordering::Relaxed);
-        Some(Polled::Blocked(IoWait::Reads(reads)))
-    }
-
-    /// One task for each read the scheduler can form now, up to `max`. Never blocks.
-    fn take_tasks(&self, max: usize) -> Vec<DuckDbReadTask> {
-        self.tasks(self.0.scheduler.issue_owned_reads(None, max))
-    }
-
-    fn tasks(&self, reads: IssuedReads<Arc<IoScheduler>>) -> Vec<DuckDbReadTask> {
-        let origin = thread::current().id();
-        reads
-            .map(|read| DuckDbReadTask {
-                read: Some((self.clone(), read)),
-                origin,
-            })
-            .collect()
-    }
-
-    /// Drives a sans-IO future to completion on this thread, performing its reads inline.
-    ///
-    /// For metadata reads at bind time, where DuckDB offers no task to block on.
-    pub fn block_on<T>(&self, fut: impl Future<Output = VortexResult<T>>) -> VortexResult<T> {
-        let mut fut = pin!(fut);
-        let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            if let Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
-                return result;
-            }
-            if !self.perform_next() {
-                vortex_bail!("a metadata read is pending with no read to perform");
-            }
-            while self.perform_next() {}
-        }
-    }
-
-    fn next_read(&self) -> Option<(PhysicalRead, ReadCompletion)> {
-        self.0.scheduler.issue_owned_reads(None, 1).next()
-    }
-
-    // A worker can also serve a peer or a format session inline. Bind-time
-    // reads and DuckDbReadTask chains use perform_next outside the worker.
-    fn perform_next_inline(&self) -> bool {
-        let Some(read) = self.next_read() else {
-            return false;
-        };
-        if is_remote_path(&read.0.identity.location) {
-            self.0.has_remote_objects.store(true, Ordering::Relaxed);
-            self.perform(read);
-        } else {
-            self.perform_inline(read);
-        }
-        true
-    }
-
-    fn perform_inline(&self, read: (PhysicalRead, ReadCompletion)) {
-        if cfg!(any(test, feature = "_test-harness")) && !is_remote_path(&read.0.identity.location)
-        {
-            NATIVE_IO_STATS.inline_reads.fetch_add(1, Ordering::Relaxed);
-        }
-        self.perform(read);
-    }
-
-    /// Performs the next formable read, if any. Returns whether there was one.
-    fn perform_next(&self) -> bool {
-        let Some(read) = self.next_read() else {
-            return false;
-        };
-        self.perform(read);
-        true
-    }
-
-    /// Performs `read` and completes it. A reader that panics fails the read.
-    fn perform(&self, (read, ack): (PhysicalRead, ReadCompletion)) {
-        if cfg!(any(test, feature = "_test-harness")) {
-            NATIVE_IO_STATS.reads.fetch_add(1, Ordering::Relaxed);
-        }
-        let location = &read.identity.location;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.0.reader.read(read.object, &read.identity, read.read)
-        }))
-        .unwrap_or_else(|panic| {
-            Err(vortex_err!(
-                "reading {location} panicked: {}",
-                panic_message(&*panic)
-            ))
-        });
-        ack.complete(result.map_err(Arc::new));
-    }
-}
-
-/// DuckDB owns this read until it runs or discards the task. Dropping an
-/// unexecuted read settles it as an error.
-pub struct DuckDbReadTask {
-    read: Option<(DuckDbIo, (PhysicalRead, ReadCompletion))>,
-    origin: ThreadId,
-}
-
-impl DuckDbReadTask {
-    pub fn io_size(&self) -> u64 {
-        self.read
-            .as_ref()
-            .map_or(0, |(_, (read, _))| read.read.len() as u64)
-    }
-
-    pub fn execute(&mut self) {
-        let Some((io, read)) = self.read.take() else {
-            return;
-        };
-        if thread::current().id() != self.origin {
-            NATIVE_IO_STATS
-                .reads_elsewhere
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        io.perform(read);
-        for _ in 0..MAX_CHAINED_READS {
-            if !io.perform_next() {
-                break;
-            }
-        }
-    }
-}
-
-impl fmt::Debug for DuckDbReadTask {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DuckDbReadTask")
-            .field("size", &self.io_size())
-            .finish_non_exhaustive()
-    }
-}
-
-/// The message of a caught panic.
 pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
     panic
         .downcast_ref::<&str>()
@@ -850,19 +379,38 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use scandal::budget::SegmentBudget;
-    use scandal::io::{
-        ByteRead, FetchPriority, IoIntent, IoLimits, IoScheduler, ObjectSpec, ReadTarget,
-    };
-    use scandal::sync::WaitQueue;
     use std::sync::Barrier;
     use std::task::{Wake, Waker};
     use std::thread;
 
     use super::ParkableTask;
     use super::Rescheduler;
+    use super::WaitQueue;
     use super::Waiting;
     use super::WorkerWaitState;
+    use super::is_remote_path;
+
+    #[test]
+    fn remote_paths_use_uri_schemes() {
+        for remote in [
+            "s3://bucket/part-0.vortex",
+            "gs://bucket/part-0.vortex",
+            "http://example.com/a.vortex",
+            "https://example.com/a.vortex",
+            "az://container/a.vortex",
+            "abfs://container/a.vortex",
+        ] {
+            assert!(is_remote_path(remote), "{remote} should be remote");
+        }
+        for local in [
+            "/tmp/part-0.vortex",
+            "relative/part-0.vortex",
+            "file:///tmp/part-0.vortex",
+            "C:/tmp/part-0.vortex",
+        ] {
+            assert!(!is_remote_path(local), "{local} should be local");
+        }
+    }
 
     struct CountingTask(Arc<AtomicUsize>);
 
@@ -936,58 +484,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_driver_observes_new_demand_then_a_refund() {
-        let budget = SegmentBudget::new(64);
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), Some(budget.clone())));
-        let object = scheduler.register(ObjectSpec::nvme("queued", Some(64)));
-        let scope = scheduler.scope();
-        let mut session = scope.session();
-        let held = budget.try_force_acquire(64).unwrap();
-        let driver = scheduler.driver_waiter();
-        let _ = session.submit(
-            ReadTarget::new(object, ByteRead::range(0, 64)),
-            IoIntent::Fetch(FetchPriority::Normal),
-        );
-        scope.flush(&mut session);
-        assert!(driver.has_advanced());
-        assert!(scheduler.issue_reads(None, 1).next().is_none());
-        let task = CountingTask(Arc::default());
-        let mut state = WorkerWaitState::default();
-        let (park, waker) = state.park_waker();
-        let registration = scheduler.register_dispatch(waker).expect("stable dispatch");
-        assert!(park.park(&task));
-        drop(held);
-        assert_eq!(task.0.load(Ordering::Acquire), 1);
-        assert!(registration.resume(1).next().is_some());
-    }
-
-    #[test]
-    fn worker_wake_does_not_consume_a_racing_dispatch() {
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-        let worker = WaitQueue::new();
-        let mut state = WorkerWaitState::default();
-        let task = CountingTask(Arc::default());
-        let (park, waker) = state.park_waker();
-        let worker_wait = worker.waiter().register_scoped(waker.clone()).unwrap();
-        let dispatch = scheduler.register_dispatch(waker).unwrap();
-        assert!(park.park(&task));
-        state.parked = Some((worker_wait, Some(dispatch)));
-
-        worker.notify_all();
-        let object = scheduler.register(ObjectSpec::nvme("other-session", Some(64)));
-        let scope = scheduler.scope();
-        let mut session = scope.session();
-        let _ = session.submit(
-            ReadTarget::new(object, ByteRead::range(0, 64)),
-            IoIntent::Fetch(FetchPriority::Normal),
-        );
-        scope.flush(&mut session);
-        assert_eq!(task.0.load(Ordering::Acquire), 1);
-        assert_eq!(state.withdraw().unwrap().resume(1).len(), 1);
-        assert!(state.withdraw().is_none());
-    }
-
-    #[test]
     fn a_detached_notification_cannot_reschedule_a_retired_park() {
         let queue = WaitQueue::new();
         let task = CountingTask(Arc::default());
@@ -1000,9 +496,7 @@ mod tests {
             .register_scoped(Waker::from(Arc::clone(&gate)))
             .unwrap();
         assert!(park.park(&task));
-        let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-        let dispatch = scheduler.register_dispatch(Waker::noop().clone()).unwrap();
-        state.parked = Some((registration, Some(dispatch)));
+        state.parked = Some(registration);
         thread::scope(|threads| {
             threads.spawn(|| queue.notify_all());
             gate.0.wait();

@@ -4,8 +4,8 @@
 //! DuckDB's integer AVG converts to floating point after merging the sum and count.
 
 use num_traits::AsPrimitive;
-use scandal::plan::IntegerSum;
-use scandal::plan::SumWidth;
+use scandal_next::plan::IntegerSum;
+use scandal_next::plan::SumWidth;
 use vortex::aggregate_fn::AggregateArgs;
 use vortex::aggregate_fn::AggregateFnId;
 use vortex::aggregate_fn::NumericalAggregateOpts;

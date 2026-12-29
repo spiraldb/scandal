@@ -73,7 +73,7 @@ impl<'a> TableInitInput<'a> {
         self.input.client_context
     }
 
-    /// Upper-bound DuckDB worker thread count for sizing V3 scan fairness and segment budgets.
+    /// Upper-bound DuckDB worker thread count for the scan.
     pub fn max_threads(&self) -> usize {
         self.input.max_threads.max(1)
     }

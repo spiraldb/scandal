@@ -55,7 +55,10 @@ async fn readers(
         let path = dir.join(file);
         std::fs::write(&path, bytes)?;
         let ctx = context();
-        ctx.register_table(name, Arc::new(NextTable::open([path]).await?))?;
+        ctx.register_table(
+            name,
+            Arc::new(NextTable::open([path], scandal_next_formats::defaults()).await?),
+        )?;
         readers.push(ctx);
     }
     Ok(readers)
@@ -391,7 +394,7 @@ async fn all_null_primary_zones_must_preserve_secondary_order() -> Result<()> {
     }
 
     let ctx = context();
-    let table = NextTable::open(paths).await?;
+    let table = NextTable::open(paths, scandal_next_formats::defaults()).await?;
     ctx.register_table("tbl", Arc::new(table))?;
     for order in ["ASC NULLS FIRST", "DESC NULLS LAST"] {
         let out = ctx
@@ -429,7 +432,10 @@ async fn shadowed_substr_uses_registered_udf() -> Result<()> {
     let native = SessionContext::new();
     native.register_batch("t", batch)?;
     let scandal = context();
-    scandal.register_table("t", Arc::new(NextTable::open([path]).await?))?;
+    scandal.register_table(
+        "t",
+        Arc::new(NextTable::open([path], scandal_next_formats::defaults()).await?),
+    )?;
     for name in ["substr", "substring"] {
         // Return the entire string regardless of the requested length.
         let udf = datafusion::logical_expr::create_udf(

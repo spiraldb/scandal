@@ -1,11 +1,5 @@
 """Compare two Linux executables in randomized ABBA/BAAB blocks.
 
-Example (supply the corresponding commit IDs and build details for real runs)
-
-  python3 scripts/paired.py --base ./old --candidate ./new --output run-1 \
-    --prefix wave --keys columns,mode,waves,issued --metric total_ns \
-    -- --ignored --exact subscription_lifetimes --nocapture
-
 Keep secrets out of command arguments, build metadata and harness output.
 Only explicit environment overrides are logged, with most values redacted.
 """

@@ -831,7 +831,13 @@ fn widened_columns_keep_exact_group_zones_and_drop_inexact_bounds() -> VortexRes
             .into_iter()
             .map(|m| m.decode(&manifest_bytes))
             .collect::<VortexResult<_>>()?;
-        scandal_next_iceberg::plan(selected, manifests, |p| Ok(p.parse().unwrap()), &session)
+        scandal_next_iceberg::plan_with_formats(
+            selected,
+            manifests,
+            |p| Ok(p.parse().unwrap()),
+            &session,
+            &scandal_next::format::Formats::new().file(scandal_next_parquet::Parquet),
+        )
     };
     let objects = [parquet_bytes];
 
@@ -1393,7 +1399,13 @@ fn address_prunes_before_manifest_reads() -> VortexResult<()> {
         )?;
         for (part, expected) in [(outside, 0), (inside, 2)] {
             let filter = eq(col("part"), lit(part)).bind(&table.dtype)?;
-            let cell = table.manifests(list.len() as u64, Some(&filter), &session)?;
+            let cell = table.manifests_with_link(
+                list.len() as u64,
+                Some(&filter),
+                &session,
+                Default::default(),
+                scandal_next::format::Formats::new().file(scandal_next_parquet::Parquet),
+            )?;
             let manifests = scandal_next::seam::Load::new(&cell, &session, &[])
                 .run(|_| Ok(ByteBuffer::copy_from(list)), || unreachable!())?;
             let mut load = scandal_next::seam::Load::new(&manifests.directory, &session, &[]);

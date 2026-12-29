@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+vortex-session.workspace = true
 hashbrown.workspace = true
 scandal-next = { path = "../scandal-next" }
 vortex-array.workspace = true
@@ -15,7 +16,6 @@ vortex-mask.workspace = true
 [dev-dependencies]
 scandal-next = { path = "../scandal-next", features = ["audit"] }
 vortex-expr.workspace = true
-vortex-session.workspace = true
 
 [lints]
 workspace = true

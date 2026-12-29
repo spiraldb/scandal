@@ -31,7 +31,7 @@ use vortex::session::VortexSession;
 use scandal_duckdb_adapter::extension::{convert, exporter, projection};
 pub use scandal_duckdb_adapter::{
     Connection, ConnectionRef, DataChunk, DataChunkRef, Database, DatabaseRef, DuckDbAllocator,
-    DuckDbIo, ExtractedValue, LogicalType, QueryResult, TableScan, duckdb,
+    ExtractedValue, LogicalType, QueryResult, TableScan, duckdb,
 };
 
 pub use crate::registration::DatabaseExt;

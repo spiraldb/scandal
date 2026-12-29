@@ -1,6 +1,6 @@
 //! Who reads, how many at a time, and what is left when a read or a runtime ends early.
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,12 +29,39 @@ struct Gate {
     live: AtomicUsize,
     most: AtomicUsize,
     asked: AtomicUsize,
+    bytes: AtomicU64,
+    waits: AtomicUsize,
+    measure: bool,
     heads: AtomicUsize,
     lists: AtomicUsize,
     fails: AtomicBool,
 }
 
 impl Gate {
+    fn new(measure: bool) -> Self {
+        Self {
+            measure,
+            bytes: AtomicU64::new(0),
+            waits: AtomicUsize::new(0),
+            inner: InMemory::new(),
+            open: Semaphore::new(1 << 20),
+            live: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
+            heads: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+            fails: AtomicBool::new(false),
+        }
+    }
+    fn counts(&self) -> (usize, usize, usize, u64, usize) {
+        (
+            self.lists.swap(0, SeqCst),
+            self.heads.swap(0, SeqCst),
+            self.asked.swap(0, SeqCst),
+            self.bytes.swap(0, SeqCst),
+            self.waits.swap(0, SeqCst),
+        )
+    }
     fn free(&self) {
         self.open.add_permits(1 << 20)
     }
@@ -71,14 +98,22 @@ impl ObjectStore for Gate {
         self.inner.put_multipart_opts(at, options).await
     }
     async fn get_opts(&self, at: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        // A single-thread runtime polls all independent requests before
+        // resuming the first one. Count the starts of non-overlapping waves.
+        let active = self.live.fetch_add(1, SeqCst);
+        let _live = Live(&self.live);
+        if self.measure {
+            if active == 0 {
+                self.waits.fetch_add(1, SeqCst);
+            }
+            tokio::task::yield_now().await;
+        }
         if options.head {
             self.heads.fetch_add(1, SeqCst);
             return self.inner.get_opts(at, options).await;
         }
         self.asked.fetch_add(1, SeqCst);
-        self.most
-            .fetch_max(self.live.fetch_add(1, SeqCst) + 1, SeqCst);
-        let _live = Live(&self.live);
+        self.most.fetch_max(active + 1, SeqCst);
         self.open.acquire().await.unwrap().forget();
         if self.fails.load(SeqCst) {
             return Err(object_store::Error::Generic {
@@ -86,7 +121,10 @@ impl ObjectStore for Gate {
                 source: "the disk is gone".into(),
             });
         }
-        self.inner.get_opts(at, options).await
+        let result = self.inner.get_opts(at, options).await?;
+        self.bytes
+            .fetch_add(result.range.end - result.range.start, SeqCst);
+        Ok(result)
     }
     fn delete_stream(
         &self,
@@ -96,6 +134,7 @@ impl ObjectStore for Gate {
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         self.lists.fetch_add(1, SeqCst);
+        self.waits.fetch_add(1, SeqCst);
         self.inner.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -144,25 +183,20 @@ async fn gated_projection(
     let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    let gate = Arc::new(Gate {
-        inner: InMemory::new(),
-        open: Semaphore::new(1 << 20),
-        live: AtomicUsize::new(0),
-        most: AtomicUsize::new(0),
-        asked: AtomicUsize::new(0),
-        heads: AtomicUsize::new(0),
-        lists: AtomicUsize::new(0),
-        fails: AtomicBool::new(false),
-    });
+    let gate = Arc::new(Gate::new(false));
     gate.put(&"t.parquet".into(), bytes.into()).await.unwrap();
     let config = SessionConfig::new()
         .with_target_partitions(partitions)
         .set_usize("datafusion.execution.meta_fetch_concurrency", concurrency);
     let ctx = SessionContext::new_with_config(config);
     ctx.register_object_store(&"gate://disk".try_into().unwrap(), gate.clone());
-    let table = NextTable::open_in(&ctx.state(), ["gate://disk/t.parquet"])
-        .await
-        .unwrap();
+    let table = NextTable::open_in(
+        &ctx.state(),
+        ["gate://disk/t.parquet"],
+        scandal_next_formats::defaults(),
+    )
+    .await
+    .unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let plan = ctx
         .sql(&format!("SELECT {projection} FROM t"))
@@ -350,7 +384,14 @@ async fn discovery_reads_the_suffix_or_validates_a_shared_footer() {
     gate.free();
     let store = Store::new(usize::MAX);
     let state = ctx.state();
-    let bind = || NextTable::open_in_with_store(&state, ["gate://disk/t.parquet"], store.clone());
+    let bind = || {
+        NextTable::open_in_with_store(
+            &state,
+            ["gate://disk/t.parquet"],
+            store.clone(),
+            scandal_next_formats::defaults(),
+        )
+    };
     let cold = bind().await.unwrap();
     assert_eq!(gate.heads.load(SeqCst), 0);
     assert_eq!(gate.asked.load(SeqCst), 1);
@@ -393,6 +434,7 @@ async fn listing_ends_overlap_and_the_middle_waits_for_the_scan() {
         // Exercise a new GET after deletion. The pinned snapshot can
         // otherwise be served entirely from resident values.
         Store::new(0),
+        scandal_next_formats::defaults(),
     );
     let allow = async {
         while gate.live.load(SeqCst) < 2 {
@@ -471,10 +513,15 @@ async fn sources_prefix_uses_one_listing_and_two_footers() {
         )
     };
     counts();
-    let table =
-        NextTable::open_partitioned(&ctx.state(), ["gate://disk/many/"], &[], Some("filename"))
-            .await
-            .unwrap();
+    let table = NextTable::open_partitioned(
+        &ctx.state(),
+        ["gate://disk/many/"],
+        &[],
+        Some("filename"),
+        scandal_next_formats::defaults(),
+    )
+    .await
+    .unwrap();
     assert_eq!(table.files().len(), 10_000);
     assert_eq!(counts(), (1, 0, 2));
     ctx.register_parquet("native", "gate://disk/many/", Default::default())
@@ -482,15 +529,99 @@ async fn sources_prefix_uses_one_listing_and_two_footers() {
         .unwrap();
     let native = counts();
     eprintln!("10k native LIST HEAD GET {native:?}");
-    let union = NextTable::open_in(&ctx.state(), ["gate://disk/many/"])
-        .await
-        .unwrap();
+    let union = NextTable::open_in(
+        &ctx.state(),
+        ["gate://disk/many/"],
+        scandal_next_formats::defaults(),
+    )
+    .await
+    .unwrap();
     let requests = counts();
     eprintln!("10k union LIST HEAD GET {requests:?}");
     assert!(native.0 + native.1 + native.2 >= requests.0 + requests.1 + requests.2);
     assert_eq!(union.files().len(), 10_000);
-    let subset = NextTable::open_in(&ctx.state(), ["gate://disk/many/000?.parquet"])
-        .await
-        .unwrap();
+    let subset = NextTable::open_in(
+        &ctx.state(),
+        ["gate://disk/many/000?.parquet"],
+        scandal_next_formats::defaults(),
+    )
+    .await
+    .unwrap();
     assert_eq!(subset.files().len(), 10);
+}
+
+#[tokio::test]
+async fn table_lookup_work() -> Result<()> {
+    let gate = Arc::new(Gate::new(true));
+    let ctx = SessionContext::new();
+    ctx.register_object_store(&"gate://disk".try_into().unwrap(), gate.clone());
+    let state = ctx.state();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut manifest = 0;
+    for (folder, remote) in [
+        (
+            "scandal-next-iceberg/tests/data/address/metadata",
+            "events/metadata",
+        ),
+        (
+            "scandal-next-lance-table/tests/data/_versions",
+            "log/_versions",
+        ),
+        (
+            "scandal-next-lance-table/tests/data/_deletions",
+            "log/_deletions",
+        ),
+    ] {
+        for entry in std::fs::read_dir(root.join(folder))? {
+            let entry = entry?;
+            let bytes = std::fs::read(entry.path())?;
+            let name = entry.file_name().into_string().unwrap();
+            if name == "18446744073709551610.manifest" {
+                manifest = bytes.len() as u64;
+            }
+            gate.put(&format!("{remote}/{name}").into(), bytes.into())
+                .await?;
+        }
+    }
+    let formats = scandal_next_formats::defaults();
+    let options = crate::Options::new();
+    // Counts are (LIST, HEAD, GET, bytes, sequential waits). The metadata,
+    // list and manifest lengths below are the fixture's physical extents.
+    for _ in 0..2 {
+        let table = NextTable::open_table(
+            &state,
+            "gate://disk/events",
+            "iceberg",
+            &options,
+            formats.clone(),
+        )
+        .await?;
+        assert_eq!(gate.counts(), (1, 0, 2, 2 + 1667, 3));
+        ctx.register_table("events", Arc::new(table))?;
+        for _ in 0..2 {
+            let _plan = ctx
+                .sql("select x from events where part = 7")
+                .await?
+                .create_physical_plan()
+                .await?;
+            assert_eq!(gate.counts(), (0, 0, 3, 640 + 872 + 867, 2));
+        }
+        let _plan = ctx
+            .sql("select x from events where part = 8")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(gate.counts(), (0, 0, 1, 640, 1));
+        ctx.deregister_table("events")?;
+        let _table = NextTable::open_table(
+            &state,
+            "gate://disk/log",
+            "lance",
+            &options,
+            formats.clone(),
+        )
+        .await?;
+        assert_eq!(gate.counts(), (1, 1, 1, manifest, 3));
+    }
+    Ok(())
 }

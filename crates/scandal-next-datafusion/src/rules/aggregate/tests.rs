@@ -58,7 +58,8 @@ async fn scan_batch(ctx: &SessionContext, batch: RecordBatch) -> TestResult<Plan
     store.put(&path, writer.into_inner()?.into()).await?;
     let url = "test://table/data.parquet";
     ctx.register_object_store(ListingTableUrl::parse(url)?.get_url(), store);
-    let provider = NextTable::open_in(&ctx.state(), [url]).await?;
+    let provider =
+        NextTable::open_in(&ctx.state(), [url], scandal_next_formats::defaults()).await?;
     Ok(provider.scan(&ctx.state(), None, &[], None).await?)
 }
 

@@ -57,8 +57,15 @@ async fn plan(
 ) -> (SessionContext, Arc<dyn ExecutionPlan>) {
     let ctx =
         SessionContext::new_with_config(SessionConfig::new().with_target_partitions(partitions));
-    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
-        .unwrap();
+    ctx.register_table(
+        "t",
+        Arc::new(
+            NextTable::open([path], scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     let plan = ctx
         .sql(sql)
         .await
@@ -255,7 +262,9 @@ async fn a_cursor_partition_leaves_remaining_batches_to_others() {
             .with_target_partitions(2)
             .with_batch_size(256),
     );
-    let table = NextTable::open([path]).await.unwrap();
+    let table = NextTable::open([path], scandal_next_formats::defaults())
+        .await
+        .unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let plan = ctx
         .sql("SELECT b FROM t")
@@ -332,7 +341,10 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
         } else {
             [&first, &second]
         };
-        let table = Arc::new(NextTable::open_with_store(paths, Arc::clone(&store)).await?);
+        let table = Arc::new(
+            NextTable::open_with_store(paths, Arc::clone(&store), scandal_next_formats::defaults())
+                .await?,
+        );
         let ctx = SessionContext::new();
         ctx.register_table("t", Arc::<NextTable>::clone(&table))?;
         let mut rows = Vec::new();
@@ -351,8 +363,14 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
         if step == 1 {
             // Two occurrences still contribute two sets of rows. The
             // physical footer can serve both positions under its own key.
-            let duplicate =
-                Arc::new(NextTable::open_with_store([&first, &first], Arc::clone(&store)).await?);
+            let duplicate = Arc::new(
+                NextTable::open_with_store(
+                    [&first, &first],
+                    Arc::clone(&store),
+                    scandal_next_formats::defaults(),
+                )
+                .await?,
+            );
             let other = SessionContext::new();
             other.register_table("t", Arc::<NextTable>::clone(&duplicate))?;
             let chunks = other.sql("SELECT b FROM t").await?.collect().await?;
@@ -383,7 +401,7 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
         .set_len(0)?;
     // Planning reads the last footer of a listing.
     assert!(
-        NextTable::open_with_store([first, second], store)
+        NextTable::open_with_store([first, second], store, scandal_next_formats::defaults())
             .await
             .is_err()
     );

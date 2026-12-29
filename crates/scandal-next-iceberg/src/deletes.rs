@@ -173,9 +173,10 @@ pub fn positions(
     object: u32,
     size: u64,
     count: u64,
+    format: Arc<dyn scandal_next::format::FileFormat>,
     session: &VortexSession,
 ) -> VortexResult<Positions> {
-    let file = scandal_next_parquet::FORMAT.open(Span::trailer(object, size), session);
+    let file = format.open(Span::trailer(object, size), session);
     let session = session.clone();
     let columns = Cell::read(file.clone(), move |plan| {
         vortex_ensure!(plan.rows() == count, "position delete count mismatch");
@@ -197,16 +198,18 @@ pub fn positions(
                 ),
             "invalid position columns"
         );
-        let Shape::Concat { row_ends, .. } = plan.shape() else {
-            return Err(vortex_err!("expected position groups"));
-        };
         let mut columns = Vec::new();
-        let mut start = 0;
-        for (i, &end) in row_ends.iter().enumerate() {
-            let group = plan.get(i)?;
-            columns.push(column(&group, path, start, true, &session)?);
-            columns.push(column(&group, pos, start, false, &session)?);
-            start = end;
+        let mut pending = vec![(0, Arc::clone(plan.as_ref()))];
+        while let Some((start, group)) = pending.pop() {
+            if let Shape::Concat { row_ends, .. } = group.shape() {
+                for i in (0..row_ends.len()).rev() {
+                    let offset = if i == 0 { 0 } else { row_ends[i - 1] };
+                    pending.push((start + offset, group.get(i)?));
+                }
+            } else {
+                columns.push(column(&group, path, start, true, &session)?);
+                columns.push(column(&group, pos, start, false, &session)?);
+            }
         }
         let weight = columns.len() * size_of::<Cell<Column>>();
         Ok(Step::Ready(columns, weight))

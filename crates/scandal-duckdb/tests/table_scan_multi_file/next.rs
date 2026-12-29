@@ -33,7 +33,7 @@ fn counters() -> [u64; 7] {
     [
         &IO.file_reads,
         &IO.file_bytes,
-        &IO.blocked_on_reads,
+        &IO.reads_elsewhere,
         &IO.parked,
         &IO.next_advice,
         &IO.next_migrations,
@@ -110,7 +110,9 @@ fn next_matches_duckdb() -> VortexResult<()> {
     conn.query(&format!("ATTACH '{base}.duckdb' AS original (READ_ONLY)"))?;
     for threads in [1, 4] {
         conn.query(&format!("SET threads={threads}"))?;
-        eprintln!("threads={threads} [reads, bytes, blocked, parked, advice, moves, engine rows]");
+        eprintln!(
+            "threads={threads} [reads, bytes, async reads, parked, advice, moves, engine rows]"
+        );
         for format in ["parquet", "vortex"] {
             let args = format!("'{base}.{format}'");
             compare(&db, format, &args, &format!("read_{format}({args})"))?;
@@ -169,7 +171,7 @@ fn next_returns_blocked_for_http() -> VortexResult<()> {
     // Reads leave the step as DuckDB tasks, or a device does them while the worker parks.
     assert!(after[2] > before[2] || after[3] > before[3]);
     eprintln!(
-        "HTTP blocked {}, parked {}, moved {}",
+        "HTTP async reads {}, parked {}, moved {}",
         after[2] - before[2],
         after[3] - before[3],
         after[5] - before[5]
@@ -917,8 +919,8 @@ mod tablet;
 fn explicit_tablet_reader() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
-    let formats = scandal_duckdb_adapter::defaults().with(scandal_next_tablet::FORMAT)?;
-    db.register_next_formats_with(scandal_next::session::new_scan_session(), formats)?;
+    let formats = scandal_next_formats::defaults().file(scandal_next_tablet::Tablet);
+    db.register_next_formats(scandal_next::session::new_scan_session(), formats)?;
     let conn = db.connect()?;
     for id in [1, 4] {
         let rows = (id..id + 3)

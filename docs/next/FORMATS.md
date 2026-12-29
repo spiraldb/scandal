@@ -4,7 +4,7 @@ A format reader describes a file as a typed `Plan` tree and provides pure, synch
 
 ## Start here: how a file maps to a `Plan`
 
-A minimal reader needs only three pieces: a `Format` value, a `Cell` that parses the footer into row groups, and a `ColumnPlan::array` per column. Everything else — custom `Codec` cuts, page-index refinements, separate validity, first-class dictionaries, zone maps, membership filters, and cross-scan caching — layers onto the same tree without changing the host or scheduler.
+A minimal reader needs only three pieces: a `FileFormat` implementation, a `Cell` that parses the footer into row groups, and a `ColumnPlan::array` per column. Everything else — custom `Codec` cuts, page-index refinements, separate validity, first-class dictionaries, zone maps, membership filters, and cross-scan caching — layers onto the same tree without changing the host or scheduler.
 
 ```mermaid
 flowchart TD
@@ -25,22 +25,29 @@ This guide walks through the smallest complete reader in the workspace, [`crates
 
 `scandal-next-tablet` (542 lines of Rust excluding tests, blanks, and comments across four files in [`crates/scandal-next-tablet/src/`](../../crates/scandal-next-tablet/src)) reads a four-column binary format (`id: i64`, `city: utf8?`, `price: f64`, `tags: list<i32>`) with row groups, page indexes, a custom codec, dictionary encoding, separate validity bitmaps, row-group deletes, and statistics.
 
-### 1. Export a `Format`
+### 1. Implement `FileFormat`
 
-A single-table file reader exports one `Format` value from its crate root ([`crates/scandal-next-tablet/src/lib.rs`](../../crates/scandal-next-tablet/src/lib.rs)):
+A file reader declares its name, extensions and opening recipe. The [tablet reader](../../crates/scandal-next-tablet/src/lib.rs) delegates parsing to a pure function.
 
 ```rust
-use scandal_next::format::Format;
+use scandal_next::format::FileFormat;
 
-pub const FORMAT: Format = Format::new("tablet", &["tablet"], |tail, _| open_tail(tail));
+#[derive(Debug)]
+pub struct Tablet;
+
+impl FileFormat for Tablet {
+    fn name(&self) -> &str { "tablet" }
+    fn extensions(&self) -> &[&str] { &["tablet"] }
+    fn open(&self, tail: Span, _: &VortexSession) -> Cell<Arc<Plan>> {
+        open_tail(tail)
+    }
+}
 ```
 
-The callback has signature `fn(Span, &VortexSession) -> Cell<Arc<Plan>>`. The engine supplies the initial suffix `Span` ending at the file length (typically the last `Span::TRAILER_BYTES`, 64 KiB, or more when a host fetches extra suffix bytes) and a borrowed `VortexSession`.
+ScanDAL supplies a suffix ending at the file length, typically the last 64 KiB. The host keeps the recipe for the file. Two optional methods describe physical guarantees.
 
-Two optional modifiers on `Format`:
-
-- `.aligned(alignment)` requests read buffers with that alignment (for example `Alignment::new(64)` in [`scandal-next-vortex`](../../crates/scandal-next-vortex/src/lib.rs)).
-- `.dense()` promises that every physical row position in `0..plan.rows()` exists before table-level deletes. A table format can then answer `COUNT(*)` from manifest counts without opening the file. `Format::open` checks `plan.is_dense()` at open time and fails if a file violates that promise. `tablet` omits `.dense()` because a tablet file can carry row-group deletes.
+- `alignment()` requests aligned read buffers. Vortex uses `Alignment::new(64)`.
+- `dense()` defaults to false. Return true if every address in `0..plan.rows()` exists before table deletes. A table can then use manifest counts without opening the file. The registry checks `plan.is_dense()` when the file opens. A tablet file can contain deletes, so it uses the default.
 
 ### 2. Parse the footer lazily with `Cell`
 
@@ -78,7 +85,7 @@ fn open_tail(tail: Span) -> Cell<Arc<Plan>> {
 }
 ```
 
-For standalone scans (outside `Format::open`), `tablet::plan(object, len)` wraps `open_tail` in `Plan::unopened(u64::MAX, schema(), open_tail(Span::trailer(object, len)))`.
+For standalone scans (outside `FileFormat::open`), `tablet::plan(object, len)` wraps `open_tail` in `Plan::unopened(u64::MAX, schema(), open_tail(Span::trailer(object, len)))`.
 
 Request signatures (`Requests` in [`crates/scandal-next/src/plan/inputs.rs`](../../crates/scandal-next/src/plan/inputs.rs)) accept:
 
@@ -203,7 +210,7 @@ For optional page-index refinement, see [`crates/scandal-next-toy/src/lib.rs`](.
 
 Every reader must provide:
 
-1. A `Format` (name, extensions without dots, and `open_tail: fn(Span, &VortexSession) -> Cell<Arc<Plan>>`).
+1. A `FileFormat` implementation with a name, extensions without dots and an opening recipe.
 2. A non-nullable `DType::Struct` root `Plan` built from `Plan::group`, `Plan::groups`, `Plan::concat`, or `Plan::lazy` (wrapped in `Plan::deletes` if the file has row-level tombstones).
 3. A `ColumnPlan` for each field (starting with `ColumnPlan::array` is enough; a custom `Codec` is optional).
 4. Adherence to the core invariants:
@@ -219,8 +226,8 @@ Every reader must provide:
 | Retain trailer bytes | `Plan::holding_bytes` | Avoids re-reading payload or index bytes already delivered in the initial footer suffix. |
 | Scope shared cells | `Plan::holding`, `Plan::holding_column` | Keeps shared metadata (page indexes, dictionaries, shared blocks) alive across sibling users without re-reading or re-parsing. |
 | Cross-scan cache keys | `Cell::keyed`, `Cell::keyed_range`, `Cell::derived` | Lets `values::Store` reuse parsed footers, column metadata, dictionaries, and derived zone tables across scans of the same object revision. |
-| Dense row promise | `Format::dense()`, `Plan::groups` | Lets tables and `COUNT(*)` answer from metadata without opening data pages or files. |
-| Buffer alignment | `Format::aligned(alignment)` | Requests aligned read buffers from hosts to avoid copies when zero-copy decoding requires alignment. |
+| Dense row promise | `FileFormat::dense()`, `Plan::groups` | Lets tables and `COUNT(*)` answer from metadata without opening data pages or files. |
+| Buffer alignment | `FileFormat::alignment()` | Requests aligned read buffers from hosts to avoid copies when zero-copy decoding requires alignment. |
 | Custom `Codec` + cuts | `Codec`, `Cuts::Anywhere`, `Codec::block_end` | Opens/decompresses a leaf once across batches, fuses adjacent leaves into one `Run`, lets workers split leaves without decoding whole pages, and lets `Gather` decode only touched blocks. |
 | Coarse/fine refinement | `ColumnPlan::packed`, `Plan::with_refine` | Exposes a coarse chunk and an optional finer page grid; ScanDAL fetches the index only when its price beats reading the coarse chunk (for example skipping the index on high-latency links when the whole chunk is cheap). |
 | First-class dictionaries | `ColumnPlan::dict`, `ColumnPlan::read_entries` | Evaluates predicates on the entry table first, pushes filters into codes, and skips reading codes or values when entries rule out all rows. |
@@ -251,34 +258,40 @@ Every reader must provide:
    - [`image.rs`](../../crates/scandal-next/tests/support/image.rs): runs multi-worker scans across link estimates and simulated read latencies.
    - [`aggregate.rs`](../../crates/scandal-next/tests/support/aggregate.rs) and [`extremes.rs`](../../crates/scandal-next/tests/support/extremes.rs): check zone-answered aggregates and attained extrema against brute-force results.
 
-4. **Host and table integration tests**: verify registration with `Formats::with` in DataFusion ([`crates/scandal-next-datafusion/tests/tablet.rs`](../../crates/scandal-next-datafusion/tests/tablet.rs)), DuckDB ([`crates/scandal-duckdb/tests/table_scan_multi_file/next.rs`](../../crates/scandal-duckdb/tests/table_scan_multi_file/next.rs)), Iceberg ([`crates/scandal-next-iceberg/tests/snapshot/mixed.rs`](../../crates/scandal-next-iceberg/tests/snapshot/mixed.rs)), and Lance tables ([`crates/scandal-next-lance-table/tests/table.rs`](../../crates/scandal-next-lance-table/tests/table.rs)).
+4. **Host and table integration tests**: verify registration with `Formats::file` in DataFusion ([`crates/scandal-next-datafusion/tests/tablet.rs`](../../crates/scandal-next-datafusion/tests/tablet.rs)), DuckDB ([`crates/scandal-duckdb/tests/table_scan_multi_file/next.rs`](../../crates/scandal-duckdb/tests/table_scan_multi_file/next.rs)), Iceberg ([`crates/scandal-next-iceberg/tests/snapshot/mixed.rs`](../../crates/scandal-next-iceberg/tests/snapshot/mixed.rs)), and Lance tables ([`crates/scandal-next-lance-table/tests/table.rs`](../../crates/scandal-next-lance-table/tests/table.rs)).
 
 ## Register a reader in hosts
 
-Both SQL hosts export `defaults()` and `Formats` (re-exported from [`crates/scandal-next-formats`](../../crates/scandal-next-formats/src/lib.rs)). The default list contains Arrow IPC, Lance, Parquet, and Vortex. Add a custom reader in the embedding program or construct a list from scratch with `Formats::new([reader::FORMAT, ...])?`:
+The application passes one registry to both adapters. This example enables Parquet files and Iceberg tables backed by Parquet.
 
 ```rust
-let formats = scandal_next_formats::defaults().with(scandal_next_tablet::FORMAT)?;
-scandal_next_datafusion::register_table_functions_with(&ctx, formats.clone())?;
-db.register_next_formats_with(session, formats)?;
+use scandal_next::format::Formats;
+use scandal_next_parquet::Parquet;
+use scandal_next_iceberg::Iceberg;
+
+let formats = Formats::new().file(Parquet).table(Iceberg);
+scandal_next_datafusion::register_table_functions(&ctx, formats.clone())?;
+db.register_next_formats(session, formats)?;
 ```
 
-`Formats` validates names and extensions at construction (rejecting empty, duplicate, or malformed names and extensions). Extensions omit the dot. `formats.named(name)` and `formats.of(path)` ignore ASCII case. Use `formats.all()` to enumerate readers and `formats.max_alignment()` for a table that may contain any of them.
+For the complete distribution use `scandal_next_formats::defaults()`. An executable can extend it with `.file(scandal_next_tablet::Tablet)`. Each adapter validates names, extensions, option declarations and SQL collisions before installing functions. File names and extensions match without regard to ASCII case.
 
-- **DataFusion**: requires a multi-thread Tokio runtime for SQL table functions. The default entry point is `register_table_functions(&ctx)?`. Direct Rust callers can pass a `Formats` list to `NextTable::open_in_with_formats`, `NextTable::iceberg_with_formats`, and `NextTable::lance_with_formats`.
-- **DuckDB**: `DatabaseRef::register_next_formats(session)` installs the defaults; `DatabaseRef::register_next_formats_with(session, formats)` installs a custom list, automatically creating `next_<format>`, `next_revision_<format>`, and `next_take_<format>` (along with `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, and a shared `Store`). The embedding program or extension selects readers at registration time; SQL and independently loaded extensions cannot add Rust callbacks to that list.
-
-The SQL function name for a format is `next_<format>` (for example `next_tablet('events.tablet')`). The names `next_lance`, `next_iceberg`, and `next_duckdb` are reserved for table/database functions, so file readers named `lance`, `iceberg`, or `duckdb` receive a `_file` suffix (such as `next_lance_file`). DuckDB also reserves the `next_take_` and `next_revision_` prefixes. `next_duckdb(path, table)` opens a named table in a `.duckdb` file and checks its WAL separately from single-table file readers.
+Each entry gets `next_<name>`. When a file and a table share a name, the table keeps it and the file gets `_file`. For example, registering both Lance readers gives `next_lance` and `next_lance_file`. DuckDB reserves the `next_take_` and `next_revision_` prefixes.
 
 In DataFusion, directory listings skip relative path components starting with `.` or `_`; every other file matching the listing or glob must have a recognized extension in `Formats`, and a format-specific function selects files of its own format. Explicit file paths are checked directly. DuckDB uses its native glob expansion with the reader's first registered extension as a hint.
 
 ## Table formats and column identities
 
-Both hosts pass their `Formats` list to the table layers. Direct callers can use `scandal_next_iceberg::plan_with_formats` and `scandal_next_lance_table::Table::with_formats` (the convenience calls `scandal_next_iceberg::plan` and `scandal_next_lance_table::Table::new` select Parquet and Lance respectively).
+Implement [`TableFormat`](../../crates/scandal-next/src/format.rs) for the catalog or snapshot layout. Declare each SQL option with an `OptionSpec` giving its name, type and whether it is required. Required arguments follow the path. DuckDB exposes optional arguments by name. DataFusion accepts a single optional literal matching the first compatible type, or name and value pairs.
+
+1. In `open`, request the metadata needed to pin a schema and revision. Return `Lookup::Ready(Arc<dyn Table>)` when the table is bound.
+2. Use [`Lookup`](../../crates/scandal-next/src/lookup.rs) for path dependencies. `list` receives direct children with their full paths and any available sizes, modification times in Unix milliseconds and opaque revisions. `sizes` receives optional lengths in request order. `whole` builds a cell from the length of one object and permits a single GET. `read` binds a cell to a vector of paths indexed by `Span::object`. The continuation returns the next lookup.
+3. Implement `Table::dtype` and `count` with the facts available at bind. Use `Cardinality::Exact`, `Cardinality::Estimate` or `None`. If `plan(None)` returns `Ready`, the plan is complete. Otherwise the host defers its requests until `plan(filter)` can prune them.
+4. Resolve file readers through `formats.named(name)` or `formats.of(path)`. Keep one opening cell per file. Use `Plan::with_objects` on the root to associate consecutive object numbers starting at zero with paths and revisions. A table stored entirely in one file can implement `file_extension` and `open_file` to participate in directory listings.
 
 ### Iceberg
 
-Iceberg looks up each data file by the manifest's `file_format` name (case-insensitive), including paths with no extension. Position delete files use Parquet; v3 Puffin deletion vectors use their own format. Manifest metrics, partition values, and deletes address the snapshot's fields and physical positions.
+Iceberg looks up each data file by the manifest's `file_format` name (case-insensitive), including paths with no extension. Position deletes use the registered reader named by the delete manifest. The table decodes v3 Puffin deletion vectors. Manifest metrics, partition values, and deletes address the snapshot's fields and physical positions.
 
 A file reader that stores Iceberg field IDs attaches them with `Plan::with_iceberg_ids(Vec<IcebergField>)`. Each `IcebergField` has an optional root `id` and `child_ids` in schema preorder (including list elements and map keys and values).
 
@@ -289,7 +302,7 @@ A file reader that stores Iceberg field IDs attaches them with `Plan::with_icebe
 
 ### Lance tables
 
-Lance tables select each fragment file by extension, defaulting to Lance for paths with no extension. The manifest supplies field identities, physical column indexes, and row alignment.
+Lance tables select each fragment file by extension and use the registered Lance reader for extensionless paths. Array deletion files require the Arrow IPC reader. The table decodes Roaring bitmaps. The manifest supplies field identities, physical column indexes, and row alignment.
 
 By default, physical column indexes match top-level field ordinals. A reader with different storage indexes attaches `Plan::with_physical_columns(Vec<Option<usize>>)`, using `None` for any field that cannot be addressed as one flat column. Native Lance field IDs belong to Lance. A fragment column must be available as one flat column over the same physical rows. Deletes in any fragment file hide those positions across sibling files in the fragment, including for count-only queries.
 
@@ -329,16 +342,14 @@ Use `Plan::with_objects` to map local object numbers to `Object { name, revision
 
 Lines of Rust excluding tests, blank lines, and comments (measured over each crate's `src/`):
 
-| Reader crate | Reader lines | What it delegates to |
+| Reader crate | Reader lines | Decoding and dependencies |
 | --- | ---: | --- |
-| [`scandal-next-toy`](../../crates/scandal-next-toy) | 338 | Self-contained (`serde_json` footer; page-index `with_refine` + sidecar deletes; no `Format` export) |
-| [`scandal-next-tablet`](../../crates/scandal-next-tablet) | 542 | Self-contained (binary footer, custom `Codec`, dict + `Membership`, `list`, `nullable`, `deletes`, zones; exports `FORMAT`) |
-| [`scandal-next-arrow`](../../crates/scandal-next-arrow) | 687 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
-| [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,093 | `vortex-file`, `vortex-layout`, `vortex-array` |
-| [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 1,276 | Table layer; delegates metadata/manifest/evolution parsing to `scandal-iceberg` (3,518 lines), `apache-avro`, `roaring` |
-| [`scandal-next-duckdb`](../../crates/scandal-next-duckdb) | 1,310 | Delegates catalog, header, and compression decoders to `scandal-duckdb-format` (8,991 lines) |
-| [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 537 | Table layer; delegates manifests and deletion formats to `lance-table`, `scandal-lance-file`, `arrow-ipc`, `roaring` |
-| [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,102 | Delegates protobuf/decompression to `lance-file`, `lance-encoding`, and `scandal-lance-file` (1,050 lines) |
-| [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 4,368 | Delegates page decompression, flat decoders, Bloom filters, and Arrow fallback to `parquet` and `scandal-parquet` (21,301 lines) |
-
-If your format already has a synchronous buffer decoder and metadata parser, expect roughly 500–1,300 lines of ScanDAL wiring for a flat or layout-tree format, and up to ~2,000–4,400 lines when exposing fine-grained page indexes, custom encodings, dictionaries, nested repetition/definition levels, and statistics.
+| [`scandal-next-toy`](../../crates/scandal-next-toy) | 602 | JSON footer, page indexes and sidecar deletes |
+| [`scandal-next-tablet`](../../crates/scandal-next-tablet) | 555 | Binary footer, dictionary, membership, lists, validity and zones |
+| [`scandal-next-arrow`](../../crates/scandal-next-arrow) | 702 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
+| [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,665 | `vortex-file`, `vortex-layout`, `vortex-array` |
+| [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 3,257 | Manifest records in `apache-avro`, delete vectors in `roaring` |
+| [`scandal-next-duckdb`](../../crates/scandal-next-duckdb) | 7,387 | Catalog and segment decoders in the reader, compression in `zstd` |
+| [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 610 | Manifests and deletions in `lance-table`, `arrow-ipc` and `roaring` |
+| [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,148 | Protobuf and decompression in `lance-file` and `lance-encoding` |
+| [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 14,526 | Page decompression and Arrow fallback in `parquet` |

@@ -11,7 +11,6 @@ license.workspace = true
 counts = ["scandal-next/counters"]
 
 [dependencies]
-scandal-next-formats = { path = "../scandal-next-formats" }
 arc-swap.workspace = true
 hashbrown.workspace = true
 arrow-schema = { workspace = true }
@@ -31,9 +30,7 @@ futures = { workspace = true }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
 scandal-next = { path = "../scandal-next", features = ["gather"] }
-scandal-next-iceberg = { path = "../scandal-next-iceberg" }
-scandal-next-lance-table = { path = "../scandal-next-lance-table" }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -52,6 +49,8 @@ serde_json = "1"
 bytes.workspace = true
 vortex-file.workspace = true
 vortex-layout.workspace = true
+scandal-next-iceberg = { path = "../scandal-next-iceberg" }
+scandal-next-formats = { path = "../scandal-next-formats" }
 scandal-next-tablet = { path = "../scandal-next-tablet" }
 libc = "0.2"
 object_store = { workspace = true, features = ["fs"] }

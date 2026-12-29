@@ -16,17 +16,26 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 19</p>
     <h1>Implementing a format</h1>
-    <p class="lede">A format reader in ScanDAL is completely declarative: export one <code>Format</code> value, parse your footer in a pure <code>Cell</code>, and return a <code>Plan</code> tree. Whole-column decoding is enough to get started; every extra piece of structure you expose unlocks more planner optimizations automatically.</p>
+    <p class="lede">A format reader in ScanDAL is completely declarative: implement <code>FileFormat</code>, parse your footer in a pure <code>Cell</code>, and return a <code>Plan</code> tree. Whole-column decoding is enough to get started; every extra piece of structure you expose unlocks more planner optimizations automatically.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="leaf">Exporting a <code>Format</code> and parsing the footer</h2>
-    <p>A single-table file format exports one <code>Format</code> constant naming the format, its file extensions (without dots) and a pure callback that turns the file’s trailing byte <code>Span</code> (typically the last 64 KiB) into a <code>Cell&lt;Arc&lt;Plan&gt;&gt;</code>:</p>
-    <pre><code>use scandal_next::format::Format;
+    <h2 id="leaf">Implementing <code>FileFormat</code> and parsing the footer</h2>
+    <p>A file reader supplies its name, extensions without dots and a pure recipe for opening a file from its trailing bytes.</p>
+    <pre><code>use scandal_next::format::FileFormat;
 
-pub const FORMAT: Format = Format::new("tablet", &amp;["tablet"], |tail, _| open_tail(tail));</code></pre>
-    <p>Two optional modifiers refine that promise: <code>.aligned(alignment)</code> asks hosts for aligned read buffers (Vortex asks for 64-byte alignment), and <code>.dense()</code> promises that every physical row position in <code>0..plan.rows()</code> exists before table-level deletes—enabling zero-open <code>COUNT(*)</code> from manifest counts (checked at open time).</p>
+#[derive(Debug)]
+pub struct Tablet;
+
+impl FileFormat for Tablet {
+    fn name(&amp;self) -&gt; &amp;str { "tablet" }
+    fn extensions(&amp;self) -&gt; &amp;[&amp;str] { &amp;["tablet"] }
+    fn open(&amp;self, tail: Span, _: &amp;VortexSession) -&gt; Cell&lt;Arc&lt;Plan&gt;&gt; {
+        open_tail(tail)
+    }
+}</code></pre>
+    <p>Override <code>alignment()</code> to request aligned buffers. Return true from <code>dense()</code> if every physical position exists before table deletes. This lets ScanDAL use manifest counts without reading the file. The registry checks the promise when the file opens.</p>
     <p>Inside <code>open_tail</code>, <code>Cell::read((tail, None::&lt;Span&gt;), ...)</code> parses the trailer synchronously. If the footer fits inside the initial 64 KiB suffix, it returns <code>Step::Ready(Arc::new(plan), weight)</code> immediately. If the footer is larger, it returns <code>Step::More(missing_prefix)</code> and runs once more when the prefix lands. Calling <code>plan.holding_bytes(object, tail_offset, tail)</code> lends those already-fetched bytes to later column or index reads without another I/O.</p>
 
     <h2 id="columns">From whole-buffer columns to a custom <code>Codec</code></h2>
@@ -91,10 +100,15 @@ pub const FORMAT: Format = Format::new("tablet", &amp;["tablet"], |tail, _| open
     </ol>
 
     <h2 id="register">Registering a format and reader sizes</h2>
-    <p>Hosts accept one explicit, validated <code>Formats</code> list (<code>scandal_next_formats::defaults()</code> includes Arrow IPC, Lance, Parquet and Vortex). Extending it with your custom format wires it into DataFusion, DuckDB, Iceberg and Lance tables in three lines:</p>
-    <pre><code>let formats = scandal_next_formats::defaults().with(my_format::FORMAT)?;
-scandal_next_datafusion::register_table_functions_with(&amp;ctx, formats.clone())?;
-db.register_next_formats_with(session, formats)?;</code></pre>
+    <p>The application chooses the readers for each host. A table format uses the same list to resolve data and delete files.</p>
+    <pre><code>use scandal_next::format::Formats;
+use scandal_next_parquet::Parquet;
+use scandal_next_iceberg::Iceberg;
+
+let formats = Formats::new().file(Parquet).table(Iceberg);
+scandal_next_datafusion::register_table_functions(&amp;ctx, formats.clone())?;
+db.register_next_formats(session, formats)?;</code></pre>
+    <p>A <code>TableFormat</code> declares typed options and returns a <code>Lookup</code> that asks for paths, sizes or file contents. A bound <code>Table</code> supplies its schema and count before the scan. Iceberg can therefore wait for a filter before requesting the manifest list and skip entire manifests.</p>
     <p>How much code does a format reader take? Measured in non-test, non-comment lines of Rust (delegating low-level decompression/parsers to existing format crates where available): <code>scandal-next-tablet</code> (self-contained binary format with custom codecs, dicts, lists, validity, deletes and zones) is <strong>542 lines</strong>; Arrow IPC is <strong>687</strong>; Vortex is <strong>1,093</strong>; Iceberg table layer is <strong>1,276</strong>; DuckDB files is <strong>1,310</strong>; Lance files + table is <strong>2,639</strong>; and Parquet (with V1/V2 pages, page indexes, Bloom filters, nested structs/lists/maps and Arrow fallback) is <strong>4,368 lines</strong>.</p>
 
     <h2 id="test">Auditing and testing a reader</h2>
