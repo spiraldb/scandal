@@ -140,8 +140,7 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Pl
         let chunk = chunk
             .dictionary_before(first)
             .transpose()?
-            .unwrap_or_else(|| Chunk::clone(&chunk));
-        let chunk = Arc::new(chunk);
+            .map_or_else(|| Arc::clone(&chunk), Arc::new);
         Ok(Step::Ready(
             Arc::new(chunk.holding(paged(Arc::clone(&chunk), index)?)?),
             weight,

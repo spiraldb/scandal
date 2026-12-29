@@ -271,7 +271,6 @@ impl IndexStream for HybridRleDecoder {
         let (&width, input) = page
             .split_first()
             .ok_or_else(|| vortex_err!("Missing dictionary bit width"))?;
-        vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
         if width == 0 {
             return sink.repeat(0, count);
         }

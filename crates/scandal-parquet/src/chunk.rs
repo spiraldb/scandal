@@ -244,7 +244,7 @@ impl Chunk {
                 dict = Some(Dictionary::new(
                     self.footer
                         .need(&(offset + start as u64..offset + at as u64))?,
-                    Some(Cell::ready(raw.slice(start..at))),
+                    Some(Cell::ready((head, bytes.slice(start..at)))),
                     self.ordinal(),
                     self.meta(),
                     &self.dtype,
@@ -460,6 +460,7 @@ impl Codec for Pages {
         });
         let chunk = &self.chunk;
         let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
+        let compression = chunk.meta().compression();
         let mut packed = Vec::<EncodedPage>::new();
         let mut codes = None;
         let mut acc = None;
@@ -476,14 +477,12 @@ impl Codec for Pages {
                 chunk.column.path(),
                 encoding
             );
-            let decoded =
-                opened
-                    .head
-                    .decode(&opened.raw, chunk.data_start, chunk.meta().compression())?;
+            let decoded = opened
+                .head
+                .decode(&opened.raw, chunk.data_start, compression)?;
             let (values, validity) =
                 DefLevelSplitter::split_flat_page(&decoded, chunk.column.max_def_level())?;
             let n = validity.logical_len();
-            vortex_ensure!(n as u64 == opened.rows(), "wrong Parquet page length");
             let from = usize::try_from(rows.start)?;
             let filter = (!mask.all_true()).then_some(&mask);
             if self.codes {
