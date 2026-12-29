@@ -614,3 +614,28 @@ mod nested;
 mod payload;
 #[path = "pushdown/stats.rs"]
 mod stats;
+
+#[tokio::test]
+async fn tuple_join_probes_literal_pairs_inside_the_scan() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write_probe_files(&dir, 1, 4_000);
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let probe = ScandalTable::open(paths, scandal_formats::defaults())
+        .await
+        .unwrap();
+    ctx.register_table("p", Arc::new(probe)).unwrap();
+
+    // x = 3*k. The two crossed pairs pass both single-column membership
+    // tests. Duplicate build keys affect the join, never the probe count.
+    let plan = ctx
+        .sql(
+            "SELECT p.k FROM (VALUES (1,3), (1,3), (15,60), (20,45), (2999,8997), (NULL,NULL)) b(k,x)
+             JOIN p ON b.k = p.k AND b.x = p.x",
+        )
+        .await.unwrap().create_physical_plan().await.unwrap();
+    let result = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+    assert_eq!(result.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    let scan = probe_scan(&plan, "");
+    let stats = scan.downcast_ref::<ScandalExec>().unwrap().stats().unwrap();
+    assert_eq!(stats.rows_delivered, 2);
+}

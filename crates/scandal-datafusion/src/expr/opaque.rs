@@ -4,10 +4,11 @@ use arrow_schema::Schema;
 use arrow_schema::{FieldRef, SchemaRef};
 use datafusion::common::Result as DFResult;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+use datafusion::physical_expr::expressions::{Column as PhysicalColumn, InListExpr, Literal};
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::joins::HashTableLookupExpr;
+use datafusion_functions::core::r#struct::StructFunc;
 use parking_lot::Mutex;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -238,16 +239,21 @@ impl ScalarFnVTable for DataFusionExprFn {
         args.len() == options.eval_schema.fields().len()
     }
 
-    /// A probe of a join's hash table with plain columns. Other expressions may fail on some value.
+    /// DataFusion probes a build table or a literal set of key tuples.
+    /// Only direct keys are safe to evaluate ahead of their join.
     fn is_infallible(&self, options: &Self::Options) -> bool {
-        expr_any(&options.expr)
-            .downcast_ref::<HashTableLookupExpr>()
-            .is_some_and(|lookup| {
-                lookup
-                    .children()
-                    .into_iter()
-                    .all(|key| expr_any(key).is::<PhysicalColumn>())
-            })
+        let column = |key: &Arc<dyn PhysicalExpr>| key.is::<PhysicalColumn>();
+        if let Some(lookup) = options.expr.downcast_ref::<HashTableLookupExpr>() {
+            return lookup.children().into_iter().all(column);
+        }
+        if let Some(list) = options.expr.downcast_ref::<InListExpr>()
+            && let Some(tuple) =
+                ScalarFunctionExpr::try_downcast_func::<StructFunc>(list.expr().as_ref())
+        {
+            return tuple.args().iter().all(column)
+                && list.list().iter().all(|value| value.is::<Literal>());
+        }
+        false
     }
 
     fn execute(
