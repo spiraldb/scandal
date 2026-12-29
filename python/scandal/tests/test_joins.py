@@ -5,6 +5,7 @@ import random
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
@@ -115,6 +116,19 @@ class Joins(unittest.TestCase):
         for engine in ("auto", scandal.StreamingEngine(), scandal.InMemoryEngine()):
             with self.assertRaisesRegex(pl.exceptions.ComputeError, "validation"):
                 q.collect(engine=engine)
+
+    def test_overflow(self):
+        # The group whose sum overflows has no partner. It must still fail.
+        path = self.root / "decimal.parquet"
+        pl.DataFrame(
+            {"k": [1] * 10 + [2] * 20, "d": [Decimal(1)] * 10 + [Decimal(10**37)] * 20},
+            schema={"k": pl.Int64, "d": pl.Decimal(38, 0)},
+        ).write_parquet(path, row_group_size=10)
+        sums = scandal.scan_parquet(path).group_by("k").agg(col("d").sum())
+        query = sums.join(self.scans[0].filter(col("k") == 1), on="k")
+        self.assertIs(advised(query, None), query)
+        with self.assertRaisesRegex(pl.exceptions.ComputeError, "overflow"):
+            query.collect(engine="streaming")
 
     def test_suffix(self):
         left, middle, right = self.scans

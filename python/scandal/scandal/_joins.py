@@ -89,10 +89,12 @@ def _local(v, index, *, grouped=False):
         if isinstance(expr, ex.Len):
             return True
         if isinstance(expr, ex.Agg):
-            return (
-                expr.name in ("sum", "min", "max", "count", "n_unique")
-                and len(expr.arguments) == 1 and _local(v, expr.arguments[0])
-            )
+            if expr.name not in ("sum", "min", "max", "count", "n_unique") or len(expr.arguments) != 1:
+                return False
+            # A decimal sum reports overflow, also for a group no join needs.
+            if expr.name == "sum" and v.get_dtype(expr.arguments[0]).is_decimal():
+                return False
+            return _local(v, expr.arguments[0])
     if isinstance(expr, ex.Function) and expr.function_data[0] == "dynamic_pred":
         return all(_local(v, arg) for arg in expr.input)
     if isinstance(expr, ex.BinaryExpr):
@@ -136,7 +138,7 @@ class _Graph:
                 if t.is_integer() and t not in (pl.Int128, pl.UInt128)
             }
         if isinstance(node, ir.Join):
-            return self.join(v, node, schema)
+            return self.join(v, index, node, schema)
         if not isinstance(node, (ir.Filter, ir.SimpleProjection, ir.Cache, ir.Select,
                                  ir.GroupBy, ir.Sort, ir.HStack, ir.MapFunction, ir.Slice)):
             raise Unsupported
@@ -155,8 +157,6 @@ class _Graph:
         if isinstance(node, ir.Filter):
             return fields if _local(v, node.predicate.node) else {}
         if isinstance(node, ir.GroupBy):
-            if node.apply:
-                raise Unsupported
             if not _group(v, node):
                 return {}
             expressions = node.keys
@@ -173,12 +173,13 @@ class _Graph:
                 result[expr.output_name] = fields[e.name]
         return result
 
-    def join(self, v, node, schema):
+    def join(self, v, index, node, schema):
         how, _, sliced, suffix, coalesce, _ = node.options
         left = self.visit(v, node.input_left)
         v.set_node(node.input_left)
         names = v.get_schema()
         right = self.visit(v, node.input_right)
+        v.set_node(index)
         if how == ("Inner", "fused_predicate") and _local(v, node.predicate.node):
             how = "Inner"
         if sliced is not None or how not in ("Inner", "Semi", "Anti", "Left", "Right"):
@@ -203,9 +204,7 @@ class _Graph:
             for name, origin in right.items():
                 if name in omitted:
                     continue
-                out = name + suffix if name in names else name
-                if out in schema:
-                    result[out] = origin
+                result[name + suffix if name in names else name] = origin
         return {k: x for k, x in result.items() if k in schema and schema[k] == x[2]}
 
     def connect(self, copies):
