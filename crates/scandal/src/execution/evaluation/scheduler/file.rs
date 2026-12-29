@@ -87,6 +87,7 @@ impl File {
 struct Projection {
     rows: RowSet,
     spans: Vec<Range<u64>>,
+    pending: Mutex<Vec<Delivery>>,
 }
 
 pub(crate) struct Strip {
@@ -1171,17 +1172,17 @@ impl File {
                     let live =
                         std::mem::replace(&mut self.current(d, i, seat, now)?.0, RowSet::empty());
                     if live.is_empty() {
-                        if self.retire(d, push, i) {
-                            d.active[self.g].store(None);
-                        }
+                        self.retire(d, push, i);
                         continue;
                     }
                     let strip = self.strip(i);
                     let out = program.query.output();
-                    let mut lanes = if d.prefix
-                        || d.ordered
-                        || !matches!(out, Output::Project(_) | Output::Aggregate { .. })
-                    {
+                    let split = match out {
+                        Output::Project(_) => true,
+                        Output::Aggregate { .. } => !d.ordered,
+                        Output::Unnest(_) => false,
+                    };
+                    let mut lanes = if d.prefix || !split {
                         1
                     } else {
                         // Only this projection is being split. Each queued
@@ -1211,7 +1212,11 @@ impl File {
                     assert!(
                         strip
                             .projection
-                            .set(Projection { rows: live, spans })
+                            .set(Projection {
+                                rows: live,
+                                spans,
+                                pending: Default::default()
+                            })
                             .is_ok()
                     );
                     if lanes > 1 {
@@ -1229,10 +1234,8 @@ impl File {
                         }
                     }
                     program.publish_samples(&mut seat.2);
-                    if (lanes == 1 || strip.left.fetch_sub(1, AcqRel) == 1)
-                        && self.retire(d, push, index)
-                    {
-                        d.active[self.g].store(None);
+                    if lanes == 1 || strip.left.fetch_sub(1, AcqRel) == 1 {
+                        self.retire(d, push, index);
                     }
                 }
                 _ => unreachable!(),

@@ -6,7 +6,7 @@ use arrow_array::types::{Date32Type, Decimal128Type};
 use arrow_cast::parse::{Parser, parse_decimal, string_to_datetime};
 use chrono::Utc;
 use scandal::condition::{InclusiveUpper, Zone};
-use scandal::plan::Directory;
+use scandal::plan::{Directory, FieldOrdinal};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use vortex_array::dtype::{DType, PType};
@@ -29,11 +29,17 @@ type Values = BTreeMap<String, Token>;
 #[serde(from = "Box<RawValue>")]
 enum Token {
     Json(Box<RawValue>),
+    Struct(Values),
     Typed(Scalar),
 }
 
 impl From<Box<RawValue>> for Token {
     fn from(raw: Box<RawValue>) -> Self {
+        if raw.get().starts_with('{')
+            && let Ok(fields) = serde_json::from_str(raw.get())
+        {
+            return Self::Struct(fields);
+        }
         Self::Json(raw)
     }
 }
@@ -45,7 +51,7 @@ pub(crate) struct Parsed {
 }
 
 impl Parsed {
-    pub fn insert(&mut self, group: &str, name: &str, value: Scalar) {
+    pub fn insert(&mut self, group: &str, path: &[String], name: &str, value: Scalar) {
         let target = match group {
             "partitionValues_parsed" => {
                 self.partitions.insert(name.to_owned(), value);
@@ -64,9 +70,17 @@ impl Parsed {
             "nullCount" => &mut self.stats.null_count,
             _ => return,
         };
-        target
-            .get_or_insert_with(Values::new)
-            .insert(name.to_owned(), Token::Typed(value));
+        let mut fields = target.get_or_insert_with(Values::new);
+        for part in path {
+            let Token::Struct(child) = fields
+                .entry(part.clone())
+                .or_insert_with(|| Token::Struct(Values::new()))
+            else {
+                return;
+            };
+            fields = child;
+        }
+        fields.insert(name.to_owned(), Token::Typed(value));
     }
 }
 
@@ -89,15 +103,15 @@ impl Schema {
             .unwrap_or_default();
         let deleted = add["deletionVector"]["cardinality"].as_u64().unwrap_or(0);
         let mut constants = Vec::new();
-        for (index, column) in self.columns.iter().enumerate() {
+        for (path, column) in &self.columns {
             if column.partition {
                 let value = column.partition_value(add, parsed).ok_or_else(|| {
                     vortex_err!(
                         "missing or invalid Delta partition value for {}",
-                        column.physical
+                        column.physical[0]
                     )
                 })?;
-                constants.push((index, value));
+                constants.push((path[0].0, value));
             }
         }
         Ok(Metrics {
@@ -110,8 +124,7 @@ impl Schema {
 }
 
 impl Metrics {
-    pub fn available(&self, schema: &Schema, i: usize) -> bool {
-        let column = &schema.columns[i];
+    pub fn available(&self, column: &Column) -> bool {
         column.partition
             || [
                 &self.stats.min_values,
@@ -120,14 +133,14 @@ impl Metrics {
             ]
             .into_iter()
             .flatten()
-            .any(|values| values.contains_key(&column.physical))
+            .any(|values| column.token(values).is_some())
     }
 
     // Keep the original numeric tokens until a query needs this field.
-    pub fn zone(&self, schema: &Schema, i: usize) -> Zone {
-        let column = &schema.columns[i];
+    pub fn zone(&self, schema: &Schema, path: &[FieldOrdinal]) -> Zone {
+        let column = &schema.columns[path];
         if column.partition
-            && let Some((_, value)) = self.constants.iter().find(|(index, _)| *index == i)
+            && let Some((_, value)) = self.constants.iter().find(|(index, _)| *index == path[0].0)
         {
             return Zone::from_constant(value, Directory::STRIDE);
         }
@@ -141,9 +154,10 @@ impl Stats {
         let null_count = self
             .null_count
             .as_ref()
-            .and_then(|counts| counts.get(&column.physical))
+            .and_then(|counts| column.token(counts))
             .and_then(|n| match n {
                 Token::Json(raw) => raw.get().parse().ok(),
+                Token::Struct(_) => None,
                 Token::Typed(s) => s.as_primitive().as_::<u64>(),
             })
             .and_then(|n| {
@@ -160,7 +174,8 @@ impl Stats {
                 }
             });
         let bound = |values: &Option<Values>, upper| {
-            let token = match values.as_ref()?.get(&column.physical)? {
+            let token = match column.token(values.as_ref()?)? {
+                Token::Struct(_) => return None,
                 Token::Typed(value) => return column.typed(value, upper),
                 Token::Json(raw) => raw.get(),
             };
@@ -196,6 +211,17 @@ impl Stats {
 }
 
 impl Column {
+    fn token<'a>(&self, values: &'a Values) -> Option<&'a Token> {
+        let mut token = values.get(&self.physical[0])?;
+        for part in &self.physical[1..] {
+            let Token::Struct(children) = token else {
+                return None;
+            };
+            token = children.get(part)?;
+        }
+        Some(token)
+    }
+
     // Even microsecond and INT96 checkpoint columns can inherit a
     // millisecond-truncated maximum from the original JSON statistics.
     fn timestamp(&self, units: i64, unit: TimeUnit, upper: bool) -> Option<Scalar> {
@@ -248,10 +274,10 @@ impl Column {
     }
 
     fn partition_value(&self, add: &Value, parsed: Option<&Parsed>) -> Option<Scalar> {
-        if let Some(value) = parsed.and_then(|p| p.partitions.get(&self.physical)) {
+        if let Some(value) = parsed.and_then(|p| p.partitions.get(&self.physical[0])) {
             return self.typed(value, false);
         }
-        let value = &add["partitionValues"][&self.physical];
+        let value = &add["partitionValues"][&self.physical[0]];
         if value.is_null()
             || (value == "" && !matches!(self.dtype, DType::Utf8(_) | DType::Binary(_)))
         {
@@ -323,6 +349,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_checkpoint_and_json_stats_use_the_same_storage_path() -> VortexResult<()> {
+        let leaf = json!({"name":"b","type":"long","nullable":true,"metadata":{
+            "delta.columnMapping.id":2,"delta.columnMapping.physicalName":"a.b",
+            "delta.typeChanges":[{"fromType":"integer","toType":"long"}]
+        }});
+        let field = json!({"name":"record","nullable":true,"type":{"type":"struct","fields":[leaf]},
+            "metadata":{"delta.columnMapping.id":1,"delta.columnMapping.physicalName":"stored"}});
+        let schema = json!({"type":"struct","fields":[field]}).to_string();
+        let session = new_scan_session();
+        let protocol =
+            json!({"minReaderVersion":3,"readerFeatures":["columnMapping","typeWidening"]});
+        let mut parsed = Parsed::default();
+        parsed.insert("minValues", &["stored".into()], "a.b", Scalar::from(-10i32));
+        let stats = json!({"minValues":{"stored":{"a.b":-10,"b":44},"stored.a.b":37}});
+        for mode in ["name", "id"] {
+            let schema = Schema::new(
+                &json!({"schemaString":schema,"configuration":{"delta.columnMapping.mode":mode}}),
+                &session,
+                &protocol,
+            )?;
+            for file in [
+                schema.file(&json!({"stats":stats.to_string()}), None)?,
+                schema.file(&Value::Null, Some(&parsed))?,
+            ] {
+                let zone = file.zone(&schema, &[FieldOrdinal(0), FieldOrdinal(0)]);
+                assert_eq!(
+                    zone.min.and_then(|v| v.as_primitive().typed_value::<i64>()),
+                    Some(-10)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stats_keep_decimal_digits_and_bound_live_rows() -> VortexResult<()> {
         let fields = json!([
             {"name": "amount", "type": "decimal(25,2)"},
@@ -344,7 +405,7 @@ mod tests {
         }"#;
         let mut add = json!({"stats":stats, "deletionVector":{"cardinality":2}});
         let wide = schema.file(&add, None)?;
-        let [amount, at, description] = [0, 1, 2].map(|i| wide.zone(&schema, i));
+        let [amount, at, description] = [0, 1, 2].map(|i| wide.zone(&schema, &[FieldOrdinal(i)]));
         assert_eq!(
             amount
                 .min
@@ -367,7 +428,10 @@ mod tests {
         assert_eq!(description.null_count, Some(Directory::STRIDE));
         add["stats"] = json!(r#"{"numRecords":9,"tightBounds":true,"nullCount":{"amount":7}}"#);
         assert_eq!(
-            schema.file(&add, None)?.zone(&schema, 0).null_count,
+            schema
+                .file(&add, None)?
+                .zone(&schema, &[FieldOrdinal(0)])
+                .null_count,
             Some(Directory::STRIDE)
         );
         Ok(())

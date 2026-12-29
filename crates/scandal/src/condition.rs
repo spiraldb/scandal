@@ -369,7 +369,7 @@ impl Condition {
         if self.is_advice
             || self.fallible
             || self.fields.len() != 1
-            || self.fields[0].path.len() != 1
+            || self.fields[0].path.is_empty()
         {
             return None;
         }

@@ -3,9 +3,10 @@ use crate::constant;
 use arrow::datatypes::{DataType, Field};
 use lance_encoding::decoder::{PageEncoding, PageInfo};
 use lance_encoding::format::metadata::{ConstantLayout, PageLayout, RepDefLayer};
+use scandal::plan::Cell;
 use scandal::seam::load;
 use vortex_array::ExecutionCtx;
-use vortex_array::dtype::Nullability::Nullable;
+use vortex_array::dtype::Nullability::{NonNullable, Nullable};
 
 fn strings() -> Pages {
     Pages {
@@ -39,7 +40,7 @@ fn constant_nulls_cover_each_repetition() -> VortexResult<()> {
             1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
         ]))
     })?;
-    let path = Path::decode(&[parts], 0..3, &[None, None], &data)?;
+    let path = Path::decode(&[parts], 0..3, &[(None, true); 2], &data)?;
     assert_eq!(path.layers[0].offsets, [0, 2, 4, 6]);
     assert_eq!(path.values.rows(), 6);
     assert_eq!(path.layers[1].valid, [false; 6]);
@@ -66,7 +67,7 @@ fn omitted_levels_for_a_null_struct() -> VortexResult<()> {
         &session,
         |_| unreachable!(),
     )?;
-    let path = Path::decode(&[parts], 0..1, &[None, None], &data)?;
+    let path = Path::decode(&[parts], 0..1, &[(None, true); 2], &data)?;
     let bits = load(
         &path.layers[0].flags().array_value()?,
         &session,
@@ -95,7 +96,7 @@ fn empty_dictionary_list_needs_no_codes() -> VortexResult<()> {
         Plan::concat(data.dtype.clone(), vec![])?,
         Some(dict),
     )?;
-    let path = Path::decode(&[Arc::new(parts)], 0..1, &[None, None], &data)?;
+    let path = Path::decode(&[Arc::new(parts)], 0..1, &[(None, true); 2], &data)?;
     assert_eq!(path.layers[0].offsets, [0, 0]);
     Ok(())
 }
@@ -113,7 +114,10 @@ fn nullable_parent_without_pages_still_has_validity() -> VortexResult<()> {
     let plan = Binding {
         rows: 0,
         session: &data.session,
-        leaf: &mut |_| {
+        leaf: &mut |ty| {
+            if ty.is_struct() {
+                return Ok(None);
+            }
             Ok(Some(Leaf {
                 pages: data.clone(),
                 sizes: vec![],

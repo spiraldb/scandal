@@ -33,6 +33,6 @@ Each function returns a `pl.LazyFrame`. File scans accept a local path or a glob
 | Delta Lake table | `scan_delta(path)` with an optional `version` or `timestamp` (Unix milliseconds) |
 | Checkpointed DuckDB file | `scan_duckdb(path, table)` |
 
-Set `POLARS_MAX_THREADS` before importing Polars. A shared scan pool follows the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Both streaming and in-memory collection work through `register_io_source`.
+Set `POLARS_MAX_THREADS` before importing Polars. A shared scan pool follows the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
 
 Polars passes column names, a filter, a source prefix and a batch size hint. ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. Aggregations, sorting and joins stay in Polars. See the [host guide](../../docs/HOSTS.md) for details.

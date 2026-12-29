@@ -3,16 +3,18 @@
 use std::sync::Arc;
 
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, Span, Step};
+use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Span, Step};
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{Pack, Window};
+use super::{Columns, Pack, Window};
+use vortex_array::dtype::DType;
 
 impl Pack {
-    pub(super) fn refine(self: &Arc<Self>, coarse: VortexResult<Plan>) -> VortexResult<Plan> {
+    pub(super) fn refine(self: &Arc<Self>, coarse: VortexResult<Columns>) -> VortexResult<Columns> {
         let group = self.footer.metadata.row_group(self.group);
         let start = Span::trailer(self.footer.object, self.footer.len).offset;
-        let histograms = self.apart
+        let histograms = self.flags == 0
+            && self.apart
             && self.leaves.iter().all(|&i| {
                 let col = group.column(i);
                 [col.offset_index_range(), col.column_index_range()]
@@ -42,21 +44,34 @@ impl Pack {
             if histograms
                 && let Some(plan) = pack.indexed(&indexes, &columns.collect::<Vec<_>>())?
             {
-                return Ok(Step::Ready(Arc::new(plan), 0));
+                return Ok(Step::Ready(
+                    PhysicalPath {
+                        values: Arc::new(plan),
+                        flags: vec![],
+                    },
+                    0,
+                ));
             }
-            Ok(Step::Ready(Arc::new(pack.paged(Arc::clone(&indexes))?), 0))
+            Ok(Step::Ready(pack.paged(Arc::clone(&indexes))?, 0))
         });
-        // Resident histograms describe both domains with no further I/O.
-        if histograms {
-            return Ok(Plan::unopened(self.rows, self.dtype.clone(), refine));
+        if !histograms && let Ok((values, flags)) = coarse {
+            let flags = flags
+                .into_iter()
+                .enumerate()
+                .map(|(i, plan)| plan.with_refine(refine.stream(Some(i))))
+                .collect::<VortexResult<_>>()?;
+            return Ok((values.with_refine(refine.stream(None))?, flags));
         }
-        Ok(match coarse {
-            Ok(plan) => plan.with_refine(refine)?,
-            Err(_) => Plan::unopened(self.rows, self.dtype.clone(), refine),
-        })
+        let flags = (0..self.flags)
+            .map(|i| Plan::unopened(self.rows, DType::Bool(false.into()), refine.stream(Some(i))))
+            .collect();
+        Ok((
+            Plan::unopened(self.rows, self.dtype.clone(), refine.stream(None)),
+            flags,
+        ))
     }
 
-    fn paged(self: &Arc<Self>, indexes: Arc<[Arc<[PageLocation]>]>) -> VortexResult<Plan> {
+    fn paged(self: &Arc<Self>, indexes: Arc<[Arc<[PageLocation]>]>) -> VortexResult<PhysicalPath> {
         let shortest = indexes
             .iter()
             .min_by_key(|pages| pages.len())
@@ -103,7 +118,7 @@ impl Pack {
         let row_ends = Arc::clone(&ends);
         let shared = dictionaries.clone();
         let tables = entries.clone();
-        let children = move |i: usize| {
+        let window = move |i: usize| -> VortexResult<Columns> {
             let start = i.checked_sub(1).map_or(0, |j| ends[j]);
             let rows = start..ends[i];
             let mut inputs = Vec::new();
@@ -129,20 +144,26 @@ impl Pack {
                 rows,
                 indexes: Arc::clone(&indexes),
             };
-            let plan = if pack.apart {
-                window.apart(inputs, ranges, &tables).0
-            } else {
-                window.plan(inputs, ranges)
-            };
-            Ok(Arc::new(plan))
+            Ok(window.plan(inputs, ranges, &tables))
         };
-        let mut plan = Plan::lazy(self.dtype.clone(), row_ends, children)?;
+        let path = PhysicalPath::lazy(self.dtype.clone(), self.flags, row_ends, move |i| {
+            let (values, flags) = window(i)?;
+            Ok(PhysicalPath {
+                values: Arc::new(values),
+                flags: flags.into_iter().map(Arc::new).collect(),
+            })
+        })?;
+        let mut plan =
+            Arc::into_inner(path.values).ok_or_else(|| vortex_err!("shared page plan"))?;
         for (_, cell) in dictionaries {
             plan = plan.holding(&cell);
         }
         for dict in entries.iter().flatten() {
             plan = plan.holding_column(&dict.values)?;
         }
-        Ok(plan)
+        Ok(PhysicalPath {
+            values: Arc::new(plan),
+            flags: path.flags,
+        })
     }
 }

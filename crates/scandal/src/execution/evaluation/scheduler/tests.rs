@@ -690,6 +690,48 @@ fn empty_files_before_between_and_after() {
 }
 
 #[test]
+fn ordered_assembly_does_not_wait_for_the_first_read() {
+    let scan = small(1 << 20, 2, Arc::default(), &[4, 7]);
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let mut pending = reads(&scan);
+    pending.sort_by_key(|r| r.span().offset);
+    assert_eq!(pending.len(), 2);
+    pending.pop().unwrap().complete(3, Ok(vec![0].into()));
+
+    // The second file can finish assembly but its output still owns the bytes.
+    let time = std::cell::Cell::new(4);
+    let now = || time.replace(time.get() + 1);
+    loop {
+        match worker.step(now).unwrap() {
+            Progress::Continue => (),
+            Progress::Idle => break,
+            _ => panic!("passed the missing prefix"),
+        }
+    }
+    assert!(scan.stats().aggregate_work[3] > 0);
+    assert!(scan.drawn() >= 7 * size_of::<i64>());
+
+    pending.pop().unwrap().complete(now(), Ok(vec![0].into()));
+    let mut rows = vec![];
+    let mut sequence = 0;
+    loop {
+        match worker.step(now).unwrap() {
+            Progress::Continue => (),
+            Progress::Output(batch) => {
+                assert_eq!(batch.sequence, sequence);
+                sequence += 1;
+                rows.extend(batch.positions());
+            }
+            Progress::Done => break,
+            Progress::Idle => panic!("both reads landed"),
+        }
+    }
+    assert_eq!(rows, (0..11).collect::<Vec<_>>());
+    assert_eq!(scan.drawn(), 0);
+}
+
+#[test]
 fn retained_after_landing_and_oversized_handoff_runs_alone() {
     let bells = Arc::new(AtomicUsize::new(0));
     let scan = small(16, 2, bells.clone(), &[4, 4, 4]);

@@ -83,6 +83,33 @@ pub struct Zone {
     pub estimated_distinct: Option<u64>,
 }
 
+#[derive(Debug)]
+struct PhysicalKeys(DType, Arc<dyn Membership>);
+
+impl PhysicalKeys {
+    fn probe(&self, clause: &MembershipClause) -> Option<MembershipClause> {
+        let mut physical = clause.clone();
+        for literal in &mut physical.literals {
+            let key = literal.cast(&self.0).ok()?;
+            if key.cast(literal.dtype()).ok()? != *literal {
+                return None;
+            }
+            *literal = key;
+        }
+        Some(physical)
+    }
+}
+
+impl Membership for PhysicalKeys {
+    fn excludes(&self, clause: &MembershipClause) -> bool {
+        self.probe(clause).is_some_and(|c| self.1.excludes(&c))
+    }
+    fn excludes_range(&self, clause: &MembershipClause, rows: std::ops::Range<u64>) -> bool {
+        self.probe(clause)
+            .is_some_and(|c| self.1.excludes_range(&c, rows))
+    }
+}
+
 impl Zone {
     pub fn from_constant(value: &Scalar, rows: u64) -> Self {
         let known = (!value.is_null()).then(|| value.clone());
@@ -130,6 +157,9 @@ impl ZoneTable {
         let mut widened =
             Self::from_zones(target.clone(), Arc::clone(&self.row_ends), &zones, ctx)?;
         widened.includes_parent_nulls = self.includes_parent_nulls;
+        widened.membership = self.membership.as_ref().map(|index| {
+            Arc::new(PhysicalKeys(self.dtype.clone(), index.clone())) as Arc<dyn Membership>
+        });
         Ok(widened)
     }
 

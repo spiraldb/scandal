@@ -12,7 +12,9 @@ use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
 use vortex_error::vortex_err;
 
-use arrow58::array::{ArrayRef, Int64Array, ListArray, RecordBatchIterator, StructArray};
+use arrow58::array::{
+    ArrayRef, Int32Array, Int64Array, ListArray, RecordBatchIterator, StructArray,
+};
 use arrow58::datatypes::Field;
 use arrow58::record_batch::RecordBatch;
 use lance::Dataset;
@@ -44,7 +46,7 @@ async fn subfields_follow_ids_across_fragment_files() -> Result<()> {
     let a = structure(
         vec![
             ("dropped", values(50)),
-            ("x", values(0)),
+            ("x", Arc::new(Int32Array::from_iter_values(0..12))),
             ("y", values(100)),
         ],
         1,
@@ -69,6 +71,7 @@ async fn subfields_follow_ids_across_fragment_files() -> Result<()> {
     let leaves = &mut manifest.schema.fields[1].children[0].children;
     leaves.remove(0);
     leaves[0].name = "renamed".into();
+    leaves[0].logical_type = leaves[1].logical_type.clone();
     let (x, y) = (leaves[0].id, leaves[1].id);
     leaves.reverse();
     manifest.schema.fields.swap(0, 1);
@@ -236,5 +239,65 @@ async fn split_lists(lengths: [usize; 6]) -> Result<()> {
             .collect::<Vec<_>>()
     });
     assert_eq!(rows, expected);
+    Ok(())
+}
+
+async fn write_struct(root: &std::path::Path, packed: bool) -> Result<Dataset> {
+    let x = Int64Array::from_iter((0..12).map(|i| (packed || i != 3).then_some(i)));
+    let y = Int64Array::from_iter_values(100..112);
+    let s = structure(vec![("x", Arc::new(x)), ("y", Arc::new(y))], 1);
+    let mut field = Field::new("s", s.data_type().clone(), true);
+    if packed {
+        field =
+            field.with_metadata([("lance-encoding:packed".to_owned(), "true".to_owned())].into());
+    }
+    let schema = Arc::new(arrow58::datatypes::Schema::new(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![s])?;
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        root.to_str().unwrap(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    fs::create_dir_all(root.join("_deletions"))?;
+    Ok(dataset)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packed_struct_projects_children() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("packed.lance");
+    let dataset = write_struct(&root, true).await?;
+    let manifest = dataset.manifest();
+    let parent = &manifest.schema.fields[0];
+    assert!(parent.is_packed_struct());
+    let result = scan(&root, manifest, &[parent.children[1].id], None)?;
+    assert_eq!(
+        result.columns[0],
+        (100..112)
+            .map(|n| (n % 6 != 5).then_some(n))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn required_child_rejects_stored_nulls() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("narrow.lance");
+    let dataset = write_struct(&root, false).await?;
+    let mut manifest = dataset.manifest().clone();
+    let children = &mut manifest.schema.fields[0].children;
+    let (x, y) = (children[0].id, children[1].id);
+    children[0].nullable = false;
+    children[1].nullable = false;
+    // y is null only under a null parent. x also has a null in a present parent.
+    assert_eq!(scan(&root, &manifest, &[y], None)?.columns[0][1], None);
+    assert!(scan(&root, &manifest, &[x], None).is_err());
+    manifest.schema.fields[0].nullable = false;
+    assert!(scan(&root, &manifest, &[y], None).is_err());
     Ok(())
 }

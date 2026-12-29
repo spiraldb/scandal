@@ -107,7 +107,7 @@ pub(super) fn integer(
             Shape::RepeatedRuns | Shape::Runs => {
                 // A sample cannot prove that a key occupies only one run.
                 // Sorted codes can still be aliases of the same value.
-                if !aggs.iter().all(AggRequest::permits_concatenated_partials)
+                if !aggs.iter().all(|agg| agg.permits_run_partials(batch.len()))
                     && (dict.is_some() || !(values.is_sorted() || values.iter().rev().is_sorted()))
                 {
                     return Ok(None);

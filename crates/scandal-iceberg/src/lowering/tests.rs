@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use scandal::plan::{FieldMapping, FieldOrdinal};
+use scandal::plan::{FieldIds, FieldMapping, FieldOrdinal, Names};
 use scandal::session::new_scan_session;
 use serde_json::json;
 use vortex_array::scalar::{DecimalValue, Scalar};
@@ -22,7 +22,14 @@ fn added_struct_inherits_child_defaults_and_rejects_overrides() -> Result<(), Bo
     ]}))?;
     let session = &new_scan_session();
     let evolution = schema.evolution(session)?;
-    let mappings = evolution.resolve_mappings(evolution.table_dtype(), Some(&[Some(99)]))?;
+    let mappings = evolution.resolve_fields(
+        evolution.table_dtype(),
+        &[FieldIds {
+            id: Some(99),
+            children: vec![],
+        }],
+        Names::Exact,
+    )?;
     let FieldMapping::Constant(default) = &mappings[0] else {
         return Err("expected missing field constant".into());
     };
@@ -55,7 +62,14 @@ fn unknown_overrides_physical_values_and_special_defaults_are_rejected()
     let evolution = schema.evolution(session)?;
     schema.fields[0].field_type = json!("long");
     let physical = schema.evolution(session)?;
-    let mappings = evolution.resolve_mappings(physical.table_dtype(), Some(&[Some(1)]))?;
+    let mappings = evolution.resolve_fields(
+        physical.table_dtype(),
+        &[FieldIds {
+            id: Some(1),
+            children: vec![],
+        }],
+        Names::Exact,
+    )?;
     assert!(matches!(&mappings[0],FieldMapping::Constant(value) if value.is_null()));
     for t in ["unknown", "variant", "geometry", "geography(4326)"] {
         schema.fields[0].field_type = json!(t);

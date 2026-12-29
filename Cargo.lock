@@ -6715,6 +6715,7 @@ dependencies = [
 name = "scandal-python"
 version = "0.1.0"
 dependencies = [
+ "allocator-api2",
  "arrow 60.2.0",
  "mimalloc",
  "pyo3",

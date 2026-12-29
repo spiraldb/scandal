@@ -1,7 +1,9 @@
 use super::*;
+use crate::plan::NullableSum;
 use vortex_array::arrays::{DecimalArray, VarBinArray};
 use vortex_array::dtype::DecimalDType;
 use vortex_array::stats::{Precision, Stat};
+use vortex_expr::{cast, col};
 
 fn reduce(keys: ArrayRef, scratch: &mut GroupScratch) -> VortexResult<StructArray> {
     let n = keys.len();
@@ -105,6 +107,59 @@ fn tuple_runs_keep_small_string_dictionaries_and_skip_scattered_work() -> Vortex
             assert_eq!(scratch.starts.capacity(), 0);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn separated_tuple_runs_require_exact_subtotals() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let keys = PrimitiveArray::from_iter([0, 0, 0, 1, 1, 1, 0, 0, 0]);
+    let ids = PrimitiveArray::from_iter([7i64; 9]);
+    let values = PrimitiveArray::from_iter([i32::MIN, -1, 0, 1, 2, 3, i32::MAX, 1, 0]);
+    let batch = StructArray::from_fields(&[
+        ("k", keys.into_array()),
+        ("id", ids.into_array()),
+        ("v", values.into_array()),
+    ])?
+    .into_array();
+    let keys = [
+        col("k").bind(batch.dtype())?,
+        col("id").bind(batch.dtype())?,
+    ];
+    let double = DType::Primitive(PType::F64, Nullability::NonNullable);
+    let sum = AggRequest::expr(
+        col("v").bind(batch.dtype())?,
+        NullableSum.bind(Default::default()),
+    );
+    let widened = |name| {
+        AggRequest::expr(
+            cast(col(name), double.clone()).bind(batch.dtype()).unwrap(),
+            SumV2.bind(Default::default()),
+        )
+    };
+    let exact_rows = 1 << (f64::MANTISSA_DIGITS - (i32::BITS - 1));
+    assert!(widened("v").permits_run_partials(exact_rows));
+    assert!(!widened("v").permits_run_partials(exact_rows + 1));
+    let mut scratch = GroupScratch::default();
+    let out = eval_grouped_partials(&batch, &keys, &[sum, widened("v")], &mut scratch, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
+    assert!(scratch.table.is_empty());
+    assert_eq!(out.len(), 3);
+    for (row, expected) in [i64::from(i32::MIN) - 1, 6, i64::from(i32::MAX) + 1]
+        .into_iter()
+        .enumerate()
+    {
+        let integer = out.unmasked_field(2).execute_scalar(row, &mut ctx)?;
+        let float = finish_sum(
+            double.clone(),
+            out.unmasked_field(3).execute_scalar(row, &mut ctx)?,
+        )?;
+        assert_eq!(integer.as_primitive().as_::<i64>(), Some(expected));
+        assert_eq!(float.as_primitive().as_::<f64>(), Some(expected as f64));
+    }
+    // A cast from i64 cannot guarantee exact addition, even for short runs.
+    let out = eval_grouped_partials(&batch, &keys, &[widened("id")], &mut scratch, &mut ctx)?;
+    assert_eq!(out.len(), 2);
     Ok(())
 }
 
