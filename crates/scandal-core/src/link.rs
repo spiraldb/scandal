@@ -114,7 +114,7 @@ pub struct Link {
         reason = "Use the same lock and poison recovery as the Loom model."
     )]
     totals: Mutex<Totals>,
-    // Setup, mean size, busy throughput, duration, speed, delivery and parallelism.
+    // Setup, mean size, busy throughput, duration, speed, delivery and service.
     told: [AtomicU64; 7],
     out: AtomicU64,
 }
@@ -169,6 +169,11 @@ impl Link {
             t.reads.halve();
             t.busy /= 2.;
             t.wave = t.to.max(landed);
+            // A lone reader can refresh the service floor without
+            // mistaking a longer queue for a slower device.
+            if self.flying() <= 1 && t.quickest != 0 {
+                t.quickest = t.quickest.midpoint(landed - started);
+            }
         }
         t.reads.add(bytes, landed - started);
         t.quickest = match t.quickest {
@@ -197,14 +202,18 @@ impl Link {
         let transfer = (t.busy - shared).max(t.reads.size / rate.max(drain));
         let delivery = t.reads.size * t.reads.n / transfer;
         let service = t.quickest as f64;
+        // A fit through nearly equal durations can give an arbitrarily
+        // high speed. Even discounting setup on every stream, only the
+        // shortest service interval could have been all setup.
+        let ceiling = drain * t.reads.ns / (t.reads.ns - service.min(begun));
         for (told, now) in self.told.iter().zip([
             begun,
             t.reads.size,
             drain,
             t.reads.ns,
             rate.max(drain),
-            delivery,
-            if t.reads.n == 1. { f64::INFINITY } else { service * t.reads.n / t.busy },
+            delivery.max(rate).min(ceiling),
+            if t.reads.n == 1. { f64::INFINITY } else { service },
         ]) {
             told.store(now.to_bits(), Relaxed);
         }
@@ -220,22 +229,30 @@ impl Link {
         self.capacity().round_trip_bytes() / depth.max(1) as u64
     }
 
-    /// Mean simultaneous reads, counting overlapping busy intervals once.
-    pub fn depth(&self) -> usize {
-        (self.told(3) * self.told(2) / self.told(1)).round() as usize
+    /// All active transfers share the available bandwidth.
+    pub fn depth(&self, pulls: usize) -> usize {
+        let overlap = (self.told(3) * self.told(2) / self.told(1)).round() as usize;
+        overlap.max(self.flying().saturating_add(pulls))
     }
 
     /// Completions in one uncongested service interval. Excess time in
     /// the host queue must not increase demand for more readers.
     pub fn parallel(&self) -> usize {
-        self.told(6).ceil() as usize
+        let service = self.told(6);
+        if service == 0. {
+            return usize::MAX;
+        }
+        (service * self.told(2) / self.told(1)).ceil() as usize
     }
 
     /// Transfer capacity observed across streams. Only landings can
     /// increase it. Individual reads still pay the fitted wire price.
     pub fn capacity(&self) -> Estimate {
         let mut link = self.estimate();
-        link.bytes_per_s = link.bytes_per_s.max((self.told(5) * 1e9).round() as u64);
+        if self.told(5) > 0. {
+            link.bytes_per_s = (self.told(5) * 1e9).round() as u64;
+            link.latency_ns = link.latency_ns.min(self.told(6) as u64);
+        }
         link
     }
 

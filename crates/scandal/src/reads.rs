@@ -108,7 +108,12 @@ impl<W> Reads<W> {
     }
 
     pub fn pull_gap(&self) -> u64 {
-        self.link.gap(self.link.depth().max(self.link.flying().saturating_add(1)))
+        // Price the work a slot delivers. Padding consumes bandwidth but
+        // contributes no useful bytes to the next refill.
+        let gap = self.link.gap(self.link.depth(1).min(self.link.parallel()));
+        let bytes = self.traffic.issued[1].load(Relaxed).max(1);
+        let useful = bytes.saturating_sub(self.traffic.issued[2].load(Relaxed));
+        (u128::from(gap) * u128::from(useful) / u128::from(bytes)) as u64
     }
 
     pub fn spare_per_input(&self, growth: (u64, u64)) -> u64 {

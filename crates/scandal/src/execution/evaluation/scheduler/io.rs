@@ -122,14 +122,11 @@ impl Driver for Scheduler {
         // Keep an extent together while its transfer fits behind the work
         // of a turn or the observed duration of a wave of independent requests.
         let mut link = self.io.link.capacity();
-        link.latency_ns = self
-            .io
-            .link
-            .mean_ns()
+        link.latency_ns = self.io.link.mean_ns()
             .saturating_mul(self.workers as u64)
             .max(self.cover().0);
         // Capacity belongs to the whole flight, not to each reader.
-        link.round_trip_bytes() / self.io.link.depth().max(self.io.link.flying() + 1) as u64
+        link.round_trip_bytes() / self.io.link.depth(1) as u64
     }
     fn demand(&self) -> usize {
         if self.scan.ended() {

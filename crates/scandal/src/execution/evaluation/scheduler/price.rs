@@ -52,11 +52,11 @@ impl Price {
 
     pub(crate) fn of<W>(io: &Reads<W>, workers: usize, open: usize) -> Self {
         let spans = open.max(1) as f64;
-        let depth = io.link.depth();
+        let depth = io.link.depth(0).min(io.link.parallel());
         let workers = spans.min(workers as f64);
         Self {
             spans,
-            depth: if depth == 0 { f64::INFINITY } else { depth.max(io.link.flying()) as f64 },
+            depth: if io.link.drain() == 0 { f64::INFINITY } else { depth.max(1) as f64 },
             link: io.link.capacity(),
             queued: io.outstanding(),
             piece: io.traffic.piece_ns() / workers,
