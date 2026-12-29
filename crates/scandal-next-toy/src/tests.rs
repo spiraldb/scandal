@@ -3,7 +3,7 @@ mod pageindex;
 
 use std::collections::BTreeMap;
 
-use scandal::plan::{AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth};
+use scandal_next::plan::{AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth};
 use scandal_next::fields::Path;
 use scandal_next::scan::*;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -328,7 +328,7 @@ fn shares_match_source() -> VortexResult<()> {
     shares::check(
         || Arc::new(file(data[0].len() as u64).unwrap()),
         &files,
-        &scandal::session::new_scan_session(),
+        &scandal_next::session::new_scan_session(),
         &key,
         &[0, 1],
         rows()

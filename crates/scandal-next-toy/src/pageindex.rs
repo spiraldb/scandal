@@ -1,7 +1,7 @@
 #[path = "../../scandal-next/tests/support/image.rs"]
 mod image;
 
-use scandal::kernel::RowSet;
+use scandal_next::kernel::RowSet;
 use scandal_next::scan::LinkEstimate;
 
 use super::*;
