@@ -4,6 +4,7 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Schema, SchemaRef};
 use parking_lot::Mutex;
+use scandal_next::kernel::arrow::ScanArrowExt;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, ExecuteArrowExt};
@@ -124,7 +125,10 @@ pub fn array_to_record_batch(
     export_opts: &ArrowExportOptions,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<RecordBatch> {
-    let arrow_arr = array.execute_arrow_with_options(target_struct_field, export_opts, exec_ctx)?;
+    let arrow_arr = match target_struct_field {
+        Some(field) => array.export_struct(field, export_opts, exec_ctx)?,
+        None => array.execute_arrow_with_options(None, export_opts, exec_ctx)?,
+    };
     let sa = arrow_arr
         .as_any()
         .downcast_ref::<StructArray>()

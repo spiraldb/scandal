@@ -1,5 +1,7 @@
 //! Synchronous operations on decoded values and physical row sets.
 mod agg;
+#[cfg(feature = "arrow")]
+pub mod arrow;
 pub(crate) use agg::AccumulatorSet;
 pub(crate) mod cardinality;
 pub mod decimal;

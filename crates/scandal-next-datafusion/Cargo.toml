@@ -29,7 +29,7 @@ vortex-uuid.workspace = true
 futures = { workspace = true }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
-scandal-next = { path = "../scandal-next", features = ["gather"] }
+scandal-next = { path = "../scandal-next", features = ["gather", "arrow"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }

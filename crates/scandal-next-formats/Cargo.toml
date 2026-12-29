@@ -19,6 +19,7 @@ scandal-next-vortex = { path = "../scandal-next-vortex" }
 workspace = true
 
 [dev-dependencies]
+scandal-next = { path = "../scandal-next", features = ["arrow"] }
 chrono = "0.4"
 libc = "0.2"
 vortex-array.workspace = true

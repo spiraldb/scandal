@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use chrono::NaiveDate;
+use scandal_next::kernel::arrow::ScanArrowExt;
 use scandal_next::plan::{AggRequest, Emit, Plan, Span};
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use scandal_next::seam::load;
@@ -19,7 +20,7 @@ use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
-use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
+use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_expr::{and, col, gt_eq, lit, lt, lt_eq, pack};
@@ -154,11 +155,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             match worker.step(now)? {
                 Progress::Output(batch) => {
-                    let output = black_box(
-                        batch
-                            .array
-                            .execute_arrow_with_options(None, &opts, &mut ctx)?,
-                    );
+                    let target = session
+                        .arrow()
+                        .default_arrow_export_field(batch.array.dtype())?;
+                    let output = black_box(batch.array.export_struct(&target, &opts, &mut ctx)?);
                     rows += output.len();
                     batches += 1;
                     if hold {
