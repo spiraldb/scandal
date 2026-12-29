@@ -46,7 +46,7 @@ use scandal_next_parquet::open_with;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::{
     AggregateFnVTableExt,
-    fns::{count::Count, max::Max, min::Min},
+    fns::{count::Count, max::Max, min::Min, sum::Sum},
 };
 use vortex_arrow::ExecuteArrowExt;
 use vortex_expr::{col, gt, lit};
@@ -814,6 +814,48 @@ fn exact_extremes_and_repeated_file() {
         let plan = common::load(&mut Rng(9), open, &file, &session).unwrap();
         (plan, file.to_vec())
     });
+}
+
+#[test]
+fn decimal_sum_across_dictionary_pages() {
+    let session = scandal_next::session::new_scan_session();
+    let amounts: Vec<i128> = (0..4097).map(|i| i128::from((i * 19) % 37 - 13)).collect();
+    let values = Decimal128Array::from(amounts.clone())
+        .with_precision_and_scale(15, 2)
+        .unwrap();
+    let keep = Int32Array::from_iter_values((0..4097).map(|i| i % 3));
+    let batch = RecordBatch::try_from_iter([
+        ("amount", Arc::new(values) as ArrayRef),
+        ("keep", Arc::new(keep) as ArrayRef),
+    ])
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(true)
+        .set_write_batch_size(32)
+        .set_data_page_row_count_limit(128)
+        .set_max_row_group_row_count(Some(1024))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let file = Bytes::from(writer.into_inner().unwrap());
+    for filtered in [false, true] {
+        let plan = common::load(&mut Rng(7), open, &file, &session).unwrap();
+        let req =
+            AggRequest::top_field(plan.dtype(), FieldOrdinal(0), Sum.bind(Default::default()))
+                .unwrap();
+        let filter = filtered.then(|| gt(col("keep"), lit(0i32)));
+        let (v, _) = aggregate::reduce(plan, &session, &[&file], vec![req], None, filter);
+        let expected = amounts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !filtered || i % 3 != 0)
+            .map(|(_, amount)| amount)
+            .sum::<i128>();
+        assert_eq!(
+            v[0].as_decimal().decimal_value().unwrap().cast::<i128>(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]

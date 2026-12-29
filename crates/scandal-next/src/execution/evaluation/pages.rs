@@ -753,7 +753,7 @@ impl Program {
         // A comparison across two columns consumes values, unlike a
         // predicate that can be evaluated on the dictionary alone.
         let column = &self.query.columns[index];
-        let mut compare = false;
+        let mut materialize = false;
         let mut needs_codes = false;
         for test in self
             .query
@@ -770,7 +770,7 @@ impl Program {
                     .all(|e| e.pure_field_path().is_some())
                 && exact_rank(&column.dtype)
             {
-                compare = true;
+                materialize = true;
             } else {
                 needs_codes = true;
             }
@@ -783,23 +783,27 @@ impl Program {
                         && fields.iter().all(|e| e.pure_field_path().is_some())
                         && fields.iter().filter(|e| column.matches(e)).count() == 1)
             }
-            // A scalar reduction with no dictionary kernel requests values.
-            // Keep codes for keys, expression pushdown and repeated uses.
+            // Sums without a dictionary kernel consume values. Decode once
+            // before sharing the page among partial reductions. Other
+            // aggregates can use just validity or delegate to a code kernel.
             Some((_, Output::Aggregate { keys, requests })) if keys.is_empty() => {
                 let mut uses = requests
                     .iter()
                     .filter(|req| req.input().is_some_and(|e| column.matches(e)));
-                requests
+                let sum = requests
                     .iter()
                     .all(|r| r.is_row_count() || r.pure_field_path().is_some())
                     && uses.next().is_some_and(|req| {
-                        uses.next().is_none()
+                        req.is_checked_sum()
+                            && uses.next().is_none()
                             && ctx
                                 .session()
                                 .aggregate_fns()
                                 .find_aggregate_kernel(Dict.id(), req.func().id())
                                 .is_none()
-                    })
+                    });
+                materialize |= sum;
+                sum
             }
             _ => false,
         };
@@ -841,7 +845,7 @@ impl Program {
             .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
-        if compare && let Some(a) = &mut array {
+        if materialize && let Some(a) = &mut array {
             crate::decode::prepare::prepare_packed(a, &mut ctx)?;
         }
         // Extract the mask before a slice or ancestor mask expands an
