@@ -146,11 +146,6 @@ impl ColumnFacts {
         Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
     }
 
-    /// For estimating key domains only. This cannot justify skipping any rows.
-    pub fn estimated_range(&self) -> Option<(i128, i128)> {
-        self.bounds().or(self.sampled_range)
-    }
-
     pub(crate) fn coordinate(dtype: &DType, value: &Scalar) -> Option<i128> {
         if !value.dtype().eq_ignore_nullability(dtype) {
             return None;
