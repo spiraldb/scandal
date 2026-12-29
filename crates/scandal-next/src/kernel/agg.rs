@@ -1,5 +1,6 @@
 //! Scalar partials and shared expression evaluation for grouped and scalar aggregates.
 mod checked;
+mod zone;
 mod widen;
 pub(crate) use widen::unwrap_int_to_f64_cast;
 

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use super::sums::SlotSum;
 use super::*;
-use crate::plan::{IntegerSum, SumWidth};
+use crate::plan::SumKind;
+use crate::plan::{NanPolicy, Reduction};
 use std::cmp::Ordering;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -35,7 +35,7 @@ pub(super) enum FastAggKind {
     Boolean(IntegerOp),
     Decimal(DecimalOp),
     ByteExtremum(Ordering),
-    Sum(SlotSum),
+    Sum(SumKind),
     MinF64 { skip_nans: bool },
     MaxF64 { skip_nans: bool },
     TotalMin,
@@ -44,64 +44,51 @@ pub(super) enum FastAggKind {
 
 impl FastAggKind {
     pub(super) fn classify(req: &AggRequest, input_dtype: &DType) -> Option<Self> {
-        if req.is_row_count() {
-            return Some(Self::RowCount);
+        let (max, order) = match req.reduction() {
+            Reduction::Rows => return Some(Self::RowCount),
+            Reduction::Count { skip_nans } => {
+                return (!(skip_nans && input_dtype.is_float())).then_some(Self::CountExpr);
+            }
+            Reduction::Nulls => return Some(Self::NullCount),
+            Reduction::Wrapping => return Some(Self::Integer(IntegerOp::WrappingSum)),
+            Reduction::Sum(kind) => return kind.for_slots(input_dtype).map(Self::Sum),
+            Reduction::Extremum { max, order } => (max, order),
+            _ => return None,
+        };
+        if let NanPolicy::Total(width) = order {
+            return matches!(input_dtype, DType::Primitive(p,_) if *p==width).then_some(if max {
+                Self::TotalMax
+            } else {
+                Self::TotalMin
+            });
         }
-        if let Some(options) = req.func().as_opt::<Count>() {
-            return (!(options.skip_nans && input_dtype.is_float())).then_some(Self::CountExpr);
-        }
-        if req.func().is::<NullCount>() {
-            return Some(Self::NullCount);
-        }
-        if req.func().as_opt::<IntegerSum>() == Some(&SumWidth::Wrapping) {
-            return Some(Self::Integer(IntegerOp::WrappingSum));
-        }
-        if let Some(sum) = SlotSum::classify(req, input_dtype) {
-            return Some(Self::Sum(sum));
-        }
-        if let Some(opts) = req.func().as_opt::<Min>() {
-            return match input_dtype {
-                DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Less)),
-                DType::Bool(_) => Some(Self::Boolean(IntegerOp::Min)),
-                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
-                    Some(Self::Integer(IntegerOp::Min))
-                }
-                DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Min)),
-                DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Min)),
-                DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MinF64 {
-                    skip_nans: opts.skip_nans,
-                }),
-                _ => None,
-            };
-        }
-        if let Some(opts) = req.func().as_opt::<Max>() {
-            return match input_dtype {
-                DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Greater)),
-                DType::Bool(_) => Some(Self::Boolean(IntegerOp::Max)),
-                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
-                    Some(Self::Integer(IntegerOp::Max))
-                }
-                DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Max)),
-                DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Max)),
-                DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MaxF64 {
-                    skip_nans: opts.skip_nans,
-                }),
-                _ => None,
-            };
-        }
-        if let Some(opts) = req.func().as_opt::<TotalOrderFloatExtremum>() {
-            // Widening a signaling f32 NaN can change its total order.
-            let width = if opts.is_f32 { PType::F32 } else { PType::F64 };
-            return match input_dtype {
-                DType::Primitive(p, _) if *p == width => Some(if opts.is_max {
-                    Self::TotalMax
+        let op = if max { IntegerOp::Max } else { IntegerOp::Min };
+        match input_dtype {
+            DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(if max {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            })),
+            DType::Bool(_) => Some(Self::Boolean(op)),
+            DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
+                Some(Self::Integer(op))
+            }
+            DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(op)),
+            DType::Decimal(..) => Some(Self::Decimal(if max {
+                DecimalOp::Max
+            } else {
+                DecimalOp::Min
+            })),
+            DType::Primitive(PType::F32 | PType::F64, _) => {
+                let skip_nans = matches!(order, NanPolicy::Skip);
+                Some(if max {
+                    Self::MaxF64 { skip_nans }
                 } else {
-                    Self::TotalMin
-                }),
-                _ => None,
-            };
+                    Self::MinF64 { skip_nans }
+                })
+            }
+            _ => None,
         }
-        None
     }
 }
 

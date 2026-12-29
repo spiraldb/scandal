@@ -1,4 +1,4 @@
-use crate::plan::{AggregateFnVTable, AggregateFnVTableExt, ScalarFnVTableExt};
+use crate::plan::{AggregateFnVTableExt, ScalarFnVTableExt};
 use crate::plan::{BoundFieldExt, FieldOrdinal, TotalOrderFloatExtremum};
 use vortex_array::aggregate_fn::combined::Combined;
 use vortex_array::aggregate_fn::fns::count::Count;
@@ -12,7 +12,6 @@ use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnRef, NumericalAggregateOpts};
 use vortex_array::dtype::{DType, Field, FieldMask, FieldPath, Nullability, PType};
 use vortex_array::expr::BoundExpression;
-use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -103,60 +102,96 @@ impl AggRequest {
         self.input.is_none()
     }
 
-    /// Floating sums and means for hosts that allow parallel reduction.
-    /// Explicit ordering or compensated summation must be handled at binding.
-    #[must_use]
-    pub fn is_floating_sum(&self) -> bool {
-        (self.is_checked_sum() || self.func.is::<Combined<Mean>>())
-            && self
-                .input
-                .as_ref()
-                .is_some_and(|input| input.dtype().is_float())
-    }
-
-    pub(crate) fn is_checked_sum(&self) -> bool {
-        self.func.is::<Sum>() || self.func.is::<SumV2>() || self.func.is::<super::NullableSum>()
-    }
-
-    /// An exact decimal total fits in any order, including every prefix.
-    /// At the maximum Vortex precision the widening itself can be capped.
-    fn exact_decimal_sum(&self) -> bool {
-        const ROW_DIGITS: u8 = u64::MAX.ilog10() as u8 + 1;
-        let Some(input) = self.input().and_then(|expr| expr.dtype().as_decimal_opt()) else {
-            return false;
-        };
-        self.func.is::<super::NullableSum>()
-            && self.partial_dtype().is_some_and(|state| {
-                state
-                    .as_decimal_opt()
-                    .is_some_and(|d| d.precision() >= input.precision() + ROW_DIGITS)
+    /// The Vortex function owns the partial type and arithmetic. This describes
+    /// the operations ScanDAL can specialize without evaluating that function.
+    pub(crate) fn reduction(&self) -> Reduction {
+        let f = self.func();
+        if self.is_row_count() {
+            Reduction::Rows
+        } else if let Some(opts) = f.as_opt::<Count>() {
+            Reduction::Count {
+                skip_nans: opts.skip_nans,
+            }
+        } else if f.is::<NullCount>() {
+            Reduction::Nulls
+        } else if f.is::<NanCount>() {
+            Reduction::Nans
+        } else if let Some(opts) = f.as_opt::<Min>().or_else(|| f.as_opt::<Max>()) {
+            Reduction::Extremum {
+                max: f.is::<Max>(),
+                order: if opts.skip_nans {
+                    NanPolicy::Skip
+                } else {
+                    NanPolicy::Propagate
+                },
+            }
+        } else if let Some(opts) = f.as_opt::<TotalOrderFloatExtremum>() {
+            Reduction::Extremum {
+                max: opts.is_max,
+                order: NanPolicy::Total(if opts.is_f32 { PType::F32 } else { PType::F64 }),
+            }
+        } else if let Some(width) = f.as_opt::<super::IntegerSum>() {
+            match width {
+                super::SumWidth::Wrapping => Reduction::Wrapping,
+                super::SumWidth::Wide => Reduction::Sum(SumKind::Wide),
+            }
+        } else if f.is::<Sum>() {
+            Reduction::Sum(SumKind::Legacy)
+        } else if let Some(opts) = f.as_opt::<SumV2>() {
+            Reduction::Sum(SumKind::SumV2 {
+                skip_nans: opts.skip_nans,
             })
-    }
-
-    /// A partial may precede earlier decoded rows only for functions known
-    /// to preserve the result under permutation.
-    pub fn permits_reordered_partials(&self) -> bool {
-        self.func.is::<Count>()
-            || self.func.is::<super::IntegerSum>()
-            || self.exact_decimal_sum()
-            || self.func.is::<NullCount>()
-            || self.func.is::<NanCount>()
-            || self.func.is::<Min>()
-            || self.func.is::<Max>()
-            || self.func.is::<TotalOrderFloatExtremum>()
-            // With signed values or decimals an early overflow can be
-            // irreversible even when the sum in physical order fits.
-            || (self.is_checked_sum() && self.input_dtype().is_unsigned_int())
-    }
-
-    /// Vortex partials normally merge in input order. Regrouping even
-    /// adjacent inputs can hide a transient overflow or change rounding in
-    /// a sum (including the sum inside Mean). Those need a separate proof.
-    pub(crate) fn permits_concatenated_partials(&self) -> bool {
-        if self.is_checked_sum() || self.func.is::<Combined<Mean>>() {
-            return self.exact_decimal_sum() || self.input_dtype().is_unsigned_int();
+        } else if let Some(opts) = f.as_opt::<super::NullableSum>() {
+            Reduction::Sum(SumKind::Nullable {
+                skip_nans: opts.skip_nans,
+            })
+        } else if let Some(opts) = f.as_opt::<Combined<Mean>>() {
+            Reduction::Sum(SumKind::Mean {
+                skip_nans: opts.0.skip_nans,
+                skip_count_nans: opts.1.skip_nans,
+            })
+        } else {
+            Reduction::Other
         }
-        self.partial_dtype().is_some()
+    }
+
+    /// Hosts decide whether to accept rounding differences across partitions.
+    pub fn is_floating_sum(&self) -> bool {
+        self.input().is_some_and(|e| e.dtype().is_float())
+            && matches!(self.reduction(), Reduction::Sum(_))
+    }
+
+    /// Every prefix fits, even for a bag of u64::MAX rows. Decimal widening
+    /// may be capped at the maximum precision.
+    fn exact_sum(&self, kind: SumKind) -> bool {
+        const ROW_DIGITS: u8 = u64::MAX.ilog10() as u8 + 1;
+        let dt = self.input().unwrap().dtype();
+        matches!(kind, SumKind::Wide)
+            || dt.is_unsigned_int()
+            || matches!(kind, SumKind::Nullable { .. })
+                && dt.as_decimal_opt().is_some_and(|input| {
+                    self.partial_dtype().is_some_and(|state| {
+                        state
+                            .as_decimal_opt()
+                            .is_some_and(|d| d.precision() >= input.precision() + ROW_DIGITS)
+                    })
+                })
+    }
+
+    pub fn permits_reordered_partials(&self) -> bool {
+        match self.reduction() {
+            Reduction::Other => false,
+            Reduction::Sum(kind) => !matches!(kind, SumKind::Mean { .. }) && self.exact_sum(kind),
+            _ => true,
+        }
+    }
+
+    /// Even adjacent partials can hide transient overflow or change rounding.
+    pub(crate) fn permits_concatenated_partials(&self) -> bool {
+        match self.reduction() {
+            Reduction::Sum(kind) => self.exact_sum(kind),
+            _ => self.partial_dtype().is_some(),
+        }
     }
 
     /// Input element `DType` fed into `self.func` (`DType::Null` for `COUNT(*)`).
@@ -217,329 +252,6 @@ impl AggRequest {
         };
         crate::compile::ScanMasks::referenced_field_masks(expr)
     }
-
-    /// Synthesizes an exact `partial_dtype` `Scalar` from `(stats, zone_rows, col_dtype)` for built-in
-    /// Vortex aggregate functions (`Count`, `NullCount`, `NanCount`, `Min`, `Max`, `Sum`, `SumV2`)
-    /// when zone statistics are provably exact (`R8`), returning `None` whenever leaf decode is required.
-    #[must_use]
-    pub fn try_satisfy_from_zone_stats(
-        &self,
-        stats: Option<&crate::compile::ZoneStats>,
-        zone_rows: u64,
-        col_dtype: Option<&DType>,
-    ) -> Option<Scalar> {
-        if self.input.is_none() {
-            return Some(Scalar::primitive(zone_rows, Nullability::NonNullable));
-        }
-        let _ = self.pure_field_path()?;
-        let st = stats?;
-        let dt = col_dtype.or_else(|| self.input.as_ref().map(BoundExpression::dtype))?;
-
-        self.column_partial(st, zone_rows, dt)
-    }
-
-    /// Options for a stored Vortex sum convertible into this measure.
-    #[must_use]
-    pub fn stored_sum_options(&self) -> Option<NumericalAggregateOpts> {
-        if self.func.is::<super::IntegerSum>() {
-            Some(NumericalAggregateOpts::default())
-        } else {
-            self.func
-                .as_opt::<SumV2>()
-                .or_else(|| self.func.as_opt::<super::NullableSum>())
-                .or_else(|| self.func.as_opt::<Sum>())
-                .copied()
-        }
-    }
-
-    /// Convert an exact, non-overflowed stored sum. Legacy sums use zero
-    /// for all-null regions, so SQL aggregates also need a non-null witness.
-    #[must_use]
-    pub fn partial_from_stored_sum(&self, sum: &Scalar, has_values: bool) -> Option<Scalar> {
-        let input = self.input.as_ref()?.dtype();
-        let expected = Sum.return_dtype(&self.stored_sum_options()?, input)?;
-        if sum.is_null() || !sum.dtype().eq_ignore_nullability(&expected) {
-            return None;
-        }
-        if self.func.is::<Sum>() {
-            return Some(sum.clone());
-        }
-        if let Some(width) = self.func.as_opt::<super::IntegerSum>() {
-            super::SumWidth::stored(sum, has_values)?;
-            return width.repeated(sum, 1);
-        }
-        if !has_values {
-            return None;
-        }
-        if self.func.is::<super::NullableSum>() {
-            return sum.cast(&self.partial_dtype()?).ok();
-        }
-        SumV2::partial_from_sum(sum.clone(), false).ok()
-    }
-
-    fn column_partial(
-        &self,
-        st: &crate::compile::ZoneStats,
-        zone_rows: u64,
-        dt: &DType,
-    ) -> Option<Scalar> {
-        if let Some(opts) = self.func.as_opt::<Count>() {
-            let nc = st.null_count?;
-            if nc > zone_rows {
-                return None;
-            }
-            if dt.is_float() && opts.skip_nans {
-                let nans = st.nan_count?;
-                return Some(Scalar::primitive(
-                    zone_rows.saturating_sub(nc).saturating_sub(nans),
-                    Nullability::NonNullable,
-                ));
-            }
-            return Some(Scalar::primitive(
-                zone_rows.saturating_sub(nc),
-                Nullability::NonNullable,
-            ));
-        }
-
-        if self.func.is::<NullCount>() {
-            return st
-                .null_count
-                .filter(|&nc| nc <= zone_rows)
-                .map(|nc| Scalar::primitive(nc, Nullability::NonNullable));
-        }
-
-        if self.func.is::<NanCount>() {
-            return st
-                .nan_count
-                .filter(|&nc| nc <= zone_rows)
-                .map(|nc| Scalar::primitive(nc, Nullability::NonNullable));
-        }
-
-        if let Some(opts) = self.func.as_opt::<Min>() {
-            return satisfy_extremum_from_zone_stats(st, zone_rows, dt, opts.skip_nans, false);
-        }
-
-        if let Some(opts) = self.func.as_opt::<Max>() {
-            return satisfy_extremum_from_zone_stats(st, zone_rows, dt, opts.skip_nans, true);
-        }
-
-        if let Some(opts) = self.func.as_opt::<TotalOrderFloatExtremum>() {
-            return satisfy_total_order_float_from_zone_stats(st, zone_rows, dt, opts.is_max);
-        }
-
-        if let Some(width) = self.func.as_opt::<super::IntegerSum>() {
-            let count = zone_rows.checked_sub(st.null_count?)?;
-            if count == 0 {
-                return Some(Scalar::null(self.func.return_dtype(dt)?));
-            }
-            let value = st.min.as_ref()?;
-            if st.is_exact
-                && st.max.as_ref() == Some(value)
-                && value.dtype().eq_ignore_nullability(dt)
-            {
-                return width.repeated(value, count);
-            }
-            return None;
-        }
-
-        if self.func.is::<super::NullableSum>() {
-            let dtype = self.partial_dtype()?;
-            if st.null_count == Some(zone_rows) {
-                return Some(Scalar::null(dtype));
-            }
-            if st.is_exact_constant() {
-                let value = multiply_constant_sum_scalar(st.min.as_ref()?, zone_rows, &dtype)?;
-                // A null product signals overflow. Leave it for the checked reducer.
-                return (!value.is_null()).then_some(value);
-            }
-            return None;
-        }
-        let is_sum_v2 = self.func.is::<SumV2>();
-        if let Some(opts) = self
-            .func
-            .as_opt::<Sum>()
-            .or_else(|| self.func.as_opt::<SumV2>())
-        {
-            let ret_dt = self.func.return_dtype(dt)?;
-            if st.null_count == Some(zone_rows) {
-                let zero = Scalar::zero_value(&ret_dt.as_nonnullable());
-                return if is_sum_v2 {
-                    SumV2::partial_from_sum(zero, true).ok()
-                } else {
-                    Some(zero.into_nullable())
-                };
-            }
-            if !opts.skip_nans && dt.is_float() && st.nan_count.is_some_and(|n| n > 0) {
-                let nan_s = Scalar::primitive(f64::NAN, Nullability::Nullable);
-                return if is_sum_v2 {
-                    SumV2::partial_from_sum(nan_s, false).ok()
-                } else {
-                    Some(nan_s)
-                };
-            }
-            if st.is_exact_constant() {
-                let val = st.min.as_ref()?;
-                let prod = multiply_constant_sum_scalar(val, zone_rows, &ret_dt)?;
-                return if is_sum_v2 {
-                    SumV2::partial_from_sum(prod, zone_rows == 0).ok()
-                } else {
-                    Some(prod)
-                };
-            }
-        }
-
-        None
-    }
-}
-
-fn satisfy_extremum_from_zone_stats(
-    st: &crate::compile::ZoneStats,
-    zone_rows: u64,
-    dt: &DType,
-    skip_nans: bool,
-    is_max: bool,
-) -> Option<Scalar> {
-    let nullable_dt = dt.as_nullable();
-    if st.null_count == Some(zone_rows) {
-        return Some(Scalar::null(nullable_dt));
-    }
-    if dt.is_float() {
-        if !skip_nans {
-            if st.nan_count.is_some_and(|n| n > 0) {
-                return match dt {
-                    DType::Primitive(PType::F32, _) => {
-                        Some(Scalar::primitive(f32::NAN, Nullability::Nullable))
-                    }
-                    DType::Primitive(PType::F64, _) => {
-                        Some(Scalar::primitive(f64::NAN, Nullability::Nullable))
-                    }
-                    _ => None,
-                };
-            }
-            if st.nan_count != Some(0) {
-                return None;
-            }
-        } else if st
-            .null_count
-            .zip(st.nan_count)
-            .is_some_and(|(nc, nans)| nc.saturating_add(nans) == zone_rows)
-        {
-            return Some(Scalar::null(nullable_dt));
-        }
-    }
-    if !st.is_exact {
-        return None;
-    }
-    let bound = if is_max {
-        st.max.as_ref()?
-    } else {
-        st.min.as_ref()?
-    };
-    if dt.is_float() && is_float_zero_scalar(bound) {
-        return None;
-    }
-    let nullable_bound = bound.clone().into_nullable();
-    if nullable_bound.dtype() == &nullable_dt {
-        Some(nullable_bound)
-    } else {
-        nullable_bound.cast(&nullable_dt).ok()
-    }
-}
-
-fn is_float_zero_scalar(s: &Scalar) -> bool {
-    let Some(prim) = s.as_primitive_opt() else {
-        return false;
-    };
-    match prim.pvalue() {
-        Some(PValue::F16(v)) => v.to_f32() == 0.0,
-        Some(PValue::F32(v)) => v == 0.0,
-        Some(PValue::F64(v)) => v == 0.0,
-        _ => false,
-    }
-}
-
-fn satisfy_total_order_float_from_zone_stats(
-    st: &crate::compile::ZoneStats,
-    zone_rows: u64,
-    dt: &DType,
-    is_max: bool,
-) -> Option<Scalar> {
-    let nullable_dt = dt.as_nullable();
-    if st.null_count == Some(zone_rows) {
-        return Some(Scalar::null(nullable_dt));
-    }
-    if !st.is_exact || st.nan_count != Some(0) {
-        return None;
-    }
-    let bound = if is_max {
-        st.max.as_ref()?
-    } else {
-        st.min.as_ref()?
-    };
-    if is_float_zero_scalar(bound) {
-        return None;
-    }
-    let nullable_bound = bound.clone().into_nullable();
-    if nullable_bound.dtype() == &nullable_dt {
-        Some(nullable_bound)
-    } else {
-        nullable_bound.cast(&nullable_dt).ok()
-    }
-}
-
-fn multiply_constant_sum_scalar(val: &Scalar, count: u64, return_dtype: &DType) -> Option<Scalar> {
-    if count == 0 {
-        return Some(Scalar::zero_value(&return_dtype.as_nonnullable()).into_nullable());
-    }
-    if let Some(b) = val.as_bool_opt() {
-        let v = if b.value()? { count } else { 0 };
-        return Some(Scalar::primitive(v, Nullability::Nullable));
-    }
-    let prim = val.as_primitive_opt()?;
-    let pv = prim.pvalue()?;
-    match return_dtype {
-        DType::Primitive(PType::I64, _) => {
-            let vi: i128 = match pv {
-                PValue::I8(v) => i128::from(v),
-                PValue::I16(v) => i128::from(v),
-                PValue::I32(v) => i128::from(v),
-                PValue::I64(v) => i128::from(v),
-                _ => return None,
-            };
-            let prod = vi.checked_mul(i128::from(count));
-            match prod.and_then(|p| i64::try_from(p).ok()) {
-                Some(sum64) => Some(Scalar::primitive(sum64, Nullability::Nullable)),
-                None => Some(Scalar::null(return_dtype.as_nullable())),
-            }
-        }
-        DType::Primitive(PType::U64, _) => {
-            let vu: u128 = match pv {
-                PValue::U8(v) => u128::from(v),
-                PValue::U16(v) => u128::from(v),
-                PValue::U32(v) => u128::from(v),
-                PValue::U64(v) => u128::from(v),
-                _ => return None,
-            };
-            let prod = vu.checked_mul(u128::from(count));
-            match prod.and_then(|p| u64::try_from(p).ok()) {
-                Some(sum64) => Some(Scalar::primitive(sum64, Nullability::Nullable)),
-                None => Some(Scalar::null(return_dtype.as_nullable())),
-            }
-        }
-        DType::Primitive(PType::F64, _) => {
-            #[allow(clippy::cast_precision_loss)]
-            let vf = match pv {
-                PValue::F16(v) => f64::from(v.to_f32()),
-                PValue::F32(v) => f64::from(v),
-                PValue::F64(v) => v,
-                _ => return None,
-            };
-            #[allow(clippy::cast_precision_loss)]
-            let prod = vf * (count as f64);
-            Some(Scalar::primitive(prod, Nullability::Nullable))
-        }
-        _ => None,
-    }
 }
 
 /// Test the entire type range against the accumulator limits. Divide
@@ -566,4 +278,40 @@ impl AggRequest {
             covers_type(ptype, row_count, 0, i128::from(u64::MAX))
         }
     }
+}
+
+/// A specialization is optional. Other functions use their bound accumulator.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Reduction {
+    Rows,
+    Count { skip_nans: bool },
+    Nulls,
+    Nans,
+    Extremum { max: bool, order: NanPolicy },
+    Wrapping,
+    Sum(SumKind),
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NanPolicy {
+    Skip,
+    Propagate,
+    Total(PType),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SumKind {
+    Legacy,
+    Nullable {
+        skip_nans: bool,
+    },
+    Wide,
+    SumV2 {
+        skip_nans: bool,
+    },
+    Mean {
+        skip_nans: bool,
+        skip_count_nans: bool,
+    },
 }

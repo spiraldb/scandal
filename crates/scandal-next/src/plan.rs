@@ -21,6 +21,7 @@ mod unnest;
 pub use crate::kernel::RowSet;
 pub(crate) use crate::kernel::float_extremum::TotalOrderFloatPartial;
 pub use aggregate::AggRequest;
+pub(crate) use aggregate::{NanPolicy, Reduction, SumKind};
 pub use emit::Emit;
 pub use fields::{BoundFieldExt, FieldOrdinal};
 pub(crate) use fields::{ColumnSelection, FieldMaskExt};

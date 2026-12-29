@@ -1,9 +1,9 @@
 //! Exact sums share a batch expression graph. Vortex requires canonical
 //! decimal widths, so keep unscaled values in small native blocks until
 //! the partial is exported. The index and sums span all blocks.
-use super::sums::SlotSum;
 use super::*;
 use crate::kernel::decimal;
+use crate::plan::SumKind;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::iter::Sum;
@@ -483,13 +483,13 @@ impl Slots<'_> {
             // graph is valid. COUNT of that same input is the slot population.
             if req.func().is::<Count>()
                 && aggs.iter().any(|sum| {
-                    sum.input() == Some(expr) && SlotSum::classify(sum, expr.dtype()).is_some()
+                    sum.input() == Some(expr) && SumKind::classify(sum, expr.dtype()).is_some()
                 })
             {
                 outputs.push(None);
                 continue;
             }
-            let Some(kind) = SlotSum::classify(req, expr.dtype()) else {
+            let Some(kind) = SumKind::classify(req, expr.dtype()) else {
                 return Ok(None);
             };
             let out = output_dtype(req)?;
@@ -534,7 +534,7 @@ impl Slots<'_> {
                     {
                         return Ok(None);
                     }
-                    let sum = if matches!(kind, SlotSum::SumV2 { .. }) {
+                    let sum = if matches!(kind, SumKind::SumV2 { .. }) {
                         DecimalArray::from_iter(values, dt).into_array()
                     } else {
                         DecimalArray::from_option_iter(values.map(Some), dt).into_array()

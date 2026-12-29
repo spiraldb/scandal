@@ -90,7 +90,7 @@ impl SumWidth {
         }
     }
 
-    pub(super) fn repeated(self, value: &Scalar, non_null_count: u64) -> Option<Scalar> {
+    pub(crate) fn repeated(self, value: &Scalar, non_null_count: u64) -> Option<Scalar> {
         let dtype = IntegerSum.return_dtype(&self, value.dtype())?;
         let product = Self::value(value)?.wrapping_mul(i128::from(non_null_count));
         Some(Self::result(&dtype, product))

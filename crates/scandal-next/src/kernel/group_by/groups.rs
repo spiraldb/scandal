@@ -4,10 +4,11 @@
 //! Materialize groups only for functions without a direct slot kernel.
 
 use super::fast::IntegerOp;
-use super::sums::{SlotSum, singleton_sum};
+use super::sums::singleton_sum;
 use super::*;
 use crate::kernel::agg::{AggregateExprCse, ExprUseCounts, unwrap_int_to_f64_cast};
 use crate::kernel::dict_projection::try_eval_dict_pushdown_canonical;
+use crate::plan::SumKind;
 use crate::plan::SumWidth;
 use vortex_array::arrays::{FixedSizeListArray, ListViewArray, Primitive};
 use vortex_buffer::Buffer;
@@ -72,7 +73,7 @@ fn unwrap_group_by_widened(req: &AggRequest) -> Option<&BoundExpression> {
             FastAggKind::CountExpr
             | FastAggKind::NullCount
             | FastAggKind::Sum(
-                SlotSum::SumV2 { .. } | SlotSum::Nullable { .. } | SlotSum::Mean { .. },
+                SumKind::SumV2 { .. } | SumKind::Nullable { .. } | SumKind::Mean { .. },
             ),
         ) => Some(inner),
         _ => None,
@@ -261,7 +262,7 @@ impl Slots<'_> {
                     .map(|expr| eval_group_by_input(batch, expr, &mut cse, ctx))
                     .transpose()?
             };
-            if let (Some(FastAggKind::Sum(SlotSum::Mean { .. })), Some(arr)) = (&kind, &input)
+            if let (Some(FastAggKind::Sum(SumKind::Mean { .. })), Some(arr)) = (&kind, &input)
                 && (arr.dtype().is_float() || widen_to_f64)
                 && arr.is::<Dict>()
                 && !arr.all_valid(ctx)?
@@ -276,7 +277,7 @@ impl Slots<'_> {
             } else {
                 match (&kind, &input) {
                     (
-                        Some(FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Nullable { .. })),
+                        Some(FastAggKind::Sum(SumKind::SumV2 { .. } | SumKind::Nullable { .. })),
                         Some(arr),
                     ) if (arr.dtype().is_float() || widen_to_f64) && arr.dtype().is_nullable() => {
                         !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()

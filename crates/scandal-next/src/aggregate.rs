@@ -1,146 +1,26 @@
-use crate::compile::ZoneStats;
 use crate::kernel::AccumulatorSet;
 use crate::kernel::group_by::group_by_field_names;
-use crate::plan::{AggRequest, IntegerSum, TotalOrderFloatExtremum};
-use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum::Sum, sum_v2::SumV2};
-use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
+use crate::plan::{AggRequest, Plan, Reduction, SumKind};
+use crate::query::{BoundQuery, Output};
+use crate::scan::{Query, Wanted};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
-use crate::condition::Zone;
-
-use crate::plan::Plan;
-use crate::query::{BoundQuery, Output};
-use crate::scan::{Query, Wanted};
 fn count_or_extremum(req: &AggRequest) -> bool {
-    let func = req.func();
-    func.is::<Count>()
-        || func.is::<Min>()
-        || func.is::<Max>()
-        || func.is::<TotalOrderFloatExtremum>()
+    matches!(
+        req.reduction(),
+        Reduction::Count { .. } | Reduction::Nulls | Reduction::Nans | Reduction::Extremum { .. }
+    )
 }
 
 pub(crate) fn uses_stats(req: &AggRequest) -> bool {
-    let func = req.func();
     req.pure_field_path()
         .is_some_and(|path| path.parts().len() == 1)
-        && (count_or_extremum(req)
-            || func.is::<IntegerSum>()
-            || ((func.is::<Sum>() || func.is::<SumV2>() || func.is::<crate::plan::NullableSum>())
-                && !req.is_floating_sum()))
-}
-
-impl Zone {
-    /// Even two directional bounds pinpoint a value when they coincide.
-    /// A nonempty zone with no nulls or NaNs then has one group.
-    pub fn constant(&self, rows: u64) -> Option<&Scalar> {
-        self.constant_for(rows, true)
-    }
-
-    /// The value of a whole page of so many rows, if this zone tells it.
-    pub(crate) fn key(&self, dtype: &DType, rows: u64) -> Option<Scalar> {
-        if dtype.is_nullable() && self.null_count == Some(rows) {
-            return Some(Scalar::null(dtype.clone()));
+        && match req.reduction() {
+            Reduction::Sum(SumKind::Mean { .. }) | Reduction::Other => false,
+            Reduction::Sum(_) => !req.input_dtype().is_float(),
+            _ => true,
         }
-        self.constant_for(rows, dtype.is_nullable())?
-            .cast(dtype)
-            .ok()
-    }
-
-    fn constant_for(&self, rows: u64, nullable: bool) -> Option<&Scalar> {
-        let value = self.min.as_ref()?;
-        if rows == 0
-            || self.null_count.or_else(|| (!nullable).then_some(0)) != Some(0)
-            || self.upper.as_ref()?.0 != *value
-        {
-            return None;
-        }
-        if value.dtype().is_float() && (self.nan_count != Some(0) || value.is_zero() != Some(false))
-        {
-            return None;
-        }
-        Some(value)
-    }
-
-    #[doc(hidden)]
-    pub fn partial(&self, req: &AggRequest, rows: u64, row_bound: u64) -> Option<Scalar> {
-        let dtype = req.input_dtype();
-        let constant = self.constant(rows).is_some();
-        // Feed the shared aggregate rules only attained sides. An absent
-        // upper bound does not disqualify an independently certified minimum.
-        let stats = ZoneStats {
-            min: self.min.clone().filter(|_| self.min_exact || constant),
-            max: self
-                .upper
-                .as_ref()
-                .map(|v| v.0.clone())
-                .filter(|_| self.max_exact || constant),
-            null_count: self
-                .null_count
-                .or_else(|| (!dtype.is_nullable()).then_some(0)),
-            nan_count: self.nan_count,
-            is_exact: true,
-        };
-        if req.stored_sum_options().is_some() {
-            // Signed checked addition can overflow on an intermediate
-            // prefix. Admit it only when every permutation fits.
-            if !req.permits_reordered_partials() {
-                let fits = match (&dtype, req.return_dtype()?) {
-                    (DType::Primitive(p, _), _) if p.is_int() => {
-                        AggRequest::integer_sum_fits(*p, row_bound)
-                            || rows == row_bound && rows != 0 && {
-                                let lo = self.min.as_ref()?.as_primitive().as_::<i64>()?;
-                                let hi = self.upper.as_ref()?.0.as_primitive().as_::<i64>()?;
-                                lo.unsigned_abs().max(hi.unsigned_abs()) <= i64::MAX as u64 / rows
-                            }
-                    }
-                    (DType::Decimal(d, _), DType::Decimal(out, _)) => {
-                        row_bound
-                            <= 10u64.saturating_pow(u32::from(
-                                out.precision().checked_sub(d.precision())?,
-                            ))
-                    }
-                    (DType::Bool(_), _) => true,
-                    _ => false,
-                };
-                if !fits {
-                    return None;
-                }
-            }
-            if self.null_count != Some(rows)
-                && let Some(sum) = &self.sum
-            {
-                let witness = self.null_count.is_some_and(|n| n < rows)
-                    || stats.min.is_some()
-                    || stats.max.is_some()
-                    || sum.is_zero() == Some(false);
-                if witness
-                    && req.func().is::<IntegerSum>()
-                    && sum.dtype().eq_ignore_nullability(&req.partial_dtype()?)
-                {
-                    return Some(sum.clone().into_nullable());
-                }
-                // SumV2::partial_from_sum currently accepts primitives
-                // only. Its decimal state is (sum, overflow, empty).
-                if witness
-                    && req.func().is::<SumV2>()
-                    && matches!(dtype, DType::Decimal(..))
-                    && sum.dtype().eq_ignore_nullability(&req.return_dtype()?)
-                {
-                    let value = sum.cast(&sum.dtype().as_nonnullable()).ok()?;
-                    return Some(Scalar::struct_(
-                        req.partial_dtype()?,
-                        vec![value, false.into(), false.into()],
-                    ));
-                }
-                if let Some(partial) = req.partial_from_stored_sum(sum, witness) {
-                    return Some(partial);
-                }
-            }
-        }
-        req.try_satisfy_from_zone_stats(Some(&stats), rows, Some(&dtype))
-    }
 }
 
 impl Query {

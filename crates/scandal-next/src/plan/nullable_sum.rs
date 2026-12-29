@@ -2,13 +2,15 @@
 //! SumV2 distinguishes empty from overflow. Keep that distinction inside
 //! the reducer and raise overflow before publishing a partial.
 
+use crate::kernel::integer::reduce;
 use vortex_array::aggregate_fn::fns::sum_v2::{SumV2, SumV2Partial};
 use vortex_array::aggregate_fn::{
     AggregateArgs, AggregateFnId, AggregateFnVTable, NumericalAggregateOpts,
 };
 use vortex_array::dtype::{DType, Nullability::NonNullable};
-use vortex_array::scalar::Scalar;
+use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx};
+use vortex_array::{Canonical, dtype::DecimalType};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::{VortexSession, registry::CachedId};
 
@@ -113,6 +115,30 @@ impl AggregateFnVTable for NullableSum {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        // Any u64-sized bag of signed i64 coefficients fits i128. SQL
+        // widening also covers every prefix at the input scale. Merge the
+        // batch through the same state as an exact stored decimal total.
+        if let Columnar::Canonical(Canonical::Decimal(d)) = batch
+            && d.values_type() == DecimalType::I64
+            && !batch.is_empty()
+            && let Some(&out) = args.return_dtype.as_decimal_opt()
+            && let Some(input) = args.dtype.as_decimal_opt()
+            && out.precision() >= input.precision() + 20
+        {
+            let valid = d.as_ref().validity()?.execute_mask(batch.len(), ctx)?;
+            if let Some(total) = reduce(
+                d.buffer::<i64>().as_slice(),
+                &valid,
+                i128::from,
+                i128::wrapping_add,
+            ) {
+                let sum = Scalar::decimal(DecimalValue::I128(total), out, NonNullable);
+                let next = self.partial_from_scalar(args, &sum)?;
+                let prev = std::mem::replace(partial, self.empty_partial(args)?);
+                *partial = self.merge_partials(args, prev, next)?;
+            }
+            return Ok(());
+        }
         SumV2.accumulate(args, partial, batch, ctx)
     }
 

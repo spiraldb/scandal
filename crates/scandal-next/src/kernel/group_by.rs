@@ -37,8 +37,11 @@ use crate::kernel::cardinality::GroupByCardinalityPolicy;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 
 use vortex_array::aggregate_fn::fns::count::Count;
+#[cfg(test)]
 use vortex_array::aggregate_fn::fns::max::Max;
+#[cfg(test)]
 use vortex_array::aggregate_fn::fns::min::Min;
+#[cfg(test)]
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
@@ -60,7 +63,9 @@ use vortex_temporal::datetime::AnyTemporal;
 use crate::compile::apply_bound_rebound;
 use crate::kernel::minute::{Minute, MinuteOp};
 use crate::plan::BoundFieldExt;
-use crate::plan::{AggRequest, TotalOrderFloatExtremum};
+use crate::plan::AggRequest;
+#[cfg(test)]
+use crate::plan::TotalOrderFloatExtremum;
 
 fn output_dtype(req: &AggRequest) -> VortexResult<DType> {
     req.partial_dtype().ok_or_else(|| {
