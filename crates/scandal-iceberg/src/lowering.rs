@@ -1,5 +1,5 @@
 //! Iceberg logical schema and byte-encoded manifest metrics in table coordinates.
-mod defaults;
+
 mod partition;
 #[cfg(test)]
 mod tests;
@@ -38,13 +38,11 @@ impl Schema {
     /// Resolve table IDs against physical file IDs only when a footer is opened.
     pub fn evolution(&self, session: &VortexSession) -> VortexResult<SchemaEvolution> {
         let mut seen = BTreeSet::new();
-        let mut targets = Vec::with_capacity(self.fields.len());
-        for field in &self.fields {
-            let dtype = session.arrow().from_arrow_field(&field.arrow_field()?)?;
-            let mut target = TargetField::new(field.name.as_str(), dtype);
-            field.annotate(&mut target, session, &mut seen)?;
-            targets.push(target);
-        }
+        let targets = self
+            .fields
+            .iter()
+            .map(|field| field.target(session, &mut seen))
+            .collect::<VortexResult<_>>()?;
         Ok(SchemaEvolution::from_fields(
             targets,
             Nullability::NonNullable,
@@ -53,52 +51,109 @@ impl Schema {
 }
 
 impl Field {
-    fn annotate(
+    fn target(
         &self,
-        target: &mut TargetField,
         session: &VortexSession,
         seen: &mut BTreeSet<i32>,
-    ) -> VortexResult<()> {
+    ) -> VortexResult<TargetField> {
         if self.id <= 0 || !seen.insert(self.id) {
             return Err(vortex_err!(
                 "invalid or duplicate Iceberg field ID {}",
                 self.id
             ));
         }
-        target.field_id = Some(self.id);
-        if let Some(value) = &self.initial_default {
-            target.initial_default =
-                Some(self.default_scalar(value, &self.arrow_field()?, session)?);
-        }
-        let ty = &self.field_type;
-        if ty["type"] == "struct" {
-            let fields: Vec<Field> = serde_json::from_value(ty["fields"].clone())
-                .map_err(|e| vortex_err!("invalid Iceberg fields: {e}"))?;
-            for (child, field) in target.children.iter_mut().zip(fields) {
-                field.annotate(child, session, seen)?;
+        let kind = &self.field_type;
+        let name = self.name.as_str();
+        let n = (!self.required).into();
+        let mut children = self
+            .children()?
+            .into_iter()
+            .map(|child| child.target(session, seen));
+        let invalid = || vortex_err!("invalid Iceberg container default for {name}");
+        let mut next = || children.next().ok_or_else(invalid)?;
+        let mut field = match kind["type"].as_str() {
+            Some("struct") => {
+                TargetField::structure(name, children.collect::<VortexResult<_>>()?, n)
             }
-        } else {
-            for child in &mut target.children {
-                let name: &str = child.name.as_ref();
-                let id = ty[format!("{name}-id")]
-                    .as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or_else(|| vortex_err!("invalid {name} ID"))?;
-                Field {
-                    id,
-                    name: name.to_owned(),
-                    required: !child.dtype.is_nullable(),
-                    field_type: ty[name].clone(),
-                    initial_default: None,
+            Some("list") => TargetField::list(name, next()?, n),
+            Some("map") => TargetField::map(name, next()?, next()?, n)?,
+            _ => {
+                let arrow = self.arrow_field()?;
+                let mut target = TargetField::new(name, session.arrow().from_arrow_field(&arrow)?)
+                    .with_field_id(self.id);
+                if let Some(value) = &self.initial_default {
+                    target.initial_default = Some(self.default_scalar(value, &arrow, session)?);
                 }
-                .annotate(child, session, seen)?;
+                return Ok(target);
             }
         }
-        Ok(())
+        .with_field_id(self.id);
+        if let Some(value) = &self.initial_default {
+            let empty = |v: &Value| v.as_array().is_some_and(Vec::is_empty);
+            let dtype = field.dtype.clone();
+            field.initial_default = Some(match &dtype {
+                DType::List(item, _) if empty(value) => Scalar::list_empty(Arc::clone(item), n),
+                DType::Map(..)
+                    if value.as_object().is_some_and(|m| {
+                        m.len() == 2 && empty(&value["keys"]) && empty(&value["values"])
+                    }) =>
+                {
+                    Scalar::try_map(dtype, [])?
+                }
+                DType::Struct(..) if value.as_object().is_some_and(serde_json::Map::is_empty) => {
+                    let values = field
+                        .children
+                        .iter()
+                        .map(|child| {
+                            child
+                                .initial_default
+                                .clone()
+                                .map_or_else(|| SchemaEvolution::missing(&child.dtype), Ok)
+                        })
+                        .collect::<VortexResult<Vec<_>>>()?;
+                    Scalar::struct_(dtype, values)
+                }
+                _ => return Err(invalid()),
+            });
+        }
+        Ok(field)
+    }
+
+    pub(crate) fn children(&self) -> VortexResult<Vec<Self>> {
+        let ty = &self.field_type;
+        let invalid = || vortex_err!("invalid Iceberg children of {}", self.name);
+        let child = |name: &str| -> VortexResult<Self> {
+            Ok(Self {
+                id: ty[format!("{name}-id")]
+                    .as_i64()
+                    .and_then(|i| i32::try_from(i).ok())
+                    .filter(|i| *i > 0)
+                    .ok_or_else(invalid)?,
+                name: name.into(),
+                required: name == "key"
+                    || ty[format!("{name}-required")]
+                        .as_bool()
+                        .ok_or_else(invalid)?,
+                field_type: ty[name].clone(),
+                initial_default: None,
+            })
+        };
+        match ty["type"].as_str() {
+            Some("struct") => serde_json::from_value(ty["fields"].clone()).map_err(|_| invalid()),
+            Some("list") => Ok(vec![child("element")?]),
+            Some("map") => Ok(vec![child("key")?, child("value")?]),
+            _ if ty.is_string() => Ok(vec![]),
+            _ => Err(invalid()),
+        }
     }
 
     fn arrow_field(&self) -> VortexResult<ArrowField> {
-        if self.initial_default.is_some() && self.forbids_default() {
+        if self.initial_default.is_some()
+            && self
+                .field_type
+                .as_str()
+                .is_some_and(|v| matches!(v, "variant" | "unknown") || spatial(v))
+        {
             return Err(vortex_err!("non-null default forbidden for {}", self.name));
         }
         let dtype = logical_type(&self.field_type)?;
@@ -136,13 +191,7 @@ impl Field {
         session: &VortexSession,
     ) -> VortexResult<Scalar> {
         let invalid = || vortex_err!("invalid Iceberg initial-default for {}", self.name);
-        if self.forbids_default() {
-            return Err(invalid());
-        }
         let array: ArrayRef = match field.data_type() {
-            DataType::Struct(_) | DataType::List(_) | DataType::Map(..) => {
-                return self.complex_default(value, field, session);
-            }
             DataType::Binary | DataType::FixedSizeBinary(_) => {
                 let encoded = value.as_str().ok_or_else(invalid)?;
                 let hex = if self.field_type == "uuid" {
@@ -232,23 +281,6 @@ fn fixed_length(value: &Value) -> Option<usize> {
 
 fn logical_type(value: &Value) -> VortexResult<DataType> {
     let invalid = || vortex_err!("unsupported Iceberg type {value}");
-    let child = |name: &str, required: bool| -> VortexResult<Arc<ArrowField>> {
-        let id = value[format!("{name}-id")]
-            .as_i64()
-            .and_then(|id| i32::try_from(id).ok())
-            .filter(|id| *id > 0)
-            .ok_or_else(invalid)?;
-        Ok(Arc::new(
-            Field {
-                id,
-                name: name.into(),
-                required,
-                field_type: value[name].clone(),
-                initial_default: None,
-            }
-            .arrow_field()?,
-        ))
-    };
     let name = value
         .as_str()
         .or_else(|| value["type"].as_str())
@@ -281,34 +313,6 @@ fn logical_type(value: &Value) -> VortexResult<DataType> {
                 TimeUnit::Microsecond
             };
             DataType::Timestamp(unit, name.starts_with("timestamptz").then(|| "UTC".into()))
-        }
-        "struct" => {
-            let fields: Vec<Field> =
-                serde_json::from_value(value["fields"].clone()).map_err(|_| invalid())?;
-            DataType::Struct(
-                fields
-                    .iter()
-                    .map(Field::arrow_field)
-                    .collect::<VortexResult<Vec<_>>>()?
-                    .into(),
-            )
-        }
-        "list" => DataType::List(child(
-            "element",
-            value["element-required"].as_bool().ok_or_else(invalid)?,
-        )?),
-        "map" => {
-            let entries = vec![
-                child("key", true)?,
-                child(
-                    "value",
-                    value["value-required"].as_bool().ok_or_else(invalid)?,
-                )?,
-            ];
-            DataType::Map(
-                Arc::new(ArrowField::new_struct("entries", entries, false)),
-                false,
-            )
         }
         _ => {
             let (p, s) = name

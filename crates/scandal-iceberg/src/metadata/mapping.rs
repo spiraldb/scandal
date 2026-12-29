@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use scandal::plan::{Names, Plan, SchemaEvolution};
 use serde::{Deserialize, Deserializer, de::Error};
-use serde_json::Value;
+
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -39,33 +39,18 @@ pub struct NameMapping {
     names: BTreeMap<i32, BTreeMap<String, Option<i32>>>,
 }
 
-// Iceberg numbers struct fields, list elements, map keys and map values in
-// one namespace. Names, on the other hand, are local to their parent.
-fn visit_children<'a>(
-    parent: i32,
-    ty: &'a Value,
-    visit: &mut impl FnMut(i32, &'a str, i32) -> Option<()>,
-) -> Option<()> {
-    let mut child = |name, id: &Value, ty| {
-        let id = i32::try_from(id.as_i64()?).ok().filter(|&id| id > 0)?;
-        visit(parent, name, id)?;
-        visit_children(id, ty, visit)
-    };
-    match ty["type"].as_str() {
-        Some("struct") => {
-            for f in ty["fields"].as_array()? {
-                child(f["name"].as_str()?, &f["id"], &f["type"])?;
-            }
+impl super::Field {
+    fn visit(
+        &self,
+        parent: i32,
+        record: &mut impl FnMut(i32, String, i32) -> Option<()>,
+    ) -> Option<()> {
+        record(parent, self.name.clone(), self.id)?;
+        for child in self.children().ok()? {
+            child.visit(self.id, record)?;
         }
-        Some("list") => child("element", &ty["element-id"], &ty["element"])?,
-        Some("map") => {
-            child("key", &ty["key-id"], &ty["key"])?;
-            child("value", &ty["value-id"], &ty["value"])?;
-        }
-        _ if ty.is_string() => {}
-        _ => return None,
+        Some(())
     }
-    Some(())
 }
 
 impl super::TableMetadata {
@@ -75,10 +60,10 @@ impl super::TableMetadata {
         let last = self.last_column_id?;
         let mut by_id = BTreeMap::new();
         let mut by_name = BTreeMap::new();
-        let mut record = |parent, name, id| {
+        let mut record = |parent, name: String, id| {
             let path = (parent, name);
             (id <= last
-                && *by_id.entry(id).or_insert(path) == path
+                && *by_id.entry(id).or_insert_with(|| path.clone()) == path
                 && *by_name.entry(path).or_insert(id) == id)
                 .then_some(())
         };
@@ -87,8 +72,7 @@ impl super::TableMetadata {
                 return None;
             }
             for f in &schema.fields {
-                record(0, f.name.as_str(), f.id)?;
-                visit_children(f.id, &f.field_type, &mut record)?;
+                f.visit(0, &mut record)?;
             }
         }
         if by_id.len() != usize::try_from(last).ok()? {
@@ -100,7 +84,7 @@ impl super::TableMetadata {
                 .names
                 .entry(parent)
                 .or_default()
-                .insert(name.to_owned(), Some(id));
+                .insert(name, Some(id));
         }
         Some(mapping)
     }

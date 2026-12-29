@@ -37,14 +37,38 @@ impl TargetField {
     /// Creates a [`TargetField`] with no field ID or initial default.
     #[must_use]
     pub fn new(name: impl Into<FieldName>, dtype: DType) -> Self {
+        Self::node(name, dtype.clone(), Self::children_of(&dtype))
+    }
+
+    fn node(name: impl Into<FieldName>, dtype: DType, children: Vec<Self>) -> Self {
         Self {
             name: name.into(),
-            physical_name: None,
-            children: Self::children_of(&dtype),
             dtype,
+            children,
+            physical_name: None,
             field_id: None,
             initial_default: None,
         }
+    }
+
+    pub fn structure(name: impl Into<FieldName>, fields: Vec<Self>, n: Nullability) -> Self {
+        let ty = DType::struct_(fields.iter().map(|f| (f.name.clone(), f.dtype.clone())), n);
+        Self::node(name, ty, fields)
+    }
+    pub fn list(name: impl Into<FieldName>, element: Self, n: Nullability) -> Self {
+        Self::node(name, DType::list(element.dtype.clone(), n), vec![element])
+    }
+    pub fn map(
+        name: impl Into<FieldName>,
+        key: Self,
+        value: Self,
+        n: Nullability,
+    ) -> VortexResult<Self> {
+        Ok(Self::node(
+            name,
+            DType::map(key.dtype.clone(), value.dtype.clone(), false, n)?,
+            vec![key, value],
+        ))
     }
 
     pub fn storage_name(&self) -> &FieldName {
@@ -97,6 +121,7 @@ impl TargetField {
 pub struct SchemaEvolution {
     file_defaults: FxHashMap<i32, Scalar>,
     root: Arc<TargetField>,
+    plain: bool,
 }
 
 impl SchemaEvolution {
@@ -116,25 +141,17 @@ impl SchemaEvolution {
         Ok(Self {
             file_defaults: FxHashMap::default(),
             root: Arc::new(TargetField::new("", table_dtype)),
+            plain: true,
         })
     }
 
     /// Creates a [`SchemaEvolution`] from explicit [`TargetField`]s and struct [`Nullability`].
     #[must_use]
     pub fn from_fields(fields: Vec<TargetField>, nullability: Nullability) -> Self {
-        let names = fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
-        let dtypes = fields.iter().map(|f| f.dtype.clone()).collect::<Vec<_>>();
-        let struct_fields = StructFields::new(names.into(), dtypes);
         Self {
             file_defaults: FxHashMap::default(),
-            root: Arc::new(TargetField {
-                name: "".into(),
-                physical_name: None,
-                field_id: None,
-                initial_default: None,
-                dtype: DType::Struct(struct_fields, nullability),
-                children: fields,
-            }),
+            root: Arc::new(TargetField::structure("", fields, nullability)),
+            plain: false,
         }
     }
 
@@ -231,6 +248,13 @@ impl SchemaEvolution {
         names: Names,
         constants: &[(usize, Scalar)],
     ) -> VortexResult<Arc<Plan>> {
+        if self.plain
+            && names == Names::Exact
+            && constants.is_empty()
+            && file.dtype() == self.table_dtype()
+        {
+            return Ok(file.clone());
+        }
         self.bind_with(file, names, constants, |_, _, id| Ok(id))
     }
 
@@ -265,39 +289,32 @@ impl SchemaEvolution {
 
     fn absent(&self, field: &TargetField, masked: bool) -> VortexResult<Scalar> {
         let supplied = field.field_id.and_then(|id| self.missing_default(id));
-        // A non-null descendant proves the omitted struct is present.
-        if field.dtype.is_struct() && !self.file_defaults.is_empty() {
-            let present = field.children.iter().any(|child| self.has_value(child));
-            if present
-                || !field.dtype.is_nullable()
-                    && field.children.iter().any(|child| self.has_override(child))
-            {
-                let values = field
-                    .children
-                    .iter()
-                    .map(|child| self.absent(child, false))
-                    .collect::<VortexResult<Vec<_>>>()?;
-                return Ok(Scalar::struct_(field.dtype.clone(), values));
-            }
-        }
         if masked && !field.dtype.is_nullable() && supplied.is_some_and(Scalar::is_null) {
             return Ok(Scalar::default_value(&field.dtype));
+        }
+        // A supplied descendant needs a container. Only a non-null value
+        // forces an optional ancestor to be present.
+        if !self.file_defaults.is_empty()
+            && field.dtype.is_struct()
+            && self.partition_below(field, field.dtype.is_nullable())
+        {
+            let children = field
+                .children
+                .iter()
+                .map(|f| self.absent(f, false))
+                .collect::<VortexResult<Vec<_>>>()?;
+            return Ok(Scalar::struct_(field.dtype.clone(), children));
         }
         field.default_value(supplied)
     }
 
-    fn has_override(&self, field: &TargetField) -> bool {
-        field
-            .field_id
-            .is_some_and(|id| self.file_defaults.contains_key(&id))
-            || field.children.iter().any(|child| self.has_override(child))
-    }
-    fn has_value(&self, field: &TargetField) -> bool {
-        field
-            .field_id
-            .and_then(|id| self.missing_default(id))
-            .is_some_and(|v| !v.is_null())
-            || field.children.iter().any(|child| self.has_value(child))
+    fn partition_below(&self, field: &TargetField, required: bool) -> bool {
+        field.children.iter().any(|f| {
+            f.field_id
+                .and_then(|id| self.missing_default(id))
+                .is_some_and(|v| !required || !v.is_null())
+                || self.partition_below(f, required)
+        })
     }
 
     pub fn missing(dtype: &DType) -> VortexResult<Scalar> {
