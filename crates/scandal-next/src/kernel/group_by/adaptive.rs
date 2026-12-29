@@ -147,6 +147,25 @@ pub(super) fn runs(
                 .count()
         });
         if !pays(SAMPLE, changes, keys.len(), aggs.len()) {
+            // Scattered pairs can still have a small joint domain. A
+            // change in the first column only rules out a contiguous run.
+            if keys.len() == 2
+                && prim.ptype() == PType::I64
+                && let Some(second) = keys[1].as_opt::<Primitive>()
+                && second.ptype() == PType::I64
+                && keys[1].all_valid(ctx)?
+                && aggs.iter().all(AggRequest::permits_reordered_partials)
+            {
+                let a = prim.as_slice::<i64>();
+                let second = second.into_owned();
+                let b = second.as_slice::<i64>();
+                if matches!(
+                    stream::shape(n, 2, aggs.len(), |i| (a[i], b[i])),
+                    stream::Shape::Indexed
+                ) {
+                    return Ok(None);
+                }
+            }
             return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
         }
     }
@@ -270,6 +289,12 @@ pub(super) fn string_slots(
     codes.resize(n, 0);
     for key in keys {
         if let Some(dict) = key.as_opt::<Dict>() {
+            // Aliases can interleave rows of the same logical group.
+            if aggs.iter().any(|a| !a.permits_reordered_partials())
+                && !dictionary::unique_non_null(dict.values(), ctx)?
+            {
+                return Ok(None);
+            }
             let digits = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
             let mask = digits.validity()?.execute_mask(n, ctx)?;
             let width = dict.values().len();

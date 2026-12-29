@@ -235,8 +235,8 @@ pub(super) fn indexed(
         }
         // A single key already has dense slots. Equal strings in different
         // dictionaries can split a partial, just like aliases within one.
-        // Only tuples benefit from shrinking the product of code domains.
-        if keys.len() == 1 {
+        // Ordered reductions need the same value unification as tuples.
+        if keys.len() == 1 && aggs.iter().all(AggRequest::permits_reordered_partials) {
             size = first.len();
             for (code, id) in scratch.codes.iter_mut().zip(local) {
                 *code = id as usize;

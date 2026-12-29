@@ -746,3 +746,51 @@ fn packed_words_keep_lengths_and_check_overflowing_tuples() -> VortexResult<()> 
     let b = PrimitiveArray::from_iter([16i64, 0, 16, 0]).into_array();
     check_keys(&[a, b], values, &[&[0, 2], &[1, 3]])
 }
+
+#[test]
+fn aliases_preserve_checked_prefix_in_tuples_and_chunks() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let codes = PrimitiveArray::from_iter([0u8, 1, 0, 0, 0, 0]).into_array();
+    let values = VarBinViewArray::from_iter_str(["a", "a"]).into_array();
+    let dict = DictArray::try_new(codes, values)?.into_array();
+    let chunks = ChunkedArray::try_new(
+        vec![dict.slice(0..4)?, dict.slice(4..6)?],
+        dict.dtype().clone(),
+    )?
+    .into_array();
+    let other = VarBinViewArray::from_iter_str(["b"; 6]).into_array();
+    for mut columns in [vec![dict, other], vec![chunks]] {
+        // Grouping codes separately would add MAX and 1 before seeing -1.
+        let input = PrimitiveArray::from_iter([i64::MAX, -1, 1, 0, 0, 0]).into_array();
+        let n = columns.len();
+        columns.push(input);
+        let batch = StructArray::try_new(
+            group_by_field_names(n, 1),
+            columns,
+            6,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let keys = (0..n)
+            .map(|i| get_item(format!("k{i}"), root()).bind(batch.dtype()))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let req = AggRequest::expr(
+            get_item("a0", root()).bind(batch.dtype())?,
+            crate::plan::NullableSum.bind(Default::default()),
+        );
+        let out = eval_grouped_partials(
+            &batch,
+            &keys,
+            std::slice::from_ref(&req),
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        let mut acc = req.func().accumulator(&req.input_dtype())?;
+        for row in 0..out.len() {
+            acc.combine_partials(&out.unmasked_field(n).execute_scalar(row, &mut ctx)?)?;
+        }
+        assert_eq!(acc.finish()?.as_primitive().as_::<i64>(), Some(i64::MAX));
+    }
+    Ok(())
+}

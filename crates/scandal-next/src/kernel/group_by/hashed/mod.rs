@@ -285,6 +285,7 @@ pub(super) fn try_hash_groups(
     ] = columns.as_slice()
     {
         let v = views.views();
+        let resolved = views.resolved_views();
         // Seven bytes plus length are lossless. Reserve a disjoint tag
         // for longer strings before applying the bijective mixer. No
         // separate length scan or representative load for short keys.
@@ -298,10 +299,13 @@ pub(super) fn try_hash_groups(
                 if len <= 7 {
                     (scramble(((bits >> 32) as u64) << 8 | u64::from(len)), true)
                 } else {
-                    (scramble(hash_bytes(key::vbv_bytes(views, i)) | 128), false)
+                    (scramble(hash_bytes(resolved.bytes(i)) | 128), false)
                 }
             },
-            |a, b| same_bytes(v, views, a, b),
+            |a, b| {
+                v[a] == v[b]
+                    || (v[a].head() == v[b].head() && resolved.bytes(a) == resolved.bytes(b))
+            },
         )
     } else {
         groups.hashed(

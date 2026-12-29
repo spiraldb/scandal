@@ -91,10 +91,7 @@ fn distinct_keys(keys: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> 
     Ok((0..keys.len()).all(|i| seen.insert(valid.value(i).then(|| resolved.bytes(i)))))
 }
 
-fn dict_all_valid_and_distinct_cached(
-    values: &ArrayRef,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
+pub(super) fn unique_non_null(values: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     if !values
         .validity()?
         .execute_mask(values.len(), ctx)?
@@ -168,15 +165,16 @@ pub(super) fn try_eval_dict_key_group_by(
         let mut saw_null = false;
         if dict_len <= n {
             // Dense direct-indexed seen bitmap (`O(dict_len <= n)`).
-            let mut seen = vec![false; dict_len];
+            let mut seen = vec![false; dict_len + 1];
             slots.for_each(|slot| {
-                if slot == dict_len {
-                    saw_null = true;
-                } else if !seen[slot] {
+                if !seen[slot] {
                     seen[slot] = true;
-                    hit_codes.push(slot as u32);
+                    if slot != dict_len {
+                        hit_codes.push(slot as u32);
+                    }
                 }
             })?;
+            saw_null = seen[dict_len];
         } else {
             // Sparse `O(n)` hash set when `dict_len > n`: never allocate `O(dict_len)`.
             let mut seen = FxHashSet::default();
@@ -258,7 +256,7 @@ pub(super) fn try_eval_dict_key_group_by(
     // and a code pointing at a null value belong to one group. Splitting a
     // group by code can reorder its rows even if each slot is stable.
     if aggs.iter().any(|req| !req.permits_reordered_partials())
-        && !dict_all_valid_and_distinct_cached(raw_values, ctx)?
+        && !unique_non_null(raw_values, ctx)?
         && !distinct_keys(&key_col, ctx)?
     {
         // Integer keys can be grouped by decoded value. Other keys retain
