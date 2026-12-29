@@ -12,7 +12,7 @@ Call `initialize` to register the readers and optimizer rules.
 
 `COPY ... TO ... (FORMAT vortex)` uses the native Vortex writer.
 Install and load `httpfs` for HTTP and S3 paths. Use `ORDER BY` with a unique
-tie-breaker for deterministic `LIMIT` results. See [host integration](../../docs/next/HOSTS.md)
+tie-breaker for deterministic `LIMIT` results. See [host integration](../../docs/HOSTS.md)
 for pushdowns, physical positions, and registration of custom formats.
 
 ## Build and test

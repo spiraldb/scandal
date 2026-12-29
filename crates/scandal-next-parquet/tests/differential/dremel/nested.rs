@@ -3,6 +3,12 @@ use arrow_array::builder::{Int32Builder, ListBuilder};
 use arrow_array::{Array, FixedSizeListArray, ListArray, MapArray, StructArray};
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::Fields;
+use parquet::file::metadata::KeyValue;
+use scandal_next::fields::Path;
+use scandal_next::kernel::RowSet;
+use scandal_next::scan::{Config, Query, Scan, Wanted};
+
+use crate::TAIL;
 
 #[test]
 fn differential_nested_dremel_lists_structs_maps_and_fsl() -> VortexResult<()> {
@@ -84,10 +90,10 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() -> VortexResult<()> {
         None,
     );
 
-    // 4. FixedSizeList<Float32, 8>
-    let fsl_vals = Float32Array::from_iter_values((0..(n * 8)).map(|i| i as f32 * 0.5));
+    // 4. FixedSizeList<Float32, 64>
+    let fsl_vals = Float32Array::from_iter_values((0..(n * 64)).map(|i| i as f32 * 0.5));
     let fsl_field = Arc::new(Field::new("item", DataType::Float32, false));
-    let fsl_arr = FixedSizeListArray::new(Arc::clone(&fsl_field), 8, Arc::new(fsl_vals), None);
+    let fsl_arr = FixedSizeListArray::new(Arc::clone(&fsl_field), 64, Arc::new(fsl_vals), None);
 
     // 5. Struct<a: Int32, b: List<Utf8?>>
     let mut sb_off = vec![0i32];
@@ -162,7 +168,7 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() -> VortexResult<()> {
         Field::new("l_i64", DataType::List(l_i64_field), true),
         Field::new("l_str", DataType::List(l_str_field), false),
         Field::new("l_l_i32", DataType::List(outer_item), false),
-        Field::new("fsl_f32", DataType::FixedSizeList(fsl_field, 8), false),
+        Field::new("fsl_f32", DataType::FixedSizeList(fsl_field, 64), false),
         Field::new("st", DataType::Struct(st_fields), false),
         Field::new("m", DataType::Map(map_struct_field, false), true),
     ]));
@@ -184,6 +190,10 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() -> VortexResult<()> {
     let props = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_2_0)
         .set_compression(Compression::ZSTD(Default::default()))
+        .set_key_value_metadata(Some(vec![KeyValue::new("pad".into(), "x".repeat(TAIL))]))
+        .set_dictionary_enabled(false)
+        .set_write_batch_size(16)
+        .set_data_page_row_count_limit(16)
         .set_data_page_size_limit(512)
         .build();
     let mut out = Vec::new();
@@ -194,6 +204,34 @@ fn differential_nested_dremel_lists_structs_maps_and_fsl() -> VortexResult<()> {
         writer.close().map_err(|e| vortex_err!("{e}"))?;
     }
     let bytes = Bytes::from(out);
+
+    // Keep the data pages outside the initial footer read. Both runs project
+    // just the vector, so the only difference is the parent row selection.
+    let session = scandal_next::session::new_scan_session();
+    let measure = |rows| -> VortexResult<_> {
+        let plan = common::load(&mut Rng(0), open, &bytes, &session)?;
+        let query = Query {
+            rows,
+            filter: None,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(5).into()])?,
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        let mut config = Config::new(session.clone());
+        // With no request latency the scheduler need not bridge skipped pages.
+        config.link.latency_ns = 0;
+        let scan = Scan::open(plan, query, config)?;
+        let batches = common::drive(|_| {}, &mut Rng(0), &scan, std::slice::from_ref(&bytes))?;
+        Ok((batches, scan.stats().bytes_read))
+    };
+    let (_, full) = measure(None)?;
+    let (rows, sparse) = measure(Some(RowSet::from_indices(vec![5, 185])?))?;
+    let subset =
+        concat_batches(&batch.schema(), &[batch.slice(5, 1), batch.slice(185, 1)]).unwrap();
+    let want = expected(&plain(&subset), None, &[5], &session);
+    let got = rows.into_iter().map(|b| b.array).collect();
+    assert_eq!(concat(got, &want, &session).as_ref(), want.as_ref());
+    assert!(sparse < full, "sparse {sparse} bytes, full {full}");
 
     let cases: Vec<(&str, Expression, Vec<bool>)> = vec![
         ("0%", gt_eq(col("id"), lit(i32::MAX)), vec![false; n]),

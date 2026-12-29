@@ -6,7 +6,7 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
-//! D39. Selections use physical row numbers. Only lists() addresses a packed child.
+//! Selections use physical row numbers. Only lists() addresses a packed child.
 //! No allocation depends on the value of a boundary.
 
 use std::ops::Range;

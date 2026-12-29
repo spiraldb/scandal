@@ -6,16 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::local::LocalFileDriver;
 use scandal_next::files::{FileOps, Files, Reader, local_revision, object_name};
 use scandal_next::plan::{Cell, Directory, Names, Plan, Span};
 use scandal_next::scan::LinkEstimate;
 use scandal_next::seam::Load;
-#[cfg(not(unix))]
-use std::io::{Read, Seek, SeekFrom};
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 use vortex_array::ExecutionCtx;
-use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
+use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::{Host, now};
@@ -67,15 +64,12 @@ impl FileOps for Local {
         span: Span,
         _: bool,
     ) -> VortexResult<Option<ByteBuffer>> {
-        let mut bytes = ByteBufferMut::zeroed_aligned(span.len as usize, *alignment);
-        #[cfg(unix)]
-        self.0.read_exact_at(bytes.as_mut_slice(), span.offset)?;
-        #[cfg(not(unix))]
-        {
-            self.0.seek(SeekFrom::Start(span.offset))?;
-            self.0.read_exact(bytes.as_mut_slice())?;
-        }
-        Ok(Some(bytes.freeze()))
+        Ok(Some(LocalFileDriver::read_at(
+            &self.0,
+            span.offset,
+            span.len as usize,
+            *alignment,
+        )?))
     }
 }
 

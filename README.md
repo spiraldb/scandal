@@ -15,9 +15,9 @@ Normally those tricks get rebuilt for every engine and format pair (N × M), and
 The engine lives in `crates/scandal-next*` and the `next_*` integration in `crates/scandal-duckdb`.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/next/assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/next/assets/architecture-light.svg">
-  <img alt="ScanDAL architecture turning N by M bespoke readers into N + M adapters over one sans-I/O scan core" src="docs/next/assets/architecture-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+  <img alt="ScanDAL architecture turning N by M bespoke readers into N + M adapters over one sans-I/O scan core" src="docs/assets/architecture-light.svg">
 </picture>
 
 ## How it works
@@ -36,9 +36,9 @@ A format lowers a file or table into an immutable, reusable `Plan` tree (`Concat
 For each filtered column, runs of rows track what values remain possible: lower and upper bounds, dictionary vocabularies, nulls, and NaNs, respecting SQL three-valued logic, enclosing validity, and deletes.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/next/assets/evidence-lattice-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/next/assets/evidence-lattice-light.svg">
-  <img alt="Evidence lattice and time-based cost model turning zone maps, Bloom filters, dictionaries, sort order, and dynamic advice into per-segment decisions" src="docs/next/assets/evidence-lattice-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/evidence-lattice-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/evidence-lattice-light.svg">
+  <img alt="Evidence lattice and time-based cost model turning zone maps, Bloom filters, dictionaries, sort order, and dynamic advice into per-segment decisions" src="docs/assets/evidence-lattice-light.svg">
 </picture>
 
 Zone maps, page indexes, Bloom filters and hash buckets, sort order, shared dictionaries, snapshot-verified candidate indexes, and monotone dynamic advice (join bounds, Top-N cutoffs) all meet in one lattice in any order:
@@ -76,7 +76,7 @@ sequenceDiagram
 - **Shared memory and metadata:** `Memory` enforces a soft budget shared across scans in a host pool; each scan can borrow for its earliest unfinished delivery and its dependencies so scans do not deadlock. `values::Store` caches reusable keyed metadata (footers, page indexes, dictionaries, delete pages) across scans under one evictable budget.
 - **Random access and point lookups:** `Gather` uses the same plans, memory bank, and pull-read protocol to fetch arbitrary batches of physical row positions — for index lookups, late materialization, and shuffled training epochs — while sharing block decodes across overlapping requests.
 
-See [`docs/next/DESIGN.md`](docs/next/DESIGN.md) for the full architecture and [`docs/next/MAP.md`](docs/next/MAP.md) for a module-by-module reading guide.
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture and [`docs/MAP.md`](docs/MAP.md) for a module-by-module reading guide.
 
 ## What works today
 
@@ -103,7 +103,7 @@ Applications choose file and table readers in one `scandal_next::format::Formats
 | **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)`, `register_next_formats[_with]` (`next_*`, `next_revision_*`, `next_take_*`). | Static/complex/struct-extract filters, dynamic join prefix-range filters, computed and nested struct subfield projections, scalar/grouped/`DISTINCT` aggregates + metadata fast path, Top-N (column keys), `LIMIT`, `UNNEST`, `file_row_number` + `next_take_*` (`Gather`), DuckDB `FileSystem` (local inline, remote via `AsyncPool`), `filename`/`hive_partitioning`/`allow_empty`/`union_by_name`, `EXPLAIN ANALYZE` counters, interrupts. | No progress bar (`-1.0`). `next_delta`, `next_lance` and `next_iceberg` take one location each. File listing options apply to file readers. `next_take_*` is synchronous. No Bloom table filter pushdown. Top-N skips computed sort keys and dynamic-filter queries. |
 | **Python Polars** (2.2) | [`scandal-next-polars`](crates/scandal-next-polars) | [Python package](python/scandal) with `scan_parquet`, `scan_vortex`, `scan_arrow`, `scan_lance_file`, `scan_lance`, `scan_delta`, `scan_iceberg` and `scan_duckdb`. | Column projection, typed filters and prefix limits. Ordered Arrow batches for both Polars engines. | Local files. Aggregates, Top-N and joins run in Polars. |
 
-See [`docs/next/HOSTS.md`](docs/next/HOSTS.md) for the complete pushdown breakdown, convenience-method details, and custom host guide.
+See [`docs/HOSTS.md`](docs/HOSTS.md) for the complete pushdown breakdown, convenience-method details, and custom host guide.
 
 ### What is missing or out of scope
 
@@ -129,7 +129,7 @@ Elapsed time speedup over each engine’s existing reader (geometric mean per su
 
 ### Code size
 
-The engine contains **38,374** production Rust lines in `scandal-next` and `scandal-next-core`. The DataFusion host contains **10,377** lines and the DuckDB adapter **13,496**. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/next/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
+The engine contains **38,938** production Rust lines in `scandal-next` and `scandal-next-core`. The adapters contain **10,237** lines for DataFusion, **13,451** for DuckDB and **953** for Polars. DataFusion and Polars share another **129** lines of local I/O code. The Python bindings add **133** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
 
 ## How to try it
 
@@ -260,8 +260,8 @@ cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
 
 ## Plug in a format or a host
 
-- **Add a format:** [`docs/next/FORMATS.md`](docs/next/FORMATS.md) walks through the smallest complete reader in the workspace ([`scandal-next-tablet`](crates/scandal-next-tablet), 555 lines), separates required hooks from optional optimizations (zone maps, membership filters, dictionaries, refinements, caching), explains how to audit a reader with `scandal_next::audit`, and shows how to register a reader in DataFusion, DuckDB, Iceberg, and Lance tables.
-- **Add a host:** [`docs/next/HOSTS.md`](docs/next/HOSTS.md) walks through a minimal pull-read host loop, bind-time loading with `seam::Load`, shared `Memory` and `values::Store`, `Gather` random-access lookups, and pushing down host operators without pricing them in the adapter.
+- **Add a format:** [`docs/FORMATS.md`](docs/FORMATS.md) walks through the smallest complete reader in the workspace ([`scandal-next-tablet`](crates/scandal-next-tablet), 555 lines), separates required hooks from optional optimizations (zone maps, membership filters, dictionaries, refinements, caching), explains how to audit a reader with `scandal_next::audit`, and shows how to register a reader in DataFusion, DuckDB, Iceberg, and Lance tables.
+- **Add a host:** [`docs/HOSTS.md`](docs/HOSTS.md) walks through a minimal pull-read host loop, bind-time loading with `seam::Load`, shared `Memory` and `values::Store`, `Gather` random-access lookups, and pushing down host operators without pricing them in the adapter.
 
 ## A note on AI
 
@@ -294,10 +294,12 @@ So yes, the repo is AI authored. But without AI I don’t think it would be able
 
 ## Documentation
 
-- [`docs/next/DESIGN.md`](docs/next/DESIGN.md) — Architecture: declarative plans, evidence lattice, time-based cost model, scheduling, pull-reads, memory, positions, and host bindings.
-- [`docs/next/FORMATS.md`](docs/next/FORMATS.md) — Format author guide: walkthrough, required vs. optional hooks, testing, host and table registration, combining sources, and reader sizes.
-- [`docs/next/HOSTS.md`](docs/next/HOSTS.md) — Host integration guide: minimal pull-read loop, bind-time loading, `Gather`, pushdowns, and DataFusion / DuckDB reference.
-- [`docs/next/MAP.md`](docs/next/MAP.md) — Codebase map: every core concept, its module, and approximate line count.
+- [`docs/DESIGN.md`](docs/DESIGN.md) — Architecture: declarative plans, evidence lattice, time-based cost model, scheduling, pull-reads, memory, positions, and host bindings.
+- [`docs/FORMATS.md`](docs/FORMATS.md) — Format author guide: walkthrough, required vs. optional hooks, testing, host and table registration, combining sources, and reader sizes.
+- [`docs/HOSTS.md`](docs/HOSTS.md) — Host integration guide: minimal pull-read loop, bind-time loading, `Gather`, pushdowns, and DataFusion / DuckDB / Polars reference.
+- [`docs/MAP.md`](docs/MAP.md) — Codebase map: every core concept, its module, and approximate line count.
+- [`docs/TESTING.md`](docs/TESTING.md) — Testing guide: generators, simulator, fuzzing, contract suites, Loom models, and CI workflows.
+- [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) — Benchmarking guide: `ab.py`, build profiles, measurement hygiene, suites, and website rendering.
 - [`docs/next/owner.md`](docs/next/owner.md) — Design requirements that changes are checked against.
 
 ## License

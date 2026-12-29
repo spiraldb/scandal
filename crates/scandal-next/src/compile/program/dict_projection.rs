@@ -8,8 +8,8 @@ use vortex_functions::is_negative_cost;
 
 use super::ScanProgram;
 impl ScanProgram {
-    /// Mirrors `v1` `DictReader::is_safe_on_values`: returns `true` when evaluating `node` on all
-    /// dictionary `values` (`0..D`) is infallible and (when `nullable_codes` is `true`) null-strict.
+    /// Returns `true` when evaluating `node` on all dictionary `values` (`0..D`) is infallible
+    /// and (when `nullable_codes` is `true`) null-strict.
     #[must_use]
     pub fn is_safe_dict_values_node(node: &BoundExpression, nullable_codes: bool) -> bool {
         let Some(scalar_fn) = node.as_scalar() else {
