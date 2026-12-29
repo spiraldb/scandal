@@ -451,7 +451,9 @@ impl Work {
                 && (matches!(plan.shape(), Shape::Unopened(_)) || plan.refinement().is_none())
             {
                 let Some(open) = at.plan(cell)? else {
-                    at.flags(&page, &selection()?, None, &mut g.ctx.clone())?;
+                    if page.guarded() {
+                        at.flags(&page, &selection()?, None, &mut g.ctx.clone())?;
+                    }
                     return Ok(None);
                 };
                 page = page.descend(plan.refined(open)?, 0);

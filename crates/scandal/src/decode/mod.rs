@@ -107,8 +107,13 @@ impl Page {
     }
 
     #[cfg(feature = "gather")]
+    pub fn guarded(&self) -> bool {
+        self.flags.is_some()
+    }
+
+    #[cfg(feature = "gather")]
     pub fn independent(&self) -> bool {
-        self.flags.is_none()
+        !self.guarded()
             && matches!(self.values.shape(), Shape::Leaf(_))
             && self.values.refinement().is_none()
     }
