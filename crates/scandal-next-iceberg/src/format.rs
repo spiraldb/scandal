@@ -1,8 +1,10 @@
 //! Bind the selected schema. Only a scan with its predicate needs manifests.
 use std::sync::Arc;
 
-use scandal_next::format::{Argument, Formats, Lookup, Options, Table, TableFormat};
-use scandal_next::plan::{Count, Plan};
+use scandal_next::format::{
+    Argument, Cardinality, Formats, Lookup, OptionSpec, Options, Table, TableFormat,
+};
+use scandal_next::plan::Plan;
 use scandal_next::scan::LinkEstimate;
 use vortex_array::{dtype::DType, expr::BoundExpression};
 use vortex_error::{VortexResult, vortex_ensure};
@@ -24,11 +26,23 @@ impl TableFormat for Iceberg {
     fn name(&self) -> &str {
         "iceberg"
     }
-    fn options(&self) -> &[(&str, Argument)] {
+    fn options(&self) -> &[OptionSpec] {
         &[
-            ("snapshot_id", Argument::Integer),
-            ("ref", Argument::String),
-            ("timestamp", Argument::Integer),
+            OptionSpec {
+                name: "snapshot_id",
+                kind: Argument::Integer,
+                required: false,
+            },
+            OptionSpec {
+                name: "ref",
+                kind: Argument::String,
+                required: false,
+            },
+            OptionSpec {
+                name: "timestamp",
+                kind: Argument::Integer,
+                required: false,
+            },
         ]
     }
     fn open(
@@ -89,17 +103,12 @@ impl Table for Snapshot {
     fn dtype(&self) -> &DType {
         &self.metadata.dtype
     }
-    fn count(&self) -> Count {
+    fn count(&self) -> Option<Cardinality> {
         if self.metadata.list.is_none() {
-            Count::new(0)
+            Some(Cardinality::Exact(0))
         } else {
-            Count::unknown(u64::MAX)
+            self.metadata.estimated_rows().map(Cardinality::Estimate)
         }
-    }
-    fn estimated_rows(&self) -> Option<u64> {
-        self.metadata
-            .estimated_rows()
-            .or_else(|| self.count().exact())
     }
     fn plan(&self, filter: Option<&BoundExpression>) -> VortexResult<Lookup<Arc<Plan>>> {
         let Some(path) = self.metadata.list.clone() else {

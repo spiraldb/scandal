@@ -173,7 +173,7 @@ pub fn positions(
     object: u32,
     size: u64,
     count: u64,
-    format: scandal_next::format::Reader,
+    format: Arc<dyn scandal_next::format::FileFormat>,
     session: &VortexSession,
 ) -> VortexResult<Positions> {
     let file = format.open(Span::trailer(object, size), session);

@@ -6,6 +6,8 @@
 mod blocks;
 mod column;
 mod file;
+mod format;
+pub use format::DuckDb;
 mod overflow;
 mod stats;
 mod table;
