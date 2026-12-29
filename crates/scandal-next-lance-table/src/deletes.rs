@@ -46,9 +46,13 @@ pub fn cell(
                                 fields.field("row_id"),
                                 Some(DType::Primitive(PType::U32, _))
                             )
-                            && matches!(plan.shape(), Shape::Concat {row_ends, ..} if row_ends.len()==1),
+                            && matches!(plan.shape(), Shape::Concat {row_ends, ..} if row_ends.len() <= 1),
                         "invalid Lance deletion file"
                     );
+                    // The IPC reader omits empty batches from the row directory.
+                    if plan.rows() == 0 {
+                        return set(RoaringBitmap::new());
+                    }
                     return Ok(Step::More(vec![plan.get(0)?.field(0)?.array_value()?]));
                 };
                 let mut ctx = ExecutionCtx::new(session.clone());

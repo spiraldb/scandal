@@ -262,14 +262,15 @@ Every reader must provide:
 
 ## Register a reader in hosts
 
-The application passes one registry to both adapters. This example enables Parquet files and Iceberg tables backed by Parquet.
+The application passes one registry to both adapters. This example enables DuckDB and Parquet files and Iceberg tables backed by Parquet.
 
 ```rust
 use scandal_next::format::Formats;
 use scandal_next_parquet::Parquet;
+use scandal_next_duckdb::DuckDb;
 use scandal_next_iceberg::Iceberg;
 
-let formats = Formats::new().file(Parquet).table(Iceberg);
+let formats = Formats::new().file(Parquet).file(DuckDb).table(Iceberg);
 scandal_next_datafusion::register_table_functions(&ctx, formats.clone())?;
 db.register_next_formats(session, formats)?;
 ```
@@ -278,16 +279,20 @@ For the complete distribution use `scandal_next_formats::defaults()`. An executa
 
 Each entry gets `next_<name>`. When a file and a table share a name, the table keeps it and the file gets `_file`. For example, registering both Lance readers gives `next_lance` and `next_lance_file`. DuckDB reserves the `next_take_` and `next_revision_` prefixes.
 
-In DataFusion, directory listings skip relative path components starting with `.` or `_`; every other file matching the listing or glob must have a recognized extension in `Formats`, and a format-specific function selects files of its own format. Explicit file paths are checked directly. DuckDB uses its native glob expansion with the reader's first registered extension as a hint.
+In DataFusion, directory listings skip relative path components starting with `.` or `_`. Every other file matching the listing or glob must have a recognized extension in `Formats`, and a format-specific function selects files of its own format. Explicit file paths are checked directly. DuckDB uses its native glob expansion with the reader's first registered extension as a hint.
+
+### File options and prerequisites
+
+A file reader declares typed `options()` and can return a reader holding the selected values from `bind(options)`. Returning `None` keeps the registered reader. `Formats::of` skips readers with required arguments. For example, `next_duckdb(path, table)` binds a catalog name. Its reader returns `false` from `trailer()` because it reads a header. Its `check(path)` requests the sizes of the possible write-ahead logs through `Lookup`. Each file must pass this check before its catalog opens.
 
 ## Table formats and column identities
 
 Implement [`TableFormat`](../../crates/scandal-next/src/format.rs) for the catalog or snapshot layout. Declare each SQL option with an `OptionSpec` giving its name, type and whether it is required. Required arguments follow the path. DuckDB exposes optional arguments by name. DataFusion accepts a single optional literal matching the first compatible type, or name and value pairs.
 
 1. In `open`, request the metadata needed to pin a schema and revision. Return `Lookup::Ready(Arc<dyn Table>)` when the table is bound.
-2. Use [`Lookup`](../../crates/scandal-next/src/lookup.rs) for path dependencies. `list` receives direct children with their full paths and any available sizes, modification times in Unix milliseconds and opaque revisions. `sizes` receives optional lengths in request order. `whole` builds a cell from the length of one object and permits a single GET. `read` binds a cell to a vector of paths indexed by `Span::object`. The continuation returns the next lookup.
+2. Use [`Lookup`](../../crates/scandal-next/src/lookup.rs) for path dependencies. `list` receives direct children with their full paths and any available sizes, modification times in Unix milliseconds and opaque revisions. `sizes` receives optional lengths in request order. `whole` builds a cell from the length of one object and permits a single GET. `read` binds a cell to a vector of paths indexed by `Span::object`. Use `whole_with_link` when parsing needs the estimate for the resolved object. Use `read_immutable` only when the path itself identifies immutable contents. The continuation returns the next lookup.
 3. Implement `Table::dtype` and `count` with the facts available at bind. Use `Cardinality::Exact`, `Cardinality::Estimate` or `None`. If `plan(None)` returns `Ready`, the plan is complete. Otherwise the host defers its requests until `plan(filter)` can prune them.
-4. Resolve file readers through `formats.named(name)` or `formats.of(path)`. Keep one opening cell per file. Use `Plan::with_objects` on the root to associate consecutive object numbers starting at zero with paths and revisions. A table stored entirely in one file can implement `file_extension` and `open_file` to participate in directory listings.
+4. Resolve file readers through `formats.named(name)` or `formats.of(path)`. Keep one opening cell per file. Use `Plan::with_objects` on the root to associate consecutive object numbers starting at zero with paths and revisions.
 
 ### Iceberg
 

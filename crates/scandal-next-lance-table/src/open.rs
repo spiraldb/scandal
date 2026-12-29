@@ -46,7 +46,8 @@ fn manifest(size: u64, version: u64) -> VortexResult<Cell<Manifest>> {
     };
     Ok(Cell::read(span, move |bytes| {
         Ok(Step::Ready(Table::manifest(bytes, version)?, bytes.len()))
-    }))
+    })
+    .keyed_range::<Lance>(span, 0))
 }
 
 #[derive(Debug)]
@@ -63,14 +64,6 @@ impl TableFormat for Lance {
             kind: Argument::Unsigned,
             required: false,
         }]
-    }
-
-    fn replayable(&self) -> bool {
-        true
-    }
-
-    fn positions(&self) -> bool {
-        false
     }
 
     fn open(

@@ -84,15 +84,10 @@ pub(crate) fn table_scan_bind(
         session,
         remote,
     };
-    let Source {
-        format,
-        formats,
-        plans,
-    } = &registration.source;
+    let Source { format, formats } = &registration.source;
     let mut file = next::Bound::bind(
         format,
         formats,
-        plans.as_ref(),
         result,
         input,
         client_context,

@@ -11,7 +11,6 @@ use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
-use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -26,11 +25,11 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::exec::NextExec;
+use crate::files::Selection;
 use crate::files::{Files, Location, Version};
-use crate::lookup::Selection;
+use crate::lookup::{Deferred, Resolver};
 use crate::sources::{Input, expand};
 use crate::{Formats, to_df};
-use scandal_next::format::Table;
 
 /// A pinned file collection or table snapshot.
 #[derive(Clone)]
@@ -38,7 +37,7 @@ pub struct NextTable(pub(crate) Arc<Inner>, bool, pub(super) Option<SchemaRef>);
 
 pub(crate) struct Inner {
     pub positions: tokio::sync::OnceCell<NextTable>,
-    pub snapshot: Option<(Arc<dyn Table>, Arc<RuntimeEnv>)>,
+    pub snapshot: Option<Deferred>,
     pub files: Arc<Files>,
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
@@ -80,24 +79,17 @@ impl NextTable {
             let path = path.into();
             if path.is_dir() || path.to_string_lossy().contains(['*', '?', '[']) {
                 let state = datafusion::prelude::SessionContext::new().state();
-                inputs
-                    .extend(expand(&state, [path.to_string_lossy()], &formats, None, None).await?);
+                inputs.extend(expand(&state, [path.to_string_lossy()], &formats, None).await?);
             } else {
                 inputs.push((Location::Path(path), None));
             }
         }
-        Self::open_all(
-            inputs,
-            Memory::new(usize::MAX),
-            store,
-            None,
-            vec![],
-            1,
-            formats,
-        )
-        .await
+        Self::open_all(inputs, store, None, vec![], None, formats).await
     }
-
+    pub(crate) fn store(state: &dyn Session) -> Arc<Store> {
+        let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
+        Store::with_workers(limit, state.config().target_partitions())
+    }
     /// The same for anything that the session has an object store for.
     pub async fn open_in(
         state: &dyn Session,
@@ -112,15 +104,7 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
         formats: Formats,
     ) -> Result<Self> {
-        formats.validate().map_err(to_df)?;
-        Self::bind(
-            state,
-            expand(state, locations, &formats, None, None).await?,
-            None,
-            None,
-            formats,
-        )
-        .await
+        Self::open_in_with_store(state, locations, Self::store(state), formats).await
     }
 
     /// Scope the store to one object namespace and access policy.
@@ -131,37 +115,8 @@ impl NextTable {
         formats: Formats,
     ) -> Result<Self> {
         formats.validate().map_err(to_df)?;
-        Self::bind(
-            state,
-            expand(state, locations, &formats, None, None).await?,
-            Some(store),
-            None,
-            formats,
-        )
-        .await
-    }
-
-    pub(crate) async fn bind(
-        state: &dyn Session,
-        inputs: Vec<Input>,
-        store: Option<Arc<Store>>,
-        table: Option<Selection>,
-        formats: Formats,
-    ) -> Result<Self> {
-        let pool = &state.runtime_env().memory_pool;
-        let limit = crate::host::memory_limit(pool.memory_limit());
-        let store =
-            store.unwrap_or_else(|| Store::with_workers(limit, state.config().target_partitions()));
-        Self::open_all(
-            inputs,
-            Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit),
-            store,
-            table,
-            vec![],
-            state.config().target_partitions(),
-            formats,
-        )
-        .await
+        let inputs = expand(state, locations, &formats, None).await?;
+        Self::open_all(inputs, store, None, vec![], Some(state), formats).await
     }
 
     /// As for a DataFusion listing, partition names and Arrow types come from the caller.
@@ -173,7 +128,7 @@ impl NextTable {
         formats: Formats,
     ) -> Result<Self> {
         formats.validate().map_err(to_df)?;
-        let inputs = expand(state, locations, &formats, None, None).await?;
+        let inputs = expand(state, locations, &formats, None).await?;
         let paths = inputs
             .iter()
             .map(|(place, _)| match place {
@@ -218,39 +173,34 @@ impl NextTable {
                 paths.iter().map(|s| Scalar::from(s.as_str())).collect(),
             ));
         }
-        let pool = &state.runtime_env().memory_pool;
-        let limit = crate::host::memory_limit(pool.memory_limit());
-        let store = Store::with_workers(limit, state.config().target_partitions());
-        Self::open_all(
-            inputs,
-            Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit),
-            store,
-            None,
-            columns,
-            1,
-            formats,
-        )
-        .await
+        let store = Self::store(state);
+        Self::open_all(inputs, store, None, columns, Some(state), formats).await
     }
 
-    async fn open_all(
+    pub(crate) async fn open_all(
         inputs: Vec<Input>,
-        bank: Arc<Memory>,
         store: Arc<Store>,
         table: Option<Selection>,
         columns: Vec<(String, Vec<Scalar>)>,
-        concurrency: usize,
+        state: Option<&dyn Session>,
         formats: Formats,
     ) -> Result<Self> {
         let session = default_scandal_session();
+        let bank = state.map_or_else(
+            || Memory::new(usize::MAX),
+            |s| {
+                let pool = &s.runtime_env().memory_pool;
+                Memory::shared(
+                    Arc::as_ptr(pool).cast::<()>() as usize,
+                    crate::host::memory_limit(pool.memory_limit()),
+                )
+            },
+        );
         let union =
             columns.is_empty() && inputs.len() > 1 && inputs.iter().any(|(_, meta)| meta.is_some());
         let (places, metadata): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
-        if table.is_none() {
-            for place in &places {
-                place.format(&formats).map_err(to_df)?;
-            }
-        }
+        let concurrency = state.map_or(1, |s| s.config().target_partitions());
+        Resolver::check(state, &places, &formats, table.as_ref(), &session, &store).await?;
         let files = Files::new(places, store, table, formats).map_err(to_df)?;
         for (i, meta) in metadata.into_iter().enumerate() {
             if let Some(meta) = meta
@@ -292,7 +242,7 @@ impl NextTable {
         files: Arc<Files>,
         plan: Arc<Plan>,
         session: VortexSession,
-        snapshot: Option<(Arc<dyn Table>, Arc<RuntimeEnv>)>,
+        snapshot: Option<Deferred>,
     ) -> Result<Self> {
         let schema = Arc::new(
             session
@@ -436,7 +386,7 @@ impl TableProvider for NextTable {
             <[usize]>::to_vec,
         );
         let table = match &self.0.snapshot {
-            Some((t, _)) => self.directory(state, t, &predicates).await?,
+            Some(t) => self.directory(state, t, &predicates).await?,
             _ => self.clone(),
         };
         let mut scan = NextExec::try_new(
