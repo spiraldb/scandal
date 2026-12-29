@@ -1857,3 +1857,33 @@ fn grouped_topn_dynamic_filter_does_not_misindex_physical_columns() -> VortexRes
 
     Ok(())
 }
+
+#[test]
+fn sparse_join_filters_on_logical_keys() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=2")?;
+    for (name, key) in [
+        ("strings", "md5(i::VARCHAR)"),
+        ("date", "DATE '2000-01-01' + (i * 1000)::INT"),
+        ("decimal", "(i * 10000)::DECIMAL(18,2)"),
+    ] {
+        let path = dir.path().join(format!("{name}.parquet"));
+        let path = path.display();
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE native AS SELECT i AS payload,
+             CASE WHEN i % 127 <> 0 THEN {key} END AS k FROM range(500000) t(i)"
+        ))?;
+        conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+        conn.query("CREATE OR REPLACE TABLE build AS SELECT k FROM native WHERE payload % 37 = 0")?;
+        let source = format!("scandal_parquet('{path}')");
+        let sql = "SELECT count(*), sum(payload) FROM {t} p JOIN build USING(k)";
+        assert_same(&conn, &source, sql)?;
+        let marker = "BF";
+        let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), marker)?;
+        assert!(scanned < 250000, "{name} emitted {scanned} probe rows");
+    }
+    Ok(())
+}

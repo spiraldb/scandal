@@ -294,7 +294,7 @@ extern "C" uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_n
             }
         } else if (fn.Function().GetName() == BloomFilterScalarFun::NAME) {
             auto &data = fn.BindInfo()->Cast<BloomFilterFunctionData>();
-            if (data.filter && data.filter->IsSealed() && source.IsIntegral() && !source.HasAlias() &&
+            if (data.filter && data.filter->IsSealed() && !source.HasAlias() &&
                 !data.key_type.HasAlias() && supports_key(data.key_type)) {
                 return bind(data, nullptr, data.filter);
             }
@@ -313,7 +313,7 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
     }
     try {
         for (const auto &filter : scope->filters) {
-            if (filter.id != id || GetTypeIdSize(filter.source.InternalType()) != width) {
+            if (filter.id != id || (width && GetTypeIdSize(filter.source.InternalType()) != width)) {
                 continue;
             }
             if (upper && filter.bloom) {
@@ -333,7 +333,15 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
                 input.ReferenceAndSetType(converted);
                 return true;
             };
-            Vector input(filter.source, const_cast<data_ptr_t>(keys), count);
+            // Width zero passes the exported DuckDB vector, including validity.
+            auto vector = width ? nullptr : reinterpret_cast<const Vector *>(keys);
+            if (vector && (vector->GetType() != filter.source || upper)) {
+                return false;
+            }
+            Vector input(filter.source, vector ? nullptr : const_cast<data_ptr_t>(keys), count);
+            if (vector) {
+                input.Reference(*vector);
+            }
             if (!prepare(input)) {
                 return false;
             }

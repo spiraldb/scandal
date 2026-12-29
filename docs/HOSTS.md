@@ -160,7 +160,7 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/scan.rs
 - **Current limits:**
   - `scandal_delta`, `scandal_lance` and `scandal_iceberg` take a single location. File listing options including `filename`, `hive_partitioning`, `allow_empty` and `union_by_name` apply only to file readers.
   - `scandal_take_*` runs synchronously.
-  - Direct `TableFilterClass::Bloom` table filters are unsupported (join Bloom filters pushed through complex filters are supported).
+  - DuckDB 2.0 converts legacy Bloom and prefix range filters to expression filters before execution. Only integer keys expose a range bitmap to ScanDAL. String, date and decimal keys use DuckDB’s vector lookup.
   - Top-N skips computed sort keys and dynamic-filter queries.
   - Scans declare `OrderPreservationType::NO_ORDER` so parallel workers do not serialize on insertion order.
   - SQL and separately loaded extensions cannot register Rust `FileFormat` or `TableFormat` implementations at runtime.
