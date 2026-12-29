@@ -1,0 +1,155 @@
+"""Differential coverage of the Polars IO contract. Run with unittest."""
+
+import os
+import random
+import tempfile
+import unittest
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import polars as pl
+import scandal
+from polars import col
+from polars.testing import assert_frame_equal
+
+
+class Scan(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cls.path = root / "*.parquet"
+        cls.arrow = root / "data.arrow"
+        rng = random.Random(42)
+        rows = 333
+
+        def sample(*values):
+            return [rng.choice(values) for _ in range(rows)]
+
+        frame = pl.DataFrame(
+            {
+                "id": range(rows),
+                "i": sample(None, 0, -1, 4, 7),
+                "s": sample(None, "", "α", "a_b", "a%b", "a\nb", "xyz", "ábc"),
+                "f": sample(None, -0.0, 0.0, 1.2, float("nan"), -float("nan"), float("inf")),
+                "b": sample(None, True, False),
+                "d": sample(None, date(1995, 3, 15), date(2000, 1, 1)),
+                "t": sample(None, datetime(2000, 1, 1), datetime(1995, 3, 15, 7, 8, 9)),
+                "x": sample(None, Decimal("-1.22"), Decimal("2.30"), Decimal("0.00")),
+            }
+        )
+        for i, part in enumerate(frame.iter_slices(111)):
+            part.write_parquet(root / f"{i}.parquet", row_group_size=17)
+        frame.write_ipc(cls.arrow)
+        cls.native = pl.scan_parquet(cls.path)
+        cls.ours = scandal.scan_parquet(cls.path)
+
+    def test_generated(self):
+        rng = random.Random(234)
+        atoms = [
+            col("i") < 0,
+            col("id") >= 332,
+            col("i").is_between(-1, 4, "right"),
+            col("s").is_null(),
+            col("b").is_not_null(),
+            col("b"),
+            col("f") == 0.0,
+            col("f") >= 1.2,
+            col("f") == pl.lit(float("nan")),
+            col("f") < float("inf"),
+            col("f").is_nan(),
+            col("s") != "ábc",
+            col("s").str.contains("a", literal=True),
+            col("s").str.starts_with("a"),
+            col("s").str.ends_with("b"),
+            col("s").str.contains("_", literal=True),
+            col("s").str.contains("^[αá]"),
+            col("s").is_in(["a_b", "α", None]),
+            col("i").fill_null(0) > -1,
+            col("d") >= date(1995, 4, 1),
+            col("t") <= datetime(1999, 1, 1),
+            col("x") < Decimal("2.30"),
+            col("x") != Decimal("-1.225"),
+        ]
+
+        def generate(depth):
+            if not depth or rng.randrange(3) == 0:
+                return rng.choice(atoms)
+            left = generate(depth - 1)
+            right = generate(depth - 1)
+            return rng.choice([left & right, left | right, ~left])
+
+        for i in range(int(os.environ.get("SCANDAL_CASE_COUNT", "100"))):
+            expr = atoms[i] if i < len(atoms) else generate(3)
+            engine = ["in-memory", "streaming"][i % 2]
+            with self.subTest(case=i, expr=str(expr), engine=engine):
+
+                def run(source, expr=expr, engine=engine):
+                    return source.filter(expr).select("s", "id", "f").collect(engine=engine)
+
+                assert_frame_equal(run(self.ours), run(self.native), check_exact=True)
+
+    def test_order_projection_and_prefix(self):
+        for engine in ("streaming", "in-memory"):
+            for plan in (
+                lambda q: q,
+                lambda q: q.slice(31, 190).select("i", "id"),
+                lambda q: q.head(134).filter(col("i") < 2),
+                lambda q: q.filter(col("i") < 2).head(44),
+                lambda q: q.filter(col("i").is_null()).select(pl.len()),
+                lambda q: q.select(pl.len()),
+                lambda q: q.filter(col("id") < 0),
+                lambda q: q.filter(col("i") > col("i").mean()),
+                lambda q: q.select("id").head(0),
+            ):
+                expected = plan(self.native).collect(engine=engine)
+                for source in (self.ours, scandal.scan_arrow(self.arrow)):
+                    assert_frame_equal(
+                        plan(source).collect(engine=engine), expected, check_exact=True
+                    )
+
+    def test_cancel_and_reuse(self):
+        table = scandal._native.bind(
+            "parquet",
+            sorted(map(str, self.path.parent.glob("*.parquet"))),
+            {},
+            pl.thread_pool_size(),
+        )
+        expr = (col("i") > pl.lit(0, dtype=pl.Int64)).meta.serialize(format="json")
+        stream = table.scan(["id"], expr, None, 2)
+        self.assertTrue(stream.pushed)
+        batch = next(stream)
+        del stream
+        expected = self.native.filter(col("i") > 0).select("id").collect()
+        actual = pl.concat([pl.DataFrame(b) for b in table.scan(["id"], expr, None, 2)])
+        assert_frame_equal(expected, actual)
+        first = pl.DataFrame(batch)
+        assert_frame_equal(expected.head(first.height), first)
+
+    def test_lance_deletions(self):
+        path = Path(__file__).resolve().parents[3] / "crates/scandal-next-lance-table/tests/data"
+        latest = scandal.scan_lance(path).select("derived", "key_id")
+        self.assertEqual(latest.collect().rows(), [(3, 1), (9, 3)])
+        old = scandal.scan_lance(path, version=4).filter(col("key_id") % 2 == 0)
+        self.assertEqual(old.select("derived").collect().to_series().to_list(), [6, 12])
+
+    def test_iceberg_manifest_pruning(self):
+        path = (
+            Path(__file__).resolve().parents[3] / "crates/scandal-next-iceberg/tests/data/address"
+        )
+        source = scandal.scan_iceberg(path)
+        self.assertEqual(source.filter(col("part") == 8).collect().height, 0)
+
+    def test_join_different_files(self):
+        paths = sorted(self.path.parent.glob("*.parquet"))
+
+        def query(read):
+            return read(paths[0]).join(read(paths[1]), on="id", how="anti").sort("id")
+
+        assert_frame_equal(query(scandal.scan_parquet).collect(), query(pl.scan_parquet).collect())
+
+
+if __name__ == "__main__":
+    unittest.main()
