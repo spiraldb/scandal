@@ -6,7 +6,9 @@ use datafusion::arrow::compute::take_record_batch;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::{Expr, JoinType, Operator};
+use datafusion::physical_expr::equivalence::join_equivalence_properties;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::coop::make_cooperative;
 use datafusion::physical_plan::{ExecutionPlanProperties, joins::HashJoinExec};
 use futures::{TryStreamExt, stream};
 
@@ -48,6 +50,38 @@ struct PositionGather {
     key: usize,
     left: bool,
     properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+impl PositionGather {
+    fn properties_for(input: &Plan, schema: SchemaRef, left: bool) -> Result<Arc<PlanProperties>> {
+        let probe = input.equivalence_properties().clone();
+        let width = schema.fields().len() - input.schema().fields().len();
+        let start = if left {
+            0
+        } else {
+            input.schema().fields().len()
+        };
+        let payload = EquivalenceProperties::new(Arc::new(
+            schema.project(&(start..start + width).collect::<Vec<_>>())?,
+        ));
+        let (l, r) = if left {
+            (payload, probe)
+        } else {
+            (probe, payload)
+        };
+        let eq =
+            join_equivalence_properties(l, r, &JoinType::Inner, schema, &[!left, left], None, &[])?;
+        Ok(Arc::new(
+            PlanProperties::new(
+                eq,
+                Partitioning::UnknownPartitioning(input.output_partitioning().partition_count()),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )
+            .with_scheduling_type(SchedulingType::Cooperative),
+        ))
+    }
 }
 
 impl DisplayAs for PositionGather {
@@ -82,11 +116,8 @@ impl ExecutionPlan for PositionGather {
         };
         let mut next = (*self).clone();
         next.input = Arc::clone(input);
-        let partitions = input.output_partitioning().partition_count();
-        next.properties = Arc::new(
-            PlanProperties::clone(&self.properties)
-                .with_partitioning(Partitioning::UnknownPartitioning(partitions)),
-        );
+        next.properties = Self::properties_for(input, self.schema(), self.left)?;
+        next.metrics = ExecutionPlanMetricsSet::new();
         Ok(Arc::new(next))
     }
     fn with_new_children(self: Arc<Self>, children: Vec<Plan>) -> Result<Plan> {
@@ -96,6 +127,12 @@ impl ExecutionPlan for PositionGather {
                 datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute,
             ),
         )
+    }
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
     fn execute(
         &self,
@@ -116,6 +153,8 @@ impl ExecutionPlan for PositionGather {
         let table = self.table.clone();
         let fields = self.fields.clone();
         let schema = self.schema();
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let metrics = self.metrics.clone();
         let stream = try_unfold(
             (input, None, table, fields, task, schema),
             move |(mut input, take, table, fields, task, schema): (
@@ -125,55 +164,63 @@ impl ExecutionPlan for PositionGather {
                 Vec<usize>,
                 Arc<TaskContext>,
                 SchemaRef,
-            )| async move {
-                let mut take = match take {
-                    Some(t) => t,
-                    None => table.take(fields.clone(), &task).await?,
-                };
-                let Some(batch) = input.try_next().await? else {
-                    take.end();
-                    take.next_batch().await?;
-                    return Ok(None);
-                };
-                let ids = batch
-                    .column(key)
-                    .as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .ok_or_else(|| plan_datafusion_err!("expected UInt64 positions"))?;
-                take.announce(0, ids.iter().map(|i| i.unwrap_or(u64::MAX)).collect())?;
-                let crate::TakeBatch {
-                    batch: payload,
-                    missing,
-                    ..
-                } = take
-                    .next_batch()
-                    .await?
-                    .ok_or_else(|| plan_datafusion_err!("missing delivery"))?;
-                let count = u32::try_from(batch.num_rows())
-                    .map_err(|_| plan_datafusion_err!("position batch too large"))?;
-                let mut absent = missing.into_iter().peekable();
-                let keep = UInt32Array::from_iter_values(
-                    (0..count).filter(|i| absent.next_if_eq(i).is_none()),
-                );
-                let batch = take_record_batch(&batch, &keep)?;
-                let mut columns = payload.columns().to_vec();
-                columns.insert(slot, Arc::clone(batch.column(key)));
-                if left {
-                    columns.extend_from_slice(batch.columns());
-                } else {
-                    columns.splice(0..0, batch.columns().iter().cloned());
+            )| {
+                let metrics = metrics.clone();
+                async move {
+                    let mut take = match take {
+                        Some(t) => t,
+                        None => {
+                            let mut take = table.take(fields.clone(), &task).await?;
+                            take.report_to(metrics, partition);
+                            take
+                        }
+                    };
+                    let Some(batch) = input.try_next().await? else {
+                        take.end();
+                        take.next_batch().await?;
+                        return Ok(None);
+                    };
+                    let ids = batch
+                        .column(key)
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .ok_or_else(|| plan_datafusion_err!("expected UInt64 positions"))?;
+                    take.announce(0, ids.iter().map(|i| i.unwrap_or(u64::MAX)).collect())?;
+                    let crate::TakeBatch {
+                        batch: payload,
+                        missing,
+                        ..
+                    } = take
+                        .next_batch()
+                        .await?
+                        .ok_or_else(|| plan_datafusion_err!("missing delivery"))?;
+                    let count = u32::try_from(batch.num_rows())
+                        .map_err(|_| plan_datafusion_err!("position batch too large"))?;
+                    let mut absent = missing.into_iter().peekable();
+                    let keep = UInt32Array::from_iter_values(
+                        (0..count).filter(|i| absent.next_if_eq(i).is_none()),
+                    );
+                    let batch = take_record_batch(&batch, &keep)?;
+                    let mut columns = payload.columns().to_vec();
+                    columns.insert(slot, Arc::clone(batch.column(key)));
+                    if left {
+                        columns.extend_from_slice(batch.columns());
+                    } else {
+                        columns.splice(0..0, batch.columns().iter().cloned());
+                    }
+                    let out = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+                    Ok(Some((
+                        out,
+                        (input, Some(take), table, fields, task, schema),
+                    )))
                 }
-                let out = RecordBatch::try_new(Arc::clone(&schema), columns)?;
-                Ok(Some((
-                    out,
-                    (input, Some(take), table, fields, task, schema),
-                )))
             },
-        );
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        )
+        .inspect_ok(move |batch| baseline.record_output(batch.num_rows()));
+        Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             stream,
-        )))
+        ))))
     }
 }
 
@@ -216,14 +263,6 @@ impl PhysicalOptimizerRule for PositionJoin {
                             && input.schema().field(col.index()).data_type() == &DataType::UInt64
                             && matches!(input.boundedness(), Boundedness::Bounded)
                         {
-                            let properties = PlanProperties::new(
-                                EquivalenceProperties::new(node.schema()),
-                                Partitioning::UnknownPartitioning(
-                                    input.output_partitioning().partition_count(),
-                                ),
-                                EmissionType::Incremental,
-                                Boundedness::Bounded,
-                            );
                             return Ok(Transformed::yes(Arc::new(PositionGather {
                                 table: file.table.clone(),
                                 fields: file.projection.clone(),
@@ -231,7 +270,12 @@ impl PhysicalOptimizerRule for PositionJoin {
                                 input: Arc::clone(input),
                                 key: col.index(),
                                 left,
-                                properties: Arc::new(properties),
+                                properties: PositionGather::properties_for(
+                                    input,
+                                    node.schema(),
+                                    left,
+                                )?,
+                                metrics: ExecutionPlanMetricsSet::new(),
                             })));
                         }
                     }
