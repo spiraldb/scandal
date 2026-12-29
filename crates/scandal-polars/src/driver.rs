@@ -14,6 +14,9 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use crate::now;
 use scandal::scan::{Read, ReadSource, ReaderQueue};
 
+/// Steps before a seat lets queued network reads use its thread.
+const STEPS: usize = 8;
+
 pub(crate) enum Job {
     Scan(Query),
     Take(Vec<usize>, Vec<u64>),
@@ -134,7 +137,13 @@ impl Seat<'_> {
         reads: &mut Reads,
         wake: &Notify,
     ) -> VortexResult<Option<(u64, ArrayRef)>> {
+        let mut left = STEPS;
         loop {
+            if left == 0 {
+                tokio::task::yield_now().await;
+                left = STEPS;
+            }
+            left -= 1;
             let progress = wake.notified();
             let idle = match self {
                 Self::Scan(worker) => match worker.step(now)? {

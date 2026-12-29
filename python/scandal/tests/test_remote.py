@@ -4,6 +4,9 @@ from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import os
+import subprocess
+import sys
 import unittest
 
 import polars as pl
@@ -36,6 +39,20 @@ class Remote(unittest.TestCase):
         self.frame.write_ipc(self.bucket / "data.arrow")
         assert_frame_equal(scandal.scan_arrow(self.url + "/bench/data.arrow").collect(), self.frame)
         self.assertTrue(self.requests)
+
+    def test_waiting_scans_leave_threads_for_reads(self):
+        path = self.bucket / "large" / "0.parquet"
+        path.parent.mkdir()
+        rows = pl.int_range(400_000, eager=True)
+        pl.DataFrame({c: rows.hash(i) for i, c in enumerate("abcd")}).write_parquet(path, row_group_size=50_000)
+        # In a child process, because threads that never yield cannot be interrupted.
+        code = f"""if True:
+            import polars as pl, scandal
+            scan = lambda c: scandal.scan_parquet("{self.url}/bench/large/0.parquet").filter(pl.col(c) > 9)
+            frames = pl.collect_all([scan(c) for c in "abcdabcd"], engine="streaming")
+            assert all(f.height == 400_000 for f in frames), frames"""
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=30,
+                       env=dict(os.environ, POLARS_MAX_THREADS="2"))
 
     def test_listing_and_credentials(self):
         secret = "private-test-value"

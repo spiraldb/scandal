@@ -235,7 +235,6 @@ impl Table {
             config.batch_rows = rows;
         }
         config.notify = Arc::new(move || signal.notify_waiters());
-        config.reader = Arc::clone(&config.notify);
         let scan = Arc::new(job.open(plan, config)?);
         let remote = queue.is_some();
         let export = Field::new_struct("", schema.fields, false);
