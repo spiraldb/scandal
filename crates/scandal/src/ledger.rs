@@ -141,7 +141,7 @@ impl History {
         self.record(hit, ns, units, self.opportunities);
         // A residual can pay for gathering values and scattering hits.
         // Only full strips measure the unmasked throughput.
-        if rows == full && units > 0 {
+        if rows == full && units > 0 && ns > 0 {
             let rate = ns as f64 / units as f64;
             self.rate = Some(self.rate.unwrap_or(rate).min(rate));
         }
