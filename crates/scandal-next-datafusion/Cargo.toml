@@ -45,6 +45,9 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+apache-avro = "0.22"
+roaring.workspace = true
+serde_json = "1"
 bytes.workspace = true
 vortex-file.workspace = true
 vortex-layout.workspace = true
