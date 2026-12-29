@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use memchr::memmem::Finder;
 use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::data_type::{
     BoolType, ByteArray, ByteArrayType, DataType, DoubleType, FixedLenByteArray,
@@ -25,7 +26,7 @@ use vortex_array::dtype::{
 };
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{Alignment, BitBuffer, Buffer, BufferMut, ByteBuffer};
+use vortex_buffer::{Alignment, BitBuffer, BitBufferMut, Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
@@ -650,6 +651,37 @@ impl PlainDecoder {
             out.push(u64::from(cursor.advance(true)?.1));
         }
         cursor.validate_run(cursor.offset)
+    }
+
+    /// Search across the payload in one stream. A candidate must lie
+    /// entirely inside one value, clear of every length prefix. Resume
+    /// at the next value even if a rejected hit overlaps its first bytes.
+    pub(super) fn contains(
+        buffer: &[u8],
+        start: usize,
+        count: usize,
+        needle: &[u8],
+        negated: bool,
+    ) -> VortexResult<BitBuffer> {
+        let mut cursor = PlainByteArrays::new(buffer, true);
+        for _ in 0..start {
+            cursor.advance(false)?;
+        }
+        cursor.run_start = cursor.offset;
+        let finder = Finder::new(needle);
+        let mut next = 0;
+        let mut result = BitBufferMut::with_capacity(count);
+        for _ in 0..count {
+            let (at, _) = cursor.advance(true)?;
+            if next < at {
+                next = finder
+                    .find(&buffer[at..])
+                    .map_or(usize::MAX, |pos| at + pos);
+            }
+            result.append(negated ^ (next.saturating_add(needle.len()) <= cursor.offset));
+        }
+        cursor.validate_run(cursor.offset)?;
+        Ok(result.freeze())
     }
 
     /// Validates UTF-8 across `present_count` `PLAIN`-encoded `BYTE_ARRAY` items in `buffer`.

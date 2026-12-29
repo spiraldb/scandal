@@ -14,6 +14,7 @@ use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::vortex_ensure;
 use vortex_functions::is_null::IsNull;
+use vortex_functions::like::Like;
 
 /// Tables on the rows they describe, by column.
 pub(super) type Found = Vec<(Range<u64>, Vec<(usize, Kind, Arc<dyn AnyCell>)>)>;
@@ -744,11 +745,16 @@ impl Program {
                 DType::Utf8(_) | DType::Binary(_) | DType::Primitive(..) | DType::Bool(_)
             )
             && self.only_validity(index, false);
-        wanted.lengths = matches!(
+        wanted.byte_kernel = matches!(
             self.query.columns[index].dtype,
             DType::Utf8(_) | DType::Binary(_)
-        ) && matches!(&self.query.projection, Some((_, Output::Project(expr)))
-                if self.query.columns[index].reads_byte_length(expr));
+        ) && (matches!(&self.query.projection, Some((_, Output::Project(expr)))
+                if self.query.columns[index].reads_byte_length(expr))
+            || self
+                .query
+                .conditions
+                .iter()
+                .any(|test| test.input.columns.contains(&index) && test.expr().is::<Like>()));
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
         // Select after the other tests have narrowed the page. The recipe

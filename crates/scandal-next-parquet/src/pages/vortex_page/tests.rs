@@ -12,11 +12,14 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use scandal_next::plan::RowSet;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::filter::FilterArray;
 use vortex_array::arrays::slice::SliceArray;
-use vortex_array::arrays::{DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray};
+use vortex_array::arrays::{
+    BoolArray, ConstantArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
+};
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::stats::{Precision, Stat, StatsProviderExt};
 use vortex_array::validity::Validity;
@@ -24,6 +27,7 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionEx
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_functions::byte_length::ByteLengthKernel;
+use vortex_functions::like::{LikeKernel, LikeOptions};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -182,6 +186,49 @@ fn bit_packed_codes(bit_width: u8, codes: &[u32]) -> Bytes {
         out.push(u8::try_from(acc & 0xFF).unwrap_or(0));
     }
     Bytes::from(out)
+}
+
+#[test]
+fn plain_like_keeps_matches_inside_values() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(test_session());
+    let rows = ["skip", "", "ab", "c", "abcabc", "é\0\0", "\0\0\0", "xyz"];
+    let payload = plain_byte_array_bytes(&rows.map(str::as_bytes));
+    let mut data = ParquetPageData::new(
+        payload,
+        Encoding::PLAIN,
+        PhysicalType::BYTE_ARRAY,
+        0,
+        rows.len(),
+        None,
+    );
+    data.slice_offset = 1;
+    let selected = &rows[1..rows.len() - 1];
+    let array = ParquetPage::try_new(data, DType::Utf8(Nullability::Nullable), selected.len())?;
+    for needle in ["abc", "é", "\0\0\0", "b\x01", "xyz", "c"] {
+        let pattern =
+            ConstantArray::new(format!("%{needle}%").as_str().into(), selected.len()).into_array();
+        for negated in [false, true] {
+            let result = ParquetPage::like(
+                array.as_opt::<ParquetPage>().unwrap(),
+                &pattern,
+                LikeOptions {
+                    negated,
+                    case_insensitive: false,
+                },
+                &mut ctx,
+            )?
+            .unwrap();
+            let actual = result
+                .execute::<BoolArray>(&mut ctx)?
+                .to_mask_fill_null_false(&mut ctx)?;
+            let expected: Mask = selected
+                .iter()
+                .map(|s| s.contains(needle) ^ negated)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+    Ok(())
 }
 
 #[test]

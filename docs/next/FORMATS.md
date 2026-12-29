@@ -152,7 +152,7 @@ impl<T: Le> Codec for Fixed<T> {
 Two additional `Codec` hooks exist for more complex formats:
 
 - `Codec::block_end(&self, part: u32, row: u64) -> Option<u64>` reports the exclusive end of an independently skippable block inside a leaf (used by Lance mini-blocks in [`crates/scandal-next-lance/src/mini_block.rs`](../../crates/scandal-next-lance/src/mini_block.rs) so `Gather` decodes only touched blocks).
-- `Run::reads_byte_length(&self) -> bool` lets a string/binary codec see when the projection only asks for byte lengths.
+- `Run::reads_page_bytes(&self) -> bool` lets a string or binary codec retain page bytes for byte lengths and pattern tests.
 
 ### 5. Attach evidence
 

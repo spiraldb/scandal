@@ -527,7 +527,7 @@ pub trait ErasedCodec: Any + Send + Sync {
     fn decode_projected(
         &self,
         run: &[Piece],
-        lengths: bool,
+        byte_kernel: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef>;
 }
@@ -589,9 +589,9 @@ pub type Opening<C> = Step<<C as Codec>::Opened, <<C as Codec>::Inputs as Reques
 pub struct Run<'a, T>(&'a [Piece], PhantomData<T>, bool);
 
 impl<'a, T: 'static> Run<'a, T> {
-    /// The projection asks for byte lengths. An encoding may retain its
+    /// A byte length or pattern test can use page bytes. A codec may retain its
     /// original bytes to answer that expression, but must still support all reads.
-    pub fn reads_byte_length(&self) -> bool {
+    pub fn reads_page_bytes(&self) -> bool {
         self.2
     }
 
@@ -630,10 +630,10 @@ impl<C: Codec> ErasedCodec for C {
     fn decode_projected(
         &self,
         run: &[Piece],
-        lengths: bool,
+        byte_kernel: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let array = self.decode(Run(run, PhantomData, lengths), ctx)?;
+        let array = self.decode(Run(run, PhantomData, byte_kernel), ctx)?;
         let expected = self.dtype();
         vortex_ensure!(
             array.dtype() == &expected,
@@ -682,10 +682,10 @@ impl ErasedCodec for Whole {
     fn decode_projected(
         &self,
         run: &[Piece],
-        lengths: bool,
+        byte_kernel: bool,
         _: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let run = Run(run, PhantomData::<ArrayRef>, lengths);
+        let run = Run(run, PhantomData::<ArrayRef>, byte_kernel);
         let mut pieces = run.iter();
         let select = |piece: Piece<&ArrayRef>| {
             let array = piece

@@ -387,9 +387,9 @@ impl Codec for Pages {
     }
 
     fn decode(&self, run: Run<'_, Page>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        // Keep the physical page boundaries for the length kernel. A
+        // Keep the physical page boundaries for byte kernels. A
         // promoted column still needs the ordinary conversion below.
-        if run.reads_byte_length()
+        if run.reads_page_bytes()
             && !self.codes
             && self.dtype == self.chunk.dtype
             && matches!(self.chunk.layout, Some(PageLayout::ByteArray { .. }))

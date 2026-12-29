@@ -22,11 +22,11 @@ use std::sync::{Arc, Once};
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::decimal::check_precision;
 use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, DecimalDType, DecimalType, PType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -43,6 +43,7 @@ use vortex_array::{
 use vortex_buffer::{Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_functions::byte_length::{ByteLength, ByteLengthExecuteAdaptor, ByteLengthKernel};
+use vortex_functions::like::{Like, LikeExecuteAdaptor, LikeKernel, LikeOptions};
 use vortex_mask::Mask;
 use vortex_session::{SessionExt, SessionVar, VortexSession};
 
@@ -583,6 +584,11 @@ pub fn initialize_session(session: &VortexSession) {
             ParquetPage,
             ByteLengthExecuteAdaptor(ParquetPage),
         );
+        kernels.register_execute_parent_kernel(
+            Like.id(),
+            ParquetPage,
+            LikeExecuteAdaptor(ParquetPage),
+        );
         kernels.register_reduce_parent_rule(Slice, ParquetPage, &SliceReduceAdaptor(ParquetPage));
     });
 }
@@ -733,6 +739,49 @@ impl ByteLengthKernel for ParquetPage {
             PrimitiveArray::new(
                 lengths.freeze(),
                 Validity::from(array.dtype().nullability()),
+            )
+            .into_array(),
+        ))
+    }
+}
+
+impl LikeKernel for ParquetPage {
+    fn like(
+        array: ArrayView<'_, Self>,
+        pattern: &ArrayRef,
+        options: LikeOptions,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let data = array.data();
+        if options.case_insensitive || data.encoding != Encoding::PLAIN || !array.dtype().is_utf8()
+        {
+            return Ok(None);
+        }
+        let Some(pattern_value) = pattern.as_constant() else {
+            return Ok(None);
+        };
+        let Some(text) = pattern_value.as_utf8().value() else {
+            return Ok(None);
+        };
+        let Some(literal) = text
+            .strip_prefix('%')
+            .and_then(|s| s.strip_suffix('%'))
+            .filter(|s| !s.is_empty() && !s.contains(['%', '_', '\\']))
+        else {
+            return Ok(None);
+        };
+        let bits = PlainDecoder::contains(
+            &data.payload,
+            data.slice_offset,
+            array.len(),
+            literal.as_bytes(),
+            options.negated,
+        )?;
+        let nullable = array.dtype().is_nullable() || pattern.dtype().is_nullable();
+        Ok(Some(
+            BoolArray::new(
+                bits,
+                Validity::from(vortex_array::dtype::Nullability::from(nullable)),
             )
             .into_array(),
         ))
