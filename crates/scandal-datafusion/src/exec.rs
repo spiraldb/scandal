@@ -7,6 +7,7 @@ pub(crate) mod position;
 pub(crate) mod probe;
 mod project;
 mod reduce;
+mod statistics;
 mod stream;
 pub(crate) mod topk;
 mod unnest;
@@ -28,7 +29,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_expr::{Partitioning, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, ReplaceChildrenOptions, SchedulingType, apply_expression_roots,
 };
@@ -41,7 +42,9 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SortOrderPushdownResult,
+};
 use futures::stream::try_unfold;
 use scandal::condition::Advice;
 use scandal::kernel::RowSet;
@@ -107,23 +110,27 @@ impl ScandalExec {
         partitions: usize,
     ) -> Result<Self> {
         // Keep the virtual position out of physical columns and their ordinals.
-        let mut position_slot = None;
-        let mut output = None;
-        if let Some(fields) = table.2.take()
-            && let Some(slot) = projection
-                .iter()
-                .position(|&i| i == table.0.schema.fields().len())
-        {
-            output = Some(Arc::new(fields.project(&projection)?));
-            position_slot = Some(slot);
+        let output = table
+            .2
+            .take()
+            .unwrap_or_else(|| Arc::clone(&table.0.schema));
+        let output = Arc::new(output.project(&projection)?);
+        let position_slot = projection
+            .iter()
+            .position(|&i| i == table.0.schema.fields().len());
+        let eq = table.properties(
+            Arc::clone(&output),
+            |slot| projection.get(slot).copied(),
+            &filters,
+        )?;
+        let schema = if let Some(slot) = position_slot {
             projection.remove(slot);
-        }
-        let schema = Arc::new(table.0.schema.project(&projection)?);
+            Arc::new(table.0.schema.project(&projection)?)
+        } else {
+            output
+        };
         let properties = PlanProperties::new(
-            match output {
-                Some(output) => EquivalenceProperties::new(output),
-                None => table.properties(Arc::clone(&schema), &projection, &filters)?,
-            },
+            eq,
             Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -390,9 +397,14 @@ impl UnnestSource for ScandalExec {
             return Ok(None);
         };
         let mut next = self.fresh();
+        next.schema = Arc::clone(properties.eq_properties.schema());
+        let eq = self.table.properties(
+            Arc::clone(&next.schema),
+            |i| output.parent_table_column(i),
+            &parents,
+        )?;
         next.emit = ScanEmit::Unnest(Box::new(output));
-        next.properties = Arc::new(properties);
-        next.schema = Arc::clone(next.properties.eq_properties.schema());
+        next.properties = Arc::new(properties.with_eq_properties(eq));
         next.filters = parents;
         next.dynamic = dynamic;
         next.projection = (0..self.table.0.schema.fields().len()).collect();
@@ -608,48 +620,26 @@ impl ExecutionPlan for ScandalExec {
         _: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
-        let unknown = || Statistics::new_unknown(&self.schema());
-        if let ScanEmit::Aggregate(agg) = &self.emit
-            && !agg.streams_partials()
+        self.statistics_for_output(args)
+    }
+
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        // The hook can remove a global sort. Per-partition ordering alone
+        // still needs a merge, which DataFusion plans from the properties.
+        if self.partitions() == 1
+            && self
+                .properties
+                .eq_properties
+                .ordering_satisfy(order.iter().cloned())?
         {
-            // Each partition merges its states and emits one row even on empty input.
-            let rows = args.partition().map_or(self.partitions(), |_| 1);
-            let mut stats = unknown();
-            stats.num_rows = Precision::Exact(rows);
-            stats.calculate_total_byte_size(&self.schema);
-            return Ok(Arc::new(stats));
-        }
-        // A shared scan assigns batches to partitions only at execution.
-        if (args.partition().is_some() && self.partitions() != 1)
-            || self.positioned()
-            || self.top_n.is_some()
-        {
-            return Ok(Arc::new(unknown()));
-        }
-        let input = |schema: &SchemaRef| {
-            let mut stats = self.table.scan_statistics(
-                &self.projection,
-                schema,
-                &self.filters,
-                !self.dynamic.is_empty(),
-                self.limit.map(|n| n.saturating_add(self.skip)),
-            );
-            if self.skip > 0 {
-                stats.num_rows = stats.num_rows.map(|n| n.saturating_sub(self.skip));
-                for column in &mut stats.column_statistics {
-                    *column = column.clone().to_inexact();
-                }
-                stats.calculate_total_byte_size(schema);
-            }
-            Arc::new(stats)
-        };
-        match &self.emit {
-            ScanEmit::Columns => Ok(input(&self.schema)),
-            ScanEmit::Project(project) => {
-                let projection = project.df_projection();
-                projection.statistics_from_inputs(&[input(&projection.input().schema())], args)
-            }
-            _ => Ok(Arc::new(unknown())),
+            Ok(SortOrderPushdownResult::Exact {
+                inner: Arc::new(self.fresh()),
+            })
+        } else {
+            Ok(SortOrderPushdownResult::Unsupported)
         }
     }
 

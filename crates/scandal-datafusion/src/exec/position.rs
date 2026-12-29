@@ -6,9 +6,11 @@ use datafusion::arrow::compute::take_record_batch;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::{Expr, JoinType, Operator};
+use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::equivalence::join_equivalence_properties;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coop::make_cooperative;
+use datafusion::physical_plan::statistics::ChildStats;
 use datafusion::physical_plan::{ExecutionPlanProperties, joins::HashJoinExec};
 use futures::{TryStreamExt, stream};
 
@@ -131,6 +133,42 @@ impl ExecutionPlan for PositionGather {
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]
     }
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+    fn statistics_from_inputs(
+        &self,
+        inputs: &[Arc<Statistics>],
+        _: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let schema = self.schema();
+        let mut stats = Statistics::new_unknown(&schema);
+        let Some(input) = inputs.first() else {
+            return Ok(Arc::new(stats));
+        };
+        // At most one match per probe, even if addresses repeat.
+        stats.num_rows = match input.num_rows {
+            Precision::Exact(0) => Precision::Exact(0),
+            n => n.to_inexact(),
+        };
+        let width = self.fields.len() + 1;
+        let (probe, address) = if self.left {
+            (width, self.slot)
+        } else {
+            (0, self.input.schema().fields().len() + self.slot)
+        };
+        for (target, source) in stats.column_statistics[probe..]
+            .iter_mut()
+            .zip(&input.column_statistics)
+        {
+            *target = source.clone().to_inexact();
+        }
+        stats.column_statistics[probe + self.key].null_count = Precision::Exact(0);
+        stats.column_statistics[address] = stats.column_statistics[probe + self.key].clone();
+        stats.calculate_total_byte_size(&schema);
+        Ok(Arc::new(stats))
+    }
+
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
     }

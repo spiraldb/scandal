@@ -83,18 +83,24 @@ impl ScandalExec {
                     .collect::<Vec<_>>();
                 substitute_proj_expr(filter, &inputs)?
             }
-            ScanEmit::GroupBy(group) => rebind_columns(filter, &table.schema, |i| {
-                let dtype = table.plan.dtype();
-                let key = group.key_exprs().get(i)?.clone().bind(dtype).ok()?;
-                Some(aggregate::top_field_ordinal(&key, dtype)?.0)
-            })
-            .ok()?,
-            ScanEmit::Unnest(u) => {
-                rebind_columns(filter, &table.schema, |i| u.parent_table_column(i)).ok()?
+            ScanEmit::GroupBy(_) | ScanEmit::Unnest(_) => {
+                rebind_columns(filter, &table.schema, |i| self.parent_column(i)).ok()?
             }
             ScanEmit::Aggregate(_) => return None,
         };
         remap_physical_expr_to_table(&expr, &self.projection, &table.schema)?;
         Some(expr)
+    }
+
+    pub(super) fn parent_column(&self, i: usize) -> Option<usize> {
+        match &self.emit {
+            ScanEmit::GroupBy(group) => {
+                let dtype = self.table.0.plan.dtype();
+                let key = group.key_exprs().get(i)?.clone().bind(dtype).ok()?;
+                Some(aggregate::top_field_ordinal(&key, dtype)?.0)
+            }
+            ScanEmit::Unnest(u) => u.parent_table_column(i),
+            _ => None,
+        }
     }
 }
