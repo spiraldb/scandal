@@ -11,6 +11,8 @@
     )
 )]
 //! A local host that opens objects only on an issued read.
+#[path = "table/nested.rs"]
+mod nested;
 use hashbrown::HashMap;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;

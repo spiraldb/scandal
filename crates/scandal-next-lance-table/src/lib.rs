@@ -1,6 +1,7 @@
 //! A pinned Lance manifest as a lazy concatenation of fragments.
 //!
 //! The root names every immutable object. Fragments share the opening recipe for each file.
+mod binding;
 mod deletes;
 mod open;
 pub use open::Lance;
@@ -11,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_schema::{Schema, ffi::FFI_ArrowSchema};
 use bytes::Buf;
+use lance_core::datatypes::Field;
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{Fragment, MAGIC, Manifest, pb};
 use lance_table::io::deletion::relative_deletion_file_path;
@@ -19,13 +21,11 @@ use scandal_next::fields::Path;
 use scandal_next::format::{Cardinality, FileFormat, Formats};
 use scandal_next::kernel::RowSet;
 use scandal_next::location::TableLocation;
-use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Count, Directory, Object, Plan, Span, Step};
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
-use vortex_expr::{Expression, col};
+use vortex_expr::{Expression, get_item, root};
 use vortex_session::VortexSession;
 
 struct Data {
@@ -51,7 +51,7 @@ struct Files {
 /// A version's field IDs address both the query and the fragment mappings.
 pub struct Table {
     pub plan: Arc<Plan>,
-    ids: Arc<[i32]>,
+    ids: Arc<[Field]>,
     count: Option<Cardinality>,
 }
 
@@ -110,10 +110,6 @@ impl Table {
             fragments.iter().all(|f| seen.insert(f.id)),
             "duplicate Lance fragment"
         );
-        vortex_ensure!(
-            manifest.schema.fields.iter().all(|f| f.children.is_empty()),
-            "expected flat Lance schema"
-        );
         manifest
             .schema
             .validate()
@@ -129,7 +125,7 @@ impl Table {
         let dtype = session
             .arrow()
             .from_arrow_schema(&Schema::try_from(&ffi)?)?;
-        let ids: Arc<[_]> = manifest.schema.fields.iter().map(|f| f.id).collect();
+        let ids: Arc<[_]> = manifest.schema.fields.clone().into();
         // Legacy fragments without physical counts need reserved address slots.
         // Every known fragment still contributes its own manifest facts.
         let compact = fragments.iter().all(|f| f.physical_rows.unwrap_or(0) > 0);
@@ -214,29 +210,24 @@ impl Table {
         })
     }
 
-    fn ordinal(&self, id: i32) -> VortexResult<usize> {
-        self.ids
-            .iter()
-            .position(|&field| field == id)
-            .ok_or_else(|| vortex_err!("unknown Lance field {id}"))
+    fn path(&self, id: i32) -> VortexResult<Path> {
+        binding::path(&self.ids, id)
     }
 
     pub fn projection(&self, ids: &[i32]) -> VortexResult<Vec<Path>> {
-        ids.iter()
-            .map(|&id| Ok(FieldOrdinal(self.ordinal(id)?).into()))
-            .collect()
+        ids.iter().map(|&id| self.path(id)).collect()
     }
 
     /// A column expression for use in a scan condition.
     pub fn column(&self, id: i32) -> VortexResult<Expression> {
-        let index = self.ordinal(id)?;
-        let name = self
-            .plan
-            .dtype()
-            .as_struct_fields_opt()
-            .and_then(|s| s.field_name(index).cloned())
-            .ok_or_else(|| vortex_err!("no name for Lance field {id}"))?;
-        Ok(col(name))
+        let mut fields = &*self.ids;
+        let mut expr = root();
+        for index in self.path(id)?.iter() {
+            let field = &fields[index.0];
+            expr = get_item(field.name.as_str(), expr);
+            fields = &field.children;
+        }
+        Ok(expr)
     }
 }
 
@@ -262,7 +253,7 @@ fn data_format(formats: &Formats, path: &str) -> VortexResult<Arc<dyn FileFormat
 
 fn unopened_fragment(
     frag: &Fragment,
-    ids: Arc<[i32]>,
+    ids: Arc<[Field]>,
     dtype: DType,
     files: Arc<Files>,
     session: VortexSession,
@@ -296,7 +287,7 @@ fn unopened_fragment(
 fn fragment(
     fragment: &Fragment,
     mut probe: Option<Arc<Plan>>,
-    ids: Arc<[i32]>,
+    ids: Arc<[Field]>,
     dtype: &DType,
     files: &Files,
     session: &VortexSession,
@@ -325,7 +316,9 @@ fn fragment(
         for (&id, &index) in data.fields.iter().zip(data.column_indices.iter()) {
             if id >= 0 && index != -1 {
                 vortex_ensure!(
-                    owners.insert(id, (footer.clone(), index)).is_none(),
+                    owners
+                        .insert(id, (held.len(), usize::try_from(index)?))
+                        .is_none(),
                     "duplicate Lance field {id}"
                 );
             }
@@ -341,30 +334,16 @@ fn fragment(
         })
         .transpose()?;
     let schema = dtype.clone();
+    let sources = held.clone();
     let fields = Children::new(move |ordinal| {
-        let id = ids
+        let field = ids
             .get(ordinal)
             .ok_or_else(|| vortex_err!("no Lance field {ordinal}"))?;
         let ty = schema
             .as_struct_fields_opt()
             .and_then(|s| s.field_by_index(ordinal))
-            .ok_or_else(|| vortex_err!("missing type for field {id}"))?;
-        let plan = if let Some((footer, index)) = owners.get(id) {
-            let index = usize::try_from(*index)?;
-            let target = ty.clone();
-            let refine = Cell::read(footer.clone(), move |columns| {
-                vortex_ensure!(
-                    columns.rows() == rows,
-                    "Lance fragment and file row counts differ"
-                );
-                Ok(Step::Ready(columns.physical_column(index, &target)?, 0))
-            });
-            Plan::unopened(rows, ty, refine)
-        } else {
-            vortex_ensure!(ty.is_nullable(), "missing required Lance field {id}");
-            ColumnPlan::constant(rows, Scalar::null(ty))
-        };
-        Ok(Arc::new(plan))
+            .ok_or_else(|| vortex_err!("missing type for field {}", field.id))?;
+        binding::field(rows, field, ty, &owners, &sources)
     });
     let plan = held
         .iter()

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::{
     ChunkedArray, ConstantArray, DictArray, ListArray, ListViewArray, PrimitiveArray, ScalarFn,
+    StructArray,
 };
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
 use vortex_array::builtins::ArrayBuiltins;
@@ -207,7 +208,24 @@ impl ColumnPlan {
                     ))
                 },
             ),
-            Shape::Struct { .. } => vortex_bail!("dictionary of structs"),
+            Shape::Struct { .. } => {
+                let names = dtype.as_struct_fields().names().clone();
+                let fields = (0..names.len())
+                    .map(|i| self.field(i)?.array_value())
+                    .collect::<VortexResult<Vec<_>>>()?;
+                Cell::read(fields, move |fields| {
+                    let fields = fields.map(|a| a.as_ref().clone()).collect::<Vec<_>>();
+                    Dictionary::finish(
+                        StructArray::try_new(
+                            names.clone(),
+                            fields,
+                            rows as usize,
+                            Validity::NonNullable,
+                        )?
+                        .into_array(),
+                    )
+                })
+            }
             Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
             Shape::List {
                 offsets,

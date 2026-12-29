@@ -372,7 +372,13 @@ A file reader that stores logical field IDs for Iceberg or Delta Lake attaches t
 
 Lance tables select each fragment file by extension and use the registered Lance reader for extensionless paths. Array deletion files require the Arrow IPC reader. The table decodes Roaring bitmaps. The manifest supplies field identities, physical column indexes, and row alignment.
 
-By default, physical column indexes match top-level field ordinals. A reader with different storage indexes attaches `Plan::with_physical_columns(Vec<Option<usize>>)`, using `None` for any field that cannot be addressed as one flat column. Native Lance field IDs belong to Lance. A fragment column must be available as one flat column over the same physical rows. Deletes in any fragment file hide those positions across sibling files in the fragment, including for count-only queries.
+Physical column indexes default to top-level field ordinals. A reader with different indexes attaches `Plan::with_physical_columns`, using `None` for a field spanning several columns. For a nested field, `Plan::with_physical_fields` accepts the target type and the file and physical column of each leaf in target order. Native Lance IDs stay in the manifest binding. A missing nullable field contributes nulls. Struct children in sibling files share fragment row coordinates. Repeated fields bind all contributing files together so their leaf pages can be aligned on the same parent rows. Deletes in any file hide those positions across the fragment, including for count-only queries.
+
+### Lance structural files
+
+Lance 2.1 and 2.2 store repetition and definition levels with each leaf. ScanDAL uses the repetition index to locate all mini-blocks touching a selected row, including continuations. A full-zip page exposes individual rows. Within the intersection of sibling pages, each path supplies validity and list offsets in the same row range. Structs and lists use `ColumnPlan::structure` and `ColumnPlan::list`. Maps use their key and value entry struct. Fixed-size lists of structs group a fixed number of child slots per parent. Lance 2.2 supports both of these layouts.
+
+For a nullable struct, `ColumnPlan::struct_flags` declares equivalent validity sources by relative descendant path. A filter or projection such as `s.a.b` can use the levels from `b` for both enclosing structs. The page containing a constant may have separate level streams without any value bytes.
 
 ### Format-specific reader notes
 

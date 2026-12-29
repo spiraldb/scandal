@@ -18,9 +18,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use crate::external;
-use crate::nested::Parts;
+use crate::nested::{Block as NestedBlock, Blocks, Parts};
 use crate::page::{Pages, check_flat, part};
 use crate::values::{Validity, array, coded, levels};
+use bytes::Buf;
 
 const ALIGN: usize = 8;
 
@@ -442,36 +443,49 @@ pub(crate) fn nested(
     pages: &Pages,
     page: &PageInfo,
     layout: &MiniBlockLayout,
-) -> VortexResult<Cell<Parts>> {
-    let (rows, items) = (page.num_rows, layout.num_items);
+) -> VortexResult<Cell<Blocks>> {
     let required = pages.required();
-    let (decoder, index, data, dictionary, codes) = setup(&required, page, layout, items)?;
-    let pages = pages.clone();
-    let layers = layout.layers.clone();
-    Ok(Cell::read((index, data), move |(index, bytes)| {
-        let block = LanceBuffer::from_bytes(bytes.clone().into_bytes(), 1);
-        let (mut rep, mut def, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
-        let ty = codes
-            .map(|p| DType::Primitive(p, false.into()))
-            .unwrap_or_else(|| required.dtype.clone());
+    let (decoder, index, data, dictionary, codes) =
+        setup(&required, page, layout, layout.num_items)?;
+    let layers: Arc<[i32]> = layout.layers.clone().into();
+    let stride = (usize::try_from(layout.repetition_index_depth)? + 1) * 8;
+    let repetition = (stride > 8)
+        .then(|| pages.buffer(page, 2 + usize::from(dictionary.is_some())))
+        .transpose()?;
+    let rows = page.num_rows;
+    Ok(Cell::read((index, repetition), move |(index, rep)| {
+        vortex_ensure!(
+            rep.is_none_or(|b| b.len() == index.0.len() * stride),
+            "bad Lance repetition index"
+        );
+        let mut blocks = Vec::new();
+        let mut finished = 0;
         for (i, &(end, to)) in index.0.iter().enumerate() {
             let (start, at) = index.start(i);
             let count = end - start;
-            let (buffers, repetition, definition) = decoder
-                .split(&block.slice_with_length(usize::try_from(at)?, usize::try_from(to - at)?))?;
-            if let Some(v) = repetition {
-                rep.extend(v)
-            }
-            if let Some(v) = definition {
-                def.extend(v)
-            }
+            let first = finished;
+            // A row crossing a block boundary belongs to both ranges.
+            let partial = if let Some(rep) = rep {
+                let mut index = &rep[i * stride..];
+                finished += index.get_u64_le();
+                index.get_u64_le() != 0
+            } else {
+                finished = end;
+                false
+            };
             let decoder = Arc::clone(&decoder);
             let required = required.clone();
-            chunks.push(Plan::array(
-                count,
-                ty.clone(),
-                Vec::<Span>::new(),
-                move |_| {
+            let dictionary = dictionary.clone();
+            let layers = Arc::clone(&layers);
+            let parts = Cell::read(part(data, at..to)?, move |bytes| {
+                let block = LanceBuffer::from_bytes(bytes.clone().into_bytes(), 1);
+                let (buffers, rep, def) = decoder.split(&block)?;
+                let decoder = Arc::clone(&decoder);
+                let required = required.clone();
+                let ty = codes
+                    .map(|p| DType::Primitive(p, false.into()))
+                    .unwrap_or_else(|| required.dtype.clone());
+                let values = Plan::array(count, ty, Vec::<Span>::new(), move |_| {
                     let buffers = buffers
                         .iter()
                         .map(|b| b.slice_with_length(0, b.len()))
@@ -482,22 +496,20 @@ pub(crate) fn nested(
                         .map_err(external)?;
                     let rows = usize::try_from(count)?;
                     required.chunk(values, rows, None, Mask::new_true(rows), codes.is_some())
-                },
-            ));
+                });
+                let parts = Parts::new(&layers, rep, def, values, dictionary.clone())?;
+                Ok(Step::Ready(parts, bytes.len()))
+            });
+            blocks.push(NestedBlock {
+                rows: first..finished + u64::from(partial),
+                parts,
+            });
         }
-        let levels = |v: Vec<u16>| (!v.is_empty()).then_some(v);
-        let parts = Parts::new(
-            &pages,
-            rows,
-            &layers,
-            levels(rep),
-            levels(def),
-            chunks,
-            dictionary.clone(),
-        )?;
-        Ok(Step::Ready(
-            parts,
-            bytes.len() + (usize::try_from(rows)? + 1) * 8 + usize::try_from(items)?,
-        ))
+        vortex_ensure!(
+            finished == rows,
+            "Lance chunk index covers {finished} of {rows} rows"
+        );
+        let weight = size_of_val(blocks.as_slice());
+        Ok(Step::Ready(Blocks::Chunks(blocks), weight))
     }))
 }

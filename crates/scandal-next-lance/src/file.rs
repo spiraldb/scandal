@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::bridge::{arrow_schema, schema_dtype};
+use crate::bridge::{arrow_field, arrow_schema};
 use arrow::datatypes::{Field, Schema as ArrowSchema};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lance_core::datatypes::Schema;
@@ -19,11 +19,13 @@ use prost::Message;
 use scandal_next::plan::{Bound, Cell, Children, Plan, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::external;
+use crate::nested::{Binding, Leaf};
 use crate::page::Pages;
+use vortex_arrow::ArrowSessionExt;
 
 const TRAILER: u64 = 40;
 
@@ -59,6 +61,29 @@ struct Parsed {
     metadata: Vec<Range<u64>>,
     /// Structural files number leaves only.
     columns: BTreeMap<i32, usize>,
+    leaves: Vec<(usize, Field)>,
+}
+
+/// Lance assigns physical indexes to leaves and packed fields. A packed
+/// field occupies one index regardless of its logical child count.
+fn leaves(
+    root: usize,
+    field: &lance_core::datatypes::Field,
+    columns: &BTreeMap<i32, usize>,
+    out: &mut Vec<(usize, Field)>,
+) -> VortexResult<()> {
+    if let Some(index) = columns.get(&field.id) {
+        vortex_ensure!(
+            *index == out.len(),
+            "invalid structural Lance column {index}"
+        );
+        out.push((root, arrow_field(&arrow58::datatypes::Field::from(field))?));
+    } else {
+        for child in &field.children {
+            leaves(root, child, columns, out)?;
+        }
+    }
+    Ok(())
 }
 
 struct Trailer {
@@ -164,12 +189,24 @@ fn parse(
         .zip(physical)
         .filter_map(|(id, col)| Some((id, usize::try_from(col).ok()?)))
         .collect();
+    let arrow = arrow_schema(&schema)?;
+    let mut physical = Vec::new();
+    if matches!(
+        trailer.version,
+        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+    ) && schema.fields.iter().any(|f| !f.children.is_empty())
+    {
+        for (i, field) in schema.fields.iter().enumerate() {
+            leaves(i, field, &columns, &mut physical)?;
+        }
+    }
     let file = Parsed {
         tail: tail.clone(),
         version: trailer.version,
         rows: descriptor.length,
-        arrow: arrow_schema(&schema)?,
-        dtype: schema_dtype(&schema)?,
+        dtype: VortexSession::empty().arrow().from_arrow_schema(&arrow)?,
+        arrow,
+        leaves: physical,
         metadata,
         columns,
         schema,
@@ -219,12 +256,13 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
             }
             columns.push(column);
         }
+        let nested = (!file.leaves.is_empty()).then(|| Arc::clone(&file));
         let fields = Children::typed(move |field, target| file.field(field, target).map(Arc::new));
-        Ok(Arc::new(
-            Plan::group(rows, dtype, fields)?
-                .with_physical_columns(columns)?
-                .holding_bytes(object, start, tail),
-        ))
+        let mut plan = Plan::group(rows, dtype, fields)?.with_physical_columns(columns)?;
+        if let Some(nested) = nested {
+            plan = plan.with_physical_fields(nested, File::nested);
+        }
+        Ok(Arc::new(plan.holding_bytes(object, start, tail)))
     })
 }
 
@@ -250,17 +288,13 @@ impl File {
         );
         let dtype = target.clone();
         if !root.children.is_empty() {
-            let columns = root
-                .children
+            let columns = self
+                .leaves
                 .iter()
-                .map(|child| {
-                    self.columns
-                        .get(&child.id)
-                        .copied()
-                        .ok_or_else(|| vortex_err!("no physical column for {}", child.name))
-                })
-                .collect::<VortexResult<Vec<_>>>()?;
-            return self.nested(field, dtype, columns);
+                .enumerate()
+                .filter_map(|(i, (top, _))| (*top == field).then_some(Some((self, i))))
+                .collect::<Vec<_>>();
+            return Self::nested(&columns, &dtype);
         }
         let column = *self
             .columns
@@ -284,87 +318,47 @@ impl File {
         Ok(Plan::unopened(self.rows, dtype, refine))
     }
 
-    fn nested(
-        self: &Arc<Self>,
-        field: usize,
-        dtype: DType,
-        columns: Vec<usize>,
-    ) -> VortexResult<Plan<false>> {
-        let file = Arc::clone(self);
-        let physical = self.arrow.field(field).data_type().clone();
-        let output = dtype.clone();
-        let metadata = columns
-            .into_iter()
-            .map(|i| self.metadata_cell(field, i))
-            .collect::<VortexResult<Vec<_>>>()?;
-        let describe = move |i: usize, info: &ColumnInfo| {
-            let (child, ty) = match (&physical, &output) {
-                (
-                    arrow::datatypes::DataType::List(child)
-                    | arrow::datatypes::DataType::LargeList(child),
-                    DType::List(ty, _),
-                ) => (child, ty.as_ref().clone()),
-                (arrow::datatypes::DataType::Struct(children), DType::Struct(fields, _)) => (
-                    &children[i],
-                    fields
-                        .field_by_index(i)
-                        .ok_or_else(|| vortex_err!("missing struct child"))?,
-                ),
-                _ => vortex_bail!("unsupported Lance field {physical}"),
-            };
-            let pages = Pages {
-                object: file.object,
-                field: child.as_ref().clone(),
-                dtype: ty,
-                session: file.session.clone(),
-            };
-            if i == 0 {
-                pages.nested(info, &output)
-            } else {
-                pages.nested(info, &output.as_nonnullable())
-            }
-        };
-        let rows = self.rows;
-        let mut children = vec![];
-        if let DType::Struct(fields, nulls) = &dtype {
-            // Only nullable structs need a shared source of parent levels.
-            for (i, cell) in metadata[..fields.nfields()]
-                .iter()
-                .enumerate()
-                .skip(usize::from(nulls.is_nullable()))
-            {
-                let ty = fields
-                    .field_by_index(i)
-                    .ok_or_else(|| vortex_err!("missing Lance child"))?;
-                let describe = describe.clone();
-                let read = Cell::read(cell.clone(), move |info| {
-                    let (child, _, _) = describe(i, &info)?;
-                    Ok(Step::Ready(child, 0))
-                });
-                children.push(Arc::new(Plan::unopened(rows, ty, read)));
-            }
-            if !nulls.is_nullable() {
-                return Plan::structure(rows, dtype, Children::resident(children), None);
-            }
+    fn nested(columns: &[Option<(&Arc<Self>, usize)>], dtype: &DType) -> VortexResult<Plan<false>> {
+        let (first, _) = columns
+            .iter()
+            .flatten()
+            .next()
+            .ok_or_else(|| vortex_err!("no Lance leaves"))?;
+        let mut columns = columns.iter();
+        let plan = Binding {
+            session: &first.session,
+            rows: first.rows,
+            leaf: &mut |ty| {
+                let Some((file, column)) = *columns
+                    .next()
+                    .ok_or_else(|| vortex_err!("missing physical Lance index"))?
+                else {
+                    return Ok(None);
+                };
+                let (root, field) = file
+                    .leaves
+                    .get(column)
+                    .ok_or_else(|| vortex_err!("missing Lance leaf {column}"))?;
+                let stored = file.session.arrow().from_arrow_field(field)?;
+                vortex_ensure!(
+                    stored.eq_ignore_nullability(ty),
+                    "Lance leaf {column} has type {stored}, expected {ty}"
+                );
+                Ok(Some(Leaf {
+                    pages: Pages {
+                        object: file.object,
+                        field: field.clone().with_nullable(ty.is_nullable()),
+                        dtype: ty.clone(),
+                        session: file.session.clone(),
+                    },
+                    metadata: file.metadata_cell(*root, column)?,
+                    sizes: Vec::new(),
+                }))
+            },
         }
-        let ty = dtype.clone();
-        let read = Cell::read(metadata[0].clone(), move |info| {
-            let (first, flags, shared) = describe(0, &info)?;
-            let plan = if ty.is_struct() {
-                let mut fields = vec![first];
-                fields.extend(children.iter().cloned());
-                let mut plan =
-                    Plan::structure(rows, ty.clone(), Children::resident(fields), flags)?;
-                for cell in shared {
-                    plan = plan.holding(&cell);
-                }
-                Arc::new(plan)
-            } else {
-                first
-            };
-            Ok(Step::Ready(plan, 0))
-        });
-        Ok(Plan::unopened(rows, dtype, read))
+        .bind(dtype)?;
+        vortex_ensure!(columns.len() == 0, "extra physical Lance columns");
+        Ok(plan)
     }
 
     fn metadata_cell(

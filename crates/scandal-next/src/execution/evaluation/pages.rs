@@ -484,6 +484,25 @@ impl Program {
                             part
                         }
                     };
+                    // A projected descendant may already carry these exact flags.
+                    let part = if field.dtype.is_struct() {
+                        part.map(|flags| {
+                            let descendants = |predicate| {
+                                fields[..data]
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(move |(j, other)| {
+                                        if other.dtype.is_struct() || tested(j) != predicate {
+                                            return None;
+                                        }
+                                        other.path.strip_prefix(&field.path[..])
+                                    })
+                            };
+                            flags.flags_for(descendants(true).chain(descendants(false)))
+                        })
+                    } else {
+                        part
+                    };
                     parts[i].push(part);
                 }
                 cells.extend(
