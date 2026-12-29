@@ -300,6 +300,9 @@ fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
         let replacement = dir.path().join(format!("{id}.duckdb"));
         conn.query(&format!("ATTACH '{}' AS source_db", replacement.display()))?;
         conn.query(&format!("CREATE TABLE source_db.t AS SELECT {id} AS id"))?;
+        conn.query(&format!(
+            "CREATE TABLE source_db.u AS SELECT {id} + 1 AS id"
+        ))?;
         conn.query("DETACH source_db")?;
         std::fs::rename(replacement, &file)?;
         if id == 1 {
@@ -313,6 +316,26 @@ fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
             &rows(&conn, "EXECUTE snapshot")?,
             "prepared snapshot",
         );
+    }
+    // Both listing ends are sampled. Union reads every schema at bind.
+    conn.query("SET threads=2")?;
+    let base = dir.path().display();
+    for part in ["a", "b", "c"] {
+        std::fs::copy(&file, dir.path().join(format!("p-{part}.duckdb")))?;
+    }
+    let list = |table: &str, union: bool| {
+        format!(
+            "SELECT sum(id) FROM next_duckdb('{base}/p-*.duckdb', '{table}', union_by_name={union})"
+        )
+    };
+    for (table, union, sum) in [("t", false, 6), ("u", true, 9)] {
+        let sql = list(table, union);
+        check_rows(&[vec![HugeInt(sum)]], &rows(&conn, &sql)?, &sql);
+    }
+    std::fs::write(dir.path().join("p-b.duckdb.wal"), [1_u8])?;
+    for union in [false, true] {
+        let error = conn.query(&list("u", union)).unwrap_err();
+        assert!(error.to_string().contains("CHECKPOINT"), "{error}");
     }
     // A log appearing after PREPARE invalidates the file-only answer.
     std::fs::write(file.with_extension("duckdb.wal"), [1_u8])?;
@@ -890,6 +913,56 @@ fn lance_snapshot() -> VortexResult<()> {
     );
     let count = format!("SELECT count(*) FROM {source}");
     check_rows(&[vec![BigInt(2)]], &rows(&conn, &count)?, &count);
+    Ok(())
+}
+
+#[test]
+fn lance_positions() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let root = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-lance-table/tests/data"
+    );
+    let revisions = rows(
+        &conn,
+        &format!("SELECT revision FROM next_revision_lance('{root}', version=4)"),
+    )?;
+    let Varchar(token) = &revisions[0][0] else {
+        panic!("expected revision")
+    };
+    let token = token.as_str();
+    let input = "(SELECT i::UBIGINT p FROM range(4) t(i))";
+    let take = |options: &str| {
+        format!(
+            "SELECT derived FROM next_take_lance('{root}', {input}, position='p'{options}) ORDER BY derived"
+        )
+    };
+    let sql = take(&format!(", version=4, revision='{token}'"));
+    check_rows(
+        &[
+            vec![BigInt(3)],
+            vec![BigInt(6)],
+            vec![BigInt(9)],
+            vec![BigInt(12)],
+        ],
+        &rows(&conn, &sql)?,
+        &sql,
+    );
+    let sql = take("");
+    check_rows(
+        &[vec![BigInt(3)], vec![BigInt(9)]],
+        &rows(&conn, &sql)?,
+        &sql,
+    );
+    let error = conn
+        .query(&take(&format!(", revision='{token}'")))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Stale position revision"),
+        "{error}"
+    );
     Ok(())
 }
 

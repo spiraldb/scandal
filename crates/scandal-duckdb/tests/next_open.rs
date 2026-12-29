@@ -1,5 +1,5 @@
 #![allow(clippy::tests_outside_test_module)]
-//! Single-file EXPLAIN binds are synchronous, so count each filesystem call as one wait.
+//! Count every filesystem call as a wait, an upper bound for concurrent path checks.
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
@@ -27,16 +27,30 @@ fn cold_and_warm_table_binds() -> VortexResult<()> {
     scandal_duckdb::initialize(&db)?;
     let conn = db.connect()?;
     conn.query("SET threads=1")?;
-    let check = |source: String, budget: [u64; 3]| -> VortexResult<()> {
-        for phase in ["cold", "warm"] {
+    let other = db.connect()?;
+    let check = |source: String, budget: [u64; 3], cacheable: bool| -> VortexResult<()> {
+        for (phase, client) in [
+            ("cold", &conn),
+            ("warm", &conn),
+            ("other", &other),
+            ("warm", &conn),
+        ] {
             let before = counters();
-            conn.query(&format!("EXPLAIN SELECT * FROM {source}"))?;
+            client.query(&format!("EXPLAIN SELECT * FROM {source}"))?;
             let mut work = counters();
             for (n, start) in work.iter_mut().zip(before) {
                 *n -= start;
             }
             let [reads, bytes, waits] = work;
-            eprintln!("{phase} {source} {reads} reads, {bytes} bytes, {waits} waits");
+            eprintln!("{phase} {source} {reads} reads, {bytes} bytes, at most {waits} waits");
+            if cacheable && cfg!(unix) {
+                let expected = if phase == "warm" {
+                    [0, 0]
+                } else {
+                    [budget[0], budget[1]]
+                };
+                assert_eq!([reads, bytes], expected, "{phase} {source}");
+            }
             for ((count, max), name) in work
                 .into_iter()
                 .zip(budget)
@@ -58,6 +72,7 @@ fn cold_and_warm_table_binds() -> VortexResult<()> {
     check(
         format!("next_iceberg('{}')", ice.display()),
         [2, hint + json, 5],
+        true,
     )?;
     let lance = root.join("../scandal-next-lance-table/tests/data");
     let manifest = fs::metadata(lance.join("_versions/18446744073709551611.manifest"))?.len();
@@ -65,6 +80,7 @@ fn cold_and_warm_table_binds() -> VortexResult<()> {
     check(
         format!("next_lance('{}', version=4)", lance.display()),
         [1, manifest, 3],
+        true,
     )?;
 
     let dir = tempdir()?;
@@ -108,5 +124,6 @@ fn cold_and_warm_table_binds() -> VortexResult<()> {
     check(
         format!("next_duckdb('{}', 't')", path.display()),
         [reads, bytes, 1 + probes + reads],
+        false,
     )
 }
