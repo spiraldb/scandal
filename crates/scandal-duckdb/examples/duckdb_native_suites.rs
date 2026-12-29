@@ -258,10 +258,10 @@ fn main() -> VortexResult<()> {
     };
     for (arm, engine) in engines.iter().copied().enumerate() {
         let function = if phase.is_some() {
-            pairs::reader(arm, "read", "next")
+            pairs::reader(arm, "read", "scandal")
         } else {
             match engine {
-                "off" | "scandal" => "next",
+                "off" => "scandal",
                 _ => engine,
             }
         };

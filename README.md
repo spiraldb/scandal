@@ -129,7 +129,7 @@ Elapsed time speedup over each engine’s existing reader (geometric mean per su
 
 ### Code size
 
-The engine contains **38,025** production Rust lines in `scandal` and `scandal-core`. The adapters contain **10,817** lines for DataFusion, **19,070** for DuckDB and **950** for Polars. DataFusion and Polars share another **129** lines of local I/O code. The Python bindings add **128** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
+The engine contains **38,010** production Rust lines in `scandal` and `scandal-core`. The adapters contain **10,799** lines for DataFusion, **19,070** for DuckDB and **950** for Polars. DataFusion and Polars share another **129** lines of local I/O code. The Python bindings add **128** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
 
 ## How to try it
 
