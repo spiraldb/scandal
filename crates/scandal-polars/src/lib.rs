@@ -361,22 +361,23 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn local_read_does_not_block_network_progress() {
-        let pools = Pools::new(1).unwrap();
+    fn local_read_does_not_block_network_progress() -> Result<(), Box<dyn std::error::Error>> {
+        let pools = Pools::new(1)?;
         let (release, wait) = mpsc::channel::<()>();
         let (started, busy) = mpsc::channel();
         let local = pools.for_input(false).spawn(async move {
-            started.send(()).unwrap();
+            let _ = started.send(());
             let _ = wait.recv();
         });
-        busy.recv().unwrap();
+        busy.recv()?;
         let (reply, ready) = mpsc::channel();
         pools.for_input(true).spawn(async move {
             let _ = reply.send(());
         });
         let progress = ready.recv_timeout(Duration::from_secs(5));
         drop(release);
-        pools.local.block_on(local).unwrap();
-        progress.unwrap();
+        pools.local.block_on(local)?;
+        progress?;
+        Ok(())
     }
 }

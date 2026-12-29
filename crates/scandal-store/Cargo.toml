@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 scandal = { path = "../scandal" }
 object_store.workspace = true
 tokio.workspace = true

@@ -136,10 +136,6 @@ impl Version {
 }
 
 /// A file that a table names, before it is known to exist.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Keep the selected implementation inline for the lifetime of the scan."
-)]
 #[derive(Clone)]
 pub enum Location {
     Path(PathBuf),

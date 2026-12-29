@@ -1,6 +1,7 @@
 //! Resolve table lookups using the host's storage namespace.
 use crate::{Directory, Files, Location, ObjectUrl, Version};
 use futures::{TryStreamExt, future::try_join_all};
+use hashbrown::HashMap;
 use object_store::{ObjectMeta, ObjectStoreExt};
 use parking_lot::Mutex;
 use scandal::format::Formats;
@@ -9,7 +10,6 @@ use scandal::lookup::{AsyncHost, Entry, Parser, Value};
 use scandal::plan::{Cell, Plan};
 use scandal::scan::Memory;
 use scandal::values::Store;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use vortex_array::memory::MemorySessionExt;

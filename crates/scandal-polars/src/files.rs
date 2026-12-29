@@ -1,5 +1,6 @@
 //! One object-store namespace per binding. Never expose options through Debug.
-use std::collections::HashMap;
+use hashbrown::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use tokio::sync::Mutex;
 use url::{Position, Url};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-pub type Settings = HashMap<String, String>;
+pub type Settings = BTreeMap<String, String>;
 pub type Credentials = Arc<dyn Fn() -> Option<(Settings, Option<u64>)> + Send + Sync>;
 
 struct Provider<T> {
@@ -221,7 +222,7 @@ impl Storage {
             if path.contains(['?', '#']) {
                 vortex_bail!("storage URLs cannot contain queries or fragments")
             }
-            let tail = path.split_once("://").unwrap().1;
+            let tail = path.split_once("://").map_or("", |(_, tail)| tail);
             let key = tail.split_once('/').map_or("", |(_, key)| key);
             let first = glob
                 .then(|| key.find(['*', '[']))

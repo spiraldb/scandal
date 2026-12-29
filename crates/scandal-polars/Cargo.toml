@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 scandal-store = { path = "../scandal-store" }
 scandal = { path = "../scandal", features = ["arrow", "gather"] }
 arrow-array = { workspace = true, features = ["chrono-tz"] }

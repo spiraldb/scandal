@@ -6705,6 +6705,7 @@ dependencies = [
  "async-trait",
  "futures",
  "glob",
+ "hashbrown 0.17.2",
  "object_store 0.14.2",
  "regex",
  "regex-syntax",
@@ -6746,6 +6747,7 @@ name = "scandal-store"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "hashbrown 0.17.2",
  "libc",
  "object_store 0.14.2",
  "parking_lot 0.12.5",

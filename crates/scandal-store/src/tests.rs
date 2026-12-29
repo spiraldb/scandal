@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, reason = "Fail on unexpected fixture errors.")]
 use super::*;
 use vortex::VortexSessionDefault;
 
@@ -287,7 +288,13 @@ fn a_bind_takes_no_credit_in_the_pool_queue() {
         let root = Cell::read((byte(0), byte(1)), |(a, b)| {
             Ok(scandal::plan::Step::Ready(a[0] + b[0], 1))
         });
-        let load = Load::with_bank(&root, &VortexSession::default(), &[], bank.clone(), || {});
+        let load = Load::with_bank(
+            &root,
+            &VortexSession::default(),
+            &[],
+            Arc::clone(&bank),
+            || {},
+        );
         let bind = files.bind_load(load, Arc::new(Notify::new()));
         tokio::pin!(bind);
         assert!(futures::poll!(&mut bind).is_pending());
@@ -328,7 +335,13 @@ fn a_dropped_bind_stops_between_local_reads() {
             }
             Ok(scandal::plan::Step::Ready(parts.len(), 1))
         });
-        let load = Load::with_bank(&root, &VortexSession::default(), &[], bank.clone(), || {});
+        let load = Load::with_bank(
+            &root,
+            &VortexSession::default(),
+            &[],
+            Arc::clone(&bank),
+            || {},
+        );
         let mut bind = Box::pin(files.bind_load(load, Arc::new(Notify::new())));
         assert!(futures::poll!(&mut bind).is_pending());
         ready.await.unwrap();
