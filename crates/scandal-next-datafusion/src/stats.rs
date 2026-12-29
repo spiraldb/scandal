@@ -147,7 +147,11 @@ impl NextTable {
             .unwrap_or_else(ColumnStatistics::new_unknown)
     }
 
-    fn summarize(table: &ZoneTable, field: &Field, ctx: &mut ExecutionCtx) -> ColumnStatistics {
+    pub(crate) fn summarize(
+        table: &ZoneTable,
+        field: &Field,
+        ctx: &mut ExecutionCtx,
+    ) -> ColumnStatistics {
         let mut stats = ColumnStatistics::new_unknown();
         if let Some(counts) = table.null_counts()
             && let Some(total) = counts.iter().try_fold(0_u64, |sum, &n| sum.checked_add(n?))

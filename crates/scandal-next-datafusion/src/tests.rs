@@ -38,6 +38,7 @@ use tempfile::TempDir;
 use crate::NextTable;
 use crate::exec::NextExec;
 
+mod order;
 mod reads;
 
 pub(crate) async fn export_table(dir: &TempDir) -> NextTable {

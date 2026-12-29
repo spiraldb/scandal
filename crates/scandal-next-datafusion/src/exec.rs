@@ -120,7 +120,10 @@ impl NextExec {
         }
         let schema = Arc::new(table.0.schema.project(&projection)?);
         let properties = PlanProperties::new(
-            EquivalenceProperties::new(output.unwrap_or_else(|| Arc::clone(&schema))),
+            match output {
+                Some(output) => EquivalenceProperties::new(output),
+                None => table.properties(Arc::clone(&schema), &projection, &filters)?,
+            },
             Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -252,7 +255,8 @@ impl NextExec {
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())
                 .map_err(to_df)?,
             emit: self.bind_output()?,
-            ordered: limit.is_some() && self.aggregate_rows.is_some(),
+            ordered: self.properties.output_ordering().is_some()
+                || limit.is_some() && self.aggregate_rows.is_some(),
             wanted,
         })
     }

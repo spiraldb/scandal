@@ -33,7 +33,12 @@ use crate::{Formats, to_df};
 
 /// A pinned file collection or table snapshot.
 #[derive(Clone)]
-pub struct NextTable(pub(crate) Arc<Inner>, bool, pub(super) Option<SchemaRef>);
+pub struct NextTable(
+    pub(crate) Arc<Inner>,
+    bool,
+    pub(super) Option<SchemaRef>,
+    pub(crate) Option<(usize, arrow_schema::SortOptions)>,
+);
 
 pub(crate) struct Inner {
     pub positions: tokio::sync::OnceCell<NextTable>,
@@ -263,6 +268,7 @@ impl NextTable {
                 columns,
             }),
             true,
+            None,
             None,
         ))
     }

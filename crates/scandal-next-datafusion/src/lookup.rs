@@ -308,8 +308,10 @@ impl NextTable {
             .run_async(&resolver)
             .await
             .map_err(to_df)?;
-        Ok(resolver
+        let mut resolved = resolver
             .snapshot(plan, Some(&self.0.files))?
-            .with_projection_pushdown(self.projection_pushdown()))
+            .with_projection_pushdown(self.projection_pushdown());
+        resolved.3 = self.3;
+        Ok(resolved)
     }
 }
