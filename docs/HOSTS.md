@@ -197,6 +197,5 @@ Nonzero slice offsets, computed projections, aggregates, group-by, Top-N,
 unnesting and dynamic join filters have no callback argument. The source cannot
 supply cardinality or column statistics.
 
-The [SF10 comparison](../benchmarks/polars/README.md) measures both
-Polars engines, replays the actual callback outputs and reports how much
-work reaches the iterator for each query.
+The [SF10 comparison](../benchmarks/polars/README.md) checks ScanDAL against
+native Parquet with both Polars engines.

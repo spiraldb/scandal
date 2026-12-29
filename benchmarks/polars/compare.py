@@ -68,24 +68,13 @@ class Tables(dict):
         return self[table]
 
 
-def check_cores(args):
-    if args.cores_file:
-        line = next(
-            line for line in args.cores_file.read_text().splitlines()
-            if line.startswith(("polarscan ", "polars "))
-        )
-        allowed = set()
-        for span in line.split()[1].split(","):
-            ends = list(map(int, span.split("-")))
-            allowed.update(range(ends[0], ends[-1] + 1))
-        if not os.sched_getaffinity(0) <= allowed:
-            sys.exit("CPU allocation changed, repin before continuing")
+def check_cores():
     if len(os.sched_getaffinity(0)) != pl.thread_pool_size():
         sys.exit("pin one CPU per Polars worker")
 
 
 def measure(args, q, engine, reader):
-    check_cores(args)
+    check_cores()
     gc.collect()
     cpu = time.process_time_ns()
     start = time.perf_counter_ns()
@@ -145,7 +134,6 @@ def orders(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--cores-file", type=Path)
     parser.add_argument("--queries", default=",".join(QUERIES))
     parser.add_argument("--readers", default="native,parquet,vortex,lance")
     parser.add_argument("--engines", default="streaming,in-memory")

@@ -7,7 +7,7 @@
 )]
 //! Runs queries with DataFusion's own reader and ScanDAL, and compares the rows.
 //!
-//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,v2,cursor,off] [--plan] [--reps n]`
+//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,v2,scandal,off] [--plan] [--reps n]`
 //!
 //! With --scan-only, collect each arm once without timing, formatting or comparing rows.
 //! Reads and bytes are those of the process, from `/proc/self/io`, footers included.
@@ -61,7 +61,7 @@ fn args() -> Args {
         tables: BTreeMap::new(),
         partitions: 8,
         only: None,
-        engines: ["df", "cursor"].map(String::from).to_vec(),
+        engines: ["df", "scandal"].map(String::from).to_vec(),
         plan: false,
         reps: 1,
         scan_only: false,
@@ -148,13 +148,16 @@ fn counters(plan: &dyn ExecutionPlan) {
     }
 }
 
-async fn context(
-    args: &Args,
-    engine: &str,
-    sql: Option<&str>,
-    store: Option<Arc<scandal_next::values::Store>>,
-    remote: Option<Arc<dyn object_store::ObjectStore>>,
-) -> Result<SessionContext> {
+fn table_format(paths: &[PathBuf]) -> Option<&'static str> {
+    let [path] = paths else { return None };
+    match path.extension()?.to_str()? {
+        "lance" => Some("lance"),
+        "json" => Some("iceberg"),
+        _ => None,
+    }
+}
+
+async fn context(args: &Args, engine: &str, sql: &str) -> Result<SessionContext> {
     let mut config = SessionConfig::new().with_target_partitions(args.partitions);
     config.options_mut().execution.parquet.pushdown_filters = true;
     let builder = SessionStateBuilder::new()
@@ -162,7 +165,7 @@ async fn context(
         .with_default_features();
     let state = match engine {
         "df" | "v2" => builder,
-        "cursor" | "off" => {
+        "scandal" | "off" => {
             scandal_next_datafusion::register_rules_with_aggregates(builder, engine != "off")
         }
         _ => {
@@ -172,16 +175,24 @@ async fn context(
         }
     };
     let ctx = SessionContext::new_with_state(state.build());
-    if let Some(server) = &remote {
+    if let Ok(endpoint) = std::env::var("SCANDAL_S3") {
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("bench")
+            .with_region("us-east-1")
+            .with_endpoint(endpoint)
+            .with_allow_http(true)
+            .with_access_key_id("test")
+            .with_secret_access_key("test")
+            .build()?;
         ctx.register_object_store(
-            ListingTableUrl::parse("test://tables/")?.get_url(),
-            Arc::clone(server),
+            ListingTableUrl::parse("s3://bench/")?.get_url(),
+            Arc::new(store),
         );
     }
     for (name, paths) in args
         .tables
         .iter()
-        .filter(|(name, _)| sql.is_none_or(|q| q.contains(name.as_str())))
+        .filter(|(name, _)| sql.contains(name.as_str()))
     {
         let vortex = paths[0].extension().is_some_and(|e| e == "vortex");
         match engine {
@@ -221,28 +232,18 @@ async fn context(
             _ => {
                 ctx.register_table(
                     name.as_str(),
-                    Arc::new(
-                        if paths.len() == 1 && paths[0].extension().is_some_and(|e| e == "lance") {
-                            NextTable::open_table(
-                                &ctx.state(),
-                                &paths[0].display().to_string(),
-                                "lance",
-                                &Default::default(),
-                                scandal_next_formats::defaults(),
-                            )
-                            .await?
-                        } else if let Some(store) = &store {
-                            NextTable::open_in_with_store(
-                                &ctx.state(),
-                                paths.iter().map(|p| p.display().to_string()),
-                                Arc::clone(store),
-                                scandal_next_formats::defaults(),
-                            )
-                            .await?
-                        } else {
-                            NextTable::open(paths.clone(), scandal_next_formats::defaults()).await?
-                        },
-                    ),
+                    Arc::new(if let Some(format) = table_format(paths) {
+                        NextTable::open_table(
+                            &ctx.state(),
+                            &paths[0].display().to_string(),
+                            format,
+                            &Default::default(),
+                            scandal_next_formats::defaults(),
+                        )
+                        .await?
+                    } else {
+                        NextTable::open(paths.clone(), scandal_next_formats::defaults()).await?
+                    }),
                 )?;
             }
         }
@@ -260,7 +261,7 @@ async fn run(
 ) -> Result<(Vec<RecordBatch>, [u64; 5])> {
     let before = pairs::io();
     let clock = timed.then(|| (cpu_ns(), Instant::now()));
-    let ctx = context(args, engine, Some(sql), None, None).await?;
+    let ctx = context(args, engine, sql).await?;
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
     let (elapsed, cpu) = clock.map_or((0, 0), |(cpu, start)| {
@@ -305,14 +306,9 @@ fn median(samples: &mut [[u64; 5]], column: usize) -> u64 {
     samples[mid][column].midpoint(samples[(samples.len() - 1) / 2][column])
 }
 
-#[path = "../../../benchmarks/arms/streams/df.rs"]
-mod streams;
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = args();
-    if let Ok(n) = std::env::var("STREAMS") {
-        return streams::run(args, n.parse().unwrap()).await;
-    }
     if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
         let [engine] = args.engines.as_slice() else {
             panic!("one engine per sample")
@@ -373,7 +369,7 @@ async fn main() -> Result<()> {
             loop {
                 let mut samples = [pairs::Sample::default(); 2];
                 for arm in pass.order() {
-                    let engine = pairs::reader(arm, "df", "cursor");
+                    let engine = pairs::reader(arm, "df", "scandal");
                     let sql = sql.trim().trim_end_matches(';');
                     let (output, [reads, bytes, wall, cpu, _]) =
                         run(engine, sql, &args, false, timed).await?;

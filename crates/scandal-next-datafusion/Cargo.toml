@@ -53,7 +53,7 @@ scandal-next-iceberg = { path = "../scandal-next-iceberg" }
 scandal-next-formats = { path = "../scandal-next-formats" }
 scandal-next-tablet = { path = "../scandal-next-tablet" }
 libc = "0.2"
-object_store = { workspace = true, features = ["fs"] }
+object_store = { workspace = true, features = ["fs", "aws"] }
 rustix = { version = "1", features = ["time"] }
 vortex-io = { workspace = true }
 vortex-mask = { workspace = true }

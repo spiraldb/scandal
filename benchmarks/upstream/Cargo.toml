@@ -8,12 +8,12 @@ publish = false
 
 [[example]]
 name = "vortex_native_suites"
-path = "../../../crates/scandal-duckdb/examples/duckdb_native_suites.rs"
+path = "../../crates/scandal-duckdb/examples/duckdb_native_suites.rs"
 
 [features]
 default = ["upstream"]
 upstream = []
 
 [dependencies]
-vortex-duckdb = { path = "../../../target/arms/f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f/vortex-duckdb", features = ["static-extensions", "_test-harness"] }
+vortex-duckdb = { path = "../../target/upstream/f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f/vortex-duckdb", features = ["static-extensions", "_test-harness"] }
 vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f" }

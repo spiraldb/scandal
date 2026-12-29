@@ -4,7 +4,7 @@
     reason = "Fail fast on invalid inputs to this standalone measurement tool."
 )]
 //! Linux whole-query comparison. Set VORTEX_BENCH_DIR to vortex-bench for SQL.
-//! duckdb_native_suites <parquet|vortex|duckdb|lance|tpch|tpchv|tpchl> <threads> <reps> <data stem or TPCH directory> [query numbers...]
+//! duckdb_native_suites <parquet|vortex|duckdb|lance|tpch|tpchv|tpchl|tpcds|tpcdsv|tpcdsl> <threads> <reps> <data stem or TPCH directory> [query numbers...]
 //! Use "copy" as the format to make stem.vortex from stem.parquet.
 
 #[path = "common/answer.rs"]
@@ -31,16 +31,12 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 fn bench_root() -> VortexResult<PathBuf> {
     std::env::var("VORTEX_BENCH_DIR")
         .map(PathBuf::from)
-        .map_err(|_| {
-            vortex_err!(
-                "VORTEX_BENCH_DIR must be set (e.g., VORTEX_BENCH_DIR=/path/to/vortex/vortex-bench)"
-            )
-        })
+        .map_err(|_| vortex_err!("set VORTEX_BENCH_DIR to the directory containing sql"))
 }
 
-fn load_tpch_queries(dir: &Path) -> VortexResult<Vec<(usize, String)>> {
-    let mut out = Vec::with_capacity(22);
-    for q in 1..=22 {
+fn load_queries(dir: &Path, count: usize) -> VortexResult<Vec<(usize, String)>> {
+    let mut out = Vec::with_capacity(count);
+    for q in 1..=count {
         let p = dir.join(format!("q{q}.sql"));
         let sql =
             std::fs::read_to_string(&p).map_err(|e| vortex_err!("read {}: {e}", p.display()))?;
@@ -193,7 +189,7 @@ fn run(
     ] = delta;
     let answer = Answer::collect(result, id, engine)?;
     if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
-        let rows = if matches!(engine, "cursor") {
+        let rows = if matches!(engine, "scandal") {
             output.to_string()
         } else {
             String::new()
@@ -227,19 +223,12 @@ fn check_files(before: u64, after: u64) -> VortexResult<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "upstream"))]
-#[path = "../../../benchmarks/arms/streams/duck.rs"]
-mod streams;
 #[expect(
     clippy::cognitive_complexity,
     reason = "Keep the ordering of the benchmark arms explicit."
 )]
 fn main() -> VortexResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    #[cfg(not(feature = "upstream"))]
-    if args.first().is_some_and(|s| s == "streams") {
-        return streams::streams(&args[1..]);
-    }
     let [suite, threads, reps, path, filter @ ..] = args.as_slice() else {
         vortex_bail!("expected suite threads repetitions path [queries...]")
     };
@@ -248,11 +237,12 @@ fn main() -> VortexResult<()> {
         .map_err(|e| vortex_error::vortex_err!("invalid repetition count: {e}"))?;
     #[cfg(not(feature = "upstream"))]
     scandal_duckdb::set_scan_mode(ScanEngineMode::V1);
+    let tpcds = matches!(suite.as_str(), "tpcds" | "tpcdsv" | "tpcdsl");
     let tpch = matches!(suite.as_str(), "tpch" | "tpchv" | "tpchl");
     let format = match suite.as_str() {
-        "tpch" => "parquet",
-        "tpchv" => "vortex",
-        "tpchl" => "lance",
+        "tpch" | "tpcds" => "parquet",
+        "tpchv" | "tpcdsv" => "vortex",
+        "tpchl" | "tpcdsl" => "lance",
         other => other,
     };
     let mut connections = Vec::new();
@@ -260,18 +250,18 @@ fn main() -> VortexResult<()> {
     let phase = std::env::var("SCANDAL_PAIRS").ok();
     let modes = std::env::var("MODES").ok();
     let engines: &[&str] = if phase.is_some() {
-        &["native", "cursor"]
+        &["native", "scandal"]
     } else if emit {
-        &["read", "off", "cursor"]
+        &["read", "off", "scandal"]
     } else {
-        &["read", "cursor"]
+        &["read", "scandal"]
     };
     for (arm, engine) in engines.iter().copied().enumerate() {
         let function = if phase.is_some() {
             pairs::reader(arm, "read", "next")
         } else {
             match engine {
-                "off" | "cursor" => "next",
+                "off" | "scandal" => "next",
                 _ => engine,
             }
         };
@@ -306,7 +296,13 @@ fn main() -> VortexResult<()> {
             ))?;
             return Ok(());
         }
-        let tables: &[&str] = if tpch {
+        let names = std::env::var("TABLES").unwrap_or_default();
+        let selected = names.split(',').collect::<Vec<_>>();
+        let tables: &[&str] = if !names.is_empty() {
+            &selected
+        } else if tpcds {
+            vortex_bail!("set TABLES to the comma-separated tables in this query")
+        } else if tpch {
             &[
                 "customer", "lineitem", "nation", "orders", "part", "partsupp", "region",
                 "supplier",
@@ -315,7 +311,7 @@ fn main() -> VortexResult<()> {
             &["hits"]
         };
         for table in tables {
-            let base = if tpch {
+            let base = if tpch || tpcds {
                 format!("{path}/{table}")
             } else {
                 path.clone()
@@ -340,11 +336,13 @@ fn main() -> VortexResult<()> {
     }
     let root = bench_root()?.join("sql");
     let queries = if tpch {
-        load_tpch_queries(&root.join("tpch"))?
+        load_queries(&root.join("tpch"), 22)?
+    } else if tpcds {
+        load_queries(&root.join("tpcds"), 99)?
     } else {
         load_clickbench_queries(&root.join("clickbench_queries.sql"))?
     };
-    assert_eq!(queries.len(), if tpch { 22 } else { 43 });
+
     if phase.is_none() {
         println!(
             "suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,handed,remote,rows"
@@ -355,9 +353,9 @@ fn main() -> VortexResult<()> {
         if !filter.is_empty() && !filter.contains(&q.to_string()) {
             continue;
         }
-        let sql = if tpch {
+        let sql = if tpch || tpcds {
             let sql = sql.trim().trim_end_matches(';');
-            if q == 11 {
+            if tpch && q == 11 && !sql.ends_with("ps_partkey") {
                 format!("{sql}, ps_partkey")
             } else {
                 sql.to_owned()
@@ -410,7 +408,16 @@ fn main() -> VortexResult<()> {
                     break;
                 }
             }
-            let name = format!("{}{q}", if tpch { "T" } else { "C" });
+            let name = format!(
+                "{}{q}",
+                if tpch {
+                    "T"
+                } else if tpcds {
+                    "D"
+                } else {
+                    "C"
+                }
+            );
             pass.emit(
                 &name,
                 reference

@@ -7,8 +7,8 @@ use std::io::Read;
 mod tests;
 
 /// Select the host's own reader or ScanDAL.
-pub fn reader<'a>(arm: usize, native: &'a str, cursor: &'a str) -> &'a str {
-    [native, cursor][arm]
+pub fn reader<'a>(arm: usize, native: &'a str, scandal: &'a str) -> &'a str {
+    [native, scandal][arm]
 }
 
 #[derive(Default, Clone, Copy)]

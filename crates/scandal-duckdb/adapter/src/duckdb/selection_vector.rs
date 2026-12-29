@@ -19,7 +19,7 @@ impl SelectionVector {
 }
 
 impl SelectionVectorRef {
-    // NOTE(ngates): selection vector doesn't hold its own length. Which makes writing a safe
+    // NOTE: selection vector doesn't hold its own length. Which makes writing a safe
     //  Rust API annoying...
     pub unsafe fn as_slice_mut(&mut self, length: usize) -> &mut [u32] {
         let ptr = unsafe { cpp::duckdb_selection_vector_get_data_ptr(self.as_ptr()) };

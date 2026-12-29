@@ -62,7 +62,7 @@ cargo run -p scandal-next-datafusion --release --example epoch -- data/lineitem.
 # Compare DataFusion native reader vs ScanDAL on SQL queries
 cargo run -p scandal-next-datafusion --release --example compare -- \
     crates/scandal-next-datafusion/examples/queries/tpch.sql \
-    lineitem=data/lineitem.parquet --partitions 8 --engines df,cursor</code></pre>
+    lineitem=data/lineitem.parquet --partitions 8 --engines df,scandal</code></pre>
 
 <h2 id="duckdb">Query files in DuckDB</h2>
 <p>Open a DuckDB database and register ScanDAL’s functions through <code>scandal_duckdb::initialize</code> (or <code>DatabaseRef::register_next_formats</code> / <code>register_next_formats_with</code>):</p>

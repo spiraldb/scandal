@@ -185,7 +185,7 @@ cargo run -p scandal-next-datafusion --release --example epoch -- data/lineitem.
 
 cargo run -p scandal-next-datafusion --release --example compare -- \
     crates/scandal-next-datafusion/examples/queries/tpch.sql \
-    lineitem=data/lineitem.parquet --partitions 8 --engines df,cursor
+    lineitem=data/lineitem.parquet --partitions 8 --engines df,scandal
 ```
 
 ### Query files in DuckDB

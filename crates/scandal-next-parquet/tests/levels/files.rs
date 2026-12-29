@@ -340,7 +340,7 @@ fn cpu() -> u64 {
 }
 
 #[test]
-#[ignore = "run with LEVEL_CPU only through quiet.sh after checking counts"]
+#[ignore = "run with LEVEL_CPU after checking counts"]
 fn million() {
     for mean in [1, 8, 64] {
         let n = 1_000_000 / mean;
