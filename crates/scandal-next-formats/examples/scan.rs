@@ -1,6 +1,8 @@
 //! One local worker, including file reads and Arrow export. Run with
 //! `scan q18 3 parquet/*/lineitem.parquet` under benchmarks/ab.py.
 //! Set HOLD to keep all output batches alive through the last export.
+//! Run separately with VERIFY to count dictionary indices at export and
+//! compare each batch with the session Arrow exporter outside benchmarks.
 use std::env;
 use std::fs::File;
 use std::hint::black_box;
@@ -18,9 +20,11 @@ use scandal_next::session::new_scan_session;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
-use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers};
+use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 use vortex_expr::{and, col, gt_eq, lit, lt, lt_eq, pack};
@@ -117,6 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reader = formats
         .of(paths.first().ok_or("missing files")?)
         .ok_or("unknown format")?;
+    let verify = env::var_os("VERIFY").is_some();
     let hold = env::var_os("HOLD").is_some();
     let session = new_scan_session();
     vortex_layout::initialize(&session);
@@ -125,6 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ctx = ExecutionCtx::new(session.clone());
     for _ in 0..reps {
         let mut kept = Vec::new();
+        let mut indices = 0;
         let (u, s, f) = usage();
         let start = now();
         let files = paths
@@ -158,7 +164,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let target = session
                         .arrow()
                         .default_arrow_export_field(batch.array.dtype())?;
+                    let reference = if verify {
+                        for part in batch.array.depth_first_traversal() {
+                            if let Some(dict) = part.as_opt::<Dict>()
+                                && matches!(dict.codes().dtype(), DType::Primitive(PType::U32, _))
+                            {
+                                indices += dict.codes().len();
+                            }
+                        }
+                        Some(batch.array.clone().execute_arrow_with_options(
+                            Some(&target),
+                            &opts,
+                            &mut ctx,
+                        )?)
+                    } else {
+                        None
+                    };
                     let output = black_box(batch.array.export_struct(&target, &opts, &mut ctx)?);
+                    if let Some(expected) = reference {
+                        assert!(
+                            output.to_data() == expected.to_data(),
+                            "batch {batches} differs"
+                        );
+                    }
                     rows += output.len();
                     batches += 1;
                     if hold {
@@ -175,6 +203,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Progress::Done => break,
             }
+        }
+        if verify {
+            eprintln!(
+                "{name} verified {rows} rows in {batches} batches, {indices} u32 dictionary indices"
+            );
+            continue;
         }
         let wall = now() - start;
         let (user, sys, faults) = usage();
