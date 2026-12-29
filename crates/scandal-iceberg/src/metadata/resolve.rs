@@ -168,9 +168,10 @@ impl File {
     }
 }
 
-/// A whole Parquet position-delete file and the data file ordinals it can affect.
+/// A whole position-delete file and the data file ordinals it can affect.
 #[derive(Clone, Debug)]
 pub struct PositionDelete {
+    pub file_format: String,
     pub path: String,
     pub file_size: u64,
     pub row_count: u64,
@@ -268,7 +269,7 @@ impl ResolvedSnapshot {
                     .ok_or_else(|| {
                         vortex_err!("missing snapshot ID for existing file {}", f.file_path)
                     })?;
-                if f.content == 1 && f.file_format.eq_ignore_ascii_case("parquet") {
+                if f.content == 1 && !f.file_format.eq_ignore_ascii_case("puffin") {
                     let info = (
                         sequence_number,
                         descriptor.partition_spec_id,
@@ -382,6 +383,7 @@ impl ResolvedSnapshot {
                 }
             }
             resolved.push(PositionDelete {
+                file_format: delete.file_format,
                 path,
                 file_size: delete.file_size_in_bytes as u64,
                 row_count: delete.record_count as u64,

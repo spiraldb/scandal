@@ -21,7 +21,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::condition::ZoneTable;
-use crate::format::Format;
+use crate::format::Reader;
 use crate::ledger::Kind;
 
 mod count;
@@ -1013,9 +1013,9 @@ impl ColumnPlan {
 
 impl Plan {
     /// A file with an exact physical extent from a manifest.
-    pub fn file(rows: u64, dtype: DType, footer: Cell<Arc<Self>>, format: Format) -> Self {
+    pub fn file(rows: u64, dtype: DType, footer: Cell<Arc<Self>>, format: &Reader) -> Self {
         let mut file = Self::unopened(rows, dtype, footer);
-        file.dense = format.dense;
+        file.dense = format.dense();
         file
     }
 

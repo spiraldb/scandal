@@ -1,5 +1,7 @@
 //! A pinned Iceberg snapshot as a directory of unopened files.
 mod deletes;
+mod format;
+pub use format::Iceberg;
 mod file;
 pub mod open;
 mod transforms;
@@ -19,21 +21,6 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
 
 /// The host resolves paths to stable object numbers without opening the objects.
-pub fn plan(
-    selected: SelectedSnapshot,
-    manifests: Vec<DecodedManifest>,
-    object: impl Fn(&str) -> VortexResult<u32>,
-    session: &VortexSession,
-) -> VortexResult<Arc<Plan>> {
-    plan_with_formats(
-        selected,
-        manifests,
-        object,
-        session,
-        &Formats::new([scandal_next_parquet::FORMAT])?,
-    )
-}
-
 pub fn plan_with_formats(
     selected: SelectedSnapshot,
     manifests: Vec<DecodedManifest>,
@@ -96,6 +83,7 @@ fn plan_at(
             object(&delete.path)?,
             delete.file_size,
             delete.row_count,
+            formats.named(&delete.file_format)?,
             session,
         )?;
         for &index in &delete.targets {
@@ -118,7 +106,7 @@ fn plan_at(
                 || data.null_counts.contains_key(&id)
                 || data.nan_counts.contains_key(&id);
         }
-        let mut records = Count::new(data.row_count).file(format);
+        let mut records = Count::new(data.row_count).file(&format);
         if let Some(dv) = &data.dv {
             records = records.deleting(dv.row_count, dv.row_count);
         }
@@ -169,7 +157,7 @@ fn plan_at(
         });
         let schema = table_dtype.clone();
         Cell::read(Vec::<Span>::new(), move |_| {
-            let unopened = Plan::file(rows, schema.clone(), footer.clone(), format);
+            let unopened = Plan::file(rows, schema.clone(), footer.clone(), &format);
             let plan = Plan::deletes_over_exact(Arc::new(unopened), Arc::clone(&deletes))?;
             Ok(scandal_next::plan::Step::Ready(Arc::new(plan), 0))
         })
