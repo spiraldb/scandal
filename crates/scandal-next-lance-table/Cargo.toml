@@ -7,28 +7,28 @@ license.workspace = true
 
 [dependencies]
 hashbrown.workspace = true
+arrow-schema = { workspace = true, features = ["ffi"] }
+arrow-schema58 = { package = "arrow-schema", version = "58", features = ["ffi"] }
+vortex-arrow.workspace = true
 vortex-expr.workspace = true
 scandal-next = { path = "../scandal-next" }
-scandal-next-lance = { path = "../scandal-next-lance" }
 vortex-session.workspace = true
-arrow-array.workspace = true
-arrow-ipc = { workspace = true, features = ["zstd"] }
 bytes.workspace = true
 lance-table.workspace = true
 prost.workspace = true
 roaring.workspace = true
 scandal.workspace = true
-scandal-lance-file.workspace = true
 vortex-array.workspace = true
 vortex-error.workspace = true
 
 [dev-dependencies]
+arrow-ipc = { workspace = true, features = ["zstd"] }
+arrow-array.workspace = true
+scandal-next-lance = { path = "../scandal-next-lance" }
 scandal-next-tablet = { path = "../scandal-next-tablet" }
 scandal-next-arrow = { path = "../scandal-next-arrow" }
-arrow-schema.workspace = true
 lance-file.workspace = true
 vortex-buffer.workspace = true
-vortex-arrow.workspace = true
 arrow58.workspace = true
 lance.workspace = true
 tempfile.workspace = true

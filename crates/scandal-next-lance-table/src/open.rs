@@ -1,20 +1,20 @@
-//! Resolve a committed manifest once. Hosts list names and fill missing lengths.
+//! Select a committed manifest and ask only for lengths it does not record.
 use std::sync::Arc;
 
 use hashbrown::HashMap;
 use lance_table::format::Manifest;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
-use scandal_next::files::Pins;
-use scandal_next::format::Formats;
-use scandal_next::plan::{Cell, Plan, Span, Step};
+use scandal_next::format::{Argument, Formats, Lookup, Options, Table as Bound, TableFormat};
+use scandal_next::plan::{Cell, Count, Plan, Span, Step};
 use scandal_next::scan::LinkEstimate;
+use vortex_array::{dtype::DType, expr::BoundExpression};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::{Table, immutable, valid_data_path};
+use crate::{Table, valid_data_path};
 
-pub fn select(
+fn select(
     paths: impl Iterator<Item = String>,
     version: Option<u64>,
 ) -> VortexResult<(u64, String)> {
@@ -36,7 +36,7 @@ pub fn select(
         .ok_or_else(|| vortex_err!("no committed Lance manifest"))
 }
 
-pub fn manifest(size: u64, version: u64) -> VortexResult<Cell<Manifest>> {
+fn manifest(size: u64, version: u64) -> VortexResult<Cell<Manifest>> {
     let span = Span {
         object: 0,
         offset: 0,
@@ -47,19 +47,69 @@ pub fn manifest(size: u64, version: u64) -> VortexResult<Cell<Manifest>> {
     }))
 }
 
-pub struct Snapshot<'a> {
-    root: &'a str,
-    formats: Formats,
-    manifest: &'a Manifest,
-    pub files: Vec<(String, Option<u64>)>,
+#[derive(Debug)]
+pub struct Lance;
+
+impl TableFormat for Lance {
+    fn name(&self) -> &str {
+        "lance"
+    }
+
+    fn options(&self) -> &[(&str, Argument)] {
+        &[("version", Argument::Unsigned)]
+    }
+
+    fn positions(&self) -> bool {
+        false
+    }
+
+    fn open(
+        &self,
+        at: &str,
+        options: &Options,
+        formats: &Formats,
+        session: &VortexSession,
+        link: LinkEstimate,
+    ) -> VortexResult<Lookup<Arc<dyn Bound>>> {
+        vortex_ensure!(options.keys().all(|k| k == "version"), "expected version");
+        let version = options
+            .get("version")
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|_| vortex_err!("invalid Lance version"))?;
+        let root = at.trim_end_matches('/').to_owned();
+        let session = session.clone();
+        let formats = formats.clone();
+        Ok(Lookup::list(format!("{root}/_versions"), move |paths| {
+            let (version, path) = select(paths.into_iter(), version)?;
+            Ok(Lookup::whole(
+                path,
+                move |size| manifest(size, version),
+                move |manifest| Self::bind(root, manifest, formats, session, link),
+            ))
+        }))
+    }
 }
 
-impl<'a> Snapshot<'a> {
-    pub fn new(path: &'a str, manifest: &'a Manifest, formats: Formats) -> VortexResult<Self> {
-        let (root, _) = path
-            .rsplit_once("/_versions/")
-            .ok_or_else(|| vortex_err!("invalid Lance manifest path"))?;
-        let mut files = Vec::new();
+impl Lance {
+    fn bind(
+        root: String,
+        manifest: Arc<Manifest>,
+        formats: Formats,
+        session: VortexSession,
+        link: LinkEstimate,
+    ) -> VortexResult<Lookup<Arc<dyn Bound>>> {
+        let mut index = HashMap::new();
+        let mut add = |path: String, size: Option<u64>| -> VortexResult<()> {
+            let number = u32::try_from(index.len())?;
+            let (_, len) = index.entry(path).or_insert((number, size));
+            vortex_ensure!(
+                len.is_none() || size.is_none() || *len == size,
+                "conflicting Lance file sizes"
+            );
+            *len = size.or(*len);
+            Ok(())
+        };
         for f in manifest.fragments.iter() {
             for data in &f.files {
                 vortex_ensure!(
@@ -67,57 +117,61 @@ impl<'a> Snapshot<'a> {
                     "invalid Lance data path"
                 );
                 let size = data.file_size_bytes.get().map(|x| x.get());
-                files.push((format!("{root}/data/{}", data.path), size));
+                add(format!("data/{}", data.path), size)?;
             }
             if let Some(d) = &f.deletion_file {
                 vortex_ensure!(
                     d.base_id.is_none(),
                     "external Lance deletion base unsupported"
                 );
-                files.push((
-                    format!("{root}/{}", relative_deletion_file_path(f.id, d)),
-                    None,
-                ));
+                add(relative_deletion_file_path(f.id, d), None)?;
             }
         }
-        Ok(Self {
-            root,
-            formats,
-            manifest,
-            files,
-        })
-    }
-
-    pub fn plan(
-        self,
-        pins: &Pins,
-        session: &VortexSession,
-        link: LinkEstimate,
-    ) -> VortexResult<Arc<Plan>> {
-        vortex_ensure!(pins.len() >= self.files.len(), "short Lance object list");
-        let mut index = HashMap::new();
-        for (i, (path, len)) in self.files.into_iter().enumerate() {
-            let len = len
-                .filter(|&n| n > 0)
-                .ok_or_else(|| vortex_err!("missing length for {path}"))?;
-            let key = path[self.root.len() + 1..].to_owned();
-            index.insert(key, (u32::try_from(i)?, len));
-            pins[i].get_or_init(|| Arc::new(immutable(path.into_bytes())));
-        }
-        let lookup = move |path: &str| {
-            index
-                .get(path)
-                .copied()
-                .ok_or_else(|| vortex_err!("missing Lance object {path}"))
+        let missing = index
+            .iter()
+            .filter(|(_, (_, len))| len.is_none())
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        let paths = missing
+            .iter()
+            .map(|path| format!("{root}/{path}"))
+            .collect::<Vec<_>>();
+        let finish = move |lengths: Vec<Option<u64>>| {
+            vortex_ensure!(lengths.len() == missing.len(), "short Lance object list");
+            for (path, length) in missing.into_iter().zip(lengths) {
+                index
+                    .get_mut(&path)
+                    .ok_or_else(|| vortex_err!("unknown Lance path {path}"))?
+                    .1 = length;
+            }
+            let lookup = |path: &str| {
+                index
+                    .get(path)
+                    .and_then(|&(number, len)| len.map(|l| (number, l)))
+                    .ok_or_else(|| vortex_err!("missing Lance object {path}"))
+            };
+            let table = Table::with_formats(&manifest, &root, lookup, &session, link, formats)?;
+            Ok(Lookup::Ready(Arc::new(table) as Arc<dyn Bound>))
         };
-        Ok(Table::with_formats(
-            self.manifest,
-            self.root,
-            lookup,
-            session,
-            link,
-            self.formats,
-        )?
-        .plan)
+        if paths.is_empty() {
+            finish(vec![])
+        } else {
+            Ok(Lookup::sizes(paths, finish))
+        }
+    }
+}
+
+impl Bound for Table {
+    fn dtype(&self) -> &DType {
+        self.plan.dtype()
+    }
+    fn count(&self) -> Count {
+        self.count
+    }
+    fn resident(&self) -> Option<Arc<Plan>> {
+        Some(Arc::clone(&self.plan))
+    }
+    fn plan(&self, _: Option<&BoundExpression>) -> VortexResult<Lookup<Arc<Plan>>> {
+        Ok(Lookup::Ready(Arc::clone(&self.plan)))
     }
 }
