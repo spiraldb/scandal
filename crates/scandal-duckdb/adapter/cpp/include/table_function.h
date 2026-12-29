@@ -12,6 +12,9 @@ extern "C" {
 #endif
 
 typedef struct duckdb_bind_result_ *duckdb_bind_result;
+// Returns the connection-owned store, initializing it once.
+void *duckdb_vx_connection_store(duckdb_client_context context, duckdb_vx_data (*create)(void));
+
 bool duckdb_vx_union_by_name(duckdb_bind_result result);
 duckdb_value duckdb_vx_file_constant(duckdb_bind_result result, size_t index);
 
@@ -76,14 +79,13 @@ typedef struct {
 } duckdb_vx_table_option;
 
 // Takes ownership of registration, including on failure. Option names are copied.
-// A table without an extension accepts one location without glob expansion.
+// Next registrations supply the stem for the scan, take and revision functions.
 duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                            const char *name,
                                            const char *extension,
                                            duckdb_vx_data registration,
                                            idx_t extra_args,
-                                           bool positions,
-                                           bool table,
+                                           bool next,
                                            const duckdb_vx_table_option *options,
                                            size_t option_count,
                                            bool replayable);

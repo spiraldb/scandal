@@ -106,6 +106,9 @@ duckdb_vx_readers duckdb_vx_readers_new(duckdb_client_context context, idx_t *th
 // Takes ownership. Either executes the reader once or frees it without running it.
 duckdb_state duckdb_vx_readers_schedule(duckdb_vx_readers readers, void *reader, duckdb_vx_error *error_out);
 
+// The caller helps complete the scheduled work, including nested metadata requests.
+duckdb_state duckdb_vx_readers_join(duckdb_vx_readers readers, duckdb_vx_error *error_out);
+
 // Drops those that have not begun a step and waits for the steps that run. No step begins later.
 void duckdb_vx_readers_end(duckdb_vx_readers readers);
 void duckdb_vx_readers_free(duckdb_vx_readers readers);

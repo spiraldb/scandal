@@ -130,6 +130,10 @@ extern "C" duckdb_state duckdb_vx_readers_schedule(duckdb_vx_readers readers, vo
     });
 }
 
+extern "C" duckdb_state duckdb_vx_readers_join(duckdb_vx_readers readers, duckdb_vx_error *error_out) {
+    return TryWrap(error_out, [&] { reinterpret_cast<TaskExecutor *>(readers)->WorkOnTasks(); });
+}
+
 extern "C" void duckdb_vx_readers_end(duckdb_vx_readers readers) {
     reinterpret_cast<TaskExecutor *>(readers)->CancelAndDrain();
 }
@@ -206,8 +210,9 @@ extern "C" duckdb_state duckdb_vx_path_size(duckdb_client_context context, const
     return TryWrap(error_out, [&] {
         auto &fs = FileSystem::GetFileSystem(*reinterpret_cast<ClientContext *>(context));
         const string name(path, len);
-        *exists = fs.FileExists(name);
-        *size = *exists ? fs.OpenFile(name, FileFlags::FILE_FLAGS_READ)->GetFileSize() : 0;
+        auto handle = fs.OpenFile(name, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
+        *exists = bool(handle);
+        *size = handle ? handle->GetFileSize() : 0;
     });
 }
 

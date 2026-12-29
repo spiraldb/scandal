@@ -7,7 +7,7 @@ use std::ptr;
 
 use crate::registration::Source;
 use cpp::duckdb_database;
-use scandal_next::format::{Argument, Source as NextSource};
+use scandal_next::format::Argument;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 
@@ -141,18 +141,11 @@ impl DatabaseRef {
             .map(CString::new)
             .transpose()
             .map_err(|_| vortex_err!("Invalid extension for {name}"))?;
-        let (positions, table) = match &scan.source {
-            Source::Next {
-                format: NextSource::File(_),
-                ..
-            } => (true, None),
-            Source::Next {
-                format: NextSource::Table(table),
-                ..
-            } => (table.positions(), Some(table)),
-            _ => (false, None),
+        let next = matches!(scan.source, Source::Next { .. });
+        let options = match &scan.source {
+            Source::Next { format, .. } => format.options(),
+            _ => &[],
         };
-        let options = table.map_or(&[][..], |t| t.options());
         let names = options
             .iter()
             .map(|spec| {
@@ -172,7 +165,6 @@ impl DatabaseRef {
                 required: spec.required,
             })
             .collect::<Vec<_>>();
-        let table = table.is_some();
         let arguments = scan.arguments;
         let replayable = scan.replayable;
         let registration = Data::from(Box::new(scan));
@@ -184,8 +176,7 @@ impl DatabaseRef {
                     extension.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     registration.into_ptr(),
                     arguments as cpp::idx_t,
-                    positions,
-                    table,
+                    next,
                     options.as_ptr(),
                     options.len(),
                     replayable,

@@ -23,6 +23,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
@@ -38,24 +39,25 @@
 
 namespace {
 
+struct ScanStore final : ClientContextState {
+    explicit ScanStore(duckdb_vx_data (*create)()) : data(reinterpret_cast<CData *>(create())) {
+    }
+    unique_ptr<CData> data;
+};
+
 // DuckDB's catalog and bound function copies share ownership of the Rust factory.
 struct TableScanInfo final : TableFunctionInfo {
-    TableScanInfo(string name_p, const char *extension_p, shared_ptr<CData> registration_p, bool positions_p, bool table_p, idx_t extra_args_p)
+    TableScanInfo(string name_p, const char *extension_p, shared_ptr<CData> registration_p, bool next_p, idx_t extra_args_p)
         : name(std::move(name_p)), lists_files(extension_p != nullptr),
           extension(extension_p ? extension_p : ""), registration(std::move(registration_p)),
-          positions(positions_p), table(table_p), extra_args(extra_args_p) {
-    }
-
-    bool HasPositions() const {
-        return positions;
+          next(next_p), extra_args(extra_args_p) {
     }
 
     string name;
     bool lists_files;
     string extension;
     shared_ptr<CData> registration;
-    bool positions;
-    bool table;
+    bool next;
     vector<pair<string, LogicalType>> required;
     vector<pair<string, LogicalType>> options;
     idx_t extra_args;
@@ -236,7 +238,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
     vector<string> arg_values;
     string position;
     auto option = input.named_parameters.find(Identifier("position"));
-    if (info.HasPositions() && option != input.named_parameters.end()) {
+    if (info.next && option != input.named_parameters.end()) {
         if (option->second.IsNull() || (position = StringValue::Get(option->second)).empty()) {
             throw BinderException("Expected a position column name");
         }
@@ -244,13 +246,39 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
     }
     auto rev = input.named_parameters.find(Identifier("revision"));
     string expected;
-    if (info.HasPositions() && rev != input.named_parameters.end()) {
+    if (info.next && rev != input.named_parameters.end()) {
         if (position.empty() || rev->second.IsNull() || (expected = StringValue::Get(rev->second)).empty()) {
             throw BinderException("revision requires a position name and a saved revision");
         }
         input.named_parameters.erase(rev);
     }
-    if (info.table && !info.lists_files) {
+    const idx_t args = !input.input_table_types.empty() ? 1 + info.extra_args : input.inputs.size();
+    for (idx_t idx = (info.lists_files || info.next) ? 1 : 0; idx < args; idx++) {
+        if (input.inputs.at(idx).IsNull()) {
+            if (info.next) {
+                throw BinderException("%s: %s must not be NULL", info.name, info.required.at(idx - 1).first);
+            }
+            throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
+        }
+        if (info.next) {
+            arg_values.push_back(input.inputs[idx].ToString());
+        } else {
+            arg_values.push_back(StringValue::Get(input.inputs[idx]));
+        }
+    }
+    // Encode named arguments in declaration order for stable replay and object keys.
+    for (const auto &entry : info.options) {
+        auto value = input.named_parameters.find(Identifier(entry.first));
+        if (value != input.named_parameters.end()) {
+            if (value->second.IsNull()) {
+                throw BinderException("%s: %s must not be NULL", info.name, entry.first);
+            }
+            arg_values.push_back(entry.first);
+            arg_values.push_back(value->second.ToString());
+            input.named_parameters.erase(value);
+        }
+    }
+    if (info.next && !info.lists_files) {
         if (input.inputs.at(0).IsNull()) {
             throw BinderException("%s: path must not be NULL", info.name);
         }
@@ -258,10 +286,8 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
     } else if (info.lists_files) {
         auto reader = MultiFileReader::CreateDefault(info.name);
         MultiFileOptions options;
-        if (!info.table) {
-            for (auto &kv : input.named_parameters) {
-                reader->ParseOption(kv.first, kv.second, options, context);
-            }
+        for (auto &kv : input.named_parameters) {
+            reader->ParseOption(kv.first, kv.second, options, context);
         }
         FileGlobInput glob(FileGlobOptions::DISALLOW_EMPTY, info.extension);
         glob.allow_empty = options.allow_empty;
@@ -270,7 +296,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         for (const auto &file : list->GetAllFiles()) {
             files.push_back(file.path);
         }
-        if (info.HasPositions() && !info.table && !files.empty()) {
+        if (info.next && !files.empty()) {
             options.AutoDetectHivePartitioning(*list, context);
             if (options.filename) {
                 constants.emplace_back(options.filename_column);
@@ -304,31 +330,6 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         }
         if (position.empty() || key == DConstants::INVALID_INDEX) {
             throw BinderException("position must name a UBIGINT input column");
-        }
-    }
-    const idx_t args = take ? 1 + info.extra_args : input.inputs.size();
-    for (idx_t idx = (info.lists_files || info.table) ? 1 : 0; idx < args; idx++) {
-        if (input.inputs.at(idx).IsNull()) {
-            if (info.table) {
-                throw BinderException("%s: %s must not be NULL", info.name, info.required.at(idx - 1).first);
-            }
-            throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
-        }
-        if (info.table) {
-            arg_values.push_back(input.inputs[idx].ToString());
-        } else {
-            arg_values.push_back(StringValue::Get(input.inputs[idx]));
-        }
-    }
-    // Encode named arguments in declaration order for stable replay and object keys.
-    for (const auto &entry : info.options) {
-        auto value = input.named_parameters.find(Identifier(entry.first));
-        if (value != input.named_parameters.end()) {
-            if (value->second.IsNull()) {
-                throw BinderException("%s: %s must not be NULL", info.name, entry.first);
-            }
-            arg_values.push_back(entry.first);
-            arg_values.push_back(value->second.ToString());
         }
     }
     const bool revision = input.table_function.function == Revision;
@@ -853,17 +854,17 @@ void ScanOptions(TableFunction &fn, const shared_ptr<TableScanInfo> &info, bool 
         parameter.SetName(Identifier(info->required[i].first));
         parameter.SetType(info->required[i].second);
     }
-    if (!info->HasPositions() && info->options.empty()) {
+    if (!info->next) {
         return;
     }
     fn.GetSignature().WithTypedKwargs("options", [info, revision](TypedKwargs &options) {
-        if (!revision && info->HasPositions()) {
+        if (!revision) {
             options.Add("position", LogicalType::VARCHAR).Add("revision", LogicalType::VARCHAR);
         }
         for (const auto &entry : info->options) {
             options.Add(Identifier(entry.first), entry.second);
         }
-        if (!info->table) {
+        if (info->lists_files) {
             options.Add("filename", LogicalType::ANY).Add("hive_partitioning", LogicalType::BOOLEAN)
                 .Add("allow_empty", LogicalType::BOOLEAN).Add("union_by_name", LogicalType::BOOLEAN);
         }
@@ -925,13 +926,22 @@ void *table_scan_ffi_bind(const FunctionData *bind_data) {
     return GetFfiBind(bind_data);
 }
 
+extern "C" void *duckdb_vx_connection_store(duckdb_client_context context, duckdb_vx_data (*create)()) {
+    try {
+        auto &client = *reinterpret_cast<ClientContext *>(context);
+        auto store = client.registered_state->GetOrCreate<ScanStore>("scandal_next_store", create);
+        return store->data->DataPtr();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                                       const char *name,
                                                       const char *extension,
                                                       duckdb_vx_data registration,
                                                       idx_t extra_args,
-                                                      bool positions,
-                                                      bool table,
+                                                      bool next,
                                                       const duckdb_vx_table_option *options,
                                                       size_t option_count,
                                                       bool replayable) {
@@ -940,7 +950,7 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
     DatabaseInstance &db = *wrapper.database->instance;
     try {
         shared_ptr<CData> owner(reinterpret_cast<CData *>(registration));
-        auto info = make_shared_ptr<TableScanInfo>(name, extension, std::move(owner), positions, table, extra_args);
+        auto info = make_shared_ptr<TableScanInfo>(next ? "next_" + string(name) : string(name), extension, std::move(owner), next, extra_args);
         for (size_t i = 0; i < option_count; ++i) {
             const auto &opt = options[i];
             const auto type = opt.kind == DUCKDB_TYPE_BIGINT ? LogicalType::BIGINT
@@ -949,8 +959,8 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
             auto &target = opt.required ? info->required : info->options;
             target.emplace_back(opt.name, type);
         }
-        TableFunctionSet functions {Identifier(name)};
-        if (info->lists_files || info->table) {
+        TableFunctionSet functions {Identifier(info->name)};
+        if (info->lists_files || info->next) {
             functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::VARCHAR}, replayable));
             if (info->lists_files) {
                 functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::LIST(LogicalType::VARCHAR)}, replayable));
@@ -962,10 +972,10 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         auto transaction = CatalogTransaction::GetSystemTransaction(db);
         CreateTableFunctionInfo create(std::move(functions));
         catalog.CreateFunction(transaction, create);
-        if (info->HasPositions()) {
+        if (info->next) {
             vector<LogicalType> args {info->lists_files ? LogicalType::ANY : LogicalType::VARCHAR};
             args.insert(args.end(), extra_args, LogicalType::VARCHAR);
-            Identifier rev_name("next_revision_" + info->name.substr(5));
+            Identifier rev_name("next_revision_" + string(name));
             TableFunction rev(rev_name, args, Revision, TableScanBind);
             rev.function_info = info;
             ScanOptions(rev, info, true);
@@ -975,7 +985,7 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
             CreateTableFunctionInfo rev_create(std::move(rev));
             catalog.CreateFunction(transaction, rev_create);
             args.emplace_back(LogicalType::TABLE);
-            Identifier take_name("next_take_" + info->name.substr(5));
+            Identifier take_name("next_take_" + string(name));
             TableFunction fn(take_name, args, nullptr, TableScanBind);
             fn.function_info = info;
             fn.projection_pushdown = true;

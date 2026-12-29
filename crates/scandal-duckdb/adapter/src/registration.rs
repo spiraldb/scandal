@@ -13,8 +13,6 @@ use vortex::session::VortexSession;
 use crate::ObjectReader;
 use crate::table_scan::LastFooter;
 use scandal_next::format::{Formats, Source as NextSource};
-use scandal_next::values::Store;
-use std::sync::OnceLock;
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
 pub struct BindInput<'a> {
@@ -101,7 +99,6 @@ pub(crate) enum Source {
     Next {
         format: NextSource,
         formats: Formats,
-        plans: Option<OnceLock<Arc<Store>>>,
     },
     Files {
         extension: String,
@@ -147,16 +144,12 @@ impl TableScan {
     }
 
     fn next(format: NextSource, formats: &Formats) -> Self {
-        let arguments = match &format {
-            NextSource::File(_) => 0,
-            NextSource::Table(table) => table.options().iter().filter(|spec| spec.required).count(),
-        };
+        let arguments = format.options().iter().filter(|spec| spec.required).count();
         Self::new(
             arguments,
             Source::Next {
                 format,
                 formats: formats.clone(),
-                plans: None,
             },
         )
     }
@@ -205,9 +198,7 @@ impl TableScan {
     /// this disabled.
     #[must_use]
     pub fn with_remote_footer_reuse(mut self) -> Self {
-        if let Source::Next { plans, .. } = &mut self.source {
-            *plans = Some(OnceLock::new());
-        } else if self.extension().is_some() {
+        if self.extension().is_some() {
             self.remote_footer_reuse = true;
             self.footer
                 .get_or_insert_with(|| Arc::new(LastFooter::default()));
@@ -228,7 +219,7 @@ impl TableScan {
                 NextSource::File(file) => {
                     Some(file.extensions().first().copied().unwrap_or_default())
                 }
-                NextSource::Table(table) => table.file_extension(),
+                NextSource::Table(_) => None,
             },
             Source::Files { extension, .. } => Some(extension),
             Source::Plan(_) => None,
@@ -244,37 +235,27 @@ impl crate::DatabaseRef {
         formats: Formats,
     ) -> VortexResult<()> {
         let functions = formats.functions()?;
-        for (name, format) in &functions {
+        for (stem, format) in &functions {
             vortex_ensure!(
-                !name.starts_with("next_take_") && !name.starts_with("next_revision_"),
-                "reserved DuckDB function {name}"
+                !stem.starts_with("take_") && !stem.starts_with("revision_"),
+                "reserved DuckDB function next_{stem}"
             );
-            if let NextSource::Table(table) = format
-                && table.positions()
-            {
-                for spec in table.options() {
-                    let key = spec.name;
-                    vortex_ensure!(
-                        !matches!(key.to_ascii_lowercase().as_str(), "position" | "revision"),
-                        "reserved {name} option {key}"
-                    );
-                }
+            for spec in format.options() {
+                let key = spec.name.to_ascii_lowercase();
+                let reserved = matches!(key.as_str(), "position" | "revision")
+                    || (matches!(format, NextSource::File(_))
+                        && matches!(
+                            key.as_str(),
+                            "filename" | "hive_partitioning" | "allow_empty" | "union_by_name"
+                        ));
+                vortex_ensure!(!reserved, "reserved next_{stem} option {key}");
             }
         }
-        for (name, format) in functions {
-            let scan = TableScan::next(format, &formats).with_session(session.clone());
-            let scan = match &scan.source {
-                Source::Next {
-                    format: NextSource::File(_),
-                    ..
-                } => scan.with_file_replay().with_remote_footer_reuse(),
-                Source::Next {
-                    format: NextSource::Table(table),
-                    ..
-                } if table.replayable() => scan.with_file_replay(),
-                _ => scan,
-            };
-            self.register_table_scan(&name, scan)?;
+        for (stem, format) in functions {
+            let scan = TableScan::next(format, &formats)
+                .with_session(session.clone())
+                .with_file_replay();
+            self.register_table_scan(&stem, scan)?;
         }
         Ok(())
     }
