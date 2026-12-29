@@ -45,7 +45,7 @@ fn bytes(path: &str, span: Span) -> VortexResult<ByteBuffer> {
 fn open(root: &Path, option: Option<(&str, String)>) -> VortexResult<Arc<Plan>> {
     let session = new_scan_session();
     let formats = Formats::new()
-        .file(scandal_next_parquet::FORMAT)
+        .file(scandal_next_parquet::Parquet)
         .table(Delta);
     let options = Options::from_iter(option.map(|(k, v)| (k.to_owned(), v)));
     let mut next = Delta.open(
@@ -94,8 +94,10 @@ fn open(root: &Path, option: Option<(&str, String)>) -> VortexResult<Arc<Plan>> 
                 bytes(&paths[s.object as usize], s)
             })?)?,
             Lookup::Ready(table) => {
-                let plan = table.resident().unwrap();
-                assert_eq!(table.count().exact(), plan.count(&session).exact());
+                let Lookup::Ready(plan) = table.plan(None)? else {
+                    panic!("incomplete snapshot")
+                };
+                assert_eq!(table.count(), plan.cardinality(&session));
                 return Ok(plan);
             }
         };

@@ -6786,11 +6786,13 @@ version = "0.1.0"
 dependencies = [
  "scandal-next",
  "scandal-next-arrow",
+ "scandal-next-delta",
  "scandal-next-duckdb",
+ "scandal-next-iceberg",
  "scandal-next-lance",
+ "scandal-next-lance-table",
  "scandal-next-parquet",
  "scandal-next-vortex",
- "vortex-error",
 ]
 
 [[package]]

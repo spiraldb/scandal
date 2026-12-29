@@ -2,8 +2,10 @@
 //! predicates see the directory evidence before visiting individual files.
 use std::sync::Arc;
 
-use scandal_next::format::{Argument, Formats, Lookup, Options, Table, TableFormat};
-use scandal_next::plan::{Cell, Count, Plan, Span, Step};
+use scandal_next::format::{
+    Argument, Cardinality, Formats, Lookup, OptionSpec, Options, Table, TableFormat,
+};
+use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_next::scan::LinkEstimate;
 use serde_json::Value;
 use vortex_array::{dtype::DType, expr::BoundExpression};
@@ -29,18 +31,15 @@ struct Bind {
 
 struct Bound {
     plan: Arc<Plan>,
-    count: Count,
+    count: Option<Cardinality>,
 }
 
 impl Table for Bound {
     fn dtype(&self) -> &DType {
         self.plan.dtype()
     }
-    fn count(&self) -> Count {
+    fn count(&self) -> Option<Cardinality> {
         self.count
-    }
-    fn resident(&self) -> Option<Arc<Plan>> {
-        Some(Arc::clone(&self.plan))
     }
     fn plan(&self, _: Option<&BoundExpression>) -> VortexResult<Lookup<Arc<Plan>>> {
         Ok(Lookup::Ready(Arc::clone(&self.plan)))
@@ -51,10 +50,18 @@ impl TableFormat for Delta {
     fn name(&self) -> &str {
         "delta"
     }
-    fn options(&self) -> &[(&str, Argument)] {
+    fn options(&self) -> &[OptionSpec] {
         &[
-            ("version", Argument::Unsigned),
-            ("timestamp", Argument::Integer),
+            OptionSpec {
+                name: "version",
+                kind: Argument::Unsigned,
+                required: false,
+            },
+            OptionSpec {
+                name: "timestamp",
+                kind: Argument::Integer,
+                required: false,
+            },
         ]
     }
     fn open(
@@ -281,7 +288,7 @@ impl Bind {
         let snapshot = Snapshot::replay(parts, commits)?;
         let plan = snapshot.plan(&self.root, &self.formats, &self.session, self.link)?;
         Ok(Lookup::Ready(Arc::new(Bound {
-            count: plan.count(&self.session),
+            count: plan.cardinality(&self.session),
             plan,
         })))
     }

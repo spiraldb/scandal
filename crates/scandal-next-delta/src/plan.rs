@@ -100,7 +100,7 @@ impl Snapshot {
             let vector = Vector::new(&add["deletionVector"], &mut object)?;
             let mut count = metrics.rows.map_or_else(
                 || Count::unknown(Directory::STRIDE),
-                |rows| Count::new(rows).file(&format),
+                |rows| Count::new(rows).file(format.as_ref()),
             );
             if let Some(dv) = &vector {
                 vortex_ensure!(
@@ -141,7 +141,12 @@ impl Snapshot {
                 Ok(Step::Ready(bound, 0))
             });
             let Some(rows) = rows else { return footer };
-            let file = Arc::new(Plan::file(rows, schema.dtype.clone(), footer, &format));
+            let file = Arc::new(Plan::file(
+                rows,
+                schema.dtype.clone(),
+                footer,
+                format.as_ref(),
+            ));
             let session = open_session.clone();
             let f = Arc::clone(&data[i]);
             Cell::read(Cell::ready(file), move |p| {
