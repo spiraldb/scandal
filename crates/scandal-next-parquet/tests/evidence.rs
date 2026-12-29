@@ -21,10 +21,10 @@ use parquet::file::metadata::{
 };
 use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::kernel::RowSet;
-use scandal::operator::scan::Cardinality;
-use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
+use scandal_next::kernel::RowSet;
+use scandal_next::operator::scan::Cardinality;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Evidence, NullsOrder, Plan, SortDirection};
 use scandal_next::scan::{Config, Query, Scan, Wanted};
 use scandal_next_parquet::{open, open_projected};
@@ -116,7 +116,7 @@ fn ranges_with(
     expected: usize,
     store: Option<Arc<scandal_next::values::Store>>,
 ) -> Vec<Range<u64>> {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut rng = common::Rng(1);
     let plan = common::load(&mut rng, open, file, &session).unwrap();
     // Keep groups below the file, including when the footer was loaded by the host.
@@ -278,7 +278,7 @@ fn an_unselective_equality_stops_buying_indexes() {
 
 #[test]
 fn projection_keeps_only_the_leading_sort_keys() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut rng = common::Rng(1);
     let props = WriterProperties::builder()
         .set_sorting_columns(Some(vec![
@@ -422,7 +422,7 @@ fn page_zones_rebind_both_physical_indexes() {
         len(column.column_index_range().unwrap()) + len(column.offset_index_range().unwrap());
     let store = scandal_next::values::Store::new(1 << 20);
     for expected in [size, 0] {
-        let session = scandal::session::new_scan_session();
+        let session = scandal_next::session::new_scan_session();
         let plan = common::load(&mut common::Rng(1), open, &file, &session).unwrap();
         let x = plan.get(0).unwrap().field(0).unwrap();
         let zones = x
@@ -484,7 +484,7 @@ fn warm_page_indexes_still_prune_each_group() {
 
 #[test]
 fn unsigned_legacy_order_is_not_a_sort_proof() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let props = WriterProperties::builder()
         .set_sorting_columns(Some(vec![SortingColumn {
             column_idx: 0,
@@ -563,7 +563,7 @@ fn packed_codes_suggest_a_domain_but_long_runs_hide_the_width() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let plan = common::load(&mut common::Rng(1), open, &bytes.into(), &session).unwrap();
     let domain = |i| {
         plan.column_facts(FieldOrdinal(i), &mut session.create_execution_ctx())

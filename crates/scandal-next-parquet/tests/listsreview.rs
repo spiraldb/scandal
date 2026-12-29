@@ -16,14 +16,15 @@ mod image;
 use arrow_array::{Array, Int64Array, ListArray};
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field};
-use scandal::plan::{AggRequest, Emit, FieldPath, UnnestNullHandling as Policy, UnnestSpec};
 use scandal_next::counters;
+use scandal_next::plan::{AggRequest, Emit, UnnestNullHandling as Policy, UnnestSpec};
 use scandal_next::plan::{Children, ColumnPlan as C, Plan, Span};
 use scandal_next::scan::{Query, Wanted};
 use std::sync::{Arc, LazyLock, Mutex};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::sum::Sum};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
+use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::{
     DType,
     Nullability::{NonNullable as N, Nullable as Y},
@@ -34,7 +35,7 @@ use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_expr::{Lambda, col, get_item, gt, lit, pack, root, var};
 use vortex_functions::expr::{in_list, list_length, list_sum, list_transform};
 use vortex_session::VortexSession;
-static S: LazyLock<VortexSession> = LazyLock::new(scandal::session::new_scan_session);
+static S: LazyLock<VortexSession> = LazyLock::new(scandal_next::session::new_scan_session);
 
 fn ints(v: impl IntoIterator<Item = i64>) -> Arc<C> {
     C::resident(PrimitiveArray::from_iter(v).into_array())
@@ -605,8 +606,8 @@ fn work() {
     }
 }
 
-use scandal::kernel::RowSet;
 use scandal_next::condition::{Zone, ZoneTable};
+use scandal_next::kernel::RowSet;
 use scandal_next::plan::{Cell, Evidence};
 #[test]
 fn sparse_delete() {

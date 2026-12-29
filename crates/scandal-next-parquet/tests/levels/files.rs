@@ -20,10 +20,10 @@ use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::properties::{WriterProperties, WriterVersion};
-use scandal::kernel::RowSet;
+use scandal_next::kernel::RowSet;
+use scandal_next_parquet::SparseChunkReader;
 use scandal_next_parquet::levels::{Carry, Counts, Layer, Node, Path, indexed_rows};
-use scandal_parquet::pages::SparseChunkReader;
-use scandal_parquet::shredded_pack::nested_pages;
+use scandal_next_parquet::nested_pages;
 
 use crate::common::Rng;
 

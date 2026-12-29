@@ -33,7 +33,7 @@ use parquet::file::metadata::KeyValue;
 use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
-use scandal::kernel::RowSet;
+use scandal_next::kernel::RowSet;
 use scandal_next_parquet::open;
 use vortex_expr::{col, eq, lit, or};
 
@@ -63,7 +63,7 @@ fn a_filter_and_a_projection_match_the_source_batch() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(or)
     };
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (mut total, mut queries, mut selected) = (Counts::default(), 0, 0);
     let types: Vec<_> = types()
         .into_iter()
@@ -142,7 +142,7 @@ fn clustered_hits() {
         .reduce(or)
         .unwrap();
     let batch = RecordBatch::try_from_iter([("WatchID", key), ("URL", url)]).unwrap();
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let want = expected(&batch, Some(&filter), &[1], &session);
     assert_eq!(want.len(), 4);
     // First let the suffix pay for the index, then force a separate request.

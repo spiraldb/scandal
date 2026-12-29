@@ -33,7 +33,7 @@ use parquet::basic::Compression;
 use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
 use parquet::file::properties::WriterVersion;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::Span;
 use scandal_next::scan::{Stats, Wanted};
 use scandal_next_parquet::{open, open_projected};
@@ -46,7 +46,7 @@ use common::{Rng, concat, expected, scan};
 
 #[test]
 fn list_states() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([
         None,
         Some(vec![]),
@@ -93,7 +93,7 @@ fn project(
 
 #[test]
 fn child_path_masks_null_ancestors() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch = random::table(&mut Rng(55), 200);
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
@@ -117,7 +117,7 @@ fn child_path_masks_null_ancestors() {
 
 #[test]
 fn validity_and_projected_child_share_one_chunk() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch = random::table(&mut Rng(55), 200);
     let props = WriterProperties::builder()
         .set_key_value_metadata(Some(vec![KeyValue::new("pad".into(), "x".repeat(65536))]))
@@ -173,7 +173,7 @@ fn nested_file(rng: &mut Rng) -> (RecordBatch, Bytes) {
 }
 
 fn nested_queries(fields: &[usize]) {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut total = readers::Totals::default();
     for seed in 0..100 {
         let mut rng = Rng(seed);
@@ -194,7 +194,7 @@ fn serial_lists_and_maps() {
 
 #[test]
 fn serial_nullable_struct() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut rng = Rng(55);
     let (batch, file) = nested_file(&mut rng);
     assert!(batch.schema().field(1).is_nullable());
@@ -210,7 +210,7 @@ fn serial_structs() {
 
 #[test]
 fn split_points_against_arrow() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let count = std::env::var("NESTED_FILES")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -258,7 +258,7 @@ fn split_points_against_arrow() {
 
 #[test]
 fn nested_null_test_never_opens_the_v2_value_suffix() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch = random::table(&mut Rng(55), 200).project(&[0, 1]).unwrap();
     let props = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_2_0)
@@ -273,7 +273,7 @@ fn nested_null_test_never_opens_the_v2_value_suffix() {
         .unwrap();
     let (start, len) = meta.row_group(0).column(2).byte_range();
     let raw = file.slice(start as usize..(start + len) as usize);
-    let page = scandal_parquet::pages::decompress::FastPageDecompressor::v2_levels(&raw)
+    let page = scandal_next_parquet::FastPageDecompressor::v2_levels(&raw)
         .unwrap()
         .unwrap();
     // Keep both level streams intact but make the encoded values unreadable.
@@ -293,7 +293,7 @@ mod nested_stats;
 
 #[test]
 fn footer_includes_null_structs_in_leaf_statistics() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch = nested_stats::batch(true);
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();

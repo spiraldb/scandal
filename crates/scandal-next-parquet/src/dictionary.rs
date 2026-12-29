@@ -3,15 +3,15 @@
 use std::sync::Arc;
 use vortex_error::VortexExpect;
 
+use crate::pages::decompress::FastPageDecompressor;
+use crate::pages::vortex_page::decode::finalize_validity;
+use crate::pages::vortex_page::dict_array::append_dict_codes;
+use crate::pages::{PageValidity, ParquetDictDecoder};
 use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
 use scandal_next::plan::{Buffer, Cell, ColumnPlan, Span, Step};
-use scandal_parquet::pages::decompress::FastPageDecompressor;
-use scandal_parquet::pages::vortex_page::decode::finalize_validity;
-use scandal_parquet::pages::vortex_page::dict_array::append_dict_codes;
-use scandal_parquet::pages::{PageValidity, ParquetDictDecoder};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::builtins::ArrayBuiltins;
@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn filtered_tail_keeps_the_first_pages_codes_in_place() {
-        let ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let ctx = ExecutionCtx::new(scandal_next::session::new_scan_session());
         let mut out = Codes::new(192, ctx.allocator());
         let valid = PageValidity::NonNullable(128);
         // Hybrid RLE, width one. A full page of zeros, then two runs of 64.

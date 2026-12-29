@@ -1,7 +1,7 @@
 //! Keep RLE counts intact and unpack literals with parquet-rs in bounded batches.
 
+use crate::pages::HybridRleDecoder;
 use parquet::util::bit_util::BitPacking;
-use scandal_parquet::pages::HybridRleDecoder;
 use vortex_buffer::{collect_bool_word, read_u64_le};
 
 use super::Result;

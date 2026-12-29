@@ -9,10 +9,10 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use vortex_buffer::ByteBuffer;
 
+use crate::ParquetSchemaMap;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{ColumnChunkMetaData, FooterTail, ParquetMetaData, RowGroupMetaData};
 use scandal_next::plan::{Cell, Plan, Span, Step};
-use scandal_parquet::ParquetSchemaMap;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -136,7 +136,7 @@ fn open_file(
 ) -> Cell<Arc<Plan>> {
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
-    scandal_parquet::pages::vortex_page::register_parquet_page_kernels(session);
+    crate::pages::vortex_page::register_parquet_page_kernels(session);
     let session = session.clone();
     let decode = session.clone();
     let parsed = Cell::read((tail, None::<Span>), move |(last, prefix)| {

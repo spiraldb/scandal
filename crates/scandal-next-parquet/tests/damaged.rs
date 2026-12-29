@@ -137,7 +137,7 @@ fn finish(
 
 /// Whether the rows are those that were written.
 fn check(file: &Bytes, filter: Option<Expression>) -> VortexResult<bool> {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (got, stats) = scan(&mut Rng(1), open, file, filter.as_ref(), &[0, 1], &session)?;
     // Whatever the footer says, the scan holds no more than the two columns.
     assert!(

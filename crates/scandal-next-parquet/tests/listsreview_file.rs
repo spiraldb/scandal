@@ -25,11 +25,12 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use scandal::plan::{Emit, FieldPath, UnnestNullHandling, UnnestSpec};
 use scandal_next::plan::Plan;
+use scandal_next::plan::{Emit, UnnestNullHandling, UnnestSpec};
 use scandal_next::scan::{Query, Wanted};
 use scandal_next_parquet::open;
 use std::sync::Arc;
+use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::{Field as VField, Nullability::NonNullable};
 use vortex_expr::{Lambda, col, eq, get_item, gt, lit, pack, var};
 use vortex_functions::expr::{is_null, list_transform};
@@ -65,7 +66,7 @@ fn write(
 
 #[test]
 fn unnest_path() {
-    let s = scandal::session::new_scan_session();
+    let s = scandal_next::session::new_scan_session();
     let l = ListArray::from_iter_primitive::<Int32Type, _, _>([
         Some(vec![Some(10), Some(11)]),
         Some(vec![]),
@@ -117,7 +118,7 @@ fn parent_filter_external_indexes() {
 }
 
 fn filtered(metadata: Option<Vec<KeyValue>>) {
-    let s = scandal::session::new_scan_session();
+    let s = scandal_next::session::new_scan_session();
     let l = ListArray::from_iter_primitive::<Int32Type, _, _>(
         (0..4096).map(|i| Some((0..16).map(|j| Some(i * 16 + j)).collect::<Vec<_>>())),
     );
@@ -203,7 +204,7 @@ fn filtered(metadata: Option<Vec<KeyValue>>) {
 
 #[test]
 fn separate_point_fields_and_cheap_struct_flags() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let n = 4096;
     let x = Arc::new(Int32Array::from_iter_values(0..n * 4)) as ArrayRef;
     let y = Arc::new(Int32Array::from_iter_values(100..100 + n * 4)) as ArrayRef;
@@ -262,7 +263,7 @@ fn separate_point_fields_and_cheap_struct_flags() {
 
 #[test]
 fn parent_with_only_a_list() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let list = ListArray::from_iter_primitive::<Int32Type, _, _>([
         Some(vec![Some(1)]),
         None,

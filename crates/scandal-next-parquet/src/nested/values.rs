@@ -3,6 +3,10 @@
 use std::sync::Arc;
 use vortex_error::VortexExpect;
 
+use crate::chunk::uses_dictionary;
+use crate::pages::PageValidity;
+use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout};
+use crate::shredded_pack::import_arrow_to_vortex;
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
     UInt32Array,
@@ -18,10 +22,6 @@ use parquet::data_type::{
 use parquet::decoding::get_decoder;
 use parquet::schema::types::ColumnDescPtr;
 use scandal_next::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
-use scandal_parquet::chunk::uses_dictionary;
-use scandal_parquet::pages::PageValidity;
-use scandal_parquet::pages::vortex_page::decode::{PageAccumulator, PageLayout};
-use scandal_parquet::shredded_pack::import_arrow_to_vortex;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::{ChunkedArray, ConstantArray};

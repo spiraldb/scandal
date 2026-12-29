@@ -3,23 +3,20 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::Bytes;
-use parquet::basic::{Encoding, Type as PhysicalType};
-use parquet::file::metadata::ColumnChunkMetaData;
-use parquet::schema::types::ColumnDescPtr;
-use scandal::plan::RowSet;
-use scandal_next::plan::{
-    Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Span, Step,
-};
-use scandal_parquet::chunk::{data_page_encodings, is_all_dictionary_encoded, uses_dictionary};
-use scandal_parquet::pages::array_reader::try_decode_flat_column_via_array_reader;
-use scandal_parquet::pages::decompress::FastPageDecompressor;
-use scandal_parquet::pages::vortex_page::decode::{
+use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
+use crate::pages::decompress::FastPageDecompressor;
+use crate::pages::vortex_page::decode::{
     PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
 };
-use scandal_parquet::pages::vortex_page::{ParquetPage, ParquetPageData};
-use scandal_parquet::pages::{
-    DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder,
+use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
+use crate::pages::{DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder};
+use bytes::Bytes;
+use parquet::basic::{Encoding, PageType, Type as PhysicalType};
+use parquet::file::metadata::ColumnChunkMetaData;
+use parquet::schema::types::ColumnDescPtr;
+use scandal_next::plan::RowSet;
+use scandal_next::plan::{
+    Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Span, Step,
 };
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::builtins::ArrayBuiltins;
@@ -525,4 +522,73 @@ impl Pages {
         }
         self.chunk.promote(out.finish(&self.chunk.dtype, None)?)
     }
+}
+
+/// Returns `true` iff `col_meta` has a dictionary page AND either
+/// `page_encoding_stats_mask` / `page_encoding_stats` proves **100%** of data pages are
+/// dictionary-encoded, or (when encoding stats are omitted on non-`BOOLEAN` chunks)
+/// `col_meta.encodings()` contains dictionary encoding and no non-dictionary value encoding.
+#[must_use]
+#[allow(deprecated)]
+pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
+    if col_meta.column_type() == PhysicalType::INT96 {
+        return false;
+    }
+    let Some(dict_off) = col_meta.dictionary_page_offset() else {
+        return false;
+    };
+    let data_off = col_meta.data_page_offset();
+    if dict_off < 0 || data_off <= dict_off {
+        return false;
+    }
+
+    let mut encodings = data_page_encodings(col_meta).peekable();
+    if encodings.peek().is_some() {
+        return encodings.all(uses_dictionary);
+    }
+
+    // Without `page_encoding_stats`, only treat the chunk as 100%-dict when no other value
+    // encoding (like `PLAIN`, `DELTA_*`, `BYTE_STREAM_SPLIT`, `ALP`) appears in `encodings()`.
+    // (For `BOOLEAN`, `RLE`/`BIT_PACKED` can be value encodings rather than level encodings.)
+    if col_meta.column_type() == PhysicalType::BOOLEAN {
+        return false;
+    }
+    let mut saw_dict = false;
+    for enc in col_meta.encodings() {
+        if uses_dictionary(enc) {
+            saw_dict = true;
+        } else if !matches!(enc, Encoding::RLE | Encoding::BIT_PACKED) {
+            return false;
+        }
+    }
+    saw_dict
+}
+
+/// Only data pages count. A PLAIN dictionary page says nothing about fallback.
+pub fn data_page_encodings(meta: &ColumnChunkMetaData) -> impl Iterator<Item = Encoding> + '_ {
+    let mask = meta
+        .page_encoding_stats_mask()
+        .into_iter()
+        .flat_map(|mask| mask.encodings());
+    let stats = meta
+        .page_encoding_stats()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.count > 0
+                && matches!(
+                    entry.page_type,
+                    PageType::DATA_PAGE | PageType::DATA_PAGE_V2
+                )
+        })
+        .map(|entry| entry.encoding);
+    mask.chain(stats)
+}
+
+#[allow(deprecated)]
+pub fn uses_dictionary(encoding: Encoding) -> bool {
+    matches!(
+        encoding,
+        Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+    )
 }

@@ -9,7 +9,7 @@ use vortex_error::VortexExpect;
 
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
-use scandal::kernel::RowSet;
+use scandal_next::kernel::RowSet;
 
 pub use counts::{Counts, indexed_rows};
 use runs::Runs;

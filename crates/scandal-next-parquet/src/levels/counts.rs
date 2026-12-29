@@ -2,10 +2,10 @@
 
 use std::ops::Range;
 
+use crate::pages::PageRangePlanner;
 use parquet::column::page::Page;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal_parquet::pages::PageRangePlanner;
 
 use super::Result;
 

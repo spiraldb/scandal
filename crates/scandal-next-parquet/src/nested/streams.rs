@@ -2,13 +2,13 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::pages::decompress::FastPageDecompressor as Fast;
+use crate::pages::{PageValidity, SparseChunkReader};
+use crate::shredded_pack::nested_pages;
 use bytes::Bytes;
 use parquet::column::page::Page;
-use scandal::kernel::RowSet;
+use scandal_next::kernel::RowSet;
 use scandal_next::plan::{Cell, ColumnPlan as Plan, Step};
-use scandal_parquet::pages::decompress::FastPageDecompressor as Fast;
-use scandal_parquet::pages::{PageValidity, SparseChunkReader};
-use scandal_parquet::shredded_pack::nested_pages;
 use vortex_array::IntoArray;
 use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable};

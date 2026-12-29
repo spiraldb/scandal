@@ -3,26 +3,31 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use crate::metadata::ParquetSchemaMap;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
 use arrow_array::{Array, ArrayRef as ArrowArrayRef, BooleanArray};
 use arrow_schema::{DataType, Field};
 use arrow_select::nullif::nullif;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use parquet::basic::{ColumnOrder, ConvertedType, LogicalType, Type as PhysicalType};
+use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::page_index::PageIndexProvider;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::decode_column_index;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use parquet::file::statistics::Statistics;
-use scandal::plan::FieldOrdinal;
+use parquet::schema::types::ColumnDescriptor;
 use scandal_next::condition::{InclusiveUpper, ZoneColumns, ZoneTable};
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Step};
-use scandal_parquet::ParquetStatsExtractor;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, IntoArray};
+use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_err};
+use vortex_session::VortexSession;
 
 use crate::chunk::Chunk;
 use crate::dictionary::Dictionary;
@@ -368,5 +373,115 @@ impl PageIndexProvider for OneChunk {
     }
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// Hardened statistics extractor wrapping `parquet::arrow::arrow_reader::statistics::StatisticsConverter`.
+pub struct ParquetStatsExtractor;
+
+impl ParquetStatsExtractor {
+    /// Returns `true` iff `column_order` defines a valid min/max total/type ordering for `col_descr`.
+    #[must_use]
+    pub(crate) fn is_column_order_sound(
+        col_descr: &ColumnDescriptor,
+        column_order: Option<ColumnOrder>,
+    ) -> bool {
+        let phys = col_descr.physical_type();
+        let order = column_order.unwrap_or(ColumnOrder::UNDEFINED);
+        match order {
+            ColumnOrder::UNKNOWN => false,
+            ColumnOrder::UNDEFINED => {
+                // Pre-2.4.0 signed comparison is UNSOUND for BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY,
+                // INT96, and unsigned logical/converted integer types.
+                if matches!(
+                    phys,
+                    PhysicalType::BYTE_ARRAY
+                        | PhysicalType::FIXED_LEN_BYTE_ARRAY
+                        | PhysicalType::INT96
+                ) {
+                    return false;
+                }
+                !Self::is_unsigned_integer(col_descr)
+            }
+            ColumnOrder::INT96_TIMESTAMP_ORDER => phys == PhysicalType::INT96,
+            ColumnOrder::IEEE_754_TOTAL_ORDER => {
+                matches!(phys, PhysicalType::FLOAT | PhysicalType::DOUBLE)
+                    || col_descr.logical_type_ref() == Some(&LogicalType::Float16)
+            }
+            ColumnOrder::TYPE_DEFINED_ORDER(sort_order) => {
+                if phys == PhysicalType::INT96 {
+                    return false;
+                }
+                !matches!(sort_order, parquet::basic::SortOrder::UNDEFINED)
+            }
+        }
+    }
+
+    /// Whether the bounds that `schema`'s file records for a leaf can be trusted, for its order
+    /// and for its writer.
+    #[must_use]
+    pub fn has_sound_bounds(
+        schema: &ParquetSchemaMap,
+        metadata: &ParquetMetaData,
+        leaf: usize,
+    ) -> bool {
+        let column = metadata.file_metadata().schema_descr().column(leaf);
+        Self::bounds_sound(metadata, leaf, &column, schema.signed_decimal_bytes)
+    }
+
+    fn bounds_sound(
+        metadata: &ParquetMetaData,
+        leaf: usize,
+        column: &ColumnDescriptor,
+        signed_decimal_bytes: bool,
+    ) -> bool {
+        // A signed comparison of every byte can invert the order even
+        // within one sign. Neither extreme is safe for pruning or answers.
+        if signed_decimal_bytes
+            && matches!(
+                column.physical_type(),
+                PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+            )
+            && (matches!(column.logical_type_ref(), Some(LogicalType::Decimal(_)))
+                || column.converted_type() == ConvertedType::DECIMAL)
+        {
+            return false;
+        }
+        Self::is_column_order_sound(column, Some(metadata.file_metadata().column_order(leaf)))
+    }
+
+    fn is_unsigned_integer(col_descr: &ColumnDescriptor) -> bool {
+        if let Some(LogicalType::Integer(int_ty)) = col_descr.logical_type_ref()
+            && !int_ty.is_signed
+        {
+            return true;
+        }
+        matches!(
+            col_descr.converted_type(),
+            ConvertedType::UINT_8
+                | ConvertedType::UINT_16
+                | ConvertedType::UINT_32
+                | ConvertedType::UINT_64
+        )
+    }
+
+    pub fn import_stat_bounds_array(
+        arr: ArrowArrayRef,
+        arrow_field: &Field,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        if arrow_field.extension_type_name().is_none()
+            && matches!(arrow_field.data_type(), DataType::FixedSizeBinary(_))
+        {
+            let bin_arr = arrow_cast::cast(arr.as_ref(), &DataType::Binary)
+                .map_err(|e| vortex_err!("{e}"))?;
+            let bin_field = Field::new(
+                arrow_field.name(),
+                DataType::Binary,
+                arrow_field.is_nullable(),
+            );
+            return session.arrow().from_arrow_array(bin_arr, &bin_field);
+        }
+        session.arrow().from_arrow_array(arr, arrow_field)
     }
 }

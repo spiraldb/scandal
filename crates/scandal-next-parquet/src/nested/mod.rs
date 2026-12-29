@@ -9,6 +9,8 @@ mod values;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::pages::{PageRangePlanner, SparseChunkReader};
+use crate::shredded_pack::{count_arrow_leaves, import_arrow_to_vortex, nested_pages};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef as ArrowArray, RecordBatch};
 use arrow_schema::{DataType, FieldRef};
@@ -21,8 +23,6 @@ use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use scandal_next::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
-use scandal_parquet::pages::{PageRangePlanner, SparseChunkReader};
-use scandal_parquet::shredded_pack::{count_arrow_leaves, import_arrow_to_vortex, nested_pages};
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, IntoArray};

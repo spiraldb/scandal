@@ -8,19 +8,19 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
-use scandal_parquet::pages::decompress::FastPageDecompressor;
+use scandal_next_parquet::FastPageDecompressor;
 use vortex_expr::{col, eq, lit};
 
 use super::project;
 use crate::common::{Rng, concat, expected};
-use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::scan::{Config, Query, Scan, Wanted};
 use scandal_next_parquet::open_projected;
 
 #[test]
 fn point_pages() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let rows = 40_000;
     let point = 23_417;
     let fields = ["x", "y"].map(|name| Field::new(name, DataType::Int32, false));

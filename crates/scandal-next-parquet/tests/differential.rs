@@ -30,9 +30,9 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
-use scandal::plan::AggRequest;
-use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
+use scandal_next::plan::AggRequest;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Directory, Evidence, Need, Object, Plan, Shape};
 use scandal_next::scan::{Config, Query, Scan, Wanted};
 use scandal_next::values::Store;
@@ -138,7 +138,7 @@ fn matches_parquet_rs() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(or)
     };
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 300));
     let (mut skipped, mut refined, mut selected, mut fallback) = (0, 0, 0, 0);
     for seed in first..first + count {
@@ -232,7 +232,7 @@ fn several_files_match_parquet_rs() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(or)
     };
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 150));
     let (mut limited, mut selected) = (0, 0);
     for seed in first..first + count {
@@ -307,7 +307,7 @@ fn several_files_match_parquet_rs() {
 
 #[test]
 fn a_flat_filter_can_project_a_nested_column() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let list = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([
         Some(vec![Some(1)]),
         None,
@@ -334,7 +334,7 @@ fn a_flat_filter_can_project_a_nested_column() {
 
 #[test]
 fn held_tail_crossing_chunk() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let values = Arc::new(Int64Array::from_iter_values(0..10000)) as ArrayRef;
     let batch = RecordBatch::try_from_iter([("x", values)]).unwrap();
     let props = WriterProperties::builder()
@@ -359,10 +359,10 @@ fn held_tail_crossing_chunk() {
 /// pyarrow 3 compared the bytes of decimals as signed, so the bounds in its files are wrong.
 #[test]
 fn decimals_of_old_writers_match_parquet_rs() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     for name in ["plain", "dict"] {
         let path = format!(
-            "{}/../scandal-parquet/tests/data/pyarrow3_decimal9_{name}.parquet",
+            "{}/tests/data/pyarrow3_decimal9_{name}.parquet",
             env!("CARGO_MANIFEST_DIR")
         );
         let file = Bytes::from(std::fs::read(path).unwrap());
@@ -394,7 +394,7 @@ fn decimals_of_old_writers_match_parquet_rs() {
 
 #[test]
 fn footer_zones_are_scan_work() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch =
         RecordBatch::try_from_iter([("a", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef)])
             .unwrap();
@@ -442,7 +442,7 @@ fn footer_zones_are_scan_work() {
 
 #[test]
 fn independent_indexes_and_shared_dictionary() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let column =
         StringArray::from_iter_values((0..1024).map(|i| if i % 2 == 0 { "a" } else { "b" }));
     let batch = RecordBatch::try_from_iter([("text", Arc::new(column) as ArrayRef)]).unwrap();
@@ -505,7 +505,7 @@ fn independent_indexes_and_shared_dictionary() {
 
 #[test]
 fn coarse_mixed_headers_do_not_need_a_decompressed_dictionary() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let column = StringArray::from_iter_values((0..1024).map(|i| {
         if i < 256 {
             "same".to_owned()
@@ -545,7 +545,7 @@ fn coarse_mixed_headers_do_not_need_a_decompressed_dictionary() {
 
 #[test]
 fn audit_truncated_unicode_and_dictionary_fallback() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let text =
         StringArray::from_iter_values((0..256).map(|i| format!("é猫\u{10ffff}suffix{i:03}")));
     let floats = Float64Array::from_iter(
@@ -571,7 +571,7 @@ fn audit_truncated_unicode_and_dictionary_fallback() {
     writer.write(&batch).unwrap();
     let metadata = writer.close().unwrap();
     let chunk = metadata.row_group(0).column(0);
-    let encodings = scandal_parquet::chunk::data_page_encodings(chunk).collect::<Vec<_>>();
+    let encodings = scandal_next_parquet::data_page_encodings(chunk).collect::<Vec<_>>();
     assert!(
         encodings.contains(&Encoding::RLE_DICTIONARY) && encodings.contains(&Encoding::PLAIN),
         "{encodings:?}"
@@ -590,7 +590,7 @@ mod exact;
 
 #[test]
 fn exact_constant_i32() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     exact::constant(open, &session, |_seed, batch| {
         write(&mut Rng(_seed), batch).0
     });
@@ -598,19 +598,19 @@ fn exact_constant_i32() {
 
 #[test]
 fn exact_random_files() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     exact::random(open, &session, |_rng, batch| write(_rng, batch).0);
 }
 
 #[test]
 #[ignore = "requires EXACT_FILE, EXACT_FIELD and EXACT_MID"]
 fn exact_reads() {
-    exact::measure(open, &scandal::session::new_scan_session())
+    exact::measure(open, &scandal_next::session::new_scan_session())
 }
 
 #[test]
 fn exact_numeric_flags_are_independent() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch =
         RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(vec![17, 41])) as ArrayRef)])
             .unwrap();
@@ -708,7 +708,7 @@ mod extremes;
 
 #[test]
 fn exact_extremes_and_repeated_file() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     extremes::check(&session, |batch| {
         let props = WriterProperties::builder()
             .set_statistics_truncate_length(Some(9))
@@ -723,7 +723,7 @@ fn exact_extremes_and_repeated_file() {
 
 #[test]
 fn exact_list_count_uses_parent_rows() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let values = ListArray::from_iter_primitive::<Int32Type, _, _>([
         Some(vec![None, None, None]),
         None,
@@ -748,7 +748,7 @@ fn exact_list_count_uses_parent_rows() {
 
 #[test]
 fn large_file_does_not_reserve_megabytes_for_a_small_footer() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let cell = open(0, 1 << 30, &session);
     let root = cell.erase();
     let mut needs = root.inputs();
@@ -764,7 +764,7 @@ fn large_file_does_not_reserve_megabytes_for_a_small_footer() {
 
 #[test]
 fn membership_can_exclude_a_key_inside_the_range_without_pages() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     // Keep the Bloom filter cheaper than opening the plain column so the
     // scan has a reason to consult it even on a cold start.
     let distinct = 600_000;
@@ -795,7 +795,7 @@ fn membership_can_exclude_a_key_inside_the_range_without_pages() {
 
 #[test]
 fn one_data_page_is_the_decoded_shape_of_the_chunk() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let column = Int32Array::from_iter_values(0..128);
     let batch = RecordBatch::try_from_iter([("id", Arc::new(column) as ArrayRef)]).unwrap();
     for dictionary in [false, true] {
@@ -830,7 +830,7 @@ mod shares;
 
 #[test]
 fn shares_match_source() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch = RecordBatch::try_from_iter([
         (
             "k",
@@ -876,7 +876,7 @@ fn shares_match_source() {
 
 #[test]
 fn timestamp_bounds_can_be_witnessed_in_other_groups() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut bytes = vec![];
     let batch = |lo, hi| {
         let values = TimestampMicrosecondArray::from(vec![lo, hi]);

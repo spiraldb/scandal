@@ -13,7 +13,7 @@ use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal::kernel::RowSet;
+use scandal_next::kernel::RowSet;
 use scandal_next_parquet::levels::{Carry, Counts, Node::*, Path, indexed_rows};
 
 fn v1(pairs: &[(u8, u8)]) -> Page {

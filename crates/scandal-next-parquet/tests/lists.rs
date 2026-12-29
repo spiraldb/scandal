@@ -28,8 +28,8 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::{WriterProperties, WriterVersion};
-use scandal::kernel::RowSet;
-use scandal::plan::{AggRequest, Emit};
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::{AggRequest, Emit};
 use scandal_next::plan::{Cell, Children, Plan, Shape};
 use scandal_next::scan::{Query, Wanted};
 use scandal_next_parquet::open;
@@ -164,7 +164,7 @@ fn lists_in_parts_are_the_lists_of_arrow() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(or)
     };
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (mut total, mut queries, mut by_page) = (Counts::default(), 0, 0);
     for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 60) {
         let mut rng = Rng(seed);
@@ -250,7 +250,7 @@ fn lists_in_parts_are_the_lists_of_arrow() {
 /// column by page.
 #[test]
 fn a_query_reads_the_pages_and_decodes_the_parts_it_needs() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut rng = Rng(7);
     let batch = table(&mut rng, 40_000, 8, [true, false], false);
     let properties = WriterProperties::builder()
@@ -316,7 +316,7 @@ mod list_queries;
 
 #[test]
 fn arrow_list_queries() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let count = std::env::var("LIST_FILES")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -338,7 +338,7 @@ fn arrow_list_queries() {
 
 #[test]
 fn one_survivor_limit_crosses_groups_and_workers() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch = table(&mut Rng(15), 500, 7, [true, true], false);
     let file = write(
         &batch,

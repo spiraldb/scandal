@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Directory, Span};
 use scandal_next::scan::{Batch, Config, Progress, Query, Scan, Wanted};
 use vortex_buffer::ByteBuffer;
@@ -100,7 +100,7 @@ fn main() -> VortexResult<()> {
     let &(_, len) = files
         .first()
         .ok_or_else(|| vortex_err!("no Parquet files in directory"))?;
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     // The type of the table, which a host has from its catalog.
     let first = scandal_next_parquet::open(0, len, &session);
     let dtype = scandal_next::seam::load(&first, &session, |span| read(&files, span))?

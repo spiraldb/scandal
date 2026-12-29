@@ -13,24 +13,26 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 bytes = { workspace = true }
 parking_lot = { workspace = true }
-parquet = { workspace = true }
-scandal = { workspace = true }
+parquet = { workspace = true, features = ["crc", "experimental", "variant_experimental", "arrow_canonical_extension_types"] }
+arrow-buffer.workspace = true
+vortex-arrow.workspace = true
+vortex-functions.workspace = true
+rustc-hash.workspace = true
 scandal-next = { path = "../scandal-next" }
-scandal-parquet = { workspace = true }
+crc32fast = "1"
+vortex-parquet-variant.workspace = true
+vortex-temporal.workspace = true
 smallvec = { workspace = true }
 vortex-array = { workspace = true }
-vortex-buffer = { workspace = true }
+vortex-buffer = { workspace = true, features = ["arrow"] }
 vortex-error = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
-arrow-buffer.workspace = true
 scandal-next = { path = "../scandal-next", features = ["audit","counters"] }
 arrow-row = { workspace = true }
-vortex-arrow = { workspace = true }
 vortex-expr = { workspace = true }
-vortex-functions = { workspace = true }
 
 [lints]
 workspace = true

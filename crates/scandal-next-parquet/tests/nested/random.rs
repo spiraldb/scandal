@@ -12,7 +12,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Children, Plan, Shape};
 use scandal_next::scan::Wanted;
 use scandal_next_parquet::open_projected;
@@ -107,7 +107,7 @@ fn random_nested() {
 }
 
 fn check_nested(seeds: std::ops::Range<u64>) -> usize {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut indexed = 0;
     for seed in seeds {
         let mut rng = Rng(seed);

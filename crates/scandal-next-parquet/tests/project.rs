@@ -20,7 +20,7 @@ use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use scandal::plan::Emit;
+use scandal_next::plan::Emit;
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::Nullability;
@@ -65,7 +65,7 @@ fn drive(
 #[ignore = "SCANDAL_HITS points at clickbench_sql_10000000/parquet/hits.parquet"]
 fn url_lengths() -> VortexResult<()> {
     let file = Bytes::from(std::fs::read(std::env::var("SCANDAL_HITS").unwrap()).unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let root = scandal_next_parquet::open(0, file.len() as u64, &session);
     let plan = Arc::clone(&*scandal_next::seam::load(&root, &session, |span| {
         let start = span.offset as usize;

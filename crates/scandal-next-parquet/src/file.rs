@@ -2,21 +2,21 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::ParquetBloom;
+use crate::ParquetStatsExtractor;
+use crate::metadata::arrow_schema_to_vortex_dtype;
 use arrow_schema::SchemaRef;
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 use parquet::basic::Repetition;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::Type;
-use scandal::compile::MembershipClause;
-use scandal::plan::FieldOrdinal;
+use scandal_next::compile::MembershipClause;
 use scandal_next::condition::{Membership, ZoneColumns, ZoneTable};
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{
     Cell, Children, Evidence, FieldPath, FloatOrder, IcebergField, NullsOrder, Plan, SortDirection,
     SortKey, Step,
 };
-use scandal_parquet::ParquetBloom;
-use scandal_parquet::ParquetStatsExtractor;
-use scandal_parquet::metadata::arrow_schema_to_vortex_dtype;
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
@@ -197,7 +197,7 @@ impl File {
                 offset += fields
                     .iter()
                     .take(part.0)
-                    .map(|f| scandal_parquet::shredded_pack::count_arrow_leaves(f.data_type()))
+                    .map(|f| crate::shredded_pack::count_arrow_leaves(f.data_type()))
                     .sum::<usize>();
                 field = fields.get(part.0)?;
                 let child = dtype.as_struct_fields_opt()?.field_by_index(part.0)?;

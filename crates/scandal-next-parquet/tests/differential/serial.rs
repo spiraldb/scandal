@@ -26,7 +26,7 @@ fn sample(seed: u64) -> (RecordBatch, Bytes) {
 
 #[test]
 fn encodings_and_types() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut total = readers::Totals::default();
     let mut seen = BTreeSet::new();
     let (mut unindexed, mut multiple, mut mixed) = (0, 0, 0);
@@ -42,7 +42,7 @@ fn encodings_and_types() {
                 .all(|c| c.offset_index_range().is_none() && c.column_index_range().is_none()),
         );
         for chunk in chunks {
-            let encodings = scandal_parquet::chunk::data_page_encodings(chunk).collect::<Vec<_>>();
+            let encodings = scandal_next_parquet::data_page_encodings(chunk).collect::<Vec<_>>();
             mixed += usize::from(
                 encodings.contains(&Encoding::RLE_DICTIONARY)
                     && encodings.contains(&Encoding::PLAIN),
