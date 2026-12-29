@@ -1,8 +1,6 @@
 //! A pinned Lance manifest as a lazy concatenation of fragments.
 //!
 //! The root names every immutable object. Fragments share the opening recipe for each file.
-#[path = "../../delete_flags.rs"]
-mod delete_flags;
 mod deletes;
 mod open;
 pub use open::Lance;
@@ -20,6 +18,7 @@ use prost::Message;
 use scandal_next::fields::Path;
 use scandal_next::format::{Cardinality, FileFormat, Formats};
 use scandal_next::kernel::RowSet;
+use scandal_next::location::TableLocation;
 use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Count, Directory, Object, Plan, Span, Step};
 use vortex_array::dtype::DType;
@@ -155,7 +154,7 @@ impl Table {
             let mut count = rows.map_or_else(|| Count::unknown(limit), Count::new);
             for file in &f.files {
                 vortex_ensure!(
-                    file.base_id.is_none() && valid_data_path(&file.path),
+                    file.base_id.is_none() && TableLocation::relative(&file.path),
                     "invalid Lance data path"
                 );
                 let reader = data_format(&formats, &file.path)?;
@@ -248,10 +247,6 @@ fn immutable(name: Vec<u8>) -> Object {
     }
 }
 
-fn valid_data_path(path: &str) -> bool {
-    !path.contains('\\') && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
-}
-
 // Lance manifests declare column positions and use the file suffix for
 // storage. A path without a suffix denotes a native Lance data file.
 fn data_format(formats: &Formats, path: &str) -> VortexResult<Arc<dyn FileFormat>> {
@@ -341,12 +336,8 @@ fn fragment(
         .deletion_file
         .as_ref()
         .map(|file| -> VortexResult<_> {
-            let set = deletes::checked(
-                files.deletes[&fragment.id].clone(),
-                file.num_deleted_rows,
-                rows,
-            );
-            delete_flags::flags(rows, set, file.num_deleted_rows.map(|n| n as u64), session)
+            let set = files.deletes[&fragment.id].clone();
+            ColumnPlan::checked_flags(rows, set, file.num_deleted_rows.map(|n| n as u64), session)
         })
         .transpose()?;
     let schema = dtype.clone();

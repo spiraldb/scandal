@@ -1,12 +1,51 @@
 use url::{Position, Url};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-/// Validates that all Iceberg snapshot URIs share one authority and normalizes object keys.
+/// Validates that all table URIs share one authority and normalizes object keys.
 #[derive(Clone, Debug)]
-pub struct IcebergLocations(Option<String>);
+pub struct TableLocation(Option<String>);
 
-impl IcebergLocations {
-    /// Pins the expected URI authority from the snapshot's manifest-list location.
+impl TableLocation {
+    /// Validate a manifest that requires strictly relative names.
+    pub fn relative(path: &str) -> bool {
+        !path.contains(['\0', '\\'])
+            && !path.contains("://")
+            && !path.starts_with("file:")
+            && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    }
+
+    /// Resolve a native path or URL without changing the spelling of object keys.
+    pub fn resolve(base: &str, path: &str) -> VortexResult<String> {
+        vortex_ensure!(!path.contains(['\0', '\\']), "invalid table path");
+        let remote = |s: &str| {
+            s.contains("://") && s.get(..5).is_none_or(|p| !p.eq_ignore_ascii_case("file:"))
+        };
+        if path.starts_with("file:") || path.contains("://") {
+            let expected = if remote(base) || remote(path) {
+                base
+            } else {
+                path
+            };
+            Self::new(expected)?.path(path)?;
+            return Ok(path.to_owned());
+        }
+        let absolute = path.starts_with('/');
+        vortex_ensure!(
+            Self::relative(path.strip_prefix('/').unwrap_or(path)),
+            "invalid table path"
+        );
+        vortex_ensure!(
+            !absolute || !remote(base),
+            "absolute local path in remote table"
+        );
+        Ok(if base.is_empty() || absolute {
+            path.into()
+        } else {
+            format!("{}/{path}", base.trim_end_matches('/'))
+        })
+    }
+
+    /// Pins the expected URI authority from the specified table root.
     pub fn new(list: &str) -> VortexResult<Self> {
         Ok(Self(
             Self::parse_url(list)?.map(|url| url[..Position::BeforePath].to_owned()),
@@ -17,13 +56,13 @@ impl IcebergLocations {
         if !location.contains("://") && !location.starts_with("file:/") {
             return Ok(None);
         }
-        let url = Url::parse(location).map_err(|e| vortex_err!("invalid Iceberg location: {e}"))?;
+        let url = Url::parse(location).map_err(|e| vortex_err!("invalid location: {e}"))?;
         if url.query().is_some()
             || url.fragment().is_some()
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            vortex_bail!("unsupported Iceberg URI components");
+            vortex_bail!("unsupported URI components");
         }
         Ok(Some(url))
     }
@@ -32,7 +71,7 @@ impl IcebergLocations {
     pub fn path(&self, location: &str) -> VortexResult<String> {
         let url = Self::parse_url(location)?;
         if url.as_ref().map(|u| &u[..Position::BeforePath]) != self.0.as_deref() {
-            vortex_bail!("Iceberg locations must share one object store");
+            vortex_bail!("locations must share one object store");
         }
         match url {
             // Decode file URI escapes once, except encoded separators (%2F in partition values).
@@ -46,7 +85,7 @@ impl IcebergLocations {
                     .split_once("://")
                     .and_then(|(_, rest)| rest.split_once('/'))
                     .filter(|(authority, key)| !authority.is_empty() && !key.is_empty())
-                    .ok_or_else(|| vortex_err!("missing Iceberg bucket or key"))?;
+                    .ok_or_else(|| vortex_err!("missing bucket or key"))?;
                 normalize_segments(key, false)
             }
             None => normalize_segments(location, false),
@@ -57,12 +96,12 @@ impl IcebergLocations {
 fn normalize_segments(raw: &str, percent_decode: bool) -> VortexResult<String> {
     let trimmed = raw.trim_matches('/');
     if trimmed.is_empty() {
-        vortex_bail!("empty Iceberg path");
+        vortex_bail!("empty path");
     }
     let mut parts = Vec::new();
     for seg in trimmed.split('/') {
         if seg.is_empty() {
-            vortex_bail!("empty segment in Iceberg path: {raw}");
+            vortex_bail!("empty segment in path: {raw}");
         }
         let decoded = if percent_decode {
             let bytes = seg.as_bytes();
@@ -74,9 +113,7 @@ fn normalize_segments(raw: &str, percent_decode: bool) -> VortexResult<String> {
                         .get(i + 1..i + 3)
                         .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                         .and_then(|s| u8::from_str_radix(s, 16).ok())
-                        .ok_or_else(|| {
-                            vortex_err!("invalid percent escape in Iceberg path: {seg}")
-                        })?;
+                        .ok_or_else(|| vortex_err!("invalid percent escape in path: {seg}"))?;
                     out.push(hex);
                     i += 3;
                 } else {
@@ -84,12 +121,12 @@ fn normalize_segments(raw: &str, percent_decode: bool) -> VortexResult<String> {
                     i += 1;
                 }
             }
-            String::from_utf8(out).map_err(|e| vortex_err!("invalid UTF-8 in Iceberg path: {e}"))?
+            String::from_utf8(out).map_err(|e| vortex_err!("invalid UTF-8 in path: {e}"))?
         } else {
             seg.to_owned()
         };
         if decoded.is_empty() || decoded == "." || decoded == ".." {
-            vortex_bail!("invalid Iceberg path segment: {seg}");
+            vortex_bail!("invalid path segment: {seg}");
         }
         parts.push(decoded);
     }
@@ -98,12 +135,12 @@ fn normalize_segments(raw: &str, percent_decode: bool) -> VortexResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::IcebergLocations;
+    use super::TableLocation;
     use vortex_error::VortexResult;
 
     #[test]
     fn locations_keep_literal_partition_escapes_and_accept_local_file_uris() -> VortexResult<()> {
-        let bucket = IcebergLocations::new("s3://bucket/list.avro")?;
+        let bucket = TableLocation::new("s3://bucket/list.avro")?;
         assert_eq!(
             bucket.path("s3://bucket/p=a%2Fb/file.parquet")?,
             "p=a%2Fb/file.parquet"
@@ -114,7 +151,7 @@ mod tests {
             "東京/events 1/p=a%2Fb/part.parquet"
         );
         assert!(bucket.path("s3://bucket/../file.parquet").is_err());
-        let local = IcebergLocations::new("file:/tmp/list.avro")?;
+        let local = TableLocation::new("file:/tmp/list.avro")?;
         for uri in [
             "file:/tmp/p=a%2Fb/part.parquet",
             "file:///tmp/p=a%2Fb/part.parquet",

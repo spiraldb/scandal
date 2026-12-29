@@ -1,3 +1,9 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Fixtures specify which bounds and counts must be available."
+)]
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 

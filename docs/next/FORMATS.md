@@ -23,7 +23,7 @@ This guide walks through the smallest complete reader in the workspace, [`crates
 
 ## Walkthrough: `scandal-next-tablet`
 
-`scandal-next-tablet` (542 lines of Rust excluding tests, blanks, and comments across four files in [`crates/scandal-next-tablet/src/`](../../crates/scandal-next-tablet/src)) reads a four-column binary format (`id: i64`, `city: utf8?`, `price: f64`, `tags: list<i32>`) with row groups, page indexes, a custom codec, dictionary encoding, separate validity bitmaps, row-group deletes, and statistics.
+`scandal-next-tablet` (555 lines of Rust excluding tests, blanks, and comments across four files in [`crates/scandal-next-tablet/src/`](../../crates/scandal-next-tablet/src)) reads a four-column binary format (`id: i64`, `city: utf8?`, `price: f64`, `tags: list<i32>`) with row groups, page indexes, a custom codec, dictionary encoding, separate validity bitmaps, row-group deletes, and statistics.
 
 ### 1. Implement `FileFormat`
 
@@ -175,7 +175,7 @@ let zones = ZoneTable::try_new(
         max_exact: Some(vortex_mask::Mask::new_true(groups.len())),
         ..Default::default()
     },
-    &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+    &mut ExecutionCtx::new(scandal_next::session::new_scan_session()),
 )?;
 let zones = Cell::ready(zones);
 plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
@@ -238,7 +238,7 @@ Every reader must provide:
 | Membership exclusion | `Evidence::Membership`, `Membership` | Rules out whole chunks or files for equality and `IN` predicates using Bloom filters, dictionaries, or hash buckets without decoding values. |
 | Sort order | `Evidence::Sorted`, `Evidence::FieldOrder` | Enables binary/sorted search for `IN` lists and tighter range pruning. |
 | Secondary/candidate index | `Evidence::Index`, `Index`, `Candidates` | Supplies snapshot-verified candidate or exact row sets for specific bound predicates. |
-| Table-format bindings | `Plan::with_iceberg_ids`, `Plan::with_physical_columns`, `Children::typed` | Lets Iceberg bind by field ID, lets Lance tables bind by physical column index, and lets a reader decode directly into a promoted target type. |
+| Table-format bindings | `Plan::with_field_ids`, `Plan::with_physical_columns`, `Children::typed` | Lets Iceberg and Delta Lake bind by field ID, lets Lance tables bind by physical column index, and lets a reader decode directly into a promoted target type. |
 
 ## How to test a reader
 
@@ -262,14 +262,15 @@ Every reader must provide:
 
 ## Register a reader in hosts
 
-The application passes one registry to both adapters. This example enables Parquet files and Iceberg tables backed by Parquet.
+The application passes one registry to both adapters. This example enables DuckDB and Parquet files and Iceberg tables backed by Parquet.
 
 ```rust
 use scandal_next::format::Formats;
 use scandal_next_parquet::Parquet;
+use scandal_next_duckdb::DuckDb;
 use scandal_next_iceberg::Iceberg;
 
-let formats = Formats::new().file(Parquet).table(Iceberg);
+let formats = Formats::new().file(Parquet).file(DuckDb).table(Iceberg);
 scandal_next_datafusion::register_table_functions(&ctx, formats.clone())?;
 db.register_next_formats(session, formats)?;
 ```
@@ -278,22 +279,78 @@ For the complete distribution use `scandal_next_formats::defaults()`. An executa
 
 Each entry gets `next_<name>`. When a file and a table share a name, the table keeps it and the file gets `_file`. For example, registering both Lance readers gives `next_lance` and `next_lance_file`. DuckDB reserves the `next_take_` and `next_revision_` prefixes.
 
-In DataFusion, directory listings skip relative path components starting with `.` or `_`; every other file matching the listing or glob must have a recognized extension in `Formats`, and a format-specific function selects files of its own format. Explicit file paths are checked directly. DuckDB uses its native glob expansion with the reader's first registered extension as a hint.
+In DataFusion, directory listings skip relative path components starting with `.` or `_`. Every other file matching the listing or glob must have a recognized extension in `Formats`, and a format-specific function selects files of its own format. Explicit file paths are checked directly. DuckDB uses its native glob expansion with the reader's first registered extension as a hint.
+
+### File options and prerequisites
+
+A file reader declares typed `options()` and can return a reader holding the selected values from `bind(options)`. Returning `None` keeps the registered reader. `Formats::of` skips readers with required arguments. For example, `next_duckdb(path, table)` binds a catalog name. Its reader returns `false` from `trailer()` because it reads a header. Its `check(path)` requests the sizes of the possible write-ahead logs through `Lookup`. Each file must pass this check before its catalog opens.
 
 ## Table formats and column identities
 
 Implement [`TableFormat`](../../crates/scandal-next/src/format.rs) for the catalog or snapshot layout. Declare each SQL option with an `OptionSpec` giving its name, type and whether it is required. Required arguments follow the path. DuckDB exposes optional arguments by name. DataFusion accepts a single optional literal matching the first compatible type, or name and value pairs.
 
 1. In `open`, request the metadata needed to pin a schema and revision. Return `Lookup::Ready(Arc<dyn Table>)` when the table is bound.
-2. Use [`Lookup`](../../crates/scandal-next/src/lookup.rs) for path dependencies. `list` receives direct children with their full paths and any available sizes, modification times in Unix milliseconds and opaque revisions. `sizes` receives optional lengths in request order. `whole` builds a cell from the length of one object and permits a single GET. `read` binds a cell to a vector of paths indexed by `Span::object`. The continuation returns the next lookup.
-3. Implement `Table::dtype` and `count` with the facts available at bind. Use `Cardinality::Exact`, `Cardinality::Estimate` or `None`. If `plan(None)` returns `Ready`, the plan is complete. Otherwise the host defers its requests until `plan(filter)` can prune them.
-4. Resolve file readers through `formats.named(name)` or `formats.of(path)`. Keep one opening cell per file. Use `Plan::with_objects` on the root to associate consecutive object numbers starting at zero with paths and revisions. A table stored entirely in one file can implement `file_extension` and `open_file` to participate in directory listings.
+2. Use [`Lookup`](../../crates/scandal-next/src/lookup.rs) for path dependencies. `list` receives direct children with their full paths and any available sizes, modification times in Unix milliseconds and opaque revisions. `sizes` receives optional lengths in request order. `whole` builds a cell from the length of one object and permits a single GET. `read` binds a cell to a vector of paths indexed by `Span::object`. Use `whole_with_link` when parsing needs the estimate for the resolved object. Use `read_immutable` only when the path itself identifies immutable contents. The continuation returns the next lookup.
+3. Implement `Table::dtype` and `count` with the facts available at bind. Use `Cardinality::Exact`, `Cardinality::Estimate` or `None`. If `plan(None)` returns `Ready`, the plan is complete. Otherwise the host defers its requests until `plan(filter)` can prune them. For a complete plan, return a `ReadyTable` containing the plan and its count.
+4. Resolve file readers through `formats.named(name)` or `formats.of(path)`. Keep one opening cell per file. Use `Plan::with_objects` on the root to associate consecutive object numbers starting at zero with paths and revisions.
+
+### Delta Lake
+
+Register `scandal_next_delta::Delta` and the file reader named `parquet` in the same list.
+
+```rust
+let formats = scandal_next::format::Formats::new()
+    .file(scandal_next_parquet::Parquet)
+    .table(scandal_next_delta::Delta);
+formats.validate()?;
+```
+
+Open the table root. Omit options for the latest snapshot, or pass one of
+`version` (unsigned) and `timestamp` (Unix milliseconds). When in-commit
+timestamps are enabled, the enablement version and timestamp separate
+the two clocks. Earlier commits use file modification times adjusted to
+increase by at least one millisecond per version. With the feature disabled,
+all commits use adjusted modification times. Timestamp travel requires
+a contiguous history of original commits and the relevant file times.
+
+ScanDAL selects the newest complete checkpoint. A `_last_checkpoint` hint
+can distinguish equivalent checkpoints. Classic and multipart checkpoints
+load alongside the log tail. A UUID checkpoint supplies sidecar paths,
+so its sidecars load alongside the tail. Compacted JSON intervals can
+replace the commits they cover in replay. All checkpoint and data Parquet files use the
+registered reader. Checkpoint projection skips tombstones and transaction
+records and uses footer null counts to skip absent actions in each row group.
+
+Active files occupy directory slots in log path order. A row address is the
+slot number times `Directory::STRIDE` plus the physical row in the file.
+Replacing a deletion vector changes visibility while preserving file offsets.
+Inline Z85 vectors and file ranges supply delete masks. With `numRecords` and
+vector cardinalities, `COUNT(*)` needs neither data footers nor vector bytes.
+
+Partition constants and file statistics use physical column names.
+An omitted nullable partition key reads as null. Typed checkpoint values
+retain their physical units until conversion to the table schema.
+Directory evidence bounds live values, including with `tightBounds=false`.
+Wide null counts prove only all-null or no-null. Truncated string and timestamp
+bounds support exclusion without claiming that an extremum occurs.
+The reader maps top-level fields by physical name or Parquet field ID.
+Added nullable columns read as null. Supported promotions include wider signed
+integers, float to double, and decimal precision increases at fixed scale.
+Unmapped nested values require matching child layouts. Unsupported reader
+features and unsupported declared type changes fail at open by name.
+
+Both SQL hosts expose `next_delta('table')`. To pin version 42, use
+`next_delta('table', 'version', 42)` in DataFusion or
+`next_delta('table', version=42)` in DuckDB. In Polars use `scandal.scan_delta("table", version=42)`.
+See the [snapshot tests](../../crates/scandal-next-delta/tests/snapshot.rs)
+for an example of driving the lookup directly and checking row counts
+without opening data files.
 
 ### Iceberg
 
 Iceberg looks up each data file by the manifest's `file_format` name (case-insensitive), including paths with no extension. Position deletes use the registered reader named by the delete manifest. The table decodes v3 Puffin deletion vectors. Manifest metrics, partition values, and deletes address the snapshot's fields and physical positions.
 
-A file reader that stores Iceberg field IDs attaches them with `Plan::with_iceberg_ids(Vec<IcebergField>)`. Each `IcebergField` has an optional root `id` and `child_ids` in schema preorder (including list elements and map keys and values).
+A file reader that stores logical field IDs for Iceberg or Delta Lake attaches them with `Plan::with_field_ids(Vec<FieldIds>)`. Each `FieldIds` has an optional root `id` and `child_ids` in schema preorder (including list elements and map keys and values).
 
 - Positive Iceberg field IDs in the file take precedence.
 - A field without an embedded ID uses the table property `schema.name-mapping.default` if present.
@@ -347,9 +404,10 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-next-toy`](../../crates/scandal-next-toy) | 602 | JSON footer, page indexes and sidecar deletes |
 | [`scandal-next-tablet`](../../crates/scandal-next-tablet) | 555 | Binary footer, dictionary, membership, lists, validity and zones |
 | [`scandal-next-arrow`](../../crates/scandal-next-arrow) | 702 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
-| [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,665 | `vortex-file`, `vortex-layout`, `vortex-array` |
-| [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 3,257 | Manifest records in `apache-avro`, delete vectors in `roaring` |
+| [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,727 | `vortex-file`, `vortex-layout`, `vortex-array` |
+| [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 3,109 | Manifest records in `apache-avro`, delete vectors in `roaring` |
 | [`scandal-next-duckdb`](../../crates/scandal-next-duckdb) | 7,387 | Catalog and segment decoders in the reader, compression in `zstd` |
-| [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 610 | Manifests and deletions in `lance-table`, `arrow-ipc` and `roaring` |
-| [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,148 | Protobuf and decompression in `lance-file` and `lance-encoding` |
-| [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 14,526 | Page decompression and Arrow fallback in `parquet` |
+| [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 582 | Manifests in `lance-table`, deletions via `roaring` and the registered Arrow reader |
+| [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,253 | Protobuf and decompression in `lance-file` and `lance-encoding` |
+| [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 14,620 | Page decompression and Arrow fallback in `parquet` |
+| [`scandal-next-delta`](../../crates/scandal-next-delta) | 2,068 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |

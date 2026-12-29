@@ -17,6 +17,7 @@ loom = ["dep:loom"]
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 vortex-arrow = { workspace = true, optional = true }
+url = "2"
 vortex-temporal.workspace = true
 vortex-uuid.workspace = true
 hashbrown.workspace = true

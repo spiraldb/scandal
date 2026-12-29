@@ -84,15 +84,10 @@ pub(crate) fn table_scan_bind(
         session,
         remote,
     };
-    let Source {
-        format,
-        formats,
-        plans,
-    } = &registration.source;
+    let Source { format, formats } = &registration.source;
     let mut file = next::Bound::bind(
         format,
         formats,
-        plans.as_ref(),
         result,
         input,
         client_context,
@@ -129,10 +124,6 @@ pub(crate) fn table_scan_bind(
     })
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The scan owns its engine inline for its entire lifetime."
-)]
 enum Engine {
     Next(next::Host),
     Metadata(next::Metadata),
@@ -220,10 +211,6 @@ pub(crate) fn table_scan_init_global(
     })
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Keep worker state inline for the lifetime of the partition."
-)]
 enum LocalWorker {
     Next(next::Local),
     Metadata,

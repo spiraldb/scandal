@@ -157,9 +157,9 @@ Additional standalone milestones:
 
 ---
 
-## 5. Multi-Query Runtime, Memory Budgets, probes, `Merge`, & Resilience
+## 5. Multi-Query Runtime, Memory Budgets, probes and resilience
 
-### 7-Query Simultaneous `ScanRuntime` + `S3FifoCache` (`runtime_bench`)
+### 7-Query Simultaneous `ScanRuntime` (`runtime_bench`)
 
 Seven concurrent TPC-H SF=1 queries (`Q1, Q3, Q5, Q6, Q12, Q14, Q18`) shared one `ScanRuntime` with a `72 MiB` (`64 MiB` data + `8 MiB` pinned) native **S3-FIFO** cache *(Yang et al., SOSP ’23 — storage-agnostic 3-queue scan-resistant FIFO cache, not AWS S3-specific)* inside `FairSpillPool`.
 
@@ -167,9 +167,7 @@ Seven concurrent TPC-H SF=1 queries (`Q1, Q3, Q5, Q6, Q12, Q14, Q18`) shared one
 | :--- | ---: |
 | **Native DataFusion (Parquet)** | `384.6 MiB` RSS delta |
 | **ScanDAL (Parquet) · Cold shared runtime** | **`127.8 MiB`** RSS delta (**3.0×** lower) |
-| **ScanDAL (Parquet) · Warm `S3FifoCache`** | `0 B` pool leak |
 | **ScanDAL (Vortex) · Cold shared runtime** | `0 B` pool leak |
-| **ScanDAL (Vortex) · Warm `S3FifoCache`** | `0 B` pool leak |
 
 ### Tight Memory Budgets (`sf10_memory_bench`)
 
@@ -184,17 +182,6 @@ Seven concurrent TPC-H SF=1 queries (`Q1, Q3, Q5, Q6, Q12, Q14, Q18`) shared one
 | :--- | :--- | :--- |
 | **`SortedProbe` (Semi-join)** | 0.01% keys, 6M-row Vortex `lineitem`, 8T NVMe | **19.0×** faster NVMe (`0.63 ms`) (`727/733` zones skipped) |
 | **`SortedProbe` (Anti-join / `Exclude`)** | 0.01% keys, 6M rows | Skips **`99.2%`** of key blocks |
-
-### `scandal::operator::merge::Merge` (Zero-Recompression LSM Compaction)
-
-| Pattern | Setup | Result |
-| :--- | :--- | :--- |
-| **4-Way LSM Compaction vs. DataFusion 56 + Parquet (`LastWriteWins`, single-key `i64`)** | 524K rows (64 zones × 8K), 50% / 80% disjoint, NVMe | `50%` disjoint: DF+PQ `21.91 ms` vs ScanDAL **`17.07 ms`** (**1.28×**, `762.5 MiB/s`); `80%` disjoint: DF+PQ `28.00 ms` vs ScanDAL **`15.66 ms`** (**1.79×–2.39×**, **`826.5 MiB/s`**, `52` `PassthroughZone`s) |
-| **4-Way LSM Compaction vs. DataFusion 56 + Parquet (`KeepAll`, single-key `i64`)** | 524K rows, 80% disjoint, NVMe | DF+PQ `28.96 ms` vs ScanDAL **`22.74 ms`** (**1.27×–1.34×**, `569.4 MiB/s`, `10.39 MiB` zero-decode spliced) |
-| **4-Way Vortex LSM Compaction (`KeepAll` / `LastWriteWins`)** | 524K rows, NVMe | **3.21×** (`KeepAll`) / **4.08×** (`LastWriteWins`, **`746.3 MiB/s`**) faster than decode+re-encode compaction via `PassthroughZone`s |
-| **8-Way Sorted Merge (`LastWriteWins`)** | 1.05M rows, NVMe | `3.26 ms` vs `17.36 ms` 20-thread naive merge (`68%` `PassthroughZone`s) |
-
-*Note on composite `(tenant_id: Utf8 ASC, ts: i64 DESC)` keys (`Merge<RowKey>` via `vortex-row`): all 6 overlap/policy cells pass 100% bit-exact `RowDigest` parity with exact `12`/`32`/`52` zero-decode passthrough zones, while `VortexPassthroughWriter`'s dictionary/string-view buffer compaction on re-encoded slots remains a known follow-up optimization (`lsm_df_parquet_bench`).*
 
 ### Fault Tolerance & Mid-Scan Adaptivity
 
@@ -277,23 +264,15 @@ cargo run -p scandal-bench --release --example clickbench_43q
 # Opt-in DataFusion physical optimizer rules (NestedProj, TopK, AggPushdown, SortedProbe)
 cargo bench -p scandal-bench --bench optimizer_rules_bench
 
-# 7-query simultaneous ScanRuntime + native S3FifoCache
-cargo bench -p scandal-bench --bench runtime_bench
-
-# Pluggable KvCache (Tier 1/2, out-of-band 100ms slow writer, SecondHitPolicy) over Cloud S3
-cargo bench -p scandal-bench --bench kv_cache_bench -- --iters 3
-
 # Standalone Parquet vs parquet-rs
 cargo bench -p scandal-bench --bench parquet_vs_native
 
 # Nested List & List<Struct<List>> over simulated Cloud S3 (30 ms TTFB, 100 MiB/s)
 cargo bench -p scandal-bench --bench nested_s3_bench -- --iters 3
 
-# Point lookups (RandomProbe), S3FifoCache and SortedProbe
+# Point lookups (RandomProbe), and SortedProbe
 cargo bench -p scandal-bench --bench probe_bench
 
-# Zero-recompression LSM compaction (Merge) & DataFusion 56 + Parquet head-to-head
-cargo bench -p scandal-bench --bench lsm_compaction_bench
 cargo bench -p scandal-bench --bench lsm_df_parquet_bench -- --iters 3
 
 # SF=10 64 MiB tight memory budget

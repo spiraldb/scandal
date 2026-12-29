@@ -3,9 +3,6 @@ use super::*;
 use scandal_next::plan::AggRequest;
 use scandal_next::plan::{Count, Directory, Span, Step};
 
-#[path = "../../../delete_flags.rs"]
-mod delete_flags;
-
 fn positions(bits: u8) -> RowSet {
     RowSet::from_indices((0..8).filter(|i| bits & (1 << i) != 0).collect()).unwrap()
 }
@@ -81,7 +78,7 @@ fn check(seed: u64) {
                 objects.push([bits]);
                 expected.push(usize::from(size != Some(0)));
                 let set = Cell::read(span, |b| Ok(Step::Ready(positions(b[0]), 0)));
-                let flags = Arc::new(delete_flags::flags(rows, set, size, &SESSION).unwrap());
+                let flags = Arc::new(ColumnPlan::checked_flags(rows, set, size, &SESSION).unwrap());
                 if draw(2) == 0 {
                     Arc::new(ColumnPlan::concat(flags.dtype().clone(), vec![flags]).unwrap())
                 } else {
@@ -151,5 +148,13 @@ fn generated_live_counts() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
     for seed in first..first + cases {
         check(seed);
+    }
+}
+
+#[test]
+fn resident_deletion_masks_are_checked_at_bind() {
+    for (bits, count) in [(0b1000, None), (0b0101, Some(1))] {
+        let set = Cell::ready(positions(bits));
+        assert!(ColumnPlan::checked_flags(3, set, count, &SESSION).is_err());
     }
 }

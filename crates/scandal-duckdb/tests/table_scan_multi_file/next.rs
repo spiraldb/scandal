@@ -7,6 +7,10 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal_duckdb_adapter::extension::native_io::{BEFORE_SCAN, NATIVE_IO_STATS as IO};
 
+use scandal_next::format::{Argument, FileFormat as NextFile, Formats, OptionSpec};
+use scandal_next::plan::{Cell, Plan as NextPlan, Span};
+use vortex_session::VortexSession;
+
 use super::*;
 use ExtractedValue::{BigInt, Double, HugeInt, Integer, Null, Varchar};
 
@@ -295,6 +299,9 @@ fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
         let replacement = dir.path().join(format!("{id}.duckdb"));
         conn.query(&format!("ATTACH '{}' AS source_db", replacement.display()))?;
         conn.query(&format!("CREATE TABLE source_db.t AS SELECT {id} AS id"))?;
+        conn.query(&format!(
+            "CREATE TABLE source_db.u AS SELECT {id} + 1 AS id"
+        ))?;
         conn.query("DETACH source_db")?;
         std::fs::rename(replacement, &file)?;
         if id == 1 {
@@ -309,6 +316,29 @@ fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
             "prepared snapshot",
         );
     }
+    // Both listing ends are sampled. Union reads every schema at bind.
+    conn.query("SET threads=2")?;
+    let base = dir.path().display();
+    for part in ["a", "b", "c"] {
+        std::fs::copy(&file, dir.path().join(format!("p-{part}.duckdb")))?;
+    }
+    let list = |table: &str, union: bool| {
+        format!(
+            "SELECT sum(id) FROM next_duckdb('{base}/p-*.duckdb', '{table}', union_by_name={union})"
+        )
+    };
+    for (table, union, sum) in [("t", false, 6), ("u", true, 9)] {
+        let sql = list(table, union);
+        check_rows(&[vec![HugeInt(sum)]], &rows(&conn, &sql)?, &sql);
+    }
+    std::fs::write(dir.path().join("p-b.duckdb.wal"), [1_u8])?;
+    for union in [false, true] {
+        let error = conn.query(&list("u", union)).unwrap_err();
+        assert!(error.to_string().contains("CHECKPOINT"), "{error}");
+    }
+    let revision = format!("SELECT * FROM next_revision_duckdb('{base}/p-*.duckdb', 't')");
+    let error = conn.query(&revision).unwrap_err();
+    assert!(error.to_string().contains("CHECKPOINT"), "{error}");
     // A log appearing after PREPARE invalidates the file-only answer.
     std::fs::write(file.with_extension("duckdb.wal"), [1_u8])?;
     let error = conn.query("EXECUTE snapshot").unwrap_err().to_string();
@@ -889,6 +919,56 @@ fn lance_snapshot() -> VortexResult<()> {
 }
 
 #[test]
+fn lance_positions() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let root = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-lance-table/tests/data"
+    );
+    let revisions = rows(
+        &conn,
+        &format!("SELECT revision FROM next_revision_lance('{root}', version=4)"),
+    )?;
+    let Varchar(token) = &revisions[0][0] else {
+        panic!("expected revision")
+    };
+    let token = token.as_str();
+    let input = "(SELECT i::UBIGINT p FROM range(4) t(i))";
+    let take = |options: &str| {
+        format!(
+            "SELECT derived FROM next_take_lance('{root}', {input}, position='p'{options}) ORDER BY derived"
+        )
+    };
+    let sql = take(&format!(", version=4, revision='{token}'"));
+    check_rows(
+        &[
+            vec![BigInt(3)],
+            vec![BigInt(6)],
+            vec![BigInt(9)],
+            vec![BigInt(12)],
+        ],
+        &rows(&conn, &sql)?,
+        &sql,
+    );
+    let sql = take("");
+    check_rows(
+        &[vec![BigInt(3)], vec![BigInt(9)]],
+        &rows(&conn, &sql)?,
+        &sql,
+    );
+    let error = conn
+        .query(&take(&format!(", revision='{token}'")))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Stale position revision"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn lance_snapshot_empty_survives_pruning() -> VortexResult<()> {
     let dir = tempdir()?;
     lance_fixture::stage(dir.path())?;
@@ -943,6 +1023,63 @@ fn explicit_tablet_reader() -> VortexResult<()> {
         &[vec![BigInt(5)], vec![BigInt(6)]],
         &rows(&conn, &sql)?,
         &sql,
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Numbered;
+
+impl NextFile for Numbered {
+    fn name(&self) -> &str {
+        "numbered"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["numbered"]
+    }
+    fn options(&self) -> &[OptionSpec] {
+        &[OptionSpec {
+            name: "number",
+            kind: Argument::Unsigned,
+            required: true,
+        }]
+    }
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<NextPlan>> {
+        scandal_next_tablet::Tablet.open(tail, session)
+    }
+}
+
+#[test]
+fn required_option_types_reach_all_signatures() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    let formats = Formats::new().file(Numbered);
+    assert!(formats.of(Path::new("test.numbered")).is_none());
+    db.register_next_formats(scandal_next::session::new_scan_session(), formats)?;
+    let conn = db.connect()?;
+    let sql = "SELECT count(DISTINCT function_name) FROM duckdb_functions()
+               WHERE function_name IN ('next_numbered', 'next_revision_numbered', 'next_take_numbered')
+                 AND parameter_types[2] = 'UBIGINT'";
+    check_rows(&[vec![BigInt(3)]], &rows(&conn, sql)?, sql);
+    Ok(())
+}
+
+#[test]
+fn delta_snapshot() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-delta/tests/data"
+    );
+    let query = format!(
+        "select old, part from next_delta('{base}', version=0) where old=13
+         union all select old, part from next_delta('{base}')"
+    );
+    check_rows(
+        &rows(&conn, &query)?,
+        &rows(&conn, "select 13 as old, 7 as part")?,
+        &query,
     );
     Ok(())
 }

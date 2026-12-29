@@ -67,7 +67,7 @@ mod deletes;
 mod directory;
 mod file;
 pub use directory::Names;
-pub use file::IcebergField;
+pub use file::FieldIds;
 mod index;
 mod list;
 pub use index::{Candidates, Index};

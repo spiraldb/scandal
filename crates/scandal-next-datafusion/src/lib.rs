@@ -22,7 +22,10 @@ mod expr;
 mod files;
 mod host;
 mod join_counts;
+#[path = "../../local.rs"]
 mod local;
+#[cfg(test)]
+mod local_tests;
 mod lookup;
 mod rules;
 mod sources;

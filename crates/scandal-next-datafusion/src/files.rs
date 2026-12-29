@@ -27,7 +27,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::Formats;
-use crate::lookup::Selection;
+use crate::Options;
+use scandal_next::format::cache_args;
 #[cfg(test)]
 use scandal_next_formats::defaults;
 
@@ -262,14 +263,15 @@ impl std::task::Wake for Progress {
     }
 }
 
+pub(crate) type Selection = (Arc<dyn FileFormat>, Options);
+pub(crate) type Directory = scandal_next::files::Files<Location, Version>;
 enum Footers {
-    Files(Vec<OnceLock<Cell<Arc<Plan>>>>),
-    Selected(Vec<Cell<Arc<Plan>>>),
+    Files(Vec<OnceLock<Cell<Arc<Plan>>>>, Option<Arc<dyn FileFormat>>),
     Snapshot(Alignment),
 }
 
 pub struct Files(
-    pub(crate) scandal_next::files::Files<Location, Version>,
+    pub(crate) Directory,
     pub(crate) Arc<Store>,
     pub(crate) Arc<Link>,
     Footers,
@@ -311,30 +313,35 @@ impl Files {
         if places.is_empty() {
             vortex_bail!("a table needs a file")
         }
-        let (footers, args) = match table {
-            Some(selection) => (Footers::Selected(selection.cells), selection.args),
-            None => (Footers::Files(vec![OnceLock::new(); places.len()]), vec![]),
+        let (reader, args) = match table {
+            Some((reader, options)) => (Some(reader), cache_args(&options)),
+            None => (None, vec![]),
         };
-        Ok(Self::build(places, store, footers, formats, &args))
+        let footers = Footers::Files(vec![OnceLock::new(); places.len()], reader);
+        Ok(Self::build(
+            Self::directory(places, &args),
+            store,
+            footers,
+            formats,
+        ))
     }
 
-    // A bound snapshot can have no data objects. Its manifest has already been read.
-    pub(crate) fn snapshot(
-        places: Vec<Location>,
-        store: Arc<Store>,
-        formats: Formats,
-    ) -> Arc<Self> {
-        let alignment = formats.max_alignment();
-        Self::build(places, store, Footers::Snapshot(alignment), formats, &[])
+    pub(crate) fn directory(places: Vec<Location>, args: &[String]) -> Directory {
+        Directory::new(places, |location| match location {
+            Location::Path(path) => object_name(path.as_os_str().as_encoded_bytes(), args),
+            Location::Object(_, url) => object_name(url.to_string().as_bytes(), args),
+        })
     }
-
-    fn build(
-        places: Vec<Location>,
-        store: Arc<Store>,
-        footers: Footers,
-        formats: Formats,
-        args: &[String],
-    ) -> Arc<Self> {
+    pub(crate) fn snapshot(list: Directory, store: Arc<Store>, formats: Formats) -> Arc<Self> {
+        Self::build(
+            list,
+            store,
+            Footers::Snapshot(formats.max_alignment()),
+            formats,
+        )
+    }
+    fn build(list: Directory, store: Arc<Store>, footers: Footers, formats: Formats) -> Arc<Self> {
+        let places = &list.locations;
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
         } else {
@@ -342,10 +349,7 @@ impl Files {
         };
         let blocking = places.iter().any(|p| matches!(p, Location::Path(_)));
         Arc::new(Self(
-            scandal_next::files::Files::new(places, |location| match location {
-                Location::Path(path) => object_name(path.as_os_str().as_encoded_bytes(), args),
-                Location::Object(_, url) => object_name(url.to_string().as_bytes(), args),
-            }),
+            list,
             store,
             Arc::new(Link::new(link)),
             footers,
@@ -375,21 +379,26 @@ impl Files {
                 Span::first(object, version.len(), self.len(), self.2.estimate())
             }
         });
-        Some(match &self.3 {
-            Footers::Snapshot(_) => return None,
-            Footers::Selected(cells) => cells[i].clone(),
-            Footers::Files(cells) => {
-                let reader = self.0.locations[i].format(&self.5).ok()?;
-                cells[i].get_or_init(|| reader.open(tail, session)).clone()
-            }
-        })
+        let Footers::Files(cells, _) = &self.3 else {
+            return None;
+        };
+        let reader = self.reader(&self.0.locations[i])?;
+        Some(cells[i].get_or_init(|| reader.open(tail, session)).clone())
+    }
+
+    fn reader(&self, location: &Location) -> Option<Arc<dyn FileFormat>> {
+        match &self.3 {
+            Footers::Files(_, Some(reader)) => Some(Arc::clone(reader)),
+            Footers::Files(_, None) => location.format(&self.5).ok(),
+            Footers::Snapshot(_) => None,
+        }
     }
 
     fn alignment(&self, location: &Location) -> Alignment {
         match self.3 {
             Footers::Snapshot(alignment) => alignment,
-            _ => location
-                .format(&self.5)
+            _ => self
+                .reader(location)
                 .map_or(Alignment::none(), |f| f.alignment()),
         }
     }
@@ -457,7 +466,13 @@ impl Files {
         let i = span.object as usize;
         let location = &self.0.locations[i];
         let Location::Object(store, url) = location else {
-            return self.read_local(span, &mut LocalReader::default());
+            let bytes = self.read_local(span, &mut LocalReader::default())?;
+            if self.0.pinned[i].get().is_none()
+                && let Some(version) = self.0.version(i)
+            {
+                self.0.publish(i, version.revision());
+            }
+            return Ok(bytes);
         };
         let alignment = self.alignment(location);
         // When the plan already knows the range, the response itself
@@ -492,7 +507,10 @@ impl Files {
             .bytes()
             .await
             .map_err(|e| vortex_err!("{url}: {e}"))?;
-        self.0.pin(i, observed)?;
+        let version = self.0.pin(i, observed)?;
+        if self.0.pinned[i].get().is_none() {
+            self.0.publish(i, version.revision());
+        }
         Ok(ByteBuffer::from(bytes).aligned(alignment))
     }
 
@@ -555,9 +573,10 @@ impl Files {
     pub(crate) async fn whole<T: Send + Sync + 'static>(
         self: &Arc<Self>,
         session: &VortexSession,
-        cell: impl FnOnce(u64) -> VortexResult<Cell<T>>,
+        cell: impl FnOnce(u64, LinkEstimate) -> VortexResult<Cell<T>>,
     ) -> VortexResult<Arc<T>> {
         let body = match &self.0.locations[0] {
+            Location::Object(..) if self.0.version(0).is_some() => None,
             Location::Object(..) => Some(self.discover(0, false).await?),
             Location::Path(_) => {
                 self.read(Span {
@@ -569,12 +588,12 @@ impl Files {
                 None
             }
         };
-        let root = cell(
-            self.0
-                .version(0)
-                .ok_or_else(|| vortex_err!("missing metadata version"))?
-                .len(),
-        )?;
+        let version = self
+            .0
+            .version(0)
+            .ok_or_else(|| vortex_err!("missing metadata version"))?;
+        self.0.publish(0, version.revision());
+        let root = cell(version.len(), self.2.estimate())?;
         let mut load = Load::new(&root, session, &[]).with_link(
             Some(Arc::clone(&self.1)),
             Arc::clone(&self.2),
@@ -664,7 +683,7 @@ impl Files {
         let object = u32::try_from(i)?;
         let trailer = if matches!(location, Location::Object(..))
             && self.1.is_empty()
-            && matches!(self.3, Footers::Files(_))
+            && self.reader(location).is_some_and(|f| f.trailer())
             && self.0.version(i).is_none()
         {
             Some(self.discover(i, true).await?)
@@ -1151,14 +1170,14 @@ fn a_pending_bind_observes_runtime_shutdown() {
 
 #[test]
 fn positions_do_not_cross_tables_in_one_file() {
-    let token = |name: &str| {
+    let token = |key: &str, name: &str| {
         let files = Files::new(
             vec![Location::Path("one.db".into())],
             Store::new(usize::MAX),
-            Some(Selection {
-                args: vec![name.into()],
-                cells: vec![],
-            }),
+            Some((
+                defaults().named("parquet").unwrap(),
+                Options::from([(key.into(), name.into())]),
+            )),
             defaults(),
         )
         .unwrap();
@@ -1168,5 +1187,6 @@ fn positions_do_not_cross_tables_in_one_file() {
             .unwrap();
         files.0.position_revision(|_| vec![1]).unwrap()
     };
-    assert_ne!(token("t1"), token("t2"));
+    assert_ne!(token("table", "t1"), token("table", "t2"));
+    assert_ne!(token("a", "x"), token("b", "x"));
 }

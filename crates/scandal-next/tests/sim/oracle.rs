@@ -142,7 +142,7 @@ impl Case {
 
     fn from_choices(seed: u64, host: Host, input: &[u8]) -> (Self, Table, Toy) {
         let mut rng = Rng::new(seed);
-        rng.choices = input.to_vec().into_iter();
+        rng.choices = Vec::from(input).into_iter();
         let rows = if Rng::new(seed ^ 0x51ae).one_in(256) {
             1 << rng.pick(&[13, 15, 17])
         } else if rng.one_in(20) {
@@ -239,10 +239,6 @@ impl Case {
         let mut projection: Vec<_> = (0..FIELDS).filter(|_| rng.one_in(3)).collect();
         for i in (1..projection.len()).rev() {
             projection.swap(i, rng.below(i + 1));
-        }
-        // Rows must be told apart where the answer is a choice.
-        if (dynamic.is_some() || limit.is_some()) && !projection.contains(&ID) {
-            projection.push(ID);
         }
         // The scan does not take a nullable root yet, so only the proofs are checked with one. Nothing
         // tells its rows apart, so there is no choice among them.
@@ -383,10 +379,15 @@ fn run_case(seed: u64, host: Host) -> Report {
 }
 
 fn run_input(
-    (case, table, toy): (Case, Table, Toy),
+    (mut case, table, toy): (Case, Table, Toy),
     host: Host,
     inject: impl FnOnce(&mut Outcome),
 ) -> Report {
+    // Finalize the projection after applying the host's limit. When a scan
+    // may choose among rows, the oracle needs their identities.
+    if (case.dynamic.is_some() || case.limit.is_some()) && !case.projection.contains(&ID) {
+        case.projection.push(ID);
+    }
     let seed = case.seed;
     let toy = Arc::new(toy);
     let session = scandal_next::session::new_scan_session();
@@ -934,6 +935,11 @@ fn exercise(input: &[u8]) {
 #[test]
 fn fuzzed_cases() {
     bolero::check!().for_each(|input: &[u8]| exercise(input));
+}
+
+#[test]
+fn limit_on_duplicate_rows() {
+    exercise(&include!("regressions/limit_on_duplicate_rows.json"));
 }
 
 #[test]

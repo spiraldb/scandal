@@ -8,7 +8,7 @@ I read the checkout and documents. I made no changes, built nothing and ran no t
 
 The first two columns are verified by reading. The third contains my recommendations and estimated additional production lines, assuming reuse of existing pure algorithms and host conversion code. Estimates overlap and exclude tests.
 
-Paths abbreviate `crates/scandal-<suffix>/src/`. **C** means `scandal`, **N** `scandal-next`, **D** `scandal-datafusion`, **ND** `scandal-next-datafusion`, **A** `scandal-duckdb/adapter`, **T** `scandal-tokio`, **I** `scandal-iceberg`, **L** `scandal-lance-table`, **F** `scandal-ffi`, **P** `scandal-parquet`, **V** `scandal-vortex`.
+Paths abbreviate `crates/scandal-<suffix>/src/`. **C** means `scandal`, **N** `scandal-next`, **D** `scandal-datafusion`, **ND** `scandal-next-datafusion`, **A** `scandal-duckdb/adapter`, **T** `scandal-tokio`, **I** `scandal-iceberg`, **L** `scandal-lance-table`, **P** `scandal-parquet`, **V** `scandal-vortex`.
 
 | Current capability and caller | Next today | Smallest change and estimated lines |
 |---|---|---|
@@ -24,8 +24,6 @@ Paths abbreviate `crates/scandal-<suffix>/src/`. **C** means `scandal`, **N** `s
 | Physical row numbers, offsets, sparse selection. `D/exec/mod.rs:839–853`, `A/scan_request.rs:58–82`, `V/data_source.rs:543–572` | `Directory` has addresses. `Batch.start` identifies a region, insufficient after filtering. `N/plan.rs:266–298`, `N/scan.rs:80–87` | Seed `Known.candidates` from a `RowSet`. Project surviving addresses before discarding it. Distinguish dense ordinals from directory addresses. 150–250 |
 | Address hydration and random probes. `D/rules/topk_probe.rs:503–538`, `A/table_scan/mod.rs:399–414`, `F/probe.rs:82–110` | No public gather | Run the same immutable plan with sparse selection and deferred projection. Scatter into request order, retaining duplicates and misses. 300–550 |
 | Sorted semi/anti probes, key ranges, deletes, null-aware joins. `D/probe_exec/cached.rs:53–96,141–165`, `D/probe_exec/mod.rs:341–347` | No sorted probe | Start with membership `Conditions`, zone exclusions and existing gallop kernels. Preserve anti-join disjoint ranges without key reads. 500–1,000 |
-| Merge, duplicate policies, payload combination and zero-decode passthrough. `V/passthrough_writer.rs:816–888`, `duckdb-format/merge.rs:54–65` | Absent | Separate operator over ordered scans and existing loser-tree kernels. Preserve source `Plan` and range for passthrough. 1,200–2,200 |
-| Independent balanced splits. `F/split.rs:43–65`, `F/scan.rs:347–369`. Sorted probes also divide runs, `D/probe_exec/cached.rs:151` | Internal task splitting only | Return plan plus selected root range. Balance at existing `Concat` boundaries. 200–400 |
 | Schema evolution, ID/name mapping, widening and defaults. `D/provider/register.rs:141–157`, `I/data_file/mod.rs:187–208`, `C/plan/combinators/schema_evolution.rs:227–275` | Files must match exactly, `ND/files.rs:67–69` | Resolve during footer refinement. Reorder `Children`, use constant and cast codecs, translate only safe evidence. 400–700 |
 | Identity partitions and Iceberg lineage. `I/opener.rs:309–326`, `I/metadata/mapping.rs:114–115` | Expressible | Zero-input leaves plus resident zones. Preserve embedded-ID precedence and null filling. 100–200 |
 | Iceberg snapshots, manifest pruning, positional deletes and Puffin vectors. `D/provider/iceberg.rs:85–118`, `I/data_file/deletes.rs:30–45` | Required `Struct.deletes` already works, `N/batch.rs:136–143` | Manifest zones above unopened files. Share parsed delete cells, derive group-local `RowSet`s. 500–900 |
@@ -34,8 +32,6 @@ Paths abbreviate `crates/scandal-<suffix>/src/`. **C** means `scandal`, **N** `s
 | Cancellation, replay, abandoned workers, read settlement and shared failures. `D/exec/execution.rs:265–313`, `C/host/issued.rs:125–144` | `cancel` exists. Counted wakes, copyable reads and consumed errors remain. `N/scan.rs:101–109,598–604`, `ND/host.rs:119–127` | Implement D29/D34/D35. Delete idle accounting, broadcast progress, own reads, retain terminal failure. 250–450 |
 | Output caps, Arrow slicing, cooperative delivery. `D/exec/shared.rs:383–428`, `A/table_scan/mod.rs:370–372` | Host ignores requested batch size, `ND/exec.rs:246–259` | Slice after export. Keep immediate feedback for LIMIT and Top-K. 80–160 |
 | Metrics, EXPLAIN, progress and pruning counters. `D/exec/shared.rs:113–196`, `D/exec/mod.rs:1112–1168`, `A/scan_v3.rs:167` | Basic display and three counters, `ND/exec.rs:142–155,234–244` | Extend `Stats` and host display. 150–300 |
-| Native DuckDB execution and C ABI. `A/native_io.rs:432–476`, `F/runtime.rs:174–194`, `F/scan.rs:197–226` | Readers exist, host bridges absent | Drive `Scan` from existing synchronous, blocked-task and Arrow C wrappers. 600–1,000 |
-| Cross-query metadata, blocks, predicate bitmaps, results and partials. `T/runtime/mod.rs:240–283`, `C/scan/worker/kv_cache.rs:194–224,310–320` | Reusable plans and resident lending, scan-local cells | Host retains completed values by revision and semantic identity. Keep flights scan-local. 500–1,000 |
 | Shared memory, I/O limits and exported-buffer credit. `D/provider/config.rs:311–334`, `T/runtime/builder.rs:203–238`, `C/budget/segment_budget/backing.rs:172–189` | Fixed per-scan GiB and eight readers, `ND/host.rs:18–23` | Replace constants with shared host grants through `Config`. Charge backing allocations until final release. 400–750 |
 
 **Drop candidates.** I found no production caller for random composite-key waves, exact secondary-index answers, device placement, externally supplied EWMA or evidence-policy overrides (`C/probe/random/batch.rs:158–164`, `C/plan/evidence.rs:144–151`, `C/io/types.rs:19–24`, `C/scan/driver/builder.rs:168–176`). Keep Bloom membership as candidate-only `Evidence` backed by cells, covering Parquet and DataFusion sidecars (`P/stats/pages.rs:288–355`, `D/sidecar.rs:321–403`). Estimate 300–500 lines. Equality deletes are already rejected (`I/metadata/resolve.rs:223`).
@@ -44,7 +40,6 @@ Paths abbreviate `crates/scandal-<suffix>/src/`. **C** means `scandal`, **N** `s
 
 1. **Nested decoding.** Only `open` can request bytes. Only `decode` sees survivors (`N/plan.rs:188–202`). Let decode return `Step<ArrayRef>`. Otherwise one surviving parent can fetch every element page.
 2. **Metadata aggregates.** `Known` records row truth, while different measures can consume different zones. Track residual `RowSet`s per measure and preserve checked reduction order (`C/plan/aggregate_order.rs:1–22`). Never promote a pruning bound to an answer.
-3. **Ordered multi-input operations.** One positional frontier cannot represent overlapping sorted runs or passthrough output (`C/merge/state.rs:68–85`). Compose scans outside the single-input loop.
 
 ## Shortest DataFusion switch
 

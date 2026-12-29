@@ -6,15 +6,15 @@ use lance_table::format::Manifest;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
 use scandal_next::format::{
-    Argument, Cardinality, Formats, Lookup, OptionSpec, Options, Table as Bound, TableFormat,
+    Argument, Formats, Lookup, OptionSpec, Options, ReadyTable, Table as Bound, TableFormat,
 };
-use scandal_next::plan::{Cell, Plan, Span, Step};
+use scandal_next::plan::{Cell, Span, Step};
 use scandal_next::scan::LinkEstimate;
-use vortex_array::{dtype::DType, expr::BoundExpression};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::{Table, valid_data_path};
+use crate::Table;
+use scandal_next::location::TableLocation;
 
 fn select(
     paths: impl Iterator<Item = String>,
@@ -46,7 +46,8 @@ fn manifest(size: u64, version: u64) -> VortexResult<Cell<Manifest>> {
     };
     Ok(Cell::read(span, move |bytes| {
         Ok(Step::Ready(Table::manifest(bytes, version)?, bytes.len()))
-    }))
+    })
+    .keyed_range::<Lance>(span, 0))
 }
 
 #[derive(Debug)]
@@ -63,14 +64,6 @@ impl TableFormat for Lance {
             kind: Argument::Unsigned,
             required: false,
         }]
-    }
-
-    fn replayable(&self) -> bool {
-        true
-    }
-
-    fn positions(&self) -> bool {
-        false
     }
 
     fn open(
@@ -123,7 +116,7 @@ impl Lance {
         for f in manifest.fragments.iter() {
             for data in &f.files {
                 vortex_ensure!(
-                    data.base_id.is_none() && valid_data_path(&data.path),
+                    data.base_id.is_none() && TableLocation::relative(&data.path),
                     "invalid Lance data path"
                 );
                 let size = data.file_size_bytes.get().map(|x| x.get());
@@ -161,24 +154,15 @@ impl Lance {
                     .ok_or_else(|| vortex_err!("missing Lance object {path}"))
             };
             let table = Table::with_formats(&manifest, &root, lookup, &session, link, formats)?;
-            Ok(Lookup::Ready(Arc::new(table) as Arc<dyn Bound>))
+            Ok(Lookup::Ready(Arc::new(ReadyTable {
+                plan: table.plan,
+                count: table.count,
+            }) as Arc<dyn Bound>))
         };
         if paths.is_empty() {
             finish(vec![])
         } else {
             Ok(Lookup::sizes(paths, finish))
         }
-    }
-}
-
-impl Bound for Table {
-    fn dtype(&self) -> &DType {
-        self.plan.dtype()
-    }
-    fn count(&self) -> Option<Cardinality> {
-        self.count
-    }
-    fn plan(&self, _: Option<&BoundExpression>) -> VortexResult<Lookup<Arc<Plan>>> {
-        Ok(Lookup::Ready(Arc::clone(&self.plan)))
     }
 }

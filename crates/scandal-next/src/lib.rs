@@ -13,6 +13,7 @@ pub mod format;
 #[cfg(feature = "gather")]
 pub mod gather;
 mod ledger;
+pub mod location;
 pub mod lookup;
 pub mod values;
 pub use scandal_next_core::link;

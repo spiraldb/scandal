@@ -3,7 +3,6 @@ mod deletes;
 mod format;
 pub use format::Iceberg;
 mod file;
-mod locations;
 mod lowering;
 pub mod metadata;
 pub mod open;

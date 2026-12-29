@@ -8,8 +8,6 @@ References to `scan.rs`, `reads.rs` and other next-engine source files below are
 - Memory admission adds reserved slots, outstanding exploration grants and finished ordered arrays. Both exploration and later stages exempt the first live task. Exploration can cut its first batch with unlimited credit (`scan.rs:741–807`, `explore.rs:243–248`). `Step::More` discovers additional dependencies, and `Ready` reports weight **after** opening (`plan.rs:27–33`, `resolve.rs:329–374`).
 - The estimator belongs to the individual registry. Its sample uses bytes delivered during a read's lifetime and bytes outstanding at issue (`reads.rs:81–119,284–289,323–333`).
 
-The merge experiment explains the impossibility precisely. At 3,072 bytes, the first retained batch leaves 2,048 for a required 2,192-byte read. Nothing can release memory. Three retained batches plus the last read cost 5,264. At 6,144, taking turns works (`docs/next/rounds/merge.md:67–89`). These are host-boundary measurements excluding several allocations.
-
 ## Proposed interface
 
 ```rust

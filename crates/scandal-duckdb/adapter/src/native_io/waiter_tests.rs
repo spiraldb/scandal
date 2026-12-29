@@ -19,7 +19,7 @@ impl Wake for CounterWaker {
 }
 
 #[test]
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 fn register_detects_pre_advanced_epoch_and_wakes_parked() {
     let queue = WaitQueue::new();
     let stale = queue.waiter();
@@ -36,7 +36,7 @@ fn register_detects_pre_advanced_epoch_and_wakes_parked() {
 }
 
 #[test]
-#[cfg(not(all(loom, feature = "loom")))]
+#[cfg(not(all(scandal_loom, feature = "loom")))]
 fn wait_registration_drop_evicts_stale_wakers_immediately_and_prevents_aba() {
     let queue = WaitQueue::new();
     let waiter = queue.waiter();
@@ -90,7 +90,7 @@ fn wait_registration_drop_evicts_stale_wakers_immediately_and_prevents_aba() {
 }
 
 #[test]
-#[cfg(all(loom, feature = "loom"))]
+#[cfg(all(scandal_loom, feature = "loom"))]
 fn loom_waiter_never_misses_concurrent_notify() {
     loom::model(|| {
         let queue = WaitQueue::new();
@@ -106,7 +106,7 @@ fn loom_waiter_never_misses_concurrent_notify() {
 
         let registration = waiter.register_scoped(waker);
         let already_advanced = registration.is_none();
-        let _ = notifier.join();
+        assert!(notifier.join().is_ok());
 
         let woke_count = wakes.load(StdOrdering::SeqCst);
         assert!(

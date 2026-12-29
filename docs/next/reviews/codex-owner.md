@@ -301,8 +301,6 @@ Bound admitted row work separately from bytes. Start with `2W` ahead plus a curr
 
 `step_head` permits debt for one call on indispensable dependencies of the selected missing head, including nested `More` and retries. No speculative bytes, widened gaps or extra batches on debt. No automatic exemption per scan.
 
-The merge example has only 2,048 of 3,072 bytes available for a 2,192-byte read. Return `NeedMemory { additional: 144 }`. The host chooses progress, spill or failure. Three retained heads plus the last read still cost 5,264 bytes (`rounds/merge.md:69–89`).
-
 **D47.** A column part can be `Private(Leaf)`, `Shared(Id)` or `Deferred(Walk)`. Stop before committing a coarse fallback or opening an unnecessary child. Resume the same descent over the surviving rows for another filter, output or visibility. Resolve deletes before fallible evaluation and output, including empty projection.
 
 For unresolved cuts, intern crossing children by occurrence and ordinal. The first interested side builds the child outside the lock. Publish one refinement decision for every overlapping walk, including the suffix. Initially decline uncertain splits where this cannot be guaranteed. Keep boundary entries proportional to live cuts and depth. Monotone list offsets permit two boundary handles per pending field. Arbitrary views lack that bound (`BOARD.md:62`, `reviews/codex-late.md:29–38`).

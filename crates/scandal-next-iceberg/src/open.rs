@@ -3,9 +3,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::locations::IcebergLocations;
 use scandal_next::condition::{Conditions, Zone};
 use scandal_next::format::Formats;
+use scandal_next::location::TableLocation;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
@@ -52,7 +52,8 @@ pub fn hint(size: u64) -> VortexResult<Cell<u64>> {
             .and_then(|s| s.trim().trim_start_matches('v').parse().ok())
             .ok_or_else(|| vortex_err!("invalid Iceberg version-hint.text"))?;
         Ok(Step::Ready(value, 0))
-    }))
+    })
+    .keyed::<Selector>(0, size, 0))
 }
 
 #[derive(Clone, Default)]
@@ -91,29 +92,6 @@ pub struct Table {
     base: String,
 }
 
-// Snapshot entries cannot redirect a remote reader to another store or
-// a local file. Keep the original names for matching position deletes.
-fn resolve(base: &str, path: &str) -> VortexResult<String> {
-    let remote = |s: &str| s.contains("://") && !s.starts_with("file:");
-    if path.starts_with("file:") || path.contains("://") {
-        if remote(base) || remote(path) {
-            IcebergLocations::new(base)?.path(path)?;
-        } else {
-            IcebergLocations::new(path)?.path(path)?;
-        }
-        return Ok(path.to_owned());
-    }
-    IcebergLocations::new("")?.path(path)?;
-    if path.starts_with('/') && remote(base) {
-        vortex_bail!("absolute local path in remote Iceberg table")
-    }
-    Ok(if base.is_empty() || path.starts_with('/') {
-        path.into()
-    } else {
-        format!("{base}/{path}")
-    })
-}
-
 fn span(i: usize, size: u64) -> VortexResult<Span> {
     Ok(Span {
         object: i.try_into()?,
@@ -133,8 +111,12 @@ pub fn metadata(
         .map_or("", |(base, _)| base)
         .to_owned();
     let session = session.clone();
-    Ok(Cell::read(span(0, size)?, move |bytes| {
-        let meta = TableMetadata::parse(bytes)?;
+    // Selector and session belong to the binding, only the decoded JSON is shared.
+    let json = Cell::read(span(0, size)?, |bytes| {
+        Ok(Step::Ready(TableMetadata::parse(bytes)?, bytes.len()))
+    })
+    .keyed::<TableMetadata>(0, size, 0);
+    Ok(Cell::read(json, move |meta| {
         let selected = match &selector {
             Selector::Current if !meta.has_current_snapshot() => None,
             Selector::Ref(name) if name == "main" && !meta.has_current_snapshot() => None,
@@ -150,7 +132,7 @@ pub fn metadata(
         let dtype = schema.evolution(&session)?.table_dtype().clone();
         let list = selected
             .as_ref()
-            .map(|s| resolve(&base, &s.manifest_list))
+            .map(|s| TableLocation::resolve(&base, &s.manifest_list))
             .transpose()?;
         Ok(Step::Ready(
             Table {
@@ -159,7 +141,7 @@ pub fn metadata(
                 selected,
                 base: base.clone(),
             },
-            bytes.len(),
+            0,
         ))
     }))
 }
@@ -191,20 +173,28 @@ impl Table {
         let conditions = Conditions::compile(&self.dtype, filter, &[])?;
         let base = self.base.clone();
         let session = session.clone();
-        Ok(Cell::read(span(0, size)?, move |bytes| {
+        // The list is filtered per scan. A manifest can inherit defaults from
+        // its listing, so only its physical bytes are independent of the snapshot.
+        let list = Cell::read(span(0, size)?, |b| Ok(Step::Ready(b.clone(), b.len())))
+            .keyed::<Listing>(0, size, 0);
+        Ok(Cell::read(list, move |bytes| {
             let mut selected = snapshot.clone();
             let mut ctx = ExecutionCtx::new(session.clone());
-            let manifests = selected.matching_manifests(bytes, |m| {
+            let manifests = selected.matching_manifests(&bytes, |m| {
                 !excluded(&snapshot, m, &fields, &conditions, &mut ctx).unwrap_or(false)
             })?;
             let paths = manifests
                 .iter()
-                .map(|m| resolve(&base, &m.manifest_path))
+                .map(|m| TableLocation::resolve(&base, &m.manifest_path))
                 .collect::<VortexResult<_>>()?;
             let requests = manifests
                 .iter()
                 .enumerate()
-                .map(|(i, m)| span(i, m.manifest_length as u64))
+                .map(|(i, m)| {
+                    let range = span(i, m.manifest_length as u64)?;
+                    Ok(Cell::read(range, |b| Ok(Step::Ready(b.clone(), b.len())))
+                        .keyed_range::<Manifest>(range, 0))
+                })
                 .collect::<VortexResult<Vec<_>>>()?;
             let session = session.clone();
             let base = base.clone();
@@ -213,7 +203,7 @@ impl Table {
                 let decoded = manifests
                     .iter()
                     .zip(inputs)
-                    .map(|(m, b)| m.decode(b))
+                    .map(|(m, b)| m.decode(&b))
                     .collect::<VortexResult<_>>()?;
                 let numbers = RefCell::new(BTreeMap::new());
                 let plan = crate::plan_at(
@@ -224,14 +214,14 @@ impl Table {
                         let next = u32::try_from(map.len())?;
                         Ok(*map.entry(name.to_owned()).or_insert(next))
                     },
-                    |path| resolve(&base, path),
+                    |path| TableLocation::resolve(&base, path),
                     &session,
                     link,
                     &formats,
                 )?;
                 Ok(Step::Ready(plan, 0))
             });
-            Ok(Step::Ready(Listing { paths, directory }, bytes.len()))
+            Ok(Step::Ready(Listing { paths, directory }, 0))
         }))
     }
 }

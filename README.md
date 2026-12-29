@@ -10,7 +10,7 @@ Normally those tricks get rebuilt for every engine and format pair (N × M), and
 
 - **Formats** describe physical layout, dependencies, available evidence, legal split points, and pure synchronous decoding.
 - **Hosts** supply workers or async tasks, run the requested reads through their own storage layer, share a memory budget, lower expressions, and push down every operator they can.
-- **Table formats compose over file formats.** Iceberg and Lance tables open data files through the same `Formats` registry — which means you can read Vortex files inside an Iceberg table (or mix formats in one table) through the same engine.
+- **Table formats compose over file formats.** Delta Lake, Iceberg and Lance tables open data files through the same `Formats` registry — which means you can read Vortex files inside an Iceberg table (or mix formats in one table) through the same engine.
 
 The engine lives in `crates/scandal-next*` and the `next_*` integration in `crates/scandal-duckdb`.
 
@@ -82,13 +82,14 @@ See [`docs/next/DESIGN.md`](docs/next/DESIGN.md) for the full architecture and [
 
 ### File and table formats
 
-Applications choose file and table readers in one `scandal_next::format::Formats` registry. For example, `Formats::new().file(Parquet).table(Iceberg)` enables Parquet files and Iceberg tables backed by Parquet. The [executable bundle](crates/scandal-next-formats) includes Arrow IPC, Lance, Parquet and Vortex files plus Iceberg, Lance and DuckDB tables.
+Applications choose file and table readers in one `scandal_next::format::Formats` registry. For example, `Formats::new().file(Parquet).table(Iceberg)` enables Parquet files and Iceberg tables backed by Parquet. The [executable bundle](crates/scandal-next-formats) includes Arrow IPC, DuckDB, Lance, Parquet and Vortex files plus Delta Lake, Iceberg and Lance tables. A DuckDB file requires a table name, so automatic extension matching skips it.
 
 | Format | Crate | Supported today | Current limits |
 | --- | --- | --- | --- |
 | **Parquet** | [`scandal-next-parquet`](crates/scandal-next-parquet) | V1/V2 pages (`PLAIN`, `RLE_DICTIONARY`, `PLAIN_DICTIONARY` page-by-page; Arrow fallback for `DELTA_*`, `BYTE_STREAM_SPLIT`, etc.); Snappy, Zstd, LZ4, Gzip, Brotli; lazy footers; Iceberg field IDs; row-group stats; Page Offset/Column Index refinement; Bloom filters; `sorting_columns`; shared dicts; nested `Struct`, `List`, `LargeList`, `Map`. | No encrypted footers, external `file_path` chunks, byte ranges over 4 GiB, nested promotion, or shredded Variant path pruning. |
 | **Vortex** | [`scandal-next-vortex`](crates/scandal-next-vortex) | `Struct`, `Flat`, `Chunked`, `Zoned`, `Dict`, `List`, `vortex.listview`, `LegacyStats`, `Indexed`; 64-byte aligned reads; per-encoding cut classification; file-level stats (including `IsSorted`, exact `Sum`) and zoned maps; cross-scan `Store` caching. | Rejects unknown layouts, non-struct table roots, and structs stored directly in a `vortex.flat` layout. |
 | **Lance files** | [`scandal-next-lance`](crates/scandal-next-lance) | V2.1 and V2.2 structural files; `MiniBlock` (chunk index refinement, `block_end`, per-page dicts), `FullZip`, `Constant`; primitives, strings, binaries, `FixedSizeList` vectors, two-layer nested `Struct`/`List`/`LargeList`; `with_physical_columns`, tail retention, `Store` caching. | Rejects V1, V2.0, V2.3 planar, `BlobLayout`, and nesting deeper than two layers. No min/max zone maps outside `Constant`. |
+| **Delta Lake** | [`scandal-next-delta`](crates/scandal-next-delta) | Latest, version or timestamp snapshots. Classic, multipart and v2 checkpoints, partition and file pruning, schema evolution, inline and external deletion vectors, metadata-only row counts. | Requires the registered Parquet reader. Column mapping applies to top-level fields. Nested child schemas must match. |
 | **Lance tables** | [`scandal-next-lance-table`](crates/scandal-next-lance-table) | Pinned V1/V2 manifests (latest or version); lazy multi-file fragments over any registered `FileFormat` (mixed formats supported); flat schema evolution; Roaring and Arrow IPC deletion files with exact delete counts. | Flat schemas only. Rejects fragment overlays, external `base_id`, and missing required columns. |
 | **Iceberg** | [`scandal-next-iceberg`](crates/scandal-next-iceberg) | v2 and v3 snapshots (current, ID, ref, timestamp); data files in **any registered `FileFormat`** (Parquet, Vortex, Lance, Arrow IPC, or custom); manifest and partition pruning (`identity`, `truncate`, `year`/`month`/`day`/`hour`, Murmur3 `bucket`); field-ID and `schema.name-mapping.default` evolution; registered position-delete readers and v3 Puffin deletion vectors; zero-I/O `COUNT(*)` over dense formats. | Rejects equality deletes and nested default constants. No row-lineage columns or bundled catalog client (opens a metadata file or table directory). |
 | **DuckDB files** | [`scandal-next-duckdb`](crates/scandal-next-duckdb) | Flat tables in checkpointed `.duckdb` files; uncompressed, RLE, bitpacking, dictionary, FSST, ALP, ALPRD, Roaring, DictFSST, Zstd strings/blobs; separate validity, dicts, catalog/segment zone maps, row-group deletes, shared block dedup. | Flat columns only. Refuses uncheckpointed `.duckdb.wal` files. No encrypted databases. |
@@ -98,17 +99,15 @@ Applications choose file and table readers in one `scandal_next::format::Formats
 
 | Host | Crate | Entry points | Key pushdowns | Current limits |
 | --- | --- | --- | --- | --- |
-| **Apache DataFusion** (56) | [`scandal-next-datafusion`](crates/scandal-next-datafusion) | `register_rules`, `register_table_functions` (`next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_iceberg`, `next_lance`, plus `next_<format>`), `NextTable` (`open*`, `open_table`, `take`). | Exact and guarded filters, dynamic join filters with deferred probe fan-in, computed projections, scalar/grouped/`COUNT(DISTINCT)` aggregates, Top-N (with expression keys), single-partition `LIMIT`, `UNNEST`, directories/globs/`object_store` with `If-Match`, `Gather` (`Take` / `PositionJoin`), cross-scan `Store`. | No `FileFormatFactory` / `CREATE EXTERNAL TABLE`. No nested struct subfield projection pushdown. Soft memory bank (not `MemoryReservation`). SQL UDTFs require multi-thread Tokio and do not expose Hive/`filename`/`allow_empty` (`open_partitioned` is Rust-only). |
-| **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)`, `register_next_formats[_with]` (`next_*`, `next_revision_*`, `next_take_*`). | Static/complex/struct-extract filters, dynamic join prefix-range filters, computed and nested struct subfield projections, scalar/grouped/`DISTINCT` aggregates + metadata fast path, Top-N (column keys), `LIMIT`, `UNNEST`, `file_row_number` + `next_take_*` (`Gather`), DuckDB `FileSystem` (local inline, remote via `AsyncPool`), `filename`/`hive_partitioning`/`allow_empty`/`union_by_name`, `EXPLAIN ANALYZE` counters, interrupts. | No progress bar (`-1.0`). `next_lance` has no `next_take`/`next_revision` or list-of-paths. `next_duckdb` and `next_iceberg` have no Hive/`filename`/shared `Store`. `next_take_*` is synchronous. No Bloom table filter pushdown. Top-N skips computed sort keys and dynamic-filter queries. |
+| **Apache DataFusion** (56) | [`scandal-next-datafusion`](crates/scandal-next-datafusion) | `register_rules`, `register_table_functions` (`next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_delta`, `next_iceberg`, `next_lance`, plus `next_<format>`), `NextTable` (`open*`, `open_table`, `take`). | Exact and guarded filters, dynamic join filters with deferred probe fan-in, computed projections, scalar/grouped/`COUNT(DISTINCT)` aggregates, Top-N (with expression keys), single-partition `LIMIT`, `UNNEST`, directories/globs/`object_store` with `If-Match`, `Gather` (`Take` / `PositionJoin`), cross-scan `Store`. | No `FileFormatFactory` / `CREATE EXTERNAL TABLE`. No nested struct subfield projection pushdown. Soft memory bank (not `MemoryReservation`). SQL UDTFs require multi-thread Tokio and do not expose Hive/`filename`/`allow_empty` (`open_partitioned` is Rust-only). |
+| **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)`, `register_next_formats[_with]` (`next_*`, `next_revision_*`, `next_take_*`). | Static/complex/struct-extract filters, dynamic join prefix-range filters, computed and nested struct subfield projections, scalar/grouped/`DISTINCT` aggregates + metadata fast path, Top-N (column keys), `LIMIT`, `UNNEST`, `file_row_number` + `next_take_*` (`Gather`), DuckDB `FileSystem` (local inline, remote via `AsyncPool`), `filename`/`hive_partitioning`/`allow_empty`/`union_by_name`, `EXPLAIN ANALYZE` counters, interrupts. | No progress bar (`-1.0`). `next_delta`, `next_lance` and `next_iceberg` take one location each. File listing options apply to file readers. `next_take_*` is synchronous. No Bloom table filter pushdown. Top-N skips computed sort keys and dynamic-filter queries. |
+| **Python Polars** (2.2) | [`scandal-next-polars`](crates/scandal-next-polars) | [Python package](python/scandal) with `scan_parquet`, `scan_vortex`, `scan_arrow`, `scan_lance_file`, `scan_lance`, `scan_delta`, `scan_iceberg` and `scan_duckdb`. | Column projection, typed filters and prefix limits. Ordered Arrow batches for both Polars engines. | Local files. Aggregates, Top-N and joins run in Polars. |
 
 See [`docs/next/HOSTS.md`](docs/next/HOSTS.md) for the complete pushdown breakdown, convenience-method details, and custom host guide.
 
 ### What is missing or out of scope
 
-- **Writes and compaction.** ScanDAL is read-only. Writes, sorted-run merges, and compaction are out of scope.
 - **Sorted streaming key probes.** Point lookups by position (`Gather`) and static/dynamic `IN` predicates exist; streaming sorted-key semi/anti-joins do not.
-- **Distributed split protocol.** `Query::rows` restricts a scan to a row set, but there is no serializable split descriptor protocol yet.
-- **C ABI / FFI.** No `scandal-next` C bindings yet.
 - **Reverse physical scans.** Forward order and Top-N zone visit order only.
 - **Other format and runtime gaps:** file/footer encryption, Iceberg equality deletes, Parquet shredded Variant, Lance V2.0/V2.3/Blob and nested Lance table schemas, per-range remote `If-Match` checks in DuckDB’s `FileSystem` bridge, hard memory enforcement, and GPU/device buffer placement.
 - **Not present:** Hudi reader, Postgres connector.
@@ -130,7 +129,7 @@ Elapsed time speedup over each engine’s existing reader (geometric mean per su
 
 ### Code size
 
-The engine contains **38,374** production Rust lines in `scandal-next` and `scandal-next-core`. The DataFusion host contains **10,377** lines and the DuckDB adapter **13,496**. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/next/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
+The engine contains **38,938** production Rust lines in `scandal-next` and `scandal-next-core`. The adapters contain **10,237** lines for DataFusion, **13,451** for DuckDB and **953** for Polars. DataFusion and Polars share another **129** lines of local I/O code. The Python bindings add **133** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/next/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
 
 ## How to try it
 
@@ -148,13 +147,16 @@ Register ScanDAL’s physical rules and SQL table functions on a multi-thread To
 ```rust
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
+use scandal_next::format::Formats;
 use scandal_next_datafusion::{register_rules, register_table_functions};
+use scandal_next_duckdb::DuckDb;
+use scandal_next_parquet::Parquet;
 
 #[tokio::main]
 async fn main() -> datafusion::common::Result<()> {
     let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
     let ctx = SessionContext::new_with_state(state);
-    register_table_functions(&ctx, scandal_next_formats::defaults())?;
+    register_table_functions(&ctx, Formats::new().file(Parquet).file(DuckDb))?;
 
     let df = ctx
         .sql("SELECT COUNT(*) FROM next_parquet('data/lineitem.parquet') WHERE l_quantity < 24")
@@ -164,11 +166,12 @@ async fn main() -> datafusion::common::Result<()> {
 }
 ```
 
-The other shipped DataFusion SQL functions follow the same pattern:
+Use `scandal_next_formats::defaults()` for the full set of SQL functions.
 
 ```sql
 SELECT * FROM next_vortex('data/hits.vortex') LIMIT 10;
 SELECT * FROM next_iceberg('data/iceberg_table');          -- reads Parquet, Vortex, Lance, or Arrow IPC data files
+SELECT * FROM next_delta('data/delta_table', 42);
 SELECT * FROM next_lance('data/lance_dataset', 4);
 SELECT * FROM next_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;
 SELECT * FROM next_arrow('data/events.arrow') LIMIT 10;
@@ -210,7 +213,9 @@ SQL examples across the shipped DuckDB functions:
 SELECT COUNT(*) FROM next_parquet('data/*.parquet', hive_partitioning := true);
 SELECT * FROM next_vortex('data/hits.vortex', filename := true) LIMIT 10;
 SELECT * FROM next_iceberg('data/iceberg_table', ref := 'main');
-SELECT * FROM next_lance('data/lance_dataset', version := 4);
+SELECT * FROM next_delta('data/delta_table', version := 42);
+SELECT * FROM next_lance('data/lance_dataset', version := 4, position := 'pos');
+SELECT * FROM next_revision_lance('data/lance_dataset', version := 4);
 SELECT * FROM next_duckdb('data/tpch.duckdb', 'lineitem') LIMIT 10;
 SELECT * FROM next_arrow('data/events.arrow') LIMIT 10;
 SELECT * FROM next_lance_file('data/fragment.lance') LIMIT 10;

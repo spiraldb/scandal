@@ -97,6 +97,15 @@ impl AsyncPool {
         self.schedule(Reader::Metadata(Box::new(task)))
     }
 
+    pub(super) fn join(&self) -> VortexResult<()> {
+        let mut error = ptr::null_mut();
+        // SAFETY: the caller owns the pool until the executor returns.
+        unsafe {
+            let _ = cpp::duckdb_vx_readers_join(self.executor.as_ptr(), &raw mut error);
+            check_vx_error(error)
+        }
+    }
+
     pub(super) fn drain(&self) {
         // SAFETY: called by the submitting pipeline thread.
         unsafe { cpp::duckdb_vx_readers_end(self.executor.as_ptr()) }

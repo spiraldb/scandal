@@ -1,0 +1,25 @@
+[package]
+name = "scandal-next-polars"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scandal-next = { path = "../scandal-next" }
+arrow-array.workspace = true
+regex-syntax = "0.8"
+arrow-schema.workspace = true
+vortex-array.workspace = true
+vortex-arrow.workspace = true
+vortex-buffer.workspace = true
+vortex-session.workspace = true
+vortex-error.workspace = true
+vortex-expr.workspace = true
+vortex-functions.workspace = true
+vortex-temporal.workspace = true
+url = "2"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

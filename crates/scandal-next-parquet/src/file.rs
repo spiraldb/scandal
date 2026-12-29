@@ -14,7 +14,7 @@ use scandal_next::compile::MembershipClause;
 use scandal_next::condition::{Membership, ZoneColumns, ZoneTable};
 use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{
-    Cell, Children, Evidence, FieldPath, FloatOrder, IcebergField, NullsOrder, Plan, SortDirection,
+    Cell, Children, Evidence, FieldIds, FieldPath, FloatOrder, NullsOrder, Plan, SortDirection,
     SortKey, Step,
 };
 use vortex_array::VortexSessionExecute;
@@ -165,13 +165,13 @@ impl File {
                     let info = fields[root].get_basic_info();
                     let mut children = Vec::new();
                     child_ids(&fields[root], &mut children);
-                    IcebergField {
+                    FieldIds {
                         id: info.has_id().then(|| info.id()),
                         child_ids: children,
                     }
                 })
                 .collect();
-            plan.with_iceberg_ids(identities)?
+            plan.with_field_ids(identities)?
         } else {
             plan
         };

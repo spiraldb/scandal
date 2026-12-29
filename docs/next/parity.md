@@ -64,21 +64,17 @@ Owner decisions concern compatibility or scope. Existing decisions in owner.md s
 | Vortex DataSource integration | V/data_source.rs:89,107,127,150 | Missing. NV/file.rs:136 opens plan cells. No ScandalDataSource implementation of the Vortex scan interface. | Adapt partitions, file-local row indices, projection and emission to Scan and Gather, 400. | Yes |
 | Parquet plan from parsed metadata and selected row groups | P/builder.rs:53,162,211,282,360 | Partly. NP/footer.rs:73,83 supports projected leaves and custom table binding. | Translate existing metadata, caller-selected groups and deletes without renumbering rows, 140. | Yes, public builder |
 | Custom plans, lazy and asynchronous extension nodes | C/plan/mod.rs:175 and C/plan/traits.rs:128,280,464,585,677,709 | Partly. N/plan.rs:52,335,416 provides cells, children, leaves and recipes. Existing implementations cannot plug in unchanged. | Port representative consumer nodes to cells and move async work to the host, 300. | Yes, extension API |
-| C ABI, callbacks and Arrow export | scandal-ffi/src/lib.rs:20–35 | Missing. Existing runtime, Parquet/Vortex table, scan options, split and row-ID probe handles all bind old types. | Rebuild handles and callbacks around Load, Scan and Gather, preserve ownership and error codes, 1000 plus splits. | Yes, ABI support |
 | Examples, external consumers and published docs | README.md:55, docs/CAPABILITIES.md:9, scandal-datafusion-consumer/src/lib.rs:66 and K/consumer/examples/sequence_plugin.rs:7 | Partly. New scan, format and comparison examples exist. Public embedding and migration examples still reference old types. | Update SQL, Rust and C entry points and compile consumers independently, 350. | No |
 | Position probes and shuffled batches | C/operator/probe.rs:9,19 | There and tested. N/gather/mod.rs:86,162,203 and N/gather/tests.rs handle duplicates, missing ordinals, overlapping batches and cancellation. | Port address conversion and retain the projected-field requirement, 60. | No |
 | Sorted streaming key probes, including composite keys and anti-join tails | C/operator/probe.rs:10,19 and V/lib.rs:136 | Partly. Scan supports equality and set predicates. No ordered input stream, run cursors, key seek hints or per-request match modes. | Preserve streaming multiplicity, nulls, key order, misses and end-of-input semantics in a host-driven operator, 1000. | Yes, exact contract |
-| Balanced splits and independent distributed scan handles | C/split/splitter/mod.rs:30,91,131 | Missing. Query.rows restricts a scan but does not produce Split descriptors. | Describe independent physical windows, snapshot and delete dependencies with disjoint coverage tests, 500. | Yes |
 | DataFusion join-time Bloom attachment and supplied membership sidecars | D/rules/runtime_bloom.rs:102 and D/sidecar.rs:27,86 | Partly. File membership evidence and dynamic filters exist. No equivalent attachable ZoneBloomIndex or build-side telemetry. | Bind caller evidence and build-side predicates to the same scan proofs, 350. | Yes, sidecar API |
 | DataFusion sharing grouped results and existence checks | D/lib.rs:89 and scandal-bench/benches/datafusion_tpch_clickbench.rs:1133 | Optional in current. Outside Next. Sharing grouped results helps native DataFusion too. Existence checks do not match the tested plans. | Leave common subplans to the host, 0. | No |
 | Dimension filtering and join-count preaggregation | D/lib.rs:54,68 | ND/lib.rs registers grouped counts before eligible left joins, tested with a per-session switch. Dimension join reordering stays with DataFusion. | No other scan handoff identified, 0. | No |
 | DataFusion sorted probe joins and Top-K hydration | D/lib.rs:70,76,79 and D/exec/mod.rs:477 | Partly. Top-N pushdown exists. No equivalent probe execution nodes or seek telemetry. | Connect position hydration to Gather and provide sorted key joins separately, 500 plus sorted probe. | Yes, experimental rules |
 | Secondary index plugins | C/plan/mod.rs:186 and D/sidecar.rs:297 | Partly. N/plan.rs:670 supports sorted, membership and zone evidence. No general caller-supplied physical hit-list binding. | Validate index snapshot and row coordinates and supply candidate rows with residual checks, 250. | Yes |
-| Pluggable KV backend, block tiers and cache controls | C/cache/mod.rs:150,202 and C/cache/handle.rs:69,84,91,238 | Missing as a public service. Store does not expose backend policy, pinned/transient budgets, writer job/byte limits, writer concurrency or KV telemetry. | If required, implement persistence and writes in a host using immutable keys, 500. | Yes |
 | Reusable decoded Vortex segments and Lance page cache | V/cache/mod.rs:112,151 and L/lib.rs:72,150 | Partly. Shared keyed values do not imply arbitrary decoded page retention or caller-selected per-format budgets. | Add only independently reusable physical values to Store and test identity across versions, 200 per format. | Yes |
 | File-open policies | B/lazy.rs:20 and P/lib.rs:31 | Partly. Lazy discovery exists. No equivalent manual speculative tail count, whole-file cutoff or dictionary policy switch. | Keep scheduling decisions in Scandal, document removed knobs, 30. | No |
 | Custom Vortex layout registry | V/registry/mod.rs:58,93 | Missing. NV/file.rs:75 and NV/column.rs:85 have explicit dispatch. | Accept custom lowering to ordinary plans if needed, 180. | Yes |
-| Ordered merge and compaction writer | C/operator/merge.rs:1,10 and V/passthrough_writer.rs:737,814 | Missing. DuckDB COPY is unrelated to sorted-run merge, duplicate policy and zone passthrough. | Leave deferred per owner.md:37. Restoring merge and the writer would exceed 2000 lines. | No |
 | Benchmark and simulation callers | scandal-bench/src/lib.rs:13–19 and scandal-lance-bench/src/engines.rs:32 | Partly. scandal-next-compare/src/new.rs:1 supplies a comparison arm. Generators and simulated stores remain usable. | Replace old runner, metrics and Lance engine bindings where still used, 250. | No |
 | External catalog and table discovery | I/metadata/mod.rs:122 and I/lib.rs:17 | Partly. Both start from supplied metadata. No bundled REST, Glue or Hive catalog client found. | Keep catalog resolution in the host. | Yes if expanding scope |
 | Equality deletes | I/metadata/resolve.rs:245 | Missing in both. The shared resolver rejects them. | New field-ID key matching, sequence applicability and null semantics, 700. | No, deferred |
@@ -96,7 +92,7 @@ Below, the first number is approximate tracked Rust lines under src (also adapte
 and stopping at a standalone cfg(test) tests module. The second is a conservative removal batch once its callers move.
 These are named subsets, not estimates of all eventual savings. Mixed files need a second pass. Keep differential fixtures.
 
-- **scandal** 101,104 / 40,314 in scan, probe, merge and split after retiring their operators.
+- **scandal** 101,104 / 40,314 in scan and probe after retiring their operators.
   Move the used parts of kernel (19,185 total), row sets, membership, cardinality and column facts into N beside their users
   (N/reads.rs:7, N/condition/zones.rs:2, ND/stats.rs:6). Keep expression compilation, field paths, session,
   float semantics, emit, aggregate and unnest types with N's query API. Remove legacy plan, budget, cache, driver and sync
@@ -106,8 +102,8 @@ These are named subsets, not estimates of all eventual savings. Mixed files need
   Move pages (11,218), chunk and sparse decoding, Arrow import, shredded leaf mapping, schema, stats, dictionary and Bloom
   helpers into NP (NP/footer.rs:14, NP/file.rs:14, NP/chunk.rs:103, NP/nested/mod.rs:23).
 - **scandal-vortex** 11,101 / 438 in lowerer after layout parity. Move physical column statistics and VortexZoneTable
-  into NV (NV/stats.rs:7). Retire the registry and old leaves with their callers. Passthrough writer belongs to deferred merge.
-- **scandal-duckdb-format** 10,008 / 570 in merge and probe. Move header, catalog traversal, deserialization, block maps,
+  into NV (NV/stats.rs:7). Retire the registry and old leaves with their callers.
+- **scandal-duckdb-format** 10,008 / 570 in probe. Move header, catalog traversal, deserialization, block maps,
   segment descriptors, logical types, stats, codecs and WAL helpers into NB (NB/table.rs:1, NB/column.rs:1, NB/lib.rs:1).
 - **scandal-iceberg** 2,505 / 493 in snapshot and table after host opening moves. Take metadata, Avro resolution,
   name mapping, partition and evolution helpers and PuffinDv into NI (NI/lib.rs:11, NI/deletes.rs:12).
@@ -120,7 +116,6 @@ These are named subsets, not estimates of all eventual savings. Mixed files need
 - **scandal-tokio** 4,367 / 3,970 after moving arrow_export to ND (ND/exec.rs:48) and migrating runtime users including FFI.
 - **scandal-duckdb** 19,609 / 182 in scan_v3 after redirecting registrations. Remove the legacy binding and scan branches
   in mixed adapter files after plugins move. Keep V1/V2 if offered, native IO, conversion, exporter, C++ glue and COPY.
-- **scandal-ffi** 1,591 / 0 at host switch. Replace the implementation behind retained handles or retire all 1,591 explicitly.
 - **scandal-datafusion-consumer** 170 / 0. Port the independent API check.
 - **scandal-bench** 3,803 / 416 in runner once replaced. **scandal-lance-bench** 709 / 0 whole modules, remove legacy arms
   from engines.rs. **scandal-next-compare** 1,679 / 246 in old.rs when comparisons close. Keep fixtures, proxies and oracles.
@@ -133,6 +128,6 @@ These are named subsets, not estimates of all eventual savings. Mixed files need
 4. Complete required layout and table bindings. Verify snapshots, schema evolution, deletes and old-file fixtures.
 5. Move host bridges, Arrow export and shared DataFusion rules. Cover listing, SQL options, credentials and cancellation.
 6. Switch both hosts' registrations and replay paths together with their examples, docs and plugin tests. Check COPY separately.
-7. Port or retire FFI, split, stream and probe users. Replace remaining benchmark arms and dev dependencies including NL/../tests/compare.rs:35.
+7. Port or retire stream and probe users. Replace remaining benchmark arms and dev dependencies including NL/../tests/compare.rs:35.
 8. Remove superseded host paths, then runtime and format wrappers. Check feature-gated and external consumers.
 9. Remove unreferenced operators and the remaining old core. Drop temporary reexports and workspace entries last.

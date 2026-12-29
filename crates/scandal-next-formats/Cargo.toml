@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+scandal-next-delta = { path = "../scandal-next-delta" }
 scandal-next-iceberg = { path = "../scandal-next-iceberg" }
 scandal-next-lance-table = { path = "../scandal-next-lance-table" }
 scandal-next = { path = "../scandal-next" }

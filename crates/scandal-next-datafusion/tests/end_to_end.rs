@@ -1100,6 +1100,10 @@ async fn table_function_arguments_name_the_options() {
             "snapshot_id, ref, timestamp",
         ),
         ("next_lance('path','bad')", "version"),
+        ("next_lance('path','version','4')", "version"),
+        ("next_lance('path',-1)", "version"),
+        ("next_iceberg('path','snapshot_id','42')", "snapshot_id"),
+        ("next_iceberg('path','ref',123)", "ref"),
         ("next_duckdb('path',1)", "table"),
     ] {
         let err = ctx
@@ -1389,4 +1393,23 @@ async fn a_listing_shows_a_column_of_any_file() {
         .await
         .unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delta_snapshot() {
+    let ctx = SessionContext::new();
+    scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
+        .unwrap();
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-delta/tests/data"
+    );
+    let query = format!(
+        "select old, part from next_delta('{base}', 'version', 0) where old=13
+         union all select old, part from next_delta('{base}')"
+    );
+    assert_eq!(
+        text(&ctx, &query).await,
+        text(&ctx, "select 13 as old, 7 as part").await
+    );
 }

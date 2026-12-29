@@ -573,6 +573,7 @@ pub fn initialize_session(session: &VortexSession) {
     let marker = session.get::<ParquetSession>();
     marker.initialized.call_once(|| {
         vortex_parquet_variant::initialize(session);
+        vortex_uuid::initialize(session);
         let kernels = session.kernels();
         kernels.register_execute_parent_kernel(
             Filter.id(),

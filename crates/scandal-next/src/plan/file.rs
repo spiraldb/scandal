@@ -13,12 +13,12 @@ use super::{Children, ColumnPlan, Plan, Shape};
 #[derive(Default)]
 pub(super) struct FileMetadata {
     pub(super) counts: Option<Arc<[super::Count]>>,
-    iceberg: Option<Vec<IcebergField>>,
+    field_ids: Option<Vec<FieldIds>>,
     columns: Option<Vec<Option<usize>>>,
 }
 
-/// Iceberg field IDs only. Native storage IDs belong to the file reader.
-pub struct IcebergField {
+/// Logical field IDs recorded in a file. Native storage IDs belong to the file reader.
+pub struct FieldIds {
     pub id: Option<i32>,
     /// Descendant IDs in schema preorder, including list elements and map keys and values.
     pub child_ids: Vec<Option<i32>>,
@@ -35,14 +35,14 @@ impl Plan {
         Ok(())
     }
 
-    pub fn with_iceberg_ids(mut self, fields: Vec<IcebergField>) -> VortexResult<Self> {
+    pub fn with_field_ids(mut self, fields: Vec<FieldIds>) -> VortexResult<Self> {
         self.check_fields(fields.len())?;
-        self.file_metadata.get_or_insert_default().iceberg = Some(fields);
+        self.file_metadata.get_or_insert_default().field_ids = Some(fields);
         Ok(self)
     }
 
-    pub fn iceberg_ids(&self) -> Option<&[IcebergField]> {
-        self.file_metadata.as_ref()?.iceberg.as_deref()
+    pub fn field_ids(&self) -> Option<&[FieldIds]> {
+        self.file_metadata.as_ref()?.field_ids.as_deref()
     }
 
     /// Nonordinal storage indexes for a fragment manifest. A structural field

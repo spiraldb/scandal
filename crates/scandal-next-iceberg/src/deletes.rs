@@ -1,7 +1,5 @@
 //! Position files have their own row domain. Intersect the two page grids
 //! there, then return positions in the data file's coordinates.
-#[path = "../../delete_flags.rs"]
-mod delete_flags;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -396,17 +394,10 @@ pub fn for_file(
             Ok(Step::Ready(set, weight))
         })
         .keyed_range::<PuffinDv>(span, 0);
-        let set = Cell::read(parsed, move |set| {
-            vortex_ensure!(
-                set.len() == deleted && set.bounds().is_none_or(|r| r.end <= rows),
-                "invalid Iceberg deletion vector"
-            );
-            Ok(Step::Ready(set.as_ref().clone(), 0))
-        });
-        return delete_flags::flags(rows, set, Some(deleted), session).map(Arc::new);
+        return ColumnPlan::checked_flags(rows, parsed, Some(deleted), session).map(Arc::new);
     }
     if positions.is_empty() {
-        return delete_flags::flags(rows, Cell::ready(RowSet::empty()), Some(0), session)
+        return ColumnPlan::checked_flags(rows, Cell::ready(RowSet::empty()), Some(0), session)
             .map(Arc::new);
     }
     let path: Arc<str> = data.path.clone().into();

@@ -19,7 +19,6 @@ struct Snapshot {
     metadata: Arc<open::Table>,
     session: VortexSession,
     formats: Formats,
-    link: LinkEstimate,
 }
 
 impl TableFormat for Iceberg {
@@ -51,7 +50,7 @@ impl TableFormat for Iceberg {
         options: &Options,
         formats: &Formats,
         session: &VortexSession,
-        link: LinkEstimate,
+        _link: LinkEstimate,
     ) -> VortexResult<Lookup<Arc<dyn Table>>> {
         vortex_ensure!(
             options.len() <= 1,
@@ -75,7 +74,6 @@ impl TableFormat for Iceberg {
                         metadata,
                         session,
                         formats,
-                        link,
                     }) as Arc<dyn Table>))
                 },
             )
@@ -120,15 +118,14 @@ impl Table for Snapshot {
         let metadata = Arc::clone(&self.metadata);
         let session = self.session.clone();
         let formats = self.formats.clone();
-        let link = self.link;
         let filter = filter.cloned();
-        Ok(Lookup::whole(
+        Ok(Lookup::whole_with_link(
             path,
-            move |size| {
+            move |size, link| {
                 metadata.manifests_with_link(size, filter.as_ref(), &session, link, formats)
             },
             |listing| {
-                Ok(Lookup::read(
+                Ok(Lookup::read_immutable(
                     listing.paths.clone(),
                     listing.directory.clone(),
                     |plan| Ok(Lookup::Ready(Arc::unwrap_or_clone(plan))),

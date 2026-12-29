@@ -121,11 +121,13 @@ A host adapter should not price pushdowns or choose scan strategies. Where a que
 
 ## Opening registered tables
 
-The embedding application passes a `scandal_next::format::Formats` value at registration. Each adapter uses `formats.functions()?` to validate the entire set and obtain the SQL names. Register a subset with `Formats::new().file(Parquet).table(Iceberg)` or take the executable bundle from `scandal_next_formats::defaults()`.
+The embedding application passes a `scandal_next::format::Formats` value at registration. Each adapter uses `formats.functions()?` to validate the entire set and obtain unprefixed function names. Register a subset with `Formats::new().file(Parquet).table(Iceberg)` or take the executable bundle from `scandal_next_formats::defaults()`.
 
-Drive `TableFormat::open` synchronously between I/O steps. For `Lookup::List`, pass direct children and the metadata the store returned. For `Sizes`, preserve order and distinguish a missing object from an empty one. For `Whole`, supply any bytes fetched during discovery to the cell's `Load`. For `Read`, use one `Load` over all named objects so independent reads can overlap. Use the same store as the scan.
+Convert SQL arguments into typed `Literal` values and call `Source::parse_options`. Hosts with typed SQL signatures can use `parse_encoded`. Call `Source::bind` and include `cache_args(&options)` in the object name. This records both keys and values. Run each selected file reader’s `check` before opening files, overlapping independent checks. Only fetch a suffix during discovery if `trailer()` is true.
 
-Bind the schema from `Table::dtype`. A ready result from `plan(None)` gives a complete plan. Leave pending lookups untouched until the host has lowered the predicate, then drive `plan(filter)`. Resolve the unfiltered snapshot before issuing physical addresses. See the [DataFusion driver](../../crates/scandal-next-datafusion/src/lookup.rs) and the [DuckDB driver](../../crates/scandal-duckdb/adapter/src/table_scan/next/lookup.rs).
+Drive `TableFormat::open` and path checks with `Lookup::run` on a blocking `lookup::Host` or `run_async` on an `AsyncHost`. For `Lookup::List`, pass direct children and the metadata the store returned. For `Sizes`, preserve order and distinguish a missing object from an empty one. For `Whole`, supply any bytes fetched during discovery to the cell's `Load`. For `Read`, use one `Load` over all named objects so independent reads can overlap. Publish observed revisions before consulting the scan’s store. For immutable reads, call `Files::publish_immutable`. Keep stores within one access policy. DuckDB scopes each store to its client connection.
+
+Bind the schema from `Table::dtype`. A ready result from `plan(None)` gives a complete plan. Leave pending lookups untouched until the host has lowered the predicate, then drive `plan(filter)`. Build the directory with `Files::from_plan` and keep the manifest identity when saving positions. Resolve the unfiltered snapshot before issuing physical addresses. See the [DataFusion driver](../../crates/scandal-next-datafusion/src/lookup.rs) and the [DuckDB driver](../../crates/scandal-duckdb/adapter/src/table_scan/next/lookup.rs).
 
 ## Shipped hosts
 
@@ -136,8 +138,8 @@ Reference implementation: [`crates/scandal-next-datafusion/src/host.rs`](../../c
 - **Architecture:** Execution partitions share one `Scan`. Local reads run on Tokio blocking workers that pull again on completion and keep one checked handle per file (re-checking file revision before releasing bytes). Remote reads run as `object_store` futures with `If-Match`/version checks. Scans share a `Memory` bank keyed by the DataFusion task memory pool.
 - **Entry points:**
   - `register_rules(builder)` installs physical and logical rules (`PositionJoin`, `ScandalUnnestRule`, `RestoreFetch`, `PushTopN`, `AggregatePushdownRule`, `ScalarInputs`, `DeferProbe`, `PreaggregateJoinCounts`).
-  - `register_table_functions(&ctx, scandal_next_formats::defaults())` installs `next_parquet(path)`, `next_vortex(path)`, `next_arrow(path)`, `next_lance_file(path)`, `next_duckdb(path, table)`, `next_iceberg(path [, snapshot_id | ref | 'timestamp', epoch_ms])`, `next_lance(path [, version])`, plus `next_<format>(path)` for custom readers.
-  - `NextTable` provides `open`, `open_with_store`, `open_in`, `open_in_with_formats`, `open_in_with_store`, `open_partitioned`, `open_table(state, path, name, &options, formats)`, `with_position`, and `take`.
+  - `register_table_functions(&ctx, scandal_next_formats::defaults())` installs `next_parquet(path)`, `next_vortex(path)`, `next_arrow(path)`, `next_lance_file(path)`, `next_duckdb(path, table)`, `next_delta(path [, version | 'timestamp', epoch_ms])`, `next_iceberg(path [, snapshot_id | ref | 'timestamp', epoch_ms])`, `next_lance(path [, version])`, plus `next_<format>(path)` for custom readers.
+  - `NextTable` provides `open`, `open_with_store`, `open_in`, `open_in_with_formats`, `open_in_with_store`, `open_partitioned`, `open_table(state, path, name, &options, formats)`, `open_table_with_store`, `with_position`, and `take`.
 - **Pushdowns & features:** Exact and fallible-guarded filters; dynamic join filters with deferred probe fan-in; column and computed projections; scalar and grouped aggregates (`COUNT(DISTINCT)`, left-join right-side count preaggregation); Top-N (including expression keys); single-partition `LIMIT`; `UNNEST`; directories, globs, and `object_store` URLs; union-by-name listings; cross-scan `Store`; cardinality and column stats; physical-position `Take` (`Gather`) and `PositionJoin`; stream cancellation.
 - **Current limits:**
   - No `FileFormatFactory` / `CREATE EXTERNAL TABLE`.
@@ -151,13 +153,49 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/next.rs
 
 - **Architecture:** Each DuckDB pipeline task owns a `Worker` seat across callbacks, including blocked returns resumed through DuckDB’s interrupt state. Local reads run inline on pipeline workers through DuckDB’s `FileSystem`; remote reads run on DuckDB’s `AsyncPool` (falling back to pipeline workers if no async threads are available). Scans share a `Memory` bank keyed by DuckDB’s buffer manager and its memory limit.
 - **Entry points:**
-  - `scandal_duckdb::initialize(&db)` uses the executable bundle. Calling `db.register_next_formats(session, formats)` with that bundle installs `next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_iceberg`, `next_lance` (plus `next_<format>` for added readers), along with `next_revision_*` and `next_take_*` for every registered `next_*` function except `next_lance`.
+  - `scandal_duckdb::initialize(&db)` uses the executable bundle. Calling `db.register_next_formats(session, formats)` with that bundle installs `next_parquet`, `next_vortex`, `next_arrow`, `next_lance_file`, `next_duckdb`, `next_delta`, `next_iceberg`, `next_lance` (plus `next_<format>` for added readers), along with `next_revision_*` and `next_take_*` for every registered `next_*` function. Use `version` to pin Lance replay to a particular snapshot. Unversioned replay can select the latest manifest.
 - **Pushdowns & features:** Static, complex, and struct-extract filters; dynamic join prefix-range filters; computed projections and nested struct subfield projection; scalar, grouped, and `DISTINCT` aggregates plus metadata-only fast path; Top-N (column keys); `LIMIT`; `UNNEST`; late materialization (`file_row_number` / `position`) and `next_take_*` (`Gather`); `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, and shared `Store` on all registered single-table file functions; `EXPLAIN ANALYZE` counters; query interrupts.
 - **Current limits:**
   - No progress bar (`progress()` returns `-1.0`).
-  - `next_lance` has no `next_take`/`next_revision`, list-of-paths, or `position`/`revision` options.
-  - `next_duckdb` and `next_iceberg` have no `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, or shared `Store`.
+  - `next_delta`, `next_lance` and `next_iceberg` take a single location. File listing options including `filename`, `hive_partitioning`, `allow_empty` and `union_by_name` apply only to file readers.
   - `next_take_*` runs synchronously.
   - No Bloom table filter pushdown.
   - Top-N skips computed sort keys and dynamic-filter queries.
   - SQL and separately loaded extensions cannot register Rust `FileFormat` or `TableFormat` implementations at runtime.
+
+### Python Polars (2.2)
+
+The [Python package](../../python/scandal) combines the registered formats with
+[`scandal-next-polars`](../../crates/scandal-next-polars). Each source binds a local
+listing or a table snapshot and returns a `pl.LazyFrame`. Polars receives the schema
+and the batch arrays through the Arrow C Data Interface. Buffer ownership passes to
+Polars without copying where the physical types agree.
+
+The process shares a scan pool sized from `pl.thread_pool_size()` and capped at
+available parallelism, a soft memory bank and a metadata store. Each worker pulls
+a read only when ready to perform it. Polars calls one generator serially per scan.
+Workers can scan and export concurrently, with one pending batch per seat.
+The iterator restores sequence order and cancels the scan on drop. Binding,
+starting a scan and waiting for batches release the GIL.
+
+Polars' `register_io_source` supplies projected names (including predicate inputs),
+a predicate, a prefix length and a batch size hint. The package splits top-level
+row-local conjunctions and retains the original Polars expressions for residuals.
+ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
+intervals, literal membership and string tests representable by LIKE. Decimal
+thresholds use the column scale. Float comparisons use canonical NaNs and equal
+signed zeros. Polars applies residuals to each batch or, for windows and reductions,
+to the whole input. A simultaneous prefix applies before the predicate.
+
+For a height-only query Polars keeps the first field in the source schema. A
+private Null field occupies that position and is dropped from the public frame.
+This lets `select(pl.len())` request an empty physical projection. A request for
+the first data column still reads its values.
+
+Nonzero slice offsets, computed projections, aggregates, group-by, Top-N,
+unnesting and dynamic join filters have no callback argument. The source cannot
+supply cardinality or column statistics.
+
+The [SF10 comparison](../../benchmarks/polars/README.md) measures both
+Polars engines, replays the actual callback outputs and reports how much
+work reaches the iterator for each query.

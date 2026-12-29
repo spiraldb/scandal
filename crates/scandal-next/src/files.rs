@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 
-use crate::plan::{Object, Span};
+use crate::plan::{Object, Plan, Span};
 use crate::scan::{Read, Scan};
 
 /// Name a physical table for both cached objects and saved positions.
@@ -49,6 +49,7 @@ pub type Pins = Arc<[std::sync::OnceLock<Arc<Object>>]>;
 
 pub struct Files<L, V> {
     pub pinned: Pins,
+    metadata: Option<Pins>,
     pub objects: Vec<Object>,
     pub locations: Vec<L>,
     bind: Arc<()>,
@@ -66,6 +67,10 @@ impl<L, V: Eq> Files<L, V> {
                 revision: vec![],
             })
             .collect();
+        Self::with_objects(locations, objects)
+    }
+
+    fn with_objects(locations: Vec<L>, objects: Vec<Object>) -> Self {
         let mut pins = FxHashMap::default();
         let versions = objects
             .iter()
@@ -77,6 +82,7 @@ impl<L, V: Eq> Files<L, V> {
             })
             .collect();
         Self {
+            metadata: None,
             pinned: locations.iter().map(|_| Default::default()).collect(),
             objects,
             bind: Arc::new(()),
@@ -84,6 +90,37 @@ impl<L, V: Eq> Files<L, V> {
             locations,
             reads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Table object numbers are indices in the host directory.
+    pub fn from_plan(
+        plan: &Plan,
+        parse: impl FnMut(String) -> VortexResult<L>,
+    ) -> VortexResult<Self> {
+        let locations = plan
+            .table_paths()?
+            .into_iter()
+            .map(parse)
+            .collect::<VortexResult<Vec<_>>>()?;
+        let objects = plan.objects().iter().map(|(_, o)| o.clone()).collect();
+        let files = Self::with_objects(locations, objects);
+        for (slot, (_, object)) in files.pinned.iter().zip(plan.objects().iter()) {
+            slot.get_or_init(|| Arc::new(object.clone()));
+        }
+        Ok(files)
+    }
+    /// A manifest can change physical row addresses even if it names the
+    /// same objects. Its pins identify positions without becoming scan inputs.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Option<&Self>) -> Self {
+        self.metadata = metadata.map(|m| Arc::clone(&m.pinned));
+        self
+    }
+
+    pub fn publish_immutable(&self) {
+        for i in 0..self.locations.len() {
+            self.publish(i, b"immutable".to_vec());
         }
     }
 
@@ -101,21 +138,35 @@ impl<L, V: Eq> Files<L, V> {
     /// A persistent position table needs the ordered directory, not just
     /// its first file. Empty validators only identify a single live binding.
     pub fn position_revision(&self, revision: impl Fn(&V) -> Vec<u8>) -> VortexResult<String> {
-        if self.objects.is_empty() {
-            return Ok("empty".into());
-        }
         let mut key = String::new();
-        for (i, object) in self.objects.iter().enumerate() {
-            let version = self.version(i).map(&revision).unwrap_or_default();
+        let mut append = |object: &Object, version: &[u8]| -> VortexResult<()> {
             if version.is_empty() {
-                vortex_bail!("object {i} has no stable position revision")
+                vortex_bail!(
+                    "object {} has no stable position revision",
+                    String::from_utf8_lossy(&object.name)
+                )
             }
-            for part in [object.name.as_slice(), version.as_slice()] {
+            for part in [object.name.as_slice(), version] {
                 for byte in part {
                     write!(key, "{byte:02x}").expect("writing into a String");
                 }
                 key.push('.');
             }
+            Ok(())
+        };
+        for (i, object) in self.objects.iter().enumerate() {
+            append(object, &self.version(i).map(&revision).unwrap_or_default())?;
+        }
+        if let Some(pins) = &self.metadata {
+            for pin in pins.iter() {
+                let Some(object) = pin.get() else {
+                    vortex_bail!("no metadata revision")
+                };
+                append(object, &object.revision)?;
+            }
+        }
+        if key.is_empty() {
+            key.push_str("empty");
         }
         Ok(key)
     }

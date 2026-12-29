@@ -125,7 +125,7 @@ Arm wakes before checking for work. Wake on completion, release and cancellation
 
 1. Add the bounded queue, unions and gather for root offsets and existing equality. Then add sorted bounds and merge within a block. Estimate 700–1,200 production lines for both callers, excluding tests. Measure exposing exact fixed-width cuts next.
 2. Add typed address fields and resolution with a real second owner (250–450 lines plus host bindings). Add priced internal indexes with the first useful provider (300–500). Share Slots across unions only if repeats remain expensive.
-3. Leave out persistent caches, hints, vector search, SQL nested loops, streaming anti, merging sorted inputs and new encodings. Keep gallop kernels pure. Require a measured saving before adding encoded search.
+3. Leave out hints, vector search, SQL nested loops, streaming anti and new encodings. Keep gallop kernels pure. Require a measured saving before adding encoded search.
 
 Use one generator for files, permutations, requests, updates and poll schedules. Compare every result with a visible full scan joined to the original ordinals. Vary duplicate boundaries, missing and null keys, composite order, deletes, residuals, compaction and lying hints.
 Include overlapping pages, stale and partial indexes, out-of-order completions, cancellation during shared reads, errors and tight credit. Assert progress, exact charge release and one maker per live key. Model the last subscriber racing a landing in Loom.
@@ -187,4 +187,3 @@ After a 0.52 MB open RandomProbe by sorted primary key read 17.55 / 17.62 MB, ab
 Ten Zipf waves of 32 on Parquet fell from 117.0 to 64.6 MB with a 6 + 2 MiB cache. CPU stayed near 1.8 s. With identical repeats and 24 + 2 MiB, seven warm waves took zero GETs but 1.15 local CPU s.
 One or 32 positions via Cursor took 6 / 114 reads, 0.13 / 2.73 MB and 2 / 33 CPU ms after open. Repeats read the same bytes.
 `wavepos` asked for 1,000 positions per wave from 56 hot blocks with bursts in waves four and eight. At 30 ms cache cut seven warm waves from 400 to 14 GETs on Parquet and 319 to two on Vortex.
-The [19× headline](../BENCHMARKS.md) compares six bursts plus misses with a full scan. Its 727/733 skipped counts key blocks. [Refreshed semi counts](../benchmarks-data.js) show 5.5/5.5 MiB Parquet and 5.2/5.2 Vortex.

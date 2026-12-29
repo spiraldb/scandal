@@ -7,6 +7,7 @@ license.workspace = true
 description = "Shared work, slots and reads for scandal-next."
 
 [dependencies]
+crc32fast = "1"
 roaring.workspace = true
 smallvec.workspace = true
 vortex-buffer.workspace = true
