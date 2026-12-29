@@ -11,7 +11,7 @@ pub(super) fn fetch(
     wants: &mut Args,
     op: Option<Op>,
     i: usize,
-    args: &Args,
+    args: &[Arg],
 ) {
     if from >= d.until.load(Acquire) {
         return;
@@ -78,13 +78,11 @@ impl Driver for Scheduler {
         if self.scattered() || self.workers == 1 {
             return u64::MAX;
         }
-        // Keep an extent together while its transfer fits behind the work
-        // of a turn or the observed duration of a wave of independent requests.
+        // Splitting an extent costs another startup. Its own transfer
+        // cannot hide that wait when the next turn needs these bytes.
         let mut link = self.io.link.capacity();
-        link.latency_ns = self
-            .io
-            .link
-            .mean_ns()
+        link.latency_ns = link
+            .latency_ns
             .saturating_mul(self.workers as u64)
             .max(self.cover().0);
         // Capacity belongs to the whole flight, not to each reader.

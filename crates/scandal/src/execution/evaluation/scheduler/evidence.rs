@@ -204,8 +204,10 @@ impl File {
         }
         // Publish passive inputs with their buyer so a pull can cover
         // them in the same allocation. Only the buyer resumes work.
-        for (from, args) in fields.companions {
-            io::fetch(d, from, after, &mut pending, None, 0, &args);
+        for (from, arg) in fields.companions {
+            if !matches!(arg.0.source, scope::Source::Missing(_)) {
+                io::fetch(d, from, after, &mut pending, None, 0, &[arg]);
+            }
         }
         pending
     }

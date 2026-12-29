@@ -504,7 +504,8 @@ impl File {
                         (order.as_slice(), &[][..])
                     };
                     if gain(&steps, tail, keys, &[], a.k, a.rate, cost) > 0. {
-                        out.companions.push((from, a.args.clone()));
+                        out.companions
+                            .extend(a.args.iter().cloned().map(|arg| (from, arg)));
                         room -= a.trip.slots;
                     }
                 }
@@ -582,7 +583,8 @@ impl File {
                         } else {
                             &input.args
                         };
-                        out.companions.push((from, args.to_vec()));
+                        out.companions
+                            .extend(args.iter().cloned().map(|arg| (from, arg)));
                         left = (left - page.work).max(0.);
                         payload = (payload - page.work).max(0.);
                         room -= page.slots;

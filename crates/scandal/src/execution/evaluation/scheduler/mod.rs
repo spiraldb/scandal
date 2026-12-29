@@ -204,7 +204,7 @@ enum Want {
 struct Fields {
     at: u64,
     wants: Vec<Want>,
-    companions: Vec<(u64, Args)>,
+    companions: Vec<(u64, io::Arg)>,
 }
 
 fn halfway(mean: u64, ns: u64) -> u64 {
