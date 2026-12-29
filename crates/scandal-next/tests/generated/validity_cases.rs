@@ -97,6 +97,9 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
     let mut rng = Random(seed);
     let mode = seed % 7;
     let n = 2 + rng.draw(10);
+    if seed % 16 == 7 {
+        return shared_flags(n as u64);
+    }
     if mode == 0 {
         return nested_lists(n as u64);
     }
@@ -169,6 +172,39 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
             };
             assert_eq!(value.as_primitive().as_::<u64>(), Some(1));
         }
+    }
+    Ok(())
+}
+
+fn shared_flags(n: u64) -> VortexResult<()> {
+    let children = vec![ints(0..n), ints(0..n)];
+    let dtype = schema(&["x", "y"], &children, Nullability::Nullable);
+    let bits = ColumnPlan::resident(BoolArray::from_iter((0..n).map(|i| i != 0)).into_array());
+    let unrelated = Arc::new(ColumnPlan::array(
+        n,
+        bits.dtype().clone(),
+        Cell::ready(()),
+        |_| panic!("decoded flags from an unrequested sibling"),
+    ));
+    let valid = ColumnPlan::struct_flags(vec![
+        (vec![FieldOrdinal(0)], unrelated),
+        (vec![FieldOrdinal(1)], bits),
+    ])?;
+    let s = Arc::new(ColumnPlan::structure(
+        n,
+        dtype.clone(),
+        Children::resident(children),
+        Some(valid),
+    )?);
+    let parts = Arc::new(ColumnPlan::concat(dtype, vec![s.clone(), s])?);
+    let p = group(&["s"], vec![parts]);
+    let path = Path::from(&[FieldOrdinal(0), FieldOrdinal(1)][..]);
+    let emit = Path::project(p.dtype(), vec![path])?;
+    let result = read(p, emit)?;
+    assert_eq!(result.len() as u64, 2 * n);
+    for (i, v) in result.iter().enumerate() {
+        let x = i as u64 % n;
+        assert_eq!(v.as_primitive().as_::<u64>(), (x != 0).then_some(x));
     }
     Ok(())
 }

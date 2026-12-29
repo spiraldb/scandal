@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
+type Flags<'a> = dyn Fn(&Arc<ColumnPlan>, usize) -> Arc<ColumnPlan> + 'a;
 type Read<'a> = dyn Fn(&Address) -> Option<VortexResult<Bytes>> + 'a;
 
 use crate::fields::all_valid;
@@ -383,6 +384,8 @@ impl<'a, W> Arrived<'a, W> {
         plan: &Arc<ColumnPlan>,
         path: &[FieldOrdinal],
         dtype: &DType,
+        flags: &Flags<'_>,
+        validity_only: bool,
         mut zones: Option<&mut Vec<(Kind, Arc<dyn AnyCell>)>>,
     ) -> VortexResult<Option<Arc<ColumnPlan>>> {
         self.hold(plan);
@@ -411,20 +414,27 @@ impl<'a, W> Arrived<'a, W> {
         let inner = plan.dtype().is_struct();
         match plan.shape() {
             Shape::Unopened(cell) => match self.plan(cell)? {
-                Some(finer) => self.reach(&plan.refined(finer)?, path, dtype, zones),
+                Some(finer) => self.reach(
+                    &plan.refined(finer)?,
+                    path,
+                    dtype,
+                    flags,
+                    validity_only,
+                    zones,
+                ),
                 None => Ok(None),
             },
             Shape::Packed(cell) if inner => match self.plan(cell)? {
-                Some(finer) => self.reach(&finer, path, dtype, zones),
+                Some(finer) => self.reach(&finer, path, dtype, flags, validity_only, zones),
                 None => Ok(None),
             },
             // A single part speaks of all the rows too.
             Shape::Concat { row_ends, .. } if row_ends.len() == 1 => {
-                self.reach(&plan.get(0)?, path, dtype, zones)
+                self.reach(&plan.get(0)?, path, dtype, flags, validity_only, zones)
             }
             Shape::Concat { row_ends, .. } if inner => {
                 let parts = (0..row_ends.len())
-                    .map(|i| self.reach(&plan.get(i)?, path, dtype, None))
+                    .map(|i| self.reach(&plan.get(i)?, path, dtype, flags, validity_only, None))
                     .collect::<VortexResult<Vec<_>>>()?;
                 parts
                     .into_iter()
@@ -433,19 +443,32 @@ impl<'a, W> Arrived<'a, W> {
                     .transpose()
             }
             Shape::Validity { valid, .. } if inner && path.is_empty() => {
-                self.reach(valid, path, dtype, None)
+                self.reach(&flags(valid, 0), path, dtype, flags, false, None)
             }
-            Shape::Validity { child, valid } if inner => {
-                Ok(self.reach(child, path, dtype, zones)?.map(|field| {
+            Shape::Validity { child, valid } if inner => Ok(self
+                .reach(child, path, dtype, flags, validity_only, zones)?
+                .map(|field| {
                     if matches!(field.shape(), Shape::Leaf(_)) && field.refinement().is_none() {
                         field
                     } else {
-                        field.under(valid.flags_for(std::iter::once(path)))
+                        field.under(flags(valid, path.len()))
                     }
-                }))
+                })),
+            // Keep the field's own validity, including below nullable structs.
+            // Its value stream is unnecessary even when the flags have pages.
+            Shape::Validity { child, valid } if validity_only => {
+                let placeholder = ColumnPlan::resident(lists::unread(child.dtype(), child.rows()));
+                Ok(Some(plan.with_validity(placeholder, valid.clone())))
             }
             Shape::Struct { .. } => match path.split_first() {
-                Some((field, rest)) => self.reach(&plan.field(field.0)?, rest, dtype, zones),
+                Some((field, rest)) => self.reach(
+                    &plan.field(field.0)?,
+                    rest,
+                    dtype,
+                    flags,
+                    validity_only,
+                    zones,
+                ),
                 None => Ok(Some(all_valid(plan.rows()))),
             },
             _ => Ok(Some(plan.clone())),

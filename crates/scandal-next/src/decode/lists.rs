@@ -80,7 +80,7 @@ impl Keep {
 }
 
 /// Stands for values that no expression looks at, so that types stay whole.
-pub(super) fn unread(dtype: &DType, rows: u64) -> ArrayRef {
+pub(crate) fn unread(dtype: &DType, rows: u64) -> ArrayRef {
     ConstantArray::new(Scalar::default_value(dtype), rows as usize).into_array()
 }
 
