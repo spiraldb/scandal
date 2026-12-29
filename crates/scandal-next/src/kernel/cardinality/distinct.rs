@@ -139,8 +139,8 @@ impl ScanEstimate {
 
 #[cfg(test)]
 mod tests {
+    use crate::condition::{InclusiveUpper, Zone};
     use vortex_array::dtype::{DType, Nullability, StructFields};
-    use crate::condition::{Zone,InclusiveUpper};
     use vortex_expr::{and, col, eq, gt_eq, lit, lt, or};
     use vortex_functions::expr::is_null;
 
@@ -250,7 +250,17 @@ mod tests {
 
     #[test]
     fn repeated_dictionary_entries_cannot_expand_the_key_interval() {
-        let zone = |lo: i64| ColumnFacts::zone(Zone{min:Some(lo.into()), upper:Some(InclusiveUpper((lo+9).into())), estimated_distinct:Some(20),..Zone::default()},50);
+        let zone = |lo: i64| {
+            ColumnFacts::zone(
+                Zone {
+                    min: Some(lo.into()),
+                    upper: Some(InclusiveUpper((lo + 9).into())),
+                    estimated_distinct: Some(20),
+                    ..Zone::default()
+                },
+                50,
+            )
+        };
         for start in 0_u32..=10 {
             let facts = zone(0).concat(zone(i64::from(start)));
             assert_eq!(
@@ -262,18 +272,38 @@ mod tests {
 
     #[test]
     fn only_live_disjoint_measurements_add_exactly() {
-        let pair = |a: i64, b: i64| ColumnFacts::zone(Zone{min:Some(a.into()),upper:Some(InclusiveUpper(b.into())),distinct_count:Some(2),null_count:Some(1),..Zone::default()},100);
-        let distinct=pair(1,100).concat(pair(101,200));
-        let empty=ColumnFacts::zone(Zone{null_count:Some(5),..Zone::default()},5);
-        for union in [distinct.clone().concat(empty.clone()),empty.concat(distinct.clone())] {
-            assert_eq!(union.distinct(Exact(205)),Some(Exact(4)));
-            assert_eq!(union.null_count(),Some(7));
+        let pair = |a: i64, b: i64| {
+            ColumnFacts::zone(
+                Zone {
+                    min: Some(a.into()),
+                    upper: Some(InclusiveUpper(b.into())),
+                    distinct_count: Some(2),
+                    null_count: Some(1),
+                    ..Zone::default()
+                },
+                100,
+            )
+        };
+        let distinct = pair(1, 100).concat(pair(101, 200));
+        let empty = ColumnFacts::zone(
+            Zone {
+                null_count: Some(5),
+                ..Zone::default()
+            },
+            5,
+        );
+        for union in [
+            distinct.clone().concat(empty.clone()),
+            empty.concat(distinct.clone()),
+        ] {
+            assert_eq!(union.distinct(Exact(205)), Some(Exact(4)));
+            assert_eq!(union.null_count(), Some(7));
         }
         assert_eq!(distinct.distinct(Exact(200)), Some(Exact(4)));
         let surviving = distinct.after_deletes();
         assert_eq!(surviving.distinct(Exact(199)), Some(Estimate(4)));
         assert_eq!(surviving.null_count(), None);
-        let overlap = pair(1,100).concat(pair(100,200));
+        let overlap = pair(1, 100).concat(pair(100, 200));
         assert_ne!(overlap.distinct(Exact(200)), Some(Exact(4)));
     }
 
