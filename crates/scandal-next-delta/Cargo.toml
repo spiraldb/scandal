@@ -24,6 +24,7 @@ vortex-session.workspace = true
 z85 = "3"
 
 [dev-dependencies]
+crc32fast = "1"
 roaring.workspace = true
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 vortex-buffer.workspace = true

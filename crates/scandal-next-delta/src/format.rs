@@ -100,12 +100,12 @@ impl TableFormat for Delta {
             move |paths| {
                 let hint = paths
                     .iter()
-                    .find(|p| p.ends_with("/_last_checkpoint"))
-                    .cloned();
-                let log = Log::new(paths.into_iter().map(|path| Entry {
-                    path,
-                    size: 0,
-                    modified_ms: None,
+                    .find(|p| p.path.ends_with("/_last_checkpoint"))
+                    .map(|e| e.path.clone());
+                let log = Log::new(paths.into_iter().map(|e| Entry {
+                    path: e.path,
+                    size: e.size.unwrap_or(0),
+                    modified_ms: e.modified_ms,
                 }));
                 if let Some(ms) = timestamp {
                     let versions = log.commits.keys().copied().collect::<Vec<_>>();
@@ -194,72 +194,85 @@ impl Bind {
     }
 
     fn sizes(self, mut replay: Replay) -> VortexResult<Open> {
-        let paths = replay
+        let unknown = replay
             .checkpoint
             .iter()
             .chain(&replay.commits)
-            .map(|e| e.path.clone())
+            .filter(|entry| entry.size == 0)
+            .map(|entry| entry.path.clone())
             .collect::<Vec<_>>();
-        Ok(Lookup::sizes(paths.clone(), move |sizes| {
-            vortex_ensure!(paths.len() == sizes.len(), "incomplete Delta listing");
-            let mut cells = Vec::new();
-            for (i, (entry, size)) in replay
+        if unknown.is_empty() {
+            return self.read(replay);
+        }
+        Ok(Lookup::sizes(unknown, move |sizes| {
+            let mut sizes = sizes.into_iter();
+            for entry in replay
                 .checkpoint
                 .iter_mut()
                 .chain(&mut replay.commits)
-                .zip(sizes)
-                .enumerate()
+                .filter(|e| e.size == 0)
             {
-                entry.size =
-                    size.ok_or_else(|| vortex_err!("missing Delta log file {}", entry.path))?;
-                let id = u32::try_from(i)?;
-                cells.push(if entry.path.ends_with(".json") {
-                    entry.json(id)?
-                } else {
-                    checkpoint::read(id, entry.size, &self.formats, &self.session, false)?
-                });
+                entry.size = sizes
+                    .next()
+                    .flatten()
+                    .ok_or_else(|| vortex_err!("missing Delta log file {}", entry.path))?;
             }
-            let n = replay.checkpoint.len();
-            Ok(Lookup::read(paths, collect(cells), move |actions| {
+            self.read(replay)
+        }))
+    }
+
+    fn read(self, replay: Replay) -> VortexResult<Open> {
+        let mut paths = Vec::new();
+        let mut cells = Vec::new();
+        for entry in replay.checkpoint.iter().chain(&replay.commits) {
+            let id = u32::try_from(paths.len())?;
+            paths.push(entry.path.clone());
+            cells.push(if entry.path.ends_with(".json") {
+                entry.json(id)?
+            } else {
+                checkpoint::read(id, entry.size, &self.formats, &self.session, false)?
+            });
+        }
+        let n = replay.checkpoint.len();
+        Ok(Lookup::read(paths, collect(cells), move |actions| {
+            let (parts, commits) = actions.split_at(n);
+            let mut paths = Vec::new();
+            let mut cells = Vec::new();
+            for action in parts.iter().flat_map(|part| part.iter()) {
+                if !action["checkpointMetadata"].is_null() {
+                    let version = number(&action["checkpointMetadata"], "version")?;
+                    vortex_ensure!(
+                        replay.checkpoint[0]
+                            .name()
+                            .starts_with(&format!("{version:020}.")),
+                        "Delta checkpoint version mismatch"
+                    );
+                }
+                let sidecar = &action["sidecar"];
+                if sidecar.is_null() {
+                    continue;
+                }
+                let path = string(sidecar, "path")?;
+                let path = path.strip_prefix("_sidecars/").unwrap_or(path);
+                let root = format!("{}/_delta_log/_sidecars", self.root);
+                let size = number(sidecar, "sizeInBytes")?;
+                cells.push(checkpoint::read(
+                    paths.len().try_into()?,
+                    size,
+                    &self.formats,
+                    &self.session,
+                    true,
+                )?);
+                paths.push(resolve(&root, path)?);
+            }
+            if paths.is_empty() {
+                return self.finish(parts, commits);
+            }
+            Ok(Lookup::read(paths, collect(cells), move |sidecars| {
                 let (parts, commits) = actions.split_at(n);
-                let mut paths = Vec::new();
-                let mut cells = Vec::new();
-                for action in parts.iter().flat_map(|part| part.iter()) {
-                    if !action["checkpointMetadata"].is_null() {
-                        let version = number(&action["checkpointMetadata"], "version")?;
-                        vortex_ensure!(
-                            replay.checkpoint[0]
-                                .name()
-                                .starts_with(&format!("{version:020}.")),
-                            "Delta checkpoint version mismatch"
-                        );
-                    }
-                    let sidecar = &action["sidecar"];
-                    if sidecar.is_null() {
-                        continue;
-                    }
-                    let path = string(sidecar, "path")?;
-                    let path = path.strip_prefix("_sidecars/").unwrap_or(path);
-                    let root = format!("{}/_delta_log/_sidecars", self.root);
-                    let size = number(sidecar, "sizeInBytes")?;
-                    cells.push(checkpoint::read(
-                        paths.len().try_into()?,
-                        size,
-                        &self.formats,
-                        &self.session,
-                        true,
-                    )?);
-                    paths.push(resolve(&root, path)?);
-                }
-                if paths.is_empty() {
-                    return self.finish(parts, commits);
-                }
-                Ok(Lookup::read(paths, collect(cells), move |sidecars| {
-                    let (parts, commits) = actions.split_at(n);
-                    let mut checkpoint = parts.to_vec();
-                    checkpoint.extend(sidecars.iter().cloned());
-                    self.finish(&checkpoint, commits)
-                }))
+                let mut checkpoint = parts.to_vec();
+                checkpoint.extend(sidecars.iter().cloned());
+                self.finish(&checkpoint, commits)
             }))
         }))
     }
