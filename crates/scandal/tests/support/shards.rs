@@ -5,10 +5,7 @@ macro_rules! tests {
     ($name:ident, $default:literal) => {
         shards::tests!($name, {
             let setting = |name, default: u64| {
-                std::env::var(name)
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(default)
+                std::env::var(name).map_or(default, |s| s.parse().expect(name))
             };
             let first = setting("SCANDAL_SEED", 0);
             first..first + setting("SCANDAL_CASE_COUNT", $default)

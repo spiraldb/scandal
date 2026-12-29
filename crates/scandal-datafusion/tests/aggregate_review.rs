@@ -245,6 +245,7 @@ async fn generated_aggregates(seeds: std::ops::Range<usize>) {
                 continue;
             }
             if !cases::compare(seed * 50 + j, sql, expected, actual) {
+                eprintln!("failed SCANDAL_SEED={seed}, query {j}");
                 failures += 1;
             }
         }
@@ -255,6 +256,7 @@ async fn generated_aggregates(seeds: std::ops::Range<usize>) {
             assert_eq!(emitted, 1, "seed {seed} {sql}: {actual:?}");
             pushed += emitted;
             if !cases::compare(seed, sql, expected, actual) {
+                eprintln!("failed SCANDAL_SEED={seed}");
                 failures += 1;
             }
         }
