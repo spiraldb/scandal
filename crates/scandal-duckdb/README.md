@@ -8,7 +8,8 @@ Call `initialize` to register the readers and optimizer rules.
 | `read_vortex`, `vortex_scan` | Native Vortex reader with filter and aggregate pushdown. `VORTEX_SCAN` or `set_scan_mode` selects its executor. |
 | `scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file` | Files, globs and lists of paths through DuckDB's filesystem. |
 | `scandal_duckdb(path, table)` | Tables in checkpointed DuckDB database files. |
-| `scandal_iceberg`, `scandal_lance` | Table snapshots. |
+| `scandal_delta`, `scandal_iceberg`, `scandal_lance` | Table snapshots. |
+| `scandal_revision_*`, `scandal_take_*` | Snapshot revisions and physical-position gathers for every registered `scandal_*` function. |
 
 `COPY ... TO ... (FORMAT vortex)` uses the native Vortex writer.
 Install and load `httpfs` for HTTP and S3 paths. Use `ORDER BY` with a unique

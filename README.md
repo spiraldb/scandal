@@ -12,7 +12,7 @@ Normally those tricks get rebuilt for every engine and format pair (N × M), and
 - **Hosts** supply workers or async tasks, run the requested reads through their own storage layer, share a memory budget, lower expressions, and push down every operator they can.
 - **Table formats compose over file formats.** Delta Lake, Iceberg and Lance tables open data files through the same `Formats` registry — which means you can read Vortex files inside an Iceberg table (or mix formats in one table) through the same engine.
 
-The engine lives in `crates/scandal*` and the `scandal_*` integration in `crates/scandal-duckdb`.
+The engine lives in `crates/scandal` and `crates/scandal-core`, with format readers and host adapters alongside them in `crates/` and `python/scandal`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
@@ -86,11 +86,11 @@ Applications choose file and table readers in one `scandal::format::Formats` reg
 
 | Format | Crate | Supported today | Current limits |
 | --- | --- | --- | --- |
-| **Parquet** | [`scandal-parquet`](crates/scandal-parquet) | V1/V2 pages (`PLAIN`, `RLE_DICTIONARY`, `PLAIN_DICTIONARY` page-by-page; Arrow fallback for `DELTA_*`, `BYTE_STREAM_SPLIT`, etc.); Snappy, Zstd, LZ4, Gzip, Brotli; lazy footers; Iceberg field IDs; row-group stats; Page Offset/Column Index refinement; Bloom filters; `sorting_columns`; shared dicts; nested `Struct`, `List`, `LargeList`, `Map`. | No encrypted footers, external `file_path` chunks, byte ranges over 4 GiB, nested promotion, or shredded Variant path pruning. |
+| **Parquet** | [`scandal-parquet`](crates/scandal-parquet) | V1/V2 pages; typed page-by-page decoding (`PLAIN`, `RLE_DICTIONARY`, `PLAIN_DICTIONARY`, including direct typed output and deferred dictionary expansion) plus Arrow fallback for `DELTA_*`, `BYTE_STREAM_SPLIT`, etc.; Snappy, Zstd, LZ4, Gzip, Brotli; lazy footers; Iceberg and Delta field IDs; row-group stats; Page Offset/Column Index refinement; Bloom filters; `sorting_columns`; shared dicts; nested `Struct`, `List`, `LargeList`, `Map`, and `arrow.parquet.variant`. | No encrypted footers, external `file_path` chunks, byte ranges over 4 GiB, nested promotion, or shredded Variant path pruning. |
 | **Vortex** | [`scandal-vortex`](crates/scandal-vortex) | `Struct`, `Flat`, `Chunked`, `Zoned`, `Dict`, `List`, `vortex.listview`, `LegacyStats`, `Indexed`; 64-byte aligned reads; per-encoding cut classification; file-level stats (including `IsSorted`, exact `Sum`) and zoned maps; cross-scan `Store` caching. | Rejects unknown layouts, non-struct table roots, and structs stored directly in a `vortex.flat` layout. |
-| **Lance files** | [`scandal-lance-file`](crates/scandal-lance-file) | V2.1 and V2.2 structural files; `MiniBlock` (chunk index refinement, `block_end`, per-page dicts), `FullZip`, `Constant`; primitives, strings, binaries, `FixedSizeList` vectors, two-layer nested `Struct`/`List`/`LargeList`; `with_physical_columns`, tail retention, `Store` caching. | Rejects V1, V2.0, V2.3 planar, `BlobLayout`, and nesting deeper than two layers. No min/max zone maps outside `Constant`. |
+| **Lance files** | [`scandal-lance-file`](crates/scandal-lance-file) | V2.1 and V2.2 structural files; `MiniBlock` (chunk index refinement, `block_end`, per-page dicts), `FullZip`, `Constant`, and flat `BlobLayout`; primitives, strings, binaries, `FixedSizeBinary`, `FixedSizeList` vectors, and nested `Struct`/`List`/`LargeList`/`FixedSizeList`/`Map` with subfield validity; `with_physical_columns`, `with_physical_fields`, tail retention, `Store` caching. | Rejects V1, V2.0, and V2.3 planar pages. `BlobLayout` supports flat binary columns only. No min/max zone maps outside `Constant`. |
 | **Delta Lake** | [`scandal-delta`](crates/scandal-delta) | Latest, version or timestamp snapshots. Classic, multipart and v2 checkpoints, partition and file pruning, schema evolution, inline and external deletion vectors, metadata-only row counts. | Requires the registered Parquet reader. Column mapping applies to top-level fields. Nested child schemas must match. |
-| **Lance tables** | [`scandal-lance-table`](crates/scandal-lance-table) | Pinned V1/V2 manifests (latest or version); lazy multi-file fragments over any registered `FileFormat` (mixed formats supported); flat schema evolution; Roaring and Arrow IPC deletion files with exact delete counts. | Flat schemas only. Rejects fragment overlays, external `base_id`, and missing required columns. |
+| **Lance tables** | [`scandal-lance-table`](crates/scandal-lance-table) | Pinned V1/V2 manifests (latest or version); lazy multi-file fragments over any registered `FileFormat` (mixed formats supported); flat and nested schemas (`Struct`, `List`, `LargeList`, `FixedSizeList`, `Map`) with subfield reads across sibling files; schema evolution; Roaring and Arrow IPC deletion files with exact delete counts. | Rejects fragment overlays, external `base_id`, and missing required fields. |
 | **Iceberg** | [`scandal-iceberg`](crates/scandal-iceberg) | v2 and v3 snapshots (current, ID, ref, timestamp); data files in **any registered `FileFormat`** (Parquet, Vortex, Lance, Arrow IPC, or custom); manifest and partition pruning (`identity`, `truncate`, `year`/`month`/`day`/`hour`, Murmur3 `bucket`); field-ID and `schema.name-mapping.default` evolution; registered position-delete readers and v3 Puffin deletion vectors; zero-I/O `COUNT(*)` over dense formats. | Rejects equality deletes and nested default constants. No row-lineage columns or bundled catalog client (opens a metadata file or table directory). |
 | **DuckDB files** | [`scandal-duckdb-format`](crates/scandal-duckdb-format) | Flat tables in checkpointed `.duckdb` files; uncompressed, RLE, bitpacking, dictionary, FSST, ALP, ALPRD, Roaring, DictFSST, Zstd strings/blobs; separate validity, dicts, catalog/segment zone maps, row-group deletes, shared block dedup. | Flat columns only. Refuses uncheckpointed `.duckdb.wal` files. No encrypted databases. |
 | **Arrow IPC** | [`scandal-arrow`](crates/scandal-arrow) | Little-endian IPC files; uncompressed, `LZ4_FRAME`, `ZSTD`; separate validity and `null_count`; `Struct`, `List`, `LargeList`, `ListView`, `LargeListView`, `FixedSizeList` (flat child), flat `Dictionary` (with deltas), flat extension types. | Rejects big-endian IPC, `Map`, `RunEndEncoded`, `Union`, and nested extension types. No min/max statistics. |
@@ -99,8 +99,8 @@ Applications choose file and table readers in one `scandal::format::Formats` reg
 
 | Host | Crate | Entry points | Key pushdowns | Current limits |
 | --- | --- | --- | --- | --- |
-| **Apache DataFusion** (56) | [`scandal-datafusion`](crates/scandal-datafusion) | `register_rules`, `register_table_functions` (`scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file`, `scandal_duckdb`, `scandal_delta`, `scandal_iceberg`, `scandal_lance`, plus `scandal_<format>`), `ScandalTable` (`open*`, `open_table`, `take`). | Exact and guarded filters, dynamic join filters with deferred probe fan-in, computed projections, scalar/grouped/`COUNT(DISTINCT)` aggregates, Top-N (with expression keys), single-partition `LIMIT`, `UNNEST`, directories/globs/`object_store` with `If-Match`, `Gather` (`Take` / `PositionJoin`), cross-scan `Store`. | No `FileFormatFactory` / `CREATE EXTERNAL TABLE`. No nested struct subfield projection pushdown. Soft memory bank (not `MemoryReservation`). SQL UDTFs require multi-thread Tokio and do not expose Hive/`filename`/`allow_empty` (`open_partitioned` is Rust-only). |
-| **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)`, `register_formats[_with]` (`scandal_*`, `scandal_revision_*`, `scandal_take_*`). | Static/complex/struct-extract filters, dynamic join prefix-range filters, computed and nested struct subfield projections, scalar/grouped/`DISTINCT` aggregates + metadata fast path, Top-N (column keys), `LIMIT`, `UNNEST`, `file_row_number` + `scandal_take_*` (`Gather`), DuckDB `FileSystem` (local inline, remote via `AsyncPool`), `filename`/`hive_partitioning`/`allow_empty`/`union_by_name`, `EXPLAIN ANALYZE` counters, interrupts. | No progress bar (`-1.0`). `scandal_delta`, `scandal_lance` and `scandal_iceberg` take one location each. File listing options apply to file readers. `scandal_take_*` is synchronous. No Bloom table filter pushdown. Top-N skips computed sort keys and dynamic-filter queries. |
+| **Apache DataFusion** (56) | [`scandal-datafusion`](crates/scandal-datafusion) | `register_rules`, `register_table_functions` (`scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file`, `scandal_duckdb`, `scandal_delta`, `scandal_iceberg`, `scandal_lance`, and `scandal_<name>` for custom readers), `ScandalTable` (`open*`, `open_table*`, `with_sort_order`, `take`). | Exact and guarded filters, dynamic join filters with deferred probe fan-in, computed and nested struct subfield projections, scalar/grouped/`COUNT(DISTINCT)` aggregates, Top-N (with expression keys), single-partition `LIMIT`, `UNNEST`, planner statistics and inferred/declared output ordering, execution metrics, directories/globs/`object_store` with `If-Match`, `Gather` (`Take` / `PositionJoin`), cross-scan `Store`. | No `FileFormatFactory` / `CREATE EXTERNAL TABLE`. Soft memory bank (not `MemoryReservation`). SQL UDTFs require multi-thread Tokio and do not expose Hive/`filename`/`allow_empty` (`open_partitioned` is Rust-only). |
+| **DuckDB** (v2.0) | [`scandal-duckdb`](crates/scandal-duckdb) | `scandal_duckdb::initialize(&db)`, `register_formats` (`scandal_*`, `scandal_revision_*`, `scandal_take_*`). | Static/complex/struct-extract filters, dynamic join prefix-range and join Bloom filters, computed and nested struct subfield projections, scalar/grouped/`DISTINCT` aggregates + metadata fast path, Top-N (column keys), `LIMIT`, `UNNEST`, `file_row_number` + `scandal_take_*` (`Gather`), DuckDB `FileSystem` (local inline, remote via `AsyncPool`), `filename`/`hive_partitioning`/`allow_empty`/`union_by_name`, planner statistics, progress reporting, `EXPLAIN ANALYZE` counters, interrupts. | `scandal_delta`, `scandal_lance` and `scandal_iceberg` take one location each. File listing options apply to file readers. `scandal_take_*` is synchronous. Direct Bloom table filters are unsupported (join Bloom filters are supported). Top-N skips computed sort keys and dynamic-filter queries. Scans declare `NO_ORDER`. DuckDB picks a worse join order for TPC-DS Q17, Q25, Q29 and Q72 on Parquet when given more accurate estimates. |
 | **Python Polars** (2.2) | [`scandal-polars`](crates/scandal-polars) | [Python package](python/scandal) with `scan_parquet`, `scan_vortex`, `scan_arrow`, `scan_lance_file`, `scan_lance`, `scan_delta`, `scan_iceberg` and `scan_duckdb`. | Column projection, typed filters and prefix limits. Ordered Arrow batches for both Polars engines. | Local files. Aggregates, Top-N and joins run in Polars. |
 
 See [`docs/HOSTS.md`](docs/HOSTS.md) for the complete pushdown breakdown, convenience-method details, and custom host guide.
@@ -109,7 +109,7 @@ See [`docs/HOSTS.md`](docs/HOSTS.md) for the complete pushdown breakdown, conven
 
 - **Sorted streaming key probes.** Point lookups by position (`Gather`) and static/dynamic `IN` predicates exist; streaming sorted-key semi/anti-joins do not.
 - **Reverse physical scans.** Forward order and Top-N zone visit order only.
-- **Other format and runtime gaps:** file/footer encryption, Iceberg equality deletes, Parquet shredded Variant, Lance V2.0/V2.3/Blob and nested Lance table schemas, per-range remote `If-Match` checks in DuckDB’s `FileSystem` bridge, hard memory enforcement, and GPU/device buffer placement.
+- **Other format and runtime gaps:** file/footer encryption, Iceberg equality deletes, Parquet shredded Variant path pruning, Lance V2.0/V2.3 pages, per-range remote `If-Match` checks in DuckDB’s `FileSystem` bridge, hard memory enforcement, and GPU/device buffer placement.
 - **Not present:** Hudi reader, Postgres connector.
 
 ## Results and footprint
@@ -129,7 +129,7 @@ Elapsed time speedup over each engine’s existing reader (geometric mean per su
 
 ### Code size
 
-The engine contains **38,938** production Rust lines in `scandal` and `scandal-core`. The adapters contain **10,237** lines for DataFusion, **13,451** for DuckDB and **953** for Polars. DataFusion and Polars share another **129** lines of local I/O code. The Python bindings add **133** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
+The engine contains **38,025** production Rust lines in `scandal` and `scandal-core`. The adapters contain **10,817** lines for DataFusion, **19,070** for DuckDB and **950** for Polars. DataFusion and Polars share another **129** lines of local I/O code. The Python bindings add **128** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
 
 ## How to try it
 
@@ -246,7 +246,7 @@ python3 benchmarks/run.py --suite tpch --host duckdb --format parquet \
 # Core engine and format crates
 cargo test -p scandal-core
 cargo test -p scandal --all-features
-cargo test -p scandal-parquet -p scandal-vortex -p scandal-iceberg -p scandal-arrow -p scandal-lance-file -p scandal-lance-table -p scandal-duckdb-format -p scandal-tablet
+cargo test -p scandal-parquet -p scandal-vortex -p scandal-iceberg -p scandal-delta -p scandal-arrow -p scandal-lance-file -p scandal-lance-table -p scandal-duckdb-format -p scandal-tablet
 
 # DataFusion host integration
 cargo test -p scandal-datafusion --all-features
@@ -261,7 +261,7 @@ cargo test --manifest-path crates/scandal-duckdb/Cargo.toml
 
 ## Plug in a format or a host
 
-- **Add a format:** [`docs/FORMATS.md`](docs/FORMATS.md) walks through the smallest complete reader in the workspace ([`scandal-tablet`](crates/scandal-tablet), 555 lines), separates required hooks from optional optimizations (zone maps, membership filters, dictionaries, refinements, caching), explains how to audit a reader with `scandal::audit`, and shows how to register a reader in DataFusion, DuckDB, Iceberg, and Lance tables.
+- **Add a format:** [`docs/FORMATS.md`](docs/FORMATS.md) walks through the smallest complete reader in the workspace ([`scandal-tablet`](crates/scandal-tablet)), separates required hooks from optional optimizations (zone maps, membership filters, dictionaries, refinements, caching), explains how to audit a reader with `scandal::audit`, and shows how to register a reader in DataFusion, DuckDB, Iceberg, and Lance tables.
 - **Add a host:** [`docs/HOSTS.md`](docs/HOSTS.md) walks through a minimal pull-read host loop, bind-time loading with `seam::Load`, shared `Memory` and `values::Store`, `Gather` random-access lookups, and pushing down host operators without pricing them in the adapter.
 
 ## A note on AI
@@ -286,19 +286,21 @@ So yes, the repo is AI authored. But without AI I don’t think it would be able
 | **Formats** | [`scandal-vortex`](crates/scandal-vortex) | Vortex file lowerer |
 | **Formats** | [`scandal-lance-file`](crates/scandal-lance-file) | Lance V2.1/V2.2 file lowerer |
 | **Formats** | [`scandal-lance-table`](crates/scandal-lance-table) | Lance manifest, fragment, and deletion-vector table layer |
+| **Formats** | [`scandal-delta`](crates/scandal-delta) | Delta Lake log, checkpoint, and deletion-vector table layer |
 | **Formats** | [`scandal-iceberg`](crates/scandal-iceberg) | Iceberg v2/v3 snapshot, manifest pruning, and delete layer |
 | **Formats** | [`scandal-duckdb-format`](crates/scandal-duckdb-format) | Pure-Rust checkpointed `.duckdb` table lowerer |
 | **Formats** | [`scandal-arrow`](crates/scandal-arrow) | Arrow IPC file lowerer |
 | **Reference** | [`scandal-tablet`](crates/scandal-tablet), [`scandal-toy`](crates/scandal-toy) | Small reference formats for testing and format authoring |
 | **Hosts** | [`scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, SQL functions, physical rules, and `Take` |
 | **Hosts** | [`scandal-duckdb`](crates/scandal-duckdb) | Standalone DuckDB v2.0 extension and C++/Rust adapter (`scandal_*` table and take functions) |
+| **Hosts** | [`scandal-polars`](crates/scandal-polars), [`python/scandal`](python/scandal) | Polars 2.2 IO source and Python package (`scan_*`) |
 
 ## Documentation
 
 - [`docs/DESIGN.md`](docs/DESIGN.md) — Architecture: declarative plans, evidence lattice, time-based cost model, scheduling, pull-reads, memory, positions, and host bindings.
 - [`docs/FORMATS.md`](docs/FORMATS.md) — Format author guide: walkthrough, required vs. optional hooks, testing, host and table registration, combining sources, and reader sizes.
 - [`docs/HOSTS.md`](docs/HOSTS.md) — Host integration guide: minimal pull-read loop, bind-time loading, `Gather`, pushdowns, and DataFusion / DuckDB / Polars reference.
-- [`docs/MAP.md`](docs/MAP.md) — Codebase map: every core concept, its module, and approximate line count.
+- [`docs/MAP.md`](docs/MAP.md) — Codebase map: every core concept and its module.
 - [`docs/TESTING.md`](docs/TESTING.md) — Testing guide: generators, simulator, fuzzing, contract suites, Loom models, and CI workflows.
 - [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) — Benchmarking guide: `ab.py`, build profiles, measurement hygiene, suites, and website rendering.
 - [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) — Design requirements that changes are checked against.

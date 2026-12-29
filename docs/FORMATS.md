@@ -23,7 +23,7 @@ This guide walks through the smallest complete reader in the workspace, [`crates
 
 ## Walkthrough: `scandal-tablet`
 
-`scandal-tablet` (555 lines of Rust excluding tests, blanks, and comments across four files in [`crates/scandal-tablet/src/`](../crates/scandal-tablet/src)) reads a four-column binary format (`id: i64`, `city: utf8?`, `price: f64`, `tags: list<i32>`) with row groups, page indexes, a custom codec, dictionary encoding, separate validity bitmaps, row-group deletes, and statistics.
+`scandal-tablet` (four files in [`crates/scandal-tablet/src/`](../crates/scandal-tablet/src)) reads a four-column binary format (`id: i64`, `city: utf8?`, `price: f64`, `tags: list<i32>`) with row groups, page indexes, a custom codec, dictionary encoding, separate validity bitmaps, row-group deletes, and statistics.
 
 ### 1. Implement `FileFormat`
 
@@ -269,7 +269,7 @@ Every reader must provide:
    - [`image.rs`](../crates/scandal/tests/support/image.rs): runs multi-worker scans across link estimates and simulated read latencies.
    - [`aggregate.rs`](../crates/scandal/tests/support/aggregate.rs) and [`extremes.rs`](../crates/scandal/tests/support/extremes.rs): check zone-answered aggregates and attained extrema against brute-force results.
 
-4. **Host and table integration tests**: verify registration with `Formats::file` in DataFusion ([`crates/scandal-datafusion/tests/tablet.rs`](../crates/scandal-datafusion/tests/tablet.rs)), DuckDB ([`crates/scandal-duckdb/tests/table_scan_multi_file/next.rs`](../crates/scandal-duckdb/tests/table_scan_multi_file/next.rs)), Iceberg ([`crates/scandal-iceberg/tests/snapshot/mixed.rs`](../crates/scandal-iceberg/tests/snapshot/mixed.rs)), and Lance tables ([`crates/scandal-lance-table/tests/table.rs`](../crates/scandal-lance-table/tests/table.rs)).
+4. **Host and table integration tests**: verify registration with `Formats::file` in DataFusion ([`crates/scandal-datafusion/tests/tablet.rs`](../crates/scandal-datafusion/tests/tablet.rs)), DuckDB ([`crates/scandal-duckdb/tests/table_scan_multi_file/extension.rs`](../crates/scandal-duckdb/tests/table_scan_multi_file/extension.rs)), Iceberg ([`crates/scandal-iceberg/tests/snapshot/mixed.rs`](../crates/scandal-iceberg/tests/snapshot/mixed.rs)), and Lance tables ([`crates/scandal-lance-table/tests/table.rs`](../crates/scandal-lance-table/tests/table.rs)).
 
 ## Register a reader in hosts
 
@@ -378,7 +378,7 @@ Physical column indexes default to top-level field ordinals. A reader with diffe
 
 Lance 2.1 and 2.2 store repetition and definition levels with each leaf. ScanDAL uses the repetition index to locate all mini-blocks touching a selected row, including continuations. A full-zip page exposes individual rows. Within the intersection of sibling pages, each path supplies validity and list offsets in the same row range. Structs and lists use `ColumnPlan::structure` and `ColumnPlan::list`. Maps use their key and value entry struct. Fixed-size lists of structs group a fixed number of child slots per parent. Lance 2.2 supports both of these layouts.
 
-For a nullable struct, `ColumnPlan::struct_flags` declares equivalent validity sources by relative descendant path. A filter or projection such as `s.a.b` can use the levels from `b` for both enclosing structs. The page containing a constant may have separate level streams without any value bytes.
+For a nullable struct, `ColumnPlan::struct_flags` declares equivalent validity sources by relative descendant path. A filter or projection such as `s.a.b` can use the levels from `b` for both enclosing structs. The page containing a constant may have separate level streams without any value bytes. Flat binary columns also support `BlobLayout`, reading each non-empty payload from its descriptor offset and length.
 
 ### Format-specific reader notes
 
@@ -428,10 +428,10 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-toy`](../crates/scandal-toy) | 602 | JSON footer, page indexes and sidecar deletes |
 | [`scandal-tablet`](../crates/scandal-tablet) | 555 | Binary footer, dictionary, membership, lists, validity and zones |
 | [`scandal-arrow`](../crates/scandal-arrow) | 702 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
-| [`scandal-vortex`](../crates/scandal-vortex) | 1,727 | `vortex-file`, `vortex-layout`, `vortex-array` |
-| [`scandal-iceberg`](../crates/scandal-iceberg) | 3,109 | Manifest records in `apache-avro`, delete vectors in `roaring` |
-| [`scandal-duckdb-format`](../crates/scandal-duckdb-format) | 7,387 | Catalog and segment decoders in the reader, compression in `zstd` |
-| [`scandal-lance-table`](../crates/scandal-lance-table) | 582 | Manifests in `lance-table`, deletions via `roaring` and the registered Arrow reader |
-| [`scandal-lance-file`](../crates/scandal-lance-file) | 2,253 | Protobuf and decompression in `lance-file` and `lance-encoding` |
-| [`scandal-parquet`](../crates/scandal-parquet) | 14,673 | Page decompression and Arrow fallback in `parquet` |
+| [`scandal-vortex`](../crates/scandal-vortex) | 1,439 | `vortex-file`, `vortex-layout`, `vortex-array` |
+| [`scandal-iceberg`](../crates/scandal-iceberg) | 3,103 | Manifest records in `apache-avro`, delete vectors in `roaring` |
+| [`scandal-duckdb-format`](../crates/scandal-duckdb-format) | 7,350 | Catalog and segment decoders in the reader, compression in `zstd` |
+| [`scandal-lance-table`](../crates/scandal-lance-table) | 771 | Manifests in `lance-table`, deletions via `roaring` and the registered Arrow reader |
+| [`scandal-lance-file`](../crates/scandal-lance-file) | 2,861 | Protobuf and decompression in `lance-file` and `lance-encoding` |
+| [`scandal-parquet`](../crates/scandal-parquet) | 14,674 | Page decompression and Arrow fallback in `parquet` |
 | [`scandal-delta`](../crates/scandal-delta) | 2,068 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
