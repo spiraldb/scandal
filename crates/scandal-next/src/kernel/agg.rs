@@ -28,7 +28,6 @@ enum AccumulatorSlot {
     CountStar(u64),
     /// Open Vortex `AccumulatorRef` (built-in or custom `AggregateFnVTable`).
     Accumulator {
-        input: BoundExpression,
         func: AggregateFnRef,
         partial_dtype: Option<DType>,
         reduction: Reduction,
@@ -43,7 +42,6 @@ impl AccumulatorSlot {
             return Ok(Self::CountStar(0));
         };
         Ok(Self::Accumulator {
-            input: input.clone(),
             func: req.func().clone(),
             partial_dtype: req.partial_dtype(),
             reduction: req.reduction(),
@@ -54,6 +52,7 @@ impl AccumulatorSlot {
 
     fn accumulate_array(
         &mut self,
+        request: &AggRequest,
         batch: &ArrayRef,
         cse: &mut AggregateExprCse<'_>,
         ctx: &mut ExecutionCtx,
@@ -63,12 +62,8 @@ impl AccumulatorSlot {
             AccumulatorSlot::CountStar(total) => {
                 *total = AccumulatorSet::checked_count(*total, n)?;
             }
-            AccumulatorSlot::Accumulator {
-                input: expr,
-                acc,
-                reduction,
-                ..
-            } => {
+            AccumulatorSlot::Accumulator { acc, reduction, .. } => {
+                let expr = request.input().unwrap();
                 if reduction.supports_widened_cast()
                     && let Some(inner_expr) = widen::unwrap_int_to_f64_cast(expr)
                 {
@@ -96,11 +91,9 @@ impl fmt::Debug for AccumulatorSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CountStar(n) => f.debug_tuple("CountStar").field(n).finish(),
-            Self::Accumulator { func, input, .. } => f
-                .debug_struct("Accumulator")
-                .field("func", func)
-                .field("input", input)
-                .finish(),
+            Self::Accumulator { func, .. } => {
+                f.debug_struct("Accumulator").field("func", func).finish()
+            }
         }
     }
 }
@@ -153,13 +146,21 @@ impl AccumulatorSet {
             .iter()
             .map(AccumulatorSlot::new)
             .collect::<VortexResult<_>>()?;
-        let use_counts = ExprUseCounts::from_requests(requests, |req| {
-            if req.reduction().supports_widened_cast() {
-                req.input().and_then(widen::unwrap_int_to_f64_cast)
-            } else {
-                None
-            }
-        });
+        let use_counts = if requests
+            .iter()
+            .filter_map(AggRequest::input)
+            .any(crate::condition::is_dynamic)
+        {
+            ExprUseCounts::default()
+        } else {
+            ExprUseCounts::from_requests(requests, |req| {
+                if req.reduction().supports_widened_cast() {
+                    req.input().and_then(widen::unwrap_int_to_f64_cast)
+                } else {
+                    None
+                }
+            })
+        };
         Ok(Self { slots, use_counts })
     }
 
@@ -226,17 +227,18 @@ impl AccumulatorSet {
         }
     }
 
-    /// Evaluate the inputs bound at construction against this batch, deduplicating
+    /// Evaluate this batch’s inputs, deduplicating
     /// shared input expressions and subexpressions across slots (e.g. `COUNT(expr)` + `SUM(expr)`
     /// or TPC-H Q1 `ext * (1 - disc)` reused inside `ext * (1 - disc) * (1 + tax)`).
     pub(crate) fn accumulate_batch(
         &mut self,
+        requests: &[AggRequest],
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
         let mut cse = AggregateExprCse::new(&self.use_counts);
-        for slot in &mut self.slots {
-            slot.accumulate_array(batch, &mut cse, ctx)?;
+        for (slot, request) in self.slots.iter_mut().zip(requests) {
+            slot.accumulate_array(request, batch, &mut cse, ctx)?;
         }
         Ok(())
     }
@@ -594,11 +596,11 @@ mod cse_tests {
 
         // AccumulatorSet produces exact results matching independent evaluation.
         let mut acc = AccumulatorSet::try_new(&reqs)?;
-        acc.accumulate_batch(&batch, &mut ctx)?;
+        acc.accumulate_batch(&reqs, &batch, &mut ctx)?;
         let actual = acc.finish()?;
         for (i, req) in reqs.iter().enumerate() {
             let mut single = AccumulatorSet::try_new(std::slice::from_ref(req))?;
-            single.accumulate_batch(&batch, &mut ctx)?;
+            single.accumulate_batch(std::slice::from_ref(req), &batch, &mut ctx)?;
             assert_eq!(actual[i], single.finish()?[0], "slot {i}");
         }
         Ok(())

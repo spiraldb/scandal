@@ -92,7 +92,7 @@ impl Catalog {
         let rows = 0..self.plan.rows();
         let mut ctx = program.ctx.clone();
         for (i, c) in program.query.conditions.iter().enumerate() {
-            self.versions.push(c.generation());
+            self.versions.push(c.revision());
             if program.query.deletes && i == 0 || c.search().is_some() {
                 continue;
             }
@@ -126,9 +126,10 @@ impl Catalog {
         tables: &mut plan::Tables,
     ) -> VortexResult<bool> {
         let mut ctx = program.ctx.clone();
+        program.query.conditions.refresh();
         let searches = &mut Arc::make_mut(&mut tables.answers).2;
         for (i, c) in program.query.conditions.iter().enumerate() {
-            let generation = c.generation();
+            let generation = c.revision();
             if i == searches.len() {
                 searches.push(c.search());
                 tables.catalog_versions.push(generation);

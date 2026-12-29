@@ -25,13 +25,19 @@ pub(super) type Cold = Vec<(
 
 type GroupBounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 
+#[derive(Default)]
+pub(super) struct RangeEntry {
+    groups: smallvec::SmallVec<[usize; 1]>,
+    pub(super) maps: Arc<file::Maps>,
+}
+
 /// Sequence numbers let a conjunct resume after the last table it considered
 /// even when earlier tables have retired out of order.
 #[derive(Default)]
 pub(super) struct Bounds {
     next: usize,
     live: BTreeMap<usize, GroupBounds>,
-    pub(super) by_range: BTreeMap<(u64, u64), smallvec::SmallVec<[usize; 1]>>,
+    pub(super) by_range: BTreeMap<(u64, u64), RangeEntry>,
 }
 
 impl Bounds {
@@ -39,11 +45,14 @@ impl Bounds {
         self.live.values()
     }
 
-    pub(super) fn at(&self, range: &Range<u64>) -> impl Iterator<Item = &GroupBounds> {
+    pub(super) fn at<'a>(
+        &'a self,
+        range: &Range<u64>,
+    ) -> impl Iterator<Item = &'a GroupBounds> + use<'a> {
         self.by_range
             .get(&(range.start, range.end))
             .into_iter()
-            .flatten()
+            .flat_map(|entry| &entry.groups)
             .map(|id| &self.live[id])
     }
 
@@ -52,6 +61,7 @@ impl Bounds {
         self.by_range
             .entry((range.start, range.end))
             .or_default()
+            .groups
             .push(self.next);
         self.live.insert(self.next, group);
         self.next += 1;
@@ -59,7 +69,7 @@ impl Bounds {
 
     pub(super) fn retire(&mut self, range: &Range<u64>) {
         if let Some(ids) = self.by_range.remove(&(range.start, range.end)) {
-            for id in ids {
+            for id in ids.groups {
                 self.live.remove(&id);
             }
         }
@@ -315,7 +325,7 @@ impl Program {
         cols: &[Column],
         at: &Arrived<'_>,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(Output::Aggregate { keys, requests, .. }) = self.query.aggregate() else {
+        let Output::Aggregate { keys, requests, .. } = self.query.output() else {
             return Ok(None);
         };
         if rows == 0
@@ -433,15 +443,8 @@ impl Program {
         &self,
         tables: &mut Tables,
     ) -> VortexResult<Arc<Answers>> {
-        self.judge_in(tables, None)
-    }
-
-    pub(super) fn judge_in(
-        &self,
-        tables: &mut Tables,
-        focus: Option<(ConditionId, Range<u64>)>,
-    ) -> VortexResult<Arc<Answers>> {
         let mut ctx = self.ctx.clone();
+        self.query.conditions.refresh();
         let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
         *version = 0;
         // A catalog rejection may have stopped at the first failing test.
@@ -449,7 +452,7 @@ impl Program {
         for (i, c) in self.query.conditions.iter().enumerate() {
             // Sample before taking the snapshot so a concurrent change
             // can cause an extra refresh but never hide a newer bound.
-            let generation = c.generation();
+            let generation = c.revision();
             *version += generation;
             if i == answers.len() {
                 tables.through.push((generation, 0));
@@ -466,7 +469,7 @@ impl Program {
                 }
                 searches[i] = next;
             }
-            for (&j, (range, group)) in tables.bounds.live.range(*through..) {
+            for (range, group) in tables.bounds.live.range(*through..).map(|(_, entry)| entry) {
                 let zones: Vec<_> = group
                     .iter()
                     .filter(|(i, _, _)| c.input.columns.contains(i))
@@ -482,18 +485,7 @@ impl Program {
                 };
                 let proof = match ordered {
                     Some(proof) => proof,
-                    None => {
-                        // Only the incoming map has this focus. A generation
-                        // refresh also revisits older maps on their own spans.
-                        let mut span = 0..range.end - range.start;
-                        if let Some((buyer, live)) = &focus
-                            && c.id() == *buyer
-                            && j + 1 == tables.bounds.next
-                        {
-                            span = live.start - range.start..live.end - range.start;
-                        }
-                        c.prove_in(0, span, &zones, &mut ctx)?
-                    }
+                    None => c.prove_in(0, 0..range.end - range.start, &zones, &mut ctx)?,
                 };
                 let rejected = proof.reject.shifted_forward(range.start)?;
                 if !rejected.is_empty() {

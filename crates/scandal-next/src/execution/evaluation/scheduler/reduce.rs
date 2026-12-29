@@ -51,7 +51,9 @@ impl File {
         // can retain pages extending beyond the decision interval.
         let discarded = (extent.end - extent.start).saturating_sub(live.len());
         let detach = self.ranked || live.len() < discarded || program.query.rows.is_some();
-        let (input, out) = program.query.projection.as_ref().unwrap();
+        let input = &program.query.input;
+        let frozen = self.strip(index).frozen(&program.query, i);
+        let out = frozen.output()?;
         let rows = if spans.is_empty() {
             live.clone()
         } else {
@@ -74,11 +76,10 @@ impl File {
         let mut ctx = program.ctx.clone();
         let mut saved = 0;
         match out {
-            Output::Aggregate { .. } if let Some(serial) = &d.serial => {
-                let mut state = serial.pop().unwrap();
-                state.accumulate_batch(&batch, &mut ctx)?;
+            Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
+                let mut state = serial.lock();
+                state.accumulate_batch(requests, &batch, &mut ctx)?;
                 program.publish_extrema(&state);
-                serial.push(state).unwrap();
                 saved = rows.len();
             }
             Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
@@ -91,7 +92,7 @@ impl File {
                         AccumulatorSet::try_new(requests)?,
                     )),
                 };
-                acc.accumulate_batch(&batch, &mut ctx)?;
+                acc.accumulate_batch(requests, &batch, &mut ctx)?;
                 saved = rows.len();
                 program.publish_extrema(acc);
             }
@@ -114,18 +115,11 @@ impl File {
             }
             Output::Project(expr) => {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
-                let live;
-                let expr = if program.dynamic_projection {
-                    live = crate::condition::snapshot_dynamic_expr(expr)?;
-                    &live
-                } else {
-                    expr
-                };
                 let mut resume = Some(park);
                 let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
                     // A live projection can have a different bound on every batch.
                     // Keep only reusable expressions in the page and dictionary caches.
-                    if program.dynamic_projection {
+                    if program.query.live() {
                         return Evaluated::new(child, ctx);
                     }
                     for &page in &shared {
@@ -171,8 +165,7 @@ impl File {
                 };
                 let mut batch = self.positioned(&rows, batch)?;
                 let array = if program.projects_positions
-                    || program.dynamic_projection
-                        && crate::kernel::project::expr_contains_row_idx(expr)
+                    || program.query.live() && crate::kernel::project::expr_contains_row_idx(expr)
                 {
                     crate::kernel::project::execute_with(batch.apply(expr)?, &mut ctx, &mut values)?
                 } else {
@@ -194,7 +187,6 @@ impl File {
             }
             // The last row before a limit may put out more than is left of it.
             Output::Unnest(expansion) => {
-                let expansion = self.strip(index).expansion(expansion)?;
                 if let Some(output) = expansion.project(self.positioned(&rows, batch)?, &mut ctx)? {
                     let mut len = output.array.len();
                     if d.prefix
@@ -256,8 +248,8 @@ impl File {
             projection,
             ..
         } = self.strip(i);
-        if d.program.query.expands() {
-            self.strip(i).expansion.lock().take();
+        if d.program.query.live() {
+            *self.strip(i).reading.lock() = Vec::new();
         }
         let end = if self.ranked {
             self.known.len()

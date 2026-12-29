@@ -42,7 +42,7 @@ impl Condition {
         {
             return None;
         }
-        if self.updates.is_none()
+        if !self.is_advice
             && !self.expr.is::<InList>()
             && !self.expr.is::<ListContains>()
             && !self.expr.is::<Not>()
@@ -82,7 +82,7 @@ impl Condition {
 
 impl Search {
     pub(crate) fn current(&self, c: &Condition) -> bool {
-        self.snapshot.generation == c.generation()
+        self.snapshot.generation == c.revision()
     }
 
     pub(super) fn keys(&self) -> &Keys {

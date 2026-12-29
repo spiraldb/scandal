@@ -26,7 +26,6 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 
-use crate::DynamicExprUpdates;
 #[cfg(test)]
 use crate::FieldOrdinal;
 use crate::condition::membership::prepare_membership;
@@ -105,7 +104,7 @@ impl Advice {
             is_monotone(&expr),
             "advice that may let more rows through later: {expr}"
         );
-        vortex_ensure!(!may_fail(&expr), "advice that may fail: {expr}");
+        vortex_ensure!(safe_advice(&expr), "advice that may fail: {expr}");
         Ok(Self { expr, lookup: None })
     }
 
@@ -123,6 +122,17 @@ impl Advice {
 #[derive(Default)]
 pub struct Conditions(Vec<Condition>);
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Reading {
+    Fixed,
+    // An exact expression or a hint sharing its strip’s inputs.
+    Strip,
+    // Advisory proofs change only when the scheduler polls the hints.
+    Advice,
+    // A caller using Conditions independently of a scan.
+    Direct,
+}
+
 pub struct Condition {
     // Match host evidence against the bound conjunct before preparing IN sets.
     predicate: BoundExpression,
@@ -133,7 +143,7 @@ pub struct Condition {
     fallible: bool,
     is_advice: bool,
     lookup: Option<Lookup>,
-    updates: Option<DynamicExprUpdates>,
+    reading: Reading,
     /// Instead of an expression, the rows that an UNNEST puts anything out for.
     pub(crate) expands: bool,
     /// Proofs for the latest generation seen.
@@ -141,7 +151,7 @@ pub struct Condition {
     proofs: Mutex<Arc<Proofs>>,
 }
 
-struct Proofs {
+pub(crate) struct Proofs {
     range: OnceLock<Option<MayContain>>,
     generation: Generation,
     /// As it was in this generation.
@@ -173,14 +183,43 @@ impl Conditions {
         advice: &[Advice],
     ) -> VortexResult<Self> {
         vortex_ensure!(root.is_struct(), "conditions need a struct root");
-        Self::bind(&mut Fields::new(root), filter, advice)
+        Self::build(&mut Fields::new(root), filter, advice, Reading::Direct)
     }
 
-    pub(crate) fn bind(
+    pub(crate) fn elements(dtype: &DType, filter: Option<&BoundExpression>) -> VortexResult<Self> {
+        Self::build(&mut Fields::new(dtype), filter, &[], Reading::Fixed)
+    }
+
+    /// A poll publishes all the independent hints from one snapshot. Take
+    /// their locks in query order so an older poll cannot overwrite a newer one.
+    pub(crate) fn refresh(&self) {
+        let mut hints = self
+            .iter()
+            .filter(|c| c.reading == Reading::Advice)
+            .peekable();
+        if hints.peek().is_none() {
+            return;
+        }
+        let mut snapshot = Snapshot::default();
+        let mut held = SmallVec::<[_; 2]>::new();
+        for c in hints {
+            let Some(proofs) = c.proofs.try_lock() else {
+                return;
+            };
+            held.push((c, proofs));
+        }
+        for (c, proofs) in &mut held {
+            c.refresh(&mut snapshot, proofs);
+        }
+    }
+
+    pub(crate) fn build(
         schema: &mut Fields,
         filter: Option<&BoundExpression>,
         advice: &[Advice],
+        reading: Reading,
     ) -> VortexResult<Self> {
+        let mut snapshot = Snapshot::default();
         vortex_ensure!(
             filter.is_none_or(|f| f.dtype().is_boolean()),
             "filter must be boolean"
@@ -197,7 +236,14 @@ impl Conditions {
             );
             for expr in Self::split_conjuncts(whole) {
                 let id = ConditionId(u32::try_from(conditions.len())?);
-                conditions.push(Condition::compile(id, schema, expr, hint)?);
+                conditions.push(Condition::compile(
+                    id,
+                    schema,
+                    expr,
+                    hint,
+                    reading,
+                    &mut snapshot,
+                )?);
             }
         }
         Ok(Self(conditions))
@@ -209,8 +255,17 @@ impl Conditions {
         schema: &mut Fields,
         expr: BoundExpression,
     ) -> VortexResult<()> {
-        self.0
-            .insert(0, Condition::compile(ConditionId(0), schema, expr, None)?);
+        self.0.insert(
+            0,
+            Condition::compile(
+                ConditionId(0),
+                schema,
+                expr,
+                None,
+                Reading::Fixed,
+                &mut Snapshot::default(),
+            )?,
+        );
         for (id, test) in (0..).zip(&mut self.0) {
             test.id = ConditionId(id)
         }
@@ -224,6 +279,8 @@ impl Conditions {
             &mut Fields::new(&DType::Null),
             vortex_expr::lit(true).bind(&DType::Null)?,
             None,
+            Reading::Fixed,
+            &mut Snapshot::default(),
         )?;
         (test.input, test.fallible, test.expands) = (input, fallible, true);
         self.0.push(test);
@@ -257,19 +314,29 @@ impl Condition {
         schema: &mut Fields,
         predicate: BoundExpression,
         hint: Option<&Advice>,
+        reading: Reading,
+        snapshot: &mut Snapshot,
     ) -> VortexResult<Self> {
         let is_advice = hint.is_some();
         let expr = prepare_membership(predicate.clone());
-        vortex_ensure!(
-            is_advice || !is_dynamic(&expr),
-            "a filter must not change, and may be given as advice instead: {expr}"
-        );
-        let updates = is_advice.then(|| DynamicExprUpdates::new(&expr)).flatten();
-        let generation = updates.as_ref().map_or(0, DynamicExprUpdates::version);
+        let reading = if is_dynamic(&expr) {
+            vortex_ensure!(
+                reading == Reading::Strip || is_advice,
+                "live conditions require a scan or advice"
+            );
+            reading
+        } else {
+            Reading::Fixed
+        };
         let fields = schema.read(ScanMasks::referenced_field_masks(&expr))?;
         let input = schema.input(&fields, &expr)?;
-        let fallible = !is_advice && may_fail(&expr);
-        let proofs = Proofs::compile(&expr, is_advice, generation, &fields);
+        let fallible = !is_advice && (reading == Reading::Strip || may_fail(&expr));
+        let initial = match reading {
+            Reading::Strip => vortex_expr::bound::lit(true),
+            Reading::Fixed => expr.clone(),
+            _ => snapshot.advice(&expr),
+        };
+        let proofs = Proofs::compile(initial, is_advice || reading == Reading::Strip, 0, &fields);
         Ok(Self {
             predicate,
             id,
@@ -280,7 +347,7 @@ impl Condition {
             fallible,
             is_advice,
             lookup: hint.and_then(|a| a.lookup),
-            updates,
+            reading,
             expands: false,
             proofs: Mutex::new(Arc::new(proofs)),
         })
@@ -323,7 +390,7 @@ impl Condition {
 
     /// Whether it says anything now, and so whether a row that it rejects stays rejected.
     pub fn is_usable(&self) -> bool {
-        !self.is_advice || self.proofs().is_usable
+        !self.is_advice || self.local() || self.proofs().is_usable
     }
 
     pub(crate) fn orders_strings(&self) -> bool {
@@ -344,7 +411,31 @@ impl Condition {
     }
 
     pub fn generation(&self) -> Generation {
-        self.updates.as_ref().map_or(0, DynamicExprUpdates::version)
+        if self.reading == Reading::Advice {
+            self.refresh(&mut Snapshot::default(), &mut self.proofs.lock());
+        }
+        self.revision()
+    }
+
+    pub(crate) fn revision(&self) -> Generation {
+        if matches!(self.reading, Reading::Fixed | Reading::Strip) {
+            0
+        } else {
+            self.proofs().generation
+        }
+    }
+
+    pub(crate) fn local(&self) -> bool {
+        self.reading == Reading::Strip
+    }
+
+    pub(crate) fn freeze(&self, snapshot: &mut Snapshot) -> VortexResult<Proofs> {
+        let expr = if self.is_advice {
+            snapshot.advice(&self.expr)
+        } else {
+            snapshot.freeze(&self.expr)?
+        };
+        Ok(Proofs::compile(expr, self.is_advice, 0, &self.fields))
     }
 
     /// Whether some values make it fail, so that it must not see rows that are ruled out.
@@ -670,20 +761,23 @@ impl Condition {
         self.proofs().filter(rows, ctx)
     }
 
-    fn proofs(&self) -> Arc<Proofs> {
-        // Read the generation before the values. A tighter value under an older generation is
-        // still sound, but the reverse is not.
-        let generation = self.generation();
-        let mut proofs = self.proofs.lock();
-        if proofs.generation < generation {
+    fn refresh(&self, snapshot: &mut Snapshot, proofs: &mut Arc<Proofs>) {
+        let expr = snapshot.advice(&self.expr);
+        if proofs.expr != expr {
             *proofs = Arc::new(Proofs::compile(
-                &self.expr,
-                self.is_advice,
-                generation,
+                expr,
+                true,
+                proofs.generation + 1,
                 &self.fields,
             ));
         }
-        Arc::clone(&proofs)
+    }
+
+    fn proofs(&self) -> Arc<Proofs> {
+        if self.reading == Reading::Direct {
+            self.refresh(&mut Snapshot::default(), &mut self.proofs.lock());
+        }
+        self.proofs.lock().clone()
     }
 }
 
@@ -703,7 +797,7 @@ fn scalar_order(a: &Scalar, b: &Scalar, mode: FloatOrder) -> Option<Ordering> {
 }
 
 impl Proofs {
-    fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+    pub(crate) fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
         if rows.is_empty() {
             return Ok(Mask::new_false(0));
         }
@@ -719,16 +813,11 @@ impl Proofs {
     }
 
     fn compile(
-        expr: &BoundExpression,
+        expr: BoundExpression,
         is_advice: bool,
         generation: Generation,
         fields: &[Arc<Binding>],
     ) -> Self {
-        let expr = if is_advice {
-            dynamic::advice(expr).unwrap_or_else(|_| vortex_expr::bound::lit(true))
-        } else {
-            expr.clone()
-        };
         let mut sets = vec![];
         keys::Keys::collect(&expr, &mut sets);
         Self {
@@ -747,11 +836,18 @@ impl Proofs {
     }
 }
 
-/// Apart from what a dynamic predicate may turn into, which is looked at whenever it changes.
+fn safe_advice(expr: &BoundExpression) -> bool {
+    if expr.is::<DynamicExpression>() || expr.is::<Boolean>() {
+        expr.children().iter().all(safe_advice)
+    } else {
+        !may_fail(expr)
+    }
+}
+
 pub(crate) fn may_fail(expr: &BoundExpression) -> bool {
     match expr.as_opt::<Boolean>() {
         Some(BooleanOperator::And | BooleanOperator::Or) => expr.children().iter().any(may_fail),
-        _ if expr.is::<DynamicExpression>() => expr.children().iter().any(may_fail),
+        _ if expr.is::<DynamicExpression>() => true,
         _ => !crate::expr::is_infallible_expr(expr),
     }
 }

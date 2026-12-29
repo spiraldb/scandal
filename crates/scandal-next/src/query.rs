@@ -18,7 +18,7 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{col, eq, lit};
 
-use crate::condition::Conditions;
+use crate::condition::{Conditions, Proofs, Reading, Snapshot, is_dynamic};
 use crate::fields::{Field, Fields, Input};
 use crate::scan::{Query, Wanted};
 
@@ -31,12 +31,65 @@ pub(crate) enum Output {
     },
 }
 
-#[derive(Default)]
+/// A single reading of all expressions in a strip or an independent
+/// output batch. Defer errors until the guard admits a row to that use.
+pub(crate) struct Frozen {
+    pub tests: Vec<Option<VortexResult<Proofs>>>,
+    output: VortexResult<Output>,
+}
+
+impl Frozen {
+    pub(crate) fn output(&self) -> VortexResult<&Output> {
+        self.output.as_ref().map_err(Clone::clone)
+    }
+}
+
+impl Output {
+    fn live(&self) -> bool {
+        match self {
+            Self::Project(expr) => is_dynamic(expr),
+            Self::Unnest(e) => e.dynamic,
+            Self::Aggregate { keys, requests } => keys
+                .iter()
+                .chain(requests.iter().filter_map(AggRequest::input))
+                .any(is_dynamic),
+        }
+    }
+
+    fn freeze(&self, snapshot: &mut Snapshot) -> VortexResult<Self> {
+        Ok(match self {
+            Self::Project(expr) => Self::Project(snapshot.freeze(expr)?),
+            Self::Unnest(e) => Self::Unnest(Arc::new(e.snapshot(snapshot))),
+            Self::Aggregate { keys, requests } => Self::Aggregate {
+                keys: keys
+                    .iter()
+                    .map(|e| snapshot.freeze(e))
+                    .collect::<VortexResult<_>>()?,
+                requests: requests
+                    .iter()
+                    .map(|r| {
+                        Ok(match r.input() {
+                            None => AggRequest::row_count(),
+                            Some(e) => AggRequest::expr(snapshot.freeze(e)?, r.func().clone()),
+                        })
+                    })
+                    .collect::<VortexResult<_>>()?,
+            },
+        })
+    }
+}
+
+pub(crate) enum Template {
+    Fixed(Arc<Frozen>),
+    Live(Output),
+}
+
 pub(crate) struct BoundQuery {
     pub top: Option<Arc<crate::execution::topn::Order>>,
     pub(crate) rows: Option<RowSet>,
     pub(crate) conditions: Conditions,
-    pub(crate) projection: Option<(Input, Output)>,
+    pub(crate) input: Input,
+    pub(crate) template: Template,
     /// Scalar slots only, when zone answers can make their input rows differ.
     pub(crate) measures: Vec<Input>,
     pub(crate) columns: Vec<Arc<Field>>,
@@ -48,11 +101,29 @@ pub(crate) struct BoundQuery {
 }
 
 impl BoundQuery {
-    pub(crate) fn aggregate(&self) -> Option<&Output> {
-        match &self.projection {
-            Some((_, out @ Output::Aggregate { .. })) => Some(out),
-            _ => None,
+    pub(crate) fn freeze(&self) -> Arc<Frozen> {
+        let mut snapshot = Snapshot::default();
+        let tests = self
+            .conditions
+            .iter()
+            .map(|c| c.local().then(|| c.freeze(&mut snapshot)))
+            .collect();
+        Arc::new(Frozen {
+            tests,
+            output: self.output().freeze(&mut snapshot),
+        })
+    }
+
+    /// Shape and dependencies for planning. Execution takes a Frozen.
+    pub(crate) fn output(&self) -> &Output {
+        match &self.template {
+            Template::Fixed(frozen) => frozen.output().unwrap(),
+            Template::Live(out) => out,
         }
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        matches!(self.template, Template::Live(_))
     }
 
     /// One more required test, for a plan that may mark rows as deleted.
@@ -71,8 +142,12 @@ impl BoundQuery {
         Ok(())
     }
 
+    pub(crate) fn is_aggregate(&self) -> bool {
+        matches!(self.output(), Output::Aggregate { .. })
+    }
+
     pub(crate) fn expands(&self) -> bool {
-        matches!(self.projection, Some((_, Output::Unnest(_))))
+        matches!(self.output(), Output::Unnest(_))
     }
 
     pub(crate) fn bind(root: &DType, query: Query) -> VortexResult<(Self, u64)> {
@@ -103,7 +178,7 @@ impl BoundQuery {
         };
         let mut fields = Fields::new(root);
         let mut measures = vec![];
-        let projection = Some(match query.emit {
+        let (input, output) = match query.emit {
             Emit::Project(expr) => {
                 vortex_ensure!(
                     expr.is_root_bound_to(root),
@@ -184,9 +259,15 @@ impl BoundQuery {
                 let input = fields.input(&dependencies, &root_expr)?;
                 (input, Output::Aggregate { keys, requests })
             }
-        });
+        };
         let projected = fields.columns.len();
-        let conditions = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
+        let shared = output.live() || query.filter.as_ref().is_some_and(is_dynamic);
+        let reading = if shared {
+            Reading::Strip
+        } else {
+            Reading::Advice
+        };
+        let conditions = Conditions::build(&mut fields, query.filter.as_ref(), &advice, reading)?;
         let rows = if top.as_ref().is_some_and(|order| order.k() == 0) {
             Some(RowSet::empty())
         } else {
@@ -197,7 +278,15 @@ impl BoundQuery {
                 top,
                 rows,
                 conditions,
-                projection,
+                input,
+                template: if shared {
+                    Template::Live(output)
+                } else {
+                    Template::Fixed(Arc::new(Frozen {
+                        output: Ok(output),
+                        tests: vec![],
+                    }))
+                },
                 measures,
                 columns: fields.columns,
                 projected,
@@ -221,7 +310,7 @@ pub(crate) fn integer_storage(dtype: &DType) -> bool {
 impl BoundQuery {
     pub(crate) fn decodes(&self, session: &VortexSession) -> Vec<Decode> {
         // Each projected expression has the same shape for every input column.
-        let direct_pack = matches!(&self.projection, Some((_, Output::Project(e))) if e.is::<Pack>() && e.children().iter().all(|f| f.pure_field_path().is_some()));
+        let direct_pack = matches!(self.output(), Output::Project(e) if e.is::<Pack>() && e.children().iter().all(|f| f.pure_field_path().is_some()));
         (0..self.columns.len())
             .map(|i| self.decode(i, session, direct_pack))
             .collect()
@@ -235,9 +324,9 @@ impl BoundQuery {
             .conditions
             .iter()
             .filter(|t| t.input.columns.contains(&i));
-        let output = self.projection.as_ref().map(|(_, out)| out);
+        let output = self.output();
         if matches!(column.dtype, DType::Utf8(_) | DType::Binary(_))
-            && (matches!(output, Some(Output::Project(e)) if column.reads_byte_length(e))
+            && (matches!(output, Output::Project(e) if column.reads_byte_length(e))
                 || tests.clone().any(|test| {
                     let expr = test.expr();
                     expr.as_opt::<Like>().is_some_and(|options| {
@@ -273,14 +362,14 @@ impl BoundQuery {
             direct = Decode::Values;
         }
         match output {
-            Some(Output::Project(e)) if e.is_root() => direct,
-            Some(Output::Project(e))
+            Output::Project(e) if e.is_root() => direct,
+            Output::Project(e)
                 if direct_pack
                     && e.children().iter().filter(|f| column.matches(f)).count() == 1 =>
             {
                 direct
             }
-            Some(Output::Aggregate { keys, requests })
+            Output::Aggregate { keys, requests }
                 if keys.is_empty()
                     && requests
                         .iter()

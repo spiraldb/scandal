@@ -2,16 +2,15 @@
 //! one ordinary cell. Only the recipe is shared between scans.
 use std::sync::Arc;
 
+use crate::decode::{Arrived, scope::Scope};
+use crate::kernel::RowSet;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
-use vortex_array::arrays::{
-    ChunkedArray, ConstantArray, DictArray, ListArray, ListViewArray, PrimitiveArray, ScalarFn,
-    StructArray,
-};
+use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, ScalarFn};
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::FieldMask;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::cast::Cast;
-use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
@@ -77,12 +76,16 @@ impl ColumnPlan {
     }
 
     pub fn resident(array: ArrayRef) -> Arc<Self> {
-        Arc::new(Self::array(
+        Arc::new(Self::from_array(array))
+    }
+
+    fn from_array(array: ArrayRef) -> Self {
+        Self::array(
             array.len() as u64,
             array.dtype().clone(),
             Cell::ready(array),
             |a| Ok(a.as_ref().clone()),
-        ))
+        )
     }
 
     /// One value in every row, with the zone that says so.
@@ -153,7 +156,7 @@ impl ColumnPlan {
         if let Some(cell) = self.whole.get() {
             return Ok(cell.clone());
         }
-        let (rows, dtype) = (self.rows(), self.dtype().clone());
+        let rows = self.rows();
         let cell = match self.shape() {
             Shape::Leaf(leaf) => {
                 let leaf = leaf.clone();
@@ -173,103 +176,100 @@ impl ColumnPlan {
                     Dictionary::finish(array)
                 })
             }
+            _ => Cell::bind(self.loaded()?, move |plan, session| {
+                let mut ctx = Self::context(session);
+                let scope = Scope::<()>::default();
+                let whole = vec![FieldMask::All].into();
+                let array = Arrived::new(&|_| None, &ctx.clone(), &scope)
+                    .chunk(&plan, 0, &RowSet::from_range(0..rows), &whole, &mut ctx)?
+                    .expect("all leaves are resident");
+                Dictionary::finish(array)
+            }),
+        };
+        Ok(self.whole.get_or_init(|| cell).clone())
+    }
+
+    fn loaded_node<R: Requests>(
+        &self,
+        inputs: R,
+        shape: impl Fn(Bound<'_, R>) -> Shape<false> + Send + Sync + 'static,
+    ) -> Cell<Self> {
+        let (rows, dtype) = (self.rows(), self.dtype().clone());
+        Cell::read(inputs, move |args| {
+            Ok(Step::Ready(Self::new(rows, dtype.clone(), shape(args)), 0))
+        })
+    }
+
+    /// Resolve the leaves without interpreting any offsets or indices.
+    /// The ordinary decoder selects their visible rows in the enclosing
+    /// column's coordinates, even when a layout arrives in a later wave.
+    fn loaded(&self) -> VortexResult<Cell<Self>> {
+        Ok(match self.shape() {
+            Shape::Leaf(_) => Cell::read(self.array_value()?, |a| {
+                Ok(Step::Ready(Self::from_array(a.as_ref().clone()), 0))
+            }),
             Shape::Concat { row_ends, .. } => {
-                let cells = (0..row_ends.len())
-                    .map(|i| self.get(i)?.materialize())
+                let parts = (0..row_ends.len())
+                    .map(|i| self.get(i)?.loaded())
                     .collect::<VortexResult<Vec<_>>>()?;
-                Cell::bind(cells, move |parts, _| {
-                    let arrays = parts.map(|d| d.array.as_ref().clone()).collect::<Vec<_>>();
-                    let array = ChunkedArray::try_new(arrays, dtype.clone())?.into_array();
-                    Dictionary::finish(array)
+                let ends = row_ends.clone();
+                self.loaded_node(parts, move |parts| Shape::Concat {
+                    row_ends: ends.clone(),
+                    children: Children::resident(parts.collect()),
                 })
             }
-            Shape::Dict { codes, values } => Cell::bind(
-                (codes.materialize()?, values.materialize()?),
-                |(codes, values), session| {
-                    let mut ctx = Self::context(session);
-                    let a =
-                        values.select(values.checked(codes.array.as_ref().clone(), &mut ctx)?)?;
-                    Dictionary::finish(a)
-                },
-            ),
-            Shape::Unopened(cell) | Shape::Packed(cell) => Cell::read(
-                (cell.clone(), None::<Cell<Dictionary>>),
-                move |(plan, entries)| {
+            Shape::Struct { .. } => {
+                let fields = (0..self.dtype().as_struct_fields().names().len())
+                    .map(|i| self.field(i)?.loaded())
+                    .collect::<VortexResult<Vec<_>>>()?;
+                self.loaded_node(fields, |fields| Shape::Struct {
+                    fields: Children::resident(fields.collect()),
+                })
+            }
+            Shape::Unopened(cell) | Shape::Packed(cell) => {
+                let (rows, dtype) = (self.rows(), self.dtype().clone());
+                Cell::read((cell.clone(), None::<Cell<Self>>), move |(plan, loaded)| {
                     vortex_ensure!(
                         plan.rows() == rows && plan.dtype() == &dtype,
                         "invalid dictionary refinement"
                     );
-                    let Some(entries) = entries else {
-                        return Ok(Step::More(plan.materialize()?));
-                    };
-                    Ok(Step::Ready(
-                        Dictionary::new(entries.array.clone()),
-                        entries.array.nbytes() as usize,
-                    ))
-                },
-            ),
-            Shape::Struct { .. } => {
-                let names = dtype.as_struct_fields().names().clone();
-                let fields = (0..names.len())
-                    .map(|i| self.field(i)?.array_value())
-                    .collect::<VortexResult<Vec<_>>>()?;
-                Cell::read(fields, move |fields| {
-                    let fields = fields.map(|a| a.as_ref().clone()).collect::<Vec<_>>();
-                    Dictionary::finish(
-                        StructArray::try_new(
-                            names.clone(),
-                            fields,
-                            rows as usize,
-                            Validity::NonNullable,
-                        )?
-                        .into_array(),
-                    )
+                    match loaded {
+                        Some(p) => Ok(Step::Ready(
+                            Self::packed(rows, dtype.clone(), Cell::ready(p)),
+                            0,
+                        )),
+                        None => Ok(Step::More(plan.loaded()?)),
+                    }
                 })
             }
-            Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
+            Shape::Dict { codes, values } => Cell::read(
+                (codes.loaded()?, values.array_value()?),
+                |(codes, values)| {
+                    let values = Self::resident(values.as_ref().clone());
+                    Ok(Step::Ready(Self::dict(codes, values)?, 0))
+                },
+            ),
             Shape::List {
                 offsets,
                 elements,
                 sizes,
-            } => Cell::bind(
-                (
-                    sizes.as_ref().map(|s| s.array_value()).transpose()?,
-                    (offsets.array_value()?, elements.array_value()?),
-                ),
-                |(sizes, (offsets, elements)), session| {
-                    let mut ctx = Self::context(session);
-                    let offsets = offsets.as_ref().clone();
-                    let elements = elements.as_ref().clone();
-                    let array = match sizes {
-                        Some(sizes) => ListViewArray::try_new(
-                            elements,
-                            offsets,
-                            sizes.as_ref().clone(),
-                            Validity::NonNullable,
-                            &mut ctx,
-                        )?
-                        .into_array(),
-                        None => {
-                            ListArray::try_new(elements, offsets, Validity::NonNullable, &mut ctx)?
-                                .into_array()
-                        }
-                    };
-                    Dictionary::finish(array)
-                },
-            ),
-            Shape::Validity { child, valid } => Cell::bind(
-                (child.materialize()?, valid.materialize()?),
-                |(values, flags), session| {
-                    let array = Self::mask(
-                        values.array.as_ref().clone(),
-                        flags.array.as_ref().clone(),
-                        &mut Self::context(session),
-                    )?;
-                    Dictionary::finish(array)
-                },
-            ),
-        };
-        Ok(self.whole.get_or_init(|| cell).clone())
+            } => {
+                let sizes = sizes.as_ref().map(|s| s.loaded()).transpose()?;
+                self.loaded_node(
+                    (sizes, (offsets.loaded()?, elements.loaded()?)),
+                    |(sizes, (offsets, elements))| Shape::List {
+                        sizes,
+                        offsets,
+                        elements,
+                    },
+                )
+            }
+            Shape::Validity { child, valid } => self
+                .loaded_node((child.loaded()?, valid.loaded()?), |(child, valid)| {
+                    Shape::Validity { child, valid }
+                }),
+            Shape::Deletes { .. } => vortex_bail!("deletes below a field"),
+        })
     }
 }
 

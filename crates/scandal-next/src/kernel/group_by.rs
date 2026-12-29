@@ -288,7 +288,7 @@ fn eval_group_by_with_constant_keys(
             cols.push(ConstantArray::new(scalar, 1).into_array());
         }
         let mut state = crate::kernel::AccumulatorSet::try_new(aggs)?;
-        state.accumulate_batch(batch, ctx)?;
+        state.accumulate_batch(aggs, batch, ctx)?;
         return state.flush_group(names, cols);
     }
 

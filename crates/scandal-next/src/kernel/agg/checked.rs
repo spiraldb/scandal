@@ -135,12 +135,12 @@ mod tests {
             ];
             let mut a = AccumulatorSet::try_new(&requests)?;
             let mut b = AccumulatorSet::try_new(&requests)?;
-            a.accumulate_batch(&prefix, &mut ctx)?;
-            b.accumulate_batch(&suffix, &mut ctx)?;
+            a.accumulate_batch(&requests, &prefix, &mut ctx)?;
+            b.accumulate_batch(&requests, &suffix, &mut ctx)?;
             let before = (a.export_partials()?, b.export_partials()?);
             assert!(a.merge_partial(1, &before.1[1]).is_err());
             assert_eq!((a.export_partials()?, b.export_partials()?), before);
-            a.accumulate_batch(&suffix, &mut ctx)?;
+            a.accumulate_batch(&requests, &suffix, &mut ctx)?;
             if requests[1].func().is::<Sum>() || requests[1].func().is::<SumV2>() {
                 assert!(a.finish().is_err());
             }
@@ -153,8 +153,8 @@ mod tests {
         let requests = [AggRequest::root(prefix.dtype().clone(), func)];
         let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
         let mut state = AccumulatorSet::try_new(&requests)?;
-        state.accumulate_batch(&prefix, &mut ctx)?;
-        state.accumulate_batch(rest, &mut ctx)?;
+        state.accumulate_batch(&requests, &prefix, &mut ctx)?;
+        state.accumulate_batch(&requests, rest, &mut ctx)?;
         Ok(state.finish()?.remove(0))
     }
 

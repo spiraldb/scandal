@@ -101,7 +101,7 @@ impl Inputs {
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
         let fine = match mask {
-            Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
+            Some(valid) => self.plan.with_validity(fine, valid.clone()),
             None => fine,
         };
         let mut next = Self::new(fine, self.base, &local, scope)?;
@@ -320,12 +320,15 @@ impl File {
         push: &SendWork<'_>,
         fields: &mut Fields,
         i: usize,
-        (index, buy): (usize, &Arc<Purchase>),
+        (index, buy): ((usize, usize), &Arc<Purchase>),
         now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
         let strip = self.strip(i);
+        let Some(maps) = self.by_strip[i][index.0].upgrade() else {
+            return Ok(());
+        };
+        let range = &maps.range;
         let Table {
-            range,
             col,
             kind,
             cell,
@@ -333,13 +336,16 @@ impl File {
             installed,
             owner,
             ..
-        } = &self.cold[index];
+        } = &maps.cold[index.1];
         let id = ConditionId(buy.index as u32);
         let program = &d.program;
         // Install the table once, under the same lock as a moving bound's
         // refresh. All later stretches see it through the ordinary proofs.
         if !installed.load(Acquire) {
             let mut tables = self.tables.lock();
+            if i >= self.through.load(Acquire) {
+                return Ok(());
+            }
             if !installed.load(Relaxed) {
                 // Learn once over the scope the map answers. Its buyer's
                 // stretch alone may see none of the pages it rules out.
@@ -385,7 +391,7 @@ impl File {
                         tables
                             .bounds
                             .push((range.clone(), vec![(*col, table, *kind)]));
-                        Some(program.judge_in(&mut tables, before.bounds().map(|r| (id, r)))?)
+                        Some(program.judge(&mut tables)?)
                     }
                 } else {
                     None

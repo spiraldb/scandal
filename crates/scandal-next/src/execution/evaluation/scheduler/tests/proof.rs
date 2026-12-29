@@ -1076,7 +1076,7 @@ fn evidence_outside_the_buyers_rows_reaches_sibling_conditions() -> VortexResult
     tables
         .bounds
         .push((0..2, vec![(0, zones, Kind::TreeZones)]));
-    let proof = program.judge_in(&mut tables, Some((ConditionId(0), 1..2)))?;
+    let proof = program.judge(&mut tables)?;
     assert_eq!(proof.1[1].2.len(), 1);
     Ok(())
 }
@@ -1103,5 +1103,154 @@ fn maps_retire_by_range() -> VortexResult<()> {
     assert_eq!(scan.positions().unwrap().len(), n as usize);
     let visits = MAP_VISITS.get() - before;
     assert!(visits > 0 && visits < 8 * n as usize, "{visits} map visits");
+    Ok(())
+}
+
+#[test]
+fn tighter_advice_revisits_the_old_catalog_rejection() -> VortexResult<()> {
+    let plan = table(vec![ints([2, 4], &[2], 1)]);
+    let bound = Arc::new(AtomicI64::new(2));
+    let source = bound.clone();
+    let hint = dynamic(
+        CompareOperator::Gt,
+        move || Some(source.load(Relaxed).into()),
+        DType::Primitive(PType::I64, NonNullable),
+        true,
+        vortex_expr::col("a"),
+    );
+    let query = Query {
+        filter: None,
+        rows: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let program = Program::new(plan, query, crate::session::new_scan_session())?;
+    let mut tables = plan::Tables::default();
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    program.judge(&mut tables)?;
+    // Catalog bytes stay in the catalog scope. Only the conclusion is installed locally.
+    Arc::make_mut(&mut tables.answers).1[0].2 = RowSet::from_range(0..1);
+    bound.store(3, Relaxed);
+    let zones = Arc::new(ZoneTable::from_zones(
+        ty,
+        [1, 2].into(),
+        &[2_i64, 4].map(|v| Zone::from_constant(&v.into(), 1)),
+        &mut program.ctx.clone(),
+    )?);
+    tables
+        .bounds
+        .push((0..2, vec![(0, zones, Kind::TreeZones)]));
+    let proof = program.judge(&mut tables)?;
+    assert_eq!(proof.1[0].2.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn cut_suffix_releases_unused_map_inputs() -> VortexResult<()> {
+    let root = table(vec![ints([0], &[1], 0)]).dtype().clone();
+    let plan = Plan::groups(root.clone(), [2, 4, 6, 8].into(), move |g| {
+        let base = g as u64 * 100;
+        let column = Arc::try_unwrap(ints([0, 1], &[2], base)).ok().unwrap();
+        let column = zoned(column, base + 50, 1, [0, 1].into_iter());
+        Ok((Children::resident(vec![column]), vec![]))
+    })?;
+    let plan = Arc::new(Plan::unopened(8, root.clone(), Cell::ready(Arc::new(plan))));
+    let query = Query {
+        filter: Some(small_keys().bind(&root)?),
+        rows: None,
+        ordered: true,
+        wanted: Wanted::First(1),
+        emit: Path::project(&root, vec![FieldOrdinal(0).into()])?,
+    };
+    let session = crate::session::new_scan_session();
+    let config = Config {
+        workers: 1,
+        reads: 1,
+        ..Config::new(session.clone())
+    };
+    let scan = Program::new(plan, query, session)?.drive(config, true)?;
+    let mut driver = scan.driver().unwrap();
+    while !matches!(scan.step(&mut driver, &|| 0)?, Progress::Idle) {}
+    let root = scan.root.load_full().unwrap();
+    let file = root.as_ref().as_ref().unwrap().active[0]
+        .load_full()
+        .unwrap();
+    assert!(!file.released_map_inputs());
+    loop {
+        match scan.step(&mut driver, &|| 0)? {
+            Progress::Continue => (),
+            Progress::Idle => {
+                let read = scan.next_read(0, None).unwrap();
+                let len = read.span().len as usize;
+                read.land(0, Ok(vec![0; len].into()));
+            }
+            Progress::Output(batch) => {
+                assert_eq!(batch.positions(), [0]);
+                break;
+            }
+            Progress::Done => panic!("missing first row"),
+        }
+    }
+    assert!(file.released_map_inputs());
+    Ok(())
+}
+
+#[test]
+fn a_pruned_file_before_limit_does_not_fetch_the_suffix() -> VortexResult<()> {
+    let files = [2_i64, 0, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| table(vec![ints([v], &[1], i as u64 * 4096)]))
+        .collect::<Vec<_>>();
+    let root = files[0].dtype().clone();
+    let zones = ZoneTable::from_zones(
+        DType::Primitive(PType::I64, NonNullable),
+        [1, 2, 3].into(),
+        &[
+            Zone::from_constant(&2_i64.into(), 1),
+            Zone::default(),
+            Zone::default(),
+        ],
+        &mut ExecutionCtx::new(crate::session::new_scan_session()),
+    )?;
+    let plan = Arc::new(
+        Plan::concat(root.clone(), files)?.with_evidence(Evidence::Zones(Arc::new(move |_| {
+            Some(Cell::ready(zones.clone()))
+        }))),
+    );
+    let query = Query {
+        filter: Some(small_keys().bind(&root)?),
+        rows: None,
+        ordered: true,
+        wanted: Wanted::First(1),
+        emit: Path::project(&root, vec![FieldOrdinal(0).into()])?,
+    };
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            workers: 1,
+            reads: 1,
+            ..Config::new(crate::session::new_scan_session())
+        },
+    )?;
+    let mut worker = scan.worker();
+    let mut offsets = vec![];
+    let mut positions = vec![];
+    loop {
+        match advance(&mut worker)? {
+            Progress::Idle => {
+                let read = scan.next_read(0).unwrap();
+                offsets.push(read.span().offset);
+                read.complete(0, Ok(vec![0].into()));
+            }
+            Progress::Output(batch) => positions.extend(batch.positions()),
+            Progress::Done => break,
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(positions, [1]);
+    assert_eq!(offsets, [4096]);
     Ok(())
 }

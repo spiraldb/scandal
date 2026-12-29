@@ -412,9 +412,11 @@ fn merge(g: &mut Groups, key: Option<i64>, (count, sum, min, max): State) {
     reason = "Compare corresponding rows across the fixture arrays."
 )]
 fn case(seed: u64, paged: bool) -> Result<(), String> {
+    validity_cases::case(seed).map_err(|e| format!("validity seed {seed}: {e}"))?;
     evidence_cases::case(seed).map_err(|e| format!("evidence seed {seed}: {e}"))?;
     aggregate_cases::case(seed).map_err(|e| format!("aggregate seed {seed}: {e}"))?;
     list_cases::case(seed).map_err(|e| format!("list seed {seed}: {e}"))?;
+    dynamic_cases::shared(seed).map_err(|e| format!("shared seed {seed}: {e}"))?;
     dynamic_cases::case(seed).map_err(|e| format!("dynamic seed {seed}: {e}"))?;
     let mut rng = Random(seed ^ 0x31355ac2);
     let mut rows = vec![];
@@ -778,3 +780,6 @@ mod dynamic_cases;
 
 #[path = "generated/evidence_cases.rs"]
 mod evidence_cases;
+
+#[path = "generated/validity_cases.rs"]
+mod validity_cases;

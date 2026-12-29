@@ -76,7 +76,7 @@ impl Order {
         // is bought. Both predicates read the same published tuple.
         let bound = |n| {
             Advice::new(bound_dynamic_expression(
-                result.clone(),
+                Arc::new(Prefix(result.clone())),
                 result.request.keys.iter().take(n).map(|k| k.expr.clone()),
             ))
         };
@@ -126,25 +126,29 @@ impl Order {
     }
 }
 
-impl fmt::Display for Order {
+// Each key prefix defines a distinct predicate over the published cutoff.
+#[derive(Debug)]
+struct Prefix(Arc<Order>);
+
+impl fmt::Display for Prefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Top-N")
     }
 }
 
-impl DynamicExpressionSource for Order {
+impl DynamicExpressionSource for Prefix {
     fn generation(&self) -> u64 {
-        self.bound.load().as_ref().map_or(0, |c| c.generation)
+        self.0.bound.load().as_ref().map_or(0, |c| c.generation)
     }
 
     fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
-        let bound = self.bound.load();
+        let bound = self.0.bound.load();
         let Some(cut) = bound.as_ref() else {
             return lit(true).bind(scope);
         };
         let mut tail = None;
-        let mode = CompareMode::new(self.request.float_order);
-        let pairs = self.request.keys.iter().zip(&cut.values);
+        let mode = CompareMode::new(self.0.request.float_order);
+        let pairs = self.0.request.keys.iter().zip(&cut.values);
         for (i, (k, v)) in pairs
             .take(scope.as_struct_fields().nfields())
             .enumerate()

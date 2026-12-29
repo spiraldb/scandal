@@ -1815,3 +1815,40 @@ fn cancelled_split_cannot_replace_newer_work() {
     g.retain(Held::Visits(1), Some(key));
     assert!(matches!(g.recent.lock()[&key].0.0, Held::Column(..)));
 }
+
+#[test]
+fn invalid_views_hidden_by_flags_across_pages() -> VortexResult<()> {
+    let ints = |a| ColumnPlan::resident(PrimitiveArray::from_iter(a).into_array());
+    let elements = ints([1u64, 2]);
+    let page = Arc::new(ColumnPlan::list(
+        DType::list(elements.dtype().clone(), NonNullable),
+        ints([99, 0]),
+        elements,
+        Some(ints([99, 2])),
+    )?);
+    let pages = ColumnPlan::concat(page.dtype().clone(), vec![page.clone(), page])?;
+    let flags = ColumnPlan::resident(
+        vortex_array::arrays::BoolArray::from_iter([false, true, false, true]).into_array(),
+    );
+    let col = ColumnPlan::nullable(Arc::new(pages), flags)?;
+    let g = one_column(
+        Arc::new(col),
+        Config::new(crate::session::new_scan_session()),
+    );
+    g.announce(0, Arc::from([3, 0, 2, 1]))?;
+    g.end();
+    while g.turn()? {}
+    let Poll::Ready(Some(out)) = g.pop()? else {
+        panic!()
+    };
+    let ctx = &mut g.ctx.clone();
+    let a = out.array.execute::<StructArray>(ctx)?;
+    for (i, valid) in [true, false, false, true].into_iter().enumerate() {
+        let row = a.unmasked_field(0).execute_scalar(i, ctx)?;
+        assert_eq!(
+            row.as_list().elements().map(|a| a.len()),
+            valid.then_some(2)
+        );
+    }
+    Ok(())
+}

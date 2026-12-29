@@ -71,7 +71,7 @@ pub(in crate::execution) fn extrema(
     query: &crate::query::BoundQuery,
     limit: u64,
 ) -> Vec<ArcSwapOption<Scalar>> {
-    let Some(Output::Aggregate { keys, requests }) = query.aggregate() else {
+    let Output::Aggregate { keys, requests } = query.output() else {
         return vec![];
     };
     if !keys.is_empty()
@@ -130,7 +130,7 @@ impl Program {
         if self.extrema.is_empty() {
             return;
         }
-        let Some(Output::Aggregate { requests, .. }) = self.query.aggregate() else {
+        let Output::Aggregate { requests, .. } = self.query.output() else {
             return;
         };
         let Ok(partials) = acc.export_partials() else {
@@ -156,7 +156,7 @@ impl Program {
     /// leaves the state unchanged. All rows must contribute. An attained bound
     /// wins even against inexact bounds that cannot improve it.
     fn extremum(&self, col: usize, plan: &ColumnPlan, at: &Arrived<'_>) -> Option<Arc<ColumnPlan>> {
-        let Some(Output::Aggregate { keys, requests }) = self.query.aggregate() else {
+        let Output::Aggregate { keys, requests } = self.query.output() else {
             return None;
         };
         if !keys.is_empty()
@@ -252,7 +252,7 @@ impl Program {
     fn only_validity(&self, i: usize, placeholder: bool) -> bool {
         let field = &self.query.columns[i];
         if i < self.query.projected {
-            let Some(Output::Aggregate { keys, requests }) = self.query.aggregate() else {
+            let Output::Aggregate { keys, requests } = self.query.output() else {
                 return false;
             };
             if !keys.is_empty()
@@ -402,18 +402,47 @@ impl Program {
                         slot.insert(node.field(top.0)?);
                     }
                     let plan = &tops[&top.0];
-                    // Preserve the bound input type while supplying just the mask.
-                    // Struct validity already has its own column in the input.
-                    let placeholder = |dtype: &DType| {
-                        ColumnPlan::resident(
-                            ConstantArray::new(Scalar::default_value(dtype), node.rows() as usize)
-                                .into_array(),
+                    // Choose a witness before descending. Even an enclosing
+                    // struct's flags can live in the requested leaf stream.
+                    let flags = |valid: &Arc<ColumnPlan>, remaining: usize| {
+                        let prefix = &field.path[..field.path.len() - remaining];
+                        // A projected leaf can use its own stream. Sharing a
+                        // sibling's flags would couple unrelated page grids.
+                        if !field.dtype.is_struct() {
+                            return valid.flags_for(std::iter::once(&field.path[prefix.len()..]));
+                        }
+                        let descendants = |predicate| {
+                            fields[..data]
+                                .iter()
+                                .enumerate()
+                                .filter_map(move |(j, other)| {
+                                    if other.dtype.is_struct()
+                                        || tested(j) != predicate
+                                        || !other.path.starts_with(&field.path)
+                                    {
+                                        return None;
+                                    }
+                                    other.path.strip_prefix(prefix)
+                                })
+                        };
+                        valid.flags_for(descendants(true).chain(descendants(false)))
+                    };
+                    let reach = |p: &Arc<ColumnPlan>, zones: &mut Vec<_>| {
+                        let validity_only =
+                            !field.dtype.is_struct() && self.only_validity(i, false);
+                        at.reach(
+                            p,
+                            rest,
+                            field.column_dtype(),
+                            &flags,
+                            validity_only,
+                            Some(zones),
                         )
                     };
                     let part = if rest.is_empty()
                         && let Some(answer) = self.extremum(i, plan, at)
                     {
-                        at.reach(&answer, rest, field.column_dtype(), Some(&mut zones))?
+                        reach(&answer, &mut zones)?
                     } else if rest.is_empty()
                         && !tested(i)
                         && let Shape::List {
@@ -424,7 +453,7 @@ impl Program {
                         && let Shape::Dict { codes, values } = elements.shape()
                         && !values.dtype().is_nullable()
                         && values.rows() != u64::MAX
-                        && let Some((_, Output::Project(expr))) = &self.query.projection
+                        && let Output::Project(expr) = self.query.output()
                         && field.element_nulls_only(expr)
                     {
                         // Null codes are the only source of nulls. Keep the domain
@@ -444,19 +473,10 @@ impl Program {
                             sizes.clone(),
                         )?))
                     } else if !rest.is_empty() && !tested(i) && self.only_validity(i, true) {
-                        Some(placeholder(field.column_dtype()))
-                    } else if rest.is_empty()
-                        && !field.dtype.is_struct()
-                        && self.only_validity(i, false)
-                        && let Shape::Validity { child, valid } = plan.shape()
-                    {
-                        // Keep evidence on the nullable column when only its mask will be read.
-                        at.hold(plan);
-                        zones.extend(plan.zone_cells(rest, true));
-                        Some(Arc::new(ColumnPlan::nullable(
-                            placeholder(child.dtype()),
-                            valid.clone(),
-                        )?))
+                        Some(ColumnPlan::resident(lists::unread(
+                            field.column_dtype(),
+                            node.rows(),
+                        )))
                     } else if rest.is_empty()
                         && !tested(i)
                         && !self.query.conditions.is_empty()
@@ -469,41 +489,7 @@ impl Program {
                         zones.extend(plan.zone_cells(rest, true));
                         Some(plan.clone())
                     } else {
-                        let part = at.reach(plan, rest, field.column_dtype(), Some(&mut zones))?;
-                        if !rest.is_empty()
-                            && !field.dtype.is_struct()
-                            && let Some(p) = &part
-                            && let Shape::Validity { child, valid } = p.shape()
-                            && self.only_validity(i, false)
-                        {
-                            Some(Arc::new(ColumnPlan::nullable(
-                                placeholder(child.dtype()),
-                                valid.clone(),
-                            )?))
-                        } else {
-                            part
-                        }
-                    };
-                    // A projected descendant may already carry these exact flags.
-                    let part = if field.dtype.is_struct()
-                        && let Some(flags) = &part
-                    {
-                        let descendants = |predicate| {
-                            fields[..data]
-                                .iter()
-                                .enumerate()
-                                .filter_map(move |(j, other)| {
-                                    if other.dtype.is_struct() || tested(j) != predicate {
-                                        return None;
-                                    }
-                                    other.path.strip_prefix(&field.path[..])
-                                })
-                        };
-                        let flags = flags.flags_for(descendants(true).chain(descendants(false)));
-                        // The chosen source can have its own page directory.
-                        at.reach(&flags, &[], field.column_dtype(), None)?
-                    } else {
-                        part
+                        reach(plan, &mut zones)?
                     };
                     parts[i].push(part);
                 }
@@ -633,7 +619,9 @@ impl Program {
                         at.missing.take();
                         continue;
                     };
-                    if !table.dtype().eq_ignore_nullability(&field.dtype) {
+                    if !table.covers(range.end - range.start)
+                        || !table.dtype().eq_ignore_nullability(&field.dtype)
+                    {
                         continue;
                     }
                     let mut ctx = self.ctx.clone();
@@ -669,7 +657,7 @@ impl Program {
             .collect::<VortexResult<_>>()?;
         for (_, cells) in &mut found {
             cells.retain(|(i,..)|tested(*i) || self.query.uses_zone(*i) ||
-                matches!(self.query.aggregate(),Some(Output::Aggregate {keys,requests}) if !keys.is_empty()
+                matches!(self.query.output(),Output::Aggregate {keys,requests} if !keys.is_empty()
                     && requests.iter().any(|r|r.top_field_ordinal().is_some_and(|f|*fields[*i].path==[f]))));
         }
         for (start, node) in nodes {
@@ -708,7 +696,14 @@ impl Program {
         let mut through = 0;
         let mut append = |range, flags: Arc<ColumnPlan>| -> VortexResult<()> {
             let mut zones = vec![];
-            parts.push(at.reach(&flags, &[], &bool, Some(&mut zones))?);
+            parts.push(at.reach(
+                &flags,
+                &[],
+                &bool,
+                &|p, _| p.clone(),
+                false,
+                Some(&mut zones),
+            )?);
             found.push((
                 range,
                 zones
