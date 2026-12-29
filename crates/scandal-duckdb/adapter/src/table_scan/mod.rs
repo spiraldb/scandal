@@ -99,15 +99,8 @@ pub(crate) fn table_scan_bind(
     bind.pinned_reader = true;
     bind.multi_file = paths.len() > 1;
     if registration.replayable {
-        // A lazy directory has no validator for its unopened siblings.
-        // Copies share their binding, independent opens must stay separate.
         static UNVERSIONED: AtomicU64 = AtomicU64::new(0);
-        let revision = if bind.multi_file {
-            None
-        } else {
-            file.revision()
-        };
-        bind.revision = revision.filter(|r| !r.is_empty()).unwrap_or_else(|| {
+        bind.revision = file.revision().unwrap_or_else(|| {
             UNVERSIONED
                 .fetch_add(1, Ordering::Relaxed)
                 .to_le_bytes()

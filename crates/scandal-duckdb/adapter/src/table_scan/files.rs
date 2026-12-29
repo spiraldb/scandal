@@ -7,7 +7,7 @@ use vortex::error::{VortexResult, vortex_err};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Query {
     pub(super) connection: u64,
-    active: u64,
+    pub(super) active: u64,
 }
 
 impl Query {

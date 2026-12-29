@@ -220,15 +220,6 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn revision(&self, connection: u64) -> Vec<u8> {
-        // Cache entries belong to the connection. Saved positions do not.
-        let mut key = self.position_revision();
-        if !key.is_empty() {
-            key.extend_from_slice(&connection.to_le_bytes());
-        }
-        key
-    }
-
     pub(crate) fn local(&self) -> bool {
         matches!(self.0, FooterVersion::Local(_))
     }

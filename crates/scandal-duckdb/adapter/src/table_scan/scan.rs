@@ -107,12 +107,24 @@ impl Bound {
         if matches!(self.files.format, Source::Table(_)) {
             return None;
         }
-        Some(
-            self.files
-                .snapshot(0)
-                .ok()?
-                .revision(self.query?.connection),
-        )
+        // DuckDB serializes the ordered paths and arguments separately. Within
+        // this query a common scan pins each unopened path on first use. Every
+        // observation already used at bind must agree before scans can merge.
+        let query = self.query?;
+        let mut key = query.connection.to_le_bytes().to_vec();
+        key.extend_from_slice(&query.active.to_le_bytes());
+        for i in 0..self.files.list.locations.len() {
+            if let Some(snapshot) = self.files.list.version(i) {
+                let revision = snapshot.position_revision();
+                if revision.is_empty() {
+                    return None;
+                }
+                key.extend_from_slice(&i.to_le_bytes());
+                key.extend_from_slice(&revision.len().to_le_bytes());
+                key.extend_from_slice(&revision);
+            }
+        }
+        Some(key)
     }
 
     pub fn bind(

@@ -1289,6 +1289,60 @@ fn prepared_count_reopens_empty_and_nonempty_files() -> VortexResult<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn common_subplans_share_only_identical_listings() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let root = dir.path().display();
+    for (table, sql) in [
+        (
+            "facts",
+            "SELECT nullif(i%97, 0) a, i%13 b FROM range(100000) t(i)",
+        ),
+        ("extra", "FROM facts WHERE b = 0"),
+        ("dim", "SELECT i%97 a, i%9 c FROM range(194) t(i)"),
+    ] {
+        conn.query(&format!("CREATE TABLE {table} AS {sql}"))?;
+        conn.query(&format!(
+            "COPY {table} TO '{root}/{table}.parquet' (FORMAT parquet)"
+        ))?;
+    }
+    // File revisions require both mtime and ctime to clear a clock tick.
+    std::thread::sleep(Duration::from_secs(1));
+    let query = |x: &str, y: &str, dim: &str| {
+        let grouped =
+            |fact| format!("(SELECT b, sum(c) n FROM {fact} f JOIN {dim} d USING (a) GROUP BY b)");
+        format!(
+            "SELECT * FROM (SELECT sum(n) FROM {}), (SELECT max(n) FROM {})",
+            grouped(x),
+            grouped(y)
+        )
+    };
+    let native = |middle| format!("(FROM facts UNION ALL FROM {middle} UNION ALL FROM facts)");
+    let files = |middle| {
+        format!(
+            "scandal_parquet(['{root}/facts.parquet', '{root}/{middle}.parquet', '{root}/facts.parquet'])"
+        )
+    };
+    let dim = format!("scandal_parquet('{root}/dim.parquet')");
+    // Equal endpoints, the files sampled at bind, do not make two listings equal.
+    for (middle, scans) in [("extra", 2), ("facts", 3)] {
+        let sql = query(&files("extra"), &files(middle), &dim);
+        let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
+        let ExtractedValue::Varchar(json) = &plan[0][1] else {
+            return Err(vortex_err!("missing physical plan"));
+        };
+        let found = json.as_str().matches("SCANDAL_PARQUET").count();
+        assert_eq!(found, scans, "{middle}: {plan:?}");
+        let expected = rows(&conn, &query(&native("extra"), &native(middle), "dim"))?;
+        assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
+    }
+    Ok(())
+}
+
 #[test]
 fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
