@@ -14,7 +14,8 @@ use vortex_array::scalar::Scalar;
 
 /// Attained extrema and counts consumed by aggregate partials.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ZoneStats {
+#[doc(hidden)]
+pub struct ZoneStats {
     pub min: Option<Scalar>,
     pub max: Option<Scalar>,
     pub null_count: Option<u64>,

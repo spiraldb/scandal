@@ -2,8 +2,6 @@
 //! but it never supplies bounds, proves uniqueness or authorizes pruning.
 
 use rustc_hash::FxHashMap;
-use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
 
 use super::{Cardinality, ColumnFacts, Selection};
 use crate::plan::FieldOrdinal;
@@ -38,35 +36,6 @@ impl ColumnFacts {
         self
     }
 
-    /// Combine measured counts only across disjoint domains. Missing
-    /// counts leave the range available for inference.
-    #[must_use]
-    pub fn from_counted_zones(
-        dtype: &DType,
-        nulls: Option<u64>,
-        zones: impl IntoIterator<Item = (Option<u64>, Option<u64>, Option<(Scalar, Scalar)>)>,
-    ) -> Self {
-        let mut facts = zones
-            .into_iter()
-            .map(|(count, hint, pair)| {
-                let mut zone = Self::from_zones(dtype, None, [pair]).with_distinct(count);
-                if count.is_none() {
-                    // Dictionaries can repeat entries across chunks. Even a
-                    // hinted population must fit in its own interval before
-                    // the overlap with another zone can be estimated.
-                    zone.distinct = hint.filter(|&n| n > 0).map(|n| {
-                        let capacity = zone.bounds.and_then(Self::span).unwrap_or(u64::MAX);
-                        Cardinality::Estimate(n.min(capacity))
-                    });
-                }
-                zone
-            })
-            .reduce(Self::concat)
-            .unwrap_or_default();
-        facts.nulls = if dtype.is_nullable() { nulls } else { Some(0) };
-        facts
-    }
-
     /// The ends of an ordered listing observe growth directly. Recurring
     /// keys share an envelope. The span informs selectivity but
     /// supplies no proof, even for a listing of just two files.
@@ -77,11 +46,11 @@ impl ColumnFacts {
         let keys = match pair.distinct {
             Some(n) if separate => Some(n.rows().saturating_mul(files).div_ceil(2)),
             Some(n) => Some(n.rows()),
-            None => pair.bounds.and_then(Self::span),
+            None => pair.bounds().and_then(Self::span),
         };
         Self {
             distinct: keys.map(Cardinality::Estimate),
-            sampled_range: pair.bounds,
+            sampled_range: pair.bounds(),
             ..Self::default()
         }
     }
@@ -123,7 +92,7 @@ impl ColumnFacts {
     /// would suggest uniqueness. This estimate never proves uniqueness.
     #[must_use]
     pub fn estimated_integer_distinct(&self, rows: u64) -> Option<u64> {
-        let span = Self::span(self.bounds?)?;
+        let span = Self::span(self.bounds()?)?;
         let values = rows.checked_sub(self.nulls.unwrap_or(0))?;
         (span != 0 && span <= values).then_some(span)
     }
@@ -131,9 +100,9 @@ impl ColumnFacts {
 
 /// The scan population and per-key restrictions after static pushdown.
 pub struct ScanEstimate {
-    pub(super) input: Cardinality,
-    pub(super) output: Cardinality,
-    pub(super) fields: FxHashMap<FieldOrdinal, Selection>,
+    pub(crate) input: Cardinality,
+    pub(crate) output: Cardinality,
+    pub(crate) fields: FxHashMap<FieldOrdinal, Selection>,
 }
 
 impl ScanEstimate {
@@ -152,6 +121,9 @@ impl ScanEstimate {
         facts: &ColumnFacts,
         limit: Option<u64>,
     ) -> Option<Cardinality> {
+        if self.output.rows() == 0 && self.input != self.output {
+            return Some(Cardinality::Estimate(0));
+        }
         let before = facts.distinct(self.input);
         let rows = self.output.rows().min(limit.unwrap_or(u64::MAX));
         if self.input == self.output && self.fields.is_empty() && rows == self.input.rows() {
@@ -167,7 +139,8 @@ impl ScanEstimate {
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::dtype::{DType, Nullability, PType, StructFields};
+    use vortex_array::dtype::{DType, Nullability, StructFields};
+    use crate::condition::{Zone,InclusiveUpper};
     use vortex_expr::{and, col, eq, gt_eq, lit, lt, or};
     use vortex_functions::expr::is_null;
 
@@ -277,11 +250,9 @@ mod tests {
 
     #[test]
     fn repeated_dictionary_entries_cannot_expand_the_key_interval() {
-        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let zone = |lo: i64| (None, Some(20), Some((lo.into(), (lo + 9).into())));
+        let zone = |lo: i64| ColumnFacts::zone(Zone{min:Some(lo.into()), upper:Some(InclusiveUpper((lo+9).into())), estimated_distinct:Some(20),..Zone::default()},50);
         for start in 0_u32..=10 {
-            let facts =
-                ColumnFacts::from_counted_zones(&dtype, None, [zone(0), zone(i64::from(start))]);
+            let facts = zone(0).concat(zone(i64::from(start)));
             assert_eq!(
                 facts.distinct(Exact(100)),
                 Some(Estimate(10 + u64::from(start)))
@@ -291,15 +262,18 @@ mod tests {
 
     #[test]
     fn only_live_disjoint_measurements_add_exactly() {
-        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
-        let pair = |a: i64, b: i64| (Some(2), None, Some((a.into(), b.into())));
-        let distinct =
-            ColumnFacts::from_counted_zones(&dtype, Some(1), [pair(1, 100), pair(101, 200)]);
+        let pair = |a: i64, b: i64| ColumnFacts::zone(Zone{min:Some(a.into()),upper:Some(InclusiveUpper(b.into())),distinct_count:Some(2),null_count:Some(1),..Zone::default()},100);
+        let distinct=pair(1,100).concat(pair(101,200));
+        let empty=ColumnFacts::zone(Zone{null_count:Some(5),..Zone::default()},5);
+        for union in [distinct.clone().concat(empty.clone()),empty.concat(distinct.clone())] {
+            assert_eq!(union.distinct(Exact(205)),Some(Exact(4)));
+            assert_eq!(union.null_count(),Some(7));
+        }
         assert_eq!(distinct.distinct(Exact(200)), Some(Exact(4)));
         let surviving = distinct.after_deletes();
         assert_eq!(surviving.distinct(Exact(199)), Some(Estimate(4)));
         assert_eq!(surviving.null_count(), None);
-        let overlap = ColumnFacts::from_counted_zones(&dtype, None, [pair(1, 100), pair(100, 200)]);
+        let overlap = pair(1,100).concat(pair(100,200));
         assert_ne!(overlap.distinct(Exact(200)), Some(Exact(4)));
     }
 

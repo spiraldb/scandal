@@ -1,6 +1,8 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
 mod domain;
+mod estimate;
 mod keys;
+mod prefix;
 pub(crate) use keys::Search;
 mod truth;
 mod zones;
@@ -9,8 +11,8 @@ pub use zones::{InclusiveUpper, Membership, Zone, ZoneColumns, ZoneTable};
 #[cfg(test)]
 mod tests;
 
-pub(crate) use domain::{Dictionary, Facts, Runs};
-use domain::{Domain, NULL};
+use domain::NULL;
+pub(crate) use domain::{Dictionary, Domain, Facts, Runs};
 use truth::Truth;
 
 use std::ops::Range;
@@ -495,10 +497,20 @@ impl Condition {
                 })
                 .as_deref()
         });
+        let append = |runs: &mut Vec<Range<u64>>, at, end| {
+            if let Some(last) = runs.last_mut()
+                && last.end == at
+            {
+                last.end = end;
+            } else {
+                runs.push(at..end);
+            }
+        };
+        let mut inputs_at = facts.inputs(self, rows.start, valid);
         let mut at = rows.start;
         while at < rows.end {
             let mut end = rows.end;
-            let mut inputs = facts.inputs(self, at, &mut end, valid);
+            let mut inputs = inputs_at(at, &mut end);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
             if let Some(may_contain) = lookup
@@ -506,7 +518,7 @@ impl Condition {
                 && let Some((lo, hi)) = d.integer_bounds()
                 && !may_contain(lo, hi)
             {
-                no.push(at..end);
+                append(&mut no, at, end);
                 at = end;
                 continue;
             }
@@ -514,8 +526,8 @@ impl Condition {
                 .outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?
                 .decision()
             {
-                Some(true) if !self.is_advice => yes.push(at..end),
-                Some(false) => no.push(at..end),
+                Some(true) if !self.is_advice => append(&mut yes, at, end),
+                Some(false) => append(&mut no, at, end),
                 _ => {}
             }
             at = end;

@@ -8,7 +8,7 @@ use std::ops::Range;
 use vortex_array::dtype::i256;
 
 #[derive(Debug)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     values: Values,
     nulls: bool,
 }
@@ -167,10 +167,11 @@ impl Selection {
         {
             return None;
         }
+        let bounds = facts.bounds();
         let selected = spans
             .iter()
             .filter(|r| {
-                facts.bounds.is_none_or(|(lo, hi)| {
+                bounds.is_none_or(|(lo, hi)| {
                     i256::from_i128(lo) <= r.start && r.start <= i256::from_i128(hi)
                 })
             })
@@ -233,7 +234,7 @@ impl Values {
     // Only interpolate ranges. A sparse sample gives no frequency for
     // individual keys. Equality and IN use the distinct count when known.
     fn domain(&self, facts: &ColumnFacts) -> Option<(i128, i128)> {
-        facts.bounds.or_else(|| match self {
+        facts.bounds().or_else(|| match self {
             Self::Ranges(spans) if spans.iter().any(|r| r.end != r.start + i256::ONE) => {
                 facts.sampled_range
             }
@@ -279,6 +280,10 @@ impl Values {
             total + (r.end.min(end) - r.start.max(start)).max(i256::ZERO)
         });
         debug_assert!(overlap <= width);
+        if overlap == i256::ZERO && facts.bounds().is_none() {
+            // A sample cannot rule out the unseen part of a listing.
+            return non_null.min(1);
+        }
         let product = overlap * i256::from_i128(i128::from(non_null));
         ((product + width - i256::ONE) / width)
             .maybe_i128()

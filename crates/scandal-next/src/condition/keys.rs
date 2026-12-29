@@ -59,7 +59,7 @@ impl Keys {
         std::ptr::eq(self.expr.children(), expr.children())
     }
 
-    fn new(expr: &BoundExpression) -> Option<Self> {
+    pub(super) fn new(expr: &BoundExpression) -> Option<Self> {
         let LiteralSet {
             mode, list, sql, ..
         } = LiteralSet::get(expr)?;
@@ -114,6 +114,28 @@ impl Keys {
         })
     }
 
+    /// The same non-null keys used by ordered search, in planning coordinates.
+    pub(super) fn coordinates(
+        &self,
+        domain: &Domain,
+        mut scalar: impl FnMut(&Scalar) -> Option<i128>,
+    ) -> Option<Vec<i128>> {
+        // NaNs have no ordered coordinate. Preserve the unknown share if
+        // the host's comparison can match one.
+        if self.nan && self.mode != FloatOrder::Ieee754 && domain.kinds & NAN != 0 {
+            return None;
+        }
+        match &self.values {
+            Values::Integers(a) => match_each_integer_ptype!(a.ptype(), |I| {
+                Some(a.as_slice::<I>().iter().copied().map(i128::from).collect())
+            }),
+            Values::Scalars(v) => v[self.overlap(domain, 0..v.len(), false)]
+                .iter()
+                .map(&mut scalar)
+                .collect(),
+        }
+    }
+
     fn len(&self) -> usize {
         match &self.values {
             Values::Integers(a) => a.len(),
@@ -149,23 +171,18 @@ impl Keys {
         lo..hi
     }
 
-    pub fn truth(&self, d: &Domain) -> Truth {
+    /// SQL outcomes for the whole input and for its non-null keys. A
+    /// NULL list element can turn a miss on a non-null key into NULL.
+    pub fn truth(&self, d: &Domain) -> (Truth, Truth) {
         self.outcome(
             d,
             d.kinds & VALUE != 0 && !self.overlap(d, 0..self.len(), false).is_empty(),
         )
     }
 
-    fn outcome(&self, d: &Domain, hit: bool) -> Truth {
+    fn outcome(&self, d: &Domain, hit: bool) -> (Truth, Truth) {
         let miss = if self.null { Truth::NULL } else { Truth::NO };
         let mut t = Truth::EMPTY;
-        if d.kinds & NULL != 0 {
-            t = if self.empty && self.expr.is::<ListContains>() {
-                Truth::NO
-            } else {
-                Truth::NULL
-            };
-        }
         if d.kinds & NAN != 0 {
             t = t.union(match (self.nan, self.mode) {
                 (false, _) | (_, FloatOrder::Ieee754) => miss,
@@ -185,7 +202,14 @@ impl Keys {
                 t = t.union(miss)
             }
         }
-        t
+        let nulls = if d.kinds & NULL == 0 {
+            Truth::EMPTY
+        } else if self.empty && self.expr.is::<ListContains>() {
+            Truth::NO
+        } else {
+            Truth::NULL
+        };
+        (t.union(nulls), t)
     }
 }
 

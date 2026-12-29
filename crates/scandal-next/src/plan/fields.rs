@@ -190,41 +190,14 @@ impl BoundFieldExt for BoundExpression {
     }
 }
 
+/// Explicit paths, including those hidden by a wider selection until binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ColumnSelectionKind {
-    All,
-    Indices(Vec<FieldOrdinal>),
-    Masks(Vec<FieldMask>),
-}
-
-/// Plan-facing column / nested-path projection selector.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColumnSelection(ColumnSelectionKind);
+pub struct ColumnSelection(Vec<FieldMask>);
 
 impl ColumnSelection {
-    /// Selects all columns.
-    #[must_use]
-    pub fn all() -> Self {
-        Self(ColumnSelectionKind::All)
-    }
-
-    /// Creates a sorted, deduplicated `ColumnSelection` from top-level `ids`.
-    #[must_use]
-    pub fn from_indices(mut ids: Vec<FieldOrdinal>) -> Self {
-        ids.sort_unstable();
-        ids.dedup();
-        Self(ColumnSelectionKind::Indices(ids))
-    }
-
-    /// Creates a `ColumnSelection` from explicit [`FieldMask`]s (supporting arbitrary-depth nested paths).
     #[must_use]
     pub fn from_masks(masks: Vec<FieldMask>) -> Self {
-        // Keep every explicit path until binding has checked it, even beside a wildcard.
-        if matches!(&masks[..], [mask] if mask.matches_all()) {
-            Self(ColumnSelectionKind::All)
-        } else {
-            Self(ColumnSelectionKind::Masks(masks))
-        }
+        Self(masks)
     }
 
     /// Creates a `ColumnSelection` from exact [`FieldPath`]s (e.g. `field_path!(user.address.zip)`).
@@ -232,39 +205,6 @@ impl ColumnSelection {
     pub fn from_paths(paths: impl IntoIterator<Item = FieldPath>) -> Self {
         let masks: Vec<FieldMask> = paths.into_iter().map(FieldMask::Exact).collect();
         Self::from_masks(masks)
-    }
-
-    /// Returns the sorted, deduplicated field indices if represented as top-level `Indices`.
-    #[must_use]
-    pub fn indices(&self) -> Option<&[FieldOrdinal]> {
-        match &self.0 {
-            ColumnSelectionKind::Indices(ids) => Some(ids),
-            ColumnSelectionKind::All | ColumnSelectionKind::Masks(_) => None,
-        }
-    }
-
-    /// Conservative physical demand. A subtree may lack an ordinal from a
-    /// wider schema. Bind explicit host projections with `Self::bind` first.
-    #[must_use]
-    pub fn to_field_masks(&self, dtype: &DType) -> Vec<FieldMask> {
-        match &self.0 {
-            ColumnSelectionKind::All => vec![FieldMask::All],
-            ColumnSelectionKind::Masks(masks) => masks.clone(),
-            ColumnSelectionKind::Indices(ids) => match dtype {
-                DType::Struct(sf, _) => ids
-                    .iter()
-                    .filter_map(|id| sf.field_name(id.0))
-                    .map(|name| FieldMask::Exact(FieldPath::from_name(name.clone())))
-                    .collect(),
-                _ => {
-                    if ids.contains(&FieldOrdinal(0)) {
-                        vec![FieldMask::All]
-                    } else {
-                        Vec::new()
-                    }
-                }
-            },
-        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Explicit host output requests must resolve completely. Physical demand
 //! is allowed to mention columns outside the current subtree.
 
-use super::{ColumnSelection, FieldOrdinal};
+use super::ColumnSelection;
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
@@ -9,15 +9,7 @@ impl ColumnSelection {
     /// Check all explicit paths, including paths hidden by a wider selection.
     pub(crate) fn bind(&self, schema: &DType) -> VortexResult<()> {
         super::check_names(schema)?;
-        if let Some(&FieldOrdinal(last)) = self.indices().and_then(|ids| ids.last()) {
-            let count = schema
-                .as_struct_fields_opt()
-                .map_or(1, |fields| fields.nfields());
-            if last >= count {
-                vortex_bail!("projection ordinal {last} out of bounds for {count} fields");
-            }
-        }
-        for mask in &self.to_field_masks(schema) {
+        for mask in &self.0 {
             let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
                 continue;
             };
@@ -51,7 +43,7 @@ impl ColumnSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{BoundExpression, BoundFieldExt};
+    use crate::plan::{BoundExpression, BoundFieldExt, FieldOrdinal};
     use vortex_array::dtype::{FieldPath, Nullability};
 
     #[test]
@@ -95,8 +87,7 @@ mod tests {
                 .is_ok()
         );
         let dup = DType::struct_([("x", scalar.clone()), ("x", scalar.clone())], nn);
-        let second = ColumnSelection::from_indices(vec![FieldOrdinal(1)]);
-        assert!(second.bind(&dup).is_err());
-        assert!(second.bind(&scalar).is_err());
+        assert!(FieldOrdinal(1).bind_input(&dup).is_err());
+        assert!(FieldOrdinal(1).bind_input(&scalar).is_err());
     }
 }

@@ -27,10 +27,10 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Query, Wanted, BoundQuery, Output | Bind exact filter, selection, All, First, Candidates, or TopN to projection, aggregate, or unnest. | `query.rs`, `scan/host.rs` | 230 |
 | Fields, Path, Input | Resolve shared column ordinals and enclosing validity; rebuild the partial structs expressions see. | `fields.rs` | 400 |
 | Guarded expressions | Retry failed vector evaluation in demand order for Boolean and CASE branches. | `recipes.rs` | 74 |
-| Condition, Advice, Proofs | Conjuncts respect error guards. Monotone updates invalidate proof and price generations. | `condition.rs` | 630 |
-| Facts, Runs, Domain, Truth, Conclusion | Meet claims by path, account for NULL and NaN, and judge each proof for the requested domain. | `condition/{domain,truth}.rs` | 640 |
+| Condition, Advice, Proofs | Conjuncts respect error guards. Each advice generation owns its integer lookup and proof state. | `condition.rs` | 630 |
+| Facts, Runs, Domain, Truth, Conclusion | Meet claims by path. One predicate walk tracks SQL outcomes and reports restrictions on surviving keys. | `condition/{domain,truth,prefix}.rs` | 920 |
 | Keys, Search, Layer | Restrict IN sets by inherited order and zones. Exact kernels check local order, time walking versus searching. | `condition/keys.rs`, `condition/keys/` | 740 |
-| RangeProof | Bind a host falsification expression over integer statistics for advisory exclusion. | `condition/extension.rs` | 140 |
+| ColumnFacts, Selection, ScanEstimate | Combine overlapping restrictions to estimate rows and distinct keys. Samples inform estimates only. | `condition/estimate.rs`, `kernel/cardinality/` | 860 |
 
 ## Decoding, lists, and metadata caching
 
@@ -103,7 +103,7 @@ These estimates describe the extra work we would expect if each feature were rem
 | Concept | Cost of doing without it |
 | --- | --- |
 | Keys, Search, Layer | Losing ordered search can turn a logarithmic lookup into a walk over all keys. |
-| RangeProof | A rejected range needs exact tests and their column reads. No change where the host supplies no proof. |
+| Advice with an integer lookup | A gap in the build keys can cost a read and an exact probe for every row in the zone. |
 | Recipe, Store | Reopening a file pays again for parsing and fetching shared metadata. A cold scan gains nothing from reuse. |
 | live::Index | An overlapping request under another address can repeat a transfer even while its bytes are live. |
 | Recent in Gather | A block shared by N scattered batches can cost N decodes. Single visits cost the same. |
