@@ -13,6 +13,8 @@
 //! Random files and queries against parquet-rs.
 
 mod common;
+#[path = "differential/dremel/mod.rs"]
+mod dremel;
 #[path = "common/readers.rs"]
 mod readers;
 #[path = "differential/serial.rs"]
