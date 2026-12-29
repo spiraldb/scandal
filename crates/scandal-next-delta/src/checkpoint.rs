@@ -216,11 +216,10 @@ impl Checkpoint {
                         if child.is_none_or(|i| groups.absent(group, &path(i))) {
                             child = Some(parsed);
                         } else if let Some(i) = child
-                            && let (Some(empty), Some(no_stats)) = (
-                                groups.nulls(group, &path(witness)),
-                                groups.nulls(group, &path(i)),
+                            && !matches!(
+                                (groups.nulls(group, &path(witness)), groups.nulls(group, &path(i))),
+                                (Some(empty), Some(no_stats)) if empty == no_stats
                             )
-                            && no_stats > empty
                         {
                             selected.push(parsed);
                         }

@@ -165,13 +165,15 @@ fn scan(plan: Arc<Plan>, filter: Option<Expression>) -> VortexResult<(Vec<Row>, 
                 )
             })
             .collect(),
-        reads,
+        reads.into_iter().map(|(path, _)| path).collect(),
     ))
 }
 
 type Values = Vec<(u64, Scalar, Scalar)>;
 
-fn values(plan: Arc<Plan>, filter: Option<Expression>) -> VortexResult<(Values, Vec<String>)> {
+type Reads = Vec<(String, u64)>;
+
+fn values(plan: Arc<Plan>, filter: Option<Expression>) -> VortexResult<(Values, Reads)> {
     let session = new_scan_session();
     let query = Query {
         rows: None,
@@ -186,7 +188,7 @@ fn values(plan: Arc<Plan>, filter: Option<Expression>) -> VortexResult<(Values, 
     let mut reads = vec![];
     let result = image::scan(plan, query, &session, Default::default(), |obj, range| {
         let path = std::str::from_utf8(&obj.name).unwrap();
-        reads.push(path.to_owned());
+        reads.push((path.to_owned(), range.start));
         bytes(
             path,
             Span {
@@ -283,11 +285,11 @@ fn wide_null_count(root: &Path) -> VortexResult<()> {
 }
 
 fn typed_partitions_and_bounds(root: &Path) -> VortexResult<()> {
-    for unit in ["ms", "us", "ns"] {
+    for unit in ["ms", "us", "ns", "plain"] {
         let plan = open(&root.join(unit), None)?;
         count(Arc::clone(&plan), 1);
         let dtype = plan.dtype().as_struct_fields().field_by_index(2).unwrap();
-        let ts = Scalar::try_new(dtype, Scalar::from(1_234_000i64).into_value())?;
+        let ts = Scalar::try_new(dtype, Scalar::from(1_234_500i64).into_value())?;
         let (rows, _) = values(plan, Some(eq(col("ts"), lit(ts))))?;
         assert_eq!(rows.len(), 1, "{unit}");
         assert_eq!(

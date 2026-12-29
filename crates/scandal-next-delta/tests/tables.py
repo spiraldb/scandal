@@ -119,14 +119,14 @@ def checkpoint(name, fields, partitions, data, add_fields, values, int96=False):
         ("add", pa.struct([("path", pa.string()), ("size", pa.int64()), *add_fields])),
     ])
     pq.write_table(pa.Table.from_pylist(actions, schema=types), log / f"{0:020}.checkpoint.parquet",
-                   use_deprecated_int96_timestamps=int96)
+                   use_deprecated_int96_timestamps=int96, write_statistics=name!="plain")
 
-for unit, factor in [("ms", 1), ("us", 1000), ("ns", 1000000)]:
-    stamp = pa.timestamp(unit, tz="UTC")
+for unit, factor in [("ms", 1), ("us", 1000), ("ns", 1000000), ("plain", 1000)]:
+    stamp = pa.int64() if unit=="plain" else pa.timestamp(unit, tz="UTC")
     bound = pa.struct([("ts", stamp)])
     checkpoint(unit, {"part":"timestamp", "raw":"binary", "ts":"timestamp"}, ["part","raw"],
-               pa.table({"ts":pa.array([1234000], type=pa.timestamp("us", tz="UTC"))}),
-               [("partitionValues_parsed", pa.struct([("part", stamp), ("raw", pa.binary())])),
+               pa.table({"ts":pa.array([1234500], type=pa.timestamp("us", tz="UTC"))}),
+               [("stats", pa.string()), ("partitionValues_parsed", pa.struct([("part", stamp), ("raw", pa.binary())])),
                 ("stats_parsed", pa.struct([("numRecords",pa.int64()), ("minValues",bound), ("maxValues",bound)]))],
                {"partitionValues_parsed":{"part":-1234*factor, "raw":b"\xff\x00"},
                 "stats_parsed":{"numRecords":1, "minValues":{"ts":1234*factor}, "maxValues":{"ts":1234*factor}}},

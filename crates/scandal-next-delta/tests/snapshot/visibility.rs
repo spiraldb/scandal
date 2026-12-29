@@ -1,4 +1,4 @@
-use super::{count, open, scan};
+use super::{count, open, scan, values};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -267,5 +267,43 @@ fn missing_mtime_cannot_use_writer_clock() -> VortexResult<()> {
         Ok(ByteBuffer::copy_from(commit))
     })?;
     assert!(resume(batch).is_err_and(|e| e.to_string().contains("modification time")));
+    Ok(())
+}
+
+#[test]
+fn packed_vectors_share_the_file_header() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let first = vector(root, "p")?;
+    let path = first["pathOrInlineDv"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("file://")
+        .unwrap();
+    let mut bytes = fs::read(path)?;
+    let mut second = first.clone();
+    second["offset"] = json!(bytes.len());
+    bytes.extend_from_within(3..);
+    fs::write(path, bytes)?;
+    let mut entries = vec![];
+    for (name, vector) in [("a", first.clone()), ("b", second)] {
+        fs::write(root.join(name), DATA)?;
+        entries.push(json!({"add":{"path":name,"size":DATA.len(),"deletionVector":vector,"stats":"{\"numRecords\":4}"}}));
+    }
+    write(root, "name", &entries)?;
+    let (rows, reads) = values(open(root, None)?, None)?;
+    let stride = Directory::STRIDE;
+    assert_eq!(
+        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [0, 2, stride, stride + 2]
+    );
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|(p, offset)| p == path && *offset == 0)
+            .count(),
+        1,
+        "{reads:?}"
+    );
     Ok(())
 }

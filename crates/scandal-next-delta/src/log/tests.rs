@@ -82,3 +82,14 @@ fn complete_intervals_skip_aborted_checkpoints_and_stop_at_target() -> VortexRes
     assert!(log.select(Some(0), None).is_err());
     Ok(())
 }
+
+#[test]
+fn timestamp_lookup_requires_original_commits_even_with_an_interval() -> VortexResult<()> {
+    let log = Log::new([
+        entry(0, "json"),
+        entry(1, "00000000000000000002.compacted.json"),
+    ]);
+    assert_eq!(log.select(None, None)?.commits.len(), 2);
+    assert!(log.check_history(0).is_err());
+    Ok(())
+}

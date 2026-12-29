@@ -35,6 +35,7 @@ impl Bind {
             .commits
             .last_key_value()
             .ok_or_else(|| vortex_err!("no Delta commits for timestamp travel"))?;
+        log.check_history(latest)?;
         History {
             bind: self,
             log,
@@ -51,21 +52,26 @@ impl Bind {
             if let Some(config) = configuration(actions) {
                 return history.search(config);
             }
-            let mut replay = history.log.originals()?;
-            // This probe is also the last commit in a nonempty suffix.
-            replay.commits.pop();
-            if replay.commits.is_empty() {
-                history.metadata(replay.checkpoint, None)
-            } else {
-                history.metadata(replay.commits, Some(replay.checkpoint))
-            }
+            history.boundary()
         })
     }
 }
 
 impl History {
+    fn boundary(self) -> VortexResult<Open> {
+        let mut replay = self.log.originals()?;
+        // This probe is also the last commit in a nonempty suffix.
+        replay.commits.pop();
+        if replay.commits.is_empty() {
+            self.metadata(replay.checkpoint, None)
+        } else {
+            self.metadata(replay.commits, Some(replay.checkpoint))
+        }
+    }
+
     fn select(self, version: u64) -> VortexResult<Open> {
-        self.bind.sizes(self.log.select(Some(version), None)?)
+        let replay = self.log.select(Some(version), None)?;
+        self.bind.sizes(self.log, Some(version), replay)
     }
 
     /// A probe also supplies the actions needed if the commit enters replay.
@@ -119,6 +125,9 @@ impl History {
                             .flatten()
                             .ok_or_else(|| vortex_err!("missing Delta file {}", file.path))?,
                     );
+                }
+                if self.log.discard_empty(&files) {
+                    return self.boundary();
                 }
                 self.metadata(files, checkpoint)
             }));

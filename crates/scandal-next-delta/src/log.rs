@@ -113,6 +113,37 @@ impl Log {
         log
     }
 
+    pub fn discard_empty(&mut self, files: &[Entry]) -> bool {
+        let mut discarded = false;
+        for file in files.iter().filter(|f| f.size == Some(0)) {
+            self.checkpoints
+                .retain(|_, parts| !parts.values().any(|e| e.path == file.path));
+            self.compacted.retain(|_, e| e.path != file.path);
+            discarded |=
+                file.name().contains(".checkpoint.") || file.name().ends_with(".compacted.json");
+        }
+        discarded
+    }
+
+    pub fn check_history(&self, latest: u64) -> VortexResult<()> {
+        let contiguous = self
+            .commits
+            .keys()
+            .rev()
+            .copied()
+            .eq((0..=latest).rev().take(self.commits.len()));
+        let newer_checkpoint = self
+            .checkpoints
+            .iter()
+            .any(|((v, key), parts)| *v > latest && parts.len() == key.parse().unwrap_or(1));
+        let newer_compaction = self.compacted.keys().any(|(_, end)| *end > latest);
+        vortex_ensure!(
+            contiguous && !newer_checkpoint && !newer_compaction,
+            "missing Delta commit timestamps in retained history"
+        );
+        Ok(())
+    }
+
     pub fn select(&self, version: Option<u64>, hint: Option<&Value>) -> VortexResult<Replay> {
         self.replay(version, hint, !self.compacted.is_empty())
     }

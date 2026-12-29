@@ -144,17 +144,20 @@ impl TableFormat for Delta {
                                 },
                             ))
                         },
-                        move |hint| bind.sizes(log.select(version, hint.as_ref().as_ref())?),
+                        move |hint| {
+                            let replay = log.select(version, hint.as_ref().as_ref())?;
+                            bind.sizes(log, version, replay)
+                        },
                     ));
                 }
-                bind.sizes(replay)
+                bind.sizes(log, version, replay)
             },
         ))
     }
 }
 
 impl Bind {
-    fn sizes(self, mut replay: Replay) -> VortexResult<Open> {
+    fn sizes(self, mut log: Log, version: Option<u64>, mut replay: Replay) -> VortexResult<Open> {
         let unknown = replay
             .checkpoint
             .iter()
@@ -179,6 +182,10 @@ impl Bind {
                         .flatten()
                         .ok_or_else(|| vortex_err!("missing Delta log file {}", entry.path))?,
                 );
+            }
+            if log.discard_empty(&replay.checkpoint) || log.discard_empty(&replay.commits) {
+                let replay = log.select(version, None)?;
+                return self.sizes(log, version, replay);
             }
             self.read(replay)
         }))

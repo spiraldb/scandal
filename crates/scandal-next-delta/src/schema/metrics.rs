@@ -196,6 +196,24 @@ impl Stats {
 }
 
 impl Column {
+    // Even microsecond and INT96 checkpoint columns can inherit a
+    // millisecond-truncated maximum from the original JSON statistics.
+    fn timestamp(&self, units: i64, unit: TimeUnit, upper: bool) -> Option<Scalar> {
+        let nanos = unit.nanos_per_unit();
+        let last = if upper {
+            nanos.max(TimeUnit::Milliseconds.nanos_per_unit()) - 1
+        } else {
+            0
+        };
+        let time = (i128::from(units) * i128::from(nanos) + i128::from(last))
+            .div_euclid(i128::from(TimeUnit::Microseconds.nanos_per_unit()));
+        Scalar::try_new(
+            self.dtype.clone(),
+            Scalar::from(i64::try_from(time).ok()?).into_value(),
+        )
+        .ok()
+    }
+
     fn typed(&self, value: &Scalar, upper: bool) -> Option<Scalar> {
         if value.is_null() {
             return self
@@ -211,15 +229,20 @@ impl Column {
                 .to_storage_scalar()
                 .as_primitive()
                 .as_::<i64>()?;
-            let nanos = i128::from(source.unit.nanos_per_unit());
-            let micros = i128::from(TimeUnit::Microseconds.nanos_per_unit());
-            let last = if upper { nanos - 1 } else { 0 };
-            let time = (i128::from(units) * nanos + last).div_euclid(micros);
-            return Scalar::try_new(
-                self.dtype.clone(),
-                Scalar::from(i64::try_from(time).ok()?).into_value(),
-            )
-            .ok();
+            return self.timestamp(units, source.unit, upper);
+        }
+        // Checkpoint writers may omit DATE or TIMESTAMP annotations.
+        if let DType::Extension(ext) = &self.dtype
+            && ext.storage_dtype().eq_ignore_nullability(value.dtype())
+        {
+            if ext.is::<Timestamp>() {
+                return self.timestamp(
+                    value.as_primitive().as_::<i64>()?,
+                    TimeUnit::Microseconds,
+                    upper,
+                );
+            }
+            return Scalar::try_new(self.dtype.clone(), value.clone().into_value()).ok();
         }
         value.cast(&self.dtype).ok()
     }
@@ -278,16 +301,9 @@ impl Column {
                         let days = Date32Type::parse(text)?;
                         Scalar::primitive(days, *n)
                     }
-                    DType::Primitive(PType::I64, n) => {
-                        let micros = string_to_datetime(&Utc, text)
-                            .ok()
-                            .map(|dt| dt.timestamp_micros())?;
-                        let value = if upper {
-                            micros.checked_add(999)?
-                        } else {
-                            micros
-                        };
-                        Scalar::primitive(value, *n)
+                    DType::Primitive(PType::I64, _) => {
+                        let micros = string_to_datetime(&Utc, text).ok()?.timestamp_micros();
+                        return self.timestamp(micros, TimeUnit::Microseconds, upper);
                     }
                     _ => return None,
                 };

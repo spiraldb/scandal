@@ -301,12 +301,18 @@ formats.validate()?;
 ```
 
 Open the table root. Omit options for the latest snapshot, or pass one of
-`version` (unsigned) and `timestamp` (Unix milliseconds). In-commit timestamps
-take precedence over the commit files’ modification times. The log listing
-supplies lengths when available. ScanDAL reads the newest complete classic,
-multipart or v2 checkpoint and the subsequent JSON commits together. A
-`_last_checkpoint` hint can distinguish equivalent checkpoints. V2 sidecars
-form a further dependency. All checkpoint and data Parquet files use the
+`version` (unsigned) and `timestamp` (Unix milliseconds). When in-commit
+timestamps are enabled, the enablement version and timestamp separate
+the two clocks. Earlier commits use file modification times adjusted to
+increase by at least one millisecond per version. With the feature disabled,
+all commits use adjusted modification times. Timestamp travel requires
+a contiguous history of original commits and the relevant file times.
+
+ScanDAL selects the newest complete checkpoint. A `_last_checkpoint` hint
+can distinguish equivalent checkpoints. Classic and multipart checkpoints
+load alongside the log tail. A UUID checkpoint supplies sidecar paths,
+so its sidecars load alongside the tail. Compacted JSON intervals can
+replace the commits they cover in replay. All checkpoint and data Parquet files use the
 registered reader. Checkpoint projection skips tombstones and transaction
 records and uses footer null counts to skip absent actions in each row group.
 
@@ -317,6 +323,8 @@ Inline Z85 vectors and file ranges supply delete masks. With `numRecords` and
 vector cardinalities, `COUNT(*)` needs neither data footers nor vector bytes.
 
 Partition constants and file statistics use physical column names.
+An omitted nullable partition key reads as null. Typed checkpoint values
+retain their physical units until conversion to the table schema.
 Directory evidence bounds live values, including with `tightBounds=false`.
 Wide null counts prove only all-null or no-null. Truncated string and timestamp
 bounds support exclusion without claiming that an extremum occurs.
@@ -324,7 +332,7 @@ The reader maps top-level fields by physical name or Parquet field ID.
 Added nullable columns read as null. Supported promotions include wider signed
 integers, float to double, and decimal precision increases at fixed scale.
 Unmapped nested values require matching child layouts. Unsupported reader
-features fail at open with the feature name.
+features and unsupported declared type changes fail at open by name.
 
 Both hosts expose `next_delta('table')`. To pin version 42, use
 `next_delta('table', 'version', 42)` in DataFusion or
@@ -392,7 +400,7 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-next-tablet`](../../crates/scandal-next-tablet) | 542 | Self-contained (binary footer, custom `Codec`, dict + `Membership`, `list`, `nullable`, `deletes`, zones; exports `Tablet`) |
 | [`scandal-next-arrow`](../../crates/scandal-next-arrow) | 687 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
 | [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,093 | `vortex-file`, `vortex-layout`, `vortex-array` |
-| [`scandal-next-delta`](../../crates/scandal-next-delta) | 1,587 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
+| [`scandal-next-delta`](../../crates/scandal-next-delta) | 2,117 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
 | [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 1,276 | Table layer; delegates metadata/manifest/evolution parsing to `scandal-iceberg` (3,518 lines), `apache-avro`, `roaring` |
 | [`scandal-next-duckdb`](../../crates/scandal-next-duckdb) | 1,310 | Delegates catalog, header, and compression decoders to `scandal-duckdb-format` (8,991 lines) |
 | [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 537 | Table layer; delegates manifests and deletion formats to `lance-table`, `scandal-lance-file`, `arrow-ipc`, `roaring` |
