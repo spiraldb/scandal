@@ -86,6 +86,11 @@ impl Stream {
         self.0.residual.clone()
     }
 
+    #[getter]
+    fn mask(&self) -> Option<&str> {
+        self.0.mask.as_deref()
+    }
+
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }

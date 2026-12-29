@@ -1,6 +1,7 @@
 """ScanDAL file and snapshot scans for Polars."""
 
 import glob as globlib
+import json
 import os
 from pathlib import Path
 
@@ -27,7 +28,13 @@ def _conjuncts(expr):
 
 def _encode(expr):
     try:
-        return expr.meta.serialize(format="json")
+        data = expr.meta.serialize(format="json")
+        if '"Decimal":' in data:
+            # Preserve the unscaled i128 through serde_json's 64-bit number model.
+            data = json.dumps(json.loads(
+                data, parse_int=lambda n: int(n) if -(1 << 63) <= int(n) < 1 << 64 else n
+            ))
+        return data
     except Exception:  # noqa: BLE001
         return None
 
@@ -76,6 +83,13 @@ def _scan(name, paths, storage=None, constants=None, **options):
                 for frame in frames
             )
         residual = [terms[i] for i in stream.residual]
+        if (mask := stream.mask) is not None:
+            # Evaluate fallible terms before applying the scan's Boolean mask.
+            for frame in frames:
+                if residual:
+                    frame = frame.filter(pl.all_horizontal(residual))
+                yield frame.filter(pl.col(mask)).drop(mask)
+            return
         if not residual:
             yield from frames
             return

@@ -200,10 +200,15 @@ Polars' `register_io_source` supplies projected names (including predicate input
 a predicate, a prefix length and a batch size hint. The package splits top-level
 row-local conjunctions and retains the original Polars expressions for residuals.
 ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
-intervals, literal membership and string tests representable by LIKE. Decimal
-thresholds use the column scale. Float comparisons use canonical NaNs and equal
+intervals, literal Series membership and string tests representable by LIKE.
+It binds struct fields, total numeric casts, same-type arithmetic, timezone
+conversions and calendar parts. Decimal thresholds preserve the unscaled
+integer through precision 38 and compare at the stored scale. Float comparisons use canonical NaNs and equal
 signed zeros. Polars applies residuals to each batch or, for windows and reductions,
-to the whole input. A simultaneous prefix applies before the predicate.
+to the whole input. A dense prefix restricts physical rows before filtering.
+For a visible prefix across sparse coordinates or a fallible residual,
+ScanDAL projects the supported tests as a private Boolean column. Polars
+evaluates residuals on all required rows before applying that mask.
 
 For a height-only query Polars keeps the first field in the source schema. A
 private Null field occupies that position and is dropped from the public frame.

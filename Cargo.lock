@@ -6696,6 +6696,7 @@ dependencies = [
 name = "scandal-polars"
 version = "0.1.0"
 dependencies = [
+ "arrow-arith 60.2.0",
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "async-trait",

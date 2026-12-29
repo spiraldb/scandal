@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
-use arrow_schema::{Field, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use scandal::fields::Path;
 use scandal::format::Formats;
 use scandal::kernel::arrow::ScanArrowExt;
 use scandal::kernel::wrapping_math::WrappingIntMath;
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{Emit, FieldOrdinal, RowSet};
 use scandal::scan::{Config, Memory, Query, Sources, Stats, Wanted};
 use scandal::values::Store;
 use scandal_store::now;
@@ -16,9 +16,12 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use vortex_array::ExecutionCtx;
+use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::scalar_fn::builtin::pack::{Pack, PackOptions};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::{VortexResult, vortex_err};
+use vortex_expr::ScalarFnExprExt;
 use vortex_session::VortexSession;
 
 mod driver;
@@ -85,7 +88,7 @@ pub struct Table {
 
 impl Table {
     /// The plugin's prefix counts source rows, including rows rejected by a filter.
-    /// When both arrive, let Polars filter the exact prefix.
+    /// Dense physical positions can restrict the scan before filtering.
     pub fn scan(
         &self,
         columns: Option<Vec<String>>,
@@ -100,7 +103,7 @@ impl Table {
                 .map(|n| self.schema.index_of(n).map_err(|e| vortex_err!("{e}")))
                 .collect::<VortexResult<_>>()?,
         };
-        let schema = self
+        let mut schema = self
             .schema
             .project(&indices)
             .map_err(|e| vortex_err!("{e}"))?;
@@ -109,19 +112,56 @@ impl Table {
             .map(|i| FieldOrdinal(i).into())
             .collect();
         let dtype = self.bound.dtype();
-        let (filter, residual) = if prefix.is_some() {
-            (None, (0..predicates.len()).collect())
-        } else {
-            predicate::bind(predicates, dtype, &self.host.session, self.host.decode_list)
+        let (mut filter, residual, fallible) =
+            predicate::bind_split(predicates, dtype, &self.host.session, self.host.decode_list);
+        let rows = match (&self.bound, prefix) {
+            (source::Bound::Files(_, plan), Some(n))
+                if filter.is_some()
+                    && (plan.is_dense() || plan.dense_prefix().is_some_and(|end| n <= end)) =>
+            {
+                Some(RowSet::from_range(0..n.min(plan.rows())))
+            }
+            _ => None,
         };
+        let mut emit = Path::project(dtype, paths)?;
+        let mut mask = None;
+        // Preserve the input of every fallible residual. A sparse directory
+        // also needs its visible prefix counted before any rows disappear.
+        if (fallible || (prefix.is_some() && rows.is_none()))
+            && let Some(test) = filter.take()
+        {
+            let Emit::Project(fields) = &emit else {
+                unreachable!()
+            };
+            let mut name = "__scandal_mask".to_owned();
+            while self.schema.index_of(&name).is_ok() {
+                name.push('_');
+            }
+            let mut children = fields.children().to_vec();
+            children.push(test);
+            let mut columns = schema.fields.to_vec();
+            columns.push(Arc::new(Field::new(&name, DataType::Boolean, true)));
+            schema = Schema::new(columns);
+            let options = PackOptions {
+                names: schema.fields.iter().map(|f| f.name().as_str()).collect(),
+                nullability: Nullability::NonNullable,
+            };
+            emit = Emit::Project(Pack.try_new_bound_expr(options, children)?);
+            mask = Some(name);
+        }
+        let wanted = prefix
+            .filter(|_| rows.is_none())
+            .map_or(Wanted::All, Wanted::First);
         let query = Query {
-            rows: None,
+            rows,
             filter,
-            emit: Path::project(dtype, paths)?,
+            emit,
             ordered: true,
-            wanted: prefix.map_or(Wanted::All, Wanted::First),
+            wanted,
         };
-        self.start(Job::Scan(query), schema, residual, batch_rows)
+        let mut batches = self.start(Job::Scan(query), schema, residual, batch_rows)?;
+        batches.mask = mask;
+        Ok(batches)
     }
 
     fn start(
@@ -205,6 +245,7 @@ impl Table {
             tasks,
             pending: BTreeMap::new(),
             sequence: 0,
+            mask: None,
             residual,
         })
     }
@@ -221,6 +262,7 @@ pub struct Batches {
     sequence: u64,
     /// Indices of the original conjuncts Polars must evaluate.
     pub residual: Vec<usize>,
+    pub mask: Option<String>,
 }
 
 impl Batches {

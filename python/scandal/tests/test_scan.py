@@ -195,7 +195,12 @@ class Scan(unittest.TestCase):
         stream = table.scan(
             ["s"], [term.meta.serialize(format="json") for term in terms], None, 10
         )
-        self.assertEqual(stream.residual, [0, 1])
+        self.assertEqual(stream.residual, [1])
+        self.assertIsNotNone(stream.mask)
+        frame = pl.concat([pl.DataFrame(batch) for batch in stream])
+        self.assertEqual(frame.height, self.native.collect().height)
+        with self.assertRaises(pl.exceptions.PolarsError):
+            frame.filter(strict)
 
     def test_cancel_and_reuse(self):
         table = scandal._native.bind(

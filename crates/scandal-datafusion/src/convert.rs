@@ -16,7 +16,7 @@ use scandal::kernel::decimal::{self, DecimalMath, Output};
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::scalar::NumericOperator;
-use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use vortex_arrow::ArrowSessionExt;
 use vortex_datafusion::convert::{
@@ -239,12 +239,21 @@ impl ExpressionConverter {
             let inner = self.basic(cast.expr(), schema)?;
             let src_dt = cast.expr().data_type(schema).ok()?;
             let dst_dt = cast.cast_type();
-            if src_dt.is_integer()
-                && (dst_dt.is_integer() || dst_dt.is_floating())
-                && (!cast.cast_options().safe || is_infallible_int_cast(&src_dt, dst_dt))
-            {
+            if src_dt.is_integer() && (dst_dt.is_integer() || dst_dt.is_floating()) {
                 let field = expr.return_field(schema).ok()?;
                 let target_dtype = self.0.arrow().from_arrow_field(&field).ok()?;
+                if cast.cast_options().safe {
+                    let source = self
+                        .0
+                        .arrow()
+                        .from_arrow_datatype(&src_dt, target_dtype.nullability())
+                        .ok()?;
+                    if matches!(dst_dt, arrow_schema::DataType::Float16)
+                        || !cast_is_infallible_for_values(&source, &target_dtype)
+                    {
+                        return None;
+                    }
+                }
                 return Some(Cast.new_expr(target_dtype, [inner]));
             }
             return None;
@@ -345,25 +354,4 @@ impl VortexExpressionConverter for ExpressionConverter {
     ) -> Result<Option<Expression>> {
         self.try_convert(expr, schema)
     }
-}
-
-fn is_infallible_int_cast(src: &arrow_schema::DataType, dst: &arrow_schema::DataType) -> bool {
-    use arrow_schema::DataType::*;
-    if src == dst {
-        return true;
-    }
-    matches!(
-        (src, dst),
-        (Int8, Int16 | Int32 | Int64 | Float32 | Float64)
-            | (Int16, Int32 | Int64 | Float32 | Float64)
-            | (Int32, Int64 | Float32 | Float64)
-            | (Int64, Float32 | Float64)
-            | (
-                UInt8,
-                UInt16 | UInt32 | UInt64 | Int16 | Int32 | Int64 | Float32 | Float64
-            )
-            | (UInt16, UInt32 | UInt64 | Int32 | Int64 | Float32 | Float64)
-            | (UInt32, UInt64 | Int64 | Float32 | Float64)
-            | (UInt64, Float32 | Float64)
-    )
 }
