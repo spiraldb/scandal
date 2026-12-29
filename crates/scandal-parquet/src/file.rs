@@ -415,8 +415,7 @@ impl File {
                     dtype,
                     &leaves.collect::<Vec<_>>(),
                 ),
-            }
-            .map(Arc::new);
+            };
         }
         vortex_ensure!(
             leaves.len() == 1,

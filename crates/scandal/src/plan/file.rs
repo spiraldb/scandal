@@ -243,7 +243,10 @@ impl ColumnPlan {
         for (_, plan) in &sources {
             plan.check(&ty, rows..=rows, "struct flags")?;
         }
-        if sources.len() == 1 {
+        if sources
+            .iter()
+            .all(|(_, flags)| Arc::ptr_eq(flags, &first.1))
+        {
             return Ok(first.1.clone());
         }
         let mut plan = Self::packed(rows, ty, super::Cell::ready(first.1.clone()));
@@ -308,6 +311,7 @@ type Witnesses = Vec<(Vec<FieldOrdinal>, Vec<Arc<ColumnPlan>>)>;
 impl TargetField {
     /// A manifest can locate a row path before opening any file. Repeated
     /// values bind as a unit because their leaves share element coordinates.
+    /// Visit each path once in depth-first schema order.
     pub fn bind_paths(
         &self,
         rows: u64,
