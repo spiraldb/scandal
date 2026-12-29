@@ -243,7 +243,7 @@ def report(a, sql, readers, done):
         ratios = []
         label = {"v1": "Vortex V1", "v2": "Vortex V2", "iceberg": "Apache Iceberg Rust",
                  "lance": "Lance " + host, "parquet": host + " Parquet"}[baseline]
-        print(f"{host} {fmt} vs {label}    median ms (baseline / ScanDAL)")
+        print(f"ScanDAL {fmt} on {host} vs {label}    median ms (baseline / ScanDAL)")
         for q in sql:
             row = dict(suite=suite, host=host, format=fmt, query=q, runs=a.reps, baseline=label)
             if a.suite == "iceberg":

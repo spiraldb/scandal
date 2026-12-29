@@ -19,6 +19,11 @@ script uses `target/release/examples` or `$CARGO_TARGET_DIR/release/examples`.
 
 ## Readers
 
+The build uses the same release settings across workspaces, with LTO off
+and 16 codegen units unless overridden. By default Cargo fetches DuckDB.
+For a local DuckDB build, set `DUCKDB_VERSION=v2.0.0`, `DUCKDB_SOURCE_DIR`
+(the source tree) and `DUCKDB_LIB_DIR` (the directory containing `libduckdb.so`).
+
 The base build produces `compare` and `duckdb_native_suites`. For all readers run
 `python3 benchmarks/build.py upstream lance iceberg`. Each argument is optional.
 
@@ -31,7 +36,11 @@ The base build produces `compare` and `duckdb_native_suites`. For all readers ru
 
 ScanDAL uses DataFusion 56 or DuckDB 2.0.0. Install the signed Lance extension
 with `INSTALL lance` in the matching DuckDB CLI or set `LANCE_EXTENSION` to the
-full filename of the extension. The upstream build copies the pinned Vortex
+full filename of the extension. DuckDB 2.0.0's Lance extension can truncate decimal averages to six places
+on TPC-H Q1. Treat a mismatch as a failed comparison and omit it from
+published results.
+
+The upstream build copies the pinned Vortex
 DuckDB sources from Cargo's checkout into `target/upstream` for header generation.
 The native DataFusion examples have their own lock files because their providers
 use different versions of DataFusion.

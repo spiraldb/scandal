@@ -28,10 +28,19 @@ def prepare():
 
 
 def build(*args):
-    subprocess.run(["cargo", "build", "--release", "--locked", "--target-dir", target, *args], check=True)
+    command = ["cargo", "build", "--release", "--locked", "--target-dir", target, *args]
+    # The adapter leaves linking to its caller with an explicit source tree.
+    if args[-1] == "duckdb_native_suites" and "DUCKDB_SOURCE_DIR" in os.environ:
+        lib = os.environ["DUCKDB_LIB_DIR"]
+        command[1] = "rustc"
+        command.extend(["--", "-L", f"native={lib}", "-l", "dylib=duckdb", "-C", f"link-arg=-Wl,-rpath,{lib}"])
+    subprocess.run(command, check=True)
 
 
 if __name__ == "__main__":
+    # Apply the same release settings across the independent Cargo workspaces.
+    os.environ.setdefault("CARGO_PROFILE_RELEASE_LTO", "off")
+    os.environ.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")
     build("-p", "scandal-next-datafusion", "--example", "compare")
     build("--manifest-path", "crates/scandal-duckdb/Cargo.toml", "--example", "duckdb_native_suites")
     for reader in sys.argv[1:]:
