@@ -21,8 +21,8 @@ typedef enum DUCKDB_VX_TABLE_FILTER_TYPE {
     DUCKDB_VX_TABLE_FILTER_TYPE_IN_FILTER = 7,       // col IN (C1, C2, C3, ...)
     DUCKDB_VX_TABLE_FILTER_TYPE_DYNAMIC_FILTER = 8,  // dynamic filters can be updated at run-time
     DUCKDB_VX_TABLE_FILTER_TYPE_EXPRESSION_FILTER = 9, // an arbitrary expression
-    DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER =
-        10 // a probabilistic filter that can test whether a value is in a set of other value
+    DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER = 10,
+    DUCKDB_VX_TABLE_FILTER_TYPE_PREFIX_RANGE_FILTER = 12
 } duckdb_vx_table_filter_type;
 
 typedef struct duckdb_vx_table_filter_set_ *duckdb_vx_table_filter_set;

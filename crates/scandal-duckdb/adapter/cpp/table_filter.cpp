@@ -23,6 +23,32 @@
 
 using namespace duckdb;
 
+// The C discriminants cross the FFI as a Rust enum. DuckDB leaves 11 unused.
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_CONSTANT_COMPARISON ==
+              static_cast<unsigned>(TableFilterType::LEGACY_CONSTANT_COMPARISON));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_IS_NULL ==
+              static_cast<unsigned>(TableFilterType::LEGACY_IS_NULL));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_IS_NOT_NULL ==
+              static_cast<unsigned>(TableFilterType::LEGACY_IS_NOT_NULL));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_CONJUNCTION_OR ==
+              static_cast<unsigned>(TableFilterType::LEGACY_CONJUNCTION_OR));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_CONJUNCTION_AND ==
+              static_cast<unsigned>(TableFilterType::LEGACY_CONJUNCTION_AND));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_STRUCT_EXTRACT ==
+              static_cast<unsigned>(TableFilterType::LEGACY_STRUCT_EXTRACT));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_OPTIONAL_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_OPTIONAL_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_IN_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_IN_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_DYNAMIC_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_DYNAMIC_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_EXPRESSION_FILTER ==
+              static_cast<unsigned>(TableFilterType::EXPRESSION_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_BLOOM_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_PREFIX_RANGE_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_PREFIX_RANGE_FILTER));
+
 extern "C" idx_t duckdb_vx_table_filter_set_get(duckdb_vx_table_filter_set ffi_filter_set,
                                                 size_t index,
                                                 duckdb_vx_table_filter *table_filter_out) {

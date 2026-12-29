@@ -176,7 +176,7 @@ fn convert_term(
         }
         TableFilterClass::ExpressionRef(expr) => try_from_bound_expression_with_col_sub(expr, col)?
             .ok_or_else(|| vortex_err!("cannot execute DuckDB filter term {expr}"))?,
-        TableFilterClass::Bloom => vortex_bail!("bloom filter table filter is not supported"),
+        TableFilterClass::LegacyJoin => vortex_bail!("expected an optional join filter"),
     })
 }
 

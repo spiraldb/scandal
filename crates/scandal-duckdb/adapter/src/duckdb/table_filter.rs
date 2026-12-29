@@ -180,9 +180,9 @@ impl TableFilterRef {
                 };
                 TableFilterClass::ExpressionRef(expr)
             }
-            cpp::DUCKDB_VX_TABLE_FILTER_TYPE::DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER => {
-                // TODO(aduffy): actually extract these parameters
-                TableFilterClass::Bloom
+            cpp::DUCKDB_VX_TABLE_FILTER_TYPE::DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER
+            | cpp::DUCKDB_VX_TABLE_FILTER_TYPE::DUCKDB_VX_TABLE_FILTER_TYPE_PREFIX_RANGE_FILTER => {
+                TableFilterClass::LegacyJoin
             }
         }
     }
@@ -209,7 +209,7 @@ pub enum TableFilterClass<'a> {
     InFilter(Values<'a>),
     Dynamic(DynamicFilter),
     ExpressionRef(&'a ExpressionRef),
-    Bloom,
+    LegacyJoin,
 }
 
 pub struct ConstantComparison<'a> {
