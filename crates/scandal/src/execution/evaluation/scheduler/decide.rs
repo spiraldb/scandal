@@ -134,7 +134,7 @@ impl File {
                             && self.inputs[col][j]
                                 .lock()
                                 .as_ref()
-                                .is_some_and(|p| p.args.is_empty() && p.finer.is_none())
+                                .is_some_and(Inputs::resident_array)
                     })
                 })
                 .collect::<smallvec::SmallVec<[_; 2]>>();

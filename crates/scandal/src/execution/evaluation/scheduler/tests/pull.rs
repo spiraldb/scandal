@@ -1,5 +1,6 @@
 //! A host asks for each read when it can start one.
 use super::*;
+use crate::condition::join::JoinFilter;
 use std::collections::BTreeSet;
 
 /// One row a page, `pages` of them in each file, two bytes apart in one object.
@@ -1396,19 +1397,8 @@ fn concurrent_parts_keep_their_handles_and_inherit_host_pins() -> VortexResult<(
 #[test]
 fn unpublished_advice_leaves_projection_reads_together() -> VortexResult<()> {
     let plan = table(vec![ints(0..4, &[4], 0), ints(4..8, &[4], 1)]);
-    let bound = Arc::new(AtomicI64::new(-1));
-    let read = bound.clone();
-    let expr = dynamic(
-        CompareOperator::Lt,
-        move || {
-            let value = read.load(Relaxed);
-            (value >= 0).then(|| value.into())
-        },
-        DType::Primitive(PType::I64, NonNullable),
-        true,
-        vortex_expr::col("a"),
-    );
-    let advice = Advice::new(expr.bind(plan.dtype())?)?;
+    let filter = JoinFilter::default();
+    let advice = filter.advice("a", plan.dtype())?;
     let query = Query {
         rows: None,
         filter: None,
@@ -1424,10 +1414,41 @@ fn unpublished_advice_leaves_projection_reads_together() -> VortexResult<()> {
     assert!(matches!(advance(&mut worker)?, Progress::Idle));
     let read = scan.next_read(1).unwrap();
     assert_eq!((read.span().offset, read.span().len), (0, 2));
-    bound.store(2, Relaxed);
+    let mut keys = filter.build(2, 1024);
+    keys.extend([0i64, 1].into_iter());
+    keys.finish();
     let data = bytes(&read);
     read.complete(2, Ok(data));
     assert_eq!(finish(&scan, &mut worker)?, [0, 1]);
     assert_eq!(scan.stats().reads, 1);
+    Ok(())
+}
+
+#[test]
+fn a_key_with_a_resident_layout_can_still_need_a_read() -> VortexResult<()> {
+    let key = ints(0..4, &[4], 0);
+    let packed = ColumnPlan::packed(4, key.dtype().clone(), Cell::ready(key));
+    let plan = table(vec![Arc::new(packed), ints(4..8, &[4], 10)]);
+    let filter = JoinFilter::default();
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )?,
+    };
+    let scan = scan::Scan::open(plan, query, config())?;
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker)?, Progress::Idle));
+    let wave = reads(&scan);
+    assert_eq!(wave.len(), 2);
+    for read in wave {
+        let data = bytes(&read);
+        read.complete(2, Ok(data));
+    }
+    assert_eq!(finish(&scan, &mut worker)?, [0, 1, 2, 3]);
     Ok(())
 }
