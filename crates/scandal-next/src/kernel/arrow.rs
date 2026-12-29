@@ -92,7 +92,13 @@ fn direct(
                     collect(
                         array,
                         alloc,
-                        |a| Some(a.as_opt::<Decimal>()?.buffer::<$t>()),
+                        |a| {
+                            let values = a.as_opt::<Decimal>()?;
+                            values
+                                .buffer_handle()
+                                .is_on_host()
+                                .then(|| values.buffer::<$t>())
+                        },
                         i128::from,
                     )?
                 };
@@ -117,7 +123,13 @@ fn direct(
                     let out = collect(
                         array,
                         alloc,
-                        |a| Some(a.as_opt::<Primitive>()?.to_buffer::<$t>()),
+                        |a| {
+                            let values = a.as_opt::<Primitive>()?;
+                            values
+                                .buffer_handle()
+                                .is_on_host()
+                                .then(|| values.to_buffer::<$t>())
+                        },
                         std::convert::identity,
                     )?;
                     Some(Ok(Arc::new(<$array>::new(
@@ -149,7 +161,10 @@ fn collect<T: Copy, U: Copy + 'static>(
     let page = |part: &ArrayRef| {
         let (values, codes) = if let Some(d) = part.as_opt::<Dict>() {
             let codes = d.codes().as_opt::<Primitive>()?;
-            if codes.ptype() != PType::U32 || !all_valid(d.codes()) {
+            if codes.ptype() != PType::U32
+                || !codes.buffer_handle().is_on_host()
+                || !all_valid(d.codes())
+            {
                 return None;
             }
             if !all_valid(d.values()) {
