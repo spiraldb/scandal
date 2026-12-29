@@ -326,6 +326,13 @@ integers, float to double, and decimal precision increases at fixed scale.
 Unmapped nested values require matching child layouts. Unsupported reader
 features fail at open with the feature name.
 
+Both hosts expose `next_delta('table')`. To pin version 42, use
+`next_delta('table', 'version', 42)` in DataFusion or
+`next_delta('table', version=42)` in DuckDB.
+See the [snapshot tests](../../crates/scandal-next-delta/tests/snapshot.rs)
+for an example of driving the lookup directly and checking row counts
+without opening data files.
+
 ### Iceberg
 
 Iceberg looks up each data file by the manifest's `file_format` name (case-insensitive), including paths with no extension. Position deletes use the registered reader named by the delete manifest. The table decodes v3 Puffin deletion vectors. Manifest metrics, partition values, and deletes address the snapshot's fields and physical positions.
@@ -385,6 +392,7 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-next-tablet`](../../crates/scandal-next-tablet) | 542 | Self-contained (binary footer, custom `Codec`, dict + `Membership`, `list`, `nullable`, `deletes`, zones; exports `Tablet`) |
 | [`scandal-next-arrow`](../../crates/scandal-next-arrow) | 687 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
 | [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,093 | `vortex-file`, `vortex-layout`, `vortex-array` |
+| [`scandal-next-delta`](../../crates/scandal-next-delta) | 1,587 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
 | [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 1,276 | Table layer; delegates metadata/manifest/evolution parsing to `scandal-iceberg` (3,518 lines), `apache-avro`, `roaring` |
 | [`scandal-next-duckdb`](../../crates/scandal-next-duckdb) | 1,310 | Delegates catalog, header, and compression decoders to `scandal-duckdb-format` (8,991 lines) |
 | [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 537 | Table layer; delegates manifests and deletion formats to `lance-table`, `scandal-lance-file`, `arrow-ipc`, `roaring` |
