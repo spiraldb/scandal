@@ -233,6 +233,7 @@ impl File {
     pub(super) fn current(
         &self,
         d: &Scheduler,
+        goal: Goal,
         i: usize,
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
@@ -242,7 +243,10 @@ impl File {
         let cols = &self.cols;
         let strip = self.strip(i);
         let mut facts = strip.state.lock();
-        if d.top.is_some() || strip.decision.decided().is_none() || facts.0.is_empty() {
+        if d.top.is_some()
+            || (goal != Goal::Advice && strip.decision.decided().is_none())
+            || facts.0.is_empty()
+        {
             return Ok(facts);
         }
         let rows = &strip.decision.rows;

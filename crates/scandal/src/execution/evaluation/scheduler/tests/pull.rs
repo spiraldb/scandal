@@ -1392,3 +1392,42 @@ fn concurrent_parts_keep_their_handles_and_inherit_host_pins() -> VortexResult<(
     assert_eq!(output, [vec![Some(1), Some(42)], vec![Some(2), Some(42)]]);
     Ok(())
 }
+
+#[test]
+fn unpublished_advice_leaves_projection_reads_together() -> VortexResult<()> {
+    let plan = table(vec![ints(0..4, &[4], 0), ints(4..8, &[4], 1)]);
+    let bound = Arc::new(AtomicI64::new(-1));
+    let read = bound.clone();
+    let expr = dynamic(
+        CompareOperator::Lt,
+        move || {
+            let value = read.load(Relaxed);
+            (value >= 0).then(|| value.into())
+        },
+        DType::Primitive(PType::I64, NonNullable),
+        true,
+        vortex_expr::col("a"),
+    );
+    let advice = Advice::new(expr.bind(plan.dtype())?)?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![advice]),
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )?,
+    };
+    let scan = scan::Scan::open(plan, query, config())?;
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker)?, Progress::Idle));
+    let read = scan.next_read(1).unwrap();
+    assert_eq!((read.span().offset, read.span().len), (0, 2));
+    bound.store(2, Relaxed);
+    let data = bytes(&read);
+    read.complete(2, Ok(data));
+    assert_eq!(finish(&scan, &mut worker)?, [0, 1]);
+    assert_eq!(scan.stats().reads, 1);
+    Ok(())
+}

@@ -80,7 +80,7 @@ impl Driver for Scheduler {
         if extent > 0
             && self.io.link.drain() > 0
             && self.reads > self.workers
-            && !self.speculative
+            && self.streaming()
             && link.latency_ns > self.cover().1 / self.workers as u64
         {
             return extent;

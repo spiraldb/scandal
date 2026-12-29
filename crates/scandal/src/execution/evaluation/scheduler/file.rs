@@ -97,7 +97,6 @@ pub(crate) struct Strip {
     left: AtomicUsize,
     projection: OnceLock<Projection>,
     reading: Mutex<Vec<Option<Arc<Frozen>>>>,
-    deferred: Mutex<Vec<(usize, Range<usize>)>>,
     ahead: Mutex<Option<bool>>,
     mark: Arc<AtomicU64>,
     gate: AtomicUsize,
@@ -675,7 +674,6 @@ impl File {
                 ahead: Default::default(),
                 projection: Default::default(),
                 reading: Default::default(),
-                deferred: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
                 missing: Default::default(),
@@ -850,33 +848,6 @@ impl File {
         Ok(())
     }
 
-    fn release_payload(
-        &self,
-        d: &Scheduler,
-        push: &SendWork<'_>,
-        fields: &mut Fields,
-        seat: &mut Seat,
-        now: &dyn Fn() -> u64,
-        i: usize,
-    ) -> VortexResult<()> {
-        let cols = &self.cols;
-        let ready = std::mem::take(&mut *self.strip(i).deferred.lock());
-        for (col, run) in ready {
-            for j in run {
-                let page = &cols[col].2[j];
-                let mut used = false;
-                for k in self.users(page) {
-                    used |= self
-                        .current(d, k, seat, now)?
-                        .0
-                        .overlaps_range(page.rows.clone());
-                }
-                self.payload(push, fields, col, j, used);
-            }
-        }
-        Ok(())
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "Keep the inputs to a single turn explicit."
@@ -925,7 +896,7 @@ impl File {
                     let selected = self
                         .users(page)
                         .map(|j| {
-                            self.current(d, j, seat, now)
+                            self.current(d, goal, j, seat, now)
                                 .map(|r| r.0.intersect(&RowSet::from_range(page.rows.clone())))
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
@@ -1147,13 +1118,11 @@ impl File {
                     )?
                 }
                 Goal::Advice => {
-                    self.release_payload(d, push, fields, seat, now, i)?;
+                    let state = self.current(d, goal, i, seat, now)?;
+                    self.settle(d, push, fields, i, state)?;
                 }
                 Goal::Emit(col) => {
                     for j in self.users(&cols[col].2[i]) {
-                        if d.advice[col] && self.strip(j).missing.fetch_sub(1, AcqRel) == 1 {
-                            self.release_payload(d, push, fields, seat, now, j)?;
-                        }
                         self.projected(d, push, j);
                     }
                 }
@@ -1179,8 +1148,10 @@ impl File {
                     }
                     // Transfer the survivors under the same lock as late advice.
                     // Neighbours now see no demand, even while output is parked.
-                    let live =
-                        std::mem::replace(&mut self.current(d, i, seat, now)?.0, RowSet::empty());
+                    let live = std::mem::replace(
+                        &mut self.current(d, goal, i, seat, now)?.0,
+                        RowSet::empty(),
+                    );
                     if live.is_empty() {
                         self.retire(d, push, i);
                         continue;

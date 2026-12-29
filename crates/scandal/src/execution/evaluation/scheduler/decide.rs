@@ -119,6 +119,31 @@ impl File {
             self.signal(d, push, i, Goal::Rank);
             return Ok(());
         }
+        // An already resident projected key can settle a late bound without
+        // a trip. Otherwise request all projection pages together.
+        if !state.0.is_empty() && !d.prefix {
+            let keys = d
+                .projected_keys
+                .iter()
+                .copied()
+                .filter(|&col| {
+                    covering(&self.cols[col], &strip.rows).all(|j| {
+                        let page = &self.cols[col].2[j];
+                        page.rows.start >= strip.rows.start
+                            && page.rows.end <= strip.rows.end
+                            && self.inputs[col][j]
+                                .lock()
+                                .as_ref()
+                                .is_some_and(|p| p.args.is_empty() && p.finer.is_none())
+                    })
+                })
+                .collect::<smallvec::SmallVec<[_; 2]>>();
+            if !keys.is_empty() {
+                let live = state.0.clone();
+                drop(state);
+                return self.require(d, push, fields, (Goal::Advice, i, None), &keys, &live);
+            }
+        }
         self.settle(d, push, fields, i, state)
     }
 
@@ -229,7 +254,6 @@ impl File {
         let mut replaced = vec![];
         let mut state = state;
         let (cols, projected, strip) = (&self.cols, self.known.len(), &self.strip(i).decision);
-        let early = self.rows > 0 && d.advice.contains(&true);
         let mut ready = vec![];
         let ends = if d.prefix && !state.0.is_empty() {
             d.program.output_ends(self, self.strip(i), &state.0)?
@@ -278,16 +302,6 @@ impl File {
         if !state.0.is_empty() && state.0.len() < strip.rows.end - strip.rows.start {
             self.compact(d, i, &state.0, None, &mut replaced)?;
         }
-        if early {
-            let n: usize = d
-                .advice
-                .iter()
-                .enumerate()
-                .filter(|(_, yes)| **yes)
-                .map(|(col, _)| covering(&cols[col], &strip.rows).count())
-                .sum();
-            self.strip(i).missing.store(n + 1, Release);
-        }
         strip
             .claim
             .get()
@@ -299,31 +313,11 @@ impl File {
             .map(|p| p.rows.end)
             .max()
             .unwrap_or(strip.rows.end);
-        // Advice holding the last of these pages may itself straddle
-        // another decision. No independent projection extends this path.
-        let required = if early {
-            let last = self
-                .strips
-                .partition_point(|(r, _)| r.start < required)
-                .saturating_sub(1);
-            let row = self.strips[last].0.end.saturating_sub(1);
-            d.advice
-                .iter()
-                .enumerate()
-                .filter(|(_, yes)| **yes)
-                .map(|(col, _)| cols[col].2[page_at(&cols[col], row)].rows.end)
-                .fold(required, u64::max)
-        } else {
-            required
-        };
         self.strip(i)
             .mark
             .store(self.position(i) + (required - strip.rows.start), Release);
         if !self.ranked && !state.0.is_empty() {
             for (col, c) in cols[..projected].iter().enumerate() {
-                if early && !d.advice[col] {
-                    continue;
-                }
                 for j in covering(c, &strip.rows) {
                     if c.2[j].rows.end > strip.rows.end
                         && state.0.overlaps_range(c.2[j].rows.clone())
@@ -344,14 +338,6 @@ impl File {
                 }
             }
         }
-        if early {
-            let (early, late) = ready.into_iter().partition(|(col, _)| d.advice[*col]);
-            *self.strip(i).deferred.lock() = late;
-            ready = early;
-            if self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {
-                self.send(push, Goal::Advice, i..i + 1)
-            }
-        }
         for (col, run) in ready {
             for j in run {
                 let page = &cols[col].2[j];
@@ -362,8 +348,8 @@ impl File {
                         .0
                         .overlaps_range(page.rows.clone())
                 });
-                if !used && !d.advice[col] {
-                    // No decode or advice to resume. Pay down the users here
+                if !used {
+                    // No decode to resume. Pay down the users here
                     // instead of queuing one empty turn per projected page.
                     for k in self.users(page) {
                         self.projected(d, push, k);
@@ -376,7 +362,12 @@ impl File {
                     let previous = self.inputs[col][j].lock().replace(input);
                     drop(previous);
                 }
-                self.payload(push, fields, col, j, used);
+                page.require(
+                    (None, j, None),
+                    &mut fields.wants,
+                    &Want::Page(col, j, true),
+                    |u| self.resume(push, u, col),
+                );
             }
         }
         d.promoted();
@@ -390,24 +381,5 @@ impl File {
             self.signal(d, push, i + 1, Goal::Rank)
         }
         Ok(())
-    }
-    pub(super) fn payload(
-        &self,
-        push: &SendWork<'_>,
-        fields: &mut Fields,
-        col: usize,
-        j: usize,
-        used: bool,
-    ) {
-        if used {
-            self.cols[col].2[j].require(
-                (None, j, None),
-                &mut fields.wants,
-                &Want::Page(col, j, true),
-                |u| self.resume(push, u, col),
-            )
-        } else {
-            self.send(push, Goal::Emit(col), j..j + 1)
-        }
     }
 }
