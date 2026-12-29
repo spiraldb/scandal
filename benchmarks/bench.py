@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> None:
 
     render_cmd = commands.add_parser(
         "render",
-        help="generate docs/benchmarks.html and suite pages from results JSON",
+        help="generate docs/benchmarks.html, suite pages, and marked summary blocks from results JSON",
     )
     render_cmd.add_argument(
         "--check",
@@ -33,6 +33,12 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         default=pages.DOCS,
         help="output directory for HTML pages (default: docs/)",
+    )
+    render_cmd.add_argument(
+        "--readme",
+        type=Path,
+        default=None,
+        help="optional README path containing benchmark markers (defaults to README.md when --out is docs/)",
     )
 
     validate_cmd = commands.add_parser(
@@ -52,7 +58,7 @@ def main(argv: list[str] | None = None) -> None:
         if opts.command == "validate":
             print(f"Valid: {len(data.records)} record(s) in {opts.data}")
             return
-        files = pages.render(opts.out, data)
+        files = pages.render(opts.out, data, readme=opts.readme)
         changed = pages.update(files, check=opts.check)
         for path in changed:
             print("Updated", path)

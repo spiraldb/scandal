@@ -1,4 +1,4 @@
-"""Generate static ScanDAL benchmark pages from one small JSON data file.
+"""Generate static ScanDAL benchmark pages and summary blocks from JSON.
 
 Data file shape (`benchmarks/results.json`):
 
@@ -11,19 +11,21 @@ Data file shape (`benchmarks/results.json`):
         "workers": 8,                  // optional positive integer or null
         "notes": ["..."]               // optional list of methodology notes
       },
-      "not_applicable": [              // optional list of skipped (suite, host, format) pairs
+      "not_applicable": [              // optional list of unmeasured (suite, host, format) pairs
         {
           "suite": "tpcds-sf10",
           "host": "DuckDB",
           "format": "Lance",
-          "reason": "No DuckDB Lance baseline reader."
+          "reason": "Not measured in this run."
         }
       ],
-      "records": [                     // one record per (suite, host, format, query)
+      "records": [                     // one record per (suite, host, format, group, query)
         {
-          "suite": "tpch-sf10",        // tpch-sf10 | clickbench | tpcds-sf10 | iceberg-local | iceberg-object-store
-          "host": "DataFusion",        // DataFusion | DuckDB
-          "format": "Parquet",         // Parquet | Vortex | Lance | Iceberg
+          "suite": "tpch-sf10",        // tpch-sf10 | tpch-object-store | clickbench | tpcds-sf10
+                                       // | iceberg-local | iceberg-object-store
+                                       // | delta-local | delta-object-store
+          "host": "DataFusion",        // DataFusion | DuckDB | Polars
+          "format": "Parquet",         // Parquet | Vortex | Lance | Iceberg | Delta
           "query": "Q6",               // query identifier
           "baseline_wall_ms": 142.3,   // positive finite median wall time (ms)
           "scandal_wall_ms": 98.1,     // positive finite median wall time (ms)
@@ -31,8 +33,8 @@ Data file shape (`benchmarks/results.json`):
           "scandal_cpu_ms": 612.0,     // positive finite median CPU time (ms)
           "runs": 5,                   // positive integer run count
           "baseline": "DataFusion Parquet", // optional override of baseline label
-          "group": "Month-partitioned",     // optional sub-group label (e.g. Iceberg table)
-          "note": "..."                     // optional short note shown under query name
+          "group": "TPC-H SF10",            // optional sub-group label (table or engine mode)
+          "note": "..."                     // optional short note shown per query or per table
         }
       ]
     }
@@ -46,7 +48,6 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections import defaultdict
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
@@ -56,6 +57,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 DEFAULT_DATA = Path(__file__).resolve().parent / "results.json"
 PARITY_BAND = 0.03
+
+BENCH_START = "<!-- BEGIN:BENCHMARKS -->"
+BENCH_END = "<!-- END:BENCHMARKS -->"
 
 RECORD_REQUIRED = frozenset(
     {
@@ -86,8 +90,27 @@ class SuiteSpec:
     storage: str
     scale: str
     description: str
-    hosts: tuple[str, ...]
-    formats: tuple[str, ...]
+    pairs: tuple[tuple[str, str], ...]
+
+    @property
+    def hosts(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(h for h, _ in self.pairs))
+
+    @property
+    def formats(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(f for _, f in self.pairs))
+
+
+@dataclass(frozen=True)
+class PageSpec:
+    filename: str
+    title: str
+    nav_label: str
+    description: str
+    intro: str
+    suite_ids: tuple[str, ...]
+    index_dataset: str
+    index_baselines: str
 
 
 SUITES: tuple[SuiteSpec, ...] = (
@@ -95,17 +118,39 @@ SUITES: tuple[SuiteSpec, ...] = (
         id="tpch-sf10",
         page="benchmark-tpch.html",
         title="TPC-H SF10",
-        short="TPC-H SF10",
+        short="TPC-H SF10 (local)",
         kind="sql",
         storage="Local storage",
         scale="SF10 · 22 queries · multiple files per table",
         description=(
-            "22 TPC-H analytical queries at scale factor 10, stored across several files per "
-            "table so multi-file planning, lazy footer opening, and pushdown apply. Every "
-            "query answer is verified against the engine's own reader."
+            "22 TPC-H analytical queries at scale factor 10 on local storage, stored across "
+            "multiple files per table so multi-file planning, lazy footer opening, and pushdown "
+            "apply. Every query answer is verified against the engine's existing reader."
         ),
-        hosts=("DataFusion", "DuckDB"),
-        formats=("Parquet", "Vortex", "Lance"),
+        pairs=(
+            ("DataFusion", "Parquet"),
+            ("DataFusion", "Vortex"),
+            ("DataFusion", "Lance"),
+            ("DuckDB", "Parquet"),
+            ("DuckDB", "Vortex"),
+            ("DuckDB", "Lance"),
+            ("Polars", "Parquet"),
+        ),
+    ),
+    SuiteSpec(
+        id="tpch-object-store",
+        page="benchmark-tpch.html",
+        title="TPC-H SF10 · simulated object store",
+        short="TPC-H SF10 (sim. object store)",
+        kind="sql",
+        storage="Simulated object store",
+        scale="SF10 · 22 queries · Polars Parquet · simulated store",
+        description=(
+            "22 TPC-H analytical queries at scale factor 10 over a simulated object store "
+            "(local latency and bandwidth simulation, not a real cloud store), comparing "
+            "ScanDAL Parquet against Polars Parquet."
+        ),
+        pairs=(("Polars", "Parquet"),),
     ),
     SuiteSpec(
         id="clickbench",
@@ -117,11 +162,17 @@ SUITES: tuple[SuiteSpec, ...] = (
         scale="100M rows · 43 queries · multiple files",
         description=(
             "All 43 ClickBench queries over the full 100 million row web-analytics dataset "
-            "stored across multiple files. Every query answer is verified against the engine's "
-            "own reader."
+            "stored across multiple files. Polars is not measured on ClickBench. Every query "
+            "answer is verified against the engine's existing reader."
         ),
-        hosts=("DataFusion", "DuckDB"),
-        formats=("Parquet", "Vortex", "Lance"),
+        pairs=(
+            ("DataFusion", "Parquet"),
+            ("DataFusion", "Vortex"),
+            ("DataFusion", "Lance"),
+            ("DuckDB", "Parquet"),
+            ("DuckDB", "Vortex"),
+            ("DuckDB", "Lance"),
+        ),
     ),
     SuiteSpec(
         id="tpcds-sf10",
@@ -133,59 +184,175 @@ SUITES: tuple[SuiteSpec, ...] = (
         scale="SF10 · 99 queries · multiple files per table",
         description=(
             "99 TPC-DS decision-support queries at scale factor 10 across 24 tables stored in "
-            "multiple files per table. Every query answer is verified against the engine's own "
-            "reader. Known slow case: DuckDB picks a worse join order for Q17, Q25, Q29 and Q72 "
-            "on Parquet when given more accurate estimates."
+            "multiple files per table. Polars is not measured on TPC-DS. Every query answer is "
+            "verified against the engine's existing reader. Known slow case: DuckDB picks worse "
+            "join orders for Q72, Q17, Q25 and Q29 on Parquet with ScanDAL's estimates."
         ),
-        hosts=("DataFusion", "DuckDB"),
-        formats=("Parquet", "Vortex", "Lance"),
+        pairs=(
+            ("DataFusion", "Parquet"),
+            ("DataFusion", "Vortex"),
+            ("DataFusion", "Lance"),
+            ("DuckDB", "Parquet"),
+            ("DuckDB", "Vortex"),
+            ("DuckDB", "Lance"),
+        ),
     ),
     SuiteSpec(
         id="iceberg-local",
         page="benchmark-iceberg.html",
         title="Iceberg · local storage",
         short="Iceberg (local)",
-        kind="iceberg",
+        kind="table",
         storage="Local storage",
-        scale="DataFusion · unpartitioned & month-partitioned tables",
+        scale="DataFusion · TPC-H SF10, month-partitioned TPC-H, ClickBench 100M",
         description=(
-            "ScanDAL Iceberg against Apache Iceberg Rust on DataFusion over local storage, "
-            "covering manifest pruning, partition pruning on a month-partitioned table, "
-            "position deletes, and aggregate pushdown."
+            "ScanDAL Iceberg against Apache Iceberg Rust on DataFusion over local storage "
+            "across unpartitioned TPC-H SF10, month-partitioned TPC-H SF10, and 100 million-row "
+            "ClickBench. Each table keeps its own average, counts, and chart scale."
         ),
-        hosts=("DataFusion",),
-        formats=("Iceberg",),
+        pairs=(("DataFusion", "Iceberg"),),
     ),
     SuiteSpec(
         id="iceberg-object-store",
         page="benchmark-iceberg.html",
         title="Iceberg · simulated object store",
         short="Iceberg (simulated object store)",
-        kind="iceberg",
+        kind="table",
         storage="Simulated object store",
-        scale="DataFusion · unpartitioned & month-partitioned tables",
+        scale="DataFusion · TPC-H SF10, month-partitioned TPC-H, ClickBench 100M",
         description=(
             "ScanDAL Iceberg against Apache Iceberg Rust on DataFusion over a simulated object "
-            "store (latency and bandwidth controlled locally), including a month-partitioned "
-            "table where manifest and partition pruning reduce sequential waits and bytes read."
+            "store (local latency and bandwidth simulation, not a real cloud store). Each table "
+            "keeps its own average, counts, and chart scale."
         ),
-        hosts=("DataFusion",),
-        formats=("Iceberg",),
+        pairs=(("DataFusion", "Iceberg"),),
+    ),
+    SuiteSpec(
+        id="delta-local",
+        page="benchmark-delta.html",
+        title="Delta · local storage",
+        short="Delta (local)",
+        kind="table",
+        storage="Local storage",
+        scale="DataFusion · Delta Lake tables",
+        description=(
+            "ScanDAL Delta against delta-rs on DataFusion over local storage. Each table keeps "
+            "its own average, counts, and chart scale."
+        ),
+        pairs=(("DataFusion", "Delta"),),
+    ),
+    SuiteSpec(
+        id="delta-object-store",
+        page="benchmark-delta.html",
+        title="Delta · simulated object store",
+        short="Delta (simulated object store)",
+        kind="table",
+        storage="Simulated object store",
+        scale="DataFusion · Delta Lake tables",
+        description=(
+            "ScanDAL Delta against delta-rs on DataFusion over a simulated object store (local "
+            "latency and bandwidth simulation, not a real cloud store). Each table keeps its own "
+            "average, counts, and chart scale."
+        ),
+        pairs=(("DataFusion", "Delta"),),
     ),
 )
 
 SUITE_BY_ID = {s.id: s for s in SUITES}
 SQL_SUITES = tuple(s for s in SUITES if s.kind == "sql")
-ICEBERG_SUITES = tuple(s for s in SUITES if s.kind == "iceberg")
+TABLE_SUITES = tuple(s for s in SUITES if s.kind == "table")
+
+PAGES: tuple[PageSpec, ...] = (
+    PageSpec(
+        filename="benchmark-tpch.html",
+        title="TPC-H SF10",
+        nav_label="TPC-H SF10",
+        description=(
+            "Per-query wall and CPU times for ScanDAL vs native readers on TPC-H SF10 in "
+            "DataFusion, DuckDB, and Polars."
+        ),
+        intro=(
+            "22 TPC-H analytical queries at scale factor 10 across multiple files per table, "
+            "comparing ScanDAL against DataFusion, DuckDB, and Polars on local storage and "
+            "Polars on a simulated object store (not a real cloud store). Every query answer "
+            "is verified equal."
+        ),
+        suite_ids=("tpch-sf10", "tpch-object-store"),
+        index_dataset="22 queries · multiple files per table · local & simulated object store",
+        index_baselines="DataFusion, DuckDB & Polars · Parquet, Vortex, Lance",
+    ),
+    PageSpec(
+        filename="benchmark-clickbench.html",
+        title="ClickBench",
+        nav_label="ClickBench",
+        description=(
+            "Per-query wall and CPU times for ScanDAL vs native readers on 100M-row ClickBench "
+            "in DataFusion and DuckDB."
+        ),
+        intro=SUITE_BY_ID["clickbench"].description,
+        suite_ids=("clickbench",),
+        index_dataset="43 queries · all 100M rows · multiple files · local",
+        index_baselines="DataFusion & DuckDB · Parquet, Vortex, Lance",
+    ),
+    PageSpec(
+        filename="benchmark-tpcds.html",
+        title="TPC-DS SF10",
+        nav_label="TPC-DS SF10",
+        description=(
+            "Per-query wall and CPU times for ScanDAL vs native readers on TPC-DS SF10 in "
+            "DataFusion and DuckDB."
+        ),
+        intro=SUITE_BY_ID["tpcds-sf10"].description,
+        suite_ids=("tpcds-sf10",),
+        index_dataset="99 queries · multiple files per table · local",
+        index_baselines="DataFusion & DuckDB · Parquet, Vortex, Lance",
+    ),
+    PageSpec(
+        filename="benchmark-iceberg.html",
+        title="Iceberg",
+        nav_label="Iceberg",
+        description=(
+            "Per-query wall and CPU times for ScanDAL Iceberg vs Apache Iceberg Rust on "
+            "DataFusion, locally and on a simulated object store."
+        ),
+        intro=(
+            "Comparisons of ScanDAL Iceberg against Apache Iceberg Rust on DataFusion over "
+            "local storage and a simulated object store (not a real cloud store). Each table "
+            "is summarized and plotted separately. Every query answer is verified equal."
+        ),
+        suite_ids=("iceberg-local", "iceberg-object-store"),
+        index_dataset="TPC-H SF10, month-partitioned TPC-H, ClickBench 100M · local & simulated object store",
+        index_baselines="Apache Iceberg Rust on DataFusion",
+    ),
+    PageSpec(
+        filename="benchmark-delta.html",
+        title="Delta",
+        nav_label="Delta",
+        description=(
+            "Per-query wall and CPU times for ScanDAL Delta vs delta-rs on DataFusion, "
+            "locally and on a simulated object store."
+        ),
+        intro=(
+            "Comparisons of ScanDAL Delta against delta-rs on DataFusion over local storage "
+            "and a simulated object store (not a real cloud store). Each table is summarized "
+            "and plotted separately. Every query answer is verified equal."
+        ),
+        suite_ids=("delta-local", "delta-object-store"),
+        index_dataset="Delta Lake tables · local & simulated object store",
+        index_baselines="delta-rs on DataFusion",
+    ),
+)
 
 DEFAULT_BASELINES: dict[tuple[str, str], str] = {
     ("DataFusion", "Parquet"): "DataFusion Parquet",
     ("DataFusion", "Vortex"): "Vortex DataFusion",
     ("DataFusion", "Lance"): "Lance DataFusion",
     ("DataFusion", "Iceberg"): "Apache Iceberg Rust",
+    ("DataFusion", "Delta"): "delta-rs",
     ("DuckDB", "Parquet"): "DuckDB read_parquet",
     ("DuckDB", "Vortex"): "Vortex DuckDB",
     ("DuckDB", "Lance"): "Lance DuckDB",
+    ("Polars", "Parquet"): "Polars Parquet",
 }
 
 
@@ -227,6 +394,9 @@ class BenchmarkData:
     run: RunMeta
     not_applicable: dict[tuple[str, str, str], str]
     records: tuple[Record, ...]
+
+
+GroupedRecords = dict[tuple[str, str, str], dict[str, list[Record]]]
 
 
 def _require(condition: bool, message: str) -> None:
@@ -303,8 +473,9 @@ def validate(raw: object) -> BenchmarkData:
         spec = SUITE_BY_ID[suite_id]
         host = entry["host"]
         fmt = entry["format"]
-        _require(host in spec.hosts, f"invalid host {host!r} for suite {suite_id!r}")
-        _require(fmt in spec.formats, f"invalid format {fmt!r} for suite {suite_id!r}")
+        _require(isinstance(host, str) and host in spec.hosts, f"invalid host {host!r} for suite {suite_id!r}")
+        _require(isinstance(fmt, str) and fmt in spec.formats, f"invalid format {fmt!r} for suite {suite_id!r}")
+        _require((host, fmt) in spec.pairs, f"pair {(host, fmt)!r} not valid for suite {suite_id!r}")
         reason = entry["reason"]
         _require(isinstance(reason, str) and bool(reason.strip()), f"not_applicable[{i}].reason must be non-empty")
         key = (suite_id, host, fmt)
@@ -313,7 +484,8 @@ def validate(raw: object) -> BenchmarkData:
 
     records_raw = raw.get("records")
     _require(isinstance(records_raw, list), "records must be a list")
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, str, str, str, str]] = set()
+    group_slugs: dict[tuple[str, str, str], dict[str, str]] = {}
     records: list[Record] = []
     for i, item in enumerate(records_raw):
         _require(isinstance(item, dict), f"records[{i}] must be an object")
@@ -330,6 +502,7 @@ def validate(raw: object) -> BenchmarkData:
         fmt = item["format"]
         _require(isinstance(host, str) and host in spec.hosts, f"records[{i}].host {host!r} not valid for {suite_id}")
         _require(isinstance(fmt, str) and fmt in spec.formats, f"records[{i}].format {fmt!r} not valid for {suite_id}")
+        _require((host, fmt) in spec.pairs, f"records[{i}] pair {(host, fmt)!r} not valid for {suite_id}")
         _require(
             (suite_id, host, fmt) not in not_applicable,
             f"records[{i}] conflicts with not_applicable entry for {(suite_id, host, fmt)}",
@@ -338,14 +511,20 @@ def validate(raw: object) -> BenchmarkData:
         _require(isinstance(query, str) and bool(query.strip()), f"records[{i}].query must be a non-empty string")
         query = query.strip()
 
-        key = (suite_id, host, fmt, query)
-        _require(key not in seen, f"duplicate record for {key}")
-        seen.add(key)
-
         baseline_override = _optional_str(item.get("baseline"), f"records[{i}].baseline")
         baseline = baseline_override or DEFAULT_BASELINES.get((host, fmt), f"{host} {fmt}")
         group = _optional_str(item.get("group"), f"records[{i}].group") or ""
         note = _optional_str(item.get("note"), f"records[{i}].note") or ""
+
+        key = (suite_id, host, fmt, group, query)
+        _require(key not in seen, f"duplicate record for {key}")
+        seen.add(key)
+
+        slug = slugify(group)
+        slug_map = group_slugs.setdefault((suite_id, host, fmt), {})
+        prev = slug_map.get(slug)
+        _require(prev is None or prev == group, f"group {group!r} anchor slug collides with {prev!r}")
+        slug_map[slug] = group
 
         records.append(
             Record(
@@ -393,8 +572,11 @@ def slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
-def pair_anchor(suite_id: str, host: str, fmt: str) -> str:
-    return f"{slugify(suite_id)}-{slugify(host)}-{slugify(fmt)}"
+def pair_anchor(suite_id: str, host: str, fmt: str, group: str = "") -> str:
+    parts = [slugify(suite_id), slugify(host), slugify(fmt)]
+    if group:
+        parts.append(slugify(group))
+    return "-".join(p for p in parts if p)
 
 
 def log_bound(speedups: list[float]) -> int:
@@ -410,7 +592,7 @@ def diverging_bar(speedup: float, bound: int, *, metric: str = "wall") -> str:
     clamped = max(-float(bound), min(float(bound), ratio_log))
     offset = 50.0 * clamped / bound
     left = 50.0 + min(0.0, offset)
-    width = max(1.5, abs(offset)) if kind != "parity" else max(1.5, abs(offset))
+    width = max(1.5, abs(offset))
     if kind == "win":
         verdict = f"{speedup:.2f}× faster ({metric})"
     elif kind == "loss":
@@ -464,13 +646,17 @@ def summarize(records: list[Record]) -> dict[str, object]:
     }
 
 
+def _na_label(reason: str) -> str:
+    return reason if reason.lower().startswith("not measured") else f"Not measured — {reason}"
+
+
 def _run_banner(data: BenchmarkData) -> str:
     bits: list[str] = []
     if not data.records:
         bits.append('<span class="status-pill is-pending">Measurements pending</span>')
-        bits.append("SF10+ multi-file suites and Iceberg comparisons are running.")
+        bits.append("SF10 analytical suites and table-format comparisons.")
     else:
-        total_pairs = sum(len(s.hosts) * len(s.formats) for s in SUITES) - len(data.not_applicable)
+        total_pairs = sum(len(s.pairs) for s in SUITES) - len(data.not_applicable)
         measured_pairs = len({(r.suite, r.host, r.format) for r in data.records})
         state_cls = "is-live" if measured_pairs >= total_pairs else "is-partial"
         state_txt = (
@@ -533,38 +719,67 @@ def _page_shell(title: str, description: str, content: str, *, index: bool = Fal
 """
 
 
-def _group_records(records: tuple[Record, ...]) -> dict[tuple[str, str, str], list[Record]]:
-    grouped: dict[tuple[str, str, str], list[Record]] = defaultdict(list)
+def _group_records(records: tuple[Record, ...]) -> GroupedRecords:
+    grouped: GroupedRecords = {}
     for rec in records:
-        grouped[(rec.suite, rec.host, rec.format)].append(rec)
+        buckets = grouped.setdefault((rec.suite, rec.host, rec.format), {})
+        buckets.setdefault(rec.group, []).append(rec)
     return grouped
 
 
-def _render_overview_matrix(
-    data: BenchmarkData,
-    grouped: dict[tuple[str, str, str], list[Record]],
-) -> str:
+def _suite_href(suite: SuiteSpec) -> str:
+    same_page = [s for s in SUITES if s.page == suite.page]
+    return f"{suite.page}#{slugify(suite.id)}" if len(same_page) > 1 else suite.page
+
+
+def _sql_pair_order() -> tuple[tuple[str, str], ...]:
+    return tuple(dict.fromkeys(pair for s in SQL_SUITES for pair in s.pairs))
+
+
+def _groups_for_pair(
+    suites: tuple[SuiteSpec, ...],
+    host: str,
+    fmt: str,
+    grouped: GroupedRecords,
+) -> list[str]:
+    found: list[str] = []
+    for suite in suites:
+        buckets = grouped.get((suite.id, host, fmt))
+        if buckets:
+            for g in buckets:
+                if g not in found:
+                    found.append(g)
+    return found or [""]
+
+
+def _render_overview_matrix(data: BenchmarkData, grouped: GroupedRecords) -> str:
     rows_html: list[str] = []
-    for host in ("DataFusion", "DuckDB"):
-        for fmt in ("Parquet", "Vortex", "Lance"):
+    for host, fmt in _sql_pair_order():
+        groups = _groups_for_pair(SQL_SUITES, host, fmt, grouped)
+        for group in groups:
             cells: list[str] = []
             for suite in SQL_SUITES:
                 key = (suite.id, host, fmt)
-                recs = grouped.get(key)
-                anchor = f"{suite.page}#{pair_anchor(suite.id, host, fmt)}"
-                if key in data.not_applicable:
+                if (host, fmt) not in suite.pairs:
+                    cells.append('<td class="is-na">not measured</td>')
+                elif key in data.not_applicable:
                     reason = escape(data.not_applicable[key])
-                    cells.append(f'<td class="is-na" title="{reason}">n/a</td>')
-                elif not recs:
+                    cells.append(f'<td class="is-na" title="{reason}">not measured</td>')
+                elif key not in grouped:
+                    anchor = f"{suite.page}#{pair_anchor(suite.id, host, fmt)}"
                     cells.append(f'<td class="is-pending"><a href="{anchor}">pending</a></td>')
+                elif group not in grouped[key]:
+                    cells.append('<td class="is-na">not measured</td>')
                 else:
+                    recs = grouped[key][group]
+                    anchor = f"{suite.page}#{pair_anchor(suite.id, host, fmt, group)}"
                     s = summarize(recs)
                     w_gm = float(s["wall_gm"])
                     c_gm = float(s["cpu_gm"])
                     w_cls = classify(w_gm)
                     losses = int(s["losses"])
                     count = int(s["count"])
-                    loss_note = f"{losses}/{count} slower" if losses else f"0/{count} slower"
+                    loss_note = f"{losses}/{count} slower"
                     cells.append(
                         f'<td class="matrix-cell is-{w_cls}" '
                         f'data-wall-gm="{w_gm:.4f}" data-cpu-gm="{c_gm:.4f}" '
@@ -575,12 +790,17 @@ def _render_overview_matrix(
                         f'<small class="metric-secondary">CPU {fmt_speedup(c_gm)} · {escape(loss_note)}</small>'
                         f"</a></td>"
                     )
+            group_sub = f"<small>{escape(group)}</small>" if group else ""
             rows_html.append(
                 f'<tr data-host="{escape(host)}" data-format="{escape(fmt)}">'
-                f'<th scope="row">{escape(host)} · {escape(fmt)}</th>'
+                f'<th scope="row">{escape(host)} · {escape(fmt)}{group_sub}</th>'
                 + "".join(cells)
                 + "</tr>"
             )
+    col_headers = "".join(
+        f'<th scope="col"><a href="{_suite_href(s)}">{escape(s.short)}</a><small>{escape(s.scale)}</small></th>'
+        for s in SQL_SUITES
+    )
     return (
         '<div class="study-scroll" tabindex="0" role="region" aria-label="SQL benchmark matrix">'
         '<table class="overview-matrix">'
@@ -588,11 +808,8 @@ def _render_overview_matrix(
         "Each cell links to its per-query breakdown.</caption>"
         "<thead><tr>"
         '<th scope="col">Engine &amp; format</th>'
-        + "".join(
-            f'<th scope="col"><a href="{s.page}">{escape(s.title)}</a><small>{escape(s.scale)}</small></th>'
-            for s in SQL_SUITES
-        )
-        + "</tr></thead><tbody>"
+        f"{col_headers}"
+        "</tr></thead><tbody>"
         + "\n".join(rows_html)
         + "</tbody></table></div>"
     )
@@ -601,7 +818,7 @@ def _render_overview_matrix(
 def _render_pair_summary_table(
     suites: tuple[SuiteSpec, ...],
     data: BenchmarkData,
-    grouped: dict[tuple[str, str, str], list[Record]],
+    grouped: GroupedRecords,
     *,
     caption: str,
     show_suite_col: bool = True,
@@ -609,10 +826,10 @@ def _render_pair_summary_table(
 ) -> str:
     active_speedups: list[float] = []
     for suite in suites:
-        for host in suite.hosts:
-            for fmt in suite.formats:
-                recs = grouped.get((suite.id, host, fmt))
-                if recs:
+        for host, fmt in suite.pairs:
+            buckets = grouped.get((suite.id, host, fmt))
+            if buckets:
+                for recs in buckets.values():
                     s = summarize(recs)
                     active_speedups.extend([float(s["wall_gm"]), float(s["cpu_gm"])])
     bound = log_bound(active_speedups)
@@ -620,41 +837,42 @@ def _render_pair_summary_table(
 
     rows: list[str] = []
     for suite in suites:
-        for host in suite.hosts:
-            for fmt in suite.formats:
-                key = (suite.id, host, fmt)
+        suite_href = _suite_href(suite)
+        suite_td = f'<td><a href="{suite_href}">{escape(suite.short)}</a></td>' if show_suite_col else ""
+        for host, fmt in suite.pairs:
+            key = (suite.id, host, fmt)
+            base_name = DEFAULT_BASELINES.get((host, fmt), f"{host} {fmt}")
+            if key in data.not_applicable:
+                if measured_only:
+                    continue
+                label = escape(_na_label(data.not_applicable[key]))
+                rows.append(
+                    f'<tr class="is-na-row" data-host="{escape(host)}" data-format="{escape(fmt)}">'
+                    f'<th scope="row">{escape(host)} · {escape(fmt)}</th>'
+                    f"{suite_td}"
+                    f'<td colspan="6" class="na-cell">{label}</td>'
+                    f"</tr>"
+                )
+            elif key not in grouped:
+                if measured_only:
+                    continue
                 anchor = f"{suite.page}#{pair_anchor(suite.id, host, fmt)}"
-                base_name = DEFAULT_BASELINES.get((host, fmt), f"{host} {fmt}")
-                suite_td = f'<td><a href="{suite.page}">{escape(suite.short)}</a></td>' if show_suite_col else ""
-                if key in data.not_applicable:
-                    if measured_only:
-                        continue
-                    reason = escape(data.not_applicable[key])
-                    rows.append(
-                        f'<tr class="is-na-row" data-host="{escape(host)}" data-format="{escape(fmt)}">'
-                        f'<th scope="row">{escape(host)} · {escape(fmt)}</th>'
-                        f"{suite_td}"
-                        f'<td colspan="6" class="na-cell">Not applicable — {reason}</td>'
-                        f"</tr>"
-                    )
-                elif key not in grouped:
-                    if measured_only:
-                        continue
-                    rows.append(
-                        f'<tr class="is-pending-row" data-host="{escape(host)}" data-format="{escape(fmt)}">'
-                        f'<th scope="row"><a href="{anchor}">{escape(host)} · {escape(fmt)}</a>'
-                        f'<small>vs {escape(base_name)}</small></th>'
-                        f"{suite_td}"
-                        f'<td class="num is-pending">pending</td>'
-                        f'<td class="num is-pending">pending</td>'
-                        f'<td class="is-pending">—</td>'
-                        f'<td class="num is-pending">—</td>'
-                        f'<td class="num is-pending">—</td>'
-                        f'<td class="axis"><span class="bench-bar is-pending" aria-hidden="true"></span></td>'
-                        f"</tr>"
-                    )
-                else:
-                    recs = grouped[key]
+                rows.append(
+                    f'<tr class="is-pending-row" data-host="{escape(host)}" data-format="{escape(fmt)}">'
+                    f'<th scope="row"><a href="{anchor}">{escape(host)} · {escape(fmt)}</a>'
+                    f'<small>vs {escape(base_name)}</small></th>'
+                    f"{suite_td}"
+                    f'<td class="num is-pending">pending</td>'
+                    f'<td class="num is-pending">pending</td>'
+                    f'<td class="is-pending">—</td>'
+                    f'<td class="num is-pending">—</td>'
+                    f'<td class="num is-pending">—</td>'
+                    f'<td class="axis"><span class="bench-bar is-pending" aria-hidden="true"></span></td>'
+                    f"</tr>"
+                )
+            else:
+                for group, recs in grouped[key].items():
+                    anchor = f"{suite.page}#{pair_anchor(suite.id, host, fmt, group)}"
                     s = summarize(recs)
                     w_gm = float(s["wall_gm"])
                     c_gm = float(s["cpu_gm"])
@@ -673,6 +891,7 @@ def _render_pair_summary_table(
                         f"</span>"
                     )
                     worst_cls = classify(worst_w.wall_speedup)
+                    title_label = f"{host} · {fmt} · {group}" if group else f"{host} · {fmt}"
                     rows.append(
                         f'<tr data-host="{escape(host)}" data-format="{escape(fmt)}" '
                         f'data-wall-speedup="{w_gm:.6f}" data-cpu-speedup="{c_gm:.6f}" '
@@ -681,7 +900,7 @@ def _render_pair_summary_table(
                         f'data-best-wall="{escape(best_w.query)} · {fmt_speedup(best_w.wall_speedup)}" '
                         f'data-worst-cpu="{escape(worst_c.query)} · {fmt_speedup(worst_c.cpu_speedup)}" '
                         f'data-best-cpu="{escape(best_c.query)} · {fmt_speedup(best_c.cpu_speedup)}">'
-                        f'<th scope="row"><a href="{anchor}">{escape(host)} · {escape(fmt)}</a>'
+                        f'<th scope="row"><a href="{anchor}">{escape(title_label)}</a>'
                         f'<small>vs {escape(str(s["baseline"]))} · {s["count"]}q · {s["runs_label"]} runs</small></th>'
                         f"{suite_td}"
                         f'<td class="num is-{w_cls}">{fmt_speedup(w_gm)}</td>'
@@ -715,17 +934,19 @@ def _render_pair_summary_table(
     )
 
 
-def _render_query_table(suite: SuiteSpec, host: str, fmt: str, records: list[Record]) -> str:
-    anchor = pair_anchor(suite.id, host, fmt)
+def _render_query_table(suite: SuiteSpec, host: str, fmt: str, group: str, records: list[Record]) -> str:
+    anchor = pair_anchor(suite.id, host, fmt, group)
     s = summarize(records)
     bound = log_bound([r.wall_speedup for r in records] + [r.cpu_speedup for r in records])
     limit = 2**bound
-    has_group = any(r.group for r in records)
 
     w_gm = float(s["wall_gm"])
     c_gm = float(s["cpu_gm"])
     worst_w: Record = s["worst_wall"]  # type: ignore[assignment]
     best_w: Record = s["best_wall"]  # type: ignore[assignment]
+
+    unique_notes = {r.note for r in records}
+    shared_note = next(iter(unique_notes)) if len(records) > 1 and len(unique_notes) == 1 else ""
 
     stats_strip = (
         '<div class="pair-stats">'
@@ -741,7 +962,7 @@ def _render_query_table(suite: SuiteSpec, host: str, fmt: str, records: list[Rec
         f'<div><span>Range (wall)</span><strong>'
         f'<span class="is-{classify(worst_w.wall_speedup)}">{escape(worst_w.query)} {fmt_speedup(worst_w.wall_speedup)}</span>'
         f' to <span class="is-{classify(best_w.wall_speedup)}">{escape(best_w.query)} {fmt_speedup(best_w.wall_speedup)}</span>'
-        f"</strong><small>Worst loss to best win</small></div>"
+        f"</strong><small>Slowest to fastest</small></div>"
         "</div>"
     )
 
@@ -767,13 +988,7 @@ def _render_query_table(suite: SuiteSpec, host: str, fmt: str, records: list[Rec
     for idx, rec in enumerate(records):
         w_cls = classify(rec.wall_speedup)
         c_cls = classify(rec.cpu_speedup)
-        q_meta = []
-        if rec.group and not has_group:
-            q_meta.append(escape(rec.group))
-        if rec.note:
-            q_meta.append(escape(rec.note))
-        sub = f'<small>{" · ".join(q_meta)}</small>' if q_meta else ""
-        group_td = f'<td class="group-col">{escape(rec.group or "—")}</td>' if has_group else ""
+        sub = f"<small>{escape(rec.note)}</small>" if rec.note and not shared_note else ""
         rows.append(
             f'<tr class="q-row is-{w_cls}" '
             f'data-index="{idx}" '
@@ -785,7 +1000,6 @@ def _render_query_table(suite: SuiteSpec, host: str, fmt: str, records: list[Rec
             f'data-base-cpu="{rec.baseline_cpu_ms:.6f}" '
             f'data-bound="{bound}">'
             f'<th scope="row">{escape(rec.query)}{sub}</th>'
-            f"{group_td}"
             f'<td class="num">{fmt_ms(rec.baseline_wall_ms)}</td>'
             f'<td class="num">{fmt_ms(rec.scandal_wall_ms)}</td>'
             f'<td class="num is-{w_cls} metric-wall">{fmt_speedup(rec.wall_speedup)}</td>'
@@ -797,20 +1011,22 @@ def _render_query_table(suite: SuiteSpec, host: str, fmt: str, records: list[Rec
             f"</tr>"
         )
 
-    group_th = '<th scope="col">Table</th>' if has_group else ""
+    heading = f"{host} · {fmt} · {group}" if group else f"{host} · {fmt}"
+    note_html = f'<p class="conditions">{escape(shared_note)}</p>' if shared_note else ""
+    aria = f"{suite.title} {heading} per-query results"
     return (
         f'<section class="pair-section" id="{anchor}" data-host="{escape(host)}" data-format="{escape(fmt)}">'
-        f'<header class="pair-head"><h3>{escape(host)} · {escape(fmt)}</h3>'
+        f'<header class="pair-head"><h3>{escape(heading)}</h3>'
         f'<span class="pair-baseline">Baseline: {escape(str(s["baseline"]))}</span></header>'
+        f"{note_html}"
         f"{stats_strip}"
         f"{toolbar}"
-        f'<div class="study-scroll" tabindex="0" role="region" aria-label="{escape(suite.title)} {escape(host)} {escape(fmt)} per-query results">'
+        f'<div class="study-scroll" tabindex="0" role="region" aria-label="{escape(aria)}">'
         f'<table class="query-table" data-bound="{bound}">'
         f"<caption>Median wall and CPU times in milliseconds · Speedup = baseline ÷ ScanDAL (&gt; 1× faster, &lt; 1× slower) · "
         f"Log scale 1/{limit}× to {limit}×</caption>"
         f"<thead><tr>"
         f'<th scope="col">Query</th>'
-        f"{group_th}"
         f'<th scope="col" class="num">Base wall<small>ms</small></th>'
         f'<th scope="col" class="num">ScanDAL wall<small>ms</small></th>'
         f'<th scope="col" class="num">Wall<small>speedup</small></th>'
@@ -829,13 +1045,13 @@ def _render_pending_pair(suite: SuiteSpec, host: str, fmt: str, reason: str | No
     anchor = pair_anchor(suite.id, host, fmt)
     base_name = DEFAULT_BASELINES.get((host, fmt), f"{host} {fmt}")
     if reason is not None:
-        body = f'<p class="pending-note">Not applicable: {escape(reason)}</p>'
+        body = f'<p class="pending-note">{escape(_na_label(reason))}</p>'
     else:
         body = (
             '<p class="pending-note">'
             f"Pending measurement against <strong>{escape(base_name)}</strong>. "
             "Once recorded, every query appears here with baseline and ScanDAL wall time, "
-            "CPU time, speedup ratio, diverging bar, and run count — showing losses as plainly as wins."
+            "CPU time, speedup ratio, diverging bar, and run count."
             "</p>"
         )
     return (
@@ -843,7 +1059,7 @@ def _render_pending_pair(suite: SuiteSpec, host: str, fmt: str, reason: str | No
         f'data-host="{escape(host)}" data-format="{escape(fmt)}">'
         f'<header class="pair-head"><h3>{escape(host)} · {escape(fmt)}</h3>'
         f'<span class="status-pill {"is-na" if reason else "is-pending"}">'
-        f'{"Not applicable" if reason else "Pending"}</span></header>'
+        f'{"Not measured" if reason else "Pending"}</span></header>'
         f"{body}</section>"
     )
 
@@ -882,28 +1098,18 @@ def _suite_controls(hosts: tuple[str, ...], formats: tuple[str, ...], *, has_rec
     return f'<div class="bench-controls" hidden>{"".join(parts)}</div>'
 
 
-def _render_suite_page(
-    suites: tuple[SuiteSpec, ...],
-    title: str,
-    description: str,
-    data: BenchmarkData,
-    grouped: dict[tuple[str, str, str], list[Record]],
-) -> str:
+def _render_suite_page(page: PageSpec, data: BenchmarkData, grouped: GroupedRecords) -> str:
+    suites = tuple(SUITE_BY_ID[sid] for sid in page.suite_ids)
     all_hosts = tuple(dict.fromkeys(h for s in suites for h in s.hosts))
     all_formats = tuple(dict.fromkeys(f for s in suites for f in s.formats))
-    suite_records = [r for r in data.records if r.suite in {s.id for s in suites}]
+    suite_ids = set(page.suite_ids)
+    suite_records = [r for r in data.records if r.suite in suite_ids]
 
     body_parts: list[str] = [_run_banner(data)]
     if len(suites) == 1:
         s = suites[0]
         body_parts.append(f'<p class="conditions">{escape(s.scale)} · {escape(s.storage)}</p>')
-        body_parts.append(f"<p>{escape(s.description)}</p>")
-    else:
-        body_parts.append(
-            "<p>Comparisons of ScanDAL’s Iceberg reader against Apache Iceberg Rust on DataFusion "
-            "over local storage and over a simulated object store, including a month-partitioned "
-            "table. Every query answer is verified equal.</p>"
-        )
+    body_parts.append(f"<p>{escape(page.intro)}</p>")
 
     body_parts.append(_suite_controls(all_hosts, all_formats, has_records=bool(suite_records)))
     body_parts.append(
@@ -921,7 +1127,7 @@ def _render_suite_page(
             suites,
             data,
             grouped,
-            caption=f"{title} · geometric mean speedup across all queries in each pair",
+            caption=f"{page.title} · geometric mean speedup per integration and table",
             show_suite_col=len(suites) > 1,
         )
     )
@@ -932,49 +1138,43 @@ def _render_suite_page(
         if len(suites) > 1:
             body_parts.append(f'<p class="conditions">{escape(suite.scale)}</p>')
             body_parts.append(f"<p>{escape(suite.description)}</p>")
-        for host in suite.hosts:
-            for fmt in suite.formats:
-                key = (suite.id, host, fmt)
-                recs = grouped.get(key)
-                if recs:
-                    body_parts.append(_render_query_table(suite, host, fmt, recs))
-                else:
-                    body_parts.append(_render_pending_pair(suite, host, fmt, data.not_applicable.get(key)))
+        for host, fmt in suite.pairs:
+            key = (suite.id, host, fmt)
+            buckets = grouped.get(key)
+            if buckets:
+                for group, recs in buckets.items():
+                    body_parts.append(_render_query_table(suite, host, fmt, group, recs))
+            else:
+                body_parts.append(_render_pending_pair(suite, host, fmt, data.not_applicable.get(key)))
 
-    other_links = [
-        ("All benchmarks", "benchmarks.html"),
-        ("TPC-H SF10", "benchmark-tpch.html"),
-        ("ClickBench", "benchmark-clickbench.html"),
-        ("TPC-DS SF10", "benchmark-tpcds.html"),
-        ("Iceberg", "benchmark-iceberg.html"),
-    ]
+    other_links = [("All benchmarks", "benchmarks.html"), *((p.nav_label, p.filename) for p in PAGES)]
     body_parts.append(
         '<div class="links">'
         + "".join(f'<a href="{href}">{escape(label)}</a>' for label, href in other_links)
         + "</div>"
     )
-    return _page_shell(title, description, "\n".join(body_parts))
+    return _page_shell(page.title, page.description, "\n".join(body_parts))
 
 
-def _render_index(data: BenchmarkData, grouped: dict[tuple[str, str, str], list[Record]]) -> str:
+def _render_index(data: BenchmarkData, grouped: GroupedRecords) -> str:
+    all_hosts = tuple(dict.fromkeys(h for s in SUITES for h in s.hosts))
+    all_formats = tuple(dict.fromkeys(f for s in SUITES for f in s.formats))
+
     notes_html = ""
     if data.run.notes:
         items = "".join(f"<li>{escape(n)}</li>" for n in data.run.notes)
-        notes_html = f"<ul>{items}</ul>"
+        notes_html = f'<ul class="method-notes">{items}</ul>'
 
     parts = [
         _run_banner(data),
         (
             "<p>Paired comparisons of ScanDAL against each query engine’s existing reader "
-            "on scale-factor 10+ analytical suites, 100 million-row ClickBench, and Iceberg tables. "
+            "on scale-factor 10 analytical suites, 100 million-row ClickBench, and Iceberg and "
+            "Delta tables. Object-store runs use a local simulated store, not a real cloud store. "
             "Every query answer is checked for equality, and both elapsed wall time and process "
-            "CPU time are reported per query so losses stand out as plainly as wins.</p>"
+            "CPU time are reported per query.</p>"
         ),
-        _suite_controls(
-            ("DataFusion", "DuckDB"),
-            ("Parquet", "Vortex", "Lance", "Iceberg"),
-            has_records=bool(data.records),
-        ),
+        _suite_controls(all_hosts, all_formats, has_records=bool(data.records)),
         (
             '<div class="bench-legend">'
             '<span><i class="swatch is-loss"></i>Slower (&lt; 0.97×)</span>'
@@ -986,8 +1186,8 @@ def _render_index(data: BenchmarkData, grouped: dict[tuple[str, str, str], list[
         '<h2 id="sql-suites">Analytical SQL suites</h2>',
         (
             "<p>TPC-H SF10, ClickBench (all 100 million rows), and TPC-DS SF10 stored across "
-            "multiple files per table, comparing ScanDAL against DataFusion and DuckDB native "
-            "Parquet, Vortex, and Lance readers where applicable.</p>"
+            "multiple files per table, comparing ScanDAL against DataFusion, DuckDB, and Polars "
+            "readers where measured. Polars is not measured on ClickBench and TPC-DS.</p>"
         ),
         _render_overview_matrix(data, grouped),
         _render_pair_summary_table(
@@ -1005,88 +1205,252 @@ def _render_index(data: BenchmarkData, grouped: dict[tuple[str, str, str], list[
             '<a href="benchmark-tpcds.html">TPC-DS SF10 per-query →</a>'
             "</div>"
         ),
-        '<h2 id="iceberg">Iceberg on DataFusion</h2>',
+        '<h2 id="table-formats">Table formats on DataFusion</h2>',
         (
-            "<p>ScanDAL’s Iceberg reader against Apache Iceberg Rust on DataFusion, both on "
-            "local storage and on a simulated object store, including a month-partitioned table.</p>"
+            "<p>ScanDAL Iceberg (against Apache Iceberg Rust) and ScanDAL Delta (against delta-rs) "
+            "on DataFusion over local storage and a simulated object store. Each table keeps its "
+            "own row, geometric mean, and chart scale.</p>"
         ),
         _render_pair_summary_table(
-            ICEBERG_SUITES,
+            TABLE_SUITES,
             data,
             grouped,
-            caption="Iceberg on DataFusion · local storage and simulated object store",
+            caption="Table formats on DataFusion · one row per table, local storage and simulated object store",
             show_suite_col=True,
         ),
-        '<div class="links"><a href="benchmark-iceberg.html">Iceberg per-query →</a></div>',
+        (
+            '<div class="links">'
+            '<a href="benchmark-iceberg.html">Iceberg per-query →</a>'
+            '<a href="benchmark-delta.html">Delta per-query →</a>'
+            "</div>"
+        ),
         '<h2 id="method">Method and verification</h2>',
         (
-            "<dl class=\"topics\">"
-            "<dt>Scale and layout</dt>"
-            "<dd>TPC-H and TPC-DS run at scale factor 10 or larger; ClickBench runs over all "
-            "100 million rows. Tables are split across multiple files so multi-file planning, "
-            "lazy footer opening, and pushdown behave as they do on real datasets.</dd>"
-            "<dt>Baselines and checks</dt>"
-            "<dd>Every query is paired against the host engine’s own reader on the same files "
-            "and worker count (never exceeding the hardware core count). Every query answer is "
-            "verified equal before timings count.</dd>"
-            "<dt>Wall time and CPU time</dt>"
-            "<dd>Each record carries both median elapsed wall time and median process CPU time "
-            "alongside the run count. Wall speedups can come from doing less work or from better "
-            "parallelism; showing CPU time alongside wall time separates the two.</dd>"
-            "<dt>Losses and parity</dt>"
-            "<dd>Speedup is <code>baseline ÷ ScanDAL</code> (higher is faster). Differences "
-            "within ±3% (0.97×–1.03×) are treated as parity. Every suite page lists every query "
-            "with its worst loss highlighted at the top and one-click sorting by slowest first.</dd>"
-            "<dt>Object storage</dt>"
-            "<dd>Simulated object-store runs are always labeled as simulated and report "
-            "controlled local latency and bandwidth rather than live cloud network noise.</dd>"
-            "</dl>"
             f"{notes_html}"
+            '<dl class="topics">'
+            "<dt>Speedup and parity</dt>"
+            "<dd>Speedup is <code>baseline ÷ ScanDAL</code> (higher is faster). Differences "
+            "within ±3% (0.97×–1.03×) are treated as parity. Every suite page highlights slower "
+            "queries alongside faster ones, lists the slowest query in the summary, and supports "
+            "one-click sorting by slowest first and filtering to slower queries.</dd>"
+            "<dt>Wall time and CPU time</dt>"
+            "<dd>Each query records both median elapsed wall time and median process CPU time "
+            "alongside the run count, separating work reduction from parallelism.</dd>"
+            "<dt>Per-table averages</dt>"
+            "<dd>Where a suite covers multiple tables or engine modes, every geometric mean, "
+            "win/parity/loss count, and chart scale is computed per group. Tables are never "
+            "averaged together.</dd>"
+            "</dl>"
         ),
     ]
     return _page_shell(
         "Benchmarks",
-        "Paired wall-time and CPU-time comparisons of ScanDAL against native Parquet, Vortex, Lance, and Iceberg readers on DataFusion and DuckDB.",
+        "Paired wall-time and CPU-time comparisons of ScanDAL against native Parquet, Vortex, Lance, Iceberg, and Delta readers on DataFusion, DuckDB, and Polars.",
         "\n".join(parts),
         index=True,
     )
 
 
-def render(docs: Path = DOCS, data: BenchmarkData | None = None) -> dict[Path, str]:
+def _cell_speedup_text(
+    suite_id: str,
+    host: str,
+    fmt: str,
+    group: str,
+    data: BenchmarkData,
+    grouped: GroupedRecords,
+) -> str:
+    spec = SUITE_BY_ID[suite_id]
+    key = (suite_id, host, fmt)
+    if (host, fmt) not in spec.pairs or key in data.not_applicable:
+        return "not measured"
+    if key not in grouped:
+        return "pending"
+    recs = grouped[key].get(group)
+    if not recs:
+        return "not measured"
+    return fmt_speedup(float(summarize(recs)["wall_gm"]))
+
+
+def _render_readme_table_format(
+    fmt: str,
+    baseline: str,
+    local_id: str,
+    remote_id: str,
+    data: BenchmarkData,
+    grouped: GroupedRecords,
+) -> list[str]:
+    host = "DataFusion"
+    groups = _groups_for_pair((SUITE_BY_ID[local_id], SUITE_BY_ID[remote_id]), host, fmt, grouped)
+    lines = [
+        f"#### {fmt} ({host} vs {baseline})",
+        "",
+        "| Table | Local | Simulated object store |",
+        "| --- | ---: | ---: |",
+    ]
+    for group in groups:
+        label = group or f"{host} {fmt}"
+        local_val = _cell_speedup_text(local_id, host, fmt, group, data, grouped)
+        remote_val = _cell_speedup_text(remote_id, host, fmt, group, data, grouped)
+        lines.append(f"| {label} | {local_val} | {remote_val} |")
+    return lines
+
+
+def _render_readme_block(data: BenchmarkData, grouped: GroupedRecords) -> str:
+    lines: list[str] = [
+        "| Engine & Format | TPC-H SF10 | ClickBench | TPC-DS SF10 |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for host in ("DataFusion", "DuckDB"):
+        for fmt in ("Parquet", "Vortex", "Lance"):
+            tpch = _cell_speedup_text("tpch-sf10", host, fmt, "", data, grouped)
+            cb = _cell_speedup_text("clickbench", host, fmt, "", data, grouped)
+            tpcds = _cell_speedup_text("tpcds-sf10", host, fmt, "", data, grouped)
+            lines.append(f"| {host} {fmt} | {tpch} | {cb} | {tpcds} |")
+
+    lines.append("")
+    lines.extend(
+        [
+            "#### Polars (Parquet)",
+            "",
+            "| Engine | TPC-H SF10 (local) | TPC-H SF10 (simulated object store) | ClickBench | TPC-DS SF10 |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    polars_suites = (SUITE_BY_ID["tpch-sf10"], SUITE_BY_ID["tpch-object-store"])
+    for group in _groups_for_pair(polars_suites, "Polars", "Parquet", grouped):
+        label = f"Polars Parquet ({group})" if group else "Polars Parquet"
+        local_val = _cell_speedup_text("tpch-sf10", "Polars", "Parquet", group, data, grouped)
+        remote_val = _cell_speedup_text("tpch-object-store", "Polars", "Parquet", group, data, grouped)
+        lines.append(f"| {label} | {local_val} | {remote_val} | not measured | not measured |")
+
+    for fmt, baseline, local_id, remote_id in (
+        ("Iceberg", "Apache Iceberg Rust", "iceberg-local", "iceberg-object-store"),
+        ("Delta", "delta-rs", "delta-local", "delta-object-store"),
+    ):
+        lines.append("")
+        lines.extend(_render_readme_table_format(fmt, baseline, local_id, remote_id, data, grouped))
+
+    return "\n".join(lines)
+
+
+def _page_status_cell(page: PageSpec, data: BenchmarkData, grouped: GroupedRecords) -> tuple[str, str]:
+    gms: list[float] = []
+    pending = 0
+    for suite_id in page.suite_ids:
+        suite = SUITE_BY_ID[suite_id]
+        for host, fmt in suite.pairs:
+            key = (suite_id, host, fmt)
+            if key in data.not_applicable:
+                continue
+            buckets = grouped.get(key)
+            if not buckets:
+                pending += 1
+            else:
+                for recs in buckets.values():
+                    gms.append(float(summarize(recs)["wall_gm"]))
+    if not gms:
+        return ("num is-pending", "pending") if pending else ("num is-na", "not measured")
+    lo, hi = min(gms), max(gms)
+    span = fmt_speedup(lo) if len(gms) == 1 else f"{fmt_speedup(lo)}–{fmt_speedup(hi)}"
+    text = f"{span} ({pending} pending)" if pending else span
+    if lo > 1.0 + PARITY_BAND:
+        cls = "num is-win"
+    elif hi < 1.0 - PARITY_BAND:
+        cls = "num is-loss"
+    else:
+        cls = "num"
+    return cls, text
+
+
+def _render_site_index_rows(data: BenchmarkData, grouped: GroupedRecords) -> str:
+    rows: list[str] = []
+    for page in PAGES:
+        cls, text = _page_status_cell(page, data, grouped)
+        rows.append(
+            "      <tr>\n"
+            f'        <th scope="row"><a href="{page.filename}">{escape(page.nav_label)}</a></th>\n'
+            f"        <td>{escape(page.index_dataset)}</td>\n"
+            f"        <td>{escape(page.index_baselines)}</td>\n"
+            f'        <td class="{cls}">{escape(text)}</td>\n'
+            "      </tr>"
+        )
+    return "\n".join(rows)
+
+
+def _render_explainer_rows(data: BenchmarkData, grouped: GroupedRecords) -> str:
+    rows: list[str] = []
+    for host in ("DataFusion", "DuckDB"):
+        for fmt in ("Parquet", "Vortex", "Lance"):
+            tpch = _cell_speedup_text("tpch-sf10", host, fmt, "", data, grouped)
+            cb = _cell_speedup_text("clickbench", host, fmt, "", data, grouped)
+            tpcds = _cell_speedup_text("tpcds-sf10", host, fmt, "", data, grouped)
+            rows.append(
+                f'          <tr><td data-th="Engine &amp; format">{escape(host)} · {escape(fmt)}</td>'
+                f'<td data-th="TPC-H SF10">{escape(tpch)}</td>'
+                f'<td data-th="ClickBench (100M)">{escape(cb)}</td>'
+                f'<td data-th="TPC-DS SF10">{escape(tpcds)}</td></tr>'
+            )
+    return "\n".join(rows)
+
+
+def _replace_marked(text: str, replacement: str, label: str) -> str | None:
+    has_start = BENCH_START in text
+    has_end = BENCH_END in text
+    if not has_start and not has_end:
+        return None
+    _require(has_start and has_end, f"mismatched benchmark markers in {label}")
+    start = text.index(BENCH_START)
+    end = text.index(BENCH_END, start)
+    return f"{text[: start + len(BENCH_START)]}\n{replacement}\n{text[end:]}"
+
+
+def render(
+    docs: Path = DOCS,
+    data: BenchmarkData | None = None,
+    *,
+    readme: Path | None = None,
+) -> dict[Path, str]:
     if data is None:
         data = load()
     grouped = _group_records(data.records)
-    return {
+    files: dict[Path, str] = {
         docs / "benchmarks.html": _render_index(data, grouped),
-        docs / "benchmark-tpch.html": _render_suite_page(
-            (SUITE_BY_ID["tpch-sf10"],),
-            "TPC-H SF10",
-            "Per-query wall and CPU times for ScanDAL vs native readers on TPC-H SF10 in DataFusion and DuckDB.",
-            data,
-            grouped,
-        ),
-        docs / "benchmark-clickbench.html": _render_suite_page(
-            (SUITE_BY_ID["clickbench"],),
-            "ClickBench",
-            "Per-query wall and CPU times for ScanDAL vs native readers on 100M-row ClickBench in DataFusion and DuckDB.",
-            data,
-            grouped,
-        ),
-        docs / "benchmark-tpcds.html": _render_suite_page(
-            (SUITE_BY_ID["tpcds-sf10"],),
-            "TPC-DS SF10",
-            "Per-query wall and CPU times for ScanDAL vs native readers on TPC-DS SF10 in DataFusion and DuckDB.",
-            data,
-            grouped,
-        ),
-        docs / "benchmark-iceberg.html": _render_suite_page(
-            ICEBERG_SUITES,
-            "Iceberg",
-            "Per-query wall and CPU times for ScanDAL Iceberg vs Apache Iceberg Rust on DataFusion, locally and on a simulated object store.",
-            data,
-            grouped,
-        ),
     }
+    for page in PAGES:
+        files[docs / page.filename] = _render_suite_page(page, data, grouped)
+
+    site_index = docs / "index.html"
+    if site_index.is_file():
+        updated = _replace_marked(
+            site_index.read_text(encoding="utf-8"),
+            _render_site_index_rows(data, grouped),
+            str(site_index),
+        )
+        if updated is not None:
+            files[site_index] = updated
+
+    explainer_evidence = docs / "explainer" / "evidence.html"
+    if explainer_evidence.is_file():
+        updated = _replace_marked(
+            explainer_evidence.read_text(encoding="utf-8"),
+            _render_explainer_rows(data, grouped),
+            str(explainer_evidence),
+        )
+        if updated is not None:
+            files[explainer_evidence] = updated
+
+    if readme is None and docs.resolve() == DOCS.resolve():
+        readme = ROOT / "README.md"
+    if readme is not None and readme.is_file():
+        updated = _replace_marked(
+            readme.read_text(encoding="utf-8"),
+            _render_readme_block(data, grouped),
+            str(readme),
+        )
+        if updated is not None:
+            files[readme] = updated
+
+    return files
 
 
 def update(files: dict[Path, str], *, check: bool = False) -> list[Path]:
@@ -1110,9 +1474,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Render static benchmark pages from JSON.")
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="Path to results JSON.")
     parser.add_argument("--out", type=Path, default=DOCS, help="Output docs directory.")
+    parser.add_argument("--readme", type=Path, default=None, help="Optional README path for generated block.")
     parser.add_argument("--check", action="store_true", help="Fail if generated pages are stale.")
     opts = parser.parse_args()
-    rendered = render(opts.out, load(opts.data))
+    rendered = render(opts.out, load(opts.data), readme=opts.readme)
     touched = update(rendered, check=opts.check)
     for item in touched:
         print("Updated", item)
