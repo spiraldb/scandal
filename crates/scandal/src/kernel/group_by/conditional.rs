@@ -19,7 +19,8 @@ pub(crate) fn conditional(
         .iter()
         .map(|k| eval_expr_preserving_encoding(batch, k))
         .collect::<VortexResult<Vec<_>>>()?;
-    if !hashed::index(&cols, None, scratch, ctx)? {
+    let dense = matches!(&cols[..], [key] if scratch.groups.compact(key, ctx)?);
+    if !dense && !hashed::index(&cols, None, scratch, ctx)? {
         // Unsupported keys stream one partial per input row.
         scratch.groups.reset();
         scratch.groups.rows.extend(0..u32::try_from(batch.len())?);

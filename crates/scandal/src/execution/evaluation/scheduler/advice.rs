@@ -33,13 +33,21 @@ impl Strip {
         {
             return std::borrow::Cow::Borrowed(live);
         }
-        let wanted = query
+        let mut tests = query
             .measures
             .iter()
             .zip(&query.selections)
             .filter(|(input, _)| input.columns.contains(&col))
-            .map(|(_, s)| self.selection(s.unwrap().test).clone());
-        std::borrow::Cow::Owned(RowSet::union_all(wanted).intersect(live))
+            .map(|(_, s)| s.unwrap().test);
+        // Combine masks directly. Expanding several dense selections into
+        // sorted runs costs more than testing the values that produced them.
+        let first = tests.next().unwrap();
+        let wanted = tests
+            .filter(|&test| test != first)
+            .fold(self.selection(first).clone(), |rows, test| {
+                rows.union(self.selection(test))
+            });
+        std::borrow::Cow::Owned(wanted.intersect(live))
     }
 
     // An expansion and any tests sharing sources with output bind at strip

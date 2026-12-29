@@ -20,6 +20,42 @@ pub(super) struct Groups {
 }
 
 impl Groups {
+    /// Compact direct addresses into encounter order so every selection
+    /// can use the same group numbers, even when it misses some keys.
+    pub(super) fn compact(&mut self, key: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        if !key.dtype().is_int() || key.len() > u32::MAX as usize {
+            return Ok(false);
+        }
+        let prim = integer_storage(key, ctx)?;
+        let valid = prim.validity()?.execute_mask(key.len(), ctx)?;
+        match_each_integer_ptype!(prim.ptype(), |T| {
+            let values = prim.as_slice::<T>();
+            let Some((lo, size)) = domain(key, values, &valid) else {
+                return Ok(false);
+            };
+            self.reset();
+            self.ids.clear();
+            self.ids.resize(size + 1, u32::MAX);
+            self.rows.reserve(values.len());
+            for (row, &v) in values.iter().enumerate() {
+                let code = if valid.all_true() || valid.value(row) {
+                    (v as usize).wrapping_sub(lo as usize)
+                } else {
+                    size
+                };
+                let id = &mut self.ids[code];
+                if *id == u32::MAX {
+                    *id = self.first.len() as u32;
+                    self.first.push(row as u32);
+                    self.counts.push(0);
+                }
+                self.rows.push(*id);
+                self.counts[*id as usize] += 1;
+            }
+        });
+        Ok(true)
+    }
+
     pub(super) fn reset(&mut self) {
         self.first.clear();
         self.rows.clear();
