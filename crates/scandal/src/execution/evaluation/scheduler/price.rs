@@ -328,10 +328,8 @@ impl File {
             } else {
                 rate.rejection()
             };
-            let unmasked = rate.filter().0.unwrap_or_default();
-            let per_row = if full { unmasked } else { rate.recipe() };
             let mut step = Test {
-                cpu: per_row / workers * state.0.len() as f64,
+                cpu: rate.test_ns(full) / workers * state.0.len() as f64,
                 cut,
                 reject,
                 guarded: test.must_follow().contains(&first),

@@ -124,9 +124,11 @@ fn cheaper_cut_before_the_most_selective_advice() {
     // Per input row the tests alone cost 20 + 10 and 1 + 100 with
     // delivery. Running the second before the first costs 1 + 2 + 1.
     let book = &d.program.rates;
-    for (i, cut, ns) in [(0, 99, 2000), (1, 90, 100)] {
-        book[&Work(Goal::Test(ConditionId(i)))].sample(0, 100, cut, 100, 100, ns);
-    }
+    // The expensive join probe has only seen survivors. It must still
+    // follow the cheap filter when the next strip arrives intact.
+    let probe = &book[&Work(Goal::Test(ConditionId(0)))];
+    probe.sample(0, 100, 99, 1000, 100, 2000);
+    book[&Work(Goal::Test(ConditionId(1)))].sample(0, 100, 90, 100, 100, 100);
     book[&Work(Goal::Host)].returned(100., 100_000);
     let mut state = (
         RowSet::from_range(0..100),

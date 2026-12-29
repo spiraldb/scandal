@@ -107,7 +107,7 @@ impl Ledger {
         let mut h = self.0.lock();
         h.units = h.units * 0.5 + rows;
         h.elapsed = h.elapsed * 0.5 + ns as f64;
-        h.rate = Some(h.elapsed / h.units);
+        h.full = Some(h.elapsed / h.units);
     }
 
     pub fn record_width(&self, width: u64) {
@@ -129,7 +129,8 @@ pub(crate) struct History {
     rows: u64,
     rejected: u64,
     empty: u64,
-    rate: Option<f64>,
+    full: Option<f64>,
+    selected: Option<f64>,
     units: f64,
     elapsed: f64,
 }
@@ -139,11 +140,14 @@ impl History {
         self.opportunities += 1;
         let hit = cut as f64 / rows.max(1) as f64;
         self.record(hit, ns, units, self.opportunities);
-        // A residual can pay for gathering values and scattering hits.
-        // Only full strips measure the unmasked throughput.
-        if rows == full && units > 0 && ns > 0 {
+        if units > 0 && ns > 0 {
+            let best = if rows == full {
+                &mut self.full
+            } else {
+                &mut self.selected
+            };
             let rate = ns as f64 / units as f64;
-            self.rate = Some(self.rate.unwrap_or(rate).min(rate));
+            *best = Some(best.unwrap_or(rate).min(rate));
         }
         self.rows += rows;
         self.rejected += cut;
@@ -205,9 +209,15 @@ impl History {
         self.elapsed / self.units.max(1.)
     }
 
+    // Borrow the other measurement only until this input has a price.
+    pub(crate) fn test_ns(&self, full: bool) -> f64 {
+        let rate = if full { self.full } else { self.selected };
+        rate.or(self.full).or(self.selected).unwrap_or_default()
+    }
+
     pub(crate) fn filter(&self) -> (Option<f64>, f64, Option<f64>) {
         let settled = (self.trials > 0).then(|| self.empty as f64 / self.trials as f64);
-        (self.rate, self.rejection().0, settled)
+        (self.full, self.rejection().0, settled)
     }
 }
 
