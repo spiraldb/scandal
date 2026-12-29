@@ -235,6 +235,7 @@ enum AccumulatorInner {
 
 impl PageAccumulator {
     pub fn new(layout: PageLayout, expected_count: usize, allocator: &BufferAllocatorRef) -> Self {
+        // A final append_filtered can store one SIMD vector past the selected rows.
         let inner = match layout {
             PageLayout::NarrowInt32(PType::I8 | PType::U8)
             | PageLayout::NarrowInt64(DecimalType::I8)
@@ -253,12 +254,16 @@ impl PageAccumulator {
             | PageLayout::FlbaDecimal {
                 target: DecimalType::I32,
                 ..
-            } => AccumulatorInner::Fixed4(allocator.with_capacity(expected_count)),
+            } => AccumulatorInner::Fixed4(
+                allocator.with_capacity(expected_count + 64 / size_of::<u32>()),
+            ),
             PageLayout::Fixed8
             | PageLayout::FlbaDecimal {
                 target: DecimalType::I64,
                 ..
-            } => AccumulatorInner::Fixed8(allocator.with_capacity(expected_count)),
+            } => AccumulatorInner::Fixed8(
+                allocator.with_capacity(expected_count + 64 / size_of::<u64>()),
+            ),
             PageLayout::FlbaDecimal {
                 target: DecimalType::I128,
                 ..

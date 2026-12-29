@@ -479,7 +479,7 @@ impl Pages {
             }
             return codes.finish(&self.dtype);
         }
-        let mut out = PageAccumulator::new(layout, selected, ctx.allocator());
+        let mut acc = None;
         for p in run {
             let Page {
                 encoding,
@@ -504,6 +504,8 @@ impl Pages {
             {
                 return self.chunk.promote(a);
             }
+            let out =
+                acc.get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()));
             out.append_page(
                 values,
                 *encoding,
@@ -515,6 +517,7 @@ impl Pages {
                 mask,
             )?;
         }
+        let out = acc.unwrap_or_else(|| PageAccumulator::new(layout, selected, ctx.allocator()));
         self.chunk.promote(out.finish(&self.chunk.dtype, None)?)
     }
 }
