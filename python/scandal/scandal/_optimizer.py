@@ -57,8 +57,6 @@ def _input(v, index):
     if not isinstance(node, ir.PythonScan):
         raise Unsupported
     fn, _, kind, predicate, prefix = node.options
-    if getattr(fn, "probes", None) or getattr(fn, "builds", None):
-        raise Unsupported
     table = getattr(getattr(fn, "io_source", None), "_scandal_table", None)
     if table is None or kind != "io_plugin" or prefix is not None:
         raise Unsupported
@@ -93,6 +91,12 @@ def _batches(plan, advice=None):
 
 def _prepare(v, index, operation):
     table, predicate = _input(v, index)
+    # Leave cooperating scans in the join. A complete aggregate can still
+    # replace a subtree, in which case its source never publishes.
+    if "Rows" in operation:
+        fn = v.view_current_node().options[0]
+        if getattr(fn, "probes", None) or getattr(fn, "builds", None):
+            raise Unsupported
     plan = table.prepare(json.dumps(dict(filter=predicate, operation=operation, columns=list(v.get_schema()))))
     if plan is None:
         raise Unsupported

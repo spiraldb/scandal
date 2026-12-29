@@ -2,6 +2,7 @@
 
 import polars as pl
 
+from ._joins import advised
 from ._optimizer import Unsupported, _rewrite, ir
 
 
@@ -81,6 +82,8 @@ def collect(lf: pl.LazyFrame, *, engine="auto") -> pl.DataFrame:
         engine = InMemoryEngine()
     elif engine == "streaming":
         engine = StreamingEngine()
-    elif engine == "auto" and not getattr(lf, "_joins", False):
+    elif engine == "auto":
+        if getattr(lf, "_joins", False):
+            lf = advised(lf, None)
         lf = _root(lf)
     return lf.collect(engine=engine)

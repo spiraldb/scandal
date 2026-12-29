@@ -42,7 +42,7 @@ class _Groups(LazyGroupBy):
 
 class ScanFrame(pl.LazyFrame):
     # Polars constructs a fresh frame through _from_pyldf for each transformation.
-    # Only an untouched source or the immediately preceding join has provenance.
+    # Direct semi-join rewrites need the immediately preceding inner join.
     _source_schema = None
     _inner = None
     _ranked = None
@@ -84,10 +84,15 @@ class ScanFrame(pl.LazyFrame):
             (self._ranked or self._joins) and _select_engine is not None
             and not options.get("background")
             and options.get("post_opt_callback") is None
-            and type(_select_engine(engine)) in (_AutoEngine, pl.StreamingEngine, pl.InMemoryEngine, StreamingEngine, InMemoryEngine)
+            and type(_select_engine(engine)) in (
+                _AutoEngine, pl.StreamingEngine, pl.InMemoryEngine, StreamingEngine, InMemoryEngine
+            )
         ):
             optimizations = options.get("optimizations")
-            frame = advised(self, optimizations) if self._joins else _root(self, optimizations, top_only=True)
+            if self._joins:
+                frame = advised(self, optimizations)
+            else:
+                frame = _root(self, optimizations, top_only=True)
             if frame is not self:
                 return frame.collect(engine=engine, **options)
         return super().collect(engine=engine, **options)

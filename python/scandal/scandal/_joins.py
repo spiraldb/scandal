@@ -131,7 +131,10 @@ class _Graph:
             i = len(self.sources)
             self.sources.append(source)
             self.uses[source].append(i)
-            return {k: (i, k, t) for k, t in schema.items() if t.is_integer() and t not in (pl.Int128, pl.UInt128)}
+            return {
+                k: (i, k, t) for k, t in schema.items()
+                if t.is_integer() and t not in (pl.Int128, pl.UInt128)
+            }
         if isinstance(node, ir.Join):
             return self.join(v, node, schema)
         if not isinstance(node, (ir.Filter, ir.SimpleProjection, ir.Cache, ir.Select,
@@ -255,5 +258,5 @@ def advised(lf, optimizations):
             return pl.LazyFrame.deserialize(lf.serialize())
         finally:
             _copy.reset(token)
-    except (Unsupported, NotImplementedError, KeyError, TypeError, pl.exceptions.PolarsError):
+    except (Unsupported, NotImplementedError, KeyError, TypeError, ValueError, pl.exceptions.PolarsError):
         return lf
