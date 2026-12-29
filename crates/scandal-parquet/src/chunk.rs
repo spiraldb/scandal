@@ -17,7 +17,9 @@ use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::destination::{EncodedPage, Packed};
 use scandal::plan::RowSet;
-use scandal::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Span, Step};
+use scandal::plan::{
+    Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Span, Step,
+};
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
@@ -57,7 +59,7 @@ pub(crate) struct Data {
 
 pub(crate) enum Input {
     Resident(usize),
-    Indexed(Data),
+    Indexed(Arc<Data>),
 }
 
 pub(crate) struct Pages {
@@ -327,18 +329,28 @@ impl Chunk {
     ) -> VortexResult<Plan> {
         let n = u32::try_from(rows)?;
         let Some(dict) = &self.dictionary else {
-            return Ok(Plan::leaf(rows, plain.leaf(n, Some(bytes))));
+            return Ok(Plan::leaf(rows, plain.leaf(n, Some(Buffer::Read(bytes)))));
         };
         if self.all_dictionary {
             return Plan::dict(
-                Arc::new(Plan::leaf(rows, keys.leaf(n, Some(bytes)))),
+                Arc::new(Plan::leaf(rows, keys.leaf(n, Some(Buffer::Read(bytes))))),
                 Arc::clone(&dict.values),
             );
         }
-        let owner = Arc::clone(self);
+        let values = Arc::clone(&dict.values);
+        let (plain, keys) = (Arc::clone(plain), Arc::clone(keys));
         let contents = Cell::read(bytes, move |raw| {
             let data = Data::indexed(raw, n)?;
-            let plan = owner.extent(vec![data], owner.dictionary.as_ref(), false)?;
+            let codes = uses_dictionary(data.head.encoding);
+            let input = Some(Buffer::Shared(Cell::ready(data)));
+            let plan = if codes {
+                Plan::dict(
+                    Arc::new(Plan::leaf(rows, keys.leaf(n, input))),
+                    Arc::clone(&values),
+                )?
+            } else {
+                Plan::leaf(rows, plain.leaf(n, input))
+            };
             Ok(Step::Ready(Arc::new(plan), raw.len()))
         });
         Ok(Plan::packed(rows, self.output.clone(), contents))
@@ -416,7 +428,7 @@ impl Data {
 }
 
 impl Codec for Pages {
-    type Inputs = Option<Span>;
+    type Inputs = Option<Buffer<Cell<Data>>>;
     type Opened = Input;
     fn dtype(&self) -> DType {
         self.dtype.clone()
@@ -424,7 +436,8 @@ impl Codec for Pages {
 
     fn open(&self, part: u32, raw: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let input = match raw {
-            Some(bytes) => Input::Indexed(Data::indexed(bytes, part)?),
+            Some(Buffer::Read(bytes)) => Input::Indexed(Arc::new(Data::indexed(bytes, part)?)),
+            Some(Buffer::Shared(data)) => Input::Indexed(data),
             None => Input::Resident(part as usize),
         };
         Ok(Step::Ready(input, 0))
@@ -434,7 +447,7 @@ impl Codec for Pages {
         let selected = run.selected();
         let pages = run.iter().flat_map(|piece| {
             let pages = match piece.opened {
-                Input::Indexed(data) => std::slice::from_ref(data),
+                Input::Indexed(data) => std::slice::from_ref(data.as_ref()),
                 Input::Resident(first) => &self.pages[*first..],
             };
             piece.blocks(pages.iter().map(|p| (p.rows(), p)))

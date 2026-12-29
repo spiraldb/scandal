@@ -123,34 +123,6 @@ impl PageRangePlanner {
         true
     }
 
-    /// Maps morsel-local `rows` (`0..window_len`) inside `window_range` (`0..rg_rows`) to absolute
-    /// RowGroup row intervals.
-    #[must_use]
-    pub fn to_rg_row_runs(
-        rows: &RowSet,
-        window_range: &Range<u64>,
-        rg_rows: u64,
-    ) -> Vec<Range<u64>> {
-        let win_len = window_range.end.saturating_sub(window_range.start);
-        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
-            return Vec::new();
-        }
-        let local_runs = rows.to_runs_vec();
-        let mut out = Vec::with_capacity(local_runs.len());
-        for r in local_runs {
-            let lo = r.start.min(win_len);
-            let hi = r.end.min(win_len);
-            if lo < hi {
-                let abs_lo = window_range.start.saturating_add(lo);
-                let abs_hi = window_range.start.saturating_add(hi).min(rg_rows);
-                if abs_lo < abs_hi {
-                    out.push(abs_lo..abs_hi);
-                }
-            }
-        }
-        out
-    }
-
     #[cfg(test)]
     /// Plans the minimal coalesced byte ranges needed to decode `rows` from `col_meta`.
     ///

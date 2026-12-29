@@ -154,7 +154,7 @@ Two additional `Codec` hooks exist for more complex formats:
 - `Codec::block_end(&self, part: u32, row: u64) -> Option<u64>` reports the exclusive end of an independently skippable block inside a leaf (used by Lance mini-blocks in [`crates/scandal-lance-file/src/mini_block.rs`](../crates/scandal-lance-file/src/mini_block.rs) so `Gather` decodes only touched blocks).
 - `Run::reads_page_bytes(&self) -> bool` lets a string or binary codec retain page bytes for byte lengths and pattern tests.
 
-Separating one-time `Codec::open` (returning refcounted `Opened`) from pure synchronous `Codec::decode` over a `Run` ensures compressed pages straddling stretches decompress once without hidden per-format caches or N-array concats, and keeps all I/O visible to the scheduler for coalescing and memory accounting.
+A codec opens each input once per run and reports the storage it adds. For a resident sequence with common dependencies, `ColumnPlan::blocks` supplies the first block ordinal and row count and exposes the individual blocks as a lazy refinement. `Run::selected` sizes the output. `Piece::blocks` intersects each block with the selection before decoding. For example, Parquet opens references to compressed bytes and parsed headers. It inflates only contributing pages and appends them in order. The engine retains the result across batch cuts and charges its backing buffers. Indexed pages retain separate byte requests and use the same decoder.
 
 #### Writing selected values
 
@@ -239,7 +239,7 @@ Every reader must provide:
 | Dense row promise | `FileFormat::dense()`, `Plan::groups` | Lets tables and `COUNT(*)` answer from metadata without opening data pages or files. |
 | Buffer alignment | `FileFormat::alignment()` | Requests aligned read buffers from hosts to avoid copies when zero-copy decoding requires alignment. |
 | Direct output | `Destination`, `Run::projected`, `IndexStream` | Appends selected values or defers dictionary expansion until the output width is known. |
-| Custom `Codec` + cuts | `Codec`, `Cuts::Anywhere`, `Codec::block_end` | Opens/decompresses a leaf once across batches, fuses adjacent leaves into one `Run`, lets workers split leaves without decoding whole pages, and lets `Gather` decode only touched blocks. |
+| Custom `Codec` + cuts | `Codec`, `Cuts::Anywhere`, `Codec::block_end` | Shares opened inputs and decoded results across batches, fuses adjacent leaves into one `Run`, and lets `Gather` select individual blocks. |
 | Coarse/fine refinement | `ColumnPlan::packed`, `Plan::with_refine` | Exposes a coarse chunk and an optional finer page grid; ScanDAL fetches the index only when its price beats reading the coarse chunk (for example skipping the index on high-latency links when the whole chunk is cheap). |
 | First-class dictionaries | `ColumnPlan::dict`, `ColumnPlan::read_entries` | Evaluates predicates on the entry table first, pushes filters into codes, and skips reading codes or values when entries rule out all rows. |
 | Separate validity | `ColumnPlan::nullable` | Evaluates `IS NULL` / `IS NOT NULL` and null-only checks without reading value pages. |
