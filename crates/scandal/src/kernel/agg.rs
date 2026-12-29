@@ -1,5 +1,6 @@
 //! Scalar partials and shared expression evaluation for grouped and scalar aggregates.
 mod checked;
+mod selection;
 mod widen;
 mod zone;
 pub(crate) use widen::unwrap_int_to_f64_cast;
@@ -19,6 +20,7 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_mask::Mask;
 
 use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef, BoundFieldExt, Field};
 
@@ -71,7 +73,19 @@ impl AccumulatorSlot {
                     widen::accumulate_widened(*reduction, acc, &inner, expr.dtype(), ctx)?;
                     return Ok(());
                 }
-                let evaluated = cse.eval(batch, expr, ctx)?;
+                let evaluated =
+                    if let Some((mask, values, zero)) = cse.selected(batch, request, ctx)? {
+                        if zero && !mask.all_true() {
+                            let zero = ConstantArray::new(Scalar::zero_value(expr.dtype()), 1);
+                            acc.accumulate(&zero.into_array(), ctx)?;
+                        }
+                        if values.is_empty() {
+                            return Ok(());
+                        }
+                        values
+                    } else {
+                        cse.eval(batch, expr, ctx)?
+                    };
                 let input_dtype = expr.dtype();
                 let typed_batch = if evaluated.dtype() != input_dtype
                     && evaluated.dtype().eq_ignore_nullability(input_dtype)
@@ -236,38 +250,9 @@ impl AccumulatorSet {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        self.accumulate_selected(requests, batch, &[], ctx)
-    }
-
-    pub(crate) fn accumulate_selected(
-        &mut self,
-        requests: &[AggRequest],
-        batch: &ArrayRef,
-        selected: &[super::Selected],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
         let mut cse = AggregateExprCse::new(&self.use_counts);
-        for (i, (slot, request)) in self.slots.iter_mut().zip(requests).enumerate() {
-            if let Some(Some((_, values, zero))) = selected.get(i) {
-                // Expressions evaluated over different selections cannot share arrays.
-                if !values.is_empty() {
-                    slot.accumulate_array(
-                        request,
-                        values,
-                        &mut AggregateExprCse::new(&self.use_counts),
-                        ctx,
-                    )?;
-                }
-                if *zero
-                    && values.len() < batch.len()
-                    && let AccumulatorSlot::Accumulator { acc, .. } = slot
-                {
-                    let value = Scalar::zero_value(&request.input_dtype());
-                    acc.accumulate(&ConstantArray::new(value, 1).into_array(), ctx)?;
-                }
-            } else {
-                slot.accumulate_array(request, batch, &mut cse, ctx)?;
-            }
+        for (slot, request) in self.slots.iter_mut().zip(requests) {
+            slot.accumulate_array(request, batch, &mut cse, ctx)?;
         }
         Ok(())
     }
@@ -433,6 +418,7 @@ impl ExprUseCounts {
 pub(crate) struct AggregateExprCse<'a> {
     uses: &'a ExprUseCounts,
     cache: FxHashMap<BoundExpression, ArrayRef>,
+    masks: FxHashMap<BoundExpression, Mask>,
 }
 
 impl<'a> AggregateExprCse<'a> {
@@ -441,6 +427,7 @@ impl<'a> AggregateExprCse<'a> {
         Self {
             uses,
             cache: FxHashMap::default(),
+            masks: FxHashMap::default(),
         }
     }
 

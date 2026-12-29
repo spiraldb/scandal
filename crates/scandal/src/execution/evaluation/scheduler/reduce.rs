@@ -74,20 +74,6 @@ impl File {
                 }
             })
         })?;
-        let mut selected = Vec::new();
-        if !program.query.selections.is_empty() {
-            for (slot, selection) in program.query.selections.iter().enumerate() {
-                let Some(s) = selection else {
-                    selected.push(None);
-                    continue;
-                };
-                let wanted = rows.intersect(self.strip(index).selection(s.test));
-                let values = program.query.measures[slot].build(wanted.len() as usize, |col| {
-                    planning::selected(&cols[col], &span, &wanted)
-                })?;
-                selected.push(Some((rows.subset_positional_mask(&wanted), values, s.zero)));
-            }
-        }
         // Fund the result once. No prefix may be visible if we have
         // to discard this attempt and repeat the piece.
         let op = (self.g, Goal::Reduce(index, lanes));
@@ -96,7 +82,7 @@ impl File {
         match out {
             Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
                 let mut state = serial.lock();
-                state.accumulate_selected(requests, &batch, &selected, &mut ctx)?;
+                state.accumulate_batch(requests, &batch, &mut ctx)?;
                 program.publish_extrema(&state);
                 saved = rows.len();
             }
@@ -110,25 +96,15 @@ impl File {
                         AccumulatorSet::try_new(requests)?,
                     )),
                 };
-                acc.accumulate_selected(requests, &batch, &selected, &mut ctx)?;
+                acc.accumulate_batch(requests, &batch, &mut ctx)?;
                 saved = rows.len();
                 program.publish_extrema(acc);
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
-                let array = if selected.is_empty() {
-                    d.grouping
-                        .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?
-                } else {
-                    crate::kernel::group_by::conditional(
-                        &batch,
-                        keys,
-                        requests,
-                        &selected,
-                        &mut seat.1,
-                        &mut ctx,
-                    )?
-                };
+                let array = d
+                    .grouping
+                    .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                 let elapsed = now().saturating_sub(started);
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);

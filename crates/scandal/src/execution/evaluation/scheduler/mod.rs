@@ -25,7 +25,7 @@ impl Program {
         {
             self.rates.entry(Work(goal)).or_default();
         }
-        for test in self.query.conditions.all_tests() {
+        for test in self.query.conditions.iter() {
             self.rates.entry(Work(Goal::Test(test.id()))).or_default();
             for &col in &test.input.columns {
                 for kind in [

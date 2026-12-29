@@ -12,6 +12,7 @@ use crate::plan::SumKind;
 use crate::plan::SumWidth;
 use vortex_array::arrays::{FixedSizeListArray, ListViewArray, Primitive};
 use vortex_buffer::Buffer;
+use vortex_mask::Mask;
 
 /// Stable counting permutation. The output order follows the keys, and rows
 /// within each group keep input order even for order-sensitive functions.
@@ -252,6 +253,56 @@ impl Slots<'_> {
         }
         for req in aggs {
             let kind = FastAggKind::classify(req, &req.input_dtype());
+            if let Some(kind) = &kind
+                && let Some((mask, mut values, zero)) = cse.selected(batch, req, ctx)?
+            {
+                let mut rows = Vec::with_capacity(mask.true_count());
+                let mut counts = vec![0; self.counts.len()];
+                let slots = if mask.all_true() {
+                    Slots { ..*self }
+                } else {
+                    if let Mask::Values(bits) = &mask {
+                        for &i in bits.indices() {
+                            let id = self.rows[i];
+                            rows.push(id);
+                            counts[id as usize] += 1;
+                        }
+                    }
+                    // Every active group must have a row. An unmatched group
+                    // gets one NULL. ELSE 0 needs one zero for any rejection.
+                    for &id in self.active {
+                        if counts[id] == 0 || zero && counts[id] < self.counts[id] {
+                            rows.push(id as u32);
+                            counts[id] += 1;
+                        }
+                    }
+                    if rows.len() > values.len() {
+                        let dtype = req.input_dtype();
+                        let default = if zero {
+                            Scalar::zero_value(&dtype)
+                        } else {
+                            Scalar::null(dtype.clone())
+                        };
+                        let tail = ConstantArray::new(default, rows.len() - values.len());
+                        values = ChunkedArray::try_new(vec![values, tail.into_array()], dtype)?
+                            .into_array();
+                    }
+                    Slots {
+                        rows: &rows,
+                        counts: &counts,
+                        active: self.active,
+                    }
+                };
+                cols.push(slots.accumulate(
+                    kind,
+                    Some(values),
+                    &output_dtype(req)?,
+                    false,
+                    sums,
+                    ctx,
+                )?);
+                continue;
+            }
             let widened_inner = unwrap_group_by_widened(req);
             let widen_to_f64 = widened_inner.is_some();
             let mut input = if let Some(inner_expr) = widened_inner {

@@ -125,8 +125,16 @@ fn partial_filter_or_deletes_invalidate_whole_answers() {
 }
 
 #[test]
-fn a_measure_proof_skips_only_its_own_inputs() {
-    let a = data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(claim(1)))));
+fn measure_conditions_do_not_request_zone_tables() {
+    let zones = Cell::read(
+        Span {
+            object: 0,
+            offset: 20_000,
+            len: 32,
+        },
+        |_| Ok(Step::Ready(table(claim(1)), 0)),
+    );
+    let a = data(0, 1).with_evidence(Evidence::zones(zones));
     let p = group(vec![Arc::new(a), Arc::new(data(5000, 10))]);
     let sum = |test, value| {
         AggRequest::expr(
@@ -141,7 +149,7 @@ fn a_measure_proof_skips_only_its_own_inputs() {
         AggRequest::row_count(),
     ]);
     let (rows, reads) = run(p, emit, None, Wanted::All);
-    assert_eq!(reads, Vec::<u64>::new());
+    assert!(!reads.contains(&20_000));
     assert_eq!(
         rows[0]
             .iter()

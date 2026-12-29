@@ -90,11 +90,10 @@ pub(in crate::execution::evaluation) struct Tables {
 }
 
 impl Tables {
-    pub(in crate::execution::evaluation) fn live(&self, rows: u64, filters: usize) -> RowSet {
+    pub(in crate::execution::evaluation) fn live(&self, rows: u64) -> RowSet {
         self.answers
             .1
             .iter()
-            .take(filters)
             .fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
                 rows.difference(reject)
             })
@@ -299,7 +298,7 @@ impl Program {
         if early || !cold.is_empty() {
             let answers = self.judge(tables)?;
             let proofs = &answers.1;
-            let live = tables.live(rows, self.query.conditions.len());
+            let live = tables.live(rows);
             if live.is_empty() {
                 return Ok(None);
             }
@@ -449,8 +448,8 @@ impl Program {
         let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
         *version = 0;
         // A catalog rejection may have stopped at the first failing test.
-        searches.resize_with(self.query.conditions.all_tests().len(), || None);
-        for (i, c) in self.query.conditions.all_tests().iter().enumerate() {
+        searches.resize_with(self.query.conditions.len(), || None);
+        for (i, c) in self.query.conditions.iter().enumerate() {
             // Sample before taking the snapshot so a concurrent change
             // can cause an extra refresh but never hide a newer bound.
             let generation = c.revision();
@@ -489,7 +488,7 @@ impl Program {
                     None => c.prove_in(0, 0..range.end - range.start, &zones, &mut ctx)?,
                 };
                 let rejected = proof.reject.shifted_forward(range.start)?;
-                if i < self.query.conditions.len() && !rejected.is_empty() {
+                if !rejected.is_empty() {
                     // A fine proof may accompany a coarser table. Charge the
                     // joint conclusion to its finest participating grid.
                     let (_, table, kind) = group

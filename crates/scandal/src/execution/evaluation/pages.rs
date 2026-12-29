@@ -75,7 +75,7 @@ pub(in crate::execution) fn extrema(
         return vec![];
     };
     if !keys.is_empty()
-        || !query.conditions.all_tests().is_empty()
+        || !query.conditions.is_empty()
         || query.rows.is_some()
         || limit != u64::MAX
         || !requests.iter().any(|r| {
@@ -120,7 +120,6 @@ impl Program {
             && !self
                 .query
                 .conditions
-                .all_tests()
                 .iter()
                 .any(|c| c.input.columns.contains(&i))
     }
@@ -161,7 +160,7 @@ impl Program {
             return None;
         };
         if !keys.is_empty()
-            || !self.query.conditions.all_tests().is_empty()
+            || !self.query.conditions.is_empty()
             || self.query.rows.is_some()
             || self.limit != u64::MAX
             || !plan.dtype().is_int()
@@ -286,7 +285,6 @@ impl Program {
         }
         self.query
             .conditions
-            .all_tests()
             .iter()
             .filter(|c| c.input.columns.contains(&i))
             .all(|c| {
@@ -308,14 +306,12 @@ impl Program {
         let tested = |i| {
             self.query
                 .conditions
-                .all_tests()
                 .iter()
                 .any(|c| c.input.columns.contains(&i))
         };
         let membership = |i| {
             self.query
                 .conditions
-                .all_tests()
                 .iter()
                 .any(|c| c.input.columns.contains(&i) && c.membership().is_some())
         };
@@ -351,7 +347,7 @@ impl Program {
                     {
                         return Ok(false);
                     }
-                    live = tables.live(plan.rows(), self.query.conditions.len());
+                    live = tables.live(plan.rows());
                 }
             }
             headers.push(header);
@@ -483,7 +479,7 @@ impl Program {
                         )))
                     } else if rest.is_empty()
                         && !tested(i)
-                        && !self.query.conditions.all_tests().is_empty()
+                        && !self.query.conditions.is_empty()
                         && !plan.dtype().is_struct()
                         && matches!(plan.shape(), Shape::Unopened(_))
                     {

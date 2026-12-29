@@ -257,38 +257,24 @@ pub(super) fn try_hash_groups(
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    if !index(keys, Some((batch, aggs)), scratch, ctx)? {
-        return Ok(None);
-    }
-    scratch.groups.aggregate(batch, keys, aggs, ctx)
-}
-
-/// Without a fused reduction, retain a dense group ID for every input row.
-pub(super) fn index(
-    keys: &[ArrayRef],
-    reduction: Option<(&ArrayRef, &[AggRequest])>,
-    scratch: &mut GroupScratch,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<bool> {
-    let n = keys[0].len();
+    let n = batch.len();
     if n > u32::MAX as usize {
-        return Ok(false);
+        return Ok(None);
     }
     let mut columns = Vec::with_capacity(keys.len());
     for key in keys {
         let Some(column) = HashedKey::try_from_array(key, ctx)? else {
-            return Ok(false);
+            return Ok(None);
         };
         columns.push(column);
     }
-    let track = reduction.is_none_or(|(_, aggs)| aggs.iter().any(|a| !a.is_row_count()));
+    let track = aggs.iter().any(|a| !a.is_row_count());
     let groups = &mut scratch.groups;
-    if let Some(input) = reduction
-        && groups
-            .tuple(&mut scratch.codes, keys, &columns, n, input)
-            .is_some()
+    if groups
+        .tuple(&mut scratch.codes, keys, &columns, n, (batch, aggs))
+        .is_some()
     {
-        return Ok(true);
+        return groups.aggregate(batch, keys, aggs, ctx);
     }
     if let [
         HashedKey::Bytes {
@@ -335,7 +321,7 @@ pub(super) fn index(
             |a, b| columns.iter().all(|c| c.eq_rows(a, b)),
         )
     };
-    Ok(true)
+    groups.aggregate(batch, keys, aggs, ctx)
 }
 
 /// Assign a common digit to equal representatives from different dictionaries.
@@ -344,8 +330,15 @@ pub(super) fn unify(
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<usize>> {
-    Ok(
-        index(std::slice::from_ref(reps), None, scratch, ctx)?
-            .then_some(scratch.groups.first.len()),
-    )
+    let Some(column) = HashedKey::try_from_array(reps, ctx)? else {
+        return Ok(None);
+    };
+    scratch.groups.hashed(
+        &mut scratch.table,
+        reps.len(),
+        true,
+        |i| (scramble(column.hash_row(i)), false),
+        |a, b| column.eq_rows(a, b),
+    );
+    Ok(Some(scratch.groups.first.len()))
 }

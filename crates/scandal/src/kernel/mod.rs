@@ -1,6 +1,5 @@
 //! Synchronous operations on decoded values and physical row sets.
 mod agg;
-pub(crate) type Selected = Option<(vortex_mask::Mask, vortex_array::ArrayRef, bool)>;
 #[cfg(feature = "arrow")]
 pub mod arrow;
 pub(crate) use agg::AccumulatorSet;

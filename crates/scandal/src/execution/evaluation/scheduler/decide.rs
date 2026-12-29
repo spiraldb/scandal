@@ -30,19 +30,8 @@ impl File {
         };
         (file == 0 && index == 0 || gate.fetch_or(bit, AcqRel) & bit != 0).then_some((file, index))
     }
-    fn missing(&self, i: usize, goal: Goal) -> &AtomicUsize {
-        let strip = self.strip(i);
-        if let Goal::Test(id) = goal
-            && id.0 as usize >= self.conditions
-        {
-            &strip.measures.get().unwrap()[id.0 as usize - self.conditions].missing
-        } else {
-            &strip.missing
-        }
-    }
-
     pub(super) fn resume(&self, push: &SendWork<'_>, (id, i, ticket): User, col: usize) {
-        if id.is_none_or(|op| self.missing(i, op).fetch_sub(1, AcqRel) == 1) {
+        if id.is_none() || self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {
             push(((self.g, id.unwrap_or(Goal::Emit(col))), ticket), i..i + 1)
         }
     }
@@ -77,7 +66,7 @@ impl File {
             }
             let id = state.1[best];
             if !state.2[id.0 as usize].entries {
-                self.dictionary(d, i, id, &mut state.0, None)?;
+                self.dictionary(d, i, id, &mut state.0)?;
             }
             if self.g == 0 && i == 0 {
                 d.records.order[state.1.len() - 1].store(id.0 as usize + 1, Relaxed);
@@ -105,53 +94,6 @@ impl File {
                 &test.input.columns,
                 &needed,
             );
-        }
-        // Independent predicates can request their pages together. The last
-        // test to finish releases the union of the measures' payload needs.
-        let selectors = program.query.conditions.selectors();
-        let unit = self.strip(i);
-        if !selectors.is_empty() && !state.0.is_empty() && unit.measures.get().is_none() {
-            let facts = self.proofs.load();
-            let mut tests = Vec::with_capacity(selectors.len());
-            for c in selectors {
-                let id = c.id();
-                let (_, accept, reject) = &facts.as_ref().unwrap().1[id.0 as usize];
-                let mut accepted = accept.intersect(&state.0);
-                let mut needed = state.0.difference(reject).difference(&accepted);
-                if !needed.is_empty() {
-                    self.dictionary(d, i, id, &mut needed, Some(&mut accepted))?;
-                    needed = needed.difference(&accepted);
-                }
-                let selected = OnceLock::new();
-                if needed.is_empty() {
-                    selected.get_or_init(|| accepted.clone());
-                }
-                tests.push(MeasureTest {
-                    missing: Default::default(),
-                    accepted,
-                    needed,
-                    selected,
-                });
-            }
-            let tests = unit.measures.get_or_init(|| tests.into_boxed_slice());
-            let pending = tests.iter().filter(|t| !t.needed.is_empty()).count();
-            if pending != 0 {
-                unit.missing.store(pending, Release);
-                drop(state);
-                for (test, c) in tests.iter().zip(selectors) {
-                    if !test.needed.is_empty() {
-                        self.require(
-                            d,
-                            push,
-                            fields,
-                            (Goal::Test(c.id()), i, None),
-                            &c.input.columns,
-                            &test.needed,
-                        )?;
-                    }
-                }
-                return Ok(());
-            }
         }
         if let Some(top) = &d.top {
             top.requesting.fetch_sub(1, AcqRel);
@@ -199,7 +141,7 @@ impl File {
                 }
             }
         }
-        self.missing(i, goal).store(need.len(), Release);
+        self.strip(i).missing.store(need.len(), Release);
         if need.is_empty() {
             push(((self.g, goal), ticket.clone()), i..i + 1)
         }
@@ -384,10 +326,7 @@ impl File {
                 }
                 for j in covering(c, &strip.rows) {
                     if c.2[j].rows.end > strip.rows.end
-                        && self
-                            .strip(i)
-                            .demand(&d.program.query, col, &state.0)
-                            .overlaps_range(c.2[j].rows.clone())
+                        && state.0.overlaps_range(c.2[j].rows.clone())
                     {
                         fields.wants.push(Want::Page(col, j, false));
                     }
@@ -418,7 +357,9 @@ impl File {
                 let page = &cols[col].2[j];
                 let used = self.users(page).any(|k| {
                     self.strip(k)
-                        .demand(&d.program.query, col, &self.strip(k).state.lock().0)
+                        .state
+                        .lock()
+                        .0
                         .overlaps_range(page.rows.clone())
                 });
                 if !used && !d.advice[col] {

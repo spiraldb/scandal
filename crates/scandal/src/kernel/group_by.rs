@@ -8,8 +8,6 @@
 
 mod adaptive;
 mod chunks;
-mod conditional;
-pub(crate) use conditional::conditional;
 mod stream;
 #[cfg(test)]
 use adaptive::eval_grouped_partials;

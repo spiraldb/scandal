@@ -222,7 +222,6 @@ impl File {
         i: usize,
         id: ConditionId,
         live: &mut RowSet,
-        mut proven: Option<&mut RowSet>,
     ) -> VortexResult<f64> {
         let test = d.program.query.conditions.get(id);
         let Some(col) = d.program.dictionary_column(id) else {
@@ -275,9 +274,6 @@ impl File {
                 if proof.reject.len() == page.end - page.start {
                     Event::zones_dict.add(1);
                 }
-                if let Some(yes) = &mut proven {
-                    **yes = yes.union(&proof.accept);
-                }
                 saved += proof.reject.len();
                 *live = live.difference(&proof.reject);
             }
@@ -290,7 +286,7 @@ impl File {
         if let Some(rows) = &self.selected {
             before = before.intersect(rows)
         }
-        for (_, _, reject) in &tests[..self.conditions] {
+        for (_, _, reject) in tests {
             before = before.difference(reject)
         }
         before.difference(&tests[id.0 as usize].1)
@@ -307,7 +303,7 @@ impl File {
         let id = ConditionId(buy.index as u32);
         let start = now();
         let mut state = strip.state.lock();
-        let hit = self.dictionary(d, i, id, &mut state.0, None)?;
+        let hit = self.dictionary(d, i, id, &mut state.0)?;
         let seen = &mut state.2[id.0 as usize];
         seen.entries = true;
         drop(state);
@@ -437,7 +433,7 @@ impl File {
         let mut state = strip.state.lock();
         let facts = self.proofs.load();
         let tests = &facts.as_ref().unwrap().1;
-        for (_, _, reject) in &tests[..self.conditions] {
+        for (_, _, reject) in tests {
             state.0 = state.0.difference(reject)
         }
         let (live, pending, ..) = &mut *state;

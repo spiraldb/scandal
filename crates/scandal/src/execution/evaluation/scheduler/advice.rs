@@ -15,41 +15,6 @@ impl crate::condition::Condition {
 }
 
 impl Strip {
-    pub(super) fn selection(&self, test: usize) -> &RowSet {
-        self.measures.get().unwrap()[test].selected.get().unwrap()
-    }
-
-    /// Once settled, a page must cover the union of its consumers.
-    pub(super) fn demand<'a>(
-        &self,
-        query: &BoundQuery,
-        col: usize,
-        live: &'a RowSet,
-    ) -> std::borrow::Cow<'a, RowSet> {
-        if query.selections.is_empty()
-            || query.input.columns.contains(&col)
-            || col >= query.projected
-            || live.is_empty()
-        {
-            return std::borrow::Cow::Borrowed(live);
-        }
-        let mut tests = query
-            .measures
-            .iter()
-            .zip(&query.selections)
-            .filter(|(input, _)| input.columns.contains(&col))
-            .map(|(_, s)| s.unwrap().test);
-        // Combine masks directly. Expanding several dense selections into
-        // sorted runs costs more than testing the values that produced them.
-        let first = tests.next().unwrap();
-        let wanted = tests
-            .filter(|&test| test != first)
-            .fold(self.selection(first).clone(), |rows, test| {
-                rows.union(self.selection(test))
-            });
-        std::borrow::Cow::Owned(wanted.intersect(live))
-    }
-
     // An expansion and any tests sharing sources with output bind at strip
     // granularity. Independent host batches may observe later values.
     pub(super) fn frozen(&self, query: &BoundQuery, batch: usize) -> Arc<Frozen> {
