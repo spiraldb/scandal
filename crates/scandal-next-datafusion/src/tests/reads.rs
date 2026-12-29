@@ -1,6 +1,6 @@
 //! Who reads, how many at a time, and what is left when a read or a runtime ends early.
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,7 +29,7 @@ struct Gate {
     live: AtomicUsize,
     most: AtomicUsize,
     asked: AtomicUsize,
-    bytes: AtomicUsize,
+    bytes: AtomicU64,
     waits: AtomicUsize,
     measure: bool,
     heads: AtomicUsize,
@@ -41,7 +41,7 @@ impl Gate {
     fn new(measure: bool) -> Self {
         Self {
             measure,
-            bytes: AtomicUsize::new(0),
+            bytes: AtomicU64::new(0),
             waits: AtomicUsize::new(0),
             inner: InMemory::new(),
             open: Semaphore::new(1 << 20),
@@ -53,7 +53,7 @@ impl Gate {
             fails: AtomicBool::new(false),
         }
     }
-    fn counts(&self) -> (usize, usize, usize, usize, usize) {
+    fn counts(&self) -> (usize, usize, usize, u64, usize) {
         (
             self.lists.swap(0, SeqCst),
             self.heads.swap(0, SeqCst),
@@ -123,7 +123,7 @@ impl ObjectStore for Gate {
         }
         let result = self.inner.get_opts(at, options).await?;
         self.bytes
-            .fetch_add((result.range.end - result.range.start) as usize, SeqCst);
+            .fetch_add(result.range.end - result.range.start, SeqCst);
         Ok(result)
     }
     fn delete_stream(
@@ -577,7 +577,7 @@ async fn table_lookup_work() -> Result<()> {
             let bytes = std::fs::read(entry.path())?;
             let name = entry.file_name().into_string().unwrap();
             if name == "18446744073709551610.manifest" {
-                manifest = bytes.len();
+                manifest = bytes.len() as u64;
             }
             gate.put(&format!("{remote}/{name}").into(), bytes.into())
                 .await?;
