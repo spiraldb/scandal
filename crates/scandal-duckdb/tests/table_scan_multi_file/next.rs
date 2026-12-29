@@ -7,6 +7,10 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal_duckdb_adapter::extension::native_io::{BEFORE_SCAN, NATIVE_IO_STATS as IO};
 
+use scandal_next::format::{Argument, FileFormat as NextFile, Formats, OptionSpec};
+use scandal_next::plan::{Cell, Plan as NextPlan, Span};
+use vortex_session::VortexSession;
+
 use super::*;
 use ExtractedValue::{BigInt, Double, HugeInt, Integer, Null, Varchar};
 
@@ -1022,5 +1026,41 @@ fn explicit_tablet_reader() -> VortexResult<()> {
         &rows(&conn, &sql)?,
         &sql,
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Numbered;
+
+impl NextFile for Numbered {
+    fn name(&self) -> &str {
+        "numbered"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["numbered"]
+    }
+    fn options(&self) -> &[OptionSpec] {
+        &[OptionSpec {
+            name: "number",
+            kind: Argument::Unsigned,
+            required: true,
+        }]
+    }
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<NextPlan>> {
+        scandal_next_tablet::Tablet.open(tail, session)
+    }
+}
+
+#[test]
+fn required_option_types_reach_all_signatures() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    let formats = Formats::new().file(Numbered);
+    assert!(formats.of(Path::new("test.numbered")).is_none());
+    db.register_next_formats(scandal::session::new_scan_session(), formats)?;
+    let conn = db.connect()?;
+    let sql = "SELECT count(DISTINCT function_name) FROM duckdb_functions()
+               WHERE function_name IN ('next_numbered', 'next_revision_numbered', 'next_take_numbered')
+                 AND parameter_types[2] = 'UBIGINT'";
+    check_rows(&[vec![BigInt(3)]], &rows(&conn, sql)?, sql);
     Ok(())
 }

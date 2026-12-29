@@ -874,7 +874,7 @@ void ScanOptions(TableFunction &fn, const shared_ptr<TableScanInfo> &info, bool 
 TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_args,
                             vector<LogicalType> arguments, bool replayable) {
     for (idx_t idx = 0; idx < extra_args; idx++) {
-        arguments.emplace_back(LogicalType::VARCHAR);
+        arguments.emplace_back(info->next ? info->required.at(idx).second : LogicalType::VARCHAR);
     }
     TableFunction fn(Identifier(info->name), std::move(arguments), TableScanFunction, TableScanBind);
     ScanOptions(fn, info);
@@ -974,7 +974,9 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         catalog.CreateFunction(transaction, create);
         if (info->next) {
             vector<LogicalType> args {info->lists_files ? LogicalType::ANY : LogicalType::VARCHAR};
-            args.insert(args.end(), extra_args, LogicalType::VARCHAR);
+            for (const auto &entry : info->required) {
+                args.push_back(entry.second);
+            }
             Identifier rev_name("next_revision_" + string(name));
             TableFunction rev(rev_name, args, Revision, TableScanBind);
             rev.function_info = info;
