@@ -710,6 +710,10 @@ impl Scheduler {
         }
         left == n
     }
+    fn ordered_projection(&self) -> bool {
+        self.ordered && matches!(self.program.query.output(), Output::Project(_))
+    }
+
     fn enqueue(&self, inputs: f64, mut batch: Batch, credit: Vec<Backing>) {
         batch.sequence = self.sequence.fetch_add(1, Relaxed);
         self.output.push((batch, credit, inputs));

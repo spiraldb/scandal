@@ -266,6 +266,10 @@ impl File {
         };
         self.release_pages(&strip.rows, 0..end);
         strip.claim.get().unwrap().deliver();
+        // Expose the funded prefix before promoting another borrower.
+        if d.ordered_projection() {
+            self.publish(d, i);
+        }
         if self.ranked {
             d.retry();
         } else {
@@ -282,14 +286,12 @@ impl File {
         if d.prefix && !strip.decided().unwrap().is_empty() {
             d.ranked_prefix.fetch_sub(1, Relaxed);
         }
-        if d.ordered && matches!(d.program.query.output(), Output::Project(_)) {
-            self.publish(d, i);
-            return;
+        if !d.ordered_projection() {
+            if d.ordered && self.has_next(d, i) {
+                self.signal(d, push, i + 1, Goal::Groups)
+            }
+            self.delivered(d);
         }
-        if d.ordered && self.has_next(d, i) {
-            self.signal(d, push, i + 1, Goal::Groups)
-        }
-        self.delivered(d);
     }
 
     fn has_next(&self, d: &Scheduler, i: usize) -> bool {
