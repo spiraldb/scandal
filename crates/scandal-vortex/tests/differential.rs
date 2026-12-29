@@ -20,10 +20,10 @@ mod indexed;
 mod readers;
 #[path = "differential/serial.rs"]
 mod serial;
-#[path = "differential/views.rs"]
-mod views;
 #[path = "../../scandal/tests/support/shards.rs"]
 mod shards;
+#[path = "differential/views.rs"]
+mod views;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

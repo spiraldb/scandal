@@ -20,9 +20,9 @@ mod layers;
 mod metadata;
 #[path = "../../scandal-parquet/tests/common/nested.rs"]
 mod nested;
-mod support;
 #[path = "../../scandal/tests/support/shards.rs"]
 mod shards;
+mod support;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
