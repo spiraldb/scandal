@@ -8,6 +8,7 @@ import polars as pl
 from polars.io.plugins import register_io_source
 
 from . import _native
+from ._frame import ScanFrame
 from ._engine import InMemoryEngine as InMemoryEngine
 from ._engine import StreamingEngine as StreamingEngine
 from ._engine import collect as collect
@@ -34,16 +35,16 @@ def _encode(expr):
 def _scan(name, paths, **options):
     options = {k: str(v) for k, v in options.items() if v is not None}
     table = _native.bind(name, paths, options, pl.thread_pool_size())
-    schema = pl.Schema(table)
+    data_schema = pl.Schema(table)
 
     # Polars keeps the first field alive when it needs only the height.
     # A private Null field lets the engine project zero physical columns.
     height = "__scandal_height"
-    while height in schema:
+    while height in data_schema:
         height += "_"
     placeholder = pl.Series(height, [None], dtype=pl.Null)
 
-    schema = pl.Schema({height: pl.Null, **schema})
+    schema = pl.Schema({height: pl.Null, **data_schema})
 
     def source(columns, predicate, n_rows, batch_size):
         include_height = columns is None or height in columns
@@ -95,8 +96,8 @@ def _scan(name, paths, **options):
     ).drop(height)
     if (order := table.sorted) is not None:
         key, descending, last = order
-        return frame.set_sorted(key, descending=descending, nulls_last=last)
-    return frame
+        frame = frame.set_sorted(key, descending=descending, nulls_last=last)
+    return ScanFrame.source(frame, data_schema)
 
 
 def _files(name, path, **options):

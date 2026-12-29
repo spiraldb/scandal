@@ -101,6 +101,25 @@ class Pushdown(unittest.TestCase):
             scandal.scan_parquet(self.path).filter(col("id") < 5).select("k"), on="k", how="semi", maintain_order="left"
         ))
 
+    def test_semi_through_inner(self):
+        path = self.path.with_name("other.parquet")
+        pl.DataFrame({"x": [0, 1, 1, None], "value": [2, 0, 1, None]}).write_parquet(path)
+        keys = pl.DataFrame({"match": [None, 1, 1]}).lazy()
+
+        def plan(read, key, **options):
+            joined = read(self.path).join(read(path), left_on="k", right_on="x", **options)
+            return joined.join(keys, left_on=key, right_on="match", how="semi", nulls_equal=True)
+
+        for key in ("id", "value", "k"):
+            for engine in ("streaming", "in-memory"):
+                actual = plan(scandal.scan_parquet, key)
+                expected = plan(pl.scan_parquet, key)
+                assert_frame_equal(actual.collect(engine=engine), expected.collect(engine=engine),
+                                   check_row_order=False)
+        # Filtering x first would hide a duplicate and suppress validation.
+        with self.assertRaises(pl.exceptions.ComputeError):
+            plan(scandal.scan_parquet, "value", validate="m:1").collect()
+
     def test_slice(self):
         self.compare(lambda q: q.filter(col("k") == 1).head(32))
         self.compare(lambda q: q.filter(col("k") > 0).slice(20, 67))
