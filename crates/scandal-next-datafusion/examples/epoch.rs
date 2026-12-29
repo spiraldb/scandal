@@ -9,7 +9,7 @@ use std::hash::BuildHasher;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let table = NextTable::open(args.next()).await?;
+    let table = NextTable::open(args.next(), scandal_next_formats::defaults()).await?;
     let task = TaskContext::default();
     let mut take = table.take(vec![0], &task).await?;
     let mut shuffled: Vec<_> =

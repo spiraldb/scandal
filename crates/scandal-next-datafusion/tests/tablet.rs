@@ -6,8 +6,29 @@ mod fixture;
 use datafusion::arrow::array::Int64Array;
 use datafusion::prelude::SessionContext;
 use fixture::{Row, write};
-use scandal_next_datafusion::{NextTable, defaults, register_table_functions_with};
-use scandal_next_tablet::FORMAT;
+use scandal_next::plan::{Cell, Plan, Span};
+use scandal_next_datafusion::{FileFormat, NextTable, register_table_functions_with};
+use scandal_next_formats::defaults;
+use scandal_next_tablet::Tablet;
+use std::sync::Arc;
+use vortex_session::VortexSession;
+
+#[derive(Debug)]
+struct Claim(&'static str, &'static [&'static str]);
+impl FileFormat for Claim {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn extensions(&self) -> &[&str] {
+        self.1
+    }
+    fn dense(&self) -> bool {
+        true
+    }
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        Tablet.open(tail, session)
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_tablet_reader() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,10 +48,10 @@ async fn explicit_tablet_reader() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
     let ctx = SessionContext::new();
-    let formats = defaults().with(FORMAT)?;
+    let formats = defaults().file(Tablet);
     register_table_functions_with(&ctx, formats.clone())?;
     let path = dir.path().to_string_lossy();
-    let bad = defaults().with(FORMAT.dense())?;
+    let bad = defaults().file(Claim("tablet", &["tablet"]));
     let result = NextTable::open_in_with_formats(&ctx.state(), [&path], bad).await;
     assert!(matches!(result, Err(e) if e.to_string().contains("promised dense")));
     std::fs::write(dir.path().join("_SUCCESS"), [])?;
@@ -61,12 +82,14 @@ async fn explicit_tablet_reader() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn conflicting_readers_fail_before_registration() {
-    let mut reader = FORMAT;
-    reader.name = "PARQUET";
-    assert!(defaults().with(reader).is_err());
-    reader.name = "tablet";
-    for extensions in [&["tablet", "IpC"], &["tablet", ".bad"], &["table\0t", "x"]] {
-        reader.extensions = extensions;
-        assert!(defaults().with(reader).is_err());
+    let ctx = SessionContext::new();
+    for reader in [
+        Claim("PARQUET", &["tablet"]),
+        Claim("tablet", &["tablet", "IpC"]),
+        Claim("tablet", &["tablet", ".bad"]),
+        Claim("tablet", &["table\0t", "x"]),
+        Claim("lance_file", &["tablet"]),
+    ] {
+        assert!(register_table_functions_with(&ctx, defaults().file(reader)).is_err());
     }
 }

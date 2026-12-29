@@ -6709,8 +6709,6 @@ dependencies = [
  "scandal-datafusion",
  "scandal-next",
  "scandal-next-formats",
- "scandal-next-iceberg",
- "scandal-next-lance-table",
  "scandal-next-tablet",
  "scandal-tokio",
  "tempfile",
@@ -6759,10 +6757,11 @@ dependencies = [
  "scandal-next",
  "scandal-next-arrow",
  "scandal-next-duckdb",
+ "scandal-next-iceberg",
  "scandal-next-lance",
+ "scandal-next-lance-table",
  "scandal-next-parquet",
  "scandal-next-vortex",
- "vortex-error",
 ]
 
 [[package]]
@@ -6844,6 +6843,7 @@ dependencies = [
  "arrow 58.4.2",
  "arrow-array 60.2.0",
  "arrow-ipc 60.2.0",
+ "arrow-schema 58.4.2",
  "arrow-schema 60.2.0",
  "bytes",
  "hashbrown 0.17.2",
@@ -6853,7 +6853,6 @@ dependencies = [
  "prost",
  "roaring",
  "scandal",
- "scandal-lance-file",
  "scandal-next",
  "scandal-next-arrow",
  "scandal-next-lance",

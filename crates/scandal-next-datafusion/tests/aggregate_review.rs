@@ -212,8 +212,15 @@ async fn generated_aggregates() {
                 Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).unwrap()),
             )
             .unwrap();
-        next.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
-            .unwrap();
+        next.register_table(
+            "t",
+            Arc::new(
+                NextTable::open(paths, scandal_next_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
         for (j, sql) in cases::queries(seed, false).iter().enumerate() {
             let expected = query(&native, sql, &mut 0).await;
             let actual = query(&next, sql, &mut pushed).await;
@@ -260,8 +267,15 @@ async fn in_place_refresh_must_not_mix_snapshots() {
     let next = SessionContext::new_with_state(
         register_rules(SessionStateBuilder::new().with_default_features()).build(),
     );
-    next.register_table("t", Arc::new(NextTable::open([&path]).await.unwrap()))
-        .unwrap();
+    next.register_table(
+        "t",
+        Arc::new(
+            NextTable::open([&path], scandal_next_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
     cases::replace(&path, 20);
     let err = query(&next, "select max(x),sum(x) from t", &mut 0)
         .await
@@ -285,8 +299,15 @@ async fn shared_files_distinguish_rewrites_with_restored_mtime() {
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();
-        ctx.register_table(name, Arc::new(NextTable::open([&path]).await.unwrap()))
-            .unwrap();
+        ctx.register_table(
+            name,
+            Arc::new(
+                NextTable::open([&path], scandal_next_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
     }
     let error = query(&ctx, "select max(x) from before_write", &mut 0)
         .await
@@ -309,8 +330,15 @@ async fn exact_averages() {
             register_rules(SessionStateBuilder::new().with_default_features()).build(),
         );
         native.register_batch("t", batch).unwrap();
-        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
-            .unwrap();
+        next.register_table(
+            "t",
+            Arc::new(
+                NextTable::open([path], scandal_next_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
         for group in ["", " group by k"] {
             let sql = format!("select {select} from t{group}");
             let mut pushed = 0;
@@ -338,8 +366,15 @@ async fn wrapping_sum() {
         let next = SessionContext::new_with_state(
             register_rules(SessionStateBuilder::new().with_default_features()).build(),
         );
-        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
-            .unwrap();
+        next.register_table(
+            "t",
+            Arc::new(
+                NextTable::open([path], scandal_next_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
         let mut pushed = 0;
         let expected = query(&native, sql, &mut 0).await.unwrap();
         let actual = query(&next, sql, &mut pushed).await.unwrap();
@@ -370,8 +405,15 @@ async fn generated_join_counts() {
             )
             .build(),
         );
-        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
-            .unwrap();
+        next.register_table(
+            "t",
+            Arc::new(
+                NextTable::open([path], scandal_next_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
         let join = ["left", "left", "left", "full", "inner"][seed % 5];
         let value = if seed.is_multiple_of(7) {
             "distinct b.v"
@@ -416,8 +458,15 @@ async fn decimal_totals() {
                     )
                     .build(),
                 );
-                next.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
-                    .unwrap();
+                next.register_table(
+                    "t",
+                    Arc::new(
+                        NextTable::open(paths, scandal_next_formats::defaults())
+                            .await
+                            .unwrap(),
+                    ),
+                )
+                .unwrap();
                 for sql in cases::DECIMAL_QUERIES {
                     let expected = query(&native, sql, &mut 0).await;
                     let mut emitted = 0;

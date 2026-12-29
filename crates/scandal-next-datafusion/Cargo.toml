@@ -11,7 +11,6 @@ license.workspace = true
 counts = ["scandal-next/counters"]
 
 [dependencies]
-scandal-next-formats = { path = "../scandal-next-formats" }
 arc-swap.workspace = true
 hashbrown.workspace = true
 arrow-schema = { workspace = true }
@@ -22,10 +21,8 @@ object_store = { workspace = true }
 parking_lot = { workspace = true }
 scandal = { workspace = true }
 # Only its conversion of expressions.
-scandal-datafusion = { workspace = true }
+scandal-datafusion = { path = "../scandal-datafusion", default-features = false }
 scandal-next = { path = "../scandal-next", features = ["gather"] }
-scandal-next-iceberg = { path = "../scandal-next-iceberg" }
-scandal-next-lance-table = { path = "../scandal-next-lance-table" }
 # Only its conversion of batches.
 scandal-tokio = { workspace = true, features = ["arrow"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
@@ -40,6 +37,8 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+scandal-next-formats = { path = "../scandal-next-formats" }
+scandal-datafusion.workspace = true
 scandal-next-tablet = { path = "../scandal-next-tablet" }
 datafusion-physical-expr-common = { workspace = true }
 libc = "0.2"
