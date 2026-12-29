@@ -21,6 +21,8 @@ mod metadata;
 #[path = "../../scandal-parquet/tests/common/nested.rs"]
 mod nested;
 mod support;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -64,23 +66,19 @@ fn settings(rng: &mut Rng) -> HashMap<String, String> {
     settings
 }
 
-#[test]
-fn matches_what_was_written() {
-    let env = |name: &str, or: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(or)
-    };
+shards::tests!(matches_what_was_written, 300);
+
+fn matches_what_was_written(seeds: std::ops::Range<u64>) {
     let session = session();
-    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 300));
+    let count = seeds.end - seeds.start;
     let (mut skipped, mut away, mut selected, mut seen) = (0, 0, 0, BTreeMap::new());
     // Vortex has no array for the type.
     let types: Vec<_> = types()
         .into_iter()
         .filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_)))
         .collect();
-    for seed in first..first + count {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 300, 5000, 20_000]);
         let (mut fields, mut columns) = (vec![], vec![]);

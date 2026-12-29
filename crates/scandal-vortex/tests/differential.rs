@@ -22,6 +22,8 @@ mod readers;
 mod serial;
 #[path = "differential/views.rs"]
 mod views;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -128,22 +130,18 @@ fn layouts(file: &Bytes, session: &VortexSession, seen: &mut BTreeMap<String, us
     visit(footer.layout(), seen);
 }
 
-#[test]
-fn matches_what_was_written() {
-    let env = |name: &str, or: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(or)
-    };
+shards::tests!(matches_what_was_written, 300);
+
+fn matches_what_was_written(seeds: std::ops::Range<u64>) {
     let session = session();
-    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 300));
+    let count = seeds.end - seeds.start;
     let (mut skipped, mut away, mut selected, mut seen) = (0, 0, 0, BTreeMap::new());
     let types: Vec<_> = types()
         .into_iter()
         .filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_)))
         .collect();
-    for seed in first..first + count {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 300, 3000, 6000]);
         let (mut fields, mut columns) = (vec![], vec![]);
@@ -374,22 +372,18 @@ fn flat_structs_match_the_existing_reader() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn nested_structs_match_the_existing_reader() {
-    let env = |name: &str, or: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(or)
-    };
+shards::tests!(nested_structs_match_the_existing_reader, 60);
+
+fn nested_structs_match_the_existing_reader(seeds: std::ops::Range<u64>) {
     let session = session();
-    let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 60));
+    let count = seeds.end - seeds.start;
     let (mut selected, mut skipped, mut below, mut seen) = (0, 0, 0, BTreeMap::new());
     let types: Vec<_> = types()
         .into_iter()
         .filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_)))
         .collect();
-    for seed in first..first + count {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let mut rng = Rng(seed ^ 0x5E57);
         let (rows, mut nodes) = (rng.pick(&[1, 300, 3000, 6000]), vec![]);
         let batch = RecordBatch::from(nested(&mut rng, &types, rows, 3, None, &mut nodes));
