@@ -14,6 +14,8 @@
 
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]
 mod common;
+#[path = "differential/layers.rs"]
+mod layers;
 #[path = "differential/metadata.rs"]
 mod metadata;
 #[path = "../../scandal-next-parquet/tests/common/nested.rs"]
