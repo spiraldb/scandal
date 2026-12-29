@@ -1,5 +1,6 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
+use crate::destination::Packed;
 use crate::kernel::FILTER_SLACK_BYTES;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
@@ -15,7 +16,15 @@ pub(crate) fn split_runs(
     grouped: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
-    if let Some(runs) = array.as_opt::<RunEnd>() {
+    // Slicing a packed stream would restart the decoder at each cut.
+    if array.is::<Packed>()
+        || (array.is::<Chunked>()
+            && array
+                .depth_first_traversal()
+                .any(|part| part.is::<Packed>()))
+    {
+        *array = array.clone().execute::<Canonical>(ctx)?.into_array();
+    } else if let Some(runs) = array.as_opt::<RunEnd>() {
         // Group integers directly. For projections expand just the run
         // numbers once, sharing the values across all output batches.
         *array = if grouped && array.dtype().is_int() {

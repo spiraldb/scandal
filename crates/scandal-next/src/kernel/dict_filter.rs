@@ -19,61 +19,75 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_temporal::datetime::AnyTemporal;
 
-/// Compare two independent dictionary domains without materializing either
-/// expanded column. Other encodings and null semantics stay with the executor.
+/// Compare all-present integers in their storage type. Either column can
+/// still have a dictionary when it is consumed only by the comparison.
 pub fn compare_columns(rows: &ArrayRef, expr: &BoundExpression) -> Option<Mask> {
     let op = expr.as_opt::<Compare>()?.operator();
+    if expr.child(0).dtype() != expr.child(1).dtype() {
+        return None;
+    }
     let fields = rows.as_opt::<Struct>()?;
     let column = |i| {
-        let key = expr.child(i);
-        let field = fields.unmasked_field(key.physical_field(rows.dtype())?.0);
-        let dict = field.as_opt::<Dict>()?;
-        // A nullable schema still admits pages with no null codes or entries.
-        for input in [dict.codes(), dict.values()] {
-            if !matches!(
-                input.validity().ok()?,
-                Validity::NonNullable | Validity::AllValid
-            ) {
+        let field = fields.unmasked_field(expr.child(i).physical_field(rows.dtype())?.0);
+        let present =
+            |a: &ArrayRef| matches!(a.validity(), Ok(Validity::NonNullable | Validity::AllValid));
+        let (codes, mut values) = if let Some(dict) = field.as_opt::<Dict>() {
+            let codes = dict.codes().as_opt::<Primitive>()?;
+            if codes.ptype() != PType::U32
+                || !codes.buffer_handle().is_on_host()
+                || !present(dict.codes())
+            {
                 return None;
             }
-        }
-        let codes = dict.codes().as_opt::<Primitive>()?;
-        let mut values = dict.values().clone();
+            (Some(codes.into_owned()), dict.values().clone())
+        } else {
+            (None, field.clone())
+        };
         if let Some(ext) = values.dtype().as_extension_opt() {
             ext.metadata_opt::<AnyTemporal>()?;
             values = values.as_opt::<Extension>()?.storage_array().clone();
         }
-        if codes.ptype() != PType::U32 || !values.dtype().is_int() {
+        if !values.dtype().is_int() || !present(&values) {
             return None;
         }
-        Some((
-            codes.into_owned(),
-            values.as_opt::<Primitive>()?.into_owned(),
-        ))
+        let values = values.as_opt::<Primitive>()?;
+        values
+            .buffer_handle()
+            .is_on_host()
+            .then(|| (codes, values.into_owned()))
     };
-    if expr.child(0).dtype() != expr.child(1).dtype() {
-        return None;
-    }
     let (a, x) = column(0)?;
     let (b, y) = column(1)?;
-    let (a, b) = (a.as_slice::<u32>(), b.as_slice::<u32>());
+    let a = a.as_ref().map(|a| a.as_slice::<u32>());
+    let b = b.as_ref().map(|b| b.as_slice::<u32>());
     let mut valid = true;
     let bits = match_each_integer_ptype!(x.ptype(), |T| {
         let (x, y) = (x.as_slice::<T>(), y.as_slice::<T>());
-        BitBuffer::collect_bool(rows.len(), |i| {
-            let (Some(u), Some(v)) = (x.get(a[i] as usize), y.get(b[i] as usize)) else {
-                valid = false;
-                return false;
-            };
-            match op {
-                CompareOperator::Eq => u == v,
-                CompareOperator::NotEq => u != v,
-                CompareOperator::Lt => u < v,
-                CompareOperator::Lte => u <= v,
-                CompareOperator::Gt => u > v,
-                CompareOperator::Gte => u >= v,
+        let compare = |u: T, v: T| match op {
+            CompareOperator::Eq => u == v,
+            CompareOperator::NotEq => u != v,
+            CompareOperator::Lt => u < v,
+            CompareOperator::Lte => u <= v,
+            CompareOperator::Gt => u > v,
+            CompareOperator::Gte => u >= v,
+        };
+        if a.is_none() && b.is_none() {
+            let mut words = BufferMut::with_capacity(rows.len().div_ceil(64));
+            for (u, v) in x.chunks(64).zip(y.chunks(64)) {
+                words.push(collect_bool_word(u.len(), |i| compare(u[i], v[i])));
             }
-        })
+            BitBuffer::new(words.freeze().into_byte_buffer(), rows.len())
+        } else {
+            BitBuffer::collect_bool(rows.len(), |i| {
+                let left = a.map_or(i, |a| a[i] as usize);
+                let right = b.map_or(i, |b| b[i] as usize);
+                let (Some(&u), Some(&v)) = (x.get(left), y.get(right)) else {
+                    valid = false;
+                    return false;
+                };
+                compare(u, v)
+            })
+        }
     });
     valid.then(|| Mask::from(bits))
 }

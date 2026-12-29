@@ -10,10 +10,11 @@ use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_cou
 use vortex_array::arrays::{ConstantArray, MaskedArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::pack::Pack;
-use vortex_array::{ExecutionCtx, IntoArray};
+use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_error::vortex_ensure;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::like::Like;
@@ -747,13 +748,40 @@ impl Program {
                 DType::Utf8(_) | DType::Binary(_) | DType::Primitive(..) | DType::Bool(_)
             )
             && self.only_validity(index, false);
+        // A comparison across two columns consumes values, unlike a
+        // predicate that can be evaluated on the dictionary alone.
+        let column = &self.query.columns[index];
+        let mut compare = false;
+        let mut needs_codes = false;
+        for test in self
+            .query
+            .conditions
+            .iter()
+            .filter(|t| t.input.columns.contains(&index))
+        {
+            let expr = test.expr();
+            if expr.is::<Compare>()
+                && test.input.columns.len() == 2
+                && expr
+                    .children()
+                    .iter()
+                    .all(|e| e.pure_field_path().is_some())
+                && exact_rank(&column.dtype)
+            {
+                compare = true;
+            } else {
+                needs_codes = true;
+            }
+        }
+        let projected = matches!(&self.query.projection, Some((_,Output::Project(expr))) if {
+            let fields=expr.children();
+            expr.is_root() || (expr.is::<Pack>()
+                && fields.iter().all(|e|e.pure_field_path().is_some())
+                && fields.iter().filter(|e|column.matches(e)).count()==1)
+        });
         wanted.decode.projected = index < self.query.projected
-            && matches!(&self.query.projection, Some((_, Output::Project(expr))) if expr.is_root() || (expr.is::<Pack>() && expr.children().iter().all(|e|e.pure_field_path().is_some()) && expr.children().iter().filter(|e| self.query.columns[index].matches(e)).count()==1))
-            && !self
-                .query
-                .conditions
-                .iter()
-                .any(|test| test.input.columns.contains(&index))
+            && projected
+            && !needs_codes
             && self.query.top.is_none()
             && self.query.unnest.is_none();
         wanted.decode.byte_kernel = matches!(
@@ -789,6 +817,12 @@ impl Program {
             .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
+        if compare
+            && let Some(a) = &array
+            && a.is::<crate::destination::Packed>()
+        {
+            array = Some(a.clone().execute::<Canonical>(&mut ctx)?.into_array());
+        }
         // Extract the mask before a slice or ancestor mask expands an
         // encoded payload. Keep the bound expression and its dtype intact.
         if wanted.validity_only
