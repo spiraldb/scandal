@@ -1,6 +1,6 @@
-//! DuckDB `BaseStatistics` deserialization and Vortex `ZoneStats` / `Scalar` conversion.
+//! DuckDB `BaseStatistics` deserialization and Vortex `Zone` / `Scalar` conversion.
 
-use scandal_next::compile::ZoneStats;
+use scandal_next::condition::{InclusiveUpper, Zone};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_error::vortex_err;
@@ -109,13 +109,14 @@ impl DuckDbStatValue {
 impl DuckDbStats {
     /// Updates and deletes may widen the catalog range. Only the all-null
     /// and no-null cases prove a count across the requested rows.
-    pub fn table_zone(&self, rows: u64, dtype: &DType) -> Option<ZoneStats> {
+    pub fn table_zone(&self, rows: u64, dtype: &DType) -> Option<Zone> {
         if !self.has_null && !self.has_no_null {
             return None;
         }
         let mut stats =
             Self::merge_row_group_zone_stats(std::slice::from_ref(self), &[], rows, dtype, false)?;
-        stats.is_exact = false;
+        stats.min_exact = false;
+        stats.max_exact = false;
         Some(stats)
     }
 
@@ -165,7 +166,7 @@ impl DuckDbStats {
     }
 
     /// Merges all segment `DuckDbStats` for a column within a row group (plus optional `validity_segments`)
-    /// into a hardened ScanDAL [`ZoneStats`] (`±0.0` widened, `NaN` rejected, truncated string upper bounds incremented!).
+    /// into a ScanDAL [`Zone`]. Round truncated string upper bounds up or omit them.
     #[must_use]
     pub fn merge_row_group_zone_stats(
         data_segments: &[Self],
@@ -173,7 +174,7 @@ impl DuckDbStats {
         row_count: u64,
         vortex_dtype: &DType,
         has_deletes: bool,
-    ) -> Option<ZoneStats> {
+    ) -> Option<Zone> {
         if data_segments.is_empty() || row_count == 0 {
             return None;
         }
@@ -197,44 +198,38 @@ impl DuckDbStats {
 
         if !any_valid {
             // An all-null RowGroup contains 0 NaNs even on float columns!
-            return Some(ZoneStats {
-                min: None,
-                max: None,
+            return Some(Zone {
                 null_count,
                 nan_count: Some(0),
-                is_exact: !has_deletes,
+                ..Zone::default()
             });
         }
 
         let mut min_sc: Option<Scalar> = None;
         let mut max_sc: Option<Scalar> = None;
         let mut max_unbounded = false;
-        let mut exact = !has_deletes;
+        let mut min_exact = !has_deletes;
+        let mut max_exact = !has_deletes;
 
         for seg in data_segments {
             let seg_has_valid = seg.has_no_null;
             if !seg_has_valid {
                 continue;
             }
-            if !seg.min_is_exact || !seg.max_is_exact {
-                exact = false;
-            }
+            min_exact &= seg.min_is_exact;
+            max_exact &= seg.max_is_exact;
             let Some(lo_raw) = seg.min_val.as_ref() else {
-                return Some(ZoneStats {
-                    min: None,
-                    max: None,
+                return Some(Zone {
                     null_count,
                     nan_count: (!vortex_dtype.is_float()).then_some(0),
-                    is_exact: false,
+                    ..Zone::default()
                 });
             };
             let Some(hi_raw) = seg.max_val.as_ref() else {
-                return Some(ZoneStats {
-                    min: None,
-                    max: None,
+                return Some(Zone {
                     null_count,
                     nan_count: (!vortex_dtype.is_float()).then_some(0),
-                    is_exact: false,
+                    ..Zone::default()
                 });
             };
 
@@ -250,12 +245,10 @@ impl DuckDbStats {
                 lo_raw.to_vortex_scalar(vortex_dtype)
             };
             let Some(seg_lo) = seg_lo_opt else {
-                return Some(ZoneStats {
-                    min: None,
-                    max: None,
+                return Some(Zone {
                     null_count,
                     nan_count: (!vortex_dtype.is_float()).then_some(0),
-                    is_exact: false,
+                    ..Zone::default()
                 });
             };
             min_sc = Some(match min_sc {
@@ -274,7 +267,7 @@ impl DuckDbStats {
                     && let DuckDbStatValue::Bytes(prefix) = hi_raw
                 {
                     // Truncated DuckDB 8B/12B string upper bound: increment byte prefix (`"abc" -> "abd"`)
-                    // so `max` is a strictly sound upper bound for ScanDAL's `ZoneStats`!
+                    // so `max` is a strictly sound upper bound for ScanDAL's `Zone`!
                     increment_utf8_or_binary_upper_bound(prefix, vortex_dtype)
                 } else {
                     hi_raw.to_vortex_scalar(vortex_dtype)
@@ -295,18 +288,16 @@ impl DuckDbStats {
                     }
                     None if vortex_dtype.is_float() => {
                         // `hi_raw` was `NaN`: suppress both `min` and `max` and leave `nan_count: None`.
-                        return Some(ZoneStats {
-                            min: None,
-                            max: None,
+                        return Some(Zone {
                             null_count,
                             nan_count: None,
-                            is_exact: false,
+                            ..Zone::default()
                         });
                     }
                     None => {
                         max_unbounded = true;
                         max_sc = None;
-                        exact = false;
+                        max_exact = false;
                     }
                 }
             }
@@ -314,24 +305,14 @@ impl DuckDbStats {
 
         // Every valid segment had present, non-`NaN` `min_val` and `max_val`. Because DuckDB orders
         // `NaN > +Inf` in `NumericStats`, zero valid segments contained `NaN` -> `nan_count = Some(0)`!
-        let nan_count = Some(0);
-        let widened_min = min_sc.as_ref().map(ZoneStats::widen_min_zero);
-        let widened_max = (!max_unbounded)
-            .then_some(max_sc.as_ref())
-            .flatten()
-            .map(ZoneStats::widen_max_zero);
-        if vortex_dtype.is_float()
-            && (widened_min != min_sc || (!max_unbounded && widened_max != max_sc))
-        {
-            exact = false;
-        }
-
-        Some(ZoneStats {
-            min: widened_min,
-            max: widened_max,
+        Some(Zone {
+            min_exact: min_exact && min_sc.is_some(),
+            max_exact: max_exact && max_sc.is_some(),
+            min: min_sc,
+            upper: max_sc.map(InclusiveUpper),
             null_count,
-            nan_count,
-            is_exact: exact,
+            nan_count: Some(0),
+            ..Zone::default()
         })
     }
 }

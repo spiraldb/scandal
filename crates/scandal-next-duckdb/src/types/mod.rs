@@ -1,4 +1,4 @@
-//! DuckDB `LogicalType`, `CompressionType`, `BaseStatistics`, and Vortex `DType` / `ZoneStats` mapping.
+//! DuckDB `LogicalType`, `CompressionType`, `BaseStatistics`, and Vortex `DType` / `Zone` mapping.
 
 use std::sync::Arc;
 

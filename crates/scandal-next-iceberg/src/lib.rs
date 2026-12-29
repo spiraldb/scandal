@@ -230,22 +230,13 @@ fn plan_at(
                                         }),
                                         ..Zone::default()
                                     }
-                                } else if let Some(s) =
+                                } else if let Some(mut zone) =
                                     data.column_bound(table, Some(schema), FieldOrdinal(i))
                                 {
-                                    Zone {
-                                        min: s.min,
-                                        upper: s.max.map(InclusiveUpper),
-                                        null_count: s.null_count.map(|n| {
-                                            if n == data.row_count {
-                                                Directory::STRIDE
-                                            } else {
-                                                n
-                                            }
-                                        }),
-                                        nan_count: s.nan_count,
-                                        ..Zone::default()
+                                    if zone.null_count == Some(data.row_count) {
+                                        zone.null_count = Some(Directory::STRIDE);
                                     }
+                                    zone
                                 } else {
                                     Zone::default()
                                 }

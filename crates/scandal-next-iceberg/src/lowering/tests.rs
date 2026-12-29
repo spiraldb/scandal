@@ -181,8 +181,9 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
         Some(DecimalValue::I128(-125))
     );
     assert_eq!(
-        dec.max
+        dec.upper
             .as_ref()
+            .map(|u| &u.0)
             .and_then(|s| s.as_decimal().decimal_value()),
         Some(DecimalValue::I128(500))
     );
@@ -198,7 +199,7 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
         Some(19_000)
     );
     assert_eq!(
-        date_stats.max.as_ref().and_then(|s| {
+        date_stats.upper.as_ref().map(|u| &u.0).and_then(|s| {
             s.as_extension()
                 .to_storage_scalar()
                 .as_primitive()
@@ -227,7 +228,7 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
             Some(lo)
         );
         assert_eq!(
-            stats.max.as_ref().and_then(|s| {
+            stats.upper.as_ref().map(|u| &u.0).and_then(|s| {
                 s.as_extension()
                     .to_storage_scalar()
                     .as_primitive()

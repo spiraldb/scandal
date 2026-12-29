@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::{DuckDbColumnSegments, DuckDbStats};
-use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
+use scandal_next::condition::{Zone, ZoneTable};
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
@@ -14,14 +14,7 @@ use crate::table::Table;
 /// Whole-table bounds from the directory, without opening any column.
 pub(crate) fn catalog(table: &Table, column: usize, rows: u64) -> Option<ZoneTable> {
     let dtype = &table.meta.columns.get(column)?.vortex_dtype;
-    let stats = table.statistics(column)?.table_zone(rows, dtype)?;
-    let zone = Zone {
-        min: stats.min,
-        upper: stats.max.map(InclusiveUpper),
-        null_count: stats.null_count,
-        nan_count: stats.nan_count,
-        ..Zone::default()
-    };
+    let zone = table.statistics(column)?.table_zone(rows, dtype)?;
     ZoneTable::from_zones(
         dtype.clone(),
         [rows].into(),
@@ -58,24 +51,14 @@ pub(crate) fn zones(
 fn segment(data: &DuckDbStats, validity: &[DuckDbStats], rows: u64, dtype: &DType) -> Zone {
     // BaseStatistics distinguishes possible nulls from possible values.
     // StringStats keeps prefixes. Its adjusted upper bound need not occur.
-    let Some(stats) = DuckDbStats::merge_row_group_zone_stats(
+    DuckDbStats::merge_row_group_zone_stats(
         std::slice::from_ref(data),
         validity,
         rows,
         dtype,
         false,
-    ) else {
-        return Zone::default();
-    };
-    Zone {
-        min: stats.min,
-        upper: stats.max.map(InclusiveUpper),
-        null_count: stats.null_count,
-        nan_count: stats.nan_count,
-        min_exact: data.min_is_exact,
-        max_exact: data.max_is_exact,
-        ..Zone::default()
-    }
+    )
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
