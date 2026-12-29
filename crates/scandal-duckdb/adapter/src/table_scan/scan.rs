@@ -47,8 +47,7 @@ mod lookup;
 
 pub(super) struct Bound {
     deferred: Option<Arc<dyn Table>>,
-    metadata: Option<Arc<Files>>,
-    snapshot: Option<blake3::Hash>,
+    metadata: Option<(Arc<Files>, Option<blake3::Hash>)>,
     pub plan: Arc<Plan>,
     pub(super) rows: Cardinality,
     files: Arc<Files>,
@@ -112,7 +111,7 @@ impl Bound {
         let mut key = query.connection.to_le_bytes().to_vec();
         key.extend_from_slice(&query.active.to_le_bytes());
         if matches!(self.files.format, Source::Table(_)) {
-            key.extend_from_slice(self.snapshot?.as_bytes());
+            key.extend_from_slice(self.metadata.as_ref()?.1?.as_bytes());
         }
         for i in 0..self.files.list.locations.len() {
             if let Some(snapshot) = self.files.list.version(i) {
@@ -168,7 +167,6 @@ impl Bound {
             return Ok(Self {
                 deferred: None,
                 metadata: None,
-                snapshot: None,
                 plan: Arc::new(Plan::concat(dtype, vec![])?),
                 rows: Cardinality::Estimate(0),
                 files,
@@ -183,13 +181,14 @@ impl Bound {
                 vortex_bail!("{} expects a single location", table.name());
             };
             let open = table.open(path, &options, formats, &session, link)?;
-            let mut resolver = file.resolver();
-            *resolver.key.get_mut() = Some(Box::default());
-            let (table, metadata) = open.run(&resolver)?;
-            let snapshot = metadata
-                .as_ref()
-                .and(resolver.key.into_inner())
-                .map(|k| k.finalize());
+            *file.opening.lock() = Some(Box::default());
+            let (table, metadata) = open.run(&file)?;
+            let snapshot = file.opening.into_inner().map(|key| key.finalize());
+            let metadata = metadata.map(|files| (files, snapshot));
+            #[cfg(feature = "_test-harness")]
+            if let Some(commit) = crate::native_io::AFTER_TABLE_OPEN.take() {
+                commit();
+            }
             if let Lookup::Ready(plan) = table.plan(None)? {
                 let files = files.for_plan(&plan)?;
                 let rows = table
@@ -198,7 +197,6 @@ impl Bound {
                     .unwrap_or(Cardinality::Estimate(0));
                 let mut bound = Self::new(files, plan, rows, query);
                 bound.metadata = metadata;
-                bound.snapshot = snapshot;
                 return Ok(bound);
             }
             let plan = Arc::new(Plan::concat(table.dtype().clone(), vec![])?);
@@ -206,7 +204,6 @@ impl Bound {
                 rows: table.count().unwrap_or(Cardinality::Estimate(1)),
                 deferred: Some(table),
                 metadata,
-                snapshot,
                 plan,
                 files,
                 query: None,
@@ -279,7 +276,6 @@ impl Bound {
         Self {
             deferred: None,
             metadata: None,
-            snapshot: None,
             plan,
             rows,
             files,
@@ -297,7 +293,7 @@ impl Bound {
             return Ok((Arc::clone(&self.files), Arc::clone(&self.plan)));
         };
         let file = File::new(Arc::clone(&self.files), context);
-        let (plan, _) = table.plan(predicate)?.run(&file.resolver())?;
+        let (plan, _) = table.plan(predicate)?.run(&file)?;
         Ok((self.files.for_plan(&plan)?, plan))
     }
 
@@ -312,9 +308,7 @@ impl Bound {
         for i in 0..self.files.list.locations.len() {
             if self.files.list.version(i).is_none() {
                 if let Source::File(reader) = &self.files.format {
-                    reader
-                        .check(&self.files.list.locations[i])?
-                        .run(&file.resolver())?;
+                    reader.check(&self.files.list.locations[i])?.run(&file)?;
                 }
                 file.fetch(
                     Span {
@@ -514,6 +508,7 @@ impl Files {
 }
 
 pub(crate) struct File {
+    opening: Mutex<Option<Box<blake3::Hasher>>>,
     // One slot per pipeline worker. A read guard pins the descriptor
     // across pread. Drop a displaced descriptor before opening its successor.
     handles: Vec<RwLock<Option<(u32, SharedLocalFsFile)>>>,
@@ -535,6 +530,7 @@ impl File {
         Self {
             allocator: DuckDbAllocator::session_read(&files.session),
             handles: Vec::new(),
+            opening: Mutex::default(),
             context: ClientContextPtr(context),
             files,
         }
@@ -558,9 +554,7 @@ impl File {
             vortex_bail!("expected a file reader");
         };
         let i = index as usize;
-        format
-            .check(&files.list.locations[i])?
-            .run(&self.resolver())?;
+        format.check(&files.list.locations[i])?.run(self)?;
         let len = files.snapshot(i)?.len();
         let tail = if files.remote {
             Span::first(index, len, files.list.locations.len(), files.link())
@@ -679,6 +673,7 @@ impl File {
         {
             let file = Arc::new(File {
                 handles: Vec::new(),
+                opening: Mutex::default(),
                 files: Arc::clone(&self.files),
                 context: ClientContextPtr(self.context.0),
                 allocator: self.allocator.clone(),
@@ -1080,7 +1075,7 @@ impl super::TableBindState {
             .files
             .list
             .position_revision(Snapshot::position_revision)?;
-        if let Some(metadata) = &bound.metadata {
+        if let Some((metadata, _)) = &bound.metadata {
             metadata.validate_positions(&ClientContextPtr(context))?;
             token.push(':');
             token.push_str(

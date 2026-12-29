@@ -287,6 +287,13 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
             throw BinderException("%s: path must not be NULL", info.name);
         }
         files.push_back(StringValue::Get(input.inputs.at(0)));
+        // Replay stores the root verbatim. Keep userinfo and signed URLs out of it.
+        const auto &root = files.back();
+        if (root.find("://") != string::npos && root.find_first_of("@?#") != string::npos) {
+            input.table_function.verify_serialization = false;
+            input.table_function.serialize = nullptr;
+            input.table_function.deserialize = nullptr;
+        }
     } else {
         auto reader = MultiFileReader::CreateDefault(info.name);
         MultiFileOptions options;

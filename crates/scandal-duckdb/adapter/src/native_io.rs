@@ -544,5 +544,6 @@ mod tests {
 #[cfg(feature = "_test-harness")]
 thread_local! {
     pub static AFTER_PLAN_HIT: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+    pub static AFTER_TABLE_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub static BEFORE_SCAN: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
 }

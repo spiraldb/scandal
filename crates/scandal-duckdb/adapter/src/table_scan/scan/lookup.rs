@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Table metadata uses the same DuckDB handles and Load as file footers.
 
-use std::cell::RefCell;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -41,17 +40,23 @@ impl Files {
     }
 }
 
-pub(super) struct Resolver<'a> {
-    file: &'a File,
-    pub(super) key: RefCell<Option<Box<blake3::Hasher>>>,
-}
-
 impl File {
-    pub(super) fn resolver(&self) -> Resolver<'_> {
-        Resolver {
-            file: self,
-            key: RefCell::default(),
+    // Only the digest leaves the resolver. Metadata paths can be signed URLs.
+    #[expect(clippy::use_debug, reason = "Escaped fields in a query-local digest")]
+    fn observe<T: std::fmt::Debug>(&self, value: impl FnOnce() -> Option<T>) -> VortexResult<()> {
+        let mut opening = self.opening.lock();
+        if let Some(key) = opening.as_mut() {
+            match value() {
+                Some(value) => writeln!(key, "{value:?}")?,
+                None => *opening = None,
+            }
         }
+        Ok(())
+    }
+
+    fn token(&self) -> Option<String> {
+        let list = &self.files.list;
+        list.position_revision(Snapshot::position_revision).ok()
     }
 
     fn metadata(&self, paths: Vec<String>) -> Self {
@@ -60,64 +65,34 @@ impl File {
     }
 }
 
-impl Resolver<'_> {
-    // Keep only a digest of resolver observations. Paths can include signed URLs.
-    fn observe(&self, files: &Files) {
-        let mut key = self.key.borrow_mut();
-        for pin in files.list.pinned.iter() {
-            let Some(hash) = key.as_mut() else { return };
-            let Some(object) = pin.get().filter(|o| !o.revision.is_empty()) else {
-                *key = None;
-                return;
-            };
-            hash.update(b"R");
-            for part in [&object.name, &object.revision] {
-                hash.update(&part.len().to_le_bytes()).update(part);
-            }
-        }
-    }
-}
-
-impl Host for Resolver<'_> {
+impl Host for File {
     type Metadata = Arc<Files>;
 
     fn list(&self, path: &str) -> VortexResult<Vec<Entry>> {
-        let entries = self.file.context.list(path)?;
-        if let Some(key) = self.key.borrow_mut().as_mut() {
-            for e in &entries {
-                write!(
-                    key,
-                    "L{:?}{:?}{:?}{:?}",
-                    e.path, e.size, e.modified_ms, e.revision
-                )?;
-            }
-        }
+        let entries = self.context.list(path)?;
+        self.observe(|| Some((path, &entries)))?;
         Ok(entries)
     }
 
     fn sizes(&self, paths: &[String]) -> VortexResult<Vec<Option<u64>>> {
-        let context = Arc::new(ClientContextPtr(self.file.context.0));
-        let sizes = self.file.parallel(paths.to_vec(), move |path| {
+        let context = Arc::new(ClientContextPtr(self.context.0));
+        let sizes = self.parallel(paths.to_vec(), move |path| {
             // SAFETY: parallel joins all tasks before releasing this context.
             if unsafe { crate::cpp::duckdb_vx_interrupted(context.0) } {
                 vortex_bail!("DuckDB query interrupted")
             }
             context.path_size(&path)
         })?;
-        if let Some(key) = self.key.borrow_mut().as_mut() {
-            for (path, size) in paths.iter().zip(&sizes) {
-                write!(key, "S{path:?}{size:?}")?;
-            }
-        }
+        self.observe(|| Some((paths, &sizes)))?;
         Ok(sizes)
     }
 
     fn whole(&self, path: String, parse: Parser) -> VortexResult<(Arc<Value>, Self::Metadata)> {
-        let file = self.file.metadata(vec![path]);
+        let file = self.metadata(vec![path]);
         let mut reader = Reader::default();
         let cell = parse(file.size(&mut reader)?, file.files.link())?;
         let value = file.load(&cell, reader)?;
-        self.observe(&file.files);
+        self.observe(|| file.token())?;
         Ok((value, file.files))
     }
 
@@ -127,12 +102,12 @@ impl Host for Resolver<'_> {
         cell: Cell<Value>,
         immutable: bool,
     ) -> VortexResult<(Arc<Value>, Self::Metadata)> {
-        let file = self.file.metadata(paths);
+        let file = self.metadata(paths);
         if immutable {
             file.files.list.publish_immutable();
         }
         let value = file.load(&cell, Reader::default())?;
-        self.observe(&file.files);
+        self.observe(|| file.token())?;
         Ok((value, file.files))
     }
 }
