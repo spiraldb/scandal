@@ -57,7 +57,6 @@ pub struct Program {
     plan: Arc<Plan>,
     query: BoundQuery,
     decode: Vec<crate::plan::Decode>,
-    dynamic_projection: bool,
     projects_positions: bool,
     membership: Option<evaluation::Membership>,
     // An attained integer bound from a seat, in scalar request order.
@@ -80,8 +79,7 @@ impl Program {
             rates: Book::default(),
             plan,
             decode: query.decodes(&session),
-            projects_positions: matches!(&query.projection,Some((_,Output::Project(e))) if crate::kernel::project::expr_contains_row_idx(e)),
-            dynamic_projection: matches!(&query.projection,Some((_,Output::Project(e))) if crate::condition::is_dynamic(e)),
+            projects_positions: matches!(query.output(),Output::Project(e) if crate::kernel::project::expr_contains_row_idx(e)),
             query,
             membership,
             extrema,

@@ -416,6 +416,7 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
     evidence_cases::case(seed).map_err(|e| format!("evidence seed {seed}: {e}"))?;
     aggregate_cases::case(seed).map_err(|e| format!("aggregate seed {seed}: {e}"))?;
     list_cases::case(seed).map_err(|e| format!("list seed {seed}: {e}"))?;
+    dynamic_cases::shared(seed).map_err(|e| format!("shared seed {seed}: {e}"))?;
     dynamic_cases::case(seed).map_err(|e| format!("dynamic seed {seed}: {e}"))?;
     let mut rng = Random(seed ^ 0x31355ac2);
     let mut rows = vec![];

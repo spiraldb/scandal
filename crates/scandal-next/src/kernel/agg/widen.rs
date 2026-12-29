@@ -192,7 +192,7 @@ mod tests {
             AggRequest::expr(cast_expr, SumV2.bind(opts)),
         ];
         let mut actual = AccumulatorSet::try_new(&reqs)?;
-        actual.accumulate_batch(&batch, &mut ctx)?;
+        actual.accumulate_batch(&reqs, &batch, &mut ctx)?;
         let actual_out = actual.finish()?;
 
         // Oracle: explicitly materialize `Cast(col, f64)` and feed directly into Vortex accumulators.
@@ -266,7 +266,7 @@ mod tests {
             SumV2.bind(NumericalAggregateOpts::default()),
         )];
         let mut accs = AccumulatorSet::try_new(&reqs)?;
-        assert!(accs.accumulate_batch(&batch, &mut ctx).is_err());
+        assert!(accs.accumulate_batch(&reqs, &batch, &mut ctx).is_err());
         Ok(())
     }
 }

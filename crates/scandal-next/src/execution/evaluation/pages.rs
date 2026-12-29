@@ -71,7 +71,7 @@ pub(in crate::execution) fn extrema(
     query: &crate::query::BoundQuery,
     limit: u64,
 ) -> Vec<ArcSwapOption<Scalar>> {
-    let Some(Output::Aggregate { keys, requests }) = query.aggregate() else {
+    let Output::Aggregate { keys, requests } = query.output() else {
         return vec![];
     };
     if !keys.is_empty()
@@ -130,7 +130,7 @@ impl Program {
         if self.extrema.is_empty() {
             return;
         }
-        let Some(Output::Aggregate { requests, .. }) = self.query.aggregate() else {
+        let Output::Aggregate { requests, .. } = self.query.output() else {
             return;
         };
         let Ok(partials) = acc.export_partials() else {
@@ -156,7 +156,7 @@ impl Program {
     /// leaves the state unchanged. All rows must contribute. An attained bound
     /// wins even against inexact bounds that cannot improve it.
     fn extremum(&self, col: usize, plan: &ColumnPlan, at: &Arrived<'_>) -> Option<Arc<ColumnPlan>> {
-        let Some(Output::Aggregate { keys, requests }) = self.query.aggregate() else {
+        let Output::Aggregate { keys, requests } = self.query.output() else {
             return None;
         };
         if !keys.is_empty()
@@ -252,7 +252,7 @@ impl Program {
     fn only_validity(&self, i: usize, placeholder: bool) -> bool {
         let field = &self.query.columns[i];
         if i < self.query.projected {
-            let Some(Output::Aggregate { keys, requests }) = self.query.aggregate() else {
+            let Output::Aggregate { keys, requests } = self.query.output() else {
                 return false;
             };
             if !keys.is_empty()
@@ -424,7 +424,7 @@ impl Program {
                         && let Shape::Dict { codes, values } = elements.shape()
                         && !values.dtype().is_nullable()
                         && values.rows() != u64::MAX
-                        && let Some((_, Output::Project(expr))) = &self.query.projection
+                        && let Output::Project(expr) = self.query.output()
                         && field.element_nulls_only(expr)
                     {
                         // Null codes are the only source of nulls. Keep the domain
@@ -672,7 +672,7 @@ impl Program {
             .collect::<VortexResult<_>>()?;
         for (_, cells) in &mut found {
             cells.retain(|(i,..)|tested(*i) || self.query.uses_zone(*i) ||
-                matches!(self.query.aggregate(),Some(Output::Aggregate {keys,requests}) if !keys.is_empty()
+                matches!(self.query.output(),Output::Aggregate {keys,requests} if !keys.is_empty()
                     && requests.iter().any(|r|r.top_field_ordinal().is_some_and(|f|*fields[*i].path==[f]))));
         }
         for (start, node) in nodes {

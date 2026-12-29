@@ -302,7 +302,7 @@ impl File {
         };
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
-            let rate = book[&Work(Goal::Test(id))].get(test.generation());
+            let rate = book[&Work(Goal::Test(id))].get(test.revision());
             state.2[id.0 as usize].generation = rate.version;
             // Until both sides have a price, keep trying the test.
             // A measured zero cut cannot save even an unknown host cost.

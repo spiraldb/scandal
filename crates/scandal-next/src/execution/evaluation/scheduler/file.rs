@@ -3,8 +3,8 @@
 use super::*;
 #[path = "memory.rs"]
 pub(super) mod memory;
-use crate::kernel::unnest::Expansion;
 use crate::plan::AnyCell;
+use crate::query::Frozen;
 #[path = "advice.rs"]
 mod advice;
 #[path = "decide.rs"]
@@ -95,7 +95,7 @@ pub(crate) struct Strip {
     missing: AtomicUsize,
     left: AtomicUsize,
     projection: OnceLock<Projection>,
-    expansion: Mutex<Option<VortexResult<Arc<Expansion>>>>,
+    reading: Mutex<Vec<Option<Arc<Frozen>>>>,
     deferred: Mutex<Vec<(usize, Range<usize>)>>,
     ahead: Mutex<Option<bool>>,
     mark: Arc<AtomicU64>,
@@ -115,7 +115,7 @@ impl Scheduler {
             for c in program.query.conditions.iter() {
                 if c.page_test().is_none() {
                     cpu += program.rates[&Work(Goal::Test(c.id()))]
-                        .get(c.generation())
+                        .get(c.revision())
                         .filter()
                         .0
                         .unwrap_or(1.);
@@ -145,13 +145,13 @@ impl Scheduler {
         let workers = self.workers as f64;
         let output = if before_tests {
             0.
-        } else if program.query.aggregate().is_some() {
+        } else if program.query.is_aggregate() {
             1. - saved
         } else {
             // A projection also divides the host's row work. Its elapsed
             // return still charges the extra batch in full. Start at one
             // operation per projected column.
-            let (input, _) = program.query.projection.as_ref().unwrap();
+            let input = &program.query.input;
             cpu += program.rates[&Work(Goal::Host)]
                 .get(0)
                 .filter()
@@ -191,7 +191,7 @@ impl Scheduler {
             && !self.prefix
             && program.query.rows.is_none()
             && program.query.conditions.len() == usize::from(program.query.deletes)
-            && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
+            && let Output::Aggregate { keys, requests } = program.query.output()
             && keys.is_empty()
             && let Some(answer) = program
                 .plan
@@ -270,7 +270,7 @@ impl Scheduler {
                 if !self.prefix
                     && selected_rows.is_none()
                     && program.query.conditions.len() == usize::from(program.query.deletes)
-                    && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
+                    && let Output::Aggregate { keys, requests } = program.query.output()
                     && keys.is_empty()
                     && let Some(mut state) = root.scalar_state(
                         requests,
@@ -375,7 +375,7 @@ impl Scheduler {
                 && program.query.conditions.is_empty()
                 && let [column] = cols.as_slice()
                 && let Shape::Leaf(leaf) = column.1.shape()
-                && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
+                && let Output::Aggregate { keys, requests } = program.query.output()
                 && keys.is_empty()
                 && requests
                     .iter()
@@ -673,7 +673,7 @@ impl File {
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
                 projection: Default::default(),
-                expansion: Default::default(),
+                reading: Default::default(),
                 deferred: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
@@ -807,6 +807,7 @@ impl File {
                 d.advance(self.g + 1, expose)
             }
 
+            tests.refresh();
             let version = d.proof_version();
             // The same resident evidence can exclude a different set of pages after a delivery.
             let mut proofs = self.proofs.load_full().unwrap();
@@ -817,7 +818,7 @@ impl File {
             }
             let mut state = self.strip(i).state.lock();
             for (id, accept, reject) in &proofs.1 {
-                state.2[id.0 as usize].generation = tests.get(*id).generation();
+                state.2[id.0 as usize].generation = tests.get(*id).revision();
                 state.0 = state.0.difference(reject);
                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
                     state.1.push(*id)
@@ -1003,13 +1004,13 @@ impl File {
                         // Scalars consume the selection without splitting it into host batches.
                         if col < self.known.len()
                             && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
-                            && !matches!(program.query.aggregate(), Some(Output::Aggregate { keys, .. }) if keys.is_empty())
+                            && !matches!(program.query.output(), Output::Aggregate { keys, .. } if keys.is_empty())
                         {
                             #[cfg(test)]
                             super::tests::PREPARED.set(super::tests::PREPARED.get() + 1);
                             crate::decode::prepare::split_runs(
                                 array,
-                                program.query.aggregate().is_some(),
+                                program.query.is_aggregate(),
                                 &mut program.ctx.clone(),
                             )?;
                         }
@@ -1087,7 +1088,7 @@ impl File {
                         continue;
                     }
                     let c = tests.get(id);
-                    let version = c.generation();
+                    let version = c.revision();
                     let hits = match program.test_rows(
                         (
                             id,
@@ -1150,9 +1151,7 @@ impl File {
                     // turn places the partial between its neighbours.
                     if let Some(answer) = &self.partial {
                         if let Some(serial) = &d.serial {
-                            let mut state = serial.pop().unwrap();
-                            state.merge(answer, &mut program.ctx.clone())?;
-                            serial.push(state).unwrap();
+                            serial.lock().merge(answer, &mut program.ctx.clone())?;
                         } else {
                             let op = (self.g, goal);
                             let Some(credit) =
@@ -1178,7 +1177,7 @@ impl File {
                         continue;
                     }
                     let strip = self.strip(i);
-                    let out = &program.query.projection.as_ref().unwrap().1;
+                    let out = program.query.output();
                     let mut lanes = if d.prefix
                         || d.ordered
                         || !matches!(out, Output::Project(_) | Output::Aggregate { .. })

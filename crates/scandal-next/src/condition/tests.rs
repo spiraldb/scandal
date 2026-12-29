@@ -1347,3 +1347,73 @@ fn shared_predicate_uses_one_bound_for_different_arguments() -> VortexResult<()>
     assert!(!is_dynamic(&frozen));
     Ok(())
 }
+
+#[test]
+fn mutable_predicates_wait_for_their_guards() -> VortexResult<()> {
+    let expr =
+        vortex_functions::expr::dynamic_expression(Arc::new(Tightening::default()), vec![col("a")])
+            .bind(&root_dtype(Nullability::NonNullable))?;
+    assert!(may_fail(&expr));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Nested(Arc<AtomicI32>);
+impl std::fmt::Display for Nested {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nested")
+    }
+}
+
+impl vortex_functions::dynamic_expression::DynamicExpressionSource for Nested {
+    fn generation(&self) -> u64 {
+        0
+    }
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        let limit = self.0.clone();
+        dynamic(
+            CompareOperator::Lt,
+            move || Some(limit.load(Atomic::Relaxed).into()),
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            true,
+            col("0"),
+        )
+        .bind(scope)
+    }
+}
+
+#[test]
+fn nested_bounds_can_change_under_a_stable_predicate() -> VortexResult<()> {
+    let n = Arc::new(AtomicI32::new(12));
+    let dtype = root_dtype(Nullability::NonNullable);
+    let expr =
+        vortex_functions::expr::dynamic_expression(Arc::new(Nested(n.clone())), vec![col("a")])
+            .bind(&dtype)?;
+    let conditions = Conditions::compile(&dtype, None, &[Advice::new(expr)?])?;
+    let c = conditions.get(ConditionId(0));
+    let before = c.generation();
+    n.store(7, Atomic::Relaxed);
+    assert!(c.generation() > before);
+    Ok(())
+}
+
+#[test]
+fn ranking_must_have_a_stable_order() -> VortexResult<()> {
+    let expr = dynamic(
+        CompareOperator::Lt,
+        || Some(1i32.into()),
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+        true,
+        col("a"),
+    )
+    .bind(&root_dtype(Nullability::NonNullable))?;
+    assert!(
+        !crate::scan::OrderKey {
+            expr,
+            descending: false,
+            nulls_first: false
+        }
+        .supported()
+    );
+    Ok(())
+}

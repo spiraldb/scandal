@@ -325,7 +325,7 @@ impl Program {
         cols: &[Column],
         at: &Arrived<'_>,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(Output::Aggregate { keys, requests, .. }) = self.query.aggregate() else {
+        let Output::Aggregate { keys, requests, .. } = self.query.output() else {
             return Ok(None);
         };
         if rows == 0
@@ -444,6 +444,7 @@ impl Program {
         tables: &mut Tables,
     ) -> VortexResult<Arc<Answers>> {
         let mut ctx = self.ctx.clone();
+        self.query.conditions.refresh();
         let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
         *version = 0;
         // A catalog rejection may have stopped at the first failing test.
@@ -451,7 +452,7 @@ impl Program {
         for (i, c) in self.query.conditions.iter().enumerate() {
             // Sample before taking the snapshot so a concurrent change
             // can cause an extra refresh but never hide a newer bound.
-            let generation = c.generation();
+            let generation = c.revision();
             *version += generation;
             if i == answers.len() {
                 tables.through.push((generation, 0));

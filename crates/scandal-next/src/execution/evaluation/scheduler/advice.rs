@@ -1,28 +1,48 @@
 //! Settlement makes output eligible. A later hint may remove rows using
 //! only columns that have already arrived. Nothing waits for a hint.
 use super::*;
+use crate::query::{BoundQuery, Template};
 use vortex_mask::Mask;
 
 impl crate::condition::Condition {
     // Neighbours share the answer. Cutting a stretch cannot split this test.
     pub(super) fn page_test(&self) -> Option<usize> {
         match self.input.columns[..] {
-            [col] if !self.expands && !self.is_advice() && !self.can_fail() => Some(col),
+            [col] if !self.local() && !self.expands && !self.is_advice() && !self.can_fail() => {
+                Some(col)
+            }
             _ => None,
         }
     }
 }
 
 impl Strip {
-    // All decisions and host slices for this batch use the same live inputs.
-    pub(super) fn expansion(&self, expansion: &Arc<Expansion>) -> VortexResult<Arc<Expansion>> {
-        if !expansion.dynamic {
-            return Ok(expansion.clone());
+    // An expansion and any tests sharing sources with output bind at strip
+    // granularity. Independent host batches may observe later values.
+    pub(super) fn frozen(&self, query: &BoundQuery, batch: usize) -> Arc<Frozen> {
+        if let Template::Fixed(frozen) = &query.template {
+            return frozen.clone();
         }
-        self.expansion
-            .lock()
-            .get_or_insert_with(|| expansion.snapshot().map(Arc::new))
+        let batch = if query.conditions.iter().any(|c| c.local()) {
+            0
+        } else {
+            batch
+        };
+        let mut readings = self.reading.lock();
+        if batch >= readings.len() {
+            readings.resize_with(batch + 1, || None);
+        }
+        readings[batch]
+            .get_or_insert_with(|| query.freeze())
             .clone()
+    }
+
+    fn expansion(&self, program: &Program) -> VortexResult<Arc<crate::kernel::unnest::Expansion>> {
+        let frozen = self.frozen(&program.query, 0);
+        let Output::Unnest(e) = frozen.output()? else {
+            unreachable!()
+        };
+        Ok(e.clone())
     }
 }
 
@@ -40,17 +60,15 @@ impl Program {
         strip: &Strip,
         rows: &RowSet,
     ) -> VortexResult<Option<Vec<u64>>> {
-        let Some((_, Output::Unnest(e))) = &self.query.projection else {
+        if !self.query.expands() {
             return Ok(None);
         };
+        let e = strip.expansion(self)?;
         let array = e.count.build(rows.len() as usize, |col| {
             selected(&file.cols[col], &strip.decision.rows, rows)
         })?;
         let batch = file.positioned(rows, array)?;
-        strip
-            .expansion(e)?
-            .ends(batch, &mut self.ctx.clone())
-            .map(Some)
+        e.ends(batch, &mut self.ctx.clone()).map(Some)
     }
 
     fn test_batch(
@@ -62,14 +80,21 @@ impl Program {
         array: ArrayRef,
     ) -> VortexResult<Mask> {
         let c = self.query.conditions.get(id);
+        if c.local() {
+            let frozen = strip.frozen(&self.query, 0);
+            let proof = frozen.tests[id.0 as usize]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .map_err(Clone::clone)?;
+            return proof.filter(&array, &mut self.ctx.clone());
+        }
         if !c.expands {
             return c.filter(&array, &mut self.ctx.clone());
         }
-        let Some((_, Output::Unnest(e))) = &self.query.projection else {
-            unreachable!()
-        };
+
         let batch = file.positioned(rows, array)?;
-        let ends = strip.expansion(e)?.ends(batch, &mut self.ctx.clone())?;
+        let ends = strip.expansion(self)?.ends(batch, &mut self.ctx.clone())?;
         let mut previous = 0;
         Ok(Mask::from_indices(
             ends.len(),
@@ -137,7 +162,7 @@ impl Program {
         if self.query.top.is_some() && c.is_advice() && c.input.columns.len() > 1 {
             super::super::tests::FULL.set(super::super::tests::FULL.get() + 1);
         }
-        let version = c.generation();
+        let version = c.revision();
         let mut evaluated = 0;
         let mut unary = |rows: &Range<u64>, array: &ArrayRef, entries: Option<&Dictionary>| {
             evaluated += array.len() as u64;
@@ -178,6 +203,7 @@ impl Program {
             RowSet::union_all(hits)
         } else if let [col] = c.input.columns[..]
             && !c.expands
+            && !c.local()
             && (search.is_some() || !c.can_fail())
         {
             let array = selected(&cols[col], span, under)?;
@@ -222,9 +248,10 @@ impl File {
             return Ok(facts);
         }
         let rows = &strip.decision.rows;
+        d.program.query.conditions.refresh();
         for c in d.program.query.conditions.iter().filter(|c| c.is_advice()) {
             let seen = &mut facts.2[c.id().0 as usize];
-            let version = c.generation();
+            let version = c.revision();
             if version <= seen.generation || !c.is_usable() {
                 continue;
             }

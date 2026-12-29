@@ -17,7 +17,6 @@ use crate::fields::{apply_bound_rebound, rebind_bound_expr};
 use crate::kernel::project::{
     apply_bound_with_row_idx, execute_projected_array, expr_contains_row_idx,
 };
-use crate::plan::UnnestSpec;
 use crate::scan::Batch;
 use scandal_next_list::{Kind, Resolved};
 use vortex_array::arrays::PrimitiveArray;
@@ -59,7 +58,7 @@ impl Expansion {
         mut counts: Option<&mut Vec<u64>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Batch>> {
-        let spec = &self.spec;
+        let spec = self;
         let input = self.input_dtype(counts.is_some());
         let mut total = 0u64;
         let mut ends = Vec::new();
@@ -243,13 +242,13 @@ fn expand_struct_validity_with_run_end(
 fn finish_unnest_virtual_row(
     mut batch: Batch,
     ends_arr: ArrayRef,
-    spec: &UnnestSpec,
+    spec: &Expansion,
     counts: Option<&mut Vec<u64>>,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Batch>> {
     batch.rows.repeat(ends_arr.clone());
     if let Some(post_expr) = &spec.post_filter {
-        let post = batch.apply(post_expr)?;
+        let post = batch.apply(post_expr.as_ref().map_err(Clone::clone)?)?;
         let post_mask = post
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -281,8 +280,9 @@ fn finish_unnest_virtual_row(
             batch.rows.select(&run_keep_mask, Some(new_ends))?;
         }
     }
-    if !spec.projection.is_root() {
-        batch.array = execute_projected_array(batch.apply(&spec.projection)?, exec_ctx)?;
+    let projection = spec.projection.as_ref().map_err(Clone::clone)?;
+    if !projection.is_root() {
+        batch.array = execute_projected_array(batch.apply(projection)?, exec_ctx)?;
     }
     Ok(Some(batch))
 }

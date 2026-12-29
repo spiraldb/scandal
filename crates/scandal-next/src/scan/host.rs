@@ -477,7 +477,8 @@ impl OrderKey {
     /// Whether the scan can rank this expression without introducing errors.
     pub fn supported(&self) -> bool {
         let ty = self.expr.dtype();
-        !crate::condition::may_fail(&self.expr)
+        !crate::condition::is_dynamic(&self.expr)
+            && !crate::condition::may_fail(&self.expr)
             && (matches!(
                 ty,
                 DType::Primitive(..)

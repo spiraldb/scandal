@@ -155,7 +155,7 @@ use crate::plan::Plan;
 #[cfg(test)]
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
-use crossbeam_queue::{ArrayQueue, SegQueue};
+use crossbeam_queue::SegQueue;
 use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
@@ -219,7 +219,7 @@ pub(crate) struct Scheduler {
     ordered: bool,
     // The Groups gate admits exactly one ordered reducer. Hand its state
     // to the next strip even when another worker takes the turn.
-    serial: Option<Box<ArrayQueue<AccumulatorSet>>>,
+    serial: Option<Mutex<AccumulatorSet>>,
     prefix: bool,
     speculative: bool,
     advice: Vec<bool>,
@@ -344,12 +344,10 @@ impl Program {
         records.files.store(excluded, Relaxed);
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
         let serial = if ordered
-            && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
+            && let Output::Aggregate { keys, requests } = program.query.output()
             && keys.is_empty()
         {
-            let serial = Box::new(ArrayQueue::new(1));
-            serial.push(AccumulatorSet::try_new(requests)?).unwrap();
-            Some(serial)
+            Some(Mutex::new(AccumulatorSet::try_new(requests)?))
         } else {
             None
         };
@@ -466,7 +464,7 @@ impl Scheduler {
             .query
             .conditions
             .iter()
-            .map(|c| c.generation())
+            .map(|c| c.revision())
             .sum()
     }
 
@@ -514,7 +512,7 @@ impl Scheduler {
             && !self.first_trip(self.io.link.flying())
             && tests.iter().all(|t| {
                 self.program.rates[&Work(Goal::Test(t.id()))]
-                    .get(t.generation())
+                    .get(t.revision())
                     .trials
                     == 0
             })
@@ -539,7 +537,7 @@ impl Scheduler {
                 .query
                 .conditions
                 .iter()
-                .map(|c| book[&Work(Goal::Test(c.id()))].get(c.generation()).filter())
+                .map(|c| book[&Work(Goal::Test(c.id()))].get(c.revision()).filter())
                 .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
                 .map(|(_, cut, _)| 1. - cut)
                 .product::<f64>();
@@ -858,7 +856,7 @@ impl Scheduler {
         if !self.output.is_empty() {
             return Ok(Progress::Continue);
         }
-        let Some(Output::Aggregate { keys, requests }) = self.program.query.aggregate() else {
+        let Output::Aggregate { keys, requests } = self.program.query.output() else {
             return Ok(Progress::Done);
         };
         if !keys.is_empty() {
@@ -870,8 +868,7 @@ impl Scheduler {
                 if i == self.workers && self.sequence.load(Relaxed) == 0 {
                     let array = if let Some(serial) = &self.serial {
                         serial
-                            .pop()
-                            .unwrap()
+                            .lock()
                             .flush_partials(group_by_field_names(0, requests.len()))?
                     } else {
                         self.program.query.empty_group()?.unwrap()

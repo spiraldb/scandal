@@ -38,10 +38,14 @@ use vortex_functions::list_transform::ListTransform;
 /// parent fields needed to decide a post-filter are required before a limit.
 #[derive(Clone)]
 pub(crate) struct Expansion {
-    pub spec: UnnestSpec,
+    pub list_path: vortex_array::dtype::FieldPath,
+    pub null_handling: crate::plan::UnnestNullHandling,
+    pub element_filter: Option<BoundExpression>,
+    pub post_filter: Option<VortexResult<BoundExpression>>,
+    pub projection: VortexResult<BoundExpression>,
     pub element: DType,
     pub masks: UnnestMaskSplit,
-    pub predicates: Arc<Conditions>,
+    pub predicates: VortexResult<Arc<Conditions>>,
     pub column: usize,
     pub count: Input,
     post_input: Option<DType>,
@@ -71,7 +75,7 @@ impl Expansion {
             .chain([&spec.projection])
             .any(is_dynamic);
         let filter = spec.element_filter.as_ref().filter(|e| !is_dynamic(e));
-        let predicates = Conditions::bind(&mut Fields::new(element), filter, &[])?;
+        let predicates = Conditions::elements(element, filter)?;
         let post = spec
             .post_filter
             .as_ref()
@@ -88,47 +92,53 @@ impl Expansion {
             count,
             column: fields.take_list(list),
             element: element.clone(),
-            spec,
+            list_path: spec.list_path,
+            null_handling: spec.null_handling,
+            element_filter: spec.element_filter,
+            post_filter: spec.post_filter.map(Ok),
+            projection: Ok(spec.projection),
             masks,
-            predicates: Arc::new(predicates),
+            predicates: Ok(Arc::new(predicates)),
             post_input,
             dynamic,
         })
     }
 
-    pub fn snapshot(&self) -> VortexResult<Self> {
-        let mut snapshot = Snapshot::default();
+    // Errors belong to the expression. A preceding filter may leave no
+    // elements on which to evaluate it.
+    pub fn snapshot(&self, snapshot: &mut Snapshot) -> Self {
         let mut frozen = self.clone();
-        let spec = &mut frozen.spec;
-        if let Some(e) = &mut spec.element_filter
-            && is_dynamic(e)
-        {
-            *e = snapshot.freeze(e)?;
-            frozen.predicates = Arc::new(Conditions::bind(
-                &mut Fields::new(&self.element),
-                Some(e),
-                &[],
-            )?);
+        if let Some(e) = frozen.element_filter.take().filter(is_dynamic) {
+            frozen.predicates = snapshot
+                .freeze(&e)
+                .and_then(|e| Conditions::elements(&self.element, Some(&e)).map(Arc::new));
         }
-        if let Some(e) = &mut spec.post_filter {
-            *e = snapshot.freeze(e)?;
-        }
-        spec.projection = snapshot.freeze(&spec.projection)?;
+        frozen.post_filter = self
+            .post_filter
+            .iter()
+            .flatten()
+            .next()
+            .map(|e| snapshot.freeze(e));
+        frozen.projection = snapshot.freeze(self.projection.as_ref().unwrap());
         frozen.dynamic = false;
-        Ok(frozen)
+        frozen
+    }
+
+    pub fn predicates(&self) -> VortexResult<&Arc<Conditions>> {
+        self.predicates.as_ref().map_err(Clone::clone)
     }
 
     /// Null and empty lists may contribute a synthetic null element.
     pub fn null_passes(&self, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-        if !self.spec.null_handling.preserves_nulls() {
+        if !self.null_handling.preserves_nulls() {
             return Ok(false);
         }
-        if self.predicates.is_empty() {
+        if self.predicates()?.is_empty() {
             return Ok(true);
         }
         let null = ConstantArray::new(Scalar::null(self.element.as_nullable()), 1).into_array();
         Ok(!self
-            .predicates
+            .predicates()?
             .select_elements(RowSet::from_range(0..1), null, ctx)?
             .0
             .is_empty())
@@ -201,7 +211,7 @@ impl Expansion {
         counts: Option<&mut Vec<u64>>,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Batch>> {
-        let spec = &self.spec;
+        let spec = self;
         let m = decoded.array.len();
         if m == 0 {
             return Ok(None);
@@ -266,31 +276,32 @@ impl Expansion {
                 elements.len() as u64,
             )
             .map_err(|e| vortex_err!("invalid UNNEST lists: {e:?}"))?;
-        let predicates = &self.predicates;
         let synthetic = spec.null_handling.preserves_nulls()
             && map.spans().any(|l| {
                 l.kind() != Kind::Elements && l.unnest_count(spec.null_handling, true) != 0
             })
             && self.null_passes(exec_ctx)?;
         let project = self.input_dtype(counts.is_some()).is_some() && self.masks.project_element;
-        let (map, selected) = if map.rows().is_empty() || (!project && predicates.is_empty()) {
-            (map, None)
-        } else {
-            let selected = select_elements(elements, map.rows())?;
-            let (rows, filtered) =
-                predicates.select_elements(map.rows().clone(), selected, exec_ctx)?;
-            let selected = if project && !rows.is_empty() {
-                Some(materialize_filter_preserving_encodings(filtered, exec_ctx)?)
+        let (map, selected) =
+            if map.rows().is_empty() || (!project && self.predicates()?.is_empty()) {
+                (map, None)
             } else {
-                None
+                let selected = select_elements(elements, map.rows())?;
+                let (rows, filtered) =
+                    self.predicates()?
+                        .select_elements(map.rows().clone(), selected, exec_ctx)?;
+                let selected = if project && !rows.is_empty() {
+                    Some(materialize_filter_preserving_encodings(filtered, exec_ctx)?)
+                } else {
+                    None
+                };
+                let map = if rows.len() == map.rows().len() {
+                    map
+                } else {
+                    map.retain(&rows)
+                };
+                (map, selected)
             };
-            let map = if rows.len() == map.rows().len() {
-                map
-            } else {
-                map.retain(&rows)
-            };
-            (map, selected)
-        };
         self.assemble(decoded, &map, synthetic, selected, counts, exec_ctx)
     }
 }

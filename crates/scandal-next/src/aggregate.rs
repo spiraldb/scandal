@@ -209,7 +209,7 @@ impl Plan {
 
 impl BoundQuery {
     pub(crate) fn uses_zone(&self, column: usize) -> bool {
-        let Some((_, Output::Aggregate { keys, requests, .. })) = &self.projection else {
+        let Output::Aggregate { keys, requests, .. } = self.output() else {
             return false;
         };
         let field = &self.columns[column];
@@ -225,7 +225,7 @@ impl BoundQuery {
     }
 
     pub(crate) fn empty_group(&self) -> VortexResult<Option<ArrayRef>> {
-        if let Some((_, Output::Aggregate { keys, requests, .. })) = &self.projection
+        if let Output::Aggregate { keys, requests, .. } = self.output()
             && keys.is_empty()
         {
             return AccumulatorSet::try_new(requests)?

@@ -2,7 +2,7 @@
 //! above membership. The page then supplies one boolean per parent.
 use super::lists::element_pages;
 use super::*;
-use crate::DynamicExprUpdates;
+
 use crate::condition::{Conditions, may_fail};
 use crate::query::BoundQuery;
 use scandal_next_list::Resolved;
@@ -30,7 +30,8 @@ pub(crate) struct Membership {
 
 impl Membership {
     pub(crate) fn bind(query: &BoundQuery) -> Option<Self> {
-        let (input, Output::Project(expr)) = query.projection.as_ref()? else {
+        let input = &query.input;
+        let Output::Project(expr) = query.output() else {
             return None;
         };
         if input.columns.as_slice() != [0]
@@ -86,8 +87,7 @@ impl Membership {
                     .ok()?;
                 (args, body, true)
             };
-        if body.dtype().is_nullable() || may_fail(&body) || DynamicExprUpdates::new(&body).is_some()
-        {
+        if body.dtype().is_nullable() || may_fail(&body) || crate::condition::is_dynamic(&body) {
             return None;
         }
         let test = Conditions::compile(&DType::Struct(args.clone(), NonNullable), Some(&body), &[])
@@ -119,7 +119,7 @@ impl Membership {
         array: ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let input = &q.projection.as_ref().unwrap().0;
+        let input = &q.input;
         crate::recipes::apply(
             &input.build(array.len(), |_| Ok(array.clone()))?,
             &self.whole,
