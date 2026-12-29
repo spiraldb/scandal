@@ -11,7 +11,7 @@ from ._options import slices
 try:
     from polars._plr import _expr_nodes as ex, _ir_nodes as ir
 except ImportError:
-    ir = None
+    ex = ir = None
 
 
 class Unsupported(Exception):
@@ -91,6 +91,12 @@ def _batches(plan, advice=None):
 
 def _prepare(v, index, operation):
     table, predicate = _input(v, index)
+    # Leave cooperating scans in the join. A complete aggregate can still
+    # replace a subtree, in which case its source never publishes.
+    if "Rows" in operation:
+        fn = v.view_current_node().options[0]
+        if getattr(fn, "probes", None) or getattr(fn, "builds", None):
+            raise Unsupported
     plan = table.prepare(json.dumps(dict(filter=predicate, operation=operation, columns=list(v.get_schema()))))
     if plan is None:
         raise Unsupported

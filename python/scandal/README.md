@@ -51,7 +51,7 @@ Embedded authentication, URL queries and fragments are rejected.
 | Delta Lake table | `scan_delta(path)` with an optional `version` or `timestamp` (Unix milliseconds) |
 | Checkpointed DuckDB file | `scan_duckdb(path, table)` |
 
-Set `POLARS_MAX_THREADS` before importing Polars. Separate local and network pools each follow the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Retained reads and output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
+Set `POLARS_MAX_THREADS` before importing Polars. Separate local and network pools each follow the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Retained reads and output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection use the Polars Python IO plugin.
 
 `scan_parquet` accepts `hive_partitioning`, `hive_schema`, `include_file_paths`,
 `row_index_name`, `row_index_offset`, `n_rows`, `schema`, `missing_columns`
@@ -65,6 +65,13 @@ Polars 2.2 rejects the removed `allow_missing_columns` argument.
 Polars passes column names, a filter, a source prefix and a batch size hint. ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. ScanDAL sets a sorted hint only when the bound input proves a compatible order.
 
 ## Push operations into the scan
+
+On ordinary synchronous `collect()` and the ScanDAL engines, a finished scan
+can give other scans a set or range of matching integer keys. This works on
+unchanged, same-type keys up to 64 bits in unvalidated inner, semi, left,
+right and anti joins. No scan waits for another. Polars checks every match
+and preserves the requested order. Each collection has its own filters.
+Using `as_polars()` bypasses this rule.
 
 Ordinary `lf.collect()` recognizes a sliced sort over a scan, including
 `sort(...).head(n)`, `top_k` and `bottom_k`. The frame must retain the
@@ -97,7 +104,7 @@ that returns the base class can still use `scandal.collect`.
   (`+`, `-`, `*`), stop after a filtered prefix and expand one list with
   `explode`. Preserving empty lists alone stays in Polars.
 * Semi-joins with visible build keys can pass range hints to the probe scan.
-  Polars checks the matches. General joins stay in Polars.
+  Polars checks the matches.
 * `orders.gather([12, 3, 12])` can read those positions directly when physical
   positions equal visible row numbers. Gaps, filters and invalid indices
   require Polars' own indexing semantics.

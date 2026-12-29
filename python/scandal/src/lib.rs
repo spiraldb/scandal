@@ -7,9 +7,12 @@ use arrow::ipc::reader::StreamReader;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
+use scandal::condition::join::JoinFilter;
 use scandal::format::Options;
 use scandal::session::ScanSessionExt;
-use scandal_polars::{Batches, Credentials, Host, Prepared, SchemaIssue, Settings, Storage, Table};
+use scandal_polars::{
+    Batches, Credentials, Host, Joins, Prepared, SchemaIssue, Settings, Storage, Table,
+};
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
@@ -128,6 +131,20 @@ impl Stream {
     }
 }
 
+#[pyclass(frozen, from_py_object, weakref)]
+#[derive(Clone, Default)]
+struct Keys(JoinFilter);
+
+#[pymethods]
+impl Keys {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+type Links = Vec<(String, Keys)>;
+
 #[pyclass(frozen)]
 struct Binding(Arc<Table>);
 
@@ -179,6 +196,7 @@ impl Binding {
         self.0.prepare(request).map(|plan| Pushdown(Some(plan)))
     }
 
+    #[pyo3(signature = (columns, predicates, prefix, batch_size, joins=None))]
     fn scan(
         &self,
         py: Python<'_>,
@@ -186,10 +204,20 @@ impl Binding {
         predicates: Vec<Option<String>>,
         prefix: Option<u64>,
         batch_size: Option<usize>,
+        joins: Option<(Links, Links)>,
     ) -> PyResult<Stream> {
-        py.detach(move || self.0.scan(columns, &predicates, prefix, batch_size))
-            .map(Stream)
-            .map_err(error)
+        let links = |v: Links| v.into_iter().map(|(field, keys)| (field, keys.0)).collect();
+        let (probes, builds) = joins.unwrap_or_default();
+        let joins = Joins {
+            probes: links(probes),
+            builds: links(builds),
+        };
+        py.detach(move || {
+            self.0
+                .scan_with_joins(columns, &predicates, prefix, batch_size, joins)
+        })
+        .map(Stream)
+        .map_err(error)
     }
 }
 
@@ -250,6 +278,7 @@ fn bind(
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Keys>()?;
     module.add_function(wrap_pyfunction!(expand, module)?)?;
     module.add_function(wrap_pyfunction!(bind, module)?)?;
     Ok(())
