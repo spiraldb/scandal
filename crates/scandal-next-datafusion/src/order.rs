@@ -9,7 +9,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     AcrossPartitions, ConstExpr, EquivalenceProperties, PhysicalSortExpr,
 };
-use scandal_next::compile::MembershipClause;
+use scandal_next::condition::MembershipClause;
 use scandal_next::plan::{
     Evidence, FieldOrdinal, FloatOrder, NullsOrder, Plan, Shape, SortDirection,
 };
