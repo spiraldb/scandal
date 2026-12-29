@@ -142,7 +142,7 @@ impl Case {
 
     fn from_choices(seed: u64, host: Host, input: &[u8]) -> (Self, Table, Toy) {
         let mut rng = Rng::new(seed);
-        rng.choices = input.to_vec().into_iter();
+        rng.choices = Vec::from(input).into_iter();
         let rows = if Rng::new(seed ^ 0x51ae).one_in(256) {
             1 << rng.pick(&[13, 15, 17])
         } else if rng.one_in(20) {
