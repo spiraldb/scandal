@@ -12,6 +12,7 @@ use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::{BitBuffer, BufferMut, collect_bool_word};
 use vortex_error::VortexResult;
@@ -27,6 +28,15 @@ pub fn compare_columns(rows: &ArrayRef, expr: &BoundExpression) -> Option<Mask> 
         let key = expr.child(i);
         let field = fields.unmasked_field(key.physical_field(rows.dtype())?.0);
         let dict = field.as_opt::<Dict>()?;
+        // A nullable schema still admits pages with no null codes or entries.
+        for input in [dict.codes(), dict.values()] {
+            if !matches!(
+                input.validity().ok()?,
+                Validity::NonNullable | Validity::AllValid
+            ) {
+                return None;
+            }
+        }
         let codes = dict.codes().as_opt::<Primitive>()?;
         let mut values = dict.values().clone();
         if let Some(ext) = values.dtype().as_extension_opt() {
@@ -41,7 +51,7 @@ pub fn compare_columns(rows: &ArrayRef, expr: &BoundExpression) -> Option<Mask> 
             values.as_opt::<Primitive>()?.into_owned(),
         ))
     };
-    if expr.child(0).dtype() != expr.child(1).dtype() || expr.child(0).dtype().is_nullable() {
+    if expr.child(0).dtype() != expr.child(1).dtype() {
         return None;
     }
     let (a, x) = column(0)?;
@@ -281,6 +291,33 @@ mod tests {
         let got = super::compare_columns(&rows, &expr).unwrap();
         let want: Mask = (0..133).map(|i| x[i % 3] < y[i / 3 % 3]).collect();
         assert_eq!(got, want);
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_dictionaries_require_valid_codes_and_entries() -> VortexResult<()> {
+        let compare = |codes, values| -> VortexResult<_> {
+            let dict = DictArray::try_new(
+                PrimitiveArray::new(vortex_buffer::buffer![1u32, 0], codes).into_array(),
+                PrimitiveArray::new(vortex_buffer::buffer![3i32, 1], values).into_array(),
+            )?
+            .into_array();
+            let rows = StructArray::from_fields(&[("x", dict.clone()), ("y", dict)])?.into_array();
+            let expr = compare_with_mode(
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+                col("x"),
+                col("y"),
+            )
+            .bind(rows.dtype())?;
+            Ok(super::compare_columns(&rows, &expr))
+        };
+        assert_eq!(
+            compare(Validity::AllValid, Validity::AllValid)?,
+            Some(Mask::new_true(2))
+        );
+        assert!(compare(Validity::AllInvalid, Validity::AllValid)?.is_none());
+        assert!(compare(Validity::AllValid, Validity::AllInvalid)?.is_none());
         Ok(())
     }
 

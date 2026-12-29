@@ -62,8 +62,8 @@ impl ColumnFacts {
     }
 
     /// The ends of an ordered listing observe growth directly. Recurring
-    /// keys share an envelope. Only a population estimate may escape the
-    /// sample, even when the two files happen to be the entire listing.
+    /// keys share an envelope. The span informs selectivity but
+    /// supplies no proof, even for a listing of just two files.
     #[must_use]
     pub fn sample(self, last: Self, files: u64) -> Self {
         let separate = self.disjoint(&last);
@@ -75,6 +75,7 @@ impl ColumnFacts {
         };
         Self {
             distinct: keys.map(Cardinality::Estimate),
+            sampled_range: pair.bounds,
             ..Self::default()
         }
     }
@@ -220,6 +221,19 @@ mod tests {
         assert_eq!(recurring.distinct(Estimate(9)), None);
         assert_eq!(recurring.integer_bounds(), None);
         assert_eq!(recurring.null_count(), None);
+        let window = and(gt_eq(col("x"), lit(3_i64)), lt(col("x"), lit(6_i64)));
+        let scan = Estimate(40).estimate(&schema(), [&window], |_| recurring.clone());
+        assert_eq!(scan.cardinality(), Estimate(12));
+        assert_eq!(
+            scan.distinct(FieldOrdinal(0), &recurring, None),
+            Some(Estimate(3))
+        );
+        let nullable = or(eq(col("x"), lit(5_i64)), is_null(col("x")));
+        let scan = Estimate(40).estimate(&schema(), [&nullable], |_| recurring.clone());
+        assert_eq!(
+            scan.distinct(FieldOrdinal(0), &recurring, None),
+            Some(Estimate(1))
+        );
         let growing = bounds(1, 4).sample(bounds(17, 20), 5);
         assert_eq!(growing.distinct(Estimate(40)), Some(Estimate(20)));
         let missing = bounds(1, 4).sample(ColumnFacts::default(), 5);

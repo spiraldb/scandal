@@ -1,5 +1,8 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
+use vortex_array::arrays::runend::{
+    RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
+};
 use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd};
 use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
 use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
@@ -12,14 +15,15 @@ pub(crate) fn split_runs(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     if let Some(runs) = array.as_opt::<RunEnd>() {
-        // Group integer values directly. For projections keep the shared
-        // dictionary and materialize its piecewise index once per page.
+        // Group integers directly. For projections expand just the run
+        // numbers once, sharing the values across all output batches.
         *array = if grouped && array.dtype().is_int() {
             array.clone().execute::<PrimitiveArray>(ctx)?.into_array()
         } else {
-            let dict = runs.into_owned().to_dict(ctx)?;
-            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
-            DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array()
+            let ends = runs.ends().clone().execute::<PrimitiveArray>(ctx)?;
+            let indices = PrimitiveArray::from_iter(0..ends.len() as u64);
+            let codes = runend_decode_primitive(ends, indices, runs.offset(), array.len(), ctx)?;
+            DictArray::try_new(codes, runs.values().clone())?.into_array()
         };
     }
     Ok(())

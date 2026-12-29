@@ -906,9 +906,9 @@ fn fragmented_input_is_delivered_once_when_the_consumer_accepts_it() {
 #[test]
 fn only_projection_expands_runs_for_host_batches() {
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
-    let ends = PrimitiveArray::from_iter([2048u32, 4096]).into_array();
+    let ends = PrimitiveArray::from_iter([2048u32, 4100]).into_array();
     let entries = PrimitiveArray::from_iter([1i64, 2]).into_array();
-    let runs = RunEnd::try_new(ends, entries, &mut ctx)
+    let runs = RunEnd::try_new_offset_length(ends, entries, 3, 4096, &mut ctx)
         .unwrap()
         .into_array();
     for aggregate in [false, true] {
@@ -954,8 +954,14 @@ fn only_projection_expands_runs_for_host_batches() {
             }
         }
         assert_eq!(batches, if aggregate { 1 } else { 8 });
-        // Slicing a lazy piecewise index can expand the entire page for
-        // every host batch. Successive batches must share one expansion.
+        // Both endpoints cut through runs. The transition falls inside a
+        // batch, and all batches share a single expansion.
+        if !aggregate {
+            let indices = codes
+                .iter()
+                .flat_map(|a| a.as_slice::<u64>().iter().copied());
+            assert!(indices.eq((3..4099).map(|i| u64::from(i >= 2048))));
+        }
         for pair in codes.windows(2) {
             assert_eq!(
                 pair[0].as_slice::<u64>().as_ptr_range().end,
