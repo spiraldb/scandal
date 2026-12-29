@@ -9,7 +9,9 @@ use vortex_array::dtype::{BigCast, DType, DecimalDType, DecimalType, NativeDecim
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::builtin::numeric::Numeric;
-use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
+use vortex_array::scalar_fn::{
+    Arity, ChildName, ExecutionArgs, ReduceNode, ReduceNodeValidity, ScalarFnId, ScalarFnVTable,
+};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_decimal_value_type};
 use vortex_buffer::{Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -146,8 +148,9 @@ impl ScalarFnVTable for DecimalMath {
         true
     }
 
-    fn is_infallible(&self, _: &Output) -> bool {
-        false
+    // Even a validity-only consumer must observe arithmetic overflow.
+    fn validity<T: ReduceNode>(&self, _: &Output, _: &T) -> VortexResult<ReduceNodeValidity<T>> {
+        Ok(ReduceNodeValidity::Irreducible)
     }
 
     fn return_dtype(&self, out: &Output, args: &[DType]) -> VortexResult<DType> {

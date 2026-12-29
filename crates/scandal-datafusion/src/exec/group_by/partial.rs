@@ -14,7 +14,7 @@ use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{filter, is_not_null};
 use datafusion::common::{DataFusionError, Result as DFResult};
 
-use crate::exec::aggregate::{ScandalAggExpr, sum_array};
+use crate::exec::aggregate::{ScandalAggExpr, partial_array};
 use crate::exec::reconcile_column_array;
 
 pub fn convert_raw_group_by_record_batch(
@@ -39,9 +39,9 @@ pub fn convert_raw_group_by_record_batch(
 
     let mut columns: Vec<ArrowArrayRef> = Vec::with_capacity(output_schema.fields().len());
     for key_idx in 0..num_keys {
-        columns.push(reconcile_column_array(
-            raw_batch.column(key_idx),
-            output_schema.field(key_idx),
+        columns.push(partial_array(
+            Arc::clone(raw_batch.column(key_idx)),
+            output_schema.field(key_idx).data_type(),
         )?);
     }
 
@@ -85,19 +85,13 @@ pub fn convert_raw_group_by_record_batch(
             ScandalAggExpr::Min { .. }
             | ScandalAggExpr::MinExpr { .. }
             | ScandalAggExpr::Max { .. }
-            | ScandalAggExpr::MaxExpr { .. } => {
-                let Some(col) = raw_batch.columns().get(idx) else {
-                    return Err(DataFusionError::Internal(
-                        "Missing GroupBy aggregate column".to_string(),
-                    ));
-                };
-                columns.push(reconcile_column_array(col, output_schema.field(target))?);
-            }
-            ScandalAggExpr::Sum { .. } | ScandalAggExpr::SumExpr { .. } => {
+            | ScandalAggExpr::MaxExpr { .. }
+            | ScandalAggExpr::Sum { .. }
+            | ScandalAggExpr::SumExpr { .. } => {
                 let col = raw_batch.columns().get(idx).ok_or_else(|| {
-                    DataFusionError::Internal("Missing GroupBy SUM partial".to_string())
+                    DataFusionError::Internal("Missing GroupBy aggregate column".to_string())
                 })?;
-                columns.push(sum_array(
+                columns.push(partial_array(
                     Arc::clone(col),
                     output_schema.field(target).data_type(),
                 )?);
@@ -128,7 +122,7 @@ pub fn convert_raw_group_by_record_batch(
                     reconcile_column_array(cnt_col, cnt_field)?
                 };
                 columns.push(cnt_arr);
-                columns.push(sum_array(
+                columns.push(partial_array(
                     Arc::clone(sum_col),
                     output_schema.field(target + 1).data_type(),
                 )?);
@@ -152,7 +146,7 @@ pub fn convert_raw_group_by_record_batch(
                         filter(key.as_ref(), &valid)?,
                     )
                 };
-                let values = reconcile_column_array(&values, item)?;
+                let values = partial_array(values, item.data_type())?;
                 columns.push(Arc::new(ListArray::try_new(
                     Arc::clone(item),
                     offsets,

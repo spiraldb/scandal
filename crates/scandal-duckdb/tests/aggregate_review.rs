@@ -285,3 +285,30 @@ fn exact_averages_after_serialization() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn decimal_above_precision_within_i128() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let (_, files) = cases::overflow(dir.path(), 4, 1);
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for measure in ["min(d+d)", "max(d+d)", "sum(d+d)", "count(d+d)"] {
+        let query = |reader| {
+            run(
+                &conn,
+                &format!(
+                    "select {measure} from {reader}_parquet('{}')",
+                    files[0].display()
+                ),
+            )
+        };
+        let native = query("read");
+        let actual = query("scandal");
+        assert!(
+            native.is_err() && actual.is_err(),
+            "{measure} {native:?} {actual:?}"
+        );
+    }
+    Ok(())
+}

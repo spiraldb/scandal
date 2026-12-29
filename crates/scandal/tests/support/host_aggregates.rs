@@ -175,6 +175,7 @@ pub fn overflow(dir: &Path, scenario: usize, parts: usize) -> (RecordBatch, Vec<
         0 => [large, large, -large, -large],
         1 => [large, large, 0, 0],
         2 => [large, -large, -large, large],
+        4 => [large / 3 * 2, 0, 0, 0],
         _ => [large, large / 2, 0, 0],
     };
     let batch = RecordBatch::try_from_iter([

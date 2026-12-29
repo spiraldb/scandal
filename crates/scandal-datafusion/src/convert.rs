@@ -12,6 +12,7 @@ use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
+use scandal::kernel::decimal::{self, DecimalMath, Output};
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::scalar::NumericOperator;
@@ -114,13 +115,16 @@ impl ExpressionConverter {
                     .map(|e| (DecimalDType::new(precision, scale), e)))
             };
             if let (Some((l, a)), Some((r, b))) = (operand(bin.left())?, operand(bin.right())?) {
-                return Ok(scandal::kernel::decimal::arithmetic(
-                    op,
-                    l,
-                    r,
-                    DecimalDType::new(p, s),
-                    [a, b],
-                ));
+                // Arrow checks the signed accumulator at every operation. A
+                // successful result can have 39 digits at the precision cap.
+                let math = decimal::arithmetic(op, l, r, DecimalDType::new(p, s), [a, b]);
+                return Ok(math.map(|expr| {
+                    if p == 38 && expr.is::<DecimalMath>() {
+                        DecimalMath.new_expr(Output::checked_i128(op, s), expr.children().to_vec())
+                    } else {
+                        expr
+                    }
+                }));
             }
             return Ok(None);
         }
