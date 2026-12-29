@@ -125,10 +125,10 @@
       </g>
 
       <!-- Right: Host nodes -->
-      <g data-node="host-df" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Apache DataFusion 56 (scandal-datafusion)" data-detail="scandal_* SQL UDTFs, ScandalTable, physical rules (filters, dynamic join filters, struct subfields, aggregates, Top-N, LIMIT, UNNEST, PositionJoin/Take), statistics, ordering, local files and object_store.">
+      <g data-node="host-df" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Apache DataFusion 56 (scandal-datafusion)" data-detail="scandal_* SQL table functions, CREATE EXTERNAL TABLE ... STORED AS SCANDAL_* (registering existing files under a name), ScandalTable, optimizer rules (filters, dynamic join filters, struct subfields, aggregates, Top-N, LIMIT/OFFSET, UNNEST, PositionJoin/Take), statistics, ordering, task-pool MemoryReservation, local files and object_store.">
         <rect class="node-box" x="568" y="42" width="180" height="64" rx="5"/>
         <text x="580" y="62" class="svg-title">DataFusion 56</text>
-        <text x="580" y="77" class="svg-sub">scandal_* UDTFs · ScandalTable</text>
+        <text x="580" y="77" class="svg-sub">scandal_* · external tables</text>
         <text x="580" y="92" class="svg-sub">Tokio · object_store</text>
       </g>
       <g data-node="host-duck" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="DuckDB v2.0 (scandal-duckdb)" data-detail="scandal_*, scandal_take_*, and scandal_revision_* table functions; filters, dynamic join range and Bloom filters, struct subfields, aggregates, Top-N, LIMIT, UNNEST, statistics, progress, DuckDB FileSystem &amp; AsyncPool.">
@@ -137,7 +137,7 @@
         <text x="580" y="153" class="svg-sub">scandal_* · scandal_take_*</text>
         <text x="580" y="168" class="svg-sub">DuckDB FileSystem</text>
       </g>
-      <g data-node="host-polars" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Python Polars 2.2 (scandal-polars)" data-detail="scan_* LazyFrame functions for local files and tables; column projection, typed filters, prefix limits, ordered Arrow batches over the C Data Interface.">
+      <g data-node="host-polars" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Python Polars 2.2 (scandal-polars)" data-detail="scan_* LazyFrame functions for local files and tables; column projection, typed filters, prefix limits, automatic Top-N, and opt-in pushdowns via scandal.collect, StreamingEngine, and InMemoryEngine over the Arrow C Data Interface.">
         <rect class="node-box" x="568" y="194" width="180" height="64" rx="5"/>
         <text x="580" y="214" class="svg-title">Python Polars 2.2</text>
         <text x="580" y="229" class="svg-sub">scan_* LazyFrames</text>
@@ -293,22 +293,22 @@
       <tr>
         <td>Host</td>
         <td>Apache DataFusion 56 (<code>scandal-datafusion</code>)</td>
-        <td><code>scandal_*</code> UDTFs, <code>ScandalTable</code>, physical rules (filters, dynamic join filters, struct subfields, aggregates, Top-N, <code>UNNEST</code>, <code>Take</code>), statistics, ordering, metrics</td>
+        <td><code>scandal_*</code> functions, <code>CREATE EXTERNAL TABLE ... STORED AS SCANDAL_*</code>, <code>ScandalTable</code>, optimizer rules (filters, join filters, projections, aggregates, Top-N, <code>LIMIT</code>/<code>OFFSET</code>, <code>UNNEST</code>, <code>Take</code>), statistics, ordering, metrics</td>
       </tr>
       <tr>
         <td>Host</td>
         <td>DuckDB v2.0 (<code>scandal-duckdb</code>)</td>
-        <td><code>scandal_*</code>, <code>scandal_take_*</code>, <code>scandal_revision_*</code>, pushdowns, join Bloom filters, statistics, progress reporting, DuckDB <code>FileSystem</code> &amp; <code>AsyncPool</code></td>
+        <td><code>scandal_*</code>, <code>scandal_take_*</code>, <code>scandal_revision_*</code>, pushdowns, join range and Bloom filters, insertion order, position joins, statistics, progress reporting, DuckDB <code>FileSystem</code> &amp; <code>AsyncPool</code></td>
       </tr>
       <tr>
         <td>Host</td>
         <td>Python Polars 2.2 (<code>scandal-polars</code>)</td>
-        <td><code>scan_*</code> LazyFrame sources with column projection, typed filters, prefix limits, and ordered Arrow batches</td>
+        <td><code>scan_*</code> LazyFrame sources with column projection, typed filters, prefix limits, automatic Top-N, and opt-in pushdowns via <code>scandal.collect</code>, <code>StreamingEngine</code>, and <code>InMemoryEngine</code></td>
       </tr>
     </tbody>
   </table>
 </div>
-<p class="note">See the <a href="docs.html#formats">full format and host tables</a> for current limits.</p>
+<p class="note">See the <a href="docs.html#formats">format table</a> and the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/HOSTS.md">Host integration guide ↗</a> for current limits.</p>
 
 <h2 id="benchmarks">Benchmarks</h2>
 <p>Paired comparisons against each engine’s own reader are under way at scale factor 10+ (multiple files per table), all 100 million ClickBench rows, and Iceberg on local and simulated object storage. Every answer is verified equal, and both elapsed wall time and process CPU time are reported per query.</p>

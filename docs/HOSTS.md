@@ -134,159 +134,128 @@ Bind the schema from `Table::dtype`. A ready result from `plan(None)` gives a co
 
 ## Shipped hosts
 
+ScanDAL only reads. The sections below record how each shipped host binds, executes, and pushes work down, along with its exact limits.
+
 ### Apache DataFusion (56) — `crates/scandal-datafusion`
 
 Reference implementation: [`crates/scandal-datafusion/src/host.rs`](../crates/scandal-datafusion/src/host.rs).
 
-- **Architecture:** Execution partitions share one `Scan` with broadcast wakes (`notify_waiters`, not targeted wakes, because DataFusion may retain a partition stream without polling or dropping it). Local reads try an inline Linux `NOWAIT` read (handing short reads with their initialized prefix to Tokio blocking workers that loop while reads remain wanted and keep one checked handle per file, re-checking revision before releasing bytes). Remote reads run as `object_store` futures with `If-Match`/version checks. Pass the runtime worker count at bind to avoid per-bind cgroup reads. Scans share a `Memory` bank keyed by the DataFusion task memory pool.
-- **Entry points:**
-  - `register_rules(builder)` installs physical and logical rules (`PositionJoin`, `ScandalUnnestRule`, `RestoreFetch`, `PushTopN`, `AggregatePushdownRule`, `ScalarInputs`, `DeferProbe`, `PreaggregateJoinCounts`). Rules match concrete built-in function types (`SubstrFunc`, `GetFieldFunc`) rather than string names, pass lowered expressions through `ExpressionConverter::try_convert` to reject volatile UDFs, and restrict `DeferProbe` to a multi-input coalescer or sort-preserving merge directly above a scan consuming that join’s filter ID so nested partitioned joins cannot deadlock.
-  - `register_table_functions(&ctx, scandal_formats::defaults())` installs `scandal_parquet(path)`, `scandal_vortex(path)`, `scandal_arrow(path)`, `scandal_lance_file(path)`, `scandal_duckdb(path, table)`, `scandal_delta(path [, version | 'timestamp', epoch_ms])`, `scandal_iceberg(path [, snapshot_id | ref | 'timestamp', epoch_ms])`, `scandal_lance(path [, version])`, and `scandal_<name>(path)` for any additional registered reader.
-  - The same registration installs a `TableProviderFactory` per format under `SCANDAL_<name>`. For example, `CREATE EXTERNAL TABLE events STORED AS SCANDAL_PARQUET PARTITIONED BY (year INT) LOCATION 'events/' OPTIONS ('filename' 'path', 'position' 'pos')`. Reader options use their declared names, as in `OPTIONS ('snapshot_id' '10')` for `SCANDAL_ICEBERG`. File listings accept multiple locations. Untyped Hive keys are strings. A declared file ordering supplies its leading column.
-  - `ScandalTable` provides `open`, `open_with_store`, `open_in`, `open_in_with_formats`, `open_in_with_store`, `open_partitioned`, `open_table(state, path, name, &options, formats)`, `open_table_with_store`, `open_table_with_session`, `with_sort_order`, `with_position`, and `take`.
-- **Pushdowns & features:** Exact and fallible-guarded filters (`FloatOrder::ZerosEqual` for comparisons, `TotalOrder` for Top-N and `TotalOrderFloatExtremum` for float `MIN`/`MAX`, preserving DataFusion’s `fail_on_overflow` arithmetic); dynamic join filters with deferred probe fan-in; column, computed, and nested struct subfield projections (reading only requested leaves); scalar and grouped aggregates (per-measure `FILTER`, `DISTINCT` for `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`, left-join right-side count preaggregation); Top-N (including expression keys); shared `LIMIT` and `OFFSET`; `UNNEST`; directories, globs, and `object_store` URLs; union-by-name listings; cross-scan `Store`; cardinality and column `Statistics` populated from `kernel::cardinality` and resident `ZoneTable`s (including non-null proofs from exact filters); output ordering via `with_sort_order` plus inferred Parquet and Vortex column orders and equality constants in `EquivalenceProperties`; execution metrics exposed from `Scan::stats`; physical-position `Take` (`Gather`) and `PositionJoin`; stream cancellation.
-- **Current limits:**
-  - Distinct counts, sums and averages require compatible DataFusion list states and a final union. Different filtered keys can produce as many partial rows as inputs.
-  - Physical `with_fetch` applies separately to each partition. A tighter local fetch stays in DataFusion because the shared scan has one global bound. DataFusion passes logical skips with a fetch. Filtered or sparse prefixes use one global skip after counting survivors.
-  - Sorted input and physical positions give order within each scan partition. The sort hook can discharge a global sort on one partition. The scan has no reverse traversal. Top-N selects candidates in physical order, so its ranking keys do not establish output order. Streaming partial groups can repeat, and list lengths can vary. ScanDAL reports available key and parent bounds without assuming one output per group or parent. DataFusion assigns no fixed row ranges to shared scan partitions.
-  - External tables bind a nonempty file listing or a single table snapshot. Snapshots supply their own partition metadata. File columns follow the reader schema. ScanDAL does not supply primary or unique constraints, defaults or unbounded streams.
-  - DataFusion 56 exposes a memory pool without a value-buffer allocator. One non-spillable `MemoryReservation` mirrors the shared bank for scans, gathers, footers and manifests. It can overdraw, which can leave less room for other operators. Buffers retained after handoff are outside the bank.
-  - SQL table functions require a multi-thread Tokio runtime. Use external tables or `open_partitioned` for Hive keys and filenames. Empty file listings need a schema source.
-  - A DataFusion record batch stream has one Arrow schema. `with_arrow_schema` can request compatible dictionary or run-end types for the stream. There is no per-batch encoding negotiation, constant or sequence array type, or batch sequence field.
-  - Position joins preserve probe order and use one gather cursor per probe partition. A missing address removes a row, so a fetch on the result cannot cap the probe. The Rust `Take` interface accepts multiple announcements. The SQL join consumes one probe batch slice at a time.
-  - Live filters can remove entire groups by direct grouping columns. Scalar measures, grouped measures and Top-N winners depend on the full input. DataFusion checks their predicates above the reduction.
+#### Architecture
+
+- **Shared scan:** Execution partitions share one `Scan` with broadcast wakes (`notify_waiters`, not targeted wakes, because DataFusion may keep a partition stream without polling or dropping it).
+- **Local I/O:** Tries an inline Linux `NOWAIT` read first, handing short reads with their initialized prefix to Tokio blocking workers. Blocking workers loop while reads remain wanted, keep one checked handle per file, and re-check the revision before releasing bytes.
+- **Remote I/O:** Runs `object_store` futures with `If-Match`/version checks. Pass the runtime worker count at bind to avoid per-bind cgroup reads.
+- **Memory accounting:** Scans, gathers, footers, and manifests share a `Memory` bank keyed by the DataFusion task memory pool and mirrored into one non-spillable `MemoryReservation`.
+
+#### Entry points
+
+- `register_rules(builder)` installs physical and logical rules (`PositionJoin`, `ScandalUnnestRule`, `RestoreFetch`, `PushTopN`, `AggregatePushdownRule`, `ScalarInputs`, `DeferProbe`, `PreaggregateJoinCounts`).
+  - Rules match concrete built-in function types (`SubstrFunc`, `GetFieldFunc`) rather than string names and reject volatile UDFs through `ExpressionConverter::try_convert`.
+  - `DeferProbe` applies only to a multi-input coalescer or sort-preserving merge directly above a scan consuming that join’s filter ID, preventing deadlock on nested partitioned joins.
+- `register_table_functions(&ctx, formats)` installs both SQL table functions and external table factories from `Formats` (use `scandal_formats::defaults()` for the full bundle):
+  - **SQL functions:** `scandal_parquet(path)`, `scandal_vortex(path)`, `scandal_arrow(path)`, `scandal_lance_file(path)`, `scandal_duckdb(path, table)`, `scandal_delta(path [, version | 'timestamp', epoch_ms])`, `scandal_iceberg(path [, snapshot_id | ref | 'timestamp', epoch_ms])`, `scandal_lance(path [, version])`, and `scandal_<name>(path)` for added readers.
+  - **External tables (`SCANDAL_<name>`):** `CREATE EXTERNAL TABLE` registers existing files (or a single table snapshot) under a table name through a `TableProviderFactory` per format. For example: `CREATE EXTERNAL TABLE events STORED AS SCANDAL_PARQUET PARTITIONED BY (year INT) LOCATION 'events/' OPTIONS ('filename' 'path', 'position' 'pos')`.
+  - Reader options use their declared names (such as `OPTIONS ('snapshot_id' '10')` for `SCANDAL_ICEBERG`). File listings accept multiple locations; untyped Hive keys default to strings; a declared `WITH ORDER` supplies its leading column.
+- `ScandalTable` Rust API: `open`, `open_with_store`, `open_in`, `open_in_with_formats`, `open_in_with_store`, `open_partitioned`, `open_table(state, path, name, &options, formats)`, `open_table_with_store`, `open_table_with_session`, `with_arrow_schema`, `with_projection_pushdown`, `with_sort_order`, `with_position`, `position_revision`, `at_revision`, and `take`.
+
+#### Pushdowns and features
+
+- **Filters:** Exact and fallible-guarded filters (`FloatOrder::ZerosEqual` for comparisons, `TotalOrder` for Top-N, `TotalOrderFloatExtremum` for float `MIN`/`MAX`, preserving DataFusion’s `fail_on_overflow` arithmetic), plus dynamic join filters with deferred probe fan-in.
+- **Projections and lists:** Column, computed, and nested struct subfield projections (reading only requested leaves), plus `UNNEST`.
+- **Aggregates:** Scalar and grouped aggregates with per-measure `FILTER`, `DISTINCT` for `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX`, and left-join right-side count preaggregation.
+- **Ordering, limits, and Top-N:** Top-N (including expression keys), shared global `LIMIT` and `OFFSET`, declared `with_sort_order`, inferred Parquet and Vortex column orders, and equality constants in `EquivalenceProperties`.
+- **Storage and metadata:** Directories, globs, `object_store` URLs, union-by-name listings, cross-scan `Store`, execution metrics from `Scan::stats`, stream cancellation, and cardinality/column `Statistics` from `kernel::cardinality` and resident `ZoneTable`s (including non-null proofs from exact filters).
+- **Random access:** Physical-position `Take` (`Gather`) and automatic `PositionJoin` rewrite for bare inner equalities on a bound position column.
+
+#### Current limits
+
+- **Distinct aggregates:** Distinct `COUNT`, `SUM`, and `AVG` require compatible DataFusion list states and a final union; different filtered keys can emit as many partial rows as inputs.
+- **Limits and offsets:** Physical `with_fetch` applies per partition, so a tighter local fetch stays in DataFusion while the shared scan holds one global bound. Filtered or sparse prefixes apply one global skip after counting survivors.
+- **Ordering and partitioning:** Sorted input and physical positions hold within each scan partition; the sort hook discharges a global sort only on one partition. There is no reverse traversal, Top-N candidates arrive in physical order (so ranking keys do not establish output order), streaming partial groups can repeat, list lengths can vary, and shared scan partitions have no fixed row ranges.
+- **External tables:** Require a nonempty file listing or a single table snapshot (snapshots supply their own partition metadata). Declared file columns must match the reader schema. Primary/unique constraints, column defaults, and unbounded streams are rejected.
+- **Memory accounting:** DataFusion 56 has a memory pool but no value-buffer allocator. The single non-spillable `MemoryReservation` can overdraw for earliest-delivery progress, leaving less room for other operators, and buffers retained after handoff are outside the bank.
+- **SQL table functions:** Require a multi-thread Tokio runtime and do not accept Hive, `filename`, or `allow_empty` options (use `CREATE EXTERNAL TABLE` or `open_partitioned` for Hive keys and filenames; empty file listings fail without a schema source).
+- **Arrow export:** One Arrow schema per stream (`with_arrow_schema` can request compatible dictionary or run-end types). No per-batch encoding negotiation, constant/sequence array type, or batch sequence field.
+- **Position joins:** Preserve probe order with one gather cursor per probe partition. Missing addresses drop rows, so a fetch on the result cannot cap the probe. Rust `Take` accepts multiple announcements; SQL `PositionJoin` consumes one probe batch slice at a time.
+- **Live filters on reductions:** Runtime filters can prune groups by direct grouping columns, while predicates on scalar measures, grouped measures, and Top-N winners stay in DataFusion.
 
 ### DuckDB (v2.0) — `crates/scandal-duckdb`
 
 Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/scan.rs`](../crates/scandal-duckdb/adapter/src/table_scan/scan.rs).
 
-- **Architecture:** Each DuckDB pipeline task owns a `Worker` seat across callbacks, including blocked returns resumed through DuckDB’s interrupt state. Local reads run inline on pipeline workers after `Continue` and `Idle` (forwarding reader demand on output handoff) through DuckDB’s `FileSystem`, detecting Unix file replacement via `(dev, ino)` path checks at open and delivery and sharing only handles certified for concurrent positional reads. Remote reads run on DuckDB’s `AsyncPool` (falling back to pipeline workers if no async threads are available) with `CachingMode::CACHE_REMOTE_ONLY` and `RequestSizing::BY_READER` so DuckDB owns remote cache policy while preserving ScanDAL’s coalesced ranges (cold remote opens still incur DuckDB’s `HEAD` before the suffix `GET`). `ArrayExporter` exports Vortex batches directly into DuckDB `DataChunk`s with no Arrow detour, preserving `Dictionary` (via `ReusableDict`), `Constant`, `RunEnd`/`RLE`, `Sequence`, and zero-copy string views. `DuckDbAllocator` routes Vortex allocations through `duckdb_malloc` (the scan bank, idle pool and estimated conversion cache bytes count towards DuckDB’s `EXTENSION` memory), ordered pipelines publish `Batch::sequence` as the DuckDB batch index, and `TableScanSerialize` / `TableScanDeserialize` serialize pushed filters, projections, and unnest predicates via protobuf so common-subplan elimination never merges differently filtered scans. Scans share a `Memory` bank keyed by DuckDB’s buffer manager and its memory limit.
-- **Entry points:**
-  - `scandal_duckdb::initialize(&db)` uses the executable bundle. Calling `db.register_formats(session, formats)` with that bundle installs `scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file`, `scandal_duckdb`, `scandal_delta`, `scandal_iceberg`, `scandal_lance` (and `scandal_<name>` for added readers), along with `scandal_revision_*` and `scandal_take_*` for every registered function. Use `version` to pin Lance replay to a particular snapshot. Unversioned replay can select the latest manifest.
-- **Pushdowns & features:** Static, complex, and struct-extract filters (expression pushdown is gated on recursive `FunctionStability::CONSISTENT`, with `CONSISTENT_WITHIN_QUERY` allowed only as folded values, rather than DuckDB’s broad error/can-throw overload flag); dynamic join prefix-range and join Bloom filters; computed projections and nested struct subfield projection; scalar, grouped, and `DISTINCT` aggregates plus metadata-only fast path; Top-N (including computed keys and prefixes); `LIMIT`; `UNNEST`; late materialization (`file_row_number` / `position`) and `scandal_take_*` (`Gather`); `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, and connection-scoped shared `Store`; `TableScanStatistics` exposing resident bounds, `no_nulls`, and measured or estimated distinct counts without fabricating NDV from integer range widths (keeping `EXPLAIN` working even when Iceberg manifests are inaccessible); progress reporting (`TableScanProgress`, `0` to `100` by completed bytes); `EXPLAIN ANALYZE` counters; query interrupts.
-- **Current limits:**
-  - `scandal_delta`, `scandal_lance` and `scandal_iceberg` take a single location. File listing options including `filename`, `hive_partitioning`, `allow_empty` and `union_by_name` apply only to file readers.
-  - `scandal_take_*` shares one Gather and dispatches remote reads through DuckDB’s async pool. The table-in-out callback has no resumable interrupt state, so a worker waits for its requested batch.
-  - An inner equality join between an explicit position column and a UBIGINT input column uses the position reader. Other join conditions stay in DuckDB. A position identifies a row within a pinned snapshot.
-  - DuckDB 2.0 converts legacy Bloom and prefix range filters to expression filters before execution. Only integer keys expose a range bitmap to ScanDAL. String, date and decimal keys use DuckDB’s vector lookup.
-  - A whole projection needs matching result types and scalar semantics for every expression. Checked integer arithmetic, narrowing casts and unsupported functions stay in DuckDB. A runtime hint on grouped output may remove groups by their keys. It cannot filter individual contributions to a measure.
-  - Top-N requires stable, infallible keys. A partial order retains all boundary ties for DuckDB. A limit with advisory filters stays in DuckDB because only the host can count final matches.
-  - DuckDB receives single-value partitions for file names and Hive keys. Its `get_partition_stats` and `set_partitions_to_scan` callbacks work with an indexed partition list. Lazy listings have no complete resident list of per-file counts and bounds. DuckDB has no callback to request a missing partition statistic during optimization. ScanDAL prunes files at execution.
-  - `statistics_extended` exposes typed resident bounds, including struct children. Floating bounds need evidence excluding NaNs. Wide decimals and unsigned 64-bit integers use their DuckDB types. Vortex has no primitive 128-bit integer for a DuckDB HUGEINT key.
-  - `get_partition_data` supplies insertion order. DuckDB has no table function callback advertising a general sorted output. `set_scan_order` takes a row group traversal request.
-  - SQL and separately loaded extensions cannot register Rust `FileFormat` or `TableFormat` implementations at runtime.
-  - DuckDB picks a worse join order for TPC-DS Q17, Q25, Q29 and Q72 on Parquet when given more accurate estimates.
+#### Architecture
 
-### Python Polars (2.2)
+- **Workers and wakes:** Each DuckDB pipeline task owns a `Worker` seat across callbacks, including blocked returns resumed through DuckDB’s interrupt state.
+- **Local I/O:** Runs inline on pipeline workers after `Continue` and `Idle` (forwarding reader demand on output handoff) through DuckDB’s `FileSystem`, checking Unix `(dev, ino)` at open and delivery and sharing only handles certified for concurrent positional reads.
+- **Remote I/O:** Runs on DuckDB’s `AsyncPool` (falling back to pipeline workers if no async threads exist) with `CachingMode::CACHE_REMOTE_ONLY` and `RequestSizing::BY_READER`, keeping ScanDAL’s coalesced ranges while DuckDB owns remote cache policy (cold remote opens still incur DuckDB’s `HEAD` before the suffix `GET`).
+- **Native export and ordering:** `ArrayExporter` writes Vortex batches directly into DuckDB `DataChunk`s without an Arrow detour, preserving `Dictionary` (`ReusableDict`), `Constant`, `RunEnd`/`RLE`, `Sequence`, and zero-copy string views. Scans declare `INSERTION_ORDER` and publish `Batch::sequence` through `get_partition_data`.
+- **Memory and serialization:** `DuckDbAllocator` routes pointer-aligned Vortex allocations through `duckdb_malloc` (wider SIMD/Arrow alignments use Rust’s `std::alloc`, and local read buffers use DuckDB’s default allocator); the shared `Memory` bank (keyed by DuckDB’s buffer manager), idle buffer pool, and conversion cache count towards DuckDB’s `EXTENSION` memory. `TableScanSerialize` / `TableScanDeserialize` serialize pushed filters, projections, Top-N, reductions, and unnest state via protobuf so common-subplan elimination does not merge distinct scans.
 
-The [Python package](../python/scandal) combines the registered formats with
-[`scandal-polars`](../crates/scandal-polars). Each source binds a local
-listing or a table snapshot and returns a `pl.LazyFrame`. Polars receives the schema
-and the batch arrays through the Arrow C Data Interface. Buffer ownership passes to
-Polars without copying where the physical types agree.
+#### Entry points
 
-The process shares a scan pool sized from `pl.thread_pool_size()` and capped at
-available parallelism, a soft memory bank and a metadata store. Each worker pulls
-a read only when ready to perform it. Polars calls one generator serially per scan.
-Workers can scan and export concurrently, with one pending batch per seat.
-The iterator restores sequence order and cancels the scan on drop. Binding,
-starting a scan and waiting for batches release the GIL.
+- `scandal_duckdb::initialize(&db)` installs the optimizer extension and the default executable bundle (`scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file`, `scandal_duckdb`, `scandal_delta`, `scandal_iceberg`, `scandal_lance`).
+- `db.register_formats(session, formats)` registers `scandal_<name>`, `scandal_revision_<name>`, and `scandal_take_<name>` for every format in `formats`.
+- Pass `version` to pin Lance replay to a fixed snapshot; unversioned replay can pick the latest manifest.
 
-The Polars adapter opens local files. Each worker performs one synchronous
-range read at a time. On high-latency storage this caps concurrent requests
-at the number of workers. A remote host needs asynchronous range reads with
-independent I/O capacity. ScanDAL prices coalescing from observed transfer
-times and sizes when the host pulls a read.
+#### Pushdowns and features
 
-Polars' `register_io_source` supplies projected names (including predicate inputs),
-a predicate, a prefix length and a batch size hint. The package splits top-level
-row-local conjunctions and retains the original Polars expressions for residuals.
-ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
-intervals, literal membership and string tests representable by LIKE. Decimal
-thresholds use the column scale. Float comparisons use canonical NaNs and equal
-signed zeros. Polars applies residuals to each batch or, for windows and reductions,
-to the whole input. A simultaneous prefix applies before the predicate.
+- **Filters:** Static, complex, and struct-extract filters (gated on recursive `FunctionStability::CONSISTENT`, with `CONSISTENT_WITHIN_QUERY` allowed only as folded constants), plus dynamic join prefix-range and join Bloom filters.
+- **Projections and lists:** Whole and per-column computed projections, nested struct subfield projections, and `UNNEST`.
+- **Aggregates:** Scalar, grouped, and `DISTINCT` aggregates plus a metadata-only fast path, with single-value partition reporting for `filename` and Hive constants.
+- **Top-N and limits:** Top-N (including computed sort keys through projections and partial key prefixes) and `LIMIT`.
+- **Random access:** `file_row_number` / named `position` column, explicit `scandal_take_*` (`Gather`) sharing one gather across pipeline workers with overlapped remote `AsyncPool` fetches, and automatic lowering of inner equality joins on a bound `position` column to the take operator.
+- **Storage, statistics, and observability:** `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, connection-scoped shared `Store`, `TableScanStatistics` (resident bounds including struct children, `no_nulls`, and measured or estimated distinct counts without fabricating NDV from integer widths; keeps `EXPLAIN` working when Iceberg manifests are inaccessible), `TableScanProgress` (`0` to `100` by completed bytes), `EXPLAIN ANALYZE` counters, and query interrupts.
 
-For a height-only query Polars keeps the first field in the source schema. A
-private Null field occupies that position and is dropped from the public frame.
-This lets `select(pl.len())` request an empty physical projection. A request for
-the first data column still reads its values.
+#### Current limits
+
+- **Table formats and file options:** `scandal_delta`, `scandal_lance`, and `scandal_iceberg` take a single location. File listing options (`filename`, `hive_partitioning`, `allow_empty`, `union_by_name`) apply only to file readers.
+- **Position reads and joins:** `scandal_take_*` shares one `Gather` and overlaps remote fetches on `AsyncPool`, but DuckDB’s table-in-out callback has no resumable interrupt state so a worker waits for its requested batch. Automatic position-join lowering matches an inner equality join between an explicit `position` column and a `UBIGINT` column; other join conditions stay in DuckDB. Positions identify rows within a pinned snapshot.
+- **Join filters:** DuckDB 2.0 converts legacy Bloom and prefix-range filters to expression filters before execution. Only integer keys expose a prefix-range bitmap to ScanDAL; string, date, and decimal keys probe through DuckDB’s vector lookup.
+- **Projections and reductions:** Whole-projection pushdown requires matching result types and scalar semantics for every expression; checked integer arithmetic, narrowing casts, and unsupported functions stay in DuckDB. Runtime hints on grouped output can prune groups by key, not individual measure contributions.
+- **Top-N and limits:** Top-N requires stable, infallible keys; a partial key prefix retains boundary ties for DuckDB. A `LIMIT` alongside advisory filters stays in DuckDB because only DuckDB counts final matches.
+- **Partition stats and pruning:** DuckDB receives single-value partitions for `filename` and Hive keys, while `get_partition_stats` and `set_partitions_to_scan` expect an indexed partition list. Lazy listings have no complete resident per-file list and DuckDB has no callback to fetch missing partition stats during optimization, so ScanDAL prunes files at execution.
+- **Typed bounds:** `statistics_extended` exposes typed resident bounds (including struct children). Float bounds require evidence excluding NaNs; wide decimals and unsigned 64-bit integers use their DuckDB types; Vortex has no primitive 128-bit integer for a DuckDB `HUGEINT` key.
+- **Sort order:** `get_partition_data` supplies insertion order. DuckDB has no table-function callback advertising a general sorted column output (`set_scan_order` takes a row-group traversal request).
+- **Runtime registration:** SQL and separately loaded extensions cannot register Rust `FileFormat` or `TableFormat` implementations at runtime.
+- **Planner interaction:** DuckDB picks a worse join order for TPC-DS Q17, Q25, Q29, and Q72 on Parquet when given more accurate estimates.
+
+### Python Polars (2.2) — `crates/scandal-polars`, `python/scandal`
+
+The [Python package](../python/scandal) combines the registered formats with [`scandal-polars`](../crates/scandal-polars). Each `scan_*` function binds a local file listing or table snapshot and returns a `pl.LazyFrame` subclass (`ScanFrame`).
+
+#### Architecture
+
+- **Workers and ordering:** One process-wide scan pool sized from `pl.thread_pool_size()` (capped at available CPUs), one soft `Memory` bank, and one metadata `Store`. Workers scan and export concurrently with one pending batch per seat while Polars pulls serially from one generator; the iterator restores sequence order and cancels the scan on drop. Binding, starting a scan, and waiting for batches release the GIL.
+- **Zero-copy handoff and memory:** Schemas and batches cross via the Arrow C Data Interface without copying when physical types agree. Output buffers allocate through Polars’ own allocator capsule, so dropping a frame returns memory to Polars.
+- **Local I/O:** Opens local files only. Each worker runs one synchronous range read at a time, capping concurrent requests at the worker count on high-latency storage. ScanDAL still prices coalescing from observed transfer times and sizes when reads are pulled.
+- **IO plugin pushdowns:** `register_io_source` passes projected columns, a filter, a prefix length, and a batch size hint (ScanDAL ignores the batch size hint so pages are not split across exports).
+  - Top-level row-local conjunctions split into ScanDAL terms and original Polars residuals. ScanDAL evaluates typed comparisons, Boolean combinations, null/NaN checks, intervals, literal membership, and LIKE-representable string tests (canonical NaNs, equal signed zeros, decimal thresholds at column scale). Polars applies residuals per batch, or over the whole input for windows and reductions.
+  - When both a prefix and a predicate arrive, the prefix applies first so the predicate stays residual in Polars.
+  - To let `select(pl.len())` project zero physical columns (Polars keeps the first schema field alive), the wrapper prepends a private `pl.Null` field and drops it from the public frame.
 
 #### Choosing a Polars hook
 
 | Hook | Availability and execution |
 | --- | --- |
-| `polars.io.plugins.register_io_source` | Public, unstable. Both local engines call the generator on ordinary collection. The wrapper exposes `io_source` to identify a binding. Its private constructor `LazyFrame._scan_python_function` provides no parent plan. |
-| `pl.scan_external_reader` | Public, with unstable file readers. Both engines pass a projection, optional row index and signed pre-slice, filters and pipeline count. The reader can provide a file row count. The Top-N filter serializes as a display expression with one column and a `dynamic_pred` ID. Python cannot read the bound or evaluate the marker. |
-| `LazyFrameResolver.lazy()` | Public, unstable. Both engines resolve a schema, projection, limit, filters, filter-only columns and version to another LazyFrame before execution. An empty projection requests height. No parent or runtime filters are exposed. |
-| `PythonDatasetProvider` | Internal Rust dataset expansion at planning time, shared by local plans. It takes schema, projection, limit, filter columns, PyArrow predicate and version. No public Python registration. |
-| `LazyFrame.set_sorted` | Public assertion on both engines. ScanDAL reports a compatible leading order declared for the whole input, with known null placement or proof of no nulls. The IO plugin has no cardinality, statistics or per-column order callback. |
-| `LazyFrame.collect(engine=...)` | Public engine selection, unstable engine API. A caller can also set `pl.Config(engine_affinity=...)`. The private `post_opt_callback` receives an optimized `NodeTraverser`. Its `set_udf` returns a DataFrame and uses the in-memory executor even when streaming is requested. |
+| `polars.io.plugins.register_io_source` | Public, unstable. Both local engines call the generator on ordinary collection. The wrapper exposes `io_source` to identify a binding; its private constructor `LazyFrame._scan_python_function` provides no parent plan. |
+| `pl.scan_external_reader` | Public, with unstable file readers. Both engines pass a projection, optional row index and signed pre-slice, filters, and pipeline count. The Top-N filter serializes as a display expression with one column and a `dynamic_pred` ID; Python cannot read the bound or evaluate the marker. |
+| `LazyFrameResolver.lazy()` | Public, unstable. Both engines resolve a schema, projection, limit, filters, filter-only columns, and version to another `LazyFrame` before execution. Empty projection requests height; no parent or runtime filters are exposed. |
+| `PythonDatasetProvider` | Internal Rust dataset expansion at planning time, shared by local plans. Takes schema, projection, limit, filter columns, PyArrow predicate, and version. No public Python registration. |
+| `LazyFrame.set_sorted` | Public assertion on both engines. ScanDAL sets it when the whole bound input proves a compatible leading order with known null placement or proof of no nulls. The IO plugin has no cardinality, statistics, or per-column order callback. |
+| `LazyFrame.collect(engine=...)` | Public engine selection, unstable engine API (also selectable via `pl.Config(engine_affinity=...)`). The private `post_opt_callback` receives an optimized `NodeTraverser`; its `set_udf` returns a `DataFrame` and runs on the in-memory executor even when streaming is requested. |
 
-#### Join planning
+#### Join planning and synchronous pushdowns
 
-The package returns a LazyFrame subclass. When two direct scans with disjoint
-schemas join on same-type named columns, a following semi-join on a payload
-column can filter its owning input first. Both joins must be unordered and
-many-to-many. Construction sees validation and order options that the visitor
-omits. The rule leaves both joins lazy and preserves the original input sides.
-Polars can still share a common scan between the build and the probe.
+- **Automatic on `ScanFrame`:**
+  - Ordinary `lf.collect()` on Polars’ built-in local engines (`auto`, `streaming`, `in-memory`) inspects direct ranking chains (`sort(...).head(n)`, `top_k`, `bottom_k`, optionally under simple projection) and pushes them to ScanDAL Top-N. Background collection, custom engines, callbacks, and functions returning the base `pl.LazyFrame` bypass this check; no Polars class is modified. Use `lf.as_polars()` for APIs such as `pl.align_frames` that require the exact Polars class.
+  - On `ScanFrame.join`, when two direct scans with disjoint schemas join via an unordered, unvalidated (`m:m`) inner join on same-type named columns, a following semi-join on a payload column filters the owning scan first.
+- **Opt-in engines (`scandal.collect`, `StreamingEngine`, `InMemoryEngine`):**
+  - `scandal.collect(lf)` and `scandal.StreamingEngine()` inspect the optimized root via `PyLazyFrame.visit()` (checking visitor version `(16, 2)`, source identity, typed expressions, and options) and rewrite recognized whole plans onto the requested engine.
+  - `scandal.collect(lf, engine="in-memory")` and `scandal.InMemoryEngine()` also use `post_opt_callback` to replace matching subtrees under other Polars operations (each replaced subtree materializes a `DataFrame`). Streaming has no callback to replace an arbitrary subtree with a streaming source.
+  - **Top-N:** Sliced sorts pass every supported key (with direction and null placement; canonical NaNs, equal signed zeros) to `Wanted::TopN`; Polars performs the final sort and slice, retaining boundary ties in input order for stable sorts.
+  - **Aggregates:** `Emit::Aggregate` emits partial groups for Polars to merge: `len`, `count` (excludes nulls, includes NaNs), wrapping integer `sum` (promoting 8/16-bit integers to `Int64`, zero for empty groups), and `min`/`max` (ignoring float NaNs while tracking non-null counts). Float/decimal sums and `maintain_order` grouping stay in Polars.
+  - **Projections, slices, and `explode`:** `Emit::Project` shares DataFusion’s wrapping arithmetic kernel (`+`, `-`, `*`, comparisons, null/NaN checks). Filtered slices use `Wanted::First` through slice end; dense file slices use physical row intervals. Single-column `explode` uses `Emit::Unnest` for dropping null and empty lists, keeping null lists, or keeping both (`keep_empty=True, empty_as_null=False` stays in Polars).
+  - **Semi-join advice:** For a semi-join on same-type integer, float, or string columns from a materialized frame or direct ScanDAL build, ScanDAL passes whole-build key bounds as `Wanted::Candidates` while Polars rechecks tuple equality and preserves requested left order. General joins stay in Polars because inner joins omit `validate` from the visitor (pruning an unmatched duplicate could hide a uniqueness error) and the Python plugin lacks a runtime build-filter callback and planner cardinality hook.
+  - **Literal `gather`:** Unfiltered dense file prefixes use `Gather` on the pinned plan (negative indices require exact length). Late reads through joins need revision-bound physical ordinals from Polars.
 
-Polars streaming can publish a range, bitset or Bloom filter from the completed
-build to native Parquet readers. The Python source receives only static
-predicates. A file reader's row-count method supplies no equivalent planning
-hint. To avoid decoding unmatched payloads the plugin needs a probe-side
-callback carrying the build filter, key mapping, comparison semantics and
-readiness notification, plus a way to report scan cardinality to the planner.
-
-#### Synchronous collection
-
-The ScanDAL frame's ordinary `collect()` checks for a sliced sort, optionally
-under a simple projection, on the built-in local engines. It sees the full
-sort and slice through the same visitor as the explicit engines. The external
-reader marker lacks the limit, directions and tie keys. Reordering groups
-would change source order and cannot justify discarding a row on its own.
-Background collection, custom engines, callbacks and functions that return a
-base Polars frame bypass this automatic rule. No Polars class is modified.
-
-`scandal.collect(lf, engine="streaming")` and `scandal.StreamingEngine()` inspect
-the optimized root through `PyLazyFrame.visit()`. A recognized plan becomes a
-bound scan and a Polars finish on the requested engine. Default
-`scandal.collect(lf)` uses the same root recognition. Explicit in-memory collection
-uses `scandal.InMemoryEngine()` and the callback to replace matching subtrees.
-No callback replaces an arbitrary branch in the streaming graph. That needs a
-Polars hook accepting a streaming source in place of a subtree.
-
-The rules check visitor version (16, 2), source identity, typed expressions
-and operator options. An unsupported expression, residual predicate or source
-prefix prevents the combined rewrite. Ordinary IO pushdowns still apply.
-The adapter has no cost model.
-
-* Sliced sorts pass every supported key to `Wanted::TopN`. Polars sorts the
-  candidates and applies the offset and length. NaNs compare equal above other
-  numbers and signed zeros tie. Each key carries its direction and null placement.
-  Stable sorts retain all boundary ties in input order.
-* `Emit::Aggregate` produces partial groups for Polars to merge. Counts exclude
-  nulls and include NaNs. Float extrema ignore NaNs while a non-null count
-  distinguishes all-NaN from all-null inputs. Integer sums wrap at the Polars
-  result width, promote 8- and 16-bit integers to Int64 and return zero for
-  empty groups. Floating reductions that depend on accumulation order, decimal
-  sums and `maintain_order` grouping stay in Polars. Ordered partial groups
-  would need the first visible ordinal for every key.
-* `Emit::Project` uses the predicate binder and the wrapping arithmetic kernel
-  shared with DataFusion. A filtered slice requests `Wanted::First` through
-  the slice end. Dense file slices use a physical row interval. Single-column
-  `explode` uses `Emit::Unnest` for dropping both null and empty lists,
-  keeping null lists, or keeping both.
-* For a semi-join on same-type integer, float or string columns, a materialized
-  frame or direct ScanDAL build supplies key bounds as `Wanted::Candidates`.
-  A scan build materializes its keys once. Polars rechecks tuple equality and
-  preserves requested left order. Inner joins omit `validate` from the visitor.
-  Pruning an unmatched duplicate could hide a uniqueness error. General join
-  filtering needs visible validation and a runtime build-key publication hook.
-* Literal gathers over unfiltered files use `Gather` within a proven dense
-  prefix of the same pinned plan. Negative indices require the exact length.
-  Late reads through joins need revision-bound physical ordinals from Polars.
-
-The [SF10 comparison](../benchmarks/polars/README.md) checks ScanDAL against
-native Parquet with both Polars engines.
+The [SF10 comparison](../benchmarks/polars/README.md) checks ScanDAL against native Parquet with both Polars engines.

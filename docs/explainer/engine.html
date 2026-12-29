@@ -41,45 +41,35 @@ let scan = Scan::open(Arc::new(plan), query, config)?;
 let mut worker = scan.worker();
 // Drive worker.step(|| clock_ns()) and scan.next_read(clock_ns())</code></pre>
 
-    <h2 id="drivers">DataFusion, DuckDB and Polars today</h2>
-    <p>DataFusion and DuckDB accept an explicit <code>Formats</code> registry. The executable chooses which file and table readers to include. A table and file can share a name. With both Lance readers registered, <code>scandal_lance</code> opens a dataset and <code>scandal_lance_file</code> opens a file. DuckDB exposes <code>scandal_take_*</code> and <code>scandal_revision_*</code> for physical addresses within a snapshot. Python Polars wraps the same formats in <code>scan_*</code> functions returning <code>pl.LazyFrame</code>s.</p>
-    <div class="tbl-scroll">
-      <table class="tbl stack">
-        <thead><tr><th>Host</th><th>SQL functions &amp; entry points</th><th>Pushed down today</th><th>Current limits (be upfront)</th></tr></thead>
-        <tbody>
-          <tr>
-            <td data-th="Host"><strong>Apache DataFusion 56</strong><br>(<code>scandal-datafusion</code>)</td>
-            <td data-th="SQL functions &amp; entry points"><code>scandal_parquet</code>, <code>scandal_vortex</code>, <code>scandal_arrow</code>, <code>scandal_lance_file</code>, <code>scandal_duckdb</code>, <code>scandal_delta</code>, <code>scandal_iceberg</code>, <code>scandal_lance</code>, and <code>scandal_&lt;name&gt;</code> for custom readers; <code>ScandalTable</code> + <code>register_rules</code>.</td>
-            <td data-th="Pushed down today">Exact &amp; fallible-guarded filters, dynamic join filters with deferred probe fan-in, computed and nested struct subfield projections, scalar/grouped/<code>COUNT(DISTINCT)</code> aggregates, Top-N (including expression keys), single-partition <code>LIMIT</code>, <code>UNNEST</code>, directories/globs/<code>object_store</code> with <code>If-Match</code> checks, union-by-name, shared <code>Store</code>, cardinality/column stats, output ordering (<code>with_sort_order</code> plus inferred Parquet/Vortex orders), execution metrics, <code>Take</code> (<code>Gather</code>) and <code>PositionJoin</code>.</td>
-            <td data-th="Current limits (be upfront)">No <code>FileFormatFactory</code> / <code>CREATE EXTERNAL TABLE</code>. Soft memory bank (not DataFusion’s hard <code>MemoryReservation</code>). SQL table functions need a multi-thread Tokio runtime and do not expose Hive/<code>filename</code>/<code>allow_empty</code> options (<code>open_partitioned</code> is Rust-only).</td>
-          </tr>
-          <tr>
-            <td data-th="Host"><strong>DuckDB v2.0</strong><br>(<code>scandal-duckdb</code>)</td>
-            <td data-th="SQL functions &amp; entry points"><code>scandal_parquet</code>, <code>scandal_vortex</code>, <code>scandal_arrow</code>, <code>scandal_lance_file</code>, <code>scandal_duckdb</code>, <code>scandal_delta</code>, <code>scandal_iceberg</code>, <code>scandal_lance</code>, and <code>scandal_&lt;name&gt;</code> for custom readers, plus <code>scandal_revision_*</code> and <code>scandal_take_*</code>.</td>
-            <td data-th="Pushed down today">Static, complex &amp; struct-extract filters, dynamic join prefix-range and join Bloom filters, computed projections &amp; nested struct subfield projection, scalar/grouped/<code>DISTINCT</code> aggregates + metadata fast path, Top-N (column keys), <code>LIMIT</code>, <code>UNNEST</code>, physical-position late materialization &amp; <code>scandal_take_*</code>, DuckDB <code>FileSystem</code> + <code>AsyncPool</code>, <code>filename</code>/<code>hive_partitioning</code>/<code>allow_empty</code>/<code>union_by_name</code> on file readers, connection-scoped shared <code>Store</code>, planner statistics, progress reporting, <code>EXPLAIN ANALYZE</code> counters, query interrupts.</td>
-            <td data-th="Current limits (be upfront)"><code>scandal_delta</code>, <code>scandal_lance</code> and <code>scandal_iceberg</code> take a single location each. <code>scandal_take_*</code> runs synchronously. Direct Bloom table filters are unsupported (join Bloom filters are supported). Top-N skips computed keys and dynamic-filter queries. Scans declare <code>NO_ORDER</code>. DuckDB picks a worse join order for TPC-DS Q17, Q25, Q29 and Q72 on Parquet when given more accurate estimates.</td>
-          </tr>
-          <tr>
-            <td data-th="Host"><strong>Python Polars 2.2</strong><br>(<code>scandal-polars</code>)</td>
-            <td data-th="SQL functions &amp; entry points"><code>scan_parquet</code>, <code>scan_vortex</code>, <code>scan_arrow</code>, <code>scan_lance_file</code>, <code>scan_lance</code>, <code>scan_delta</code>, <code>scan_iceberg</code>, <code>scan_duckdb</code>.</td>
-            <td data-th="Pushed down today">Column projection, typed filters over row-local conjunctions, prefix limits, height-only empty projections, ordered Arrow batches over the C Data Interface.</td>
-            <td data-th="Current limits (be upfront)">Local files only. Nonzero slice offsets, computed projections, aggregates, Top-N, unnesting, dynamic join filters and planner statistics stay in Polars.</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <h2 id="drivers">DataFusion, DuckDB and Polars</h2>
+    <p>ScanDAL only reads. DataFusion and DuckDB accept an explicit <code>Formats</code> registry, so the embedding program chooses which file and table readers to include. When a table and file share a name (such as both Lance readers), <code>scandal_lance</code> opens a dataset and <code>scandal_lance_file</code> opens a file.</p>
+    <ul>
+      <li><strong>Apache DataFusion 56</strong> (<code>scandal-datafusion</code>): <code>register_table_functions</code> installs both <code>scandal_*</code> SQL table functions and <code>SCANDAL_*</code> external table factories so <code>CREATE EXTERNAL TABLE</code> registers existing files under a name (including Hive partitions, <code>filename</code>, and <code>position</code>). <code>register_rules</code> pushes filters, dynamic join filters, projections, aggregates, Top-N, global <code>LIMIT</code>/<code>OFFSET</code>, <code>UNNEST</code>, and position joins, while a task-pool <code>MemoryReservation</code> mirrors the shared bank.</li>
+      <li><strong>DuckDB v2.0</strong> (<code>scandal-duckdb</code>): <code>scandal_duckdb::initialize(&amp;db)</code> and <code>register_formats</code> install <code>scandal_*</code>, <code>scandal_revision_*</code>, and <code>scandal_take_*</code>. Scans deliver batches in <code>INSERTION_ORDER</code> through DuckDB’s <code>FileSystem</code> and <code>AsyncPool</code> and push filters, join range and Bloom filters, computed projections, aggregates, Top-N (with computed keys), <code>LIMIT</code>, <code>UNNEST</code>, and position joins.</li>
+      <li><strong>Python Polars 2.2</strong> (<code>scandal-polars</code>, <code>python/scandal</code>): <code>scan_*</code> functions return a <code>pl.LazyFrame</code> subclass over local files and tables. Ordinary <code>collect()</code> pushes column projection, typed filters, prefix limits, and sliced sorts (Top-N); <code>scandal.collect</code>, <code>StreamingEngine</code>, and <code>InMemoryEngine</code> add aggregates, computed projections, slices, <code>explode</code>, semi-join bounds, and literal <code>gather</code>.</li>
+    </ul>
+    <p>See the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/HOSTS.md">Host integration guide ↗</a> for the complete pushdown matrix and host limits.</p>
 
     <h3 id="agreement">Registering in DataFusion</h3>
-    <pre><code>let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
+    <pre><code>use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::SessionContext;
+use scandal::format::Formats;
+use scandal_datafusion::{register_rules, register_table_functions};
+use scandal_duckdb_format::DuckDb;
+use scandal_parquet::Parquet;
+
+let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
 let ctx = SessionContext::new_with_state(state);
 register_table_functions(&amp;ctx, Formats::new().file(Parquet).file(DuckDb))?;
 
+// CREATE EXTERNAL TABLE registers existing files under a name.
+ctx.sql("CREATE EXTERNAL TABLE lineitem STORED AS SCANDAL_PARQUET LOCATION 'data/lineitem.parquet'").await?;
 let df = ctx
-    .sql("SELECT COUNT(*) FROM scandal_parquet('data/lineitem.parquet') WHERE l_quantity &lt; 24")
+    .sql("SELECT COUNT(*) FROM lineitem WHERE l_quantity &lt; 24")
     .await?;</code></pre>
 
     <h3 id="rank">Physical positions and late materialization in SQL</h3>
-    <p>Both hosts let a narrow scan emit physical positions and pass them back into <code>Gather</code> for late materialization. In DuckDB, for instance, a query can filter first and fetch wide columns afterward with <code>scandal_take_parquet</code>:</p>
+    <p>Both DataFusion and DuckDB let a narrow scan emit physical positions and rewrite bare inner equality joins on a bound position column into <code>Gather</code>. DuckDB also exposes <code>scandal_take_*</code> over tables of positions:</p>
     <pre><code>CREATE TABLE hits AS
   SELECT pos FROM scandal_parquet('data/lineitem.parquet', position := 'pos')
   WHERE l_orderkey = 1;
@@ -89,7 +79,18 @@ SELECT * FROM scandal_take_parquet(
   (SELECT pos FROM hits),
   position := 'pos'
 );</code></pre>
-    <p>In DataFusion, the <code>PositionJoin</code> physical rule recognizes a bare inner equality on a scan’s named position column and rewrites it automatically into a <code>Take</code> backed by <code>Gather</code>.</p>
+    <p>In DataFusion, the <code>PositionJoin</code> physical rule rewrites a bare inner equality on a scan’s named position column into a <code>Take</code> backed by <code>Gather</code>. In Python Polars, <code>scandal.scan_*</code> works with both local engines and opt-in pushdown engines:</p>
+    <pre><code>import polars as pl
+import scandal
+
+orders = scandal.scan_parquet("data/orders/*.parquet")
+with pl.Config(engine_affinity=scandal.StreamingEngine()):
+    totals = (
+        orders.filter(pl.col("o_orderstatus") == "F")
+        .group_by("o_custkey")
+        .agg(pl.col("o_totalprice").sum())
+        .collect()
+    )</code></pre>
 
     <h2 id="metrics">What stays in the host plan</h2>
     <pre><code>FinalAggregate SUM(partial_0)     1 partial in, 1 row out
