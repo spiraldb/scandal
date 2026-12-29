@@ -1,6 +1,10 @@
 //! Run alone with --test-threads=1 for process-wide FileHandle counters.
+#[cfg(unix)]
+use scandal_duckdb_adapter::extension::native_io::AFTER_TABLE_OPEN;
 use std::ffi::c_void;
 use std::io::{Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::thread;
 
 use parquet::file::properties::WriterProperties;
@@ -731,6 +735,57 @@ fn sources_case_and_hive_shadowing() -> VortexResult<()> {
             &rows(&conn, &sql.replace('@', "scandal_parquet"))?,
             &sql,
         );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn common_subplans_pin_tables() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let dir = tempdir()?;
+    let root = dir.path();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let ice = data.join("scandal-iceberg/tests/data/address/metadata");
+    let meta = root.join("metadata");
+    std::fs::create_dir(&meta)?;
+    for file in ["0", "1", "list", "old.list", "m0", "m1"] {
+        symlink(ice.join(file), meta.join(file))?;
+    }
+    // Keep the same schema so only the snapshot distinguishes the two binds.
+    let json = std::fs::read_to_string(ice.join("v2.metadata.json"))?
+        .replace(r#""schema-id": 0,"#, r#""schema-id": 1,"#);
+    let prior = json.replacen("snapshot-id\": 10", "snapshot-id\": 9", 1);
+    std::fs::write(meta.join("v1.metadata.json"), prior)?;
+    std::fs::write(root.join("next"), json)?;
+    let delta = data.join("scandal-delta/tests/data");
+    symlink(delta.join("ids.parquet"), root.join("ids.parquet"))?;
+    std::fs::create_dir(root.join("_delta_log"))?;
+    let commit = |v| format!("_delta_log/{v:020}.json");
+    symlink(delta.join(commit(0)), root.join(commit(0)))?;
+    thread::sleep(Duration::from_secs(1));
+    let iceberg = (root.join("next"), meta.join("v2.metadata.json"));
+    let delta = (delta.join(commit(1)), root.join(commit(1)));
+    for (name, travel, old, new, (from, to)) in [
+        ("ICEBERG", "snapshot_id=9", "(12),(14)", "(14)", iceberg),
+        ("DELTA", "version=0", "(11),(12),(13),(14)", "(NULL)", delta),
+    ] {
+        let scan = format!("SCANDAL_{name}('{}')", root.display());
+        let group =
+            format!("(select sum(i) n from {scan} f(k) join range(20) t(i) on k=i group by k)");
+        let sql = format!("select (select sum(n) from {group}), (select sum(n) from {group})");
+        let plan = rows(&conn, &format!("explain (format json) {sql}"))?;
+        assert_eq!(format!("{plan:?}").matches(name).count(), 1, "{plan:?}");
+        let native = sql.replacen(&scan, &format!("(values {old})"), 1);
+        let expected = |b| rows(&conn, &native.replace(&scan, &format!("(values {b})")));
+        check_rows(&expected(old)?, &rows(&conn, &sql)?, &sql);
+        AFTER_TABLE_OPEN.set(Some(Box::new(move || symlink(from, to).unwrap())));
+        let different = expected(new)?;
+        check_rows(&different, &rows(&conn, &sql)?, &sql);
+        let past = sql.replacen("')", &format!("',{travel})"), 1);
+        check_rows(&different, &rows(&conn, &past)?, &past);
     }
     Ok(())
 }
