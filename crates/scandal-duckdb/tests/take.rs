@@ -173,3 +173,31 @@ fn parallel_tickets_keep_their_inputs() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ordered_take_keeps_each_input_batch_index() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    conn.query("SET preserve_insertion_order=true")?;
+    let path = dir.path().join("ordered.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY (SELECT i AS x FROM range(32768) t(i)) TO '{path}'"
+    ))?;
+    let keys = dir.path().join("input.parquet");
+    let keys = keys.display();
+    conn.query(&format!("COPY (SELECT i, (i%32768)::UBIGINT AS p FROM range(600000) t(i)) TO '{keys}' (ROW_GROUP_SIZE 8192)"))?;
+    conn.query(&format!("CREATE TABLE out_rows AS SELECT i,x FROM scandal_take_parquet('{path}', (SELECT * FROM scandal_parquet('{keys}')), position='p')"))?;
+    for chunk in conn.query("SELECT count(*) FROM out_rows WHERE i=rowid AND x=i%32768")? {
+        let count = chunk
+            .get_vector(0)
+            .get_value(0, chunk.len())
+            .unwrap()
+            .extract();
+        assert!(matches!(count, ExtractedValue::BigInt(600000)), "{count:?}");
+    }
+    Ok(())
+}

@@ -2,6 +2,7 @@
 //! One position stream per physical operator. Workers lend their next
 //! positions while retrieving the result for their previous input.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
@@ -72,12 +73,17 @@ impl Stream {
                 if let Some(pool) = &self.pool {
                     let file = Arc::clone(&self.file);
                     pool.0.metadata(move || {
-                        let bytes = file.fetch_read(&read, &mut Reader::default());
-                        read.complete(now(), bytes);
+                        let sent = now();
+                        let bytes = catch_unwind(AssertUnwindSafe(|| {
+                            file.fetch_read(&read, &mut Reader::default())
+                        }))
+                        .unwrap_or_else(|_| Err(vortex_err!("position read panicked")));
+                        read.complete_timed(sent, now, bytes);
                     })?;
                 } else {
+                    let sent = now();
                     let bytes = self.file.fetch_read(&read, &mut reader);
-                    read.complete(now(), bytes);
+                    read.complete_timed(sent, now, bytes);
                 }
             } else if !advanced {
                 wait.wait(waiter, Waiting::Block, || self.file.interrupted())?;

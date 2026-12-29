@@ -818,10 +818,11 @@ unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionI
     return local;
 }
 
-void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint64_t> &ids, DataChunk &output) {
+void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint64_t> &ids, DataChunk &output, DataChunk *current = nullptr) {
     auto &bind = data.bind_data->Cast<TableScanBindData>();
     auto &local = data.local_state->Cast<TakeState>();
-    auto input = std::move(local.pending);
+    auto saved = std::move(local.pending);
+    auto input = current ? current : saved.get();
     DataChunk payload;
     if (!local.fields.empty()) {
         payload.Initialize(ctx.client, local.payload_types);
@@ -832,7 +833,7 @@ void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint6
     SelectionVector keep(previous);
     duckdb_vx_error error = nullptr;
     auto count = duckdb_table_take(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_client_context>(&ctx.client),
-                      global.shared->DataPtr(), local.fields.data(), local.fields.size(), local.announcement, ticket, ids.data(), ids.size(),
+                      global.shared->DataPtr(), local.fields.data(), local.fields.size(), current ? ticket : local.announcement, ticket, ids.data(), ids.size(),
                       reinterpret_cast<duckdb_data_chunk>(&payload), keep.data(), previous, &error);
     if (error) {
         throw IOException(IntoErrString(error));
@@ -864,6 +865,13 @@ OperatorResultType Take(ExecutionContext &ctx, TableFunctionInput &data, DataChu
     for (idx_t i = 0; i < input.size(); i++) {
         auto j = key.sel->get_index(i);
         ids[i] = key.validity.RowIsValid(j) ? values[j] : UINT64_MAX;
+    }
+    // A batch-indexed sink associates output with the current source batch.
+    // Do not carry an input across a change of batch index.
+    auto sink = ctx.pipeline ? ctx.pipeline->GetSink() : optional_ptr<PhysicalOperator>();
+    if (sink && sink->RequiredPartitionInfo().RequiresBatchIndex()) {
+        Deliver(ctx, data, ids, output, &input);
+        return OperatorResultType::NEED_MORE_INPUT;
     }
     Deliver(ctx, data, ids, output);
     auto &pending = data.local_state->Cast<TakeState>().pending;
