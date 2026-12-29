@@ -133,7 +133,7 @@ def sample(a, work, endpoint, q, sql, reader):
     env.update(endpoint, SCANDAL_ANSWER=str(answer), TOKIO_WORKER_THREADS=workers,
                RAYON_NUM_THREADS=workers, MALLOC_MMAP_THRESHOLD_="1000000000",
                MALLOC_TRIM_THRESHOLD_="100000000000")
-    fmt = "parquet" if reader == "parquet" else a.format
+    fmt = a.format
     stem, inputs = tables(a, fmt, sql)
     if not inputs:
         raise ValueError(f"no {fmt} inputs for {q} under {a.data}")
@@ -224,7 +224,7 @@ def report(a, sql, readers, done):
     for baseline in readers[1:]:
         ratios = []
         label = {"v1": "Vortex V1", "v2": "Vortex V2", "iceberg": "Apache Iceberg Rust",
-                 "lance": "Lance DataFusion", "parquet": host + " Parquet"}[baseline]
+                 "lance": "Lance " + host, "parquet": host + " Parquet"}[baseline]
         print(f"{host} {fmt} vs {label}    median ms (baseline / ScanDAL)")
         for q in sql:
             row = dict(suite=suite, host=host, format=fmt, query=q, runs=a.reps, baseline=label)
@@ -287,7 +287,7 @@ def main():
         p.error("--simulated requires Iceberg")
     elif a.format == "vortex":
         readers = ["scandal", "v1", "v2"]
-    elif a.format == "lance" and a.host == "datafusion":
+    elif a.format == "lance":
         readers = ["scandal", "lance"]
     with TemporaryDirectory() as temp:
         work = Path(temp)

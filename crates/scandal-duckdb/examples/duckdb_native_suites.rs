@@ -265,9 +265,6 @@ fn main() -> VortexResult<()> {
                 _ => engine,
             }
         };
-        if format == "lance" && function != "next" {
-            continue;
-        }
         if let Some(modes) = &modes
             && !modes.split(',').any(|mode| mode == engine)
         {
@@ -283,6 +280,13 @@ fn main() -> VortexResult<()> {
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
+        if format == "lance" && function == "read" {
+            if let Ok(file) = std::env::var("LANCE_EXTENSION") {
+                conn.query(&format!("LOAD '{}'", file.replace('\'', "''")))?;
+            } else {
+                conn.query("LOAD lance")?;
+            }
+        }
         if path.starts_with("http://") {
             conn.query("LOAD httpfs")?;
             conn.query("SET GLOBAL enable_external_file_cache=false")?;
@@ -317,6 +321,7 @@ fn main() -> VortexResult<()> {
                 path.clone()
             };
             let source = match (format, function) {
+                ("lance", "read") => format!("'{base}.lance'"),
                 ("duckdb", "read") => {
                     conn.query(&format!("ATTACH '{base}.duckdb' AS original (READ_ONLY)"))?;
                     format!("original.{table}")
