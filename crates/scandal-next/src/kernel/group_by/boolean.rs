@@ -7,13 +7,13 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use super::{AggRequest, GroupByExecOpts, Slots};
+use super::{AggRequest, GroupScratch, Slots};
 
 pub(super) fn eval_group_by(
     batch: &ArrayRef,
     key: &ArrayRef,
     aggs: &[AggRequest],
-    opts: GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let values = key.clone().execute::<BoolArray>(ctx)?;
@@ -21,7 +21,7 @@ pub(super) fn eval_group_by(
     let bits = values.bit_buffer_view();
 
     // Slots are false, true, null. DISTINCT and COUNT(*) need only their sizes.
-    let rows = &mut opts.scratch.groups.rows;
+    let rows = &mut scratch.groups.rows;
     rows.clear();
     let counts = if aggs.iter().all(AggRequest::is_row_count) {
         let trues = match &valid {
@@ -57,13 +57,12 @@ pub(super) fn eval_group_by(
         rows,
         counts: &counts,
         active: &active,
-        reorderable_floats: opts.reorderable_floats,
     }
     .aggregate_with_sums(
         batch,
         vec![keys.into_array()],
         aggs,
-        &mut opts.scratch.groups.sums,
+        &mut scratch.groups.sums,
         ctx,
     )
 }

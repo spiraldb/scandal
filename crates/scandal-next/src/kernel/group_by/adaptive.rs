@@ -42,16 +42,12 @@ pub fn eval_grouped_partials(
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let opts = GroupByExecOpts {
-        reorderable_floats: false,
-        scratch,
-    };
     let result = eval_group_by_chunk_inner(
         batch,
         keys,
         measures,
         &mut PolicyHandle::Adaptive,
-        opts,
+        scratch,
         ctx,
     );
     scratch.release();
@@ -135,6 +131,11 @@ pub(super) fn runs(
     if single_integer && !keys[0].is::<Chunked>() {
         return stream::integer(batch, &keys[0], aggs, scratch, ctx);
     }
+    // Equal keys can occur in separated runs. Merging their totals can
+    // conceal checked overflow even when we preserve encounter order.
+    if !aggs.iter().all(AggRequest::permits_concatenated_partials) {
+        return Ok(None);
+    }
     // A change in the leading key alone ends a tuple run. Check a
     // short prefix before allocating flags or decoding the other keys.
     if keys.len() > 1
@@ -151,6 +152,25 @@ pub(super) fn runs(
                 .count()
         });
         if !pays(SAMPLE, changes, keys.len(), aggs.len()) {
+            // Scattered pairs can still have a small joint domain. A
+            // change in the first column only rules out a contiguous run.
+            if keys.len() == 2
+                && prim.ptype() == PType::I64
+                && let Some(second) = keys[1].as_opt::<Primitive>()
+                && second.ptype() == PType::I64
+                && keys[1].all_valid(ctx)?
+                && aggs.iter().all(AggRequest::permits_reordered_partials)
+            {
+                let a = prim.as_slice::<i64>();
+                let second = second.into_owned();
+                let b = second.as_slice::<i64>();
+                if matches!(
+                    stream::shape(n, 2, aggs.len(), |i| (a[i], b[i])),
+                    stream::Shape::Indexed
+                ) {
+                    return Ok(None);
+                }
+            }
             return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
         }
     }
@@ -255,7 +275,7 @@ pub(super) fn string_slots(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
-    opts: &mut GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
@@ -269,7 +289,7 @@ pub(super) fn string_slots(
         return Ok(None);
     }
     let mut size = 1usize;
-    let codes = &mut opts.scratch.codes;
+    let codes = &mut scratch.codes;
     codes.clear();
     codes.resize(n, 0);
     for key in keys {
@@ -280,6 +300,12 @@ pub(super) fn string_slots(
             let radix = width + usize::from(!mask.all_true());
             size = size.saturating_mul(radix);
             if size > n / 2 {
+                return Ok(None);
+            }
+            // Aliases can interleave rows of the same logical group.
+            if aggs.iter().any(|a| !a.permits_reordered_partials())
+                && !dictionary::unique_non_null(dict.values(), ctx)?
+            {
                 return Ok(None);
             }
             match_each_integer_ptype!(digits.ptype(), |T| {
@@ -303,33 +329,35 @@ pub(super) fn string_slots(
             if !array.all_valid(ctx)? {
                 return Ok(None);
             }
-            let (mut lo, mut hi) = (u8::MAX, 0u8);
-            for view in array.views() {
+            // Assign each observed byte one stride of the existing table.
+            // This reads the views once and leaves no gaps between digits.
+            let stride = size;
+            let mut offsets = [usize::MAX; 256];
+            size = 0;
+            for (code, view) in codes.iter_mut().zip(array.views()) {
                 if view.len() != 1 {
                     return Ok(None);
                 }
-                let value = view.prefix()[0];
-                lo = lo.min(value);
-                hi = hi.max(value);
-            }
-            let radix = usize::from(hi - lo) + 1;
-            size = size.saturating_mul(radix);
-            if size > n / 2 {
-                return Ok(None);
-            }
-            for (code, view) in codes.iter_mut().zip(array.views()) {
-                *code = *code * radix + usize::from(view.prefix()[0] - lo);
+                let offset = &mut offsets[usize::from(view.prefix()[0])];
+                if *offset == usize::MAX {
+                    *offset = size;
+                    size += stride;
+                    if size > n / 2 {
+                        return Ok(None);
+                    }
+                }
+                *code += *offset;
             }
         }
     }
-    let groups = &mut opts.scratch.groups;
+    let groups = &mut scratch.groups;
     if groups
         .indexed(size, codes.iter().copied(), (batch, aggs), |_, _| true)
         .is_none()
     {
         return Ok(None);
     }
-    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
+    groups.aggregate(batch, keys, aggs, ctx)
 }
 
 /// Repeated references to outlined bytes act like dictionary codes. Compare
@@ -419,7 +447,6 @@ fn emit_groups(
                 rows: &[],
                 counts,
                 active: &groups.active,
-                reorderable_floats: false,
             };
             let out = if let Some(outputs) =
                 slots.fused(fused::Layout::Runs, batch, aggs, &mut groups.sums, ctx)?

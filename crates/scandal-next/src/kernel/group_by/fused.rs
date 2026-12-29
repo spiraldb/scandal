@@ -1,9 +1,9 @@
 //! Exact sums share a batch expression graph. Vortex requires canonical
 //! decimal widths, so keep unscaled values in small native blocks until
 //! the partial is exported. The index and sums span all blocks.
-use super::sums::SlotSum;
 use super::*;
 use crate::kernel::decimal;
+use crate::plan::SumKind;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::iter::Sum;
@@ -427,36 +427,6 @@ impl<W: Word> Inputs<W> {
     }
 }
 
-impl GroupScratch {
-    /// Scalar aggregation is a single run. Retain the ordinary accumulator
-    /// for empty inputs, nullable values and arithmetic outside proven bounds.
-    pub fn scalar_partials(
-        &mut self,
-        batch: &ArrayRef,
-        requests: &[AggRequest],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let names = group_by_field_names(0, requests.len());
-        let slots = Slots {
-            rows: &[],
-            counts: &[batch.len() as u64],
-            active: &[0],
-            reorderable_floats: false,
-        };
-        if !batch.is_empty()
-            && let Some(cols) =
-                slots.fused(Layout::Runs, batch, requests, &mut self.groups.sums, ctx)?
-        {
-            return Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array());
-        }
-        let mut state = crate::kernel::AccumulatorSet::try_new(requests)?;
-        state.accumulate_batch(batch, ctx)?;
-        state.flush_partials(names)
-    }
-}
-
-impl AggRequest {}
-
 impl Slots<'_> {
     pub(super) fn fused(
         &self,
@@ -483,13 +453,13 @@ impl Slots<'_> {
             // graph is valid. COUNT of that same input is the slot population.
             if req.func().is::<Count>()
                 && aggs.iter().any(|sum| {
-                    sum.input() == Some(expr) && SlotSum::classify(sum, expr.dtype()).is_some()
+                    sum.input() == Some(expr) && SumKind::classify(sum, expr.dtype()).is_some()
                 })
             {
                 outputs.push(None);
                 continue;
             }
-            let Some(kind) = SlotSum::classify(req, expr.dtype()) else {
+            let Some(kind) = SumKind::classify(req, expr.dtype()) else {
                 return Ok(None);
             };
             let out = output_dtype(req)?;
@@ -534,7 +504,7 @@ impl Slots<'_> {
                     {
                         return Ok(None);
                     }
-                    let sum = if matches!(kind, SlotSum::SumV2 { .. }) {
+                    let sum = if matches!(kind, SumKind::SumV2 { .. }) {
                         DecimalArray::from_iter(values, dt).into_array()
                     } else {
                         DecimalArray::from_option_iter(values.map(Some), dt).into_array()

@@ -42,28 +42,6 @@ impl Groups {
             self.rows.reserve(codes.len());
         }
         self.ids.clear();
-        // Once even the populations exceed 32 KiB, keep state compact
-        // and in encounter order. Only the ID lookup then scatters.
-        if size > 4096 {
-            self.ids.resize(size, u32::MAX);
-            for (row, code) in codes.enumerate() {
-                let id = self.ids.get_mut(code)?;
-                if *id == u32::MAX {
-                    *id = self.first.len() as u32;
-                    self.first.push(row as u32);
-                    self.counts.push(0);
-                } else if !equal(self.first[*id as usize] as usize, row) {
-                    return None;
-                }
-                self.counts[*id as usize] += 1;
-                if let Some(ints) = &mut self.integers {
-                    ints.update(&mut self.sums, row, *id as usize)?;
-                } else if track {
-                    self.rows.push(*id);
-                }
-            }
-            return Some(());
-        }
         self.ids.resize(size, 0);
         self.counts.resize(size, 0);
         for (row, code) in codes.enumerate() {
@@ -92,7 +70,6 @@ impl Groups {
         batch: &ArrayRef,
         keys: &[ArrayRef],
         aggs: &[AggRequest],
-        reorderable_floats: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let len = self.first.len();
@@ -111,7 +88,6 @@ impl Groups {
             rows: &self.rows,
             counts: &self.counts,
             active: &self.active,
-            reorderable_floats,
         };
         match self.integers.take() {
             Some(ints) => ints.finish(&slots, aggs, cols, &self.sums),
@@ -123,8 +99,7 @@ impl Groups {
 
 fn range(lo: i128, hi: i128, rows: usize) -> Option<(i128, usize)> {
     let size = usize::try_from(hi - lo + 1).ok()?;
-    // Larger domains scatter only u32 identifiers. Even with fewer
-    // rows, that map can still be cheaper than the initial hash table.
+    // Bound the representative map by the row count or initial hash table.
     let slots = hashed::MIN_TABLE_BYTES / size_of::<u32>();
     (size > 0 && size <= rows.max(slots)).then_some((lo, size))
 }
@@ -177,7 +152,7 @@ pub(super) fn try_integer_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
-    opts: &mut GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let [key] = keys else { return Ok(None) };
@@ -208,21 +183,21 @@ pub(super) fn try_integer_groups(
         let codes = ordinals
             .iter()
             .map(|&v| (v as usize).wrapping_sub(lo as usize));
-        let groups = &mut opts.scratch.groups;
+        let groups = &mut scratch.groups;
         if groups
             .indexed(size, codes, (batch, aggs), |_, _| true)
             .is_none()
         {
             return Ok(None);
         }
-        return groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx);
+        return groups.aggregate(batch, keys, aggs, ctx);
     }
     if !key.dtype().is_int() {
         return Ok(None);
     }
     let prim = integer_storage(key, ctx)?;
     let valid = prim.validity()?.execute_mask(batch.len(), ctx)?;
-    let groups = &mut opts.scratch.groups;
+    let groups = &mut scratch.groups;
     let indexed = match_each_integer_ptype!(prim.ptype(), |T| {
         let values = prim.as_slice::<T>();
         domain(key, values, &valid).and_then(|(lo, size)| {
@@ -244,7 +219,7 @@ pub(super) fn try_integer_groups(
         })
     });
     let Some(()) = indexed else { return Ok(None) };
-    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
+    groups.aggregate(batch, keys, aggs, ctx)
 }
 
 fn aligned_minutes<const UNIT: i64>(ticks: &[i64]) -> Option<Vec<i64>> {

@@ -3,7 +3,7 @@
 use super::*;
 use rustc_hash::FxHashMap;
 
-enum Shape {
+pub(super) enum Shape {
     Runs,
     RepeatedRuns,
     Singles,
@@ -12,9 +12,13 @@ enum Shape {
 
 pub(super) const SAMPLE: usize = 256;
 
-fn shape<T: Copy + Ord>(values: &[T], states: usize) -> Shape {
-    let n = values.len();
-    let mut sample = [values[0]; SAMPLE];
+pub(super) fn shape<T: Copy + Ord>(
+    n: usize,
+    keys: usize,
+    states: usize,
+    value: impl Fn(usize) -> T,
+) -> Shape {
+    let mut sample = [value(0); SAMPLE];
     let len = n.min(SAMPLE);
     let mut equal = 0;
     // One point per stratum, varying the offset to avoid sampling the
@@ -23,8 +27,8 @@ fn shape<T: Copy + Ord>(values: &[T], states: usize) -> Shape {
         let offset = (i as u32).wrapping_mul(0x9e37_79b9) >> 16;
         let row =
             ((i as u64 * n as u64 + ((u64::from(offset) * n as u64) >> 16)) / len as u64) as usize;
-        *point = values[row];
-        equal += usize::from(row > 0 && values[row - 1] == *point);
+        *point = value(row);
+        equal += usize::from(row > 0 && value(row - 1) == *point);
     }
     let sample = &mut sample[..len];
     if equal > 0 && (sample.is_sorted() || sample.iter().rev().is_sorted()) {
@@ -44,7 +48,7 @@ fn shape<T: Copy + Ord>(values: &[T], states: usize) -> Shape {
     // At low occupancy the number of matching pairs scales quadratically
     // with sample size. Extrapolate only to decide whether to index.
     let matches = (duplicates as f64 * (n as f64 / len as f64).powi(2)) as usize;
-    if adaptive::pays(n, n.saturating_sub(matches), 1, states) {
+    if adaptive::pays(n, n.saturating_sub(matches), keys, states) {
         Shape::Indexed
     } else {
         Shape::Singles
@@ -67,7 +71,7 @@ pub(super) fn integer(
     let prim = values.clone().execute::<PrimitiveArray>(ctx)?;
     let first = match_each_integer_ptype!(prim.ptype(), |T| {
         let values = prim.as_slice::<T>();
-        match shape(values, aggs.len()) {
+        match shape(values.len(), 1, aggs.len(), |i| values[i]) {
             Shape::Indexed => return Ok(None),
             Shape::Singles => {
                 return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
@@ -97,10 +101,17 @@ pub(super) fn integer(
                         groups.rows.push(id);
                     }
                 }
-                let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, false, ctx)?;
+                let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, ctx)?;
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
             }
             Shape::RepeatedRuns | Shape::Runs => {
+                // A sample cannot prove that a key occupies only one run.
+                // Sorted codes can still be aliases of the same value.
+                if !aggs.iter().all(AggRequest::permits_concatenated_partials)
+                    && (dict.is_some() || !(values.is_sorted() || values.iter().rev().is_sorted()))
+                {
+                    return Ok(None);
+                }
                 let mut first = Vec::with_capacity(values.len() / 4);
                 first.push(0);
                 for (i, pair) in values.windows(2).enumerate() {

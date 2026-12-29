@@ -17,8 +17,7 @@ mod dictionary;
 mod fast;
 mod groups;
 mod hashed;
-mod partials;
-pub use partials::PartialMerger;
+pub use super::agg::AccumulatorSet as PartialMerger;
 mod fused;
 mod narrow;
 mod scratch;
@@ -37,8 +36,11 @@ use crate::kernel::cardinality::GroupByCardinalityPolicy;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 
 use vortex_array::aggregate_fn::fns::count::Count;
+#[cfg(test)]
 use vortex_array::aggregate_fn::fns::max::Max;
+#[cfg(test)]
 use vortex_array::aggregate_fn::fns::min::Min;
+#[cfg(test)]
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::extension::{Extension, ExtensionArrayExt};
@@ -59,8 +61,10 @@ use vortex_temporal::datetime::AnyTemporal;
 
 use crate::compile::apply_bound_rebound;
 use crate::kernel::minute::{Minute, MinuteOp};
+use crate::plan::AggRequest;
 use crate::plan::BoundFieldExt;
-use crate::plan::{AggRequest, TotalOrderFloatExtremum};
+#[cfg(test)]
+use crate::plan::TotalOrderFloatExtremum;
 
 fn output_dtype(req: &AggRequest) -> VortexResult<DType> {
     req.partial_dtype().ok_or_else(|| {
@@ -85,12 +89,6 @@ pub fn group_by_field_names(num_keys: usize, num_aggs: usize) -> FieldNames {
     FieldNames::from(names)
 }
 
-pub(super) struct GroupByExecOpts<'a> {
-    scratch: &'a mut GroupScratch,
-
-    pub(super) reorderable_floats: bool,
-}
-
 impl AtomicGroupByCardinalityPolicy {
     /// Group one batch into partial states and retain feedback across batches.
     pub fn group(
@@ -100,7 +98,14 @@ impl AtomicGroupByCardinalityPolicy {
         measures: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        eval_group_by_chunk_with_scan_state(batch, keys, measures, self, false, ctx)
+        eval_group_by_chunk_inner(
+            batch,
+            keys,
+            measures,
+            &mut PolicyHandle::Shared(self),
+            &mut GroupScratch::default(),
+            ctx,
+        )
     }
 }
 
@@ -164,34 +169,7 @@ pub fn eval_group_by_chunk_with_policy(
         keys,
         aggs,
         &mut PolicyHandle::Local(policy),
-        GroupByExecOpts {
-            reorderable_floats: false,
-            scratch: &mut GroupScratch::default(),
-        },
-        ctx,
-    )
-}
-
-/// Evaluates streaming partial `GROUP BY` / `DISTINCT` with scan-shared sticky cardinality
-/// policy, dictionary hash/distinct cache, and float reorderability configuration.
-pub(crate) fn eval_group_by_chunk_with_scan_state(
-    batch: &ArrayRef,
-    keys: &[BoundExpression],
-    aggs: &[AggRequest],
-    policy: &AtomicGroupByCardinalityPolicy,
-
-    reorderable_floats: bool,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    eval_group_by_chunk_inner(
-        batch,
-        keys,
-        aggs,
-        &mut PolicyHandle::Shared(policy),
-        GroupByExecOpts {
-            reorderable_floats,
-            scratch: &mut GroupScratch::default(),
-        },
+        &mut GroupScratch::default(),
         ctx,
     )
 }
@@ -201,7 +179,7 @@ fn eval_group_by_chunk_inner(
     keys: &[BoundExpression],
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
-    opts: GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
@@ -219,13 +197,12 @@ fn eval_group_by_chunk_inner(
     {
         let input = eval_expr_preserving_encoding(batch, key.child(0))?;
         let ordinals = op.ordinals(input, ctx)?;
-        let mut opts = opts;
         let result = if let Some(out) =
-            try_integer_groups(batch, std::slice::from_ref(&ordinals), aggs, &mut opts, ctx)?
+            try_integer_groups(batch, std::slice::from_ref(&ordinals), aggs, scratch, ctx)?
         {
             out
         } else {
-            eval_group_by_key_arrays(batch, vec![ordinals], aggs, policy, opts, ctx)?
+            eval_group_by_key_arrays(batch, vec![ordinals], aggs, policy, scratch, ctx)?
         };
         if *op == MinuteOp::Extract {
             return Ok(result);
@@ -277,11 +254,11 @@ fn eval_group_by_chunk_inner(
     // Peel constant keys when multiple keys are present so remaining key(s) still hit the
     // single-key `Dict` / `Boolean` / `Constant` / `Primitive` fast paths (e.g. ClickBench Q34:
     // `GROUP BY 1, "URL"`).
-    if key_arrays.len() > 1 && key_arrays.iter().any(|k| k.is::<Constant>()) {
-        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, policy, opts, ctx);
+    if key_arrays.iter().any(|k| k.is::<Constant>()) {
+        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, policy, scratch, ctx);
     }
 
-    eval_group_by_key_arrays(batch, key_arrays, aggs, policy, opts, ctx)
+    eval_group_by_key_arrays(batch, key_arrays, aggs, policy, scratch, ctx)
 }
 
 fn eval_group_by_with_constant_keys(
@@ -289,7 +266,7 @@ fn eval_group_by_with_constant_keys(
     key_arrays: Vec<ArrayRef>,
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
-    opts: GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let total_keys = key_arrays.len();
@@ -312,14 +289,10 @@ fn eval_group_by_with_constant_keys(
         }
         let mut state = crate::kernel::AccumulatorSet::try_new(aggs)?;
         state.accumulate_batch(batch, ctx)?;
-        for partial in state.export_partials()? {
-            let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;
-            cols.push(ConstantArray::new(result, 1).into_array());
-        }
-        return Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array());
+        return state.flush_group(names, cols);
     }
 
-    let inner = eval_group_by_key_arrays(batch, remaining_keys, aggs, policy, opts, ctx)?;
+    let inner = eval_group_by_key_arrays(batch, remaining_keys, aggs, policy, scratch, ctx)?;
     let out_rows = inner.len();
     let inner_struct = inner.as_opt::<Struct>().ok_or_else(|| {
         vortex_err!(
@@ -355,16 +328,13 @@ fn eval_group_by_key_arrays(
     mut key_arrays: Vec<ArrayRef>,
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
-    mut opts: GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
     // Fast paths for single-key GROUP BY / DISTINCT (covers ClickBench Q4/Q5/Q7/Q12/Q13/Q15/Q19/Q32-34).
     if key_arrays.len() == 1 {
         let key_arr = &key_arrays[0];
-        if let Some(const_key) = key_arr.as_opt::<Constant>() {
-            return eval_constant_key_group_by(batch, const_key, aggs, ctx);
-        }
         let temporal = matches!(key_arr.dtype(), DType::Extension(ext)
             if ext.metadata_opt::<AnyTemporal>().is_some());
         let extension = key_arr.as_opt::<Extension>();
@@ -383,7 +353,7 @@ fn eval_group_by_key_arrays(
                     && n <= u32::MAX as usize
                     && key_arr.is::<Dict>()
                     && dict_key.codes().is_canonical()
-                    && let Some(out) = stream::integer(batch, key_arr, aggs, opts.scratch, ctx)?
+                    && let Some(out) = stream::integer(batch, key_arr, aggs, scratch, ctx)?
                 {
                     return Ok(out);
                 }
@@ -394,7 +364,7 @@ fn eval_group_by_key_arrays(
                         dict_key,
                         key_arr.dtype(),
                         aggs,
-                        &mut opts,
+                        scratch,
                         ctx,
                     )?
                 {
@@ -409,7 +379,7 @@ fn eval_group_by_key_arrays(
                     dict_key,
                     key_arr.dtype(),
                     aggs,
-                    &mut opts,
+                    scratch,
                     ctx,
                 )?
             {
@@ -418,32 +388,32 @@ fn eval_group_by_key_arrays(
             }
         }
         if matches!(key_arr.dtype(), DType::Bool(_)) {
-            return boolean::eval_group_by(batch, key_arr, aggs, opts, ctx);
+            return boolean::eval_group_by(batch, key_arr, aggs, scratch, ctx);
         }
     }
 
     if matches!(policy, PolicyHandle::Adaptive)
-        && let Some(out) = chunks::indexed(batch, &key_arrays, aggs, &mut opts, ctx)?
+        && let Some(out) = chunks::indexed(batch, &key_arrays, aggs, scratch, ctx)?
     {
         return adaptive::compact(out, key_arrays.len(), ctx);
     }
 
     if matches!(policy, PolicyHandle::Adaptive)
-        && let Some(out) = adaptive::string_slots(batch, &key_arrays, aggs, &mut opts, ctx)?
+        && let Some(out) = adaptive::string_slots(batch, &key_arrays, aggs, scratch, ctx)?
     {
         return adaptive::compact(out, key_arrays.len(), ctx);
     }
 
     if matches!(policy, PolicyHandle::Adaptive)
-        && let Some(out) = adaptive::runs(batch, &mut key_arrays, aggs, opts.scratch, ctx)?
+        && let Some(out) = adaptive::runs(batch, &mut key_arrays, aggs, scratch, ctx)?
     {
         return Ok(out);
     }
 
     if policy.should_group()
-        && let Some(out) = match try_integer_groups(batch, &key_arrays, aggs, &mut opts, ctx)? {
+        && let Some(out) = match try_integer_groups(batch, &key_arrays, aggs, scratch, ctx)? {
             Some(out) => Some(out),
-            None => hashed::try_hash_groups(batch, &key_arrays, aggs, opts, ctx)?,
+            None => hashed::try_hash_groups(batch, &key_arrays, aggs, scratch, ctx)?,
         }
     {
         if matches!(policy, PolicyHandle::Adaptive) {
@@ -516,25 +486,6 @@ fn eval_expr_preserving_encoding(
         }
     }
     align(apply_bound_rebound(batch.clone(), expr)?)
-}
-
-fn eval_constant_key_group_by(
-    batch: &ArrayRef,
-    const_key: ArrayView<'_, Constant>,
-    aggs: &[AggRequest],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let names = group_by_field_names(1, aggs.len());
-    let mut cols = Vec::with_capacity(1 + aggs.len());
-    cols.push(ConstantArray::new(const_key.scalar().clone(), 1).into_array());
-
-    let mut state = crate::kernel::AccumulatorSet::try_new(aggs)?;
-    state.accumulate_batch(batch, ctx)?;
-    for partial in state.export_partials()? {
-        let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;
-        cols.push(ConstantArray::new(result, 1).into_array());
-    }
-    Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array())
 }
 
 /// Hash temporal keys by their integer storage, retaining the logical type

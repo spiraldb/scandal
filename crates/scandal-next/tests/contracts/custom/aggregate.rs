@@ -1,4 +1,6 @@
 use super::*;
+use scandal_next::condition::InclusiveUpper;
+use scandal_next::kernel::group_by::{AtomicGroupByCardinalityPolicy, PartialMerger};
 use scandal_next::plan::{
     AggRequest, AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable,
     AggregateFnVTableExt,
@@ -228,5 +230,61 @@ fn custom_external_aggregate_fn_vtable_xor_hash_and_sum_of_squares_e2e() -> Vort
             Scalar::from(153i64)
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn custom_state_is_the_same_for_exact_zones_groups_and_host_merge() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let input = PrimitiveArray::from_iter([3i64, 3, -4, -4]).into_array();
+    let zones = ZoneTable::from_zones(
+        input.dtype().clone(),
+        vec![2, 4].into(),
+        &[3i64, -4].map(|v| Zone {
+            min: Some(v.into()),
+            upper: Some(InclusiveUpper(v.into())),
+            null_count: Some(0),
+            ..Zone::default()
+        }),
+        &mut ctx,
+    )?;
+    let column = Plan::array(
+        4,
+        input.dtype().clone(),
+        Cell::ready(0u8),
+        |_| unreachable!(),
+    );
+    let cell = Cell::ready(zones);
+    let plan = Arc::into_inner(group(vec![Arc::new(column)]))
+        .unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
+    let reqs = [AggRequest::top_field(
+        plan.dtype(),
+        FieldOrdinal(0),
+        SumOfSquares.bind(AggregateEmptyOptions),
+    )?];
+    let partial = plan.scalar_partial(&reqs, &mut ctx).unwrap();
+    assert!(PartialMerger::new(&reqs, |_| false).is_err());
+    let mut merger = PartialMerger::new(&reqs, |_| true)?;
+    merger.merge(&partial, &mut ctx)?;
+    assert_eq!(merger.finish()?, [50i64.into()]);
+    let batch = StructArray::from_fields(&[("a", input)])?.into_array();
+    let key = col("a").bind(batch.dtype())?;
+    let groups = AtomicGroupByCardinalityPolicy::new()
+        .group(&batch, &[key], &reqs, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(groups.len(), 2);
+    for i in 0..2 {
+        let key = groups
+            .unmasked_field(0)
+            .execute_scalar(i, &mut ctx)?
+            .as_primitive()
+            .as_::<i64>()
+            .unwrap();
+        assert_eq!(
+            groups.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            Scalar::from(2 * key * key)
+        );
+    }
     Ok(())
 }

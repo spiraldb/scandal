@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use super::sums::SlotSum;
 use super::*;
-use crate::plan::{IntegerSum, SumWidth};
+use crate::plan::{NanPolicy, Reduction, SumKind, TotalOrderFloatPartial};
 use std::cmp::Ordering;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -35,7 +34,7 @@ pub(super) enum FastAggKind {
     Boolean(IntegerOp),
     Decimal(DecimalOp),
     ByteExtremum(Ordering),
-    Sum(SlotSum),
+    Sum(SumKind),
     MinF64 { skip_nans: bool },
     MaxF64 { skip_nans: bool },
     TotalMin,
@@ -44,74 +43,60 @@ pub(super) enum FastAggKind {
 
 impl FastAggKind {
     pub(super) fn classify(req: &AggRequest, input_dtype: &DType) -> Option<Self> {
-        if req.is_row_count() {
-            return Some(Self::RowCount);
+        let (max, order) = match req.reduction() {
+            Reduction::Rows => return Some(Self::RowCount),
+            Reduction::Count { skip_nans } => {
+                return (!(skip_nans && input_dtype.is_float())).then_some(Self::CountExpr);
+            }
+            Reduction::Nulls => return Some(Self::NullCount),
+            Reduction::Wrapping => return Some(Self::Integer(IntegerOp::WrappingSum)),
+            Reduction::Sum(kind) => return kind.for_slots(input_dtype).map(Self::Sum),
+            Reduction::Extremum { max, order } => (max, order),
+            _ => return None,
+        };
+        if let NanPolicy::Total(width) = order {
+            return matches!(input_dtype, DType::Primitive(p, _) if *p == width)
+                .then_some(if max { Self::TotalMax } else { Self::TotalMin });
         }
-        if let Some(options) = req.func().as_opt::<Count>() {
-            return (!(options.skip_nans && input_dtype.is_float())).then_some(Self::CountExpr);
-        }
-        if req.func().is::<NullCount>() {
-            return Some(Self::NullCount);
-        }
-        if req.func().as_opt::<IntegerSum>() == Some(&SumWidth::Wrapping) {
-            return Some(Self::Integer(IntegerOp::WrappingSum));
-        }
-        if let Some(sum) = SlotSum::classify(req, input_dtype) {
-            return Some(Self::Sum(sum));
-        }
-        if let Some(opts) = req.func().as_opt::<Min>() {
-            return match input_dtype {
-                DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Less)),
-                DType::Bool(_) => Some(Self::Boolean(IntegerOp::Min)),
-                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
-                    Some(Self::Integer(IntegerOp::Min))
-                }
-                DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Min)),
-                DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Min)),
-                DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MinF64 {
-                    skip_nans: opts.skip_nans,
-                }),
-                _ => None,
-            };
-        }
-        if let Some(opts) = req.func().as_opt::<Max>() {
-            return match input_dtype {
-                DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Greater)),
-                DType::Bool(_) => Some(Self::Boolean(IntegerOp::Max)),
-                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
-                    Some(Self::Integer(IntegerOp::Max))
-                }
-                DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Max)),
-                DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Max)),
-                DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MaxF64 {
-                    skip_nans: opts.skip_nans,
-                }),
-                _ => None,
-            };
-        }
-        if let Some(opts) = req.func().as_opt::<TotalOrderFloatExtremum>() {
-            // Widening a signaling f32 NaN can change its total order.
-            let width = if opts.is_f32 { PType::F32 } else { PType::F64 };
-            return match input_dtype {
-                DType::Primitive(p, _) if *p == width => Some(if opts.is_max {
-                    Self::TotalMax
+        let op = if max { IntegerOp::Max } else { IntegerOp::Min };
+        match input_dtype {
+            DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(if max {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            })),
+            DType::Bool(_) => Some(Self::Boolean(op)),
+            DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
+                Some(Self::Integer(op))
+            }
+            DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(op)),
+            DType::Decimal(..) => Some(Self::Decimal(if max {
+                DecimalOp::Max
+            } else {
+                DecimalOp::Min
+            })),
+            DType::Primitive(PType::F32 | PType::F64, _) => {
+                let skip_nans = matches!(order, NanPolicy::Skip);
+                Some(if max {
+                    Self::MaxF64 { skip_nans }
                 } else {
-                    Self::TotalMin
-                }),
-                _ => None,
-            };
+                    Self::MinF64 { skip_nans }
+                })
+            }
+            _ => None,
         }
-        None
     }
 }
 
 impl Slots<'_> {
-    fn integers<T: Copy, S: NativePType + From<T>>(
+    /// Null means no contribution. The first present value initializes the
+    /// state, so an extremum never requires a sentinel or changes NaN bits.
+    fn fold_present<T: Copy, S: Copy + Default + From<T>>(
         &self,
         input: &[T],
         valid: &Mask,
         combine: impl Fn(S, S) -> S,
-    ) -> ArrayRef {
+    ) -> impl Iterator<Item = Option<S>> {
         let mut states = vec![S::default(); self.counts.len()];
         let mut present = vec![false; self.counts.len()];
         let all_valid = valid.all_true();
@@ -123,10 +108,18 @@ impl Slots<'_> {
                 present[s] = true;
             }
         }
-        PrimitiveArray::from_option_iter(
-            self.active.iter().map(|&s| present[s].then_some(states[s])),
-        )
-        .into_array()
+        self.active
+            .iter()
+            .map(move |&s| present[s].then_some(states[s]))
+    }
+
+    fn primitives<T: Copy, S: NativePType + From<T>>(
+        &self,
+        input: &[T],
+        valid: &Mask,
+        combine: impl Fn(S, S) -> S,
+    ) -> ArrayRef {
+        PrimitiveArray::from_option_iter(self.fold_present(input, valid, combine)).into_array()
     }
 
     fn decimals<T: NativeDecimalType>(
@@ -136,28 +129,11 @@ impl Slots<'_> {
         op: DecimalOp,
         dec_dtype: vortex_array::dtype::DecimalDType,
     ) -> ArrayRef {
-        let mut states = vec![T::default(); self.counts.len()];
-        let mut present = vec![false; self.counts.len()];
-        let all_valid = valid.all_true();
-        for (row, (&value, &slot)) in input.iter().zip(self.rows).enumerate() {
-            if all_valid || valid.value(row) {
-                let s = slot as usize;
-                states[s] = if present[s] {
-                    match op {
-                        DecimalOp::Min => states[s].min(value),
-                        DecimalOp::Max => states[s].max(value),
-                    }
-                } else {
-                    value
-                };
-                present[s] = true;
-            }
-        }
-        DecimalArray::from_option_iter(
-            self.active.iter().map(|&s| present[s].then_some(states[s])),
-            dec_dtype,
-        )
-        .into_array()
+        let values = self.fold_present(input, valid, |a: T, b| match op {
+            DecimalOp::Min => a.min(b),
+            DecimalOp::Max => a.max(b),
+        });
+        DecimalArray::from_option_iter(values, dec_dtype).into_array()
     }
 
     pub(super) fn accumulate(
@@ -297,10 +273,10 @@ impl Slots<'_> {
                     ($input:ty, $wide:ty) => {{
                         let values = prim.as_slice::<$input>();
                         let states = match operation {
-                            IntegerOp::Min => self.integers(values, &valid, <$wide>::min),
-                            IntegerOp::Max => self.integers(values, &valid, <$wide>::max),
+                            IntegerOp::Min => self.primitives(values, &valid, <$wide>::min),
+                            IntegerOp::Max => self.primitives(values, &valid, <$wide>::max),
                             IntegerOp::WrappingSum => {
-                                self.integers(values, &valid, <$wide>::wrapping_add)
+                                self.primitives(values, &valid, <$wide>::wrapping_add)
                             }
                         };
                         if let DType::Extension(ext) = out_dt {
@@ -382,25 +358,18 @@ impl Slots<'_> {
                 }
             }
             FastAggKind::TotalMin | FastAggKind::TotalMax => {
-                let is_min = matches!(kind, FastAggKind::TotalMin);
+                let max = matches!(kind, FastAggKind::TotalMax);
                 let prim = input_arr
-                    .ok_or_else(|| vortex_error::vortex_err!("missing total-order input"))?
+                    .ok_or_else(|| vortex_err!("missing total-order input"))?
                     .execute::<PrimitiveArray>(ctx)?;
-                let vmask = prim.validity()?.execute_mask(prim.len(), ctx)?;
-                macro_rules! total {
-                    ($t:ty) => {
-                        self.integers(prim.as_slice::<$t>(), &vmask, |a: $t, b: $t| {
-                            if a.total_cmp(&b).is_lt() == is_min {
-                                a
-                            } else {
-                                b
-                            }
-                        })
-                    };
-                }
+                let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
                 Ok(match prim.ptype() {
-                    PType::F32 => total!(f32),
-                    PType::F64 => total!(f64),
+                    PType::F32 => self.primitives(prim.as_slice::<f32>(), &valid, |a, b| {
+                        TotalOrderFloatPartial::choose_f32(a, b, max)
+                    }),
+                    PType::F64 => self.primitives(prim.as_slice::<f64>(), &valid, |a, b| {
+                        TotalOrderFloatPartial::choose_f64(a, b, max)
+                    }),
                     other => vortex_bail!("expected float, got {other}"),
                 })
             }
