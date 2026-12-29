@@ -343,9 +343,7 @@
 <h2 id="limits">What is not there yet</h2>
 <p>ScanDAL focuses on common columnar formats and read paths first. Several areas are intentionally out of scope or not yet built:</p>
 <ul>
-  <li><strong>Read-only.</strong> No writes, sorted-run merges, or compaction.</li>
   <li><strong>No sorted streaming key probes.</strong> Position lookups (<code>Gather</code>) and static/dynamic <code>IN</code> filters exist; streaming sorted-key semi/anti-joins do not.</li>
-  <li><strong>No distributed split protocol or C ABI yet.</strong> <code>Query::rows</code> restricts a scan to a row set, but there is no serializable split descriptor protocol or C/FFI layer for this engine yet.</li>
   <li><strong>Forward and Top-N order only.</strong> No reverse physical scans.</li>
   <li><strong>Format and storage gaps:</strong> no file/footer encryption, Iceberg equality deletes, Parquet shredded Variant, Lance V2.0/V2.3/Blob or nested Lance table manifests, per-range remote <code>If-Match</code> in DuckDB’s <code>FileSystem</code> bridge, strict hard memory caps, or GPU/device buffer placement.</li>
   <li><strong>No Hudi or Postgres connectors.</strong></li>

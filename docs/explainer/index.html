@@ -33,7 +33,7 @@
 
     <h2 id="vortex">Vortex</h2>
     <p>Many folks see Vortex as a file format. Really Vortex has always been a framework for late-materialized compute over compressed columnar data—the file format exists to expose all of those features. Vortex’s <a href="vortex.html#functions"><code>ScalarFn</code></a> and <a href="vortex.html#state"><code>AggregateFn</code></a> interfaces describe what to compute independently of how an array encodes its values, and ScanDAL brings those techniques to every format behind one shared engine.</p>
-    <p>This book stays close to the ideas and tradeoffs behind ScanDAL—including where an optimization loses and what is still missing or out of scope (ScanDAL reads only; writes, compaction and sorted-run merges sit outside it). Everything here is checked against the current engine.</p>
+    <p>This book stays close to the ideas and tradeoffs behind ScanDAL—including where an optimization loses and what is still missing or out of scope. Everything here is checked against the current engine.</p>
     <p><a class="start-reading" href="why.html">Chapter 1 · What is a scan engine? <span aria-hidden="true">→</span></a></p>
   </section>
   <section class="prose">

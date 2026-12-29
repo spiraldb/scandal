@@ -21,7 +21,7 @@ Findings from `reviews/readers.md` and `reviews/pruning.md`, one commit each.
   `vector_idx`. There is no bundled DuckDB source in the cargo registry, so these files were read from DuckDB's GitHub
   repository. The test builds the record by hand. No file from a 1.0 to 1.4 binary was tried.
 - **WAL: the current reader and its hosts do not check either.** They are not changed. Only `scandal-next-compare`
-  calls the new check. DataFusion, FFI and benchmark hosts that open `.duckdb` files should.
+  calls the new check. DataFusion and benchmark hosts that open `.duckdb` files should.
 
 ## Left open
 

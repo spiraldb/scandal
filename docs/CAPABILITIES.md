@@ -4,8 +4,6 @@ Technical guide to every execution, I/O, pruning, pushdown, and format-integrati
 
 ---
 
-The [executable host loops](../crates/scandal/tests/operators.rs) use `scandal::operator::scan`, `scandal::operator::probe` and `scandal::operator::merge`. Each driver returns its own progress enum. Both probes accept `push_input` and `finish_input`. After finishing input, keep stepping until `Done` to drain pending output.
-
 ## Execution, Scheduling & Memory
 
 ### Sans-IO Execution Core & Work-Stealing
@@ -17,7 +15,6 @@ The scan core in [`crates/scandal`](../crates/scandal) is strictly **sans-IO**: 
 - **Host memory-pool accounting**: DataFusion can reserve scan memory in its `MemoryPool` (e.g. `FairSpillPool`) through `DataFusionMemoryAccountant` (`crates/scandal-datafusion-adapter/src/runtime.rs`); this is opt-in, via `DataFusionMemoryAccountant::build_runtime` and `ScandalTableConfig::with_runtime`. On DuckDB, `DuckDbAllocator` (`crates/scandal-duckdb/adapter/src/allocator.rs`) routes Vortex buffer allocations through DuckDB's C allocator (`duckdb_malloc`), not its buffer manager. The scan's `SegmentBudget` is its own, per query (`32 MiB` per DuckDB thread, at least `128 MiB`; `crates/scandal-duckdb/adapter/src/scan_v3.rs`), and is not tied to DuckDB's `memory_limit`.
 
 ### Shared ScanRuntime, S3-FIFO Block Cache & Detach-on-Retain
-[`ScanRuntime`](../crates/scandal-tokio/src/runtime/mod.rs) lets concurrent queries share an `IoScheduler`, deduplicate in-flight reads and reuse blocks in an in-memory [`S3FifoCache`](../crates/scandal/src/budget/s3_fifo.rs).
 
 **S3-FIFO** names the [eviction algorithm by Yang et al. (SOSP 2023)](https://www.pdl.cmu.edu/PDL-FTP/Storage/FIFOqueues-SOSP23_abs.shtml). It works with local and remote data and has no dependency on Amazon S3. The Small queue gives new blocks a short trial. The Main queue retains reused blocks. The Ghost queue remembers recently evicted keys so a returning block can enter Main directly. This limits how much a sequential scan displaces frequently used blocks.
 
@@ -37,7 +34,6 @@ Only a fetch subscribes to a response. A prefetch hint can initiate a speculativ
 Because I/O execution sits behind the `HostIoDriver` trait (`crates/scandal/src/host/io_driver.rs`), each host brings its own storage stack, credentials, and VFS:
 - **DataFusion**: bridges `object_store::ObjectStore` (`ObjectStoreDriver`) and local files (`LocalFileDriver`).
 - **DuckDB**: `DuckDbVfs` and `DuckDbIo` (`crates/scandal-duckdb/adapter/src/native_io.rs`) route every `read_vortex` and `scandal_*` read through DuckDB's native `FileSystem` / `httpfs` / S3 credential manager.
-- **C ABI**: `scandal-ffi` (`crates/scandal-ffi/include/scandal.h`) lets a non-Rust host supply reads through `ScandalIoCallbacks` (`read_range_fn`, `file_size_fn`, `drop_ctx_fn`) passed to `scandal_runtime_with_io_callbacks`, or register local files with `scandal_register_local_file`.
 
 ### GPU-Direct Placement & Split Host/VRAM Budget
 `PhysicalRead` carries a `MemoryPlacement` target (`Host` vs `Device`) and `SegmentBudget` supports split Host RAM / GPU VRAM accounting (`crates/scandal/src/io/`, `crates/scandal/tests/device_io_e2e.rs`), allowing compressed segments to land directly in device memory without bouncing through host RAM.
@@ -161,9 +157,8 @@ Scandal supplies both DataFusion and DuckDB with [estimates of live rows](perfor
 - **Lazy delete fetch**: pruned files incur **`0` delete-file GETs** on object storage.
 - Vectorized bitset masking adds `+0.03 ms` (`1.02×`) overhead at 1% deletes and skips fully deleted blocks cleanly (`0.37 ms` at 99% deletes on 6M rows).
 
-### Schema Evolution, Default Columns & Distributed Splits
+### Schema Evolution and Default Columns
 - **`RemapFieldSource`** (`crates/scandal/src/plan/combinators.rs`): maps physical columns by field ID, handles renames and reordering, and synthesizes constant null/default values for newly added columns with zero I/O. Only core tests exercise it today; no format or host wires it in yet.
-- **`Splitter`** (`scandal::split`). With `ExpansionDepth::MinimalHierarchy`, balanced file splits can require **`0` remote footer GETs**. Deeper discovery may read metadata. The C ABI exposes `scandal_table_split` and `scandal_scan_open_split`.
 
 ---
 
@@ -172,15 +167,10 @@ Scandal supplies both DataFusion and DuckDB with [estimates of live rows](perfor
 The [driving protocol](DESIGN.md#23-driving-the-operators) covers input, cancellation and output for each operation.
 
 ### RandomProbe (Point Lookups and Vector Hydration)
-`crates/scandal/src/probe/random/` executes batched random row-ID and composite-key point lookups directly into compressed blocks/pages (used for vector hydration, Top-K late payload fetch, and key-value serving). Hosts: the C ABI in `crates/scandal-ffi` (`scandal_probe_open`), and in DataFusion the experimental `TopKLateMaterializeProbeRule`, which reads only sort, filter and row-address columns for `ORDER BY … LIMIT k` and then probes the payload for the `k` winners (installed only by `register_scandal_new_rules`, tests only):
+`crates/scandal/src/probe/random/` executes batched random row-ID and composite-key point lookups directly into compressed blocks/pages (used for vector hydration, Top-K late payload fetch, and key-value serving). DataFusion uses the experimental `TopKLateMaterializeProbeRule`, which reads only sort, filter and row-address columns for `ORDER BY … LIMIT k` and then probes the payload for the `k` winners (installed only by `register_scandal_new_rules`, tests only):
 - The scan-resistant **S3-FIFO** block cache can retain frequently accessed blocks between probes.
 - Hosts can use `CompositeKey::routing_hash` to assign keys to their own partitions.
 
 ### SortedProbe (Compressed-Domain Semi-Join & Anti-Join)
 `crates/scandal/src/probe/sorted/` (`SortedProbeJoinRule` in DataFusion, opt-in, `probe` feature) executes merge-style sorted key lookups directly against sorted/zoned files:
 - **`Include` (semi-join)** and **`Exclude` (anti-join)** gallop across zone maps without decoding skipped blocks (`99.2%` of blocks skipped at `0.01%` key selectivity; `19.0×` faster NVMe on 6M-row Vortex). See Panel A of the diagram under [Fused Native Dynamic Runtime Filters](#fused-native-dynamic-runtime-filters).
-
-### Merge (Zero-Recompression K-Way LSM Compaction)
-`crates/scandal/src/merge/` runs a k-way loser-tree merge (`DuplicateKeyPolicy::KeepAll`, `LastWriteWins`, or `Combine` with `SumNumeric` / `LatestNonNull` folding) over sorted runs. Keys are primitive numbers, strings, byte strings, or composite multi-column `RowKey`s row-encoded with `vortex-row` (`crates/scandal/src/kernel/row_key.rs`). The Vortex passthrough writer verifies the source, schema and projection before copying `source_row_range` in original physical coordinates.
-- Automatically detects non-overlapping key zones and emits them as **`PassthroughZone`s** — copying compressed segments byte-for-byte into the output file with zero decode and zero re-compression (`3.21×–4.08×` faster, `746.3 MiB/s`).
-- Works even across **heterogeneous formats** (e.g., 4-way `.duckdb` + `.vortex` compaction in a single `Merge` stream).
