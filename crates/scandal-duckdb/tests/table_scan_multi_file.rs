@@ -261,12 +261,13 @@ fn aggregate_pushdown_resolves_table_columns_and_preserves_fallbacks() -> Vortex
             false,
         )?;
         check_reduction(&conn, &source, "COUNT(*)", true)?;
-        for projection in [
-            "COUNT(DISTINCT id)",
+        check_reduction(
+            &conn,
+            &source,
             "MAX(id), SUM(cat) FILTER (WHERE id > 12)",
-            "SUM(id % 3)",
-            "MAX(id), MEDIAN(cat)",
-        ] {
+            true,
+        )?;
+        for projection in ["COUNT(DISTINCT id)", "SUM(id % 3)", "MAX(id), MEDIAN(cat)"] {
             check_reduction(&conn, &source, projection, false)?;
         }
     }
@@ -540,7 +541,12 @@ fn table_scans_reject_a_later_file_with_another_schema() -> VortexResult<()> {
     scandal_duckdb::initialize(&db)?;
     let d = dir.path().display();
     let other = "SELECT 1::INTEGER AS other";
-    for (name, select) in [("a", file_rows(0)), ("b", other.to_owned())] {
+    let incompatible = "SELECT 'invalid' AS id";
+    for (name, select) in [
+        ("a", file_rows(0)),
+        ("b", other.to_owned()),
+        ("c", incompatible.to_owned()),
+    ] {
         conn.query(&format!(
             "COPY ({select}) TO '{d}/{name}.parquet' (FORMAT parquet)"
         ))?;
@@ -552,19 +558,22 @@ fn table_scans_reject_a_later_file_with_another_schema() -> VortexResult<()> {
         conn.query(&format!("DETACH db_{name}"))?;
     }
 
-    for source in [
-        format!("next_parquet('{d}/*.parquet')"),
-        format!("next_vortex('{d}/*.vortex')"),
-        format!("next_duckdb('{d}/*.duckdb', 't')"),
-    ] {
+    // A missing field is supplied as NULL. An unsafe promotion of a named
+    // field fails while binding the listing endpoints.
+    conn.query(&format!(
+        "CREATE TABLE native AS {} UNION ALL BY NAME {other}",
+        file_rows(0)
+    ))?;
+    for format in ["parquet", "vortex", "duckdb"] {
+        let source = |last| {
+            let table = if format == "duckdb" { ", 't'" } else { "" };
+            format!("next_{format}(['{d}/a.{format}', '{d}/{last}.{format}']{table})")
+        };
         for query in ["SELECT COUNT(*) FROM {t}", "SELECT SUM(id) FROM {t}"] {
-            let sql = query.replace("{t}", &source);
-            let err = conn
-                .query(&sql)
-                .map(|result| result.into_iter().for_each(drop))
-                .err()
-                .ok_or_else(|| vortex_err!("`{sql}` must fail on the mismatched file"))?;
-            assert!(err.to_string().contains("match"), "`{sql}`: {err}");
+            assert_same(&conn, &source("b"), query)?;
+            let sql = query.replace("{t}", &source("c"));
+            let err = conn.query(&sql).expect_err("unsafe type promotion");
+            assert!(err.to_string().contains("cannot promote"), "`{sql}`: {err}");
         }
     }
     Ok(())
@@ -837,8 +846,8 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     }
 
-    // All files have stable validators. A repeated query should hit DuckDB's
-    // cache across scan lifetimes. Disabling it must restore payload traffic.
+    // ScanDAL reuses stable values across scans on this connection even when
+    // DuckDB's external file cache is disabled. A new connection starts cold.
     let source = format!("next_parquet({})", urls("parquet"));
     let query = "SELECT SUM(val) FROM {t} WHERE id % 3 = 0";
     assert_same(&conn, &source, query)?;
@@ -847,10 +856,13 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
     let warm = server.gets.swap(0, Ordering::Relaxed);
     conn.query("SET GLOBAL enable_external_file_cache = false")?;
     assert_same(&conn, &source, query)?;
-    let uncached = server.gets.load(Ordering::Relaxed);
+    let reused = server.gets.swap(0, Ordering::Relaxed);
+    let other = db.connect()?;
+    assert_same(&other, &source, query)?;
+    let cold = server.gets.load(Ordering::Relaxed);
     assert!(
-        warm < uncached,
-        "warm GETs {warm}, uncached GETs {uncached}"
+        warm < cold && reused < cold,
+        "warm GETs {warm}, external cache disabled {reused}, new connection {cold}"
     );
     Ok(())
 }
@@ -1212,10 +1224,11 @@ fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()
             let top = "SELECT s, val, id FROM {t} WHERE id >= 45000 AND id % 3 = 1 ORDER BY cat, id DESC LIMIT 10 OFFSET 3";
             let sql = top.replace("{t}", &source);
             let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
-            assert_eq!(
-                format!("{plan:?}").contains("HASH_JOIN"),
-                part == 0,
-                "{sql}: {plan:?}"
+            // DuckDB ranks rows after evaluating the residual modulo predicate.
+            let plan = format!("{plan:?}");
+            assert!(
+                plan.contains("TOP_N") && plan.contains("FILTER"),
+                "{sql}: {plan}"
             );
             if part == 0 {
                 conn.query("SET debug_verify_serializer = true")?;
