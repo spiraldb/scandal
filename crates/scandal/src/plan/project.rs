@@ -27,6 +27,7 @@ impl FieldMapping {
         get: impl FnOnce(usize, Option<&DType>) -> VortexResult<Arc<ColumnPlan>>,
     ) -> VortexResult<Arc<ColumnPlan>> {
         match self {
+            Self::Incompatible(error) => Err(vortex_err!("{error}")),
             Self::Constant(value) => Ok(Arc::new(ColumnPlan::constant(rows, value.clone()))),
             Self::Physical(j) => get(j.0, Some(ty))?.promote(ty),
             Self::Nested(j, fields) => get(j.0, None)?.mapped(ty, fields),
@@ -333,6 +334,7 @@ fn project_array(
                  ty: &DType,
                  m: &FieldMapping,
                  ctx: &mut ExecutionCtx| match m {
+        FieldMapping::Incompatible(error) => Err(vortex_err!("{error}")),
         FieldMapping::Constant(v) => Ok(ConstantArray::new(v.clone(), len).into_array()),
         FieldMapping::Physical(i) => arrays[i.0].clone().cast(ty.clone()),
         FieldMapping::Nested(i, children) => project_array(arrays[i.0].clone(), ty, children, ctx),

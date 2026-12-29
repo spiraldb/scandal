@@ -6,6 +6,8 @@ import math
 import polars as pl
 from polars.io.plugins import register_io_source
 
+from ._options import slices
+
 try:
     from polars._plr import _expr_nodes as ex, _ir_nodes as ir
 except ImportError:
@@ -68,7 +70,8 @@ def _input(v, index):
 def _batches(plan, advice=None):
     # The finish can project or slice the intermediate output.
     def source(columns, predicate, n_rows, batch_size):
-        for batch in plan.start(advice):
+        stream = plan.start(advice)
+        for batch in stream:
             df = pl.DataFrame(batch)
             if columns is not None:
                 df = df.select(pl.selectors.by_name(columns))
@@ -77,7 +80,9 @@ def _batches(plan, advice=None):
                 n_rows -= df.height
             if predicate is not None:
                 df = df.filter(predicate)
-            yield df
+            if n_rows == 0:
+                stream.validate()
+            yield from slices(df, batch_size)
             if n_rows == 0:
                 break
 
@@ -86,7 +91,7 @@ def _batches(plan, advice=None):
 
 def _prepare(v, index, operation):
     table, predicate = _input(v, index)
-    plan = table.prepare(json.dumps(dict(filter=predicate, operation=operation)))
+    plan = table.prepare(json.dumps(dict(filter=predicate, operation=operation, columns=list(v.get_schema()))))
     if plan is None:
         raise Unsupported
     return plan

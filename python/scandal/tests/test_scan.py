@@ -139,6 +139,13 @@ class Scan(unittest.TestCase):
                         plan(source).collect(engine=engine), expected, check_exact=True
                     )
 
+    def test_output_batch_hint(self):
+        predicate = col("s").str.contains("[ab]")
+        chunks = list(self.ours._io_source(["s", "id"], predicate, 93, 3))
+        self.assertLessEqual(max(batch.height for batch in chunks), 3)
+        expected = self.native.head(93).filter(predicate).select("s", "id").collect()
+        assert_frame_equal(pl.concat(chunks), expected)
+
     def test_count_projects_no_data(self):
         bind = scandal._native.bind
         projections = []
@@ -195,7 +202,28 @@ class Scan(unittest.TestCase):
         stream = table.scan(
             ["s"], [term.meta.serialize(format="json") for term in terms], None, 10
         )
-        self.assertEqual(stream.residual, [0, 1])
+        self.assertEqual(stream.residual, [1])
+        self.assertIsNotNone(stream.mask)
+        frame = pl.concat([pl.DataFrame(batch) for batch in stream])
+        self.assertEqual(frame.height, self.native.collect().height)
+        with self.assertRaises(pl.exceptions.PolarsError):
+            frame.filter(strict)
+
+    def test_replaced_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, replacement = Path(tmp) / "a.parquet", Path(tmp) / "b.parquet"
+            pl.DataFrame({"id": range(50)}).write_parquet(path, row_group_size=5)
+            pl.DataFrame({"id": [-1]}).write_parquet(replacement)
+            lf = scandal.scan_parquet(path)
+            aligned = scandal.scan_parquet(path, missing_columns="insert")
+            stream = lf._io_source._scandal_table.scan(["id"], [], None, 2)
+            next(stream)
+            os.replace(replacement, path)
+            with self.assertRaisesRegex(RuntimeError, "file changed"):
+                list(stream)
+            for q in (aligned, lf.select(pl.len()), lf.filter(col("id") > 999999)):
+                with self.assertRaisesRegex(RuntimeError, "file changed"):
+                    q.collect()
 
     def test_cancel_and_reuse(self):
         table = scandal._native.bind(

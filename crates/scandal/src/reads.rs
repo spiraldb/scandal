@@ -117,13 +117,16 @@ impl<W> Reads<W> {
         self.bytes.load(Relaxed) + self.traffic.flying.load(Relaxed) as u64
     }
 
-    /// This pull shares a trip with the reads already under way. A host
-    /// ceiling can be unbounded and says nothing about that overlap.
     pub fn pull_gap(&self) -> u64 {
-        self.link.scatter_gap(self.link.flying().saturating_add(1))
+        // Price the work a slot delivers. Padding consumes bandwidth but
+        // contributes no useful bytes to the next refill.
+        let gap = self.link.gap(self.link.depth(1).min(self.link.parallel()));
+        let bytes = self.traffic.issued[1].load(Relaxed).max(1);
+        let useful = bytes.saturating_sub(self.traffic.issued[2].load(Relaxed));
+        (u128::from(gap) * u128::from(useful) / u128::from(bytes)) as u64
     }
 
-    pub fn scatter_gap(&self, growth: (u64, u64)) -> u64 {
+    pub fn spare_per_input(&self, growth: (u64, u64)) -> u64 {
         // A skipped gap also competes with the remaining payload and
         // its decode. Share only the spare space among pending keys.
         let pending = self.bytes.load(Relaxed) as usize;
@@ -138,7 +141,7 @@ impl<W> Reads<W> {
             .available()
             .saturating_sub(pending.saturating_add(decoded));
         let gap = spare / self.count.load(Relaxed).max(1);
-        self.pull_gap().min(gap as u64)
+        gap as u64
     }
 
     pub fn retain(
@@ -336,7 +339,9 @@ pub(crate) trait Driver: Sized {
     fn reads(&self) -> &Reads<Self::User>;
     fn landed(user: Self::User);
     fn demand(&self) -> usize;
-    fn gap_limit(&self) -> impl Fn(&Address) -> u64;
+    fn gap_limit(&self) -> u64 {
+        self.reads().pull_gap()
+    }
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
     fn scattered(&self) -> bool;
     fn transfer_limit(&self) -> u64 {
@@ -571,7 +576,7 @@ pub(crate) trait Driver: Sized {
             if useful
                 && (next.key().source != seed.source
                     || to - run.start > cap
-                    || from.saturating_sub(run.end) > gap(next.key())
+                    || from.saturating_sub(run.end) > gap
                     || (!pieces.is_empty() && live.contains(next.key()))
                     || !credit.extend(to.saturating_sub(run.end) as usize))
             {
@@ -607,7 +612,7 @@ pub(crate) trait Driver: Sized {
             if key.source != seed.source
                 || end > run.end
                 || run.end - span.offset > cap
-                || run.start.saturating_sub(end) > gap(&seed)
+                || run.start.saturating_sub(end) > gap
                 || slots.iter().all(|p| p.strong_count() == 0)
                 || live.contains(key)
                 || !credit.extend((run.start - span.offset) as usize)

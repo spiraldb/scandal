@@ -5223,6 +5223,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
+ "httparse",
  "humantime",
  "hyper",
  "itertools 0.15.0",
@@ -6449,6 +6450,7 @@ dependencies = [
  "scandal",
  "scandal-formats",
  "scandal-iceberg",
+ "scandal-store",
  "scandal-tablet",
  "serde_json",
  "tempfile",
@@ -6695,12 +6697,21 @@ dependencies = [
 name = "scandal-polars"
 version = "0.1.0"
 dependencies = [
+ "arrow-arith 60.2.0",
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
+ "async-trait",
+ "futures",
+ "glob",
+ "hashbrown 0.17.2",
+ "object_store 0.14.2",
+ "regex",
  "regex-syntax",
  "scandal",
+ "scandal-store",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "url",
  "vortex-array",
@@ -6726,6 +6737,28 @@ dependencies = [
  "scandal-polars",
  "vortex",
  "vortex-file",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-store"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "hashbrown 0.17.2",
+ "libc",
+ "object_store 0.14.2",
+ "parking_lot 0.12.5",
+ "rustix",
+ "scandal",
+ "scandal-formats",
+ "tempfile",
+ "tokio",
+ "url",
+ "vortex",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
  "vortex-session",
 ]
 

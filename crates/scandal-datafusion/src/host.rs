@@ -21,11 +21,8 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::files::{Files, LocalReader};
-use std::{sync::OnceLock, time::Instant};
-pub(crate) fn now() -> u64 {
-    static STARTED: OnceLock<Instant> = OnceLock::new();
-    u64::try_from(STARTED.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
-}
+pub(crate) use scandal_store::now;
+use std::sync::OnceLock;
 
 /// Steps per turn, even when every step produces a batch.
 const STEPS: usize = 8;
@@ -168,9 +165,16 @@ impl Host {
         let scan = open(config)?;
         // Any partition must be able to finish a check, even if the
         // partition that first polled it never gets another turn.
-        let validation = |slot| {
+        let validation = |slot: Option<Arc<Checked>>| {
             let files = Arc::clone(&files);
-            async move { files.validate(slot).await }.boxed().shared()
+            async move {
+                let offer = slot.map(|s| {
+                    Arc::new(move |file| s.offer(file)) as Arc<dyn Fn(LocalReader) + Send + Sync>
+                });
+                files.validate(offer).await
+            }
+            .boxed()
+            .shared()
         };
         Ok(Arc::new(Self {
             before: validation(local.then(|| Arc::clone(&readers.checked))),
@@ -360,16 +364,8 @@ impl Reader<QueuedReader> {
 
     async fn remote(mut self) -> VortexResult<()> {
         let host = &self.guard.host;
-        let mut next = self.work.next_read(&host.scan, now());
-        while let Some(read) = next {
-            let sent = now();
-            let bytes = match host.files.0.span(&read) {
-                Ok(span) => host.files.start(span).await,
-                Err(e) => Err(e),
-            };
-            read.complete_timed(sent, now, bytes);
-            next = host.another();
-        }
+        let first = self.work.next_read(&host.scan, now());
+        host.files.remote(first, || host.another()).await;
         self.guard.done = true;
         Ok(())
     }

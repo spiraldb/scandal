@@ -11,6 +11,8 @@
     )
 )]
 mod dictionary;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -243,14 +245,11 @@ fn path(index: usize) -> Path {
     Path::from(FieldOrdinal(index))
 }
 
-#[test]
-fn differential() {
-    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
-    let count = std::env::var("SCANDAL_CASE_COUNT").map_or(2000, |s| s.parse().unwrap());
-    for seed in first..first + count {
-        if seed % 250 == 0 {
-            eprintln!("seed {seed}");
-        }
+shards::tests!(differential, 2000);
+
+fn differential(seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let mut rng = StdRng::seed_from_u64(seed);
         let count = if seed % 50 == 0 {
             rng.random_range(32..=64)

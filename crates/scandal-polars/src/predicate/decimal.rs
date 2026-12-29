@@ -33,6 +33,14 @@ fn column<'a>(v: &'a Value, dtype: &DType) -> Option<(&'a str, DecimalDType)> {
     Some((name, stored))
 }
 
+pub(super) fn unscaled(n: &Value) -> Option<i128> {
+    if let Some(text) = n.as_str() {
+        text.parse().ok()
+    } else {
+        n.as_number()?.as_i128()
+    }
+}
+
 fn literal(v: &Value) -> Option<(i128, i8)> {
     if let Some(cast) = v.get("Cast") {
         let to = target(cast)?;
@@ -53,7 +61,7 @@ fn literal(v: &Value) -> Option<(i128, i8)> {
             let [n, _, s] = v.as_array()?.as_slice() else {
                 return None;
             };
-            Some((n.as_number()?.as_i128()?, s.as_i64()?.try_into().ok()?))
+            Some((unscaled(n)?, s.as_i64()?.try_into().ok()?))
         }
         "Int8" | "Int16" | "Int32" | "Int64" => Some((v.as_i64()?.into(), 0)),
         _ => None,

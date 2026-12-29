@@ -604,11 +604,17 @@ impl Scheduler {
             let link = self.io.link.capacity();
             let transfer = link.cost_ns(self.io.link.mean_bytes(), 0., 0, 0.);
             let interval = read.max((transfer * self.workers as f64) as u64);
-            uncovered.div_ceil(interval) as usize
+            // Replace useful completions and probe one additional pull per
+            // completion. Queued requests earn no further expansion.
+            let parallel = self.io.link.parallel();
+            (uncovered.div_ceil(interval) as usize).min(parallel.saturating_add(parallel))
         };
         // 4. Until a bound arrives, none of the observed work includes its
         // pruning. Replace a missing turn but risk only one further read.
-        let unpriced = self.speculative && self.advice.contains(&true) && self.proof_version() == 0;
+        let unpriced = self.top.is_none()
+            && self.speculative
+            && self.advice.contains(&true)
+            && self.proof_version() == 0;
         let extra = if unpriced { extra.min(1) } else { extra };
         deficit
             .saturating_add(extra)

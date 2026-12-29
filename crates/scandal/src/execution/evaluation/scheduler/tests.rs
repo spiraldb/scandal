@@ -971,7 +971,8 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
                     assert!(!wave.is_empty());
                     peak = peak.max(wave.len());
                     for job in wave.into_iter().rev() {
-                        job.complete(3, Ok(vec![0].into()));
+                        let len = job.span().len;
+                        job.complete(3, Ok(vec![0; len as usize].into()));
                     }
                 }
                 _ => unreachable!(),
@@ -1012,9 +1013,8 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         vortex_expr::col("x"),
     );
     let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
-    // Leave more than a landed byte between pages so link fitting
-    // cannot join two bets into one read.
-    const STRIDE: u64 = 3;
+    // Separate bets by more than the bank can bridge.
+    const STRIDE: u64 = 4097;
     let pages = (0..8)
         .map(|i| {
             Arc::new(Plan::array(

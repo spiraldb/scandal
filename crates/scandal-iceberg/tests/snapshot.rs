@@ -13,6 +13,8 @@
 mod common;
 #[path = "snapshot/mixed.rs"]
 mod mixed;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use scandal::gather::Gather;
 use scandal::plan::Directory;
@@ -420,8 +422,9 @@ fn many_groups_beyond_the_tail() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn random_snapshots() {
+shards::tests!(random_snapshots, 300);
+
+fn random_snapshots(seeds: std::ops::Range<u64>) {
     let mut state = 123456789_u64;
     let mut pick = |n: u64| {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -429,11 +432,13 @@ fn random_snapshots() {
     };
     let (mut files, mut opened, mut deletes, mut read, mut bytes, mut together) =
         (0, 0, 0, 0, 0, 0);
-    let cases = std::env::var("SCANDAL_CASE_COUNT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(300);
-    for case in 0..cases {
+    let cases = seeds.end - seeds.start;
+    // All snapshots share a random stream. Consume earlier draws without writing any files.
+    for case in 0..seeds.end {
+        let selected = case >= seeds.start;
+        if selected {
+            eprintln!("SCANDAL_SEED={case}");
+        }
         let mut table = Table::default();
         let mut naive = vec![];
         let mut expected_reads = vec![];
@@ -475,8 +480,11 @@ fn random_snapshots() {
             let narrow = pick(2) == 0;
             let mapped = pick(3) == 0;
             idless |= mapped;
-            let file = table.data(&rows, group, narrow, mapped, stored);
             let is_dv = pick(2) == 0;
+            if !selected {
+                continue;
+            }
+            let file = table.data(&rows, group, narrow, mapped, stored);
             let delete = if removed.is_empty() {
                 None
             } else if is_dv {
@@ -496,6 +504,9 @@ fn random_snapshots() {
             };
             let all_deleted_dv = is_dv && removed.len() == n as usize;
             expected_reads.push((file, delete, excluded, all_deleted_dv));
+        }
+        if !selected {
+            continue;
         }
         let session = new_scan_session();
         let plan = table.plan(&session).unwrap();

@@ -1,21 +1,27 @@
 //! Bind row-local conjuncts independently. Nested OR and NOT stay atomic.
 mod decimal;
 mod pattern;
+mod temporal;
 
 use crate::DecodeList;
+use arrow_array::Array;
+use arrow_array::cast::AsArray;
 use scandal::kernel::wrapping_math::rewrite_wrapping_int_math;
 use scandal::plan::{NumericOperator, numeric};
 use serde_json::Value;
 use vortex_array::ExecutionCtx;
-use vortex_array::dtype::{DType, DecimalDType, Nullability};
+use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::{DecimalValue, Scalar};
+use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator as Op, FloatOrder};
 use vortex_arrow::ArrowSessionExt;
-use vortex_expr::{Expression, and, bound, col, compare_with_mode, is_not_null, lit, not, or};
+use vortex_expr::{
+    Expression, and, bound, cast, col, compare_with_mode, get_item, is_not_null, lit, not, or,
+};
 use vortex_functions::expr::{in_list_of_with_mode, is_nan, is_null, like};
 use vortex_session::VortexSession;
-use vortex_temporal::datetime::{Date, TimeUnit, Timestamp, TimestampOptions};
+use vortex_temporal::datetime::{Date, TimeUnit, Timestamp};
 
 pub fn bind(
     terms: &[Option<String>],
@@ -23,6 +29,23 @@ pub fn bind(
     session: &VortexSession,
     decode_list: DecodeList,
 ) -> (Option<BoundExpression>, Vec<usize>) {
+    let (filter, residual, guard) = bind_split(terms, dtype, session, decode_list);
+    if guard {
+        (None, (0..terms.len()).collect())
+    } else {
+        (filter, residual)
+    }
+}
+
+/// A fallible residual must see all input rows. In that case expose the
+/// bound part as a projected mask and let Polars apply both together.
+pub fn bind_split(
+    terms: &[Option<String>],
+    dtype: &DType,
+    session: &VortexSession,
+    decode_list: DecodeList,
+) -> (Option<BoundExpression>, Vec<usize>, bool) {
+    let mut guard = false;
     let binder = Binder {
         dtype,
         session,
@@ -35,38 +58,43 @@ pub fn bind(
         let filter = root
             .as_ref()
             .and_then(|v| binder.lower(v))
+            .and_then(|x| rewrite_wrapping_int_math(x, dtype))
             .and_then(|x| x.bind(dtype).ok());
         if let Some(expr) = filter.filter(|x| x.dtype().is_boolean()) {
             filters.push(expr);
         } else {
-            // Filtering first can suppress an error in a strict operation.
-            if root.as_ref().is_none_or(may_fail) {
-                return (None, (0..terms.len()).collect());
-            }
+            guard |= root.as_ref().is_none_or(may_fail);
             residual.push(i);
         }
     }
-    (bound::and_collect(filters), residual)
+    let filter = bound::and_collect(filters);
+    guard &= filter.is_some();
+    (filter, residual, guard)
 }
 
+// Require a positive proof before suppressing rows under a residual.
+// Even a strict regex search is total on strings for a fixed pattern that compiles.
 fn may_fail(v: &Value) -> bool {
-    match v {
-        Value::Array(a) => a.iter().any(may_fail),
-        Value::Object(o) => {
-            if let Some(fun) = v.get("Function")
-                && fun.pointer("/function/StringExpr/Contains").is_some()
+    match variant(v) {
+        Some(("Column" | "Literal", _)) => false,
+        Some(("BinaryExpr", e))
+            if matches!(
+                e["op"].as_str(),
+                Some("And" | "Or" | "Eq" | "NotEq" | "Lt" | "LtEq" | "Gt" | "GtEq")
+            ) =>
+        {
+            may_fail(&e["left"]) || may_fail(&e["right"])
+        }
+        Some(("Function", fun))
+            if fun.pointer("/function/StringExpr/Contains").is_some()
                 && let Some(pattern) = fun
                     .pointer("/input/1/Literal/Scalar/String")
                     .and_then(Value::as_str)
-                && regex_syntax::parse(pattern).is_ok()
-            {
-                return may_fail(&fun["input"]);
-            }
-            v.pointer("/Cast/options").and_then(Value::as_str) == Some("Strict")
-                || v.get("strict").and_then(Value::as_bool) == Some(true)
-                || o.values().any(may_fail)
+                && regex::Regex::new(pattern).is_ok() =>
+        {
+            may_fail(&fun["input"][0])
         }
-        _ => false,
+        _ => true,
     }
 }
 
@@ -110,19 +138,18 @@ fn scalar(value: &Value) -> Option<Scalar> {
             let [n, unit, timezone] = v.as_array()?.as_slice() else {
                 return None;
             };
-            let unit = match unit.as_str()? {
-                "Milliseconds" => TimeUnit::Milliseconds,
-                "Microseconds" => TimeUnit::Microseconds,
-                "Nanoseconds" => TimeUnit::Nanoseconds,
-                _ => return None,
+            let timezone = if timezone.is_null() {
+                None
+            } else {
+                Some(timezone.get("inner")?.as_str()?.into())
             };
-            if !timezone.is_null() {
-                return None;
-            }
-            Scalar::extension::<Timestamp>(
-                TimestampOptions { unit, tz: None },
-                Scalar::from(n.as_i64()?),
+            let ty = Timestamp::try_new_with_tz(
+                temporal::unit(unit)?,
+                timezone,
+                Nullability::NonNullable,
             )
+            .ok()?;
+            Scalar::extension_ref(ty.erased(), Scalar::from(n.as_i64()?))
         }
         "Decimal" => {
             let [n, p, s] = v.as_array()?.as_slice() else {
@@ -132,7 +159,7 @@ fn scalar(value: &Value) -> Option<Scalar> {
                 DecimalDType::try_new(p.as_u64()?.try_into().ok()?, s.as_i64()?.try_into().ok()?)
                     .ok()?;
             Scalar::try_decimal(
-                DecimalValue::I128(n.as_i64()?.into()),
+                DecimalValue::I128(decimal::unscaled(n)?),
                 ty,
                 Nullability::NonNullable,
             )
@@ -147,25 +174,46 @@ fn compare(op: Op, a: Expression, b: Expression) -> Expression {
 }
 
 impl Binder<'_> {
-    fn output(&self, value: &Value) -> Option<Expression> {
-        if let Some(binary) = value.get("BinaryExpr") {
-            let op = match binary.get("op")?.as_str()? {
-                "Plus" => NumericOperator::Add,
-                "Minus" => NumericOperator::Sub,
-                "Multiply" => NumericOperator::Mul,
-                _ => return self.lower(value),
-            };
-            let left = self.output(binary.get("left")?)?;
-            let right = self.output(binary.get("right")?)?;
-            let ty = left.return_dtype(self.dtype).ok()?;
-            if !(ty.is_int() || ty.is_float())
-                || !ty.eq_ignore_nullability(&right.return_dtype(self.dtype).ok()?)
-            {
-                return None;
-            }
-            return Some(numeric(op, left, right));
+    fn cast(&self, v: &Value) -> Option<Expression> {
+        let x = self.lower(v.get("expr")?)?;
+        let ty = x.return_dtype(self.dtype).ok()?;
+        let target = v.pointer("/dtype/Literal")?;
+        if ty.is_extension() {
+            return temporal::cast_to(x, &ty, target);
         }
-        self.lower(value)
+        let ptype = match target.as_str()? {
+            "Int8" => PType::I8,
+            "Int16" => PType::I16,
+            "Int32" => PType::I32,
+            "Int64" => PType::I64,
+            "UInt8" => PType::U8,
+            "UInt16" => PType::U16,
+            "UInt32" => PType::U32,
+            "UInt64" => PType::U64,
+            "Float32" => PType::F32,
+            "Float64" => PType::F64,
+            _ => return None,
+        };
+        let to = DType::Primitive(ptype, ty.nullability());
+        // All three Polars cast modes agree where conversion is total.
+        if !(ty.is_boolean() || ty.is_int() || ty.is_float())
+            || !cast_is_infallible_for_values(&ty, &to)
+        {
+            return None;
+        }
+        Some(cast(x, to))
+    }
+
+    fn numeric(&self, op: NumericOperator, a: &Value, b: &Value) -> Option<Expression> {
+        let left = self.lower(a)?;
+        let right = self.lower(b)?;
+        let ty = left.return_dtype(self.dtype).ok()?;
+        if !(ty.is_int() || ty.is_float())
+            || !ty.eq_ignore_nullability(&right.return_dtype(self.dtype).ok()?)
+        {
+            return None;
+        }
+        Some(numeric(op, left, right))
     }
 
     fn comparison(&self, op: Op, a: &Value, b: &Value) -> Option<Expression> {
@@ -178,10 +226,14 @@ impl Binder<'_> {
         match kind {
             "Column" => Some(col(v.as_str()?.to_owned())),
             "Literal" => Some(lit(scalar(v)?)),
+            "Cast" => self.cast(v),
             "BinaryExpr" => {
                 let a = v.get("left")?;
                 let b = v.get("right")?;
                 let op = match v.get("op")?.as_str()? {
+                    "Plus" => return self.numeric(NumericOperator::Add, a, b),
+                    "Minus" => return self.numeric(NumericOperator::Sub, a, b),
+                    "Multiply" => return self.numeric(NumericOperator::Mul, a, b),
                     "And" => return Some(and(self.lower(a)?, self.lower(b)?)),
                     "Or" => return Some(or(self.lower(a)?, self.lower(b)?)),
                     "Eq" => Op::Eq,
@@ -203,6 +255,15 @@ impl Binder<'_> {
         let (kind, fun) = variant(f)?;
 
         match (kind, args) {
+            ("StructExpr", [arg]) => {
+                let name = fun.get("FieldByName")?.as_str()?;
+                Some(get_item(name.to_owned(), self.lower(arg)?))
+            }
+            ("TemporalExpr", [arg]) => {
+                let x = self.lower(arg)?;
+                let ty = x.return_dtype(self.dtype).ok()?;
+                temporal::lower(x, &ty, fun)
+            }
             ("Boolean", [arg]) => {
                 let x = self.lower(arg)?;
                 Some(match fun.as_str()? {
@@ -229,11 +290,8 @@ impl Binder<'_> {
             }
             ("Boolean", [arg, list]) => {
                 let equal = fun.pointer("/IsIn/nulls_equal")?.as_bool()?;
-                self.membership(
-                    self.lower(arg)?,
-                    list.pointer("/Literal/Scalar/List")?,
-                    equal,
-                )
+                let list = list.pointer("/Alias/0").unwrap_or(list);
+                self.membership(self.lower(arg)?, list.get("Literal")?, equal)
             }
             ("StringExpr", [arg, literal]) => {
                 let s = literal.pointer("/Literal/Scalar/String")?.as_str()?;
@@ -245,19 +303,37 @@ impl Binder<'_> {
 
     // Polars serializes a list scalar as a one-column Arrow IPC stream.
     // Null elements never make a non-match unknown, even under negation.
-    fn membership(&self, x: Expression, bytes: &Value, nulls_equal: bool) -> Option<Expression> {
+    fn membership(&self, x: Expression, list: &Value, nulls_equal: bool) -> Option<Expression> {
         let ty = x.return_dtype(self.dtype).ok()?;
-        let bytes = bytes
+        if ty.is_list() {
+            return None;
+        }
+        let series = list.get("Series");
+        let bytes = series
+            .or_else(|| list.pointer("/Scalar/List"))?
             .as_array()?
             .iter()
             .map(|v| u8::try_from(v.as_u64()?).ok())
             .collect::<Option<Vec<_>>>()?;
-        let arrays = (self.decode_list)(&bytes)?;
+        let mut arrays = (self.decode_list)(&bytes)?;
+        // Series.implode() produces a single list. Longer list series vary by row.
+        if series.is_some()
+            && let [array] = arrays.as_slice()
+            && let Some(list) = array.as_list_opt::<i64>()
+        {
+            if list.len() != 1 || list.is_null(0) {
+                return None;
+            }
+            arrays = vec![list.value(0)];
+        }
         let mut values = Vec::new();
         let mut has_null = false;
         let mut ctx = ExecutionCtx::new(self.session.clone());
         for array in arrays {
             let array = self.session.arrow().from_arrow_array(array, true).ok()?;
+            if array.dtype() != &DType::Null && !ty.eq_ignore_nullability(array.dtype()) {
+                return None;
+            }
             for i in 0..array.len() {
                 let value = array.execute_scalar(i, &mut ctx).ok()?;
                 if value.is_null() {
@@ -302,6 +378,6 @@ impl crate::Table {
             session: &self.host.session,
             decode_list: self.host.decode_list,
         };
-        rewrite_wrapping_int_math(binder.output(value)?, dtype)
+        rewrite_wrapping_int_math(binder.lower(value)?, dtype)
     }
 }

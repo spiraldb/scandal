@@ -150,7 +150,7 @@ impl Program {
                     (key, g)
                 })
                 .collect();
-            order::sort(&mut runs);
+            order::sort(self, &mut runs);
             groups = runs.into_iter().map(|(_, g)| g).collect();
         }
         Ok(groups)
