@@ -1177,10 +1177,12 @@ impl File {
                     }
                     let strip = self.strip(i);
                     let out = program.query.output();
-                    let mut lanes = if d.prefix
-                        || d.ordered && program.query.is_aggregate()
-                        || !matches!(out, Output::Project(_) | Output::Aggregate { .. })
-                    {
+                    let split = match out {
+                        Output::Project(_) => true,
+                        Output::Aggregate { .. } => !d.ordered,
+                        Output::Unnest(_) => false,
+                    };
+                    let mut lanes = if d.prefix || !split {
                         1
                     } else {
                         // Only this projection is being split. Each queued

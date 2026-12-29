@@ -7,29 +7,26 @@ impl File {
         push(((self.g, op), None), r)
     }
     pub(super) fn signal(&self, d: &Scheduler, push: &SendWork<'_>, i: usize, op: Goal) {
-        let rank = op == Goal::Rank;
-        if !rank && (!d.ordered || matches!(d.program.query.output(), Output::Project(_))) {
+        if op == Goal::Groups && (!d.ordered || d.ordered_projection()) {
             self.send(push, op, i..i + 1);
-        } else if let Some((file, index)) = self.join(d, i, if rank { 1 } else { 2 }) {
+        } else if let Some((file, index)) = self.join(d, i, op) {
             push(((file, op), None), index..index + 1)
         }
     }
 
-    // Both the local result and its predecessor must arrive. At a file
-    // boundary either can arrive before the next file is installed.
-    pub(super) fn join(&self, d: &Scheduler, i: usize, bit: usize) -> Option<(usize, usize)> {
-        let (file, index, gate) = if i == self.strips.len() {
-            (self.g + 1, 0, &d.boundaries[self.g + 1])
+    // Join local readiness with the preceding strip. A file boundary
+    // exists even before the next file has a layout.
+    pub(super) fn join(&self, d: &Scheduler, i: usize, op: Goal) -> Option<(usize, usize)> {
+        let bit = if op == Goal::Rank { 1 } else { 2 };
+        let (file, index) = if i == self.strips.len() {
+            (self.g + 1, 0)
         } else {
-            (
-                self.g,
-                i,
-                if i == 0 {
-                    &d.boundaries[self.g]
-                } else {
-                    &self.strip(i).gate
-                },
-            )
+            (self.g, i)
+        };
+        let gate = if index == 0 {
+            &d.boundaries[file]
+        } else {
+            &self.strip(index).gate
         };
         (file == 0 && index == 0 || gate.fetch_or(bit, AcqRel) & bit != 0).then_some((file, index))
     }

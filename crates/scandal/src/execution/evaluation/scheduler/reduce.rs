@@ -309,7 +309,7 @@ impl File {
     // in one turn, including strips with no survivors. Never expose a gap
     // to a host which may have a bounded number of outstanding batches.
     fn publish(&self, d: &Scheduler, i: usize) {
-        let mut ready = self.join(d, i, 2);
+        let mut ready = self.join(d, i, Goal::Groups);
         while let Some((g, j)) = ready {
             let file = d.active[g].load_full().unwrap();
             if let Some(projection) = file.strip(j).projection.get() {
@@ -321,7 +321,7 @@ impl File {
             }
             file.delivered(d);
             ready = if file.has_next(d, j) {
-                file.join(d, j + 1, 2)
+                file.join(d, j + 1, Goal::Groups)
             } else {
                 None
             };
