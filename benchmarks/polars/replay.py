@@ -6,6 +6,7 @@ The replays run outside the timed comparison. Keep only one query's inputs.
 import argparse
 import json
 import time
+from collections import defaultdict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,7 +27,7 @@ def timed(fn):
 
 
 def experiment(args, q):
-    requests = {}
+    requests = defaultdict(list)
     bindings = []
     scans = []
     replay = False
@@ -95,14 +96,14 @@ def experiment(args, q):
         def source(columns, predicate, n, b):
             key = (fn, tuple(columns or ()), str(predicate), n, b)
             if replay:
-                yield from requests[key]
+                yield from requests[key].pop()
             else:
                 scans.append((name, columns, predicate, n, b))
                 frames = []
                 for frame in fn(columns, predicate, n, b):
                     frames.append(frame)
                     yield frame
-                requests[key] = frames
+                requests[key].append(frames)
 
         return register_io_source(source, **kwargs)
 
@@ -115,17 +116,18 @@ def experiment(args, q):
         lf = QUERIES[q](Tables(args.root, args.reader))
         with patch.object(pl.DataFrame, "filter", residual):
             expected, recording = timed(lambda: lf.collect(engine=args.engine))
+        rows = sum(f.height for copies in requests.values() for frames in copies for f in frames)
+        batches = sum(len(frames) for copies in requests.values() for frames in copies)
         replay = True
         check_cores(args)
         result, consumer = timed(lambda: lf.collect(engine=args.engine))
         equal(q, expected, result)
+        if any(requests.values()):
+            raise AssertionError("replay skipped a source request")
     # Repeat only the source requests on native Parquet, including predicate
     # input columns. The sum of process CPU is comparable across overlapping
     # scans. The sum of serial wall times is not a query latency.
     del result, expected
-    rows = sum(f.height for frames in requests.values() for f in frames)
-    batches = sum(map(len, requests.values()))
-    requests.clear()
     native_cpu = 0
     for name, columns, predicate, n, _ in scans:
         if args.reader != "parquet":

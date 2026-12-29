@@ -184,3 +184,7 @@ unnesting and dynamic join filters have no callback argument. The source cannot
 supply cardinality or column statistics. Even `select(pl.len())` can request an
 ordinary column. A custom engine could inspect a Python scan through
 `IOSourceScanFunction.io_source` and lower parent operators after optimization.
+
+The [SF10 comparison](../../benchmarks/polars/README.md) measures both
+Polars engines, replays the actual callback outputs and reports how much
+work reaches the iterator for each slower query.
