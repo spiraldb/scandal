@@ -8,7 +8,6 @@ from urllib.parse import unquote, urlsplit
 
 import polars as pl
 
-
 from . import _native, _options
 from ._frame import ScanFrame
 from ._joins import Source
@@ -74,7 +73,7 @@ def _scan(name, paths, storage=None, constants=None, **options):
             else:
                 terms = [predicate]
         encoded = [_encode(term) for term in terms]
-        stream = table.scan(physical, encoded, n_rows, None, joins)
+        stream = table.scan(physical, encoded, n_rows, None, joins.links() if joins else None)
         frames = (pl.DataFrame(batch) for batch in stream)
         if include_height:
             index = 0 if columns is None else columns.index(height)

@@ -2,7 +2,7 @@
 //! Only the producer owns the unfinished set. Cancellation drops it unpublished.
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
@@ -46,9 +46,10 @@ impl JoinFilter {
 
     /// Spend at most the estimated size of one build key column on a direct
     /// address table. Outliers can lose precision, never exclude a match.
-    pub fn build(self, rows: u64) -> JoinKeys {
+    pub fn build(&self, rows: u64, available: usize) -> JoinKeys {
         JoinKeys {
-            filter: self,
+            filter: Arc::downgrade(&self.0),
+            available,
             rows,
             bits: Some(BitBufferMut::new_unset(0)),
             low: i128::MAX,
@@ -58,7 +59,8 @@ impl JoinFilter {
 }
 
 pub struct JoinKeys {
-    filter: JoinFilter,
+    filter: Weak<OnceLock<Summary>>,
+    available: usize,
     rows: u64,
     bits: Option<BitBufferMut>,
     low: i128,
@@ -66,22 +68,25 @@ pub struct JoinKeys {
 }
 
 impl JoinKeys {
+    /// Once every probe has closed, further collection cannot save work.
+    pub fn needed(&self) -> bool {
+        self.filter.strong_count() != 0
+    }
+
     /// Feed non-null keys from one batch. Null probes always survive, including
     /// when the host compares nulls equal or uses a composite join key.
-    pub fn extend<T: Into<i128> + Copy>(&mut self, values: impl Iterator<Item = T> + Clone) {
-        let mut low = i128::MAX;
-        let mut high = i128::MIN;
-        for value in values.clone() {
-            let value = value.into();
-            low = low.min(value);
-            high = high.max(value);
-        }
-        if high < low {
-            return;
-        }
+    pub fn extend<T: Into<i128> + Copy + Ord>(&mut self, values: impl Iterator<Item = T> + Clone) {
+        let mut bounds = values.clone();
+        let Some(first) = bounds.next() else { return };
+        let (low, high) = bounds.fold((first, first), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        let (low, high) = (low.into(), high.into());
         self.low = self.low.min(low);
         self.high = self.high.max(high);
-        let limit = self.rows.saturating_mul(size_of::<T>() as u64 * 8);
+        let limit = self
+            .rows
+            .saturating_mul(size_of::<T>() as u64)
+            .min(self.available as u64)
+            .saturating_mul(8);
         if low < 0 || high >= i128::from(limit) || high >= usize::MAX as i128 {
             self.bits = None;
         }
@@ -98,6 +103,9 @@ impl JoinKeys {
 
     /// The host calls this only on successful exhaustion, never on drop.
     pub fn finish(self) {
+        let Some(filter) = self.filter.upgrade() else {
+            return;
+        };
         let summary = if self.high < self.low {
             Summary::Empty
         } else if let Some(bits) = self.bits {
@@ -105,7 +113,7 @@ impl JoinKeys {
         } else {
             Summary::Range(self.low, self.high)
         };
-        let _ = self.filter.0.set(summary);
+        let _ = filter.set(summary);
     }
 }
 

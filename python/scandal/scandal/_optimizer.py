@@ -11,7 +11,7 @@ from ._options import slices
 try:
     from polars._plr import _expr_nodes as ex, _ir_nodes as ir
 except ImportError:
-    ir = None
+    ex = ir = None
 
 
 class Unsupported(Exception):
@@ -57,6 +57,8 @@ def _input(v, index):
     if not isinstance(node, ir.PythonScan):
         raise Unsupported
     fn, _, kind, predicate, prefix = node.options
+    if getattr(fn, "probes", None) or getattr(fn, "builds", None):
+        raise Unsupported
     table = getattr(getattr(fn, "io_source", None), "_scandal_table", None)
     if table is None or kind != "io_plugin" or prefix is not None:
         raise Unsupported

@@ -131,7 +131,7 @@ impl Stream {
     }
 }
 
-#[pyclass(frozen, from_py_object)]
+#[pyclass(frozen, from_py_object, weakref)]
 #[derive(Clone, Default)]
 struct Keys(JoinFilter);
 
@@ -212,9 +212,12 @@ impl Binding {
             probes: links(probes),
             builds: links(builds),
         };
-        py.detach(move || self.0.scan(columns, &predicates, prefix, batch_size, joins))
-            .map(Stream)
-            .map_err(error)
+        py.detach(move || {
+            self.0
+                .scan_with_joins(columns, &predicates, prefix, batch_size, joins)
+        })
+        .map(Stream)
+        .map_err(error)
     }
 }
 

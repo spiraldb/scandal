@@ -42,7 +42,7 @@ impl Joins {
                         .field(i)
                         .data_type()
                         .is_integer()
-                        .then(|| (i, filter.build(rows)))
+                        .then(|| (i, filter.build(rows, table.host.bank.available())))
                 })
                 .collect(),
         )
@@ -54,6 +54,7 @@ pub(crate) struct Publishers(Vec<(usize, JoinKeys)>);
 
 impl Publishers {
     pub fn observe(&mut self, batch: &ArrayRef) {
+        self.0.retain(|(_, keys)| keys.needed());
         for (column, keys) in &mut self.0 {
             let array = batch.as_struct().column(*column);
             downcast_integer_array!(array => {

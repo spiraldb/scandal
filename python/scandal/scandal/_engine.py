@@ -81,6 +81,6 @@ def collect(lf: pl.LazyFrame, *, engine="auto") -> pl.DataFrame:
         engine = InMemoryEngine()
     elif engine == "streaming":
         engine = StreamingEngine()
-    elif engine == "auto":
+    elif engine == "auto" and not getattr(lf, "_joins", False):
         lf = _root(lf)
     return lf.collect(engine=engine)

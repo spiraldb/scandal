@@ -25,9 +25,8 @@ use vortex_expr::ScalarFnExprExt;
 use vortex_session::VortexSession;
 
 mod driver;
-mod join;
-pub use join::Joins;
 mod files;
+mod join;
 
 mod predicate;
 mod pushdown;
@@ -35,6 +34,7 @@ pub use pushdown::Prepared;
 mod source;
 use driver::{Job, Running};
 pub use files::{Credentials, Settings, Storage};
+pub use join::Joins;
 pub use source::SchemaIssue;
 
 /// Decode one Polars list literal into its constituent Arrow arrays.
@@ -123,6 +123,17 @@ impl Table {
     /// The plugin's prefix counts source rows, including rows rejected by a filter.
     /// Dense physical positions can restrict the scan before filtering.
     pub fn scan(
+        &self,
+        columns: Option<Vec<String>>,
+        predicates: &[Option<String>],
+        prefix: Option<u64>,
+        batch_rows: Option<usize>,
+    ) -> VortexResult<Batches> {
+        self.scan_with_joins(columns, predicates, prefix, batch_rows, Joins::default())
+    }
+
+    /// Bind runtime advice only to an unrestricted, fully pushed scan.
+    pub fn scan_with_joins(
         &self,
         columns: Option<Vec<String>>,
         predicates: &[Option<String>],
