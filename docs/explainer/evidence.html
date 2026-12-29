@@ -87,17 +87,19 @@
     </ul>
 
     <h3 id="results">Suite results</h3>
-    <p>Full multi-file SF10+ measurements comparing ScanDAL against each engine’s built-in readers across DataFusion and DuckDB are pending:</p>
+    <p>Geometric mean wall-time speedup over each engine’s existing reader on multi-file SF10 tables and 100 million-row ClickBench (8 workers, all answers verified equal; see <a href="../benchmarks.html">Benchmarks</a> for per-query wall and CPU times, Iceberg, Delta, Polars, and methodology notes):</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Engine &amp; format</th><th>TPC-H SF10</th><th>ClickBench (100M)</th><th>TPC-DS SF10</th></tr></thead>
         <tbody>
-          <tr><td data-th="Engine &amp; format">DataFusion · Parquet</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
-          <tr><td data-th="Engine &amp; format">DataFusion · Vortex</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
-          <tr><td data-th="Engine &amp; format">DataFusion · Lance</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
-          <tr><td data-th="Engine &amp; format">DuckDB · Parquet</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
-          <tr><td data-th="Engine &amp; format">DuckDB · Vortex</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
-          <tr><td data-th="Engine &amp; format">DuckDB · Lance</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
+<!-- BEGIN:BENCHMARKS -->
+          <tr><td data-th="Engine &amp; format">DataFusion · Parquet</td><td data-th="TPC-H SF10">1.30×</td><td data-th="ClickBench (100M)">1.46×</td><td data-th="TPC-DS SF10">1.73×</td></tr>
+          <tr><td data-th="Engine &amp; format">DataFusion · Vortex</td><td data-th="TPC-H SF10">1.38×</td><td data-th="ClickBench (100M)">1.67×</td><td data-th="TPC-DS SF10">1.42×</td></tr>
+          <tr><td data-th="Engine &amp; format">DataFusion · Lance</td><td data-th="TPC-H SF10">3.47×</td><td data-th="ClickBench (100M)">not measured</td><td data-th="TPC-DS SF10">not measured</td></tr>
+          <tr><td data-th="Engine &amp; format">DuckDB · Parquet</td><td data-th="TPC-H SF10">1.07×</td><td data-th="ClickBench (100M)">1.30×</td><td data-th="TPC-DS SF10">1.12×</td></tr>
+          <tr><td data-th="Engine &amp; format">DuckDB · Vortex</td><td data-th="TPC-H SF10">1.44×</td><td data-th="ClickBench (100M)">1.38×</td><td data-th="TPC-DS SF10">1.48×</td></tr>
+          <tr><td data-th="Engine &amp; format">DuckDB · Lance</td><td data-th="TPC-H SF10">1.63×</td><td data-th="ClickBench (100M)">not measured</td><td data-th="TPC-DS SF10">not measured</td></tr>
+<!-- END:BENCHMARKS -->
         </tbody>
       </table>
     </div>

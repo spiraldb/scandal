@@ -311,7 +311,7 @@
 <p class="note">See the <a href="docs.html#formats">format table</a> and the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/HOSTS.md">Host integration guide ↗</a> for current limits.</p>
 
 <h2 id="benchmarks">Benchmarks</h2>
-<p>Paired comparisons against each engine’s own reader are under way at scale factor 10+ (multiple files per table), all 100 million ClickBench rows, and Iceberg on local and simulated object storage. Every answer is verified equal, and both elapsed wall time and process CPU time are reported per query.</p>
+<p>Paired comparisons against each engine’s existing reader at scale factor 10 (multiple files per table), all 100 million ClickBench rows, and Iceberg and Delta tables on local storage and a local simulated object store (not a real cloud store). Every answer is verified equal, and both elapsed wall time and process CPU time are reported per query.</p>
 
 <div class="scroll">
   <table>
@@ -320,34 +320,42 @@
         <th scope="col">Suite</th>
         <th scope="col">Dataset &amp; storage</th>
         <th scope="col">Baselines</th>
-        <th scope="col" class="num">Status</th>
+        <th scope="col" class="num">Wall speedup / status</th>
       </tr>
     </thead>
     <tbody>
+<!-- BEGIN:BENCHMARKS -->
       <tr>
         <th scope="row"><a href="benchmark-tpch.html">TPC-H SF10</a></th>
-        <td>22 queries · multiple files per table · local</td>
-        <td>DataFusion &amp; DuckDB · Parquet, Vortex, Lance</td>
-        <td class="num is-pending">pending</td>
+        <td>22 queries · multiple files per table · local &amp; simulated object store</td>
+        <td>DataFusion, DuckDB &amp; Polars · Parquet, Vortex, Lance</td>
+        <td class="num is-win">1.07×–3.47× (2 pending)</td>
       </tr>
       <tr>
         <th scope="row"><a href="benchmark-clickbench.html">ClickBench</a></th>
         <td>43 queries · all 100M rows · multiple files · local</td>
         <td>DataFusion &amp; DuckDB · Parquet, Vortex, Lance</td>
-        <td class="num is-pending">pending</td>
+        <td class="num is-win">1.30×–1.67×</td>
       </tr>
       <tr>
         <th scope="row"><a href="benchmark-tpcds.html">TPC-DS SF10</a></th>
         <td>99 queries · multiple files per table · local</td>
         <td>DataFusion &amp; DuckDB · Parquet, Vortex, Lance</td>
-        <td class="num is-pending">pending</td>
+        <td class="num is-win">1.12×–1.73×</td>
       </tr>
       <tr>
         <th scope="row"><a href="benchmark-iceberg.html">Iceberg</a></th>
-        <td>Unpartitioned &amp; month-partitioned · local &amp; simulated object store</td>
+        <td>TPC-H SF10, month-partitioned TPC-H, ClickBench 100M · local &amp; simulated object store</td>
         <td>Apache Iceberg Rust on DataFusion</td>
+        <td class="num is-win">3.53×–10.51×</td>
+      </tr>
+      <tr>
+        <th scope="row"><a href="benchmark-delta.html">Delta</a></th>
+        <td>Delta Lake tables · local &amp; simulated object store</td>
+        <td>delta-rs on DataFusion</td>
         <td class="num is-pending">pending</td>
       </tr>
+<!-- END:BENCHMARKS -->
     </tbody>
   </table>
 </div>
