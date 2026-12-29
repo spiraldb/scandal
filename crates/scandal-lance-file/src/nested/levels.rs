@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use lance_encoding::format::EncodingUtils;
 use lance_encoding::repdef::DefinitionInterpretation as Meaning;
-use scandal::plan::ColumnPlan as Plan;
+use scandal::plan::{Children, ColumnPlan as Plan};
 use vortex_array::IntoArray;
-use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{BoolArray, Struct};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::page::Pages;
@@ -111,6 +112,31 @@ impl Parts {
             range.end as u64 <= self.values.rows(),
             "Lance levels exceed values"
         );
+        // A packed struct has one value decoder but the plan must expose
+        // independent children. All requested children share that decode.
+        if let Some(fields) = self.values.dtype().as_struct_fields_opt() {
+            let values = self.values.array_value()?;
+            let n = range.len() as u64;
+            let columns = fields
+                .fields()
+                .enumerate()
+                .map(|(i, ty)| {
+                    let range = range.clone();
+                    Arc::new(Plan::array(n, ty, values.clone(), move |a| {
+                        a.as_opt::<Struct>()
+                            .ok_or_else(|| vortex_err!("expected packed Lance struct"))?
+                            .unmasked_field(i)
+                            .slice(range.clone())
+                    }))
+                })
+                .collect();
+            return Ok(Arc::new(Plan::structure(
+                n,
+                self.values.dtype().clone(),
+                Children::resident(columns),
+                None,
+            )?));
+        }
         if range.start == 0 && range.end as u64 == self.values.rows() {
             return Ok(Arc::clone(&self.values));
         }
@@ -171,6 +197,14 @@ impl Path {
             if starts > rows.end {
                 break;
             }
+        }
+        // A manifest can tighten nullability after verifying the data. Only
+        // level one denotes a null leaf here. Higher levels mask the parent.
+        if !pages.dtype.is_nullable() && matches!(meanings.first(), Some(Meaning::NullableItem)) {
+            vortex_ensure!(
+                !levels.iter().any(|&(_, def)| def == 1),
+                "null in a required Lance column"
+            );
         }
         let mut layers = Vec::with_capacity(meanings.len());
         let mut base = 0;

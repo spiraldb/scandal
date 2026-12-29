@@ -114,7 +114,10 @@ fn nullable_parent_without_pages_still_has_validity() -> VortexResult<()> {
     let plan = Binding {
         rows: 0,
         session: &data.session,
-        leaf: &mut |_| {
+        leaf: &mut |ty| {
+            if ty.is_struct() {
+                return Ok(None);
+            }
             Ok(Some(Leaf {
                 pages: data.clone(),
                 sizes: vec![],

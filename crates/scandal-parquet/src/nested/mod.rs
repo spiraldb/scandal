@@ -66,6 +66,9 @@ pub(super) fn plan(
     let mut parents: Vec<(usize, bool)> = vec![];
     let mut valid = None;
     TargetField::new(root.name().as_str(), dtype).bind_paths(rows, |path, dtype| {
+        if dtype.is_struct() {
+            return Ok(None);
+        }
         let mut field = &root;
         let mut ancestors = vec![];
         // Each struct occupies a contiguous interval of leaves. One

@@ -241,3 +241,61 @@ async fn split_lists(lengths: [usize; 6]) -> Result<()> {
     assert_eq!(rows, expected);
     Ok(())
 }
+
+async fn write_struct(root: &std::path::Path, packed: bool) -> Result<Dataset> {
+    let x = Int64Array::from_iter((0..12).map(|i| (packed || i != 3).then_some(i)));
+    let y = Int64Array::from_iter_values(100..112);
+    let s = structure(vec![("x", Arc::new(x)), ("y", Arc::new(y))], 1);
+    let mut field = Field::new("s", s.data_type().clone(), true);
+    if packed {
+        field =
+            field.with_metadata([("lance-encoding:packed".to_owned(), "true".to_owned())].into());
+    }
+    let schema = Arc::new(arrow58::datatypes::Schema::new(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![s])?;
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        root.to_str().unwrap(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    fs::create_dir_all(root.join("_deletions"))?;
+    Ok(dataset)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packed_struct_projects_children() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("packed.lance");
+    let dataset = write_struct(&root, true).await?;
+    let manifest = dataset.manifest();
+    let parent = &manifest.schema.fields[0];
+    assert!(parent.is_packed_struct());
+    let result = scan(&root, manifest, &[parent.children[1].id], None)?;
+    assert_eq!(
+        result.columns[0],
+        (100..112)
+            .map(|n| (n % 6 != 5).then_some(n))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn required_child_rejects_stored_nulls() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("narrow.lance");
+    let dataset = write_struct(&root, false).await?;
+    let mut manifest = dataset.manifest().clone();
+    let children = &mut manifest.schema.fields[0].children;
+    let (x, y) = (children[0].id, children[1].id);
+    children[0].nullable = false;
+    children[1].nullable = false;
+    // y is null only under a null parent. x also has a null in a present parent.
+    assert_eq!(scan(&root, &manifest, &[y], None)?.columns[0][1], None);
+    assert!(scan(&root, &manifest, &[x], None).is_err());
+    Ok(())
+}

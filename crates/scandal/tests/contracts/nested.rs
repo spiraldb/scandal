@@ -275,3 +275,64 @@ fn union_matches_names_inside_nullable_structs() -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn ambiguous_union_rejected_before_pruning() -> VortexResult<()> {
+    let file = |names: &[&'static str]| {
+        let children = names.iter().map(|_| ints([1])).collect::<Vec<_>>();
+        let dtype = DType::struct_(
+            names
+                .iter()
+                .map(|&name| (name, children[0].dtype().clone()))
+                .collect::<Vec<_>>(),
+            Nullability::NonNullable,
+        );
+        Plan::group(1, dtype, Children::resident(children)).map(Arc::new)
+    };
+    assert!(
+        Directory::union(
+            vec![
+                file(&["p", "a"])?,
+                file(&["p", "a", "A"])?,
+                file(&["p", "b"])?,
+                file(&["p", "a"])?
+            ],
+            vec![],
+            &mut ExecutionCtx::new(SESSION.clone()),
+            Names::AsciiInsensitive
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_storage_aliases_are_ambiguous() {
+    let file = group(vec![ints([1])]);
+    let mut fields = TargetField::children_of(file.dtype());
+    let mut alias = fields[0].clone();
+    alias.physical_name = Some(alias.name.clone());
+    alias.name = "A".into();
+    fields.push(alias);
+    let table = SchemaEvolution::from_fields(fields, Nullability::NonNullable);
+    for names in [Names::Exact, Names::AsciiInsensitive] {
+        assert!(table.bind_file(&file, names, &[]).is_err());
+    }
+}
+#[test]
+fn required_empty_struct_needs_no_physical_values() -> VortexResult<()> {
+    let ty = DType::Struct(
+        StructFields::new(Default::default(), vec![]),
+        Nullability::NonNullable,
+    );
+    let empty = TargetField::new("e", ty).bind_paths(2, |_, _| Ok(None))?;
+    let plan = group(vec![empty, ints([3, 4])]);
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()])?;
+    let (rows, reads) = run(plan, emit, None, Wanted::All);
+    assert_eq!(
+        rows,
+        vec![vec![Scalar::from(3i64)], vec![Scalar::from(4i64)]]
+    );
+    assert!(reads.is_empty());
+    Ok(())
+}

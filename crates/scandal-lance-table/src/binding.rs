@@ -66,6 +66,9 @@ pub(super) fn field(
                 .get(index.0)
                 .ok_or_else(|| vortex_err!("missing Lance field"))?;
         }
+        if ty.is_struct() && !field.is_packed_struct() {
+            return Ok(None);
+        }
         let depth = path.len();
         let mut ids = vec![];
         leaves(field, &mut ids);

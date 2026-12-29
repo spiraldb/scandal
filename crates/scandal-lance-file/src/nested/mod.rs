@@ -53,19 +53,21 @@ pub(crate) struct Binding<'a> {
 impl Binding<'_> {
     pub fn bind(&mut self, dtype: &DType) -> VortexResult<Arc<Plan>> {
         TargetField::new("", dtype.clone())
-            .bind_paths(self.rows, |path, ty| self.path(ty, path.len()).map(Some))
+            .bind_paths(self.rows, |path, ty| self.path(ty, path.len()))
     }
 
-    pub fn path(&mut self, dtype: &DType, depth: usize) -> VortexResult<PhysicalPath> {
+    pub fn path(&mut self, dtype: &DType, depth: usize) -> VortexResult<Option<PhysicalPath>> {
         let mut leaves = Vec::new();
-        let node = self.node(dtype, &mut vec![None; depth], &mut leaves)?;
-        vortex_ensure!(!leaves.is_empty(), "no Lance columns for {dtype}");
-        Ok(PhysicalPath::unopened(
+        let node = self.node(dtype, &mut vec![None; depth], &mut leaves, true)?;
+        if leaves.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PhysicalPath::unopened(
             self.rows,
             dtype.clone(),
             depth,
             node.open(leaves, depth, self.rows),
-        ))
+        )))
     }
 
     fn node(
@@ -73,6 +75,7 @@ impl Binding<'_> {
         dtype: &DType,
         sizes: &mut Vec<Option<usize>>,
         leaves: &mut Vec<Leaf>,
+        root: bool,
     ) -> VortexResult<Node> {
         let mut children = Vec::new();
         let first = leaves.len();
@@ -82,20 +85,21 @@ impl Binding<'_> {
         };
         sizes.push(width);
         match dtype {
-            DType::Struct(fields, _) => {
-                for ty in fields.fields() {
-                    children.push(self.node(&ty, sizes, leaves)?);
-                }
-            }
-            DType::List(item, _) => children.push(self.node(item, sizes, leaves)?),
+            DType::List(item, _) => children.push(self.node(item, sizes, leaves, false)?),
             DType::FixedSizeList(item, _, _) if width.is_some() => {
-                children.push(self.node(item, sizes, leaves)?)
+                children.push(self.node(item, sizes, leaves, false)?)
             }
-            DType::Map(map, _) => children.push(self.node(&map.entries_dtype(), sizes, leaves)?),
+            DType::Map(map, _) => {
+                children.push(self.node(&map.entries_dtype(), sizes, leaves, false)?)
+            }
             _ => {
                 if let Some(mut leaf) = (self.leaf)(dtype)? {
                     leaf.sizes.clone_from(sizes);
                     leaves.push(leaf);
+                } else if !root && let DType::Struct(fields, _) = dtype {
+                    for ty in fields.fields() {
+                        children.push(self.node(&ty, sizes, leaves, false)?);
+                    }
                 }
             }
         }

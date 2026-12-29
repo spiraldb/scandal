@@ -1,11 +1,12 @@
 //! From the end of a file to its plan.
 
 use std::collections::BTreeMap;
+use std::iter::Peekable;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::bridge::{arrow_field, arrow_schema};
-use arrow::datatypes::{Field, Schema as ArrowSchema};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lance_core::datatypes::Schema;
 use lance_encoding::decoder::ColumnInfo;
@@ -293,7 +294,8 @@ impl File {
                 .leaves
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (top, _))| (*top == field).then_some(Some((self, i))));
+                .filter_map(|(i, (top, _))| (*top == field).then_some(Some((self, i))))
+                .peekable();
             let plan = Binding {
                 session: &self.session,
                 rows: self.rows,
@@ -335,32 +337,44 @@ impl File {
             .flatten()
             .next()
             .ok_or_else(|| vortex_err!("no Lance leaves"))?;
-        let mut columns = columns.iter().copied();
+        let mut columns = columns.iter().copied().peekable();
         let path = Binding {
             session: &first.session,
             rows: first.rows,
             leaf: &mut |ty| Self::leaf(&mut columns, ty),
         }
-        .path(dtype, depth)?;
+        .path(dtype, depth)?
+        .ok_or_else(|| vortex_err!("no Lance columns for {dtype}"))?;
         vortex_ensure!(columns.len() == 0, "extra physical Lance columns");
         Ok(path)
     }
 
     fn leaf<'a>(
-        columns: &mut impl Iterator<Item = Option<(&'a Arc<Self>, usize)>>,
+        columns: &mut Peekable<impl Iterator<Item = Option<(&'a Arc<Self>, usize)>>>,
         ty: &DType,
     ) -> VortexResult<Option<Leaf>> {
-        let Some((file, column)) = columns
-            .next()
-            .ok_or_else(|| vortex_err!("missing physical Lance index"))?
-        else {
+        let Some((file, column)) = columns.peek().copied().flatten() else {
+            if !ty.is_struct() {
+                columns
+                    .next()
+                    .ok_or_else(|| vortex_err!("missing physical Lance index"))?;
+            }
             return Ok(None);
         };
         let (root, field) = file
             .leaves
             .get(column)
             .ok_or_else(|| vortex_err!("missing Lance leaf {column}"))?;
+        // Only a packed struct owns a column. Otherwise the next index
+        // belongs to a descendant and must stay available for that path.
+        if ty.is_struct() && !matches!(field.data_type(), DataType::Struct(_)) {
+            return Ok(None);
+        }
         let stored = file.session.arrow().from_arrow_field(field)?;
+        if ty.is_struct() && !stored.eq_ignore_nullability(ty) {
+            return Ok(None);
+        }
+        columns.next();
         vortex_ensure!(
             SchemaEvolution::is_safe_promotion(&stored.with_nullability(ty.nullability()), ty),
             "Lance leaf {column} has type {stored}, expected {ty}"

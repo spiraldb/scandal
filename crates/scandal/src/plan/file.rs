@@ -336,15 +336,15 @@ impl TargetField {
     ) -> VortexResult<(Option<Arc<ColumnPlan>>, Witnesses)> {
         let ty = &self.dtype;
         let depth = path.len();
-        if !ty.is_struct() {
-            let Some(column) = locate(path, ty)? else {
-                return Ok((None, vec![]));
-            };
+        if let Some(column) = locate(path, ty)? {
             vortex_ensure!(column.flags.len() == depth, "missing ancestor flags");
             return Ok((
                 Some(column.values.promote(ty)?),
                 vec![(path.clone(), column.flags)],
             ));
+        }
+        if !ty.is_struct() {
+            return Ok((None, vec![]));
         }
         let mut witnesses = Vec::new();
         let mut children = Vec::new();
@@ -355,7 +355,7 @@ impl TargetField {
             children.push(child);
             witnesses.extend(sources);
         }
-        if witnesses.is_empty() {
+        if witnesses.is_empty() && (ty.is_nullable() || !children.is_empty()) {
             return Ok((None, vec![]));
         }
         let valid = if ty.is_nullable() {

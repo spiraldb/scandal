@@ -202,3 +202,32 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn drop_last_element_field() -> VortexResult<()> {
+    let array = StructArray::try_new(
+        ["x"].into(),
+        vec![PrimitiveArray::from_iter([1i32, 2]).into_array()],
+        2,
+        Validity::Array(BoolArray::from_iter([true, false]).into_array()),
+    )?
+    .into_array();
+    let wrap = |array| -> VortexResult<_> {
+        let list = FixedSizeListArray::try_new(array, 2, Validity::NonNullable, 1)?.into_array();
+        Ok(group(&["s"], vec![ColumnPlan::resident(list)]))
+    };
+    let file = wrap(array)?;
+    let expected = wrap(
+        StructArray::try_new(
+            Default::default(),
+            vec![],
+            2,
+            Validity::Array(BoolArray::from_iter([true, false]).into_array()),
+        )?
+        .into_array(),
+    )?;
+    let bound =
+        SchemaEvolution::new(expected.dtype().clone())?.bind_file(&file, Names::Exact, &[])?;
+    assert_eq!(scan(bound, None, None)?, scan(expected, None, None)?);
+    Ok(())
+}
