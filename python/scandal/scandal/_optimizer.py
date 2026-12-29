@@ -147,6 +147,33 @@ def _semi(v, node, schema):
     )
 
 
+def _measure_argument(v, agg):
+    i = agg.arguments[0]
+    arg = v.view_expression(i)
+    if isinstance(arg, ex.Filter):
+        value = _expr(v, arg.input)
+        if not _has_column(value):
+            raise Unsupported
+        if agg.name == "count" and agg.options is True and "Column" in value:
+            # len includes nulls. Count a non-null literal on each matching row.
+            value = {"Literal": {"Scalar": {"Int32": 1}}}
+        elif agg.options is not False:
+            raise Unsupported
+        return {"Filter": {"input": value, "by": _expr(v, arg.by)}}
+    if agg.options is not False:
+        raise Unsupported
+    if isinstance(arg, ex.Ternary):
+        other = v.view_expression(arg.falsy)
+        # Polars sums an empty or all-null group to zero.
+        zero = (agg.name == "sum" and isinstance(other, ex.Literal)
+                and type(other.value) is int and other.value == 0)
+        if isinstance(other, ex.Cast):
+            other = v.view_expression(other.expr)
+        if zero or (isinstance(other, ex.Literal) and other.value is None):
+            return {"Filter": {"input": _expr(v, arg.truthy), "by": _expr(v, arg.predicate)}}
+    return _expr(v, i)
+
+
 def _aggregate(v, node, schema):
     keys = []
     if isinstance(node, ir.GroupBy):
@@ -176,8 +203,8 @@ def _aggregate(v, node, schema):
         dtype = schema[agg.output_name]
         if isinstance(e, ex.Len):
             value = partial("len", None).sum().cast(dtype)
-        elif isinstance(e, ex.Agg) and len(e.arguments) == 1 and e.options is False:
-            argument = _expr(v, e.arguments[0])
+        elif isinstance(e, ex.Agg) and len(e.arguments) == 1:
+            argument = _measure_argument(v, e)
             if not _has_column(argument):
                 raise Unsupported
             part = partial(e.name, argument)

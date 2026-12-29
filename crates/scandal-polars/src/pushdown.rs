@@ -15,9 +15,11 @@ use serde_json::Value;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min};
 use vortex_array::dtype::{DType, FieldName, FieldPath, Nullability, StructFields};
+use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
-use vortex_expr::{col, pack};
+use vortex_expr::{col, lit, pack};
+use vortex_functions::expr::case_when;
 
 use crate::{Batches, Job, Table, predicate, source::Bound};
 
@@ -198,7 +200,16 @@ impl Table {
                         if kind == "len" {
                             return Some(AggRequest::row_count());
                         }
-                        let input = self.output(&value?)?.bind(dtype).ok()?;
+                        let value = value?;
+                        let input = if let Some(filter) = value.get("Filter") {
+                            let test = self.output(&filter["by"])?;
+                            let input = self.output(&filter["input"])?;
+                            let ty = input.return_dtype(dtype).ok()?.as_nullable();
+                            case_when(test, input, lit(Scalar::null(ty)))
+                        } else {
+                            self.output(&value)?
+                        };
+                        let input = input.bind(dtype).ok()?;
                         let func = match kind.as_str() {
                             "count" => Count.bind(NumericalAggregateOpts { skip_nans: false }),
                             "min" => Min.bind(NumericalAggregateOpts::skip_nans()),

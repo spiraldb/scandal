@@ -115,6 +115,24 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.group_by("s", maintain_order=True).len(), pushed=False)
         self.compare(lambda q: q.select(col("f").sum()), pushed=False)
 
+    def test_conditional_aggregates(self):
+        test = col("k") > 1
+        selected = col("i").filter(test)
+        aggs = [
+            selected.len().alias("rows"),
+            selected.count().alias("valid"),
+            selected.sum().alias("total"),
+            pl.when(test).then(col("u")).otherwise(0).sum().alias("amount"),
+            pl.when(test).then(1).otherwise(0).sum().alias("matches"),
+            pl.when(test).then(col("f")).min().alias("lo"),
+            pl.when(test).then(col("s")).count().alias("labels"),
+        ]
+        self.compare(lambda q: q.select(aggs))
+        self.compare(lambda q: q.filter(col("id") < 0).select(aggs))
+        self.compare(lambda q: q.group_by("k").agg(aggs).sort("k"))
+        self.compare(lambda q: q.select(pl.when(test).then(col("i")).otherwise(0).count()),
+                     pushed=False)
+
     def test_semi_join(self):
         for equal in (False, True):
             for name, values in [
