@@ -1,16 +1,7 @@
-//! Zero-syscall `parquet::arrow::array_reader` (`ArrayReaderBuilder` / `RowGroups`) adapter for
-//! flat materialized Parquet column decoding.
-//!
-//! Backed by [`SparseChunkReader`], `FastPageDecompressor` (`ThreadCodecPool` + `PageBufferPool`),
-//! and `SharedBoundaryPageCache`, so `parquet-rs` `ArrayReader`s reuse 1 `ZSTD_DCtx` per worker
-//! thread, skip untouched pages without decompression (`supports_deferred_dictionary`), share
-//! RowGroup dictionary pages across intra-RowGroup page windows, and zero-copy convert Arrow
-//! `StringViewArray` / `BinaryViewArray` / `PrimitiveArray` / `Decimal*Array` / `BooleanArray` into
-//! Vortex `ArrayRef`.
-
+//! Flat and nested Parquet page readers over resident bytes.
 use std::borrow::Borrow;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray};
@@ -39,20 +30,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_mask::AllOr;
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
 
-use super::BoundaryPageCache;
 use scandal_next::plan::RowSet;
 
 use super::decompress::{
-    ColMetaHandle, FastPageDecompressor, FastSequentialPageReader, PageRangePlanner, PageStream,
-    SharedBoundaryPageCache, SparseChunkReader,
+    ColMetaHandle, FastSequentialPageReader, PageRangePlanner, PageStream, SparseChunkReader,
 };
-use super::dict::DecodedDictValues;
-use super::vortex_page::ParquetPageDict;
-
-/// Single-column `PageReader` backed by [`SparseChunkReader`], `FastPageDecompressor`
-/// (`ThreadCodecPool` + `PageBufferPool`), and `SharedBoundaryPageCache`.
-///
-/// Shared by both flat [`SingleColumnRowGroup`] and nested `shredded_pack::SparseRowGroup`.
 pub(crate) enum PooledColumnPageReader<M: Borrow<ColumnChunkMetaData>> {
     Indexed {
         reader: Arc<SparseChunkReader>,
@@ -61,13 +43,9 @@ pub(crate) enum PooledColumnPageReader<M: Borrow<ColumnChunkMetaData>> {
         locations: Arc<[PageLocation]>,
         dict_pending: bool,
         dict_deferred: bool,
-        shared_dict_page: Option<Arc<OnceLock<Page>>>,
         next_page_idx: usize,
-        first_needed_row: u64,
         last_needed_row: u64,
-        window_range: Range<u64>,
         is_flat: bool,
-        boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
     },
     FastSequential(FastSequentialPageReader<M>),
     Sequential {
@@ -84,12 +62,8 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
         rg_rows: u64,
         sound_locs: Option<&Arc<[PageLocation]>>,
         start_page_idx: usize,
-        first_needed_row: u64,
         last_needed_row: u64,
-        window_range: Range<u64>,
-        shared_dict_page: Option<Arc<OnceLock<Page>>>,
         is_flat: bool,
-        boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
     ) -> ParquetResult<Self> {
         let meta = col_meta.borrow();
         if let Some(locs) = sound_locs {
@@ -107,15 +81,13 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
                         .start;
                     (chunk_start < first_data_off).then_some(chunk_start..first_data_off)
                 });
-            let has_cached_dict = shared_dict_page.as_ref().is_some_and(|c| c.get().is_some());
             // Even a page-aligned read can start after dictionary fallback.
             // In that case only an encoded page may ask for the prefix.
             let dict_deferred = dict_range.is_some()
-                && !has_cached_dict
                 && reader
                     .first_offset()
                     .is_some_and(|offset| offset >= first_data_off);
-            let dict_pending = !dict_deferred && (dict_range.is_some() || has_cached_dict);
+            let dict_pending = !dict_deferred && dict_range.is_some();
             Ok(Self::Indexed {
                 reader,
                 col_meta,
@@ -123,13 +95,9 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
                 locations: Arc::clone(locs),
                 dict_pending,
                 dict_deferred,
-                shared_dict_page,
                 next_page_idx: start_page_idx,
-                first_needed_row,
                 last_needed_row,
-                window_range,
                 is_flat,
-                boundary_page_cache,
             })
         } else if is_flat {
             match FastSequentialPageReader::try_new(&reader, col_meta, file_len, rg_rows) {
@@ -160,85 +128,12 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
         }
     }
 
-    /// Pre-scans resident Thrift page headers without decompressing any payload and returns
-    /// `true` iff every touched data page up to `last_needed_row` is dictionary-encoded and a
-    /// dictionary is available. Prevents wasted decompression on mixed dict+PLAIN columns.
-    pub(crate) fn all_touched_data_pages_dictionary(
-        &self,
-        last_needed_row: u64,
-        has_cached_dict: bool,
-        mut is_touched: impl FnMut(u64, u64) -> bool,
-    ) -> bool {
-        match self {
-            Self::FastSequential(reader) => {
-                reader.all_touched_data_pages_dictionary(last_needed_row, is_touched)
-            }
-            Self::Indexed {
-                reader,
-                rg_rows,
-                locations,
-                dict_pending,
-                dict_deferred,
-                shared_dict_page,
-                next_page_idx,
-                ..
-            } => {
-                let has_dict = has_cached_dict
-                    || *dict_pending
-                    || *dict_deferred
-                    || shared_dict_page.as_ref().is_some_and(|c| c.get().is_some());
-                if !has_dict {
-                    return false;
-                }
-                let mut saw_touched = false;
-                for (offset, loc) in locations[*next_page_idx..].iter().enumerate() {
-                    let idx = *next_page_idx + offset;
-                    let page_start = u64::try_from(loc.first_row_index).unwrap_or(0);
-                    if page_start >= last_needed_row {
-                        break;
-                    }
-                    let page_end = locations
-                        .get(idx + 1)
-                        .and_then(|n| u64::try_from(n.first_row_index).ok())
-                        .unwrap_or(*rg_rows);
-                    if !is_touched(page_start, page_end) {
-                        continue;
-                    }
-                    let Ok(off) = u64::try_from(loc.offset) else {
-                        return false;
-                    };
-                    let Ok(len) = usize::try_from(loc.compressed_page_size) else {
-                        return false;
-                    };
-                    let Ok(raw) = reader.slice_range(off, len) else {
-                        return false;
-                    };
-                    let Some(enc) = FastPageDecompressor::parse_data_page_encoding(&raw) else {
-                        return false;
-                    };
-                    if !crate::chunk::uses_dictionary(enc) {
-                        return false;
-                    }
-                    saw_touched = true;
-                }
-                saw_touched
-            }
-            Self::Sequential { .. } => false,
-        }
-    }
-
     fn resolve_dict_page(
         reader: &Arc<SparseChunkReader>,
         col_meta: &ColumnChunkMetaData,
         rg_rows: u64,
         first_loc: &PageLocation,
-        shared_dict_page: Option<&Arc<OnceLock<Page>>>,
     ) -> ParquetResult<Page> {
-        if let Some(cell) = shared_dict_page
-            && let Some(cached) = cell.get()
-        {
-            return Ok(cached.clone());
-        }
         let page = PageStream::decode_dictionary_only(
             Arc::clone(reader),
             col_meta,
@@ -247,9 +142,6 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
         )
         .map_err(|e| ParquetError::General(e.to_string()))?
         .ok_or_else(|| ParquetError::General("Missing Parquet dictionary page".into()))?;
-        if let Some(cell) = shared_dict_page {
-            let _ = cell.set(page.clone());
-        }
         Ok(page)
     }
 }
@@ -271,24 +163,14 @@ impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for PooledColumnPageReade
                 rg_rows,
                 locations,
                 dict_pending,
-                shared_dict_page,
                 next_page_idx,
-                first_needed_row,
                 last_needed_row,
-                window_range,
-                boundary_page_cache,
                 ..
             } => {
                 let meta: &ColumnChunkMetaData = (*col_meta).borrow();
                 if *dict_pending {
                     *dict_pending = false;
-                    match Self::resolve_dict_page(
-                        reader,
-                        meta,
-                        *rg_rows,
-                        &locations[0],
-                        shared_dict_page.as_ref(),
-                    ) {
+                    match Self::resolve_dict_page(reader, meta, *rg_rows, &locations[0]) {
                         Ok(page) => return Ok(Some(page)),
                         Err(_) if meta.dictionary_page_offset().is_none() => {
                             let total_rows = usize::try_from(*rg_rows).map_err(|e| {
@@ -315,20 +197,8 @@ impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for PooledColumnPageReade
                 if page_start >= *last_needed_row {
                     return Ok(None);
                 }
-                let page_end = locations
-                    .get(idx + 1)
-                    .and_then(|n| u64::try_from(n.first_row_index).ok())
-                    .unwrap_or(*rg_rows);
                 *next_page_idx += 1;
-                let cache = boundary_page_cache.as_deref().filter(|_| {
-                    BoundaryPageCache::<Page>::should_cache(
-                        page_start..page_end,
-                        *rg_rows,
-                        window_range,
-                        Some(*first_needed_row..*last_needed_row),
-                    )
-                });
-                let page = PageStream::indexed_page(reader, meta, *rg_rows, loc, cache)
+                let page = PageStream::indexed_page(reader, meta, *rg_rows, loc)
                     .map_err(|err| ParquetError::General(err.to_string()))?;
                 Ok(Some(page))
             }
@@ -418,20 +288,14 @@ impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for PooledColumnPageReade
                 rg_rows,
                 locations,
                 dict_deferred,
-                shared_dict_page,
                 ..
             } => {
                 if !*dict_deferred {
                     return Ok(None);
                 }
                 *dict_deferred = false;
-                let page = Self::resolve_dict_page(
-                    reader,
-                    (*col_meta).borrow(),
-                    *rg_rows,
-                    &locations[0],
-                    shared_dict_page.as_ref(),
-                )?;
+                let page =
+                    Self::resolve_dict_page(reader, (*col_meta).borrow(), *rg_rows, &locations[0])?;
                 Ok(Some(page))
             }
             Self::FastSequential(reader) => reader.take_deferred_dictionary(),
@@ -463,7 +327,7 @@ impl Iterator for SingleChunkPageIterator {
 impl PageIterator for SingleChunkPageIterator {}
 
 /// Zero-syscall single-column page source backed by [`SparseChunkReader`] +
-/// [`PooledColumnPageReader`] (`ThreadCodecPool` + `PageBufferPool` + `SharedBoundaryPageCache`).
+/// [`PooledColumnPageReader`] (`ThreadCodecPool` + `PageBufferPool`).
 pub(crate) struct SingleColumnRowGroup<'a> {
     reader: Arc<SparseChunkReader>,
     pub(crate) col_meta: &'a Arc<ColumnChunkMetaData>,
@@ -474,10 +338,6 @@ pub(crate) struct SingleColumnRowGroup<'a> {
     pub(crate) first_needed_row: u64,
     pub(crate) last_needed_row: u64,
     pub(crate) window_range: Range<u64>,
-    pub(crate) shared_dict_page: Option<Arc<OnceLock<Page>>>,
-    pub(crate) shared_dict_values: Option<Arc<OnceLock<Arc<DecodedDictValues>>>>,
-    pub(crate) shared_vortex_dict: Option<Arc<OnceLock<Arc<ParquetPageDict>>>>,
-    boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
 }
 
 impl<'a> SingleColumnRowGroup<'a> {
@@ -492,10 +352,6 @@ impl<'a> SingleColumnRowGroup<'a> {
         first_needed_row: u64,
         last_needed_row: u64,
         window_range: Range<u64>,
-        shared_dict_page: Option<Arc<OnceLock<Page>>>,
-        shared_dict_values: Option<Arc<OnceLock<Arc<DecodedDictValues>>>>,
-        shared_vortex_dict: Option<Arc<OnceLock<Arc<ParquetPageDict>>>>,
-        boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
     ) -> Self {
         Self {
             reader,
@@ -507,10 +363,6 @@ impl<'a> SingleColumnRowGroup<'a> {
             first_needed_row,
             last_needed_row,
             window_range,
-            shared_dict_page,
-            shared_dict_values,
-            shared_vortex_dict,
-            boundary_page_cache,
         }
     }
 
@@ -524,12 +376,8 @@ impl<'a> SingleColumnRowGroup<'a> {
             self.rg_rows,
             self.sound_locs.as_ref(),
             self.start_page_idx,
-            self.first_needed_row,
             self.last_needed_row,
-            self.window_range.clone(),
-            self.shared_dict_page.clone(),
             true,
-            self.boundary_page_cache.as_ref().map(Arc::clone),
         )
     }
 
@@ -541,12 +389,8 @@ impl<'a> SingleColumnRowGroup<'a> {
             self.rg_rows,
             self.sound_locs.as_ref(),
             self.start_page_idx,
-            self.first_needed_row,
             self.last_needed_row,
-            self.window_range.clone(),
-            self.shared_dict_page.clone(),
             true,
-            self.boundary_page_cache.as_ref().map(Arc::clone),
         )?;
         Ok(Box::new(SingleChunkPageIterator {
             reader: Some(Box::new(page_reader)),
@@ -818,8 +662,8 @@ pub(crate) fn fixed_size_binary_to_varbin(
     Ok(unsafe { VarBinArray::new_unchecked(offsets_arr, bytes, bin_dt, validity) }.into_array())
 }
 
-/// Decodes `rows` of a flat Parquet column chunk via native single-pass decoders (`DictArray`
-/// preservation + `PageAccumulator` / zero-copy `PLAIN`) with fallback to
+/// Decodes `rows` of a flat Parquet column chunk via native single-pass decoders (
+/// `PageAccumulator` / zero-copy `PLAIN`) with fallback to
 /// `parquet::arrow::array_reader` over [`SingleColumnRowGroup`].
 #[expect(clippy::too_many_arguments)]
 pub fn try_decode_flat_column_via_array_reader(
@@ -833,11 +677,6 @@ pub fn try_decode_flat_column_via_array_reader(
     window_range: &Range<u64>,
     rows: &RowSet,
     slices: &[(Range<u64>, Bytes)],
-    prefer_dict_array: bool,
-    shared_dict_page: Option<Arc<OnceLock<Page>>>,
-    shared_dict_values: Option<Arc<OnceLock<Arc<DecodedDictValues>>>>,
-    shared_vortex_dict: Option<Arc<OnceLock<Arc<ParquetPageDict>>>>,
-    boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
 ) -> VortexResult<Option<ArrayRef>> {
     if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
         return Ok(None);
@@ -927,25 +766,7 @@ pub fn try_decode_flat_column_via_array_reader(
         first_needed_row,
         last_needed_row,
         window_range.clone(),
-        shared_dict_page,
-        shared_dict_values,
-        shared_vortex_dict,
-        boundary_page_cache,
     );
-
-    if prefer_dict_array
-        && let Some(array) = single_rg.try_decode_dict_array(
-            allocator,
-            descr,
-            dtype,
-            rows,
-            runs.as_deref(),
-            base_row_offset,
-            total_selected,
-        )?
-    {
-        return Ok(Some(array));
-    }
 
     if let Some(array) = single_rg.decode_vortex_pages(
         allocator,

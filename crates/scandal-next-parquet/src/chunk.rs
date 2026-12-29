@@ -324,11 +324,6 @@ impl Chunk {
             &(0..self.rows),
             &RowSet::from_range(0..self.rows),
             &[(self.bytes.clone(), raw.clone())],
-            false,
-            None,
-            None,
-            None,
-            None,
         )?
         .ok_or_else(|| vortex_err!("Parquet column {} cannot be decoded", self.column.path()))?;
         self.promote(array)

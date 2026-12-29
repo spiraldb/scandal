@@ -35,12 +35,8 @@ pub fn nested_pages(
         rows,
         locations,
         first,
-        window.start,
         window.end,
-        window,
-        None,
         false,
-        None,
     )?;
     Ok(Box::new(SingleChunkPageIterator {
         reader: Some(Box::new(pages)),

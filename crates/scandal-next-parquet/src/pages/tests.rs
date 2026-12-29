@@ -1,4 +1,4 @@
-//! Differential tests comparing native `ParquetPageDecoder` + `SkippedPageDecoder` bit-for-bit
+//! Differential tests comparing native `ParquetPageDecoder` bit-for-bit
 //! against `parquet-rs` across `PLAIN`, `RLE_DICTIONARY`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`,
 //! `UNCOMPRESSED`/`SNAPPY`/`ZSTD`, required/optional-all-valid/nullable, and `1%`/`10%`/`50%`/`100%`
 //! `RowSet` selectivities (`#152`).
@@ -7,19 +7,17 @@ use std::sync::Arc;
 
 use arrow_array::{
     Array, ArrayRef as ArrowArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array,
-    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt64Array,
+    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
 use parquet::basic::{Compression, Encoding, Type as PhysicalType, ZstdLevel};
-use parquet::column::page::{CompressedPage, Page, PageWriter};
+use parquet::column::page::Page;
 use parquet::file::metadata::{ColumnChunkMetaData, PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use parquet::file::statistics::Statistics;
-use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -36,10 +34,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use scandal_next::plan::RowSet;
 use scandal_next::session::new_scan_session;
 
-use super::decompress::SharedBoundaryPageCache;
-use super::{
-    HybridRleDecoder, PageRangePlanner, ParquetDictDecoder, ParquetPageDecoder, SkippedPageDecoder,
-};
+use super::{HybridRleDecoder, PageRangePlanner, ParquetDictDecoder};
 
 #[test]
 fn flat_v2_requires_header_and_definition_levels_to_agree() {
@@ -147,11 +142,6 @@ fn test_decode_column(
         window_range,
         rows,
         slices,
-        false,
-        None,
-        None,
-        None,
-        None,
     )?
     .ok_or_else(|| vortex_err!("Unsupported flat Parquet column ({dtype})"))
 }
@@ -309,7 +299,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
 
                 for use_offset_idx in [true, false] {
                     let pass_locs = if use_offset_idx { locs } else { None };
-                    let planned = ParquetPageDecoder::plan_ranges(
+                    let planned = PageRangePlanner::plan_ranges(
                         col_meta,
                         pass_locs,
                         file_len,
@@ -404,115 +394,6 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
             }
         }
     }
-    Ok(())
-}
-
-#[test]
-fn dict_codes_preserve_validity_across_page_boundaries() -> VortexResult<()> {
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-        check_page_validity(version)?;
-    }
-    Ok(())
-}
-
-fn check_page_validity(version: WriterVersion) -> VortexResult<()> {
-    // First occurrences assign codes 0..17 in order. Mixed and all-null pages
-    // between all-valid pages exercise both sides of the validity bitmap.
-    let value = |row: u64| {
-        (!(128..256).contains(&row) || !row.is_multiple_of(5))
-            .then_some(row % 17)
-            .filter(|_| !(256..384).contains(&row))
-    };
-    let keys = UInt64Array::from_iter((0..512).map(value));
-    let batch = RecordBatch::try_from_iter([("key", Arc::new(keys) as ArrowArrayRef)])
-        .map_err(|e| vortex_err!("{e}"))?;
-    let file = write_test_parquet(&batch, Compression::SNAPPY, version, true, None)?;
-    let meta = ParquetMetaDataReader::new()
-        .with_page_index_policy(PageIndexPolicy::Required)
-        .parse_and_finish(&file)
-        .map_err(|e| vortex_err!("{e}"))?;
-    let column = meta.row_group(0).column(0);
-    let locations = meta
-        .page_index()
-        .and_then(|pi| pi.page_locations(0, 0))
-        .ok_or_else(|| vortex_err!("missing offset index"))?;
-    let file_len = file.len() as u64;
-    let chunk = PageRangePlanner::validate_chunk_bounds(column, file_len)?;
-    assert_eq!(locations.len(), 4);
-    assert!(PageRangePlanner::offset_index_is_sound(
-        locations, &chunk, 512
-    ));
-
-    // Supply only data pages. Start once inside a valid page and once inside a mixed page.
-    let start = u64::try_from(column.data_page_offset())?;
-    let data = file.slice(usize::try_from(start)?..usize::try_from(chunk.end)?);
-    let slices = [(start..chunk.end, data)];
-    let mut ctx = new_scan_session().create_execution_ctx();
-    let full = [(
-        chunk.clone(),
-        file.slice(usize::try_from(chunk.start)?..usize::try_from(chunk.end)?),
-    )];
-    let decode = |locations: Option<&[_]>, window: &_, rows: &_| {
-        SkippedPageDecoder::decode_dict_codes_column(
-            column,
-            &meta.file_metadata().schema_descr().column(0),
-            Some(17),
-            true,
-            file_len,
-            512,
-            locations,
-            window,
-            rows,
-            if locations.is_some() { &slices } else { &full },
-        )
-    };
-    for window in [0..512, 13..499, 128..384, 141..361] {
-        let rows = RowSet::from_range(0..(window.end - window.start));
-        for index in [None, Some(locations.as_slice())] {
-            let decoded = decode(index, &window, &rows)?;
-            let codes = decoded
-                .as_opt::<Primitive>()
-                .ok_or_else(|| vortex_err!("expected primitive codes"))?;
-            assert_eq!(decoded.len() as u64, window.end - window.start);
-            for (i, row) in window.clone().enumerate() {
-                let expected = value(row);
-                assert_eq!(decoded.is_valid(i, &mut ctx)?, expected.is_some());
-                assert_eq!(
-                    u64::from(codes.as_slice::<u32>()[i]),
-                    expected.unwrap_or_default()
-                );
-            }
-        }
-    }
-    for window in [13..499, 141..459, 0..512] {
-        let keep = |row: u64| {
-            if window.start == 0 {
-                !(256..384).contains(&row) || row == 300
-            } else {
-                row % 2 == 1 || (178..290).contains(&row)
-            }
-        };
-        let rows = RowSet::from_mask(0, window.clone().map(keep).collect())?;
-        assert!(rows.is_bitmap());
-        let decoded = decode(Some(locations), &window, &rows)?;
-        let codes = decoded
-            .as_opt::<Primitive>()
-            .ok_or_else(|| vortex_err!("expected primitive dictionary codes"))?;
-        let actual = codes
-            .as_slice::<u32>()
-            .iter()
-            .enumerate()
-            .map(|(i, &code)| Ok(decoded.is_valid(i, &mut ctx)?.then_some(u64::from(code))))
-            .collect::<VortexResult<Vec<_>>>()?;
-        let expected: Vec<_> = window.clone().filter(|&row| keep(row)).map(value).collect();
-        assert_eq!(actual, expected);
-    }
-
-    let mut shifted = locations.to_vec();
-    shifted[1].first_row_index += 1;
-    let rows = RowSet::from_mask(0, (0..512).map(|i| i % 2 == 0).collect())?;
-    assert!(decode(Some(&shifted), &(0..512), &rows).is_err());
-    assert!(decode(Some(&shifted), &(0..512), &RowSet::from_range(0..512)).is_err());
     Ok(())
 }
 
@@ -666,55 +547,6 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
 }
 
 #[test]
-fn empty_dictionary_requires_nullable_codes() -> VortexResult<()> {
-    let page = Page::DictionaryPage {
-        buf: Bytes::new(),
-        num_values: 0,
-        encoding: Encoding::PLAIN,
-        is_sorted: false,
-    };
-    let mut sink = TrackedWrite::new(Vec::new());
-    SerializedPageWriter::new(&mut sink)
-        .write_page(CompressedPage::new(page, 0))
-        .map_err(|e| vortex_err!("{e}"))?;
-    let data = Bytes::from(sink.into_inner().map_err(|e| vortex_err!("{e}"))?);
-    let end = i64::try_from(data.len())?;
-    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-    for (level, nulls) in [(0, None), (1, None), (1, Some(0)), (1, Some(1))] {
-        let ty = SchemaType::primitive_type_builder("k", PhysicalType::INT32)
-            .build()
-            .map_err(|e| vortex_err!("{e}"))?;
-        let descr = Arc::new(ColumnDescriptor::new(
-            Arc::new(ty),
-            level,
-            0,
-            ColumnPath::from("k"),
-        ));
-        let meta = ColumnChunkMetaData::builder(Arc::clone(&descr))
-            .set_statistics(Statistics::int32(None, None, None, nulls, false))
-            .set_num_values(1)
-            .set_dictionary_page_offset(Some(0))
-            .set_data_page_offset(end)
-            .set_total_compressed_size(end)
-            .build()
-            .map_err(|e| vortex_err!("{e}"))?;
-        let decoded = ParquetPageDecoder::decode_dictionary_slice(
-            &meta,
-            &descr,
-            &(0..u64::try_from(end)?),
-            data.clone(),
-            &dtype,
-        );
-        if level == 0 || nulls == Some(0) {
-            assert!(decoded.is_err());
-        } else {
-            assert_eq!(decoded?.len(), 1);
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn decimal_dictionary_checks_precision_before_narrowing_wide_values() -> VortexResult<()> {
     let ty = SchemaType::primitive_type_builder("d", PhysicalType::FIXED_LEN_BYTE_ARRAY)
         .with_length(17)
@@ -737,7 +569,7 @@ fn decimal_dictionary_checks_precision_before_narrowing_wide_values() -> VortexR
             encoding: Encoding::PLAIN,
             is_sorted: false,
         };
-        ParquetDictDecoder::decode_dictionary_page(&page, &descr, &dtype)
+        ParquetDictDecoder::decode_eager_values(&page, &descr, &dtype)
     };
     decode(0, 99)?;
     decode(0xff, -99)?;
@@ -748,65 +580,8 @@ fn decimal_dictionary_checks_precision_before_narrowing_wide_values() -> VortexR
     Ok(())
 }
 
-#[test]
-fn deferred_utf8_dict_skips_validation_of_unreferenced_invalid_entries() -> VortexResult<()> {
-    // Entry 0 = valid UTF-8 ("ok_entry"), Entry 1 = invalid UTF-8 ([0xff, 0xfe]).
-    let mut dict_payload = Vec::new();
-    dict_payload.extend_from_slice(&8u32.to_le_bytes());
-    dict_payload.extend_from_slice(b"ok_entry");
-    dict_payload.extend_from_slice(&2u32.to_le_bytes());
-    dict_payload.extend_from_slice(&[0xff, 0xfe]);
-
-    let dict_page = Page::DictionaryPage {
-        buf: Bytes::from(dict_payload),
-        num_values: 2,
-        encoding: Encoding::PLAIN,
-        is_sorted: false,
-    };
-
-    let prim_ty = Arc::new(
-        SchemaType::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
-            .with_repetition(parquet::basic::Repetition::REQUIRED)
-            .build()
-            .map_err(|e| vortex_err!("{e}"))?,
-    );
-    let descr = Arc::new(ColumnDescriptor::new(prim_ty, 0, 0, ColumnPath::from("s")));
-    let target_dt = DType::Utf8(Nullability::NonNullable);
-    assert!(ParquetDictDecoder::decode_eager_values(&dict_page, &descr, &target_dt).is_err());
-    let dict = ParquetDictDecoder::decode_dictionary_page(&dict_page, &descr, &target_dt)?;
-
-    // Data page with 3 rows all referencing code `0` (`bit_width = 1`, RLE header `(3 << 1) = 6`, value `0`).
-    let data_page = Page::DataPage {
-        buf: Bytes::from_static(&[1, 6, 0]),
-        num_values: 3,
-        encoding: Encoding::RLE_DICTIONARY,
-        def_level_encoding: Encoding::RLE,
-        rep_level_encoding: Encoding::RLE,
-        statistics: None,
-    };
-
-    let arr = ParquetDictDecoder::decode_data_page(&data_page, &descr, &dict, &target_dt)?;
-    vortex_ensure!(arr.is::<Dict>(), "Expected DictArray");
-    vortex_ensure!(arr.len() == 3, "Expected 3 rows");
-
-    // Referencing code `1` (the invalid UTF-8 entry) MUST fail cleanly!
-    let bad_page = Page::DataPage {
-        buf: Bytes::from_static(&[1, 2, 1]),
-        num_values: 1,
-        encoding: Encoding::RLE_DICTIONARY,
-        def_level_encoding: Encoding::RLE,
-        rep_level_encoding: Encoding::RLE,
-        statistics: None,
-    };
-    vortex_ensure!(
-        ParquetDictDecoder::decode_data_page(&bad_page, &descr, &dict, &target_dt).is_err(),
-        "Referencing invalid UTF-8 dictionary entry 1 must fail"
-    );
-    Ok(())
-}
-
-#[test]
 #[allow(deprecated)]
+#[test]
 fn eager_utf8_dictionary_matches_arrow_for_legacy_headers_and_long_views() -> VortexResult<()> {
     let ty = SchemaType::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
         .build()
@@ -851,27 +626,6 @@ fn eager_utf8_dictionary_matches_arrow_for_legacy_headers_and_long_views() -> Vo
         &StringArray::from(entries.to_vec()) as &dyn Array
     );
     Ok(())
-}
-
-#[test]
-fn uncompressed_v2_boundary_does_not_pin_the_input_transfer() {
-    let transfer: Arc<[u8]> = vec![0; 8192].into();
-    let page = Page::DataPageV2 {
-        buf: Bytes::from_owner(Arc::clone(&transfer)).slice(16..80),
-        num_values: 8,
-        num_rows: 8,
-        num_nulls: 0,
-        encoding: Encoding::PLAIN,
-        def_levels_byte_len: 0,
-        rep_levels_byte_len: 0,
-        is_compressed: false,
-        statistics: None,
-    };
-    let cache = SharedBoundaryPageCache::new();
-    cache.insert(16, 64, &page);
-    drop(page);
-    assert_eq!(Arc::strong_count(&transfer), 1);
-    assert!(cache.get(16, 64).is_none());
 }
 
 #[test]
@@ -934,7 +688,6 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
             && locations[next].first_row_index.cast_unsigned() > window_rows,
         "expected an interior page and a page crossing the first cut"
     );
-    let cache = Arc::new(SharedBoundaryPageCache::new());
     let session = new_scan_session();
     let mut exec_ctx = session.create_execution_ctx();
     let url_dtype = DType::Utf8(Nullability::NonNullable);
@@ -945,7 +698,7 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
         let end = (cursor + window_rows).min(rg_rows);
         let win = cursor..end;
         let rows = RowSet::from_range(0..(end - cursor));
-        let mut ranges = ParquetPageDecoder::plan_ranges(
+        let ranges = PageRangePlanner::plan_ranges(
             url_meta,
             Some(&locations),
             file_len,
@@ -954,15 +707,6 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
             &rows,
             true,
         )?;
-        if cursor == window_rows {
-            // Withhold the shared page's compressed bytes. Only a cache
-            // hit can supply the first rows of the second window.
-            let start = u64::try_from(locations[next].offset)?;
-            ranges.retain_mut(|range| {
-                range.start = range.start.max(start);
-                !range.is_empty()
-            });
-        }
         let mut slices = Vec::with_capacity(ranges.len());
         for range in ranges {
             let bytes =
@@ -980,24 +724,8 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
             &win,
             &rows,
             &slices,
-            false,
-            None,
-            None,
-            None,
-            Some(Arc::clone(&cache)),
         )?
         .ok_or_else(|| vortex_err!("unsupported URL column"))?;
-        if cursor == 0 {
-            let interior = &locations[0];
-            assert!(
-                cache
-                    .get(
-                        u64::try_from(interior.offset)?,
-                        usize::try_from(interior.compressed_page_size)?,
-                    )
-                    .is_none()
-            );
-        }
         // Multi-page PLAIN BYTE_ARRAY must fuse directly into a flat VarBinViewArray (not ChunkedArray)!
         vortex_ensure!(
             arr.is::<VarBinView>(),
@@ -1013,7 +741,7 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
     let actual = arrow_select::concat::concat(&refs).map_err(|e| vortex_err!("{e}"))?;
     vortex_ensure!(
         actual.as_ref() == batch.column(1).as_ref(),
-        "Straddling morsel VarBinView fusion + page cache mismatch against ground truth"
+        "Straddling morsel VarBinView fusion mismatch against ground truth"
     );
     Ok(())
 }
@@ -1130,7 +858,7 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
                 locs.is_some_and(|l| l.len() >= 4),
                 "Expected >= 4 pages on col {col_idx}"
             );
-            let full_ranges = ParquetPageDecoder::plan_ranges(
+            let full_ranges = PageRangePlanner::plan_ranges(
                 rg.column(col_idx),
                 locs,
                 file_len,
@@ -1166,7 +894,7 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
                     .page_index()
                     .and_then(|pi| pi.offset_index(0, col_idx))
                     .map(|oi| oi.page_locations().as_slice());
-                let planned = ParquetPageDecoder::plan_ranges(
+                let planned = PageRangePlanner::plan_ranges(
                     col_meta,
                     locs,
                     file_len,
@@ -1495,7 +1223,7 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
             let runs = RowSet::from_ranges(selected.iter().map(|&i| i..i + 1));
             for locations in [Some(index.page_locations().as_slice()), None] {
                 for rows in [&bitmap, &runs] {
-                    let ranges = ParquetPageDecoder::plan_ranges(
+                    let ranges = PageRangePlanner::plan_ranges(
                         col, locations, len, 1024, &window, rows, true,
                     )?;
                     let slices = ranges
@@ -1519,11 +1247,6 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
                         &window,
                         rows,
                         &slices,
-                        false,
-                        None,
-                        None,
-                        None,
-                        None,
                     )?
                     .ok_or_else(|| vortex_err!("flat UTF-8 reader unavailable"))?;
                     assert_eq!(got.len(), selected.len());
@@ -1619,11 +1342,6 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
                     &(0..n),
                     &RowSet::from_range(range.clone()),
                     &[(0..len, file.clone())],
-                    false,
-                    None,
-                    None,
-                    None,
-                    None,
                 )?
                 .ok_or_else(|| vortex_err!("expected flat decode"))?;
                 let mut ctx = session.create_execution_ctx();
@@ -1845,11 +1563,6 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         &(0..2),
         &RowSet::empty(),
         &[],
-        false,
-        None,
-        None,
-        None,
-        None,
     )?;
     assert_eq!(empty_sel.map(|a| a.len()), Some(0));
     let oob_win = super::array_reader::try_decode_flat_column_via_array_reader(
@@ -1863,11 +1576,6 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         &(5..10),
         &RowSet::from_range(0..5),
         &[],
-        false,
-        None,
-        None,
-        None,
-        None,
     )?;
     assert_eq!(oob_win.map(|a| a.len()), Some(0));
     Ok(())

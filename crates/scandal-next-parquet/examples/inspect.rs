@@ -14,7 +14,7 @@ use std::os::unix::fs::FileExt;
 
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use scandal_parquet::pages::decompress::FastPageDecompressor;
+use scandal_next_parquet::FastPageDecompressor;
 
 fn locate(meta: &ParquetMetaData, at: i64) {
     for (g, group) in meta.row_groups().iter().enumerate() {

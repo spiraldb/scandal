@@ -17,12 +17,10 @@ parquet = { workspace = true, features = ["crc", "experimental", "variant_experi
 arrow-buffer.workspace = true
 vortex-arrow.workspace = true
 vortex-functions.workspace = true
-rustc-hash.workspace = true
 scandal-next = { path = "../scandal-next" }
 crc32fast = "1"
 vortex-parquet-variant.workspace = true
 vortex-temporal.workspace = true
-smallvec = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true, features = ["arrow"] }
 vortex-error = { workspace = true }

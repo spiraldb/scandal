@@ -102,10 +102,7 @@ impl SingleColumnRowGroup<'_> {
         let mut reader = self
             .page_reader_borrowed()
             .map_err(|e| vortex_err!("{e}"))?;
-        let mut dict: Option<Arc<ParquetPageDict>> = self
-            .shared_vortex_dict
-            .as_ref()
-            .and_then(|c| c.get().map(Arc::clone));
+        let mut dict: Option<Arc<ParquetPageDict>> = None;
         let mut saved_dict_page: Option<Page> = None;
         let mut acc: Option<PageAccumulator> = None;
 
@@ -206,9 +203,6 @@ impl SingleColumnRowGroup<'_> {
                         type_length,
                         dtype,
                     )?);
-                    if let Some(slot) = &self.shared_vortex_dict {
-                        let _ = slot.set(Arc::clone(&decoded));
-                    }
                     dict = Some(decoded);
                 }
                 dict.as_deref()
@@ -251,48 +245,13 @@ impl SingleColumnRowGroup<'_> {
         saved_dict_page: &mut Option<Page>,
     ) -> VortexResult<Option<Page>> {
         if let Some(page) = saved_dict_page.take() {
-            if let Some(slot) = &self.shared_dict_page {
-                let _ = slot.set(page.clone());
-            }
             return Ok(Some(page));
-        }
-        if let Some(slot) = &self.shared_dict_page
-            && let Some(cached) = slot.get()
-        {
-            return Ok(Some(cached.clone()));
         }
         let page = reader
             .take_deferred_dictionary()
             .map_err(|e| vortex_err!("{e}"))?;
-        if let Some(ref p) = page
-            && let Some(slot) = &self.shared_dict_page
-        {
-            let _ = slot.set(p.clone());
-        }
         Ok(page)
     }
-}
-
-/// Fast O(1)/O(log R) check for whether `[page_start .. page_end)` overlaps the requested rows.
-pub(super) fn page_overlaps_selection(
-    rows: &RowSet,
-    runs: Option<&[Range<u64>]>,
-    window_start: u64,
-    first_needed_row: u64,
-    last_needed_row: u64,
-    page_start: u64,
-    page_end: u64,
-) -> bool {
-    let lo = page_start.max(first_needed_row);
-    let hi = page_end.min(last_needed_row);
-    if lo >= hi {
-        return false;
-    }
-    if let Some(runs) = runs {
-        let idx = runs.partition_point(|r| r.end <= lo);
-        return runs.get(idx).is_some_and(|r| r.start < hi);
-    }
-    rows.overlaps_range((lo - window_start)..(hi - window_start))
 }
 
 /// Computes the page-local selection plan over `[page_start .. page_end)`, emitting

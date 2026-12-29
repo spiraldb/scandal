@@ -11,7 +11,6 @@ use std::cell::RefCell;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use vortex_buffer::ByteBuffer;
 
 const MIN_POOLED_BYTES: usize = 16 * 1024;
 /// Upper capacity bound for thread-local scratch retention so worker TLS memory stays tightly
@@ -105,16 +104,6 @@ impl PageBufferPool {
         }
         None
     }
-
-    /// Drops all thread-local pooled buffers on the calling thread.
-    pub fn trim_thread_local() {
-        let _ = LOCAL_BUFFERS.try_with(|cell| {
-            if let Ok(mut local) = cell.try_borrow_mut() {
-                local.clear();
-                local.shrink_to_fit();
-            }
-        });
-    }
 }
 
 impl PageBuffer {
@@ -133,12 +122,6 @@ impl PageBuffer {
         } else {
             Bytes::from(std::mem::take(&mut self.buf))
         }
-    }
-
-    /// Converts this `PageBuffer` into an unaligned (`Alignment::none()`) Vortex [`ByteBuffer`].
-    #[must_use]
-    pub fn into_byte_buffer(self) -> ByteBuffer {
-        ByteBuffer::from(self.into_bytes())
     }
 }
 

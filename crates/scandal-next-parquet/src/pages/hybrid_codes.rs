@@ -8,7 +8,7 @@ use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
 use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, Buffer, BufferMut, ByteBuffer, ByteBufferMut};
+use vortex_buffer::{BitBuffer, BufferMut, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
@@ -605,12 +605,14 @@ impl HybridRleDecoder {
 
     /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) from a Parquet Hybrid RLE stream
     /// directly into an aligned Vortex `Buffer<u32>`.
+    #[cfg(test)]
     pub fn decode_u32(input: &[u8], bit_width: u8, count: usize) -> VortexResult<Buffer<u32>> {
         Self::decode_u32_checked(input, bit_width, count, None)
     }
 
     /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) directly into an aligned Vortex
     /// `Buffer<u32>`, validating the dictionary bound when supplied.
+    #[cfg(test)]
     pub fn decode_u32_checked(
         input: &[u8],
         bit_width: u8,

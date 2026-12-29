@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow_array::{
     ArrayRef as ArrowArrayRef, Date32Array, Decimal128Array, Int64Array, RecordBatch, StringArray,
@@ -12,7 +12,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use scandal_next::plan::RowSet;
-use vortex_array::arrays::dict::{Dict, DictArray};
+use vortex_array::arrays::dict::DictArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::filter::FilterArray;
 use vortex_array::arrays::slice::SliceArray;
@@ -712,8 +712,6 @@ fn multi_page_decode_vortex_pages_and_max_def_level_one_fast_and_nullable() -> V
     let n_u64 = n as u64;
 
     // Verify multi-page `utf8_dict_opt` produces a VarBinViewArray with ONLY 1 backing buffer
-    // (proving N× duplicate `dict_backing` handles are eliminated) and caches `ParquetPageDict`
-    // across intra-RG morsel windows!
     let col1 = Arc::new(meta.row_group(0).column(1).clone());
     let descr1 = meta.file_metadata().schema_descr().column(1);
     let dtype1 = sf
@@ -728,8 +726,6 @@ fn multi_page_decode_vortex_pages_and_max_def_level_one_fast_and_nullable() -> V
     );
     assert!(locs1.len() >= 4, "expected multi-page utf8_dict_opt");
 
-    let shared_page = Arc::new(OnceLock::new());
-    let shared_vortex_dict = Arc::new(OnceLock::new());
     let full_utf8 = try_decode_flat_column_via_array_reader(
         BufferAllocatorRef::static_ref(),
         &col1,
@@ -741,11 +737,6 @@ fn multi_page_decode_vortex_pages_and_max_def_level_one_fast_and_nullable() -> V
         &(0..n_u64),
         &RowSet::from_range(0..n_u64),
         &[(0..file_len, bytes.clone())],
-        false,
-        Some(Arc::clone(&shared_page)),
-        None,
-        Some(Arc::clone(&shared_vortex_dict)),
-        None,
     )?
     .ok_or_else(|| vortex_err!("expected flat decode for col 1"))?;
     let vbv = full_utf8.execute::<VarBinViewArray>(&mut ctx)?;
@@ -755,34 +746,6 @@ fn multi_page_decode_vortex_pages_and_max_def_level_one_fast_and_nullable() -> V
         "multi-page RLE_DICTIONARY VarBinViewArray must hold 1 shared dict backing buffer, got {}",
         vbv.data_buffers().len()
     );
-    let cached_dict_1 = shared_vortex_dict
-        .get()
-        .ok_or_else(|| vortex_err!("expected cached ParquetPageDict"))?;
-    // Second intra-RG window reuses the exact cached `Arc<ParquetPageDict>`!
-    let win2 = try_decode_flat_column_via_array_reader(
-        BufferAllocatorRef::static_ref(),
-        &col1,
-        &descr1,
-        &dtype1,
-        file_len,
-        n_u64,
-        Some(&locs1),
-        &(512..n_u64),
-        &RowSet::from_range(0..(n_u64 - 512)),
-        &[(0..file_len, bytes.clone())],
-        false,
-        Some(Arc::clone(&shared_page)),
-        None,
-        Some(Arc::clone(&shared_vortex_dict)),
-        None,
-    )?
-    .ok_or_else(|| vortex_err!("expected window 2 decode"))?;
-    let cached_dict_2 = shared_vortex_dict
-        .get()
-        .ok_or_else(|| vortex_err!("expected cached ParquetPageDict on win2"))?;
-    assert!(Arc::ptr_eq(cached_dict_1, cached_dict_2));
-    assert_eq!(win2.len(), n - 512);
-
     // Check every column across full scan, sub-page slice, sparse indices, and dense bitmap!
     let selections = [
         RowSet::from_range(0..n_u64),
@@ -823,11 +786,6 @@ fn multi_page_decode_vortex_pages_and_max_def_level_one_fast_and_nullable() -> V
                     &(0..n_u64),
                     sel,
                     &[(0..file_len, bytes.clone())],
-                    false,
-                    None,
-                    None,
-                    None,
-                    None,
                 )?
                 .ok_or_else(|| vortex_err!("expected decode for col {col_idx}"))?;
                 assert_eq!(decoded.len(), expected_rows.len());
@@ -960,11 +918,10 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
     let mut ctx = session.create_execution_ctx();
 
     // 1. `opt_utf8` (`max_def_level == 1`, `RLE_DICTIONARY`) with `DType::Utf8(NonNullable)`:
-    //    both flat (`prefer_dict_array = false`) and dict (`prefer_dict_array = true`) paths!
     let utf8_col = Arc::new(meta.row_group(0).column(0).clone());
     let utf8_descr = meta.file_metadata().schema_descr().column(0);
     let non_null_utf8 = DType::Utf8(Nullability::NonNullable);
-    for prefer_dict in [false, true] {
+    {
         let arr = try_decode_flat_column_via_array_reader(
             BufferAllocatorRef::static_ref(),
             &utf8_col,
@@ -976,18 +933,10 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
             &(0..n as u64),
             &valid_only_rows,
             &[(0..file_len, bytes.clone())],
-            prefer_dict,
-            None,
-            None,
-            None,
-            None,
         )?
         .ok_or_else(|| vortex_err!("expected decode"))?;
         assert_eq!(arr.dtype(), &non_null_utf8);
         assert!(matches!(arr.validity()?, Validity::NonNullable));
-        if prefer_dict {
-            assert!(arr.as_opt::<Dict>().is_some());
-        }
         let vbv = arr.execute::<VarBinViewArray>(&mut ctx)?;
         assert_eq!(vbv.len(), n / 2);
 
@@ -1003,15 +952,10 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
             &(0..n as u64),
             &with_null_rows,
             &[(0..file_len, bytes.clone())],
-            prefer_dict,
-            None,
-            None,
-            None,
-            None,
         );
         assert!(
             err.is_err(),
-            "null decoded into NonNullable Utf8 (prefer_dict={prefer_dict}) must error"
+            "null decoded into NonNullable Utf8 must error"
         );
     }
 
@@ -1030,11 +974,6 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
         &(0..n as u64),
         &valid_only_rows,
         &[(0..file_len, bytes.clone())],
-        false,
-        None,
-        None,
-        None,
-        None,
     )?
     .ok_or_else(|| vortex_err!("expected i64 decode"))?;
     assert_eq!(arr.dtype(), &non_null_i64);
@@ -1052,11 +991,6 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
         &(0..n as u64),
         &with_null_rows,
         &[(0..file_len, bytes)],
-        false,
-        None,
-        None,
-        None,
-        None,
     );
     assert!(err.is_err(), "null decoded into NonNullable I64 must error");
     Ok(())
@@ -1075,8 +1009,8 @@ fn narrow_int_bool_flba_i64_decimal_and_dict_codes_disjoint_range() -> VortexRes
     use vortex_array::arrays::bool::BoolArrayExt;
     use vortex_array::dtype::DecimalDType;
 
+    use crate::pages::PlainDecoder;
     use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
-    use crate::pages::{PageRangePlanner, PlainDecoder};
     use scandal_next::session::new_scan_session;
 
     let n = 400usize;
@@ -1193,11 +1127,6 @@ fn narrow_int_bool_flba_i64_decimal_and_dict_codes_disjoint_range() -> VortexRes
                     &(0..n as u64),
                     rows,
                     &[(0..file_len, bytes.clone())],
-                    false,
-                    None,
-                    None,
-                    None,
-                    None,
                 )?
                 .ok_or_else(|| vortex_err!("expected flat decode for col {col_idx}"))?;
                 assert_eq!(arr.len(), expected_indices.len());

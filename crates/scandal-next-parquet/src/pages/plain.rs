@@ -734,20 +734,6 @@ impl PlainDecoder {
         // SAFETY: precision check above covers every slot (nulls are zero-filled).
         Ok(unsafe { DecimalArray::new_unchecked(values, dtype, validity) }.into_array())
     }
-
-    pub(crate) fn scatter_slice<T: Copy + Default + 'static>(
-        present: &[T],
-        page_valid: &PageValidity,
-    ) -> Buffer<T> {
-        match page_valid {
-            PageValidity::NonNullable(_) | PageValidity::AllValid(_) => Buffer::copy_from(present),
-            PageValidity::Nullable { valid, .. } => {
-                let mut out = BufferMut::<T>::with_capacity(valid.len());
-                super::hybrid_codes::scatter_slice_into(valid, present, &mut out);
-                out.freeze()
-            }
-        }
-    }
 }
 
 fn decode_via_parquet<T: DataType>(

@@ -13,8 +13,6 @@ use vortex_parquet_variant::ParquetVariant;
 use vortex_session::VortexSession;
 
 use super::super::metadata::arrow_field_to_vortex_dtype;
-use super::super::pages::hybrid_codes::PageValidity;
-use super::super::pages::plain::PlainDecoder;
 const PARQUET_VARIANT_EXT_NAME: &str = "arrow.parquet.variant";
 
 /// Counts physical Parquet leaf columns represented by an Arrow `DataType`.
