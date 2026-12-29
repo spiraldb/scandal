@@ -9,7 +9,7 @@ use crate::{TranslatedFilter, default_scandal_session, translate_logical_expr};
 use arrow_schema::{DataType, Field, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{ColumnStatistics, Result};
+use datafusion::common::{ColumnStatistics, Result, Statistics};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
@@ -318,6 +318,11 @@ impl TableProvider for NextTable {
     fn schema(&self) -> SchemaRef {
         self.2.clone().unwrap_or_else(|| Arc::clone(&self.0.schema))
     }
+    fn statistics(&self) -> Option<Statistics> {
+        let columns = (0..self.0.schema.fields().len()).collect::<Vec<_>>();
+        Some(self.scan_statistics(&columns, &self.schema(), &[], false, None))
+    }
+
     fn table_type(&self) -> TableType {
         TableType::Base
     }

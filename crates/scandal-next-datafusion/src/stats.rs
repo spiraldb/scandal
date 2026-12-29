@@ -13,8 +13,18 @@ use vortex_arrow::ExecuteArrowExt;
 
 use crate::NextTable;
 
+fn precision(count: Cardinality) -> Precision<usize> {
+    match usize::try_from(count.rows()) {
+        Err(_) => Precision::Absent,
+        Ok(n) => match count {
+            Cardinality::Exact(_) => Precision::Exact(n),
+            Cardinality::Estimate(_) => Precision::Inexact(n),
+        },
+    }
+}
+
 impl NextTable {
-    pub(crate) fn statistics(
+    pub(crate) fn scan_statistics(
         &self,
         projection: &[usize],
         schema: &Schema,
@@ -24,10 +34,17 @@ impl NextTable {
     ) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
         let plan = &self.0.plan;
+        // A deferred snapshot holds an empty schema plan until scan binding.
+        if let Some(snapshot) = &self.0.snapshot {
+            if let Some(count) = snapshot.table.count() {
+                stats.num_rows = precision(count);
+                stats.calculate_total_byte_size(schema);
+            }
+            return stats;
+        }
         let input = plan.cardinality(&self.0.session);
         let live = input.and_then(Cardinality::exact_rows);
-        // The first lookup visits the footer through the store and
-        // publishes its zones for both planning and execution.
+        // Publish resident footer zones for both planning and execution.
         let column = |index: usize| {
             self.0.columns[index].get_or_init(|| {
                 let field = self.0.schema.field(index);
@@ -58,15 +75,18 @@ impl NextTable {
                 |field| facts(field).clone(),
             )
         });
-        if let Some(estimate) = &estimate
-            && let Ok(rows) = usize::try_from(estimate.cardinality().rows())
-        {
-            let count = rows.min(limit.unwrap_or(rows));
-            stats.num_rows = if filtered || dynamic || live.is_none() {
-                Precision::Inexact(count)
-            } else {
-                Precision::Exact(count)
+        if let Some(estimate) = &estimate {
+            let rows = precision(estimate.cardinality());
+            stats.num_rows = match rows {
+                Precision::Exact(0) => Precision::Exact(0),
+                _ if dynamic || filters.iter().any(PushedPredicate::has_residual) => {
+                    rows.to_inexact()
+                }
+                _ => rows,
             };
+            if let Some(limit) = limit {
+                stats.num_rows = stats.num_rows.map(|n| n.min(limit));
+            }
             stats.calculate_total_byte_size(schema);
         }
         let bound = plan.count(&self.0.session).physical;
@@ -78,12 +98,8 @@ impl NextTable {
             if let Some(ndv) = estimate
                 .as_ref()
                 .and_then(|scan| scan.distinct(field, facts(field), limit.map(|n| n as u64)))
-                && let Ok(n) = usize::try_from(ndv.rows())
             {
-                stats.distinct_count = match ndv {
-                    Cardinality::Exact(_) => Precision::Exact(n),
-                    Cardinality::Estimate(_) => Precision::Inexact(n),
-                };
+                stats.distinct_count = precision(ndv);
             }
             *out = if selected { stats.to_inexact() } else { stats };
         }
@@ -221,9 +237,9 @@ mod tests {
         // A filter on a field omitted from the output must also see
         // the footer and publish it. All four rows lie above zero.
         let test = PushedPredicate::new(gt(col("k"), lit(0i64)));
-        let estimate = table.statistics(&[], &Schema::empty(), &[test], false, None);
+        let estimate = table.scan_statistics(&[], &Schema::empty(), &[test], false, None);
         assert_eq!(estimate.num_rows, Precision::Inexact(4));
-        let stats = table.statistics(&[0], &table.0.schema, &[], false, None);
+        let stats = table.scan_statistics(&[0], &table.0.schema, &[], false, None);
         assert_eq!(
             stats.column_statistics[0].min_value,
             Precision::Exact(ScalarValue::Int64(Some(1)))
@@ -288,12 +304,12 @@ mod tests {
             inner.plan = Arc::new(Plan::deletes(Arc::clone(&inner.plan), Arc::new(flags)).unwrap());
         }
 
-        let stats = table.statistics(&[], &Schema::empty(), &[], false, None);
+        let stats = table.scan_statistics(&[], &Schema::empty(), &[], false, None);
         assert_eq!(stats.num_rows, Precision::Exact(3));
-        let limited = table.statistics(&[], &Schema::empty(), &[], false, Some(2));
+        let limited = table.scan_statistics(&[], &Schema::empty(), &[], false, Some(2));
         assert_eq!(limited.num_rows, Precision::Exact(2));
         let test = PushedPredicate::new(gt(col("k"), lit(0i64)));
-        let filtered = table.statistics(&[], &Schema::empty(), &[test], false, None);
+        let filtered = table.scan_statistics(&[], &Schema::empty(), &[test], false, None);
         assert_eq!(filtered.num_rows, Precision::Inexact(3));
         assert_eq!(table.files().io(), io);
     }

@@ -25,7 +25,7 @@ use crate::sources::expand;
 use crate::{NextTable, to_df};
 
 pub(crate) struct Deferred {
-    table: Arc<dyn Table>,
+    pub(crate) table: Arc<dyn Table>,
     pub env: Arc<RuntimeEnv>,
     first: Option<(String, ObjectMeta)>,
 }
