@@ -80,7 +80,7 @@ def measure(args, q, engine, reader):
     start = time.perf_counter_ns()
     lf = QUERIES[q](Tables(args.root, reader))
     planned = time.perf_counter_ns()
-    frame = lf.collect(engine=engine)
+    frame = (lf.collect(engine=engine) if reader == "native" else scandal.collect(lf, engine=engine))
     end = time.perf_counter_ns()
     return frame, {
         "wall": (end - start) / 1e6,

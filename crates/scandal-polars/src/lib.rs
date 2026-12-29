@@ -24,6 +24,8 @@ mod files;
 #[path = "../../local.rs"]
 mod local;
 mod predicate;
+mod pushdown;
+pub use pushdown::Prepared;
 mod source;
 use files::Input;
 
@@ -113,7 +115,6 @@ impl Table {
         } else {
             predicate::bind(predicates, dtype, &self.host.session, self.host.decode_list)
         };
-        let (input, plan) = self.bound.resolve(&self.host, filter.as_ref())?;
         let query = Query {
             rows: None,
             filter,
@@ -121,6 +122,17 @@ impl Table {
             ordered: true,
             wanted: prefix.map_or(Wanted::All, Wanted::First),
         };
+        self.start(query, schema, residual, batch_rows)
+    }
+
+    fn start(
+        &self,
+        query: Query,
+        schema: Schema,
+        residual: Vec<usize>,
+        batch_rows: Option<usize>,
+    ) -> VortexResult<Batches> {
+        let (input, plan) = self.bound.resolve(&self.host, query.filter.as_ref())?;
         let host = &self.host;
         let wake = Arc::new(Notify::new());
         let signal = Arc::clone(&wake);

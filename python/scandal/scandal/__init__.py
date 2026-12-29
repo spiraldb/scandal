@@ -8,6 +8,7 @@ import polars as pl
 from polars.io.plugins import register_io_source
 
 from . import _native
+from ._optimizer import collect as collect
 
 
 def _conjuncts(expr):
@@ -81,6 +82,7 @@ def _scan(name, paths, **options):
                 empty = empty.select(columns)
             yield pl.concat([empty, *frames], rechunk=False).filter(predicate)
 
+    source._scandal_table = table
     return register_io_source(
         source,
         schema=schema,
