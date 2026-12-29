@@ -1,5 +1,6 @@
 use super::{DuckDbStatValue, DuckDbStats};
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::scalar::Scalar;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
@@ -107,5 +108,75 @@ fn duckdb_uuid_zone_stats_preserve_rfc4122_ordering_across_sign_bit() -> VortexR
     assert_eq!(u128_zs.min, None);
     assert_eq!(u128_zs.max, None);
     assert!(!u128_zs.is_exact);
+    Ok(())
+}
+
+#[test]
+fn duckdb_zone_stats_soundness_regressions_619() -> VortexResult<()> {
+    // An unbounded maximum must not stop the fold over the remaining minima.
+    let utf8_dt = DType::Utf8(Nullability::Nullable);
+    let seg0 = DuckDbStats {
+        has_null: false,
+        has_no_null: true,
+        distinct_count: 10,
+        min_val: Some(DuckDbStatValue::Bytes(b"mmm".to_vec())),
+        max_val: Some(DuckDbStatValue::Bytes(b"zzz".to_vec())),
+        min_is_exact: true,
+        max_is_exact: true,
+        max_string_length: Some(3),
+    };
+    let max_codepoint_bytes = "\u{10FFFF}\u{10FFFF}".as_bytes().to_vec();
+    let seg1 = DuckDbStats {
+        has_null: false,
+        has_no_null: true,
+        distinct_count: 10,
+        min_val: Some(DuckDbStatValue::Bytes(b"aaa".to_vec())),
+        max_val: Some(DuckDbStatValue::Bytes(max_codepoint_bytes)),
+        min_is_exact: true,
+        max_is_exact: false, // truncated -> `increment_utf8_or_binary_upper_bound` returns `None`!
+        max_string_length: Some(20),
+    };
+    let seg2 = DuckDbStats {
+        has_null: false,
+        has_no_null: true,
+        distinct_count: 5,
+        min_val: Some(DuckDbStatValue::Bytes(b"000".to_vec())),
+        max_val: Some(DuckDbStatValue::Bytes(b"bbb".to_vec())),
+        min_is_exact: true,
+        max_is_exact: true,
+        max_string_length: Some(3),
+    };
+    let zs_str =
+        DuckDbStats::merge_row_group_zone_stats(&[seg0, seg1, seg2], &[], 3_000, &utf8_dt, false)
+            .ok_or_else(|| vortex_err!("Expected Some(ZoneStats) for multi-segment UTF-8"))?;
+    assert_eq!(
+        zs_str.min,
+        Some(Scalar::utf8("000", Nullability::Nullable)),
+        "min MUST fold across all segments even after an unincrementable truncated max!"
+    );
+    assert_eq!(
+        zs_str.max, None,
+        "max MUST be None (unbounded) when any segment max cannot be incremented"
+    );
+    assert!(!zs_str.is_exact);
+
+    // Little-endian integer bytes do not preserve order.
+    let bin_dt = DType::Binary(Nullability::Nullable);
+    let u128_seg = DuckDbStats {
+        has_null: false,
+        has_no_null: true,
+        distinct_count: 2,
+        min_val: Some(DuckDbStatValue::U128(1)),
+        max_val: Some(DuckDbStatValue::U128(256)),
+        min_is_exact: true,
+        max_is_exact: true,
+        max_string_length: None,
+    };
+    let zs_u128 = DuckDbStats::merge_row_group_zone_stats(&[u128_seg], &[], 2, &bin_dt, false)
+        .ok_or_else(|| vortex_err!("Expected Some(ZoneStats) for UHugeInt"))?;
+    assert_eq!(zs_u128.min, None);
+    assert_eq!(zs_u128.max, None);
+    assert_eq!(zs_u128.null_count, Some(0));
+
     Ok(())
 }
