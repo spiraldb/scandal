@@ -71,7 +71,8 @@ impl TableFormat for Iceberg {
         }
         Ok(Lookup::list(
             format!("{}/metadata", at.trim_end_matches('/')),
-            move |paths| {
+            move |entries| {
+                let paths: Vec<_> = entries.into_iter().map(|entry| entry.path).collect();
                 if let Some(hint) = paths.iter().find(|p| p.ends_with("/version-hint.text")) {
                     Ok(Lookup::whole(hint.clone(), open::hint, move |v| {
                         Ok(bind(open::latest(paths, Some(*v))?))
