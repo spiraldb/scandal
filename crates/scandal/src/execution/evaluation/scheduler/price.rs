@@ -49,7 +49,7 @@ impl Price {
     pub(super) fn new(d: &Scheduler, per_file: usize) -> Self {
         let mut price = Self::of(&d.io, d.workers, d.spans(per_file));
         // Another group can occupy readers, but cannot start a dependent
-        // read in this group. Only ready CPU work covers its wait.
+        // read in this group. Charge the wait left after a worker refill.
         if price.depth.is_finite() && d.streaming() {
             price.cover = d.cover().1 as f64 / price.workers;
         }

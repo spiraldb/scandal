@@ -56,11 +56,6 @@ impl Scheduler {
         }
         self.subscribe(args)
     }
-
-    // Independent transfers can cover a wait until they land.
-    pub(super) fn outstanding(&self) -> u64 {
-        self.io.outstanding()
-    }
 }
 
 impl Driver for Scheduler {
@@ -81,15 +76,19 @@ impl Driver for Scheduler {
         // When delivery can run in parallel, share a startup across
         // one turn's inputs and leave the next turn to another reader.
         let mut link = self.io.link.capacity();
-        if self.io.link.drain() > 0
+        let extent = self.extent.load(Relaxed);
+        if extent > 0
+            && self.io.link.drain() > 0
             && self.reads > self.workers
             && !self.speculative
             && link.latency_ns > self.cover().1 / self.workers as u64
         {
-            return self.extent.load(Relaxed);
+            return extent;
         }
-        link.latency_ns = link
-            .latency_ns
+        link.latency_ns = self
+            .io
+            .link
+            .mean_ns()
             .saturating_mul(self.workers as u64)
             .max(self.cover().0);
         // Capacity belongs to the whole flight, not to each reader.

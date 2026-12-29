@@ -474,8 +474,10 @@ pub(crate) trait Driver: Sized {
                 seed = key;
             }
         }
-        // Prefer a waiting continuation to read-ahead when both fit.
+        // Keep physical order when hints can ride and another reader is
+        // free. Give a waiting continuation the last reader.
         if !required
+            && (pulls == 1 || gap == 0 || self.constrained())
             && let Some(continuation) = Self::CONTINUATION
             && let Some((key, _)) = queue.pending.iter().find(|(k, slots)| {
                 k.span.len as usize <= room

@@ -729,7 +729,7 @@ impl File {
         let span = &self.strips[i].0;
         let cols = &self.cols;
         let mut charge = 0;
-        let (mut start, mut end) = (u64::MAX, 0);
+        let (mut object, mut start, mut end) = (None, u64::MAX, 0);
         for (col, column) in cols.iter().enumerate() {
             if d.program.winner_only(col) {
                 continue;
@@ -746,6 +746,9 @@ impl File {
                 }
                 let input = input.as_ref().unwrap();
                 for (addr, _) in &input.args[..input.direct] {
+                    if *object.get_or_insert(addr.span.object) != addr.span.object {
+                        continue;
+                    }
                     start = start.min(addr.span.offset);
                     end = end.max(addr.span.offset + u64::from(addr.span.len));
                 }

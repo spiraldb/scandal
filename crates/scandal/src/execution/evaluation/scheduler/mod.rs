@@ -575,7 +575,7 @@ impl Scheduler {
             && !self.speculative
             && self.io.landed.load(Relaxed) == 0
             && self.scan.stock() < self.workers
-            && self.outstanding() < self.io.link.estimate().round_trip_bytes()
+            && self.io.outstanding() < self.io.link.estimate().round_trip_bytes()
     }
 
     fn need(&self) -> usize {
