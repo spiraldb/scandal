@@ -2059,3 +2059,39 @@ fn position_equality_join_reads_only_requested_rows() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn explicit_path_and_copy_leave_native_parquet_in_place() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("input.parquet");
+    let path = file.display();
+    conn.query(&format!(
+        "COPY (SELECT i, i::VARCHAR AS s FROM range(6000) t(i)) TO '{path}'"
+    ))?;
+    let explain = |suffix: &str| rows(&conn, &format!("EXPLAIN SELECT i FROM '{path}{suffix}'"));
+    assert!(
+        !format!("{:?}", explain("")?)
+            .to_lowercase()
+            .contains("scandal_parquet")
+    );
+    assert!(
+        format!("{:?}", explain(".scandal")?)
+            .to_lowercase()
+            .contains("scandal_parquet")
+    );
+    conn.query("CREATE TABLE dest(a BIGINT,b VARCHAR)")?;
+    conn.query(&format!("COPY dest FROM '{path}' (FORMAT scandal_parquet)"))?;
+    let diff = rows(
+        &conn,
+        &format!("SELECT * FROM dest EXCEPT ALL SELECT * FROM '{path}'"),
+    )?;
+    assert!(diff.is_empty());
+    assert_eq!(
+        format!("{:?}", rows(&conn, "SELECT count(*) FROM dest")?),
+        "[[BigInt(6000)]]"
+    );
+    Ok(())
+}

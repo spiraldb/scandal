@@ -22,6 +22,12 @@
 #include "adapter.h"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/function/copy_function.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/common/enums/file_glob_options.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
@@ -973,6 +979,35 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     return fn;
 }
 
+struct ScanSuffix final : ReplacementScanData {
+    explicit ScanSuffix(const TableScanInfo &info) : name(info.name), suffix("." + info.extension + ".scandal") {}
+    string name;
+    string suffix;
+};
+
+unique_ptr<TableRef> ReplaceFile(ClientContext &, ReplacementScanInput &input, optional_ptr<ReplacementScanData> data) {
+    const auto &reader = data->Cast<ScanSuffix>();
+    auto path = ReplacementScan::GetFullPath(input);
+    if (!StringUtil::EndsWith(path, reader.suffix)) return nullptr;
+    path.resize(path.size() - string(".scandal").size());
+    vector<unique_ptr<ParsedExpression>> args;
+    args.push_back(ConstantExpression::String(path));
+    auto table = make_uniq<TableFunctionRef>();
+    table->function = make_uniq<FunctionExpression>(Identifier(reader.name), std::move(args));
+    return table;
+}
+
+unique_ptr<FunctionData> CopyFile(ClientContext &context, CopyFromFunctionBindInput &input,
+                                  vector<Identifier> &, vector<LogicalType> &target) {
+    if (!input.info.options.empty()) throw BinderException("ScanDAL COPY accepts only FORMAT");
+    const auto &info = input.tf.function_info->Cast<TableScanInfo>();
+    vector<LogicalType> types;
+    vector<Identifier> names;
+    auto bind = BindSource(context, info, {input.info.file_path}, {}, types, names);
+    if (types != target) throw BinderException("ScanDAL COPY requires matching column types in file order");
+    return bind;
+}
+
 } // namespace
 
 // Before filter pushdown both sides still expose their original bindings.
@@ -1128,6 +1163,16 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         ScanOptions(fn, info);
         CreateTableFunctionInfo take_create(std::move(fn));
         catalog.CreateFunction(transaction, take_create);
+        if (info->lists_files && !extra_args) {
+            CopyFunction copy(Identifier(info->name));
+            copy.copy_from_function = MakeTableScan(info, 0, {LogicalType::VARCHAR}, false);
+            copy.copy_from_bind = CopyFile;
+            CreateCopyFunctionInfo entry(std::move(copy));
+            catalog.CreateCopyFunction(transaction, entry);
+            if (!info->extension.empty()) {
+                DBConfig::GetConfig(db).replacement_scans.emplace_back(ReplaceFile, make_uniq<ScanSuffix>(*info));
+            }
+        }
         return DuckDBSuccess;
     } catch (const std::exception &e) {
         DUCKDB_LOG_ERROR(db, "Failed to create the " + string(name) + " function: " + ErrorData(e).Message());
