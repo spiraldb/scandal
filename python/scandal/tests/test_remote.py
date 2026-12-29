@@ -72,3 +72,23 @@ class Remote(unittest.TestCase):
         self.assertEqual(delta.filter(pl.col("old") == 13).select("part").collect().rows(), [(7,)])
         iceberg = scandal.scan_iceberg("s3://bench/iceberg/address", **args)
         self.assertEqual(iceberg.filter(pl.col("part") == 8).collect().height, 0)
+
+    def test_cloud_endpoints(self):
+        for scheme, options in (
+            ("gs", {"google_base_url": self.url}),
+            ("az", {"azure_storage_endpoint": self.url, "azure_storage_account_name": "mirror",
+                    "allow_http": "true"}),
+        ):
+            with self.subTest(scheme=scheme):
+                calls = []
+
+                def credentials():
+                    calls.append(1)
+                    return {"bearer_token": "test-only"}, None
+
+                frame = scandal.scan_parquet(
+                    f"{scheme}://bench/0.parquet", storage_options=options,
+                    credential_provider=credentials,
+                )
+                assert_frame_equal(frame.collect(), self.frame)
+                self.assertTrue(calls)

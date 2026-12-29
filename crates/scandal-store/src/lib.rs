@@ -579,7 +579,7 @@ impl Files {
         self: &Arc<Self>,
         i: usize,
         suffix: bool,
-    ) -> VortexResult<(Span, ByteBuffer)> {
+    ) -> VortexResult<Option<(Span, ByteBuffer)>> {
         let files = Arc::clone(self);
         on(&runtime()?, async move {
             let location = &files.0.locations[i];
@@ -591,10 +591,17 @@ impl Files {
                 ..Default::default()
             };
             let started = now();
-            let result = store
-                .get_opts(url.prefix(), options)
-                .await
-                .map_err(|e| url.error(e))?;
+            let result = match store.get_opts(url.prefix(), options).await {
+                Ok(result) => result,
+                // Azure accepts bounded ranges only. Pin the length first
+                // and let the normal footer lookup issue its bounded read.
+                Err(object_store::Error::NotSupported { .. }) if suffix => {
+                    let meta = store.head(url.prefix()).await.map_err(|e| url.error(e))?;
+                    files.pin_object(i, meta)?;
+                    return Ok(None);
+                }
+                Err(e) => return Err(url.error(e)),
+            };
             let size = result.meta.size;
             let object = u32::try_from(i)?;
             let span = if suffix {
@@ -614,14 +621,14 @@ impl Files {
             let bytes = result.bytes().await.map_err(|e| url.error(e))?;
             files.2.land(span.len.into(), started, now());
             let bytes = ByteBuffer::from(bytes);
-            Ok((
+            Ok(Some((
                 span,
                 if suffix {
                     bytes.aligned(files.alignment(location))
                 } else {
                     bytes
                 },
-            ))
+            )))
         })
         .await
     }
@@ -634,7 +641,7 @@ impl Files {
     ) -> VortexResult<Arc<T>> {
         let body = match &self.0.locations[0] {
             Location::Object(..) if self.0.version(0).is_some() => None,
-            Location::Object(..) => Some(self.discover(0, false).await?),
+            Location::Object(..) => self.discover(0, false).await?,
             Location::Path(_) => {
                 self.read(Span {
                     object: 0,
@@ -756,7 +763,7 @@ impl Files {
             && self.reader(location).is_some_and(|f| f.trailer())
             && self.0.version(i).is_none()
         {
-            Some(self.discover(i, true).await?)
+            self.discover(i, true).await?
         } else {
             self.read(Span {
                 object,
