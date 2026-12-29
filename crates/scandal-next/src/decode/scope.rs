@@ -305,6 +305,7 @@ impl<W> Scope<W> {
                     self.ranges(&addr)
                         .lock()
                         .entry(addr)
+                        .and_modify(|slot| *slot = RangeOwner::Declared(slot.get()))
                         .or_insert(RangeOwner::Declared(None));
                 }
             }
@@ -620,17 +621,15 @@ mod tests {
             len: 1,
         };
         let mut file = Scope::<()>::default();
+        let (args, _) = file.keyed(vec![file.bind(span)]);
         file.hold(vec![
             Cell::read(span, |_| Ok(Step::Ready(42usize, 1))).erase(),
         ]);
         let file = Arc::new(file);
-        let first = Scope::below(&file);
-        let (args, _) = first.keyed(vec![first.bind(span)]);
         args[0]
             .1
             .land(Ok(Bytes::new(vec![1].into(), 0.)), |_| unreachable!());
         drop(args);
-        drop(first);
         let next = Scope::below(&file);
         assert!(next.keyed(vec![next.bind(span)]).0[0].1.get().is_some());
     }

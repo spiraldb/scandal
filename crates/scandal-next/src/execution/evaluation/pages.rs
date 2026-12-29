@@ -634,7 +634,9 @@ impl Program {
                         at.missing.take();
                         continue;
                     };
-                    if !table.dtype().eq_ignore_nullability(&field.dtype) {
+                    if !table.covers(range.end - range.start)
+                        || !table.dtype().eq_ignore_nullability(&field.dtype)
+                    {
                         continue;
                     }
                     let mut ctx = self.ctx.clone();

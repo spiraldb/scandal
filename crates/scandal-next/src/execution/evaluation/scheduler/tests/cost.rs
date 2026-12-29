@@ -75,7 +75,7 @@ fn twenty_conditions() {
     let root = scan.root.load();
     let d = root.as_deref().unwrap().as_ref().unwrap();
     let file = d.active[0].load_full().unwrap();
-    assert_eq!(file.cold.len(), 5);
+    assert_eq!(file.maps(0).map(|m| m.cold.len()).sum::<usize>(), 5);
     let mut state: Facts = (
         RowSet::from_range(0..1),
         vec![],

@@ -27,14 +27,14 @@ pub(super) mod order;
 
 /// Maps for a row range share the same last user. A cold map can become
 /// resident after some of those users have finished.
-struct Maps {
+#[derive(Default)]
+pub(super) struct Maps {
     range: Range<u64>,
-    cold: smallvec::SmallVec<[usize; 1]>,
+    cold: Vec<Table>,
     left: AtomicUsize,
 }
 
 struct Table {
-    range: Range<u64>,
     col: usize,
     kind: Kind,
     index: Option<(ConditionId, u64)>,
@@ -57,9 +57,7 @@ pub(super) struct File {
     known: Arc<[Arc<[Page]>]>,
     strips: planning::Layout,
     tables: Mutex<plan::Tables>,
-    cold: Vec<Table>,
-    maps: Vec<Maps>,
-    by_strip: Vec<smallvec::SmallVec<[usize; 1]>>,
+    by_strip: Vec<smallvec::SmallVec<[std::sync::Weak<Maps>; 1]>>,
     proofs: ArcSwapOption<Answers>,
     partition: OnceLock<Partition>,
     through: AtomicUsize,
@@ -73,12 +71,16 @@ pub(super) struct File {
     pub(super) scope: Scope,
 }
 impl File {
-    fn maps(&self, i: usize) -> impl Iterator<Item = &Maps> {
-        self.by_strip.get(i).into_iter().flatten().map(|&j| {
-            #[cfg(test)]
-            super::tests::MAP_VISITS.set(super::tests::MAP_VISITS.get() + 1);
-            &self.maps[j]
-        })
+    fn maps(&self, i: usize) -> impl Iterator<Item = Arc<Maps>> {
+        self.by_strip
+            .get(i)
+            .into_iter()
+            .flatten()
+            .filter_map(|map| {
+                #[cfg(test)]
+                super::tests::MAP_VISITS.set(super::tests::MAP_VISITS.get() + 1);
+                map.upgrade()
+            })
     }
 }
 
@@ -514,31 +516,34 @@ impl Scheduler {
                 }
             }
         }
-        let cold: Vec<_> = cold
+        for (range, i, kind, cell, spans, index, owner) in cold
             .into_iter()
             // An already polled cell can have asked for More. Price
             // that wave, not the (possibly empty) initial declaration.
             .map(|(r, i, k, c, (_, spans))| (r, i, k, c, spans, None, None))
             .chain(indexes)
-            .map(|(range, i, kind, cell, spans, index, owner)| {
-                let inputs = owner
-                    .as_ref()
-                    .map_or(&scope, |(s, _)| s.as_ref())
-                    .keyed(spans)
-                    .0;
-                Table {
-                    range,
-                    col: i,
-                    index,
-                    owner,
-                    kind,
-                    cell,
-                    args: Mutex::new(inputs),
-                    buyer: Mutex::default(),
-                    installed: AtomicBool::new(false),
-                }
-            })
-            .collect();
+        {
+            let inputs = owner
+                .as_ref()
+                .map_or(&scope, |(s, _)| s.as_ref())
+                .keyed(spans)
+                .0;
+            let entry = tables
+                .bounds
+                .by_range
+                .entry((range.start, range.end))
+                .or_default();
+            Arc::get_mut(&mut entry.maps).unwrap().cold.push(Table {
+                col: i,
+                index,
+                owner,
+                kind,
+                cell,
+                args: Mutex::new(inputs),
+                buyer: Mutex::default(),
+                installed: AtomicBool::new(false),
+            });
+        }
         let answers = program.judge(&mut tables)?;
         Event::rows_considered.add(considered);
         if (skip || (considered > 0 && tables.excluded.len() == considered))
@@ -556,30 +561,18 @@ impl Scheduler {
         };
         let proofs = ArcSwapOption::from(Some(answers));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
-        let mut ranges = BTreeMap::new();
-        for key in tables.bounds.by_range.keys() {
-            ranges.insert(*key, smallvec::SmallVec::<[usize; 1]>::new());
-        }
-        for (index, table) in cold.iter().enumerate() {
-            ranges
-                .entry((table.range.start, table.range.end))
-                .or_default()
-                .push(index);
-        }
-        let mut maps = Vec::with_capacity(ranges.len());
         let mut by_strip = vec![];
-        if !ranges.is_empty() {
+        if !tables.bounds.by_range.is_empty() {
             by_strip.resize_with(strips.len(), smallvec::SmallVec::new);
-            for ((start, end), cold) in ranges {
+            for (&(start, end), entry) in &mut tables.bounds.by_range {
                 let range = start..end;
-                let users = overlaps(&strips, &range)
-                    .inspect(|&i| by_strip[i].push(maps.len()))
+                let users = overlaps(&strips, &range);
+                let maps = Arc::get_mut(&mut entry.maps).unwrap();
+                maps.range = range;
+                let n = users
+                    .inspect(|&i| by_strip[i].push(Arc::downgrade(&entry.maps)))
                     .count();
-                maps.push(Maps {
-                    range,
-                    cold,
-                    left: AtomicUsize::new(users),
-                });
+                entry.maps.left.store(n, Relaxed);
             }
         }
         let through = AtomicUsize::new(strips.len());
@@ -615,8 +608,6 @@ impl Scheduler {
             retained: users,
             inputs,
             tables: Mutex::new(tables),
-            cold,
-            maps,
             by_strip,
             unvisited: AtomicUsize::new(strips.len()),
             remaining: AtomicUsize::new(strips.len()),
@@ -895,6 +886,7 @@ impl File {
 
         'units: for i in range {
             match goal {
+                Goal::Map(_) | Goal::Entries if i >= self.through.load(Acquire) => continue,
                 Goal::Map(index) => {
                     self.apply_proof(d, push, fields, i, (index, ticket.as_ref().unwrap()), now)?
                 }
@@ -1258,6 +1250,11 @@ mod cost;
 #[cfg(test)]
 impl File {
     pub(super) fn released_map_inputs(&self) -> bool {
-        self.cold.iter().all(|t| t.args.lock().is_empty())
+        self.tables
+            .lock()
+            .bounds
+            .by_range
+            .values()
+            .all(|entry| entry.maps.cold.iter().all(|t| t.args.lock().is_empty()))
     }
 }

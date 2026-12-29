@@ -335,12 +335,11 @@ impl File {
         drop(state);
         drop(cancelled);
         drop(replaced);
-        for maps in self.maps(i) {
-            if maps.left.fetch_sub(1, AcqRel) == 1 {
-                self.tables.lock().bounds.retire(&maps.range);
-                for &index in &maps.cold {
-                    let unused = std::mem::take(&mut *self.cold[index].args.lock());
-                    drop(unused);
+        let end = if last { self.by_strip.len() } else { i + 1 };
+        for j in i..end {
+            for maps in self.maps(j) {
+                if maps.left.fetch_sub(1, AcqRel) == 1 {
+                    self.tables.lock().bounds.retire(&maps.range);
                 }
             }
         }

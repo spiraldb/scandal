@@ -213,7 +213,7 @@ impl Price {
 
 struct Offer {
     k: usize,
-    map: Option<usize>,
+    map: Option<(usize, usize)>,
     args: Args,
     key: (ConditionId, usize, Kind),
     rate: (History, u64, bool),
@@ -341,11 +341,15 @@ impl File {
         advise(&mut steps, &mut order, &mut optional);
         let mut head = order[0];
         let mut offers = Vec::new();
+        let maps: SmallVec<[_; 1]> = self.maps(i).collect();
         let mut pages = SmallVec::<[(usize, usize, usize, Trip); 4]>::new();
         for (k, &work) in streams.iter().enumerate() {
             let id = state.1[k];
             let test = tests.get(id);
-            if fields.is_none() || test.can_fail() || (work.slots == 0 && self.cold.is_empty()) {
+            if fields.is_none()
+                || test.can_fail()
+                || (work.slots == 0 && maps.iter().all(|m| m.cold.is_empty()))
+            {
                 continue;
             }
             for &col in &test.input.columns {
@@ -363,13 +367,15 @@ impl File {
                 if page.slots > 0 && !pages.iter().any(|&(_, c, ..)| c == col) {
                     pages.push((k, col, j, page));
                 }
-                let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
+                let mut offer = |map: Option<(usize, usize)>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
                     let history =
                         d.program.rates[&ProofRate(key)].get(state.2[id.0 as usize].generation);
-                    let joined = map.is_some_and(|m| self.cold[m].buyer.lock().strong_count() != 0);
+                    let joined =
+                        map.is_some_and(|(j, k)| maps[j].cold[k].buyer.lock().strong_count() != 0);
                     let mut trip = price.inputs(args, now);
-                    trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
+                    trip.work +=
+                        map.map_or(0., |(j, k)| maps[j].cold[k].initial_cost(history)) / workers;
                     let cost = if joined {
                         (price.latency(trip) - steps[head].wait).max(0.)
                     } else {
@@ -398,18 +404,17 @@ impl File {
                         if shared { visits } else { 1. },
                     );
                 }
-                for maps in self.maps(i) {
-                    for &index in &maps.cold {
-                        let table = &self.cold[index];
+                for (j, maps) in maps.iter().enumerate() {
+                    for (k, table) in maps.cold.iter().enumerate() {
                         if table.col == col
                             && !table.installed.load(Acquire)
                             && table.applies(test)
-                            && state.0.overlaps_range(table.range.clone())
+                            && state.0.overlaps_range(maps.range.clone())
                         {
                             let count = maps.left.load(Relaxed).max(1);
                             let args = table.args.lock();
                             if !table.installed.load(Acquire) {
-                                offer(Some(index), table.kind, &args, visits.min(count as f64));
+                                offer(Some((j, k)), table.kind, &args, visits.min(count as f64));
                             }
                         }
                     }
@@ -425,7 +430,7 @@ impl File {
             let a = &offers[w];
             let reserve = || book[&ProofRate(a.key)].reserve(a.rate.0, a.key.0.0 as usize);
             let Some(m) = a.map else { return reserve() };
-            let mut owner = self.cold[m].buyer.lock();
+            let mut owner = maps[m.0].cold[m.1].buyer.lock();
             owner.upgrade().or_else(|| {
                 let bought = reserve()?;
                 *owner = Arc::downgrade(&bought);

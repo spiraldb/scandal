@@ -44,7 +44,7 @@ pub(crate) enum Goal {
     Field(usize),
     Open(usize),
     Entries,
-    Map(usize),
+    Map((usize, usize)),
 }
 
 struct VisitKey {
