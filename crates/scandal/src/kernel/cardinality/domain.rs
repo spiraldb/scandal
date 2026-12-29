@@ -51,7 +51,13 @@ impl ColumnFacts {
             .map(|(count, hint, pair)| {
                 let mut zone = Self::from_zones(dtype, None, [pair]).with_distinct(count);
                 if count.is_none() {
-                    zone.distinct = hint.filter(|&n| n > 0).map(Cardinality::Estimate);
+                    // Dictionaries can repeat entries across chunks. Even a
+                    // hinted population must fit in its own interval before
+                    // the overlap with another zone can be estimated.
+                    zone.distinct = hint.filter(|&n| n > 0).map(|n| {
+                        let capacity = zone.bounds.and_then(Self::span).unwrap_or(u64::MAX);
+                        Cardinality::Estimate(n.min(capacity))
+                    });
                 }
                 zone
             })
@@ -252,6 +258,20 @@ mod tests {
                     assert_eq!(union.rows(), actual);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn repeated_dictionary_entries_cannot_expand_the_key_interval() {
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let zone = |lo: i64| (None, Some(20), Some((lo.into(), (lo + 9).into())));
+        for start in 0_u32..=10 {
+            let facts =
+                ColumnFacts::from_counted_zones(&dtype, None, [zone(0), zone(i64::from(start))]);
+            assert_eq!(
+                facts.distinct(Exact(100)),
+                Some(Estimate(10 + u64::from(start)))
+            );
         }
     }
 
