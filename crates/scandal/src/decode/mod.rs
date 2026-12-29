@@ -828,7 +828,7 @@ pub(crate) fn page_inputs<W>(
     let own = |cell: Arc<dyn AnyCell>, spans: &mut Vec<Address>, cells: &mut Vec<_>| {
         needs(&[Need::Value(cell)], scope, spans, cells)
     };
-    Ok(match plan.shape() {
+    match plan.shape() {
         Shape::Concat { row_ends, .. } => {
             let mut parts = vec![];
             for (i, start) in selected_children(row_ends, 0, rows) {
@@ -841,37 +841,32 @@ pub(crate) fn page_inputs<W>(
                 let child = page_inputs(&plan.get(i)?, &local, scope, spans, shared, cells)?;
                 parts.push((i, child));
             }
-            Arc::new(ColumnPlan::lazy(
-                plan.dtype().clone(),
-                row_ends.clone(),
-                move |i| {
-                    let j = parts
-                        .binary_search_by_key(&i, |p| p.0)
-                        .expect("selection only shrinks");
-                    Ok(parts[j].1.clone())
-                },
-            )?)
+            return ColumnPlan::lazy(plan.dtype().clone(), row_ends.clone(), move |i| {
+                let j = parts
+                    .binary_search_by_key(&i, |p| p.0)
+                    .expect("selection only shrinks");
+                Ok(parts[j].1.clone())
+            })
+            .map(Arc::new);
         }
         Shape::Dict { codes, values } => {
-            let codes = page_inputs(codes, rows, scope, spans, shared, cells)?;
+            let selected = page_inputs(codes, rows, scope, spans, shared, cells)?;
             own(values.entries().erase(), shared, cells);
-            Arc::new(ColumnPlan::dict(codes, values.clone())?)
-        }
-        Shape::Validity { child, valid } => plan.with_validity(
-            page_inputs(child, rows, scope, spans, shared, cells)?,
-            page_inputs(valid, rows, scope, spans, shared, cells)?,
-        ),
-        Shape::Leaf(leaf) => {
-            match leaf.codec().array_cell() {
-                Some(cell) => own(cell.erase(), spans, cells),
-                None => needs(leaf.inputs(), scope, spans, cells),
+            if !Arc::ptr_eq(codes, &selected) {
+                return ColumnPlan::dict(selected, values.clone()).map(Arc::new);
             }
-            plan.clone()
         }
-        Shape::Packed(cell) | Shape::Unopened(cell) => {
-            own(cell.erase(), spans, cells);
-            plan.clone()
+        Shape::Validity { child, valid } => {
+            return Ok(plan.with_validity(
+                page_inputs(child, rows, scope, spans, shared, cells)?,
+                page_inputs(valid, rows, scope, spans, shared, cells)?,
+            ));
         }
+        Shape::Leaf(leaf) => match leaf.codec().array_cell() {
+            Some(cell) => own(cell.erase(), spans, cells),
+            None => needs(leaf.inputs(), scope, spans, cells),
+        },
+        Shape::Packed(cell) | Shape::Unopened(cell) => own(cell.erase(), spans, cells),
         // The elements are known when the offsets are here.
         Shape::List {
             offsets,
@@ -888,15 +883,12 @@ pub(crate) fn page_inputs<W>(
                 .as_ref()
                 .map(|s| page_inputs(s, rows, scope, spans, shared, cells))
                 .transpose()?;
-            Arc::new(ColumnPlan::list(
-                plan.dtype().clone(),
-                offsets,
-                elements.clone(),
-                sizes,
-            )?)
+            return ColumnPlan::list(plan.dtype().clone(), offsets, elements.clone(), sizes)
+                .map(Arc::new);
         }
         _ => vortex_bail!("unsupported scan input: {plan:?} in a page"),
-    })
+    }
+    Ok(plan.clone())
 }
 
 #[test]

@@ -18,7 +18,7 @@ use parquet::schema::types::ColumnDescPtr;
 use scandal::destination::{EncodedPage, Packed};
 use scandal::plan::RowSet;
 use scandal::plan::{
-    Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Span, Step,
+    Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Shape, Span, Step,
 };
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::builtins::ArrayBuiltins;
@@ -135,9 +135,9 @@ impl Chunk {
     }
 
     pub fn holding(&self, plan: Plan) -> VortexResult<Plan> {
-        match &self.dictionary {
-            Some(d) => plan.holding_column(&d.values),
-            None => Ok(plan),
+        match (plan.shape(), &self.dictionary) {
+            (Shape::Dict { .. }, _) | (_, None) => Ok(plan),
+            (_, Some(d)) => plan.holding_column(&d.values),
         }
     }
 
