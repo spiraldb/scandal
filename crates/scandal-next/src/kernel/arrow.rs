@@ -1,6 +1,7 @@
 //! Export a projected struct into the host's Arrow fields.
-use crate::destination::{Packed, PackedData};
+use crate::destination::{Destination, Packed, PackedData};
 use std::sync::Arc;
+use vortex_mask::Mask;
 
 use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
 use arrow_schema::{DataType, Field};
@@ -203,28 +204,18 @@ fn collect<T: Copy, U: Copy + 'static>(
     let mut out = alloc.with_capacity(array.len());
     for (entries, codes) in pages {
         let values = entries.as_slice();
-        if let Some(Indices::Packed(packed)) = codes {
-            if let Err(error) = packed.append(&mut out, |idx| {
-                values.get(idx as usize).copied().map(convert)
-            }) {
-                return Some(Err(error));
+        let lookup = |idx: u32| values.get(idx as usize).copied().map(convert);
+        let result = match codes {
+            Some(Indices::Packed(packed)) => packed.append(&mut out, lookup),
+            Some(Indices::Expanded(codes)) => {
+                Destination::new(&mut out, &Mask::AllTrue(codes.len()))
+                    .append(codes.as_slice(), lookup)
             }
-        } else if let Some(Indices::Expanded(codes)) = codes {
-            if out
-                .try_extend_trusted(
-                    codes
-                        .as_slice()
-                        .iter()
-                        .map(|&index| values.get(index as usize).copied().map(convert).ok_or(())),
-                )
-                .is_err()
-            {
-                return Some(Err(vortex_error::vortex_err!(
-                    "dictionary index out of bounds"
-                )));
-            }
-        } else {
-            out.extend_trusted(values.iter().copied().map(convert));
+            None => Destination::new(&mut out, &Mask::AllTrue(values.len()))
+                .append(values, |v| Some(convert(v))),
+        };
+        if let Err(error) = result {
+            return Some(Err(error));
         }
     }
     Some(Ok(out.freeze()))

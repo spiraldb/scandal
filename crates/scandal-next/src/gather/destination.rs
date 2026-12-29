@@ -43,64 +43,113 @@ pub struct EncodedPage {
     pub selection: Mask,
 }
 
-/// The unconsumed portion of the output is always after out.len().
-struct Destination<'a, T, F> {
+/// Append selected rows of a page at the current end of a typed column.
+/// The cursor counts source rows, independently of the output position.
+pub struct Destination<'a, T> {
     out: &'a mut BufferMut<T>,
-    lookup: F,
     selection: &'a Mask,
     row: usize,
 }
 
-impl<T: Copy + 'static, F: Fn(u32) -> Option<T>> IndexSink for Destination<'_, T, F> {
-    fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
+impl<'a, T: Copy + 'static> Destination<'a, T> {
+    pub fn new(out: &'a mut BufferMut<T>, selection: &'a Mask) -> Self {
+        out.reserve(selection.true_count());
+        Self {
+            out,
+            selection,
+            row: 0,
+        }
+    }
+
+    #[inline]
+    pub fn append<U: Copy>(
+        &mut self,
+        input: &[U],
+        convert: impl Fn(U) -> Option<T>,
+    ) -> VortexResult<()> {
         vortex_ensure!(
-            count <= self.selection.len() - self.row,
+            input.len() <= self.selection.len() - self.row,
+            "too many input rows"
+        );
+        let start = self.row;
+        self.row += input.len();
+        let out = &mut *self.out;
+        let len = out.len();
+        let error = || vortex_err!("invalid selected value or dictionary index");
+        let mut written = 0;
+        let slots = out.spare_capacity_mut();
+        if let Some(mask) = self.selection.values() {
+            let bits = mask.bit_buffer();
+            if bits.count_range(start, self.row) != input.len() {
+                bits.slice(start..self.row).try_for_each_set_index(|i| {
+                    slots[written].write(convert(input[i]).ok_or_else(error)?);
+                    written += 1;
+                    Ok::<_, vortex_error::VortexError>(())
+                })?;
+                // SAFETY: each selected index initialized exactly one consecutive slot.
+                unsafe {
+                    out.set_len(len + written);
+                }
+                return Ok(());
+            }
+        } else if !self.selection.all_true() {
+            return Ok(());
+        }
+        for (slot, &v) in slots[..input.len()].iter_mut().zip(input) {
+            slot.write(convert(v).ok_or_else(error)?);
+        }
+        // SAFETY: the loop filled exactly input.len() spare slots.
+        unsafe {
+            out.set_len(len + input.len());
+        }
+        Ok(())
+    }
+
+    pub fn indexed(
+        self,
+        lookup: impl Fn(u32) -> Option<T> + Copy,
+        write: impl FnOnce(&mut dyn IndexSink) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        let mut indexed = Indexed { dest: self, lookup };
+        write(&mut indexed)?;
+        vortex_ensure!(
+            indexed.dest.row == indexed.dest.selection.len(),
+            "wrong decoded page length"
+        );
+        Ok(())
+    }
+}
+
+struct Indexed<'a, T, F> {
+    dest: Destination<'a, T>,
+    lookup: F,
+}
+
+impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_, T, F> {
+    fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
+        let dest = &mut self.dest;
+        vortex_ensure!(
+            count <= dest.selection.len() - dest.row,
             "too many dictionary indices"
         );
-        let n = if self.selection.all_true() {
+        let n = if dest.selection.all_true() {
             count
         } else {
-            self.selection.values().map_or(0, |v| {
-                v.bit_buffer().count_range(self.row, self.row + count)
+            dest.selection.values().map_or(0, |v| {
+                v.bit_buffer().count_range(dest.row, dest.row + count)
             })
         };
-        self.row += count;
+        dest.row += count;
         if n > 0 {
             let value = (self.lookup)(index)
                 .ok_or_else(|| vortex_err!("dictionary index {index} out of bounds"))?;
-            self.out.push_n(value, n);
+            dest.out.push_n(value, n);
         }
         Ok(())
     }
 
     fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
-        vortex_ensure!(
-            indices.len() <= self.selection.len() - self.row,
-            "too many dictionary indices"
-        );
-        let start = self.row;
-        self.row += indices.len();
-        let value = |index| {
-            (self.lookup)(index)
-                .ok_or_else(|| vortex_err!("dictionary index {index} out of bounds"))
-        };
-        if self.selection.all_true() {
-            self.out
-                .try_extend_trusted(indices.iter().copied().map(value))?;
-        } else if let Some(mask) = self.selection.values() {
-            let bits = mask.bit_buffer();
-            let selected = bits.count_range(start, self.row);
-            if selected == indices.len() {
-                self.out
-                    .try_extend_trusted(indices.iter().copied().map(value))?;
-            } else if selected != 0 {
-                bits.slice(start..self.row).try_for_each_set_index(|i| {
-                    self.out.push(value(indices[i])?);
-                    Ok::<_, vortex_error::VortexError>(())
-                })?;
-            }
-        }
-        Ok(())
+        self.dest.append(indices, self.lookup)
     }
 }
 
@@ -147,11 +196,17 @@ impl PackedData {
             });
         }
         if let Some(decimal) = values.as_opt::<Decimal>() {
+            vortex_ensure!(
+                decimal.values_type() == DecimalType::I64,
+                "invalid decimal dictionary"
+            );
             let ty = decimal.decimal_dtype();
             let buffer = self.gather(decimal.buffer::<i64>().as_slice(), len, ctx)?;
             return Ok(DecimalArray::try_new(buffer, ty, validity, ctx)?.into_array());
         }
-        let views = values.as_::<VarBinView>();
+        let views = values
+            .as_opt::<VarBinView>()
+            .ok_or_else(|| vortex_err!("unsupported dictionary entries"))?;
         let out = self.gather(views.views(), len, ctx)?;
         // SAFETY: every view is copied from a valid entry, with the same backing buffers.
         Ok(unsafe {
@@ -168,23 +223,13 @@ impl PackedData {
     pub fn append<T: Copy + 'static>(
         &self,
         out: &mut BufferMut<T>,
-        lookup: impl Fn(u32) -> Option<T>,
+        lookup: impl Fn(u32) -> Option<T> + Copy,
     ) -> VortexResult<()> {
         for page in self.pages.iter() {
-            let before = out.len();
-            let selection = &page.selection;
-            let mut dest = Destination {
-                out,
-                lookup: &lookup,
-                selection,
-                row: 0,
-            };
-            self.decoder
-                .write(page.bytes.as_slice(), selection.len(), &mut dest)?;
-            vortex_ensure!(
-                dest.row == selection.len() && out.len() - before == selection.true_count(),
-                "wrong decoded page length"
-            );
+            Destination::new(out, &page.selection).indexed(lookup, |sink| {
+                self.decoder
+                    .write(page.bytes.as_slice(), page.selection.len(), sink)
+            })?;
         }
         Ok(())
     }
@@ -215,29 +260,7 @@ impl Packed {
         let Some(indices) = codes.as_opt::<Self>() else {
             return Ok(None);
         };
-        if !codes.slots().is_empty()
-            || values.is_empty()
-            || !matches!(
-                values.validity()?,
-                Validity::NonNullable | Validity::AllValid
-            )
-        {
-            return Ok(None);
-        }
-        let ext = values.as_opt::<Extension>();
-        let storage = ext.as_ref().map_or(values, |ext| ext.storage_array());
-        if !(storage
-            .as_opt::<Primitive>()
-            .is_some_and(|p| p.buffer_handle().is_on_host())
-            || storage.as_opt::<Decimal>().is_some_and(|d| {
-                d.values_type() == DecimalType::I64
-                    && d.buffer_handle().is_on_host()
-                    && !values.is::<Extension>()
-            })
-            || values
-                .as_opt::<VarBinView>()
-                .is_some_and(|v| v.views_handle().is_on_host()))
-        {
+        if !codes.slots().is_empty() || !Self::supports(values)? {
             return Ok(None);
         }
         let dtype = values
@@ -253,6 +276,29 @@ impl Packed {
             ))?
             .into_array(),
         ))
+    }
+    fn supports(values: &ArrayRef) -> VortexResult<bool> {
+        if values.is_empty()
+            || !matches!(
+                values.validity()?,
+                Validity::NonNullable | Validity::AllValid
+            )
+        {
+            return Ok(false);
+        }
+        let ext = values.as_opt::<Extension>();
+        let storage = ext.as_ref().map_or(values, |ext| ext.storage_array());
+        Ok(storage
+            .as_opt::<Primitive>()
+            .is_some_and(|p| p.buffer_handle().is_on_host())
+            || storage.as_opt::<Decimal>().is_some_and(|d| {
+                d.values_type() == DecimalType::I64
+                    && d.buffer_handle().is_on_host()
+                    && !values.is::<Extension>()
+            })
+            || values
+                .as_opt::<VarBinView>()
+                .is_some_and(|v| v.views_handle().is_on_host()))
     }
     pub fn encode(
         decoder: impl IndexStream,
@@ -286,7 +332,7 @@ impl ArrayVTable for Packed {
     ) -> VortexResult<()> {
         vortex_ensure!(
             ((slots.is_empty() && matches!(dtype, DType::Primitive(PType::U32, _)))
-                || matches!(slots,[Some(values)] if values.dtype().eq_ignore_nullability(dtype)))
+                || matches!(slots,[Some(values)] if values.dtype().eq_ignore_nullability(dtype) && Self::supports(values)?))
                 && len
                     == data
                         .pages
