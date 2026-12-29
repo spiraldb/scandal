@@ -69,7 +69,7 @@ def _batches(plan):
         for batch in plan.start():
             df = pl.DataFrame(batch)
             if columns is not None:
-                df = df.select(columns)
+                df = df.select(pl.selectors.by_name(columns))
             if n_rows is not None:
                 df = df.head(n_rows)
                 n_rows -= df.height
@@ -82,30 +82,96 @@ def _batches(plan):
     return register_io_source(source, schema=pl.Schema(plan), validate_schema=True)
 
 
+def _scan(v, index, operation):
+    table, predicate = _input(v, index)
+    plan = table.prepare(json.dumps(dict(filter=predicate, operation=operation)))
+    if plan is None:
+        raise Unsupported
+    return _batches(plan)
+
+
+def _aggregate(v, node, schema):
+    keys = []
+    if isinstance(node, ir.GroupBy):
+        opts = node.options
+        if (node.apply or node.maintain_order or opts.dynamic is not None
+                or opts.rolling is not None or opts.slice is not None):
+            raise Unsupported
+        keys = [_column(v, key.node) for key in node.keys]
+        if any(schema[key.output_name].is_nested() for key in node.keys):
+            raise Unsupported
+        aggs = node.aggs
+    else:
+        aggs = node.expr
+
+    measures = []
+    finish = []
+
+    def partial(kind, name):
+        expr = pl.col(f"a{len(measures)}")
+        measures.append((kind, name))
+        return expr
+
+    for agg in aggs:
+        e = v.view_expression(agg.node)
+        dtype = schema[agg.output_name]
+        if isinstance(e, ex.Len):
+            value = partial("len", None).sum().cast(dtype)
+        elif isinstance(e, ex.Agg) and len(e.arguments) == 1 and e.options is False:
+            name = _column(v, e.arguments[0])
+            part = partial(e.name, name)
+            if e.name == "count":
+                value = part.sum().cast(dtype)
+            elif e.name == "sum" and dtype.is_integer():
+                value = part.sum().cast(dtype, wrap_numerical=True)
+            elif e.name in ("min", "max") and not dtype.is_nested():
+                value = part.min() if e.name == "min" else part.max()
+                if dtype.is_float():
+                    # A group with only NaNs and nulls has no numeric extremum.
+                    present = partial("count", name).sum() > 0
+                    value = value.fill_null(pl.when(present).then(pl.lit(float("nan"), dtype)))
+            else:
+                raise Unsupported
+        else:
+            raise Unsupported
+        finish.append(value.alias(agg.output_name))
+    if not keys and not finish:
+        raise Unsupported
+    frame = _scan(v, node.input, {"Aggregate": dict(keys=keys, measures=measures)})
+    if not keys:
+        return frame.select(finish)
+    groups = [pl.col(f"k{i}").alias(key.output_name) for i, key in enumerate(node.keys)]
+    return frame.group_by(groups).agg(finish)
+
+
 def _rewrite(v):
     node = v.view_current_node()
     schema = v.get_schema()
     if isinstance(node, ir.SimpleProjection):
         v.set_node(node.input)
-        return _rewrite(v).select(list(schema))
-    if not isinstance(node, ir.Sort) or node.slice is None:
-        raise Unsupported
-    offset, limit, _ = node.slice
-    if offset < 0:
+        return _rewrite(v).select(pl.selectors.by_name(list(schema)))
+    if isinstance(node, (ir.Select, ir.GroupBy)):
+        return _aggregate(v, node, schema)
+    if not isinstance(node, ir.Sort):
         raise Unsupported
     stable, last, descending = node.sort_options
     names = [_column(v, e.node) for e in node.by_column]
-    keys = list(zip(names, descending, last, strict=True))
-    table, predicate = _input(v, node.input)
-    top = dict(keys=keys, limit=limit, offset=offset, stable=stable)
-    plan = table.prepare(json.dumps(dict(
-        columns=list(schema), filter=predicate, operation={"Top": top}
-    )))
-    if plan is None:
-        raise Unsupported
-    return _batches(plan).sort(
-        names, descending=descending, nulls_last=last, maintain_order=stable
-    ).slice(offset, limit)
+    if node.slice is None:
+        v.set_node(node.input)
+        frame = _rewrite(v)
+    else:
+        offset, limit, _ = node.slice
+        if offset < 0:
+            raise Unsupported
+        keys = list(zip(names, descending, last, strict=True))
+        top = dict(columns=list(schema), keys=keys, limit=limit, offset=offset, stable=stable)
+        try:
+            frame = _scan(v, node.input, {"Top": top})
+        except Unsupported:
+            v.set_node(node.input)
+            frame = _rewrite(v)
+    frame = frame.sort(names, descending=descending, nulls_last=last, maintain_order=stable)
+    return frame if node.slice is None else frame.slice(offset, limit)
 
 
 def collect(lf: pl.LazyFrame, *, engine="auto") -> pl.DataFrame:

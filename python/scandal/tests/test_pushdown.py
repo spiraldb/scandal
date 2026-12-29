@@ -28,6 +28,9 @@ class Pushdown(unittest.TestCase):
             "k": sample(None, 0, 1, 2, 2, 3),
             "f": sample(None, -0.0, 0.0, float("nan"), -float("nan"), -1.2, float("inf")),
             "s": sample("", None, "red", "blue"),
+            "i": pl.Series(sample(2**31 - 1, 99, None), dtype=pl.Int32),
+            "u": pl.Series(sample(2**64 - 1, 1, None), dtype=pl.UInt64),
+            "t": pl.Series(sample(255, 1, None), dtype=pl.UInt8),
         })
         frame.write_parquet(path, row_group_size=23)
         cls.native = pl.scan_parquet(path)
@@ -64,3 +67,19 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.sort(col("id") % 17, "id").head(9), pushed=False)
         self.compare(lambda q: q.filter(col("s").str.contains("d$")).sort("id").head(8),
                      pushed=False)
+
+    def test_partial_aggregates(self):
+        aggs = [
+            pl.len().alias("rows"),
+            col("f").count().alias("valid"),
+            col("i").sum(), col("u").sum(), col("t").sum(),
+            col("f").min().alias("lo"), col("f").max().alias("hi"),
+            col("s").min(), col("id").max(),
+        ]
+        self.compare(lambda q: q.select(pl.len()))
+        for pred in (col("id") > 0, col("id") < 0, col("f").is_nan(), col("f").is_null()):
+            self.compare(lambda q: q.filter(pred).select(aggs))
+            self.compare(lambda q: q.filter(pred).group_by("k").agg(aggs).sort("k"))
+        self.compare(lambda q: q.group_by("s", "f").agg(col("i").sum()), ordered=False)
+        self.compare(lambda q: q.group_by("s", maintain_order=True).len(), pushed=False)
+        self.compare(lambda q: q.select(col("f").sum()), pushed=False)
