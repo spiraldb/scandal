@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::pages::HybridRleDecoder;
 use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
-use crate::pages::decompress::FastPageDecompressor;
+use crate::pages::decompress::{FastPageDecompressor, PageHead};
 use crate::pages::vortex_page::decode::{
     PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
 };
@@ -50,18 +50,23 @@ pub(crate) struct Chunk {
     pub(crate) all_dictionary: bool,
 }
 
-pub(crate) struct Page {
-    encoding: Encoding,
-    values: Bytes,
-    validity: PageValidity,
-    pub(crate) weight: usize,
+/// One directory per dependency. A separately read page has the same
+/// representation once its header has arrived.
+pub(crate) struct Data {
+    raw: Bytes,
+    head: PageHead,
 }
 
-/// One decoder per physical type, shared by all its pages.
+pub(crate) enum Input {
+    Resident(usize),
+    Indexed(Arc<Data>),
+}
+
 pub(crate) struct Pages {
     chunk: Arc<Chunk>,
     dtype: DType,
     codes: bool,
+    pages: Vec<Data>,
 }
 
 impl Chunk {
@@ -184,7 +189,7 @@ impl Chunk {
             let plan = owner.split(raw, bytes.offset, coded)?;
             Ok(Step::Ready(Arc::new(plan), raw.len()))
         });
-        let plan = Plan::packed(self.rows, self.decoder(coded).dtype(), contents);
+        let plan = Plan::packed(self.rows, self.page_type(coded), contents);
         if coded {
             Plan::dict(
                 Arc::new(plan),
@@ -201,37 +206,43 @@ impl Chunk {
         }
     }
 
-    pub fn decoder(self: &Arc<Self>, codes: bool) -> Arc<Pages> {
-        let dtype = if codes {
+    fn page_type(&self, codes: bool) -> DType {
+        if codes {
             DType::Primitive(PType::U32, self.output.nullability())
         } else {
             self.output.clone()
-        };
+        }
+    }
+
+    pub fn decoder(self: &Arc<Self>, codes: bool) -> Arc<Pages> {
         Arc::new(Pages {
             chunk: Arc::clone(self),
-            dtype,
+            dtype: self.page_type(codes),
             codes,
+            pages: Vec::new(),
         })
     }
 
-    /// Coarse reads reveal page boundaries before any decompression.
+    /// A switch between indices and values changes the dependencies.
+    /// Preserve the page boundaries within each such extent.
     fn split(self: &Arc<Self>, raw: &ByteBuffer, offset: u64, coded: bool) -> VortexResult<Plan> {
-        let (plain, keys) = (self.decoder(false), self.decoder(true));
+        let bytes = raw.clone().into_bytes();
         let mut dict = None;
-        let (mut at, mut rows, mut pages) = (0, 0, vec![]);
+        let mut pages: Vec<Data> = vec![];
+        let mut parts = vec![];
+        let (mut at, mut rows) = (0, 0);
         while rows < self.rows {
             let head = FastPageDecompressor::page_head(&raw[at..])
                 .filter(|h| h.len <= raw.len() - at && h.len > 0)
                 .ok_or_else(|| vortex_err!("malformed Parquet page at {}", offset + at as u64))?;
             let start = at;
             at += head.len;
-            let page = Cell::ready(raw.slice(start..at));
             let Some(count) = head.values else {
                 vortex_ensure!(dict.is_none() && rows == 0, "unexpected dictionary page");
                 dict = Some(Dictionary::new(
                     self.footer
                         .need(&(offset + start as u64..offset + at as u64))?,
-                    Some(page),
+                    Some(Cell::ready(raw.slice(start..at))),
                     self.ordinal(),
                     self.meta(),
                     &self.dtype,
@@ -244,37 +255,69 @@ impl Chunk {
             }
             let encoded = uses_dictionary(head.encoding);
             vortex_ensure!(!coded || encoded, "expected dictionary codes");
-            let codec = if encoded { &keys } else { &plain };
-            let leaf = Plan::leaf(count.into(), codec.leaf(count, Buffer::Shared(page)));
-            let plan = if encoded && !coded {
-                let dict = dict
-                    .as_ref()
-                    .ok_or_else(|| vortex_err!("missing Parquet dictionary"))?;
-                Plan::dict(Arc::new(leaf), Arc::clone(&dict.values))?
-            } else {
-                leaf
-            };
-            rows += u64::from(count);
-            if pages.is_empty() && rows == self.rows {
-                // The header established the whole extent. A single page
-                // already names the only legal run and its decoder.
-                let dtype = if coded { &keys.dtype } else { &self.output };
-                vortex_ensure!(plan.dtype() == dtype, "wrong Parquet page type");
-                return Ok(plan);
+            if pages
+                .last()
+                .is_some_and(|p| uses_dictionary(p.head.encoding) != encoded)
+            {
+                parts.push(Arc::new(self.extent(
+                    std::mem::take(&mut pages),
+                    dict.as_ref(),
+                    coded,
+                )?));
             }
-            pages.push(Arc::new(plan));
+            pages.push(Data {
+                raw: bytes.slice(start..at),
+                head,
+            });
+            rows += u64::from(count);
         }
         vortex_ensure!(rows == self.rows, "wrong Parquet chunk length");
-        let dtype = if coded {
-            keys.dtype()
-        } else {
-            self.output.clone()
-        };
-        let plan = Plan::concat(dtype, pages)?;
+        if !pages.is_empty() {
+            let last = self.extent(pages, dict.as_ref(), coded)?;
+            if parts.is_empty() {
+                return Ok(last);
+            }
+            parts.push(Arc::new(last));
+        }
+        let plan = Plan::concat(self.page_type(coded), parts)?;
         match dict {
             Some(d) => plan.holding_column(&d.values),
             None => Ok(plan),
         }
+    }
+
+    fn extent(
+        self: &Arc<Self>,
+        pages: Vec<Data>,
+        dict: Option<&Dictionary>,
+        coded: bool,
+    ) -> VortexResult<Plan> {
+        let codes = uses_dictionary(pages[0].head.encoding);
+        let entries = if codes && !coded {
+            Some(Arc::clone(
+                &dict
+                    .ok_or_else(|| vortex_err!("missing Parquet dictionary"))?
+                    .values,
+            ))
+        } else {
+            None
+        };
+        let codec = Arc::new(Pages {
+            chunk: Arc::clone(self),
+            dtype: self.page_type(codes),
+            codes,
+            pages,
+        });
+        let lengths = codec.pages.iter().map(Data::rows);
+        let owner = Arc::clone(&codec);
+        let leaf = move |first: usize, rows| {
+            let plan = Plan::leaf(rows, owner.leaf(u32::try_from(first)?, None));
+            match &entries {
+                Some(values) => Plan::dict(Arc::new(plan), Arc::clone(values)),
+                None => Ok(plan),
+            }
+        };
+        Plan::blocks(lengths, leaf)
     }
 
     pub fn page(
@@ -286,21 +329,21 @@ impl Chunk {
     ) -> VortexResult<Plan> {
         let n = u32::try_from(rows)?;
         let Some(dict) = &self.dictionary else {
-            return Ok(Plan::leaf(rows, plain.leaf(n, Buffer::Read(bytes))));
+            return Ok(Plan::leaf(rows, plain.leaf(n, Some(Buffer::Read(bytes)))));
         };
-        let values = Arc::clone(&dict.values);
         if self.all_dictionary {
             return Plan::dict(
-                Arc::new(Plan::leaf(rows, keys.leaf(n, Buffer::Read(bytes)))),
-                values,
+                Arc::new(Plan::leaf(rows, keys.leaf(n, Some(Buffer::Read(bytes))))),
+                Arc::clone(&dict.values),
             );
         }
+        let values = Arc::clone(&dict.values);
         let (plain, keys) = (Arc::clone(plain), Arc::clone(keys));
         let contents = Cell::read(bytes, move |raw| {
-            let head = FastPageDecompressor::page_head(raw)
-                .ok_or_else(|| vortex_err!("malformed Parquet page"))?;
-            let input = Buffer::Shared(Cell::ready(raw.clone()));
-            let plan = if uses_dictionary(head.encoding) {
+            let data = Data::indexed(raw, n)?;
+            let codes = uses_dictionary(data.head.encoding);
+            let input = Some(Buffer::Shared(Cell::ready(data)));
+            let plan = if codes {
                 Plan::dict(
                     Arc::new(Plan::leaf(rows, keys.leaf(n, input))),
                     Arc::clone(&values),
@@ -365,177 +408,169 @@ fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
             .all(|encoding| known(encoding) || levels(encoding))
 }
 
+impl Data {
+    fn indexed(raw: &ByteBuffer, rows: u32) -> VortexResult<Self> {
+        let head = FastPageDecompressor::page_head(raw)
+            .ok_or_else(|| vortex_err!("malformed Parquet page"))?;
+        vortex_ensure!(
+            head.values == Some(rows) && head.len == raw.len(),
+            "Parquet page does not match offset index"
+        );
+        Ok(Self {
+            raw: raw.clone().into_bytes(),
+            head,
+        })
+    }
+
+    fn rows(&self) -> u64 {
+        self.head.values.vortex_expect("data page").into()
+    }
+}
+
 impl Codec for Pages {
-    type Inputs = Buffer<Cell<ByteBuffer>>;
-    type Opened = Page;
+    type Inputs = Option<Buffer<Cell<Data>>>;
+    type Opened = Input;
     fn dtype(&self) -> DType {
         self.dtype.clone()
     }
 
-    fn open(&self, rows: u32, raw: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
-        let raw = match raw {
-            Buffer::Read(b) => b.clone(),
-            Buffer::Shared(b) => b.as_ref().clone(),
+    fn open(&self, part: u32, raw: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+        let input = match raw {
+            Some(Buffer::Read(bytes)) => Input::Indexed(Arc::new(Data::indexed(bytes, part)?)),
+            Some(Buffer::Shared(data)) => Input::Indexed(data),
+            None => Input::Resident(part as usize),
         };
-        let page = self.decompress(raw)?;
-        let validity = &page.validity;
-        vortex_ensure!(
-            validity.logical_len() == rows as usize,
-            "Parquet page has {} rows, offset index says {rows}",
-            validity.logical_len()
-        );
-        let weight = page.weight;
-        Ok(Step::Ready(page, weight))
+        Ok(Step::Ready(input, 0))
     }
 
-    fn decode(&self, run: Run<'_, Page>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        if self.codes
-            && run.projected()
-            && run
-                .iter()
-                .all(|p| p.opened.validity.is_all_present() && p.rows.start == 0)
-        {
-            let pages = run
-                .iter()
-                .map(|p| EncodedPage {
-                    bytes: ByteBuffer::from(p.opened.values.clone()),
-                    selection: p.mask,
-                })
-                .collect();
-            return Packed::encode(HybridRleDecoder, pages, self.dtype.clone());
-        }
-        // Keep the physical page boundaries for byte kernels. A
-        // promoted column still needs the ordinary conversion below.
-        if run.reads_page_bytes()
+    fn decode(&self, run: Run<'_, Input>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let selected = run.selected();
+        let pages = run.blocks(|input| {
+            let pages = match input {
+                Input::Indexed(data) => std::slice::from_ref(data.as_ref()),
+                Input::Resident(first) => &self.pages[*first..],
+            };
+            pages.iter().map(|p| (p.rows(), p))
+        });
+        let chunk = &self.chunk;
+        let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
+        let mut packed = Vec::<EncodedPage>::new();
+        let mut codes = None;
+        let mut acc = None;
+        let mut chunks = vec![];
+        let byte_kernel = run.reads_page_bytes()
             && !self.codes
-            && self.dtype == self.chunk.dtype
-            && matches!(self.chunk.layout, Some(PageLayout::ByteArray { .. }))
-            && run.iter().all(|p| {
-                p.opened.encoding == Encoding::PLAIN
-                    && p.opened.validity.is_all_present()
-                    && p.mask.all_true()
-                    && p.rows == (0..p.opened.validity.logical_len() as u64)
-            })
-        {
-            let chunks = run
-                .iter()
-                .map(|p| {
-                    let data = ParquetPageData::new(
-                        p.opened.values.clone(),
-                        Encoding::PLAIN,
-                        PhysicalType::BYTE_ARRAY,
+            && self.dtype == chunk.dtype
+            && matches!(layout, PageLayout::ByteArray { .. });
+        for Piece { opened, rows, mask } in pages {
+            let encoding = opened.head.encoding;
+            vortex_ensure!(
+                self.codes == uses_dictionary(encoding) && is_known_encoding(layout, encoding),
+                "Parquet column {} has unlisted encoding {}",
+                chunk.column.path(),
+                encoding
+            );
+            let decoded =
+                opened
+                    .head
+                    .decode(&opened.raw, chunk.data_start, chunk.meta().compression())?;
+            let (values, validity) =
+                DefLevelSplitter::split_flat_page(&decoded, chunk.column.max_def_level())?;
+            let n = validity.logical_len();
+            vortex_ensure!(n as u64 == opened.rows(), "wrong Parquet page length");
+            let from = usize::try_from(rows.start)?;
+            let filter = (!mask.all_true()).then_some(&mask);
+            if self.codes {
+                if run.projected() && codes.is_none() && validity.is_all_present() && from == 0 {
+                    packed.push(EncodedPage {
+                        bytes: ByteBuffer::from(values),
+                        selection: mask,
+                    });
+                    continue;
+                }
+                let out = codes.get_or_insert_with(|| Codes::new(selected, ctx.allocator()));
+                // A null or a slice needs addressable codes for the entire run.
+                for p in packed.drain(..) {
+                    let m = &p.selection;
+                    out.append(
+                        &p.bytes,
+                        &PageValidity::AllValid(m.len()),
                         0,
-                        p.mask.len(),
-                        None,
-                    );
-                    ParquetPage::try_new(data, self.dtype.clone(), p.mask.len())
-                })
-                .collect::<VortexResult<Vec<_>>>()?;
-            if let [only] = chunks.as_slice() {
-                return Ok(only.clone());
+                        m.len(),
+                        (!m.all_true()).then_some(m),
+                    )?;
+                }
+                out.append(&values, &validity, from, mask.len(), filter)?;
+                continue;
+            }
+            if byte_kernel
+                && encoding == Encoding::PLAIN
+                && validity.is_all_present()
+                && mask.true_count() == n
+            {
+                let data =
+                    ParquetPageData::new(values, encoding, PhysicalType::BYTE_ARRAY, 0, n, None);
+                chunks.push(ParquetPage::try_new(data, self.dtype.clone(), n)?);
+                continue;
+            }
+            if selected == mask.true_count()
+                && encoding == Encoding::PLAIN
+                && let Some(a) = try_decode_single_plain_zero_copy(
+                    layout,
+                    &values,
+                    n,
+                    &validity,
+                    &chunk.dtype,
+                    from,
+                    mask.len(),
+                    filter,
+                )?
+            {
+                return chunk.promote(a);
+            }
+            let out = acc.get_or_insert_with(|| {
+                PageAccumulator::new(
+                    layout,
+                    if byte_kernel {
+                        mask.true_count()
+                    } else {
+                        selected
+                    },
+                    ctx.allocator(),
+                )
+            });
+            out.append_page(
+                &values,
+                encoding,
+                n,
+                &validity,
+                None,
+                from,
+                mask.len(),
+                filter,
+            )?;
+            if byte_kernel {
+                chunks.push(
+                    acc.take()
+                        .vortex_expect("initialized accumulator")
+                        .finish(&chunk.dtype, None)?,
+                );
+            }
+        }
+        if self.codes {
+            return match codes {
+                Some(out) => out.finish(&self.dtype),
+                None => Packed::encode(HybridRleDecoder, packed, self.dtype.clone()),
+            };
+        }
+        if byte_kernel {
+            if chunks.len() == 1 {
+                return Ok(chunks.pop().vortex_expect("one chunk"));
             }
             return Ok(ChunkedArray::try_new(chunks, self.dtype.clone())?.into_array());
         }
-        let selected = run.iter().map(|p| p.mask.true_count()).sum();
-        self.decode_run(selected, run.iter(), ctx)
-    }
-}
-
-impl Pages {
-    pub(crate) fn decompress(&self, raw: ByteBuffer) -> VortexResult<Page> {
-        let chunk = &self.chunk;
-        let decoded = FastPageDecompressor::try_decode_page(
-            &raw.into_bytes(),
-            chunk.data_start,
-            chunk.meta(),
-        )?
-        .ok_or_else(|| vortex_err!("malformed Parquet page in column {}", chunk.column.path()))?;
-        let encoding = decoded.encoding();
-        vortex_ensure!(
-            self.codes == uses_dictionary(encoding)
-                && is_known_encoding(
-                    chunk.layout.vortex_expect("parsed chunk has a page layout"),
-                    encoding
-                ),
-            "Parquet column {} has unlisted encoding {}",
-            chunk.column.path(),
-            encoding
-        );
-        let (values, validity) =
-            DefLevelSplitter::split_flat_page(&decoded, chunk.column.max_def_level())?;
-        let mut weight = decoded.buffer().len();
-        if let PageValidity::Nullable { valid, .. } = &validity {
-            weight += valid.len().div_ceil(8)
-        }
-        Ok(Page {
-            encoding,
-            values,
-            validity,
-            weight,
-        })
-    }
-
-    pub(crate) fn decode_run<'a>(
-        &self,
-        selected: usize,
-        run: impl ExactSizeIterator<Item = Piece<&'a Page>>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let single = run.len() == 1;
-        let layout = self.chunk.layout.vortex_expect("pages have a layout");
-        if self.codes {
-            let mut codes = Codes::new(selected, ctx.allocator());
-            for p in run {
-                codes.append(
-                    &p.opened.values,
-                    &p.opened.validity,
-                    usize::try_from(p.rows.start)?,
-                    p.mask.len(),
-                    (!p.mask.all_true()).then_some(&p.mask),
-                )?;
-            }
-            return codes.finish(&self.dtype);
-        }
-        let mut acc = None;
-        for p in run {
-            let Page {
-                encoding,
-                values,
-                validity,
-                ..
-            } = p.opened;
-            let from = usize::try_from(p.rows.start)?;
-            let mask = (!p.mask.all_true()).then_some(&p.mask);
-            if single
-                && *encoding == Encoding::PLAIN
-                && let Some(a) = try_decode_single_plain_zero_copy(
-                    layout,
-                    values,
-                    validity.logical_len(),
-                    validity,
-                    &self.chunk.dtype,
-                    from,
-                    p.mask.len(),
-                    mask,
-                )?
-            {
-                return self.chunk.promote(a);
-            }
-            let out =
-                acc.get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()));
-            out.append_page(
-                values,
-                *encoding,
-                validity.logical_len(),
-                validity,
-                None,
-                from,
-                p.mask.len(),
-                mask,
-            )?;
-        }
         let out = acc.unwrap_or_else(|| PageAccumulator::new(layout, selected, ctx.allocator()));
-        self.chunk.promote(out.finish(&self.chunk.dtype, None)?)
+        chunk.promote(out.finish(&chunk.dtype, None)?)
     }
 }
 

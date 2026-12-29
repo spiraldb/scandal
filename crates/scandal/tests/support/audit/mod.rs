@@ -281,7 +281,7 @@ impl<'a> Audit<'a> {
                 let piece = Piece {
                     opened,
                     rows: 0..plan.rows(),
-                    mask: Mask::new_true(plan.rows().try_into()?),
+                    mask: RowSet::from_range(0..plan.rows()),
                 };
                 let array = leaf.codec().decode_erased(&[piece], &mut self.ctx)?;
                 vortex_ensure!(

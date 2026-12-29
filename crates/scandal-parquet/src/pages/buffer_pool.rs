@@ -45,65 +45,56 @@ impl PageBufferPool {
     /// then the non-blocking global `RELEASED_BUFFERS` overflow pool, before allocating.
     #[must_use]
     pub fn acquire(capacity: usize) -> PageBuffer {
-        if (MIN_POOLED_BYTES..=MAX_POOLED_BUF_CAP).contains(&capacity) {
-            let take_local = || {
-                LOCAL_BUFFERS
-                    .try_with(|cell| {
-                        let Ok(mut local) = cell.try_borrow_mut() else {
-                            return None;
-                        };
-                        Self::take_best_fit(&mut local, capacity)
-                    })
-                    .ok()
-                    .flatten()
-            };
-            let take_global = || {
-                RELEASED_BUFFERS
-                    .try_lock()
-                    .and_then(|mut pool| Self::take_best_fit(&mut pool, capacity))
-            };
-            if capacity > MAX_LOCAL_BUF_CAP {
-                if let Some(buf) = take_global().or_else(take_local) {
-                    return PageBuffer { buf };
-                }
-            } else if let Some(buf) = take_local().or_else(take_global) {
-                return PageBuffer { buf };
-            }
+        if (MIN_POOLED_BYTES..=MAX_POOLED_BUF_CAP).contains(&capacity)
+            && let Some(mut buf) = Self::take(capacity)
+        {
+            // Growth happens after releasing the pool.
+            buf.reserve(capacity);
+            return PageBuffer { buf };
         }
         PageBuffer {
             buf: Vec::with_capacity(capacity),
         }
     }
 
-    #[inline]
-    fn take_best_fit(pool: &mut Vec<Vec<u8>>, capacity: usize) -> Option<Vec<u8>> {
-        let max_reusable_cap = capacity.saturating_mul(4).max(256 * 1024);
-        if let Some(best_idx) = pool
+    // Use a fitting buffer from either pool before growing one.
+    fn take(capacity: usize) -> Option<Vec<u8>> {
+        let shared = || {
+            let mut pool = RELEASED_BUFFERS.try_lock()?;
+            Self::fitting(&mut pool, capacity).or_else(|| Self::smaller(&mut pool, capacity))
+        };
+        LOCAL_BUFFERS
+            .try_with(|cell| {
+                let Ok(mut local) = cell.try_borrow_mut() else {
+                    return shared();
+                };
+                if capacity <= MAX_LOCAL_BUF_CAP
+                    && let Some(buf) = Self::fitting(&mut local, capacity)
+                {
+                    return Some(buf);
+                }
+                shared().or_else(|| Self::smaller(&mut local, capacity))
+            })
+            .unwrap_or_else(|_| shared())
+    }
+
+    fn fitting(pool: &mut Vec<Vec<u8>>, capacity: usize) -> Option<Vec<u8>> {
+        let max = capacity.saturating_mul(4).max(MAX_LOCAL_BUF_CAP);
+        let (i, _) = pool
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.capacity() >= capacity && b.capacity() <= max_reusable_cap)
-            .min_by_key(|(_, b)| b.capacity())
-            .map(|(idx, _)| idx)
-        {
-            let mut buf = pool.swap_remove(best_idx);
-            buf.clear();
-            return Some(buf);
-        }
-        // Reuse the largest pre-faulted buffer smaller than `capacity` and grow it in-place rather
-        // than leaving smaller buffers stranded when page sizes drift upward.
-        if let Some(largest_idx) = pool
+            .filter(|(_, b)| (capacity..=max).contains(&b.capacity()))
+            .min_by_key(|(_, b)| b.capacity())?;
+        Some(pool.swap_remove(i))
+    }
+
+    fn smaller(pool: &mut Vec<Vec<u8>>, capacity: usize) -> Option<Vec<u8>> {
+        let (i, _) = pool
             .iter()
             .enumerate()
             .filter(|(_, b)| b.capacity() < capacity)
-            .max_by_key(|(_, b)| b.capacity())
-            .map(|(idx, _)| idx)
-        {
-            let mut buf = pool.swap_remove(largest_idx);
-            buf.clear();
-            buf.reserve(capacity);
-            return Some(buf);
-        }
-        None
+            .max_by_key(|(_, b)| b.capacity())?;
+        Some(pool.swap_remove(i))
     }
 }
 

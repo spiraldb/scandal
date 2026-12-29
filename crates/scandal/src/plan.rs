@@ -523,23 +523,27 @@ pub trait ErasedCodec: Any + Send + Sync {
     /// the result until the last batch that needs it is done.
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
     /// Selected rows of consecutive leaves as one array.
-    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode_erased(
+        &self,
+        run: &[Piece<Opened, RowSet>],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         self.decode_projected(run, Decode::default(), ctx)
     }
     fn decode_projected(
         &self,
-        run: &[Piece],
+        run: &[Piece<Opened, RowSet>],
         decode: Decode,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef>;
 }
 
-pub struct Piece<T = Opened> {
+pub struct Piece<T = Opened, S = Mask> {
     pub opened: T,
     /// Rows of the leaf this batch covers.
     pub rows: Range<u64>,
-    /// One entry per row in `rows`.
-    pub mask: Mask,
+    /// Interpreters select rows in leaf coordinates. Codecs receive a mask local to `rows`.
+    pub mask: S,
 }
 
 /// Leaves built with the same Arc are decoded together. Requests and opened
@@ -597,7 +601,7 @@ pub enum Decode {
     Projected,
     Values,
 }
-pub struct Run<'a, T>(&'a [Piece], PhantomData<T>, Decode);
+pub struct Run<'a, T>(&'a [Piece<Opened, RowSet>], PhantomData<T>, Decode);
 
 impl<'a, T: 'static> Run<'a, T> {
     /// A byte length or pattern test can use page bytes. A codec may retain its
@@ -611,11 +615,46 @@ impl<'a, T: 'static> Run<'a, T> {
         matches!(self.2, Decode::Projected | Decode::Values)
     }
 
+    pub fn selected(&self) -> usize {
+        self.0.iter().map(|piece| piece.mask.len() as usize).sum()
+    }
+
+    /// Intersect an ordered block directory with the selection before
+    /// building masks. Even two distant hits need only their block masks.
+    pub fn blocks<B, I: IntoIterator<Item = (u64, B)>>(
+        &self,
+        directory: impl Fn(&'a T) -> I,
+    ) -> impl Iterator<Item = Piece<B>> {
+        self.0.iter().flat_map(move |piece| {
+            let opened = piece.opened.downcast_ref().expect("opened by this codec");
+            directory(opened)
+                .into_iter()
+                .scan(0u64, move |base, (len, opened)| {
+                    let start = *base;
+                    if start >= piece.rows.end {
+                        return None;
+                    }
+                    *base += len;
+                    let lo = start.max(piece.rows.start);
+                    let hi = (*base).min(piece.rows.end);
+                    Some(piece.mask.slice_to_mask(lo..hi).map(|mask| Piece {
+                        opened,
+                        rows: lo - start..hi - start,
+                        mask,
+                    }))
+                })
+                .flatten()
+        })
+    }
+
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Piece<&'a T>> {
         self.0.iter().map(|piece| Piece {
             opened: piece.opened.downcast_ref().expect("opened by this codec"),
             rows: piece.rows.clone(),
-            mask: piece.mask.clone(),
+            mask: piece
+                .mask
+                .slice_to_mask(piece.rows.clone())
+                .unwrap_or_else(|| Mask::new_false((piece.rows.end - piece.rows.start) as usize)),
         })
     }
 }
@@ -645,7 +684,7 @@ impl<C: Codec> ErasedCodec for C {
     }
     fn decode_projected(
         &self,
-        run: &[Piece],
+        run: &[Piece<Opened, RowSet>],
         decode: Decode,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
@@ -697,7 +736,7 @@ impl ErasedCodec for Whole {
     }
     fn decode_projected(
         &self,
-        run: &[Piece],
+        run: &[Piece<Opened, RowSet>],
         decode: Decode,
         _: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
@@ -856,6 +895,33 @@ impl<const R: bool> Plan<R> {
     #[track_caller]
     pub fn leaf(rows: u64, leaf: Leaf) -> Self {
         Self::new(rows, leaf.codec.output_type(), Shape::Leaf(leaf))
+    }
+
+    /// One resident input with independently addressable blocks. A leaf
+    /// takes its first block ordinal and its row count. Only a consumer
+    /// asking for finer boundaries constructs individual plans.
+    pub fn blocks(
+        lengths: impl IntoIterator<Item = u64>,
+        leaf: impl Fn(usize, u64) -> VortexResult<Self> + Send + Sync + 'static,
+    ) -> VortexResult<Self> {
+        let mut rows = 0u64;
+        let mut ends = Vec::new();
+        for len in lengths {
+            rows = rows
+                .checked_add(len)
+                .ok_or_else(|| vortex_err!("block row count overflow"))?;
+            ends.push(rows);
+        }
+        let whole = leaf(0, rows)?;
+        if ends.len() <= 1 {
+            return Ok(whole);
+        }
+        let ends: Arc<[u64]> = ends.into();
+        let fine = Self::lazy(whole.dtype().clone(), ends.clone(), move |i| {
+            let base = if i == 0 { 0 } else { ends[i - 1] };
+            leaf(i, ends[i] - base).map(Arc::new)
+        })?;
+        whole.with_refine(Cell::ready(Arc::new(fine)))
     }
 
     /// Only lazy children need explicit exclusive ends.

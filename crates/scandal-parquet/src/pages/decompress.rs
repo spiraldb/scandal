@@ -17,6 +17,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
+#[cfg(test)]
 use scandal::plan::RowSet;
 
 use super::buffer_pool::PageBufferPool;
@@ -121,34 +122,6 @@ impl PageRangePlanner {
             prev_row = row;
         }
         true
-    }
-
-    /// Maps morsel-local `rows` (`0..window_len`) inside `window_range` (`0..rg_rows`) to absolute
-    /// RowGroup row intervals.
-    #[must_use]
-    pub fn to_rg_row_runs(
-        rows: &RowSet,
-        window_range: &Range<u64>,
-        rg_rows: u64,
-    ) -> Vec<Range<u64>> {
-        let win_len = window_range.end.saturating_sub(window_range.start);
-        if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
-            return Vec::new();
-        }
-        let local_runs = rows.to_runs_vec();
-        let mut out = Vec::with_capacity(local_runs.len());
-        for r in local_runs {
-            let lo = r.start.min(win_len);
-            let hi = r.end.min(win_len);
-            if lo < hi {
-                let abs_lo = window_range.start.saturating_add(lo);
-                let abs_hi = window_range.start.saturating_add(hi).min(rg_rows);
-                if abs_lo < abs_hi {
-                    out.push(abs_lo..abs_hi);
-                }
-            }
-        }
-        out
     }
 
     #[cfg(test)]
@@ -908,6 +881,7 @@ impl ParsedPageHeader {
 
 /// What a page header says before the page is decompressed.
 pub struct PageHead {
+    header: ParsedPageHeader,
     /// Header included.
     pub len: usize,
     /// Without the header.
@@ -915,6 +889,18 @@ pub struct PageHead {
     /// None for a dictionary page.
     pub values: Option<u32>,
     pub encoding: Encoding,
+}
+
+impl PageHead {
+    pub(crate) fn decode(
+        &self,
+        raw: &Bytes,
+        offset: u64,
+        compression: Compression,
+    ) -> VortexResult<Page> {
+        FastPageDecompressor::decode_parsed_page(raw, offset, compression, self.header)?
+            .ok_or_else(|| vortex_err!("malformed Parquet page at {offset}"))
+    }
 }
 
 /// Decompresses pages into pooled buffers with a reusable codec per worker thread.
@@ -1447,6 +1433,7 @@ impl FastPageDecompressor {
             ParsedSubHeader::Dict { .. } => None,
         };
         Some(PageHead {
+            header,
             len: header.page_len()?,
             uncompressed_len: header.uncomp_len,
             values,

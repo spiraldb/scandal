@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray};
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use bytes::Bytes;
 use parquet::arrow::array_reader::{
@@ -27,7 +27,6 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::convert::from_arrow_dyn;
 use vortex_buffer::{Alignment, Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_mask::AllOr;
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
 
 use scandal::plan::RowSet;
@@ -684,59 +683,17 @@ pub fn try_decode_flat_column_via_array_reader(
         return Ok(None);
     };
 
-    let (first_needed_row, last_needed_row, total_selected, bitmap_local_mask, mut runs) =
-        if rows.is_bitmap() {
-            let win_len = window_range.end.saturating_sub(window_range.start);
-            if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            }
-            let effective_win_len = win_len.min(rg_rows - window_range.start);
-            let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            };
-            let total_selected = local_mask.true_count();
-            if total_selected == 0 {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            }
-            let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
-            let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
-                .unwrap_or(0)
-                .saturating_add(1);
-            let first_needed_row = window_range.start.saturating_add(first_rel);
-            let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
-            // Defer bitmap -> runs materialization until `ArrayReader` fallback; native decoders
-            // operate directly on `rows` with zero run-vector overhead.
-            (
-                first_needed_row,
-                last_needed_row,
-                total_selected,
-                Some((local_mask, first_rel, last_rel)),
-                None,
-            )
-        } else {
-            let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
-            if rg_runs.is_empty() {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            }
-
-            let total_selected: usize = rg_runs
-                .iter()
-                .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
-                .sum();
-            if total_selected == 0 {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            }
-
-            let first_needed_row = rg_runs[0].start;
-            let last_needed_row = rg_runs.last().map_or(0, |r| r.end);
-            (
-                first_needed_row,
-                last_needed_row,
-                total_selected,
-                None,
-                Some(rg_runs),
-            )
-        };
+    let len = window_range
+        .end
+        .min(rg_rows)
+        .saturating_sub(window_range.start);
+    let selected = rows.intersect(&RowSet::from_range(0..len));
+    let Some(bounds) = selected.bounds() else {
+        return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
+    };
+    let first_needed_row = window_range.start + bounds.start;
+    let last_needed_row = window_range.start + bounds.end;
+    let total_selected = usize::try_from(selected.len())?;
     let sound_locs = locations.map(AsRef::as_ref);
 
     // When `OffsetIndex` is sound, jump directly to the first page covering `first_needed_row` in O(log P)!
@@ -774,52 +731,26 @@ pub fn try_decode_flat_column_via_array_reader(
         descr.type_length(),
         descr.max_def_level(),
         rows,
-        runs.as_deref(),
         base_row_offset,
         total_selected,
     )? {
         return Ok(Some(array));
     }
 
-    if runs.is_none()
-        && let Some((local_mask, first_rel, last_rel)) = bitmap_local_mask
+    let span = usize::try_from(bounds.end - bounds.start)?;
+    let arrow_arr = if (sound_locs.is_some() || selected.is_bitmap())
+        && selected.run_count() > max_direct_runs(span) as u64
     {
-        let span = usize::try_from(last_rel - first_rel)?;
-        let limit = max_direct_runs(span);
-        let fragmented = total_selected > limit
-            && matches!(local_mask.bit_buffer(), AllOr::Some(bits)
-                if bits.set_slices().nth(limit).is_some());
-        runs = (!fragmented)
-            .then(|| RowSet::from_mask(window_range.start, local_mask))
-            .transpose()?
-            .map(|rows| rows.to_runs_vec());
-    }
-
-    let arrow_arr = if let Some(runs) = runs {
-        drive_array_reader_over_runs(
+        read_selected_pages(&single_rg, descr, arrow_target, &selected, base_row_offset)?
+    } else {
+        let runs = selected.shifted_forward(window_range.start)?.to_runs_vec();
+        read_spans_via_array_reader(
             &single_rg,
             descr,
             arrow_target,
-            sound_locs,
-            start_page_idx,
             base_row_offset,
-            rg_rows,
             &runs,
             total_selected,
-        )?
-    } else {
-        drive_array_reader_over_bitmap(
-            &single_rg,
-            descr,
-            arrow_target,
-            sound_locs,
-            start_page_idx,
-            base_row_offset,
-            rg_rows,
-            window_range,
-            rows,
-            first_needed_row,
-            last_needed_row,
         )?
     };
 
@@ -876,23 +807,21 @@ fn read_spans_via_array_reader(
         .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))
 }
 
-/// Fast-path `ArrayReader` driver for `RowSet` (Bitmap): avoids `to_runs_vec()` and
-/// `BooleanBufferBuilder::append_n` loops by slicing `RowSet` (Bitmap) directly into
-/// `BitBuffer`s and building an Arrow `BooleanBuffer` for vectorized `arrow_select::filter::filter`.
-#[expect(clippy::too_many_arguments)]
-fn drive_array_reader_over_bitmap(
+/// Skip gaps of untouched pages and apply the same selection to the
+/// loaded rows regardless of how the row set is represented.
+fn read_selected_pages(
     single_rg: &SingleColumnRowGroup<'_>,
     descr: &ColumnDescPtr,
     arrow_target: ArrowDataType,
-    sound_locs: Option<&[PageLocation]>,
-    start_page_idx: usize,
-    base_row_offset: u64,
-    rg_rows: u64,
-    window_range: &Range<u64>,
     rows: &RowSet,
-    first_needed_row: u64,
-    last_needed_row: u64,
+    base_row_offset: u64,
 ) -> VortexResult<arrow_array::ArrayRef> {
+    let first_needed_row = single_rg.first_needed_row;
+    let last_needed_row = single_rg.last_needed_row;
+    let window_range = &single_rg.window_range;
+    let sound_locs = single_rg.sound_locs.as_deref();
+    let start_page_idx = single_rg.start_page_idx;
+    let rg_rows = single_rg.rg_rows;
     let clusters: Vec<Range<u64>> = if let Some(locs) = sound_locs {
         let mut out: Vec<Range<u64>> = Vec::new();
         for (offset, loc) in locs[start_page_idx..].iter().enumerate() {
@@ -968,155 +897,6 @@ fn drive_array_reader_over_bitmap(
 // 32 rows per selector, counting a skip and a read per run.
 fn max_direct_runs(span: usize) -> usize {
     (span / 64).max(16)
-}
-
-/// Drives `ArrayReader` across `rg_runs` starting at `base_row_offset`:
-/// - Uses direct `skip_records` + `read_records` for coarse runs.
-/// - Uses loaded-page-cluster mask batching when `rg_runs` is heavily fragmented.
-#[expect(clippy::too_many_arguments)]
-fn drive_array_reader_over_runs(
-    single_rg: &SingleColumnRowGroup<'_>,
-    descr: &ColumnDescPtr,
-    arrow_target: ArrowDataType,
-    sound_locs: Option<&[PageLocation]>,
-    start_page_idx: usize,
-    base_row_offset: u64,
-    rg_rows: u64,
-    rg_runs: &[Range<u64>],
-    total_selected: usize,
-) -> VortexResult<arrow_array::ArrayRef> {
-    let span_rows = usize::try_from(
-        rg_runs
-            .last()
-            .map_or(0, |r| r.end)
-            .saturating_sub(rg_runs.first().map_or(0, |r| r.start)),
-    )
-    .unwrap_or(total_selected);
-
-    if rg_runs.len() > max_direct_runs(span_rows)
-        && let Some(locs) = sound_locs
-    {
-        let clusters = build_loaded_page_clusters(locs, start_page_idx, rg_rows, rg_runs);
-        let total_cluster_rows: usize = clusters
-            .iter()
-            .map(|c| usize::try_from(c.end - c.start).unwrap_or(0))
-            .sum();
-        if total_cluster_rows > 0 {
-            let unfiltered = read_spans_via_array_reader(
-                single_rg,
-                descr,
-                arrow_target,
-                base_row_offset,
-                &clusters,
-                total_cluster_rows,
-            )?;
-            let mut mask_builder = BooleanBufferBuilder::new(total_cluster_rows);
-            let mut run_idx = 0usize;
-            for cluster in &clusters {
-                let mut mask_pos = cluster.start;
-                while run_idx < rg_runs.len() && rg_runs[run_idx].end <= cluster.start {
-                    run_idx += 1;
-                }
-                let mut probe = run_idx;
-                while probe < rg_runs.len() && rg_runs[probe].start < cluster.end {
-                    let s = rg_runs[probe].start.max(cluster.start);
-                    let e = rg_runs[probe].end.min(cluster.end);
-                    if s > mask_pos {
-                        mask_builder.append_n(usize::try_from(s - mask_pos).unwrap_or(0), false);
-                    }
-                    if e > s {
-                        mask_builder.append_n(usize::try_from(e - s).unwrap_or(0), true);
-                    }
-                    mask_pos = e;
-                    if rg_runs[probe].end <= cluster.end {
-                        probe += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if mask_pos < cluster.end {
-                    mask_builder
-                        .append_n(usize::try_from(cluster.end - mask_pos).unwrap_or(0), false);
-                }
-                run_idx = probe;
-            }
-            return arrow_select::filter::filter(
-                unfiltered.as_ref(),
-                &BooleanArray::from(mask_builder.finish()),
-            )
-            .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"));
-        }
-    }
-
-    read_spans_via_array_reader(
-        single_rg,
-        descr,
-        arrow_target,
-        base_row_offset,
-        rg_runs,
-        total_selected,
-    )
-}
-
-/// Computes merged `[start_row .. end_row)` clusters of pages in `locs[start_page_idx..]` that
-/// overlap `rg_runs`, trimmed on the first/last page of each cluster to `[first_run_start .. last_run_end)`
-/// so trailing rows on the final page are not decoded unnecessarily, while gaps of untouched pages
-/// between clusters are skipped as exact page-aligned ranges!
-fn build_loaded_page_clusters(
-    locs: &[PageLocation],
-    start_page_idx: usize,
-    rg_rows: u64,
-    rg_runs: &[Range<u64>],
-) -> Vec<Range<u64>> {
-    let last_needed = rg_runs.last().map_or(0, |r| r.end);
-    let mut clusters: Vec<Range<u64>> = Vec::new();
-    let mut run_idx = 0usize;
-    let mut previous_page_end = None;
-
-    for (off, loc) in locs[start_page_idx..].iter().enumerate() {
-        let p_idx = start_page_idx + off;
-        let page_start = u64::try_from(loc.first_row_index).unwrap_or(0);
-        if page_start >= last_needed {
-            break;
-        }
-        let page_end = locs
-            .get(p_idx + 1)
-            .and_then(|n| u64::try_from(n.first_row_index).ok())
-            .unwrap_or(rg_rows);
-
-        while run_idx < rg_runs.len() && rg_runs[run_idx].end <= page_start {
-            run_idx += 1;
-        }
-        if run_idx >= rg_runs.len() {
-            break;
-        }
-        if rg_runs[run_idx].start >= page_end {
-            // Untouched page: leave a page-aligned gap so `skip_records` skips the entire page without decompressing!
-            continue;
-        }
-
-        // Find the last run overlapping `[page_start .. page_end)` so we stop at `max_end <= page_end`.
-        let first_ov_start = rg_runs[run_idx].start.max(page_start);
-        let mut last_ov_end = rg_runs[run_idx].end.min(page_end);
-        let mut probe = run_idx + 1;
-        while probe < rg_runs.len() && rg_runs[probe].start < page_end {
-            last_ov_end = rg_runs[probe].end.min(page_end);
-            probe += 1;
-        }
-
-        // Consecutive touched pages form one cluster. Remember the last
-        // physical page separately so its trailing rows stay unmaterialized.
-        if previous_page_end == Some(page_start)
-            && let Some(prev) = clusters.last_mut()
-        {
-            prev.end = last_ov_end;
-        } else {
-            clusters.push(first_ov_start..last_ov_end);
-        }
-        previous_page_end = Some(page_end);
-    }
-
-    clusters
 }
 
 fn build_leaf_array_reader(

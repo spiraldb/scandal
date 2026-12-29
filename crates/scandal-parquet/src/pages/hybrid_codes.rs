@@ -693,25 +693,22 @@ impl HybridRleDecoder {
         check_packed: bool,
     ) -> u32 {
         let mut max_code = 0;
-        let (blocks, tail) = head.as_chunks_mut::<32>();
         let block_bytes = width * 4;
         #[cfg(target_arch = "x86_64")]
-        let blocks = if width <= 24
-            && packed.len() >= block_bytes + 16usize.saturating_sub(width)
+        let head = if (1..=24).contains(&width)
+            && packed.len() >= 16
             && is_x86_feature_detected!("avx2")
         {
-            // Narrow groups need a readable suffix for the 16-byte load.
-            let n =
-                ((packed.len() - 16usize.saturating_sub(width)) / block_bytes).min(blocks.len());
-            let (prefix, rest) = blocks.split_at_mut(n);
-            // SAFETY: AVX2 was detected and the prefix leaves the required suffix.
-            let max = unsafe { avx2::unpack(packed, prefix, width) };
-            max_code = max_code.max(max);
-            packed = &packed[n * block_bytes..];
+            let (groups, rest) = head.as_chunks_mut::<8>();
+            // SAFETY: each full group owns width bytes. The last load
+            // can overlap the previous group within this same run.
+            max_code = unsafe { avx2::unpack(packed, groups, width) };
+            packed = &packed[groups.len() * width..];
             rest
         } else {
-            blocks
+            head
         };
+        let (blocks, tail) = head.as_chunks_mut::<32>();
         for block in blocks {
             let (bytes, remaining) = packed.split_at(block_bytes);
             packed = remaining;
@@ -780,15 +777,15 @@ mod avx2 {
     };
     use std::mem::MaybeUninit;
 
-    /// Widths below 16 require a readable suffix of 16 - width bytes.
+    /// Read groups of eight codes, including short final runs.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn unpack(
         input: &[u8],
-        blocks: &mut [[MaybeUninit<u32>; 32]],
+        groups: &mut [[MaybeUninit<u32>; 8]],
         width: usize,
     ) -> u32 {
         debug_assert!((1..=24).contains(&width));
-        debug_assert!(input.len() >= blocks.len() * 4 * width + 16usize.saturating_sub(width));
+        debug_assert!(input.len() >= (groups.len() * width).max(16));
         let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let bits = _mm256_mullo_epi32(
             lanes,
@@ -811,24 +808,39 @@ mod avx2 {
         );
         let mask = _mm256_set1_epi32((1 << width) - 1);
         let mut max = _mm256_setzero_si256();
+        let last = input.len() - 16;
+        let n = groups.len().min(last / width + 1);
+        let (full, tail) = groups.split_at_mut(n);
         let mut src = input.as_ptr();
-        for block in blocks {
-            for group in block.as_chunks_mut::<8>().0 {
-                // SAFETY: each group advances by width bytes. The last load includes
-                // the required suffix. Each unaligned store fills exactly eight slots.
-                unsafe {
-                    let lo = _mm_loadu_si128(src.cast());
-                    let bytes = if high == 0 {
-                        _mm256_broadcastsi128_si256(lo)
-                    } else {
-                        _mm256_set_m128i(_mm_loadu_si128(src.add(high).cast()), lo)
-                    };
-                    let words = _mm256_shuffle_epi8(bytes, shuffle);
-                    let codes = _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask);
-                    max = _mm256_max_epu32(max, codes);
-                    _mm256_storeu_si256(group.as_mut_ptr().cast(), codes);
-                    src = src.add(width);
-                }
+        for group in full {
+            // SAFETY: each window fits in the run. A wide group holds
+            // both loads and a narrow group has a readable suffix.
+            unsafe {
+                let lo = _mm_loadu_si128(src.cast());
+                let bytes = if high == 0 {
+                    _mm256_broadcastsi128_si256(lo)
+                } else {
+                    _mm256_set_m128i(_mm_loadu_si128(src.add(high).cast()), lo)
+                };
+                let words = _mm256_shuffle_epi8(bytes, shuffle);
+                let codes = _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask);
+                max = _mm256_max_epu32(max, codes);
+                _mm256_storeu_si256(group.as_mut_ptr().cast(), codes);
+                src = src.add(width);
+            }
+        }
+        // The remaining narrow groups fit in the last readable window.
+        for (i, group) in tail.iter_mut().enumerate() {
+            let delta = i32::try_from((n + i) * width - last).unwrap_or_default();
+            let indices = _mm256_add_epi32(shuffle, _mm256_set1_epi32(delta * 0x01010101));
+            // SAFETY: last indexes the final 16 bytes and each store fills eight slots.
+            unsafe {
+                let bytes =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(input.as_ptr().add(last).cast()));
+                let words = _mm256_shuffle_epi8(bytes, indices);
+                let codes = _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask);
+                max = _mm256_max_epu32(max, codes);
+                _mm256_storeu_si256(group.as_mut_ptr().cast(), codes);
             }
         }
         let mut maxima = [0u32; 8];

@@ -1,7 +1,6 @@
 //! Single-pass flat page-assembly driver (`decode_vortex_pages`) and shared page selection
 //! helpers for flat Parquet columns (`max_def_level <= 1`).
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use parquet::basic::{Encoding, Type as PhysicalType};
@@ -12,7 +11,6 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
-use vortex_mask::Mask;
 
 use super::ParquetPageDict;
 use super::decode::{
@@ -22,35 +20,6 @@ use super::decode::{
 use crate::chunk::{data_page_encodings, uses_dictionary};
 use crate::pages::array_reader::{PooledColumnPageReader, SingleColumnRowGroup};
 use crate::pages::{DefLevelSplitter, ParquetDictDecoder};
-
-pub(super) enum PageSelectionPlan {
-    Skip,
-    All,
-    Slice(Range<usize>),
-    Filter { offset: usize, mask: Mask },
-}
-
-impl PageSelectionPlan {
-    #[inline]
-    pub(super) fn selected_count(&self, page_rows: usize) -> usize {
-        match self {
-            Self::Skip => 0,
-            Self::All => page_rows,
-            Self::Slice(r) => r.len(),
-            Self::Filter { mask, .. } => mask.true_count(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn as_slice_and_mask(&self, page_rows: usize) -> (usize, usize, Option<&Mask>) {
-        match self {
-            Self::Skip => (0, 0, None),
-            Self::All => (0, page_rows, None),
-            Self::Slice(r) => (r.start, r.len(), None),
-            Self::Filter { offset, mask } => (*offset, mask.len(), Some(mask)),
-        }
-    }
-}
 
 /// Upfront metadata check avoiding wasted decompression on `DELTA_*` / `BYTE_STREAM_SPLIT` / `ALP`
 /// columns before entering [`SingleColumnRowGroup::decode_vortex_pages`].
@@ -85,7 +54,6 @@ impl SingleColumnRowGroup<'_> {
         type_length: i32,
         max_def_level: i16,
         rows: &RowSet,
-        runs: Option<&[Range<u64>]>,
         mut page_start: u64,
         expected_count: usize,
     ) -> VortexResult<Option<ArrayRef>> {
@@ -130,21 +98,18 @@ impl SingleColumnRowGroup<'_> {
                 continue;
             }
             let page_end = page_start + n as u64;
-            let plan = page_selection(
-                rows,
-                runs,
-                self.window_range.start,
-                self.first_needed_row,
-                self.last_needed_row,
-                page_start,
-                page_end,
-            );
+            let start = page_start.max(self.first_needed_row);
+            let end = page_end.min(self.last_needed_row);
+            let slice_offset = usize::try_from(start - page_start)?;
             page_start = page_end;
-
-            if matches!(plan, PageSelectionPlan::Skip) {
+            let base = self.window_range.start;
+            let Some(selection) = (start < end)
+                .then(|| rows.slice_to_mask(start - base..end - base))
+                .flatten()
+            else {
                 reader.skip_next_page().map_err(|e| vortex_err!("{e}"))?;
                 continue;
-            }
+            };
 
             if let Some(enc) = reader.peek_next_encoding()
                 && !is_supported_encoding(enc)
@@ -168,8 +133,9 @@ impl SingleColumnRowGroup<'_> {
             }
 
             let (bytes, page_valid) = DefLevelSplitter::split_flat_page(&page, max_def_level)?;
-            let (slice_offset, slice_len, mask) = plan.as_slice_and_mask(n);
-            let selected = plan.selected_count(n);
+            let slice_len = selection.len();
+            let selected = selection.true_count();
+            let mask = (!selection.all_true()).then_some(&selection);
 
             // Zero-copy fast path for a single contiguous aligned `PLAIN` fixed-width page
             // covering the entire selection (including `max_def_level == 1` zero-null pages!).
@@ -251,91 +217,5 @@ impl SingleColumnRowGroup<'_> {
             .take_deferred_dictionary()
             .map_err(|e| vortex_err!("{e}"))?;
         Ok(page)
-    }
-}
-
-/// Computes the page-local selection plan over `[page_start .. page_end)`, emitting
-/// `Slice(s..e)` for single contiguous sub-page ranges without allocating a `BitBuffer`.
-pub(super) fn page_selection(
-    rows: &RowSet,
-    runs: Option<&[Range<u64>]>,
-    window_start: u64,
-    first_needed_row: u64,
-    last_needed_row: u64,
-    page_start: u64,
-    page_end: u64,
-) -> PageSelectionPlan {
-    let lo = page_start.max(first_needed_row);
-    let hi = page_end.min(last_needed_row);
-    if lo >= hi {
-        return PageSelectionPlan::Skip;
-    }
-    let Ok(page_len) = usize::try_from(page_end - page_start) else {
-        return PageSelectionPlan::Skip;
-    };
-    if let Some(runs) = runs {
-        let start_idx = runs.partition_point(|r| r.end <= lo);
-        let mut first_span: Option<(usize, usize)> = None;
-        let mut bits: Option<vortex_buffer::BitBufferMut> = None;
-        for r in &runs[start_idx..] {
-            if r.start >= hi {
-                break;
-            }
-            let Ok(s) = usize::try_from(r.start.max(lo) - page_start) else {
-                return PageSelectionPlan::Skip;
-            };
-            let Ok(e) = usize::try_from(r.end.min(hi) - page_start) else {
-                return PageSelectionPlan::Skip;
-            };
-            if s == 0 && e == page_len {
-                return PageSelectionPlan::All;
-            }
-            if let Some((fs, fe)) = first_span {
-                let buf = bits.get_or_insert_with(|| {
-                    let mut b = vortex_buffer::BitBufferMut::new_unset(page_len);
-                    b.fill_range(fs, fe, true);
-                    b
-                });
-                buf.fill_range(s, e, true);
-            } else {
-                first_span = Some((s, e));
-            }
-        }
-        if let Some(b) = bits {
-            return PageSelectionPlan::Filter {
-                offset: 0,
-                mask: Mask::from_buffer(b.freeze()),
-            };
-        }
-        return match first_span {
-            Some((s, e)) => PageSelectionPlan::Slice(s..e),
-            None => PageSelectionPlan::Skip,
-        };
-    }
-
-    let local = (lo - window_start)..(hi - window_start);
-    let Some(sub) = rows.slice_to_mask(local) else {
-        return PageSelectionPlan::Skip;
-    };
-    if sub.all_false() {
-        return PageSelectionPlan::Skip;
-    }
-    if lo == page_start && hi == page_end {
-        return if sub.all_true() {
-            PageSelectionPlan::All
-        } else {
-            PageSelectionPlan::Filter {
-                offset: 0,
-                mask: sub,
-            }
-        };
-    }
-    let Ok(offset) = usize::try_from(lo - page_start) else {
-        return PageSelectionPlan::Skip;
-    };
-    if sub.all_true() {
-        PageSelectionPlan::Slice(offset..offset + sub.len())
-    } else {
-        PageSelectionPlan::Filter { offset, mask: sub }
     }
 }
