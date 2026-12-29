@@ -1128,13 +1128,19 @@ fn a_cut_pays_for_dispatch_and_shares_the_read() {
 
 #[test]
 fn eight_workers_can_drain_one_surviving_stretch() {
+    for ordered in [false, true] {
+        drain_survivors(ordered);
+    }
+}
+
+fn drain_survivors(ordered: bool) {
     let n = 65536;
     let ends = (1..=8).map(|i| i * n).collect::<Vec<_>>();
     let plan = table(vec![ints(0..(8 * n) as i64, &ends, 0)]);
     let filter = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit((7 * n - 1) as i64));
     let query = Query {
         rows: None,
-        ordered: false,
+        ordered,
         wanted: Wanted::All,
         filter: Some(filter.bind(plan.dtype()).unwrap()),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
@@ -1171,7 +1177,9 @@ fn eight_workers_can_drain_one_surviving_stretch() {
             }
         }
     }
-    rows.sort_unstable();
+    if !ordered {
+        rows.sort_unstable();
+    }
     assert_eq!(rows, (7 * n..8 * n).collect::<Vec<_>>());
 }
 
