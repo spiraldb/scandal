@@ -13,14 +13,11 @@ impl AggRequest {
         if case.num_when_then_pairs != 1 || self.is_floating_sum() || is_dynamic(expr) {
             return None;
         }
-        let zero = if case.has_else {
-            let other = expr.child(2).as_opt::<Literal>()?;
-            if !other.is_null() && other.is_zero() != Some(true) {
-                return None;
-            }
-            !other.is_null()
-        } else {
-            false
+        let zero = match case.has_else.then(|| expr.child(2)) {
+            None => false,
+            Some(e) if e.as_opt::<Literal>()?.is_null() => false,
+            Some(e) if e.as_opt::<Literal>()?.is_zero()? => true,
+            _ => return None,
         };
         match self.reduction() {
             Reduction::Count { .. }
@@ -29,11 +26,11 @@ impl AggRequest {
             Reduction::Sum(_) | Reduction::Wrapping => (),
             _ => return None,
         }
-        let value = expr.child(1);
+        let (test, value) = (expr.child(0), expr.child(1));
         value
             .dtype()
             .eq_ignore_nullability(expr.dtype())
-            .then(|| (expr.child(0), value, zero))
+            .then_some((test, value, zero))
     }
 }
 
@@ -47,7 +44,6 @@ impl AggregateExprCse<'_> {
         let Some((test, value, zero)) = req.conditional() else {
             return Ok(None);
         };
-        let expr = req.input().unwrap();
         let mask = if let Some(mask) = self.masks.get(test) {
             mask.clone()
         } else {
@@ -58,7 +54,7 @@ impl AggregateExprCse<'_> {
         // Keep fallible expressions behind their guard and out of the
         // full-batch expression cache.
         let values = if mask.all_false() {
-            Canonical::try_empty(expr.dtype())?.into_array()
+            Canonical::try_empty(&req.input_dtype())?.into_array()
         } else if mask.all_true() {
             self.eval(batch, value, ctx)?
         } else if value.pure_field_path().is_some() || value.is::<Literal>() {
@@ -66,7 +62,7 @@ impl AggregateExprCse<'_> {
         } else {
             crate::recipes::apply(&batch.filter(mask.clone())?, value, ctx)?
         };
-        Ok(Some((mask, values.cast(expr.dtype().clone())?, zero)))
+        Ok(Some((mask, values.cast(req.input_dtype())?, zero)))
     }
 
     fn test(

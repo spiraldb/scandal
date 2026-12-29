@@ -164,10 +164,17 @@ impl BoundQuery {
                 tests.push(test.clone());
             }
         }
+        // Opposite comparisons on the same operands cover every present row.
+        if let [a, b] = tests.as_slice()
+            && a.children() == b.children()
+            && let (Some(x), Some(y)) = (a.as_opt::<Compare>(), b.as_opt::<Compare>())
+            && x.operator().inverse() == y.operator()
+        {
+            return None;
+        }
         if tests.len() == 1 {
             for req in requests {
-                let plain =
-                    AggRequest::expr(req.input().unwrap().child(1).clone(), req.func().clone());
+                let plain = AggRequest::expr(req.input()?.child(1).clone(), req.func().clone());
                 if plain.partial_dtype() == req.partial_dtype() {
                     *req = plain;
                 }
@@ -190,10 +197,7 @@ impl BoundQuery {
                 );
                 // A cutoff applied at the catalog can hide errors in WHERE.
                 // Still rank the survivors, but publish no bound in that case.
-                let prune = !query
-                    .filter
-                    .as_ref()
-                    .is_some_and(crate::condition::may_fail);
+                let prune = !query.filter.as_ref().is_some_and(may_fail);
                 let (order, cut) = crate::execution::topn::Order::bind(request, root, prune)?;
                 top = Some(order);
                 (u64::MAX, cut)
