@@ -3,7 +3,9 @@ use smallvec::smallvec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, ExtensionArray, PrimitiveArray};
+use vortex_array::arrays::{Struct, StructArray, VarBinViewArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{Array, ArrayParts, Canonical, ExecutionCtx, IntoArray};
@@ -20,6 +22,40 @@ impl IndexStream for Bytes {
         }
         Ok(())
     }
+}
+
+#[test]
+fn releasing_a_packed_page_reads_the_selected_values_once() -> VortexResult<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let codes = Packed::encode(
+        Bytes(calls.clone()),
+        vec![EncodedPage {
+            bytes: ByteBuffer::from(vec![1; 4096]),
+            selection: Mask::from_indices(4096, [1, 17, 4095]),
+        }],
+        DType::Primitive(PType::U32, Nullability::NonNullable),
+    )?;
+    for entries in [
+        PrimitiveArray::from_iter([3i64, 7]).into_array(),
+        VarBinViewArray::from_iter_str(["short", "a long shared dictionary value"]).into_array(),
+    ] {
+        let field = Packed::bind(&codes, &entries)?.unwrap();
+        let rows = StructArray::from_fields(&[("k", field)])?.into_array();
+        let result = crate::decode::prepare::survivors(rows, &mut ctx)?;
+        let fields = result.as_::<Struct>();
+        let field = fields.unmasked_field(0);
+        assert!(field.nbytes() < 4096);
+        assert_eq!(field.len(), 3);
+        for i in 0..3 {
+            assert_eq!(
+                field.execute_scalar(i, &mut ctx)?,
+                entries.execute_scalar(1, &mut ctx)?
+            );
+        }
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    }
+    Ok(())
 }
 
 #[test]
