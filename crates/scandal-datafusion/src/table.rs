@@ -153,6 +153,21 @@ impl ScandalTable {
     ) -> Result<Self> {
         formats.validate().map_err(to_df)?;
         let inputs = expand(state, locations, &formats, None).await?;
+        let session = default_scandal_session();
+        let columns = Self::partition_columns(&inputs, keys, filename, &session)?;
+        let store = Self::store(state);
+        Self::open_all(inputs, store, None, columns, Some(state), formats, session).await
+    }
+
+    pub(crate) fn partition_columns(
+        inputs: &[Input],
+        keys: &[(String, DataType)],
+        filename: Option<&str>,
+        session: &VortexSession,
+    ) -> Result<Vec<(String, Vec<Scalar>)>> {
+        if keys.is_empty() && filename.is_none() {
+            return Ok(vec![]);
+        }
         let paths = inputs
             .iter()
             .map(|(place, _)| match place {
@@ -160,7 +175,6 @@ impl ScandalTable {
                 Location::Object(_, url) => url.to_string(),
             })
             .collect::<Vec<_>>();
-        let session = default_scandal_session();
         let mut ctx = ExecutionCtx::new(session.clone());
         let mut columns = Vec::new();
         for (key, ty) in keys {
@@ -197,8 +211,7 @@ impl ScandalTable {
                 paths.iter().map(|s| Scalar::from(s.as_str())).collect(),
             ));
         }
-        let store = Self::store(state);
-        Self::open_all(inputs, store, None, columns, Some(state), formats, session).await
+        Ok(columns)
     }
 
     pub(crate) async fn open_all(
