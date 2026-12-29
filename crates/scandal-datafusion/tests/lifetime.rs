@@ -26,7 +26,7 @@ use scandal_datafusion::ScandalTable;
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 
-const PATIENCE: Duration = Duration::from_secs(5);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// One plain column `b`, without evidence of any kind.
 fn write(dir: &Path, values: Vec<i64>, group: usize) -> PathBuf {

@@ -1241,9 +1241,10 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
                 d.io.memory
                     .take(d.io.memory.capacity() - 1, false, &d.io.wake)
                     .unwrap();
-            let _live = blocked.then_some(slot);
             d.history.lock().get(&0).unwrap().store(2, Release);
             assert!(!d.schedule(true, None));
+            // The consumer can also leave after the seat has parked.
+            let _live = blocked.then_some(slot);
             assert!(d.next_read(0, None).is_none());
             assert_eq!(d.io.blocked.load(Acquire), blocked);
             credit
