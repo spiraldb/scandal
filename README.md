@@ -124,9 +124,9 @@ Elapsed wall-time speedup over each engine’s existing reader (geometric mean p
 | DataFusion Parquet | 1.30× | 1.46× | 1.73× |
 | DataFusion Vortex | 1.38× | 1.67× | 1.42× |
 | DataFusion Lance | 3.47× | not measured | not measured |
-| DuckDB Parquet | 1.07× | 1.30× | 1.12× |
-| DuckDB Vortex | 1.44× | 1.38× | 1.48× |
-| DuckDB Lance | 1.63× | not measured | not measured |
+| DuckDB Parquet | 1.10× | 1.31× | 1.16× |
+| DuckDB Vortex | 1.47× | 1.34× | 1.50× |
+| DuckDB Lance | 1.64× | not measured | not measured |
 
 #### Polars (Parquet)
 
