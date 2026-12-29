@@ -44,27 +44,26 @@ impl Blocks {
         self.shared.len() * 256
     }
 
-    pub fn continuation(&self, id: i64) -> VortexResult<Buffer<Cell<ByteBuffer>>> {
-        match self.shared.get(&id) {
-            Some(block) => Ok(Buffer::Shared(block.clone())),
-            None => Ok(Buffer::Read(self.span(id)?)),
-        }
-    }
-
-    pub fn span(&self, id: i64) -> VortexResult<Span> {
-        span(self.object, &self.store, id)
-    }
-
     pub fn shared_block(&self, id: i64) -> VortexResult<Cell<ByteBuffer>> {
         if let Some(cell) = self.shared.get(&id) {
             return Ok(cell.clone());
         }
-        let store = self.store.clone();
-        Ok(Cell::read(self.span(id)?, move |bytes| {
+        Self::verified(self.object, &self.store, id)
+    }
+
+    pub fn verified(
+        object: u32,
+        store: &MetadataBlockStore,
+        id: i64,
+    ) -> VortexResult<Cell<ByteBuffer>> {
+        let span = span(object, store, id)?;
+        let store = store.clone();
+        Ok(Cell::read(span, move |bytes| {
             let block = ByteBuffer::from(store.verify(id, bytes.clone().into_bytes())?);
             let weight = block.len();
             Ok(Step::Ready(block, weight))
-        }))
+        })
+        .keyed_range::<Blocks>(span, 0))
     }
 }
 

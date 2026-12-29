@@ -1,7 +1,7 @@
 //! From the header of a file to the row groups of one table.
 use std::sync::Arc;
 
-use crate::catalog::DirectoryCursor;
+use crate::catalog::{BlockRegistry, DirectoryCursor};
 use crate::deser::{MetaReadError, MetaResult};
 use crate::{
     DuckDbCatalog, DuckDbFileHeader, DuckDbRowGroupMeta, DuckDbStats, DuckDbTableMeta,
@@ -13,6 +13,7 @@ use vortex_session::VortexSession;
 
 use crate::blocks::{Blocks, read, span};
 use crate::file;
+use vortex_buffer::ByteBuffer;
 
 pub(crate) struct Table {
     pub meta: DuckDbTableMeta,
@@ -20,6 +21,13 @@ pub(crate) struct Table {
     pub blocks: Blocks,
     store: MetadataBlockStore,
     stats: Vec<Option<DuckDbStats>>,
+}
+
+/// Shared by every table of a revision. Object numbers and sessions belong to the bind.
+struct Catalog {
+    entries: DuckDbCatalog,
+    registry: BlockRegistry,
+    store: MetadataBlockStore,
 }
 
 /// The plan of one table, named `table` or `schema.table`. The plan has only what is in the
@@ -36,7 +44,7 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
         offset: 0,
         len: DuckDbFileHeader::PREFIX_BYTES as u32,
     };
-    Cell::read((prefix, Vec::<Span>::new()), move |(bytes, inputs)| {
+    let catalog = Cell::read((prefix, Vec::<Span>::new()), move |(bytes, inputs)| {
         let header = DuckDbFileHeader::parse_prefix(bytes)?;
         let store = MetadataBlockStore::with_header(header.clone());
         let mut inputs = inputs.map(Buffer::Read);
@@ -44,15 +52,42 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
             let registry = read(&store, &mut inputs, || {
                 DuckDbCatalog::read_block_registry(&header, &store)
             })?;
-            let mut catalog = read(&store, &mut inputs, || {
+            let entries = read(&store, &mut inputs, || {
                 DuckDbCatalog::entries(header.clone(), &store)
             })?;
-            catalog.select_table(&name)?;
-            let mut meta = catalog.tables.swap_remove(0);
+            Ok((registry, entries))
+        };
+        let (registry, entries) = match parse() {
+            Err(MetaReadError::NeedBlock(id)) => {
+                return Ok(Step::More(vec![span(object, &store, id)?]));
+            }
+            Err(MetaReadError::Corrupt(error)) => return Err(error),
+            Ok(data) => data,
+        };
+        let weight = bytes.len()
+            + store.len() * store.width()? as usize
+            + (registry.metadata.len() + registry.shared.len()) * size_of::<i64>()
+            + entries.tables.len() * size_of::<DuckDbTableMeta>();
+        Ok(Step::Ready(
+            Catalog {
+                entries,
+                registry,
+                store,
+            },
+            weight,
+        ))
+    })
+    .keyed_range::<Catalog>(prefix, 0);
+    Cell::read(
+        (catalog, Vec::<Cell<ByteBuffer>>::new()),
+        move |(catalog, inputs)| {
+            let mut meta = catalog.entries.table(&name)?.clone();
+            let store = catalog.store.overlay(&[]);
             let mut stats = Vec::new();
             if meta.table_pointer.is_valid() {
                 let mut cursor = DirectoryCursor::default();
-                read(&store, &mut inputs, || {
+                let mut inputs = inputs.map(Buffer::Shared);
+                match read(&store, &mut inputs, || {
                     cursor.read_table(
                         meta.table_pointer,
                         &meta.columns,
@@ -60,39 +95,37 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
                         &mut stats,
                         &mut meta.row_groups,
                     )
-                })?;
+                }) {
+                    Err(MetaReadError::NeedBlock(id)) => {
+                        return Ok(Step::More(vec![Blocks::verified(object, &store, id)?]));
+                    }
+                    Err(MetaReadError::Corrupt(error)) => return Err(error),
+                    Ok(()) => {}
+                }
             }
-            Ok((registry, meta, stats))
-        };
-        let (mut registry, meta, stats) = match parse() {
-            Err(MetaReadError::NeedBlock(id)) => {
-                return Ok(Step::More(vec![span(object, &store, id)?]));
-            }
-            Err(MetaReadError::Corrupt(error)) => return Err(error),
-            Ok(data) => data,
-        };
-        // Blocks already supplying the catalog or directory are available in every overlay.
-        registry.metadata.retain(|id| !store.contains(*id));
-        let blocks = Blocks::new(object, header, registry)?;
-        let pointers: usize = meta
-            .row_groups
-            .iter()
-            .map(|group| group.column_pointers.len())
-            .sum();
-        let weight = blocks.weight()
-            + store.len() * store.width()? as usize
-            + meta.row_groups.len() * size_of::<DuckDbRowGroupMeta>()
-            + pointers * size_of::<MetaBlockPointer>()
-            + stats.len() * size_of::<Option<DuckDbStats>>();
-        let table = Table {
-            meta,
-            session: session.clone(),
-            blocks,
-            store,
-            stats,
-        };
-        Ok(Step::Ready(file::plan(Arc::new(table))?, weight))
-    })
+            let mut registry = catalog.registry.clone();
+            registry.metadata.retain(|id| !store.contains(*id));
+            let blocks = Blocks::new(object, store.file_header()?.clone(), registry)?;
+            let pointers: usize = meta
+                .row_groups
+                .iter()
+                .map(|group| group.column_pointers.len())
+                .sum();
+            let weight = blocks.weight()
+                + store.len() * store.width()? as usize
+                + meta.row_groups.len() * size_of::<DuckDbRowGroupMeta>()
+                + pointers * size_of::<MetaBlockPointer>()
+                + stats.len() * size_of::<Option<DuckDbStats>>();
+            let table = Table {
+                meta,
+                session: session.clone(),
+                blocks,
+                store,
+                stats,
+            };
+            Ok(Step::Ready(file::plan(Arc::new(table))?, weight))
+        },
+    )
 }
 
 impl Table {
@@ -110,14 +143,15 @@ impl Table {
         let first = if self.store.contains(id) {
             vec![]
         } else {
-            vec![Buffer::Shared(self.blocks.shared_block(id)?)]
+            vec![self.blocks.shared_block(id)?]
         };
-        Ok(Cell::read(first, move |mut inputs| {
+        Ok(Cell::read(first, move |inputs| {
+            let mut inputs = inputs.map(Buffer::Shared);
             let store = table.store.overlay(&[]);
             Ok(match read(&store, &mut inputs, || parse(&table, &store)) {
                 Ok((value, weight)) => Step::Ready(value, weight),
                 Err(MetaReadError::NeedBlock(id)) => {
-                    Step::More(vec![table.blocks.continuation(id)?])
+                    Step::More(vec![table.blocks.shared_block(id)?])
                 }
                 Err(MetaReadError::Corrupt(error)) => return Err(error),
             })
