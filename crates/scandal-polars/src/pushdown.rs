@@ -41,7 +41,7 @@ enum Operation {
         nulls: bool,
     },
     Aggregate {
-        keys: Vec<String>,
+        keys: Vec<Value>,
         measures: Vec<(String, Option<Value>)>,
     },
     Rows {
@@ -56,7 +56,7 @@ enum Rows {
     First(u64),
     All,
     Top {
-        keys: Vec<(String, bool, bool)>,
+        keys: Vec<(Value, bool, bool)>,
         offset: u64,
         limit: u64,
         stable: bool,
@@ -190,15 +190,15 @@ impl Table {
             Operation::Aggregate { keys, measures } => {
                 let keys = keys
                     .into_iter()
-                    .map(|name| col(name).bind(dtype).ok())
+                    .map(|expr| self.output(&expr)?.bind(dtype).ok())
                     .collect::<Option<Vec<_>>>()?;
                 let measures = measures
                     .into_iter()
-                    .map(|(kind, name)| {
+                    .map(|(kind, value)| {
                         if kind == "len" {
                             return Some(AggRequest::row_count());
                         }
-                        let input = self.output(&name?)?.bind(dtype).ok()?;
+                        let input = self.output(&value?)?.bind(dtype).ok()?;
                         let func = match kind.as_str() {
                             "count" => Count.bind(NumericalAggregateOpts { skip_nans: false }),
                             "min" => Min.bind(NumericalAggregateOpts::skip_nans()),
@@ -263,9 +263,9 @@ impl Table {
                     } => {
                         let keys = keys
                             .into_iter()
-                            .map(|(name, descending, nulls_last)| {
+                            .map(|(expr, descending, nulls_last)| {
                                 let key = OrderKey {
-                                    expr: col(name).bind(dtype).ok()?,
+                                    expr: self.output(&expr)?.bind(dtype).ok()?,
                                     descending,
                                     nulls_first: !nulls_last,
                                 };

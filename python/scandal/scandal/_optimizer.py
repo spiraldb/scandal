@@ -154,7 +154,9 @@ def _aggregate(v, node, schema):
         if (node.apply or node.maintain_order or opts.dynamic is not None
                 or opts.rolling is not None or opts.slice is not None):
             raise Unsupported
-        keys = [_column(v, key.node) for key in node.keys]
+        keys = [_expr(v, key.node) for key in node.keys]
+        if not all(map(_has_column, keys)):
+            raise Unsupported
         if any(schema[key.output_name].is_nested() for key in node.keys):
             raise Unsupported
         aggs = node.aggs
@@ -175,10 +177,10 @@ def _aggregate(v, node, schema):
         if isinstance(e, ex.Len):
             value = partial("len", None).sum().cast(dtype)
         elif isinstance(e, ex.Agg) and len(e.arguments) == 1 and e.options is False:
-            name = _expr(v, e.arguments[0])
-            if not _has_column(name):
+            argument = _expr(v, e.arguments[0])
+            if not _has_column(argument):
                 raise Unsupported
-            part = partial(e.name, name)
+            part = partial(e.name, argument)
             if e.name == "count":
                 value = part.sum().cast(dtype)
             elif e.name == "sum" and dtype.is_integer():
@@ -187,7 +189,7 @@ def _aggregate(v, node, schema):
                 value = part.min() if e.name == "min" else part.max()
                 if dtype.is_float():
                     # A group with only NaNs and nulls has no numeric extremum.
-                    present = partial("count", name).sum() > 0
+                    present = partial("count", argument).sum() > 0
                     value = value.fill_null(pl.when(present).then(pl.lit(float("nan"), dtype)))
             else:
                 raise Unsupported
@@ -317,7 +319,13 @@ def _rewrite(v):
     if not isinstance(node, ir.Sort):
         raise Unsupported
     stable, last, descending = node.sort_options
-    names = [_column(v, e.node) for e in node.by_column]
+    expressions = [_expr(v, e.node) for e in node.by_column]
+    if not all(map(_has_column, expressions)):
+        raise Unsupported
+    try:
+        names = [pl.Expr.deserialize(json.dumps(e).encode(), format="json") for e in expressions]
+    except (ValueError, pl.exceptions.PolarsError) as exc:
+        raise Unsupported from exc
     if node.slice is None:
         v.set_node(node.input)
         frame = _rewrite(v)
@@ -325,7 +333,7 @@ def _rewrite(v):
         offset, limit, _ = node.slice
         if offset < 0:
             raise Unsupported
-        keys = list(zip(names, descending, last, strict=True))
+        keys = list(zip(expressions, descending, last, strict=True))
         top = dict(keys=keys, limit=limit, offset=offset, stable=stable)
         try:
             frame = _batches(_rows(v, node.input, schema, {"Top": top}))

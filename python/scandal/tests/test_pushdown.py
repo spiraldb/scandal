@@ -145,3 +145,28 @@ class Pushdown(unittest.TestCase):
         duplicate = self.ours.join(pl.LazyFrame({"k": [1]}), on="k", validate="1:m")
         with self.assertRaises(pl.exceptions.ComputeError):
             scandal.collect(duplicate, engine="in-memory")
+
+    def test_computed_keys(self):
+        self.compare(lambda q: q.sort(col("i") + 1, "id").head(15))
+        self.compare(lambda q: q.group_by((col("k") * 3).alias("triple")).agg(
+            pl.len(), col("i").sum()
+        ).sort("triple"))
+
+    def test_empty_file(self):
+        path = self.path.with_name("empty.parquet")
+        pl.DataFrame(schema=self.native.collect_schema()).write_parquet(path)
+        source = scandal.scan_parquet(path)
+        for plan in (
+            lambda q: q.sort("f", "id").head(12),
+            lambda q: q.select(pl.len(), col("t").sum(), col("f").min()),
+            lambda q: q.group_by("s").agg(col("i").sum(), pl.len()),
+            lambda q: q.select((col("id") + 1).alias("x")),
+            lambda q: q.explode("items"),
+            lambda q: q.slice(4, 9),
+            lambda q: q.join(pl.LazyFrame({"id": [0]}), on="id", how="semi"),
+        ):
+            for engine in ("streaming", "in-memory"):
+                assert_frame_equal(
+                    scandal.collect(plan(source), engine=engine),
+                    plan(pl.scan_parquet(path)).collect(engine=engine),
+                )
