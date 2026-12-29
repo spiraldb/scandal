@@ -280,7 +280,7 @@ impl TableMetadata {
             estimated_rows: snapshot.summary.as_ref().and_then(Summary::estimated_rows),
             table_uuid: self.table_uuid.clone(),
             name_mapping: self.properties.mapping.as_ref().map(Arc::clone),
-            file_mapping: NameMapping::for_files(self, schema)?,
+            file_mapping: NameMapping::for_files(self),
             snapshot_id: id,
             sequence_number: snapshot.sequence_number,
             schema: schema.clone(),

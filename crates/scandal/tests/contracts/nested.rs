@@ -1,8 +1,11 @@
 use super::*;
 use scandal::plan::AggRequest;
+use scandal::plan::{Directory, Names, SchemaEvolution, TargetField};
 use scandal::plan::{Span, Step};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::count::Count};
 use vortex_array::arrays::BoolArray;
+use vortex_error::VortexResult;
+use vortex_expr::eq;
 use vortex_expr::get_item;
 
 #[test]
@@ -160,4 +163,117 @@ fn a_null_at_any_of_sixteen_levels_hides_the_leaf() {
     assert_eq!(out.len(), 17);
     assert!(out[..16].iter().all(|row| row[0].is_null()));
     assert_eq!(out[16][0].as_primitive().as_::<i64>(), Some(16));
+}
+
+#[test]
+fn mapped_paths_share_evidence_and_skip_unselected_siblings() -> VortexResult<()> {
+    let p = nested(delayed(ints(0..4), 100));
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let zones = Cell::ready(ZoneTable::from_zones(
+        ints([0]).dtype().clone(),
+        [4].into(),
+        &[Zone {
+            min: Some(20i64.into()),
+            ..Zone::default()
+        }],
+        &mut ctx,
+    )?);
+    let file = Arc::new(
+        Arc::into_inner(p)
+            .unwrap()
+            .with_evidence(Evidence::Zones(Arc::new(move |path| {
+                (path == [FieldOrdinal(0), FieldOrdinal(1)]).then(|| zones.clone())
+            }))),
+    );
+    let same = SchemaEvolution::new(file.dtype().clone())?;
+    let map = same.resolve_fields(file.dtype(), &[], Names::Exact)?;
+    assert!(Arc::ptr_eq(
+        &file,
+        &file.project_file(same.table_dtype(), map)?
+    ));
+
+    let dtype = DType::struct_(
+        [
+            ("first", ints([0]).dtype().clone()),
+            ("spare", ints([0]).dtype().clone()),
+        ],
+        Nullability::Nullable,
+    );
+    let mut field = TargetField::new("a", dtype);
+    field.children[0].physical_name = Some("y".into());
+    field.children[1].physical_name = Some("x".into());
+    let table = SchemaEvolution::from_fields(vec![field], Nullability::NonNullable);
+    let map = table.resolve_fields(file.dtype(), &[], Names::Exact)?;
+    let plan = file.project_file(table.table_dtype(), map)?;
+    let emit = Path::project(
+        plan.dtype(),
+        vec![Path::from(&[FieldOrdinal(0), FieldOrdinal(0)][..])],
+    )?;
+    let (rows, reads) = run(
+        plan.clone(),
+        emit.clone(),
+        Some(eq(get_item("first", col("a")), lit(2i64))),
+        Wanted::All,
+    );
+    assert!(rows.is_empty() && reads.is_empty(), "{reads:?}");
+    let (rows, reads) = run(plan, emit, None, Wanted::All);
+    assert_eq!(reads, [200]);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row[0].as_primitive().as_::<i64>())
+            .collect::<Vec<_>>(),
+        [Some(20), None, Some(22), Some(23)]
+    );
+    Ok(())
+}
+
+#[test]
+fn union_matches_names_inside_nullable_structs() -> VortexResult<()> {
+    let a = nested(delayed(ints(0..4), 100));
+    let y = ColumnPlan::resident(PrimitiveArray::from_iter([31i32, 32]).into_array());
+    let fields = vec![ints([7, 8]), y];
+    let ty = DType::struct_(
+        [
+            ("extra", fields[0].dtype().clone()),
+            ("Y", fields[1].dtype().clone()),
+        ],
+        Nullability::NonNullable,
+    );
+    let b = group(vec![Arc::new(ColumnPlan::structure(
+        2,
+        ty,
+        Children::resident(fields),
+        None,
+    )?)]);
+    let plan = Directory::union(
+        vec![a, b],
+        vec![],
+        &mut ExecutionCtx::new(SESSION.clone()),
+        Names::AsciiInsensitive,
+    )?;
+    let path = |i| Path::from(&[FieldOrdinal(0), FieldOrdinal(i)][..]);
+    let emit = Path::project(plan.dtype(), vec![path(1), path(3)])?;
+    let (rows, reads) = run(plan, emit, None, Wanted::All);
+    assert_eq!(reads, [200]);
+    let actual = rows
+        .iter()
+        .map(|row| {
+            (
+                row[0].as_primitive().as_::<i64>(),
+                row[1].as_primitive().as_::<i64>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            (Some(20), None),
+            (None, None),
+            (Some(22), None),
+            (Some(23), None),
+            (Some(31), Some(7)),
+            (Some(32), Some(8))
+        ]
+    );
+    Ok(())
 }

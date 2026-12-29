@@ -1488,13 +1488,22 @@ fn bucket_rejects_before_footers() -> VortexResult<()> {
 }
 
 #[test]
-fn nested_parquet_ids_must_match_the_selected_schema() -> VortexResult<()> {
+fn nested_parquet_evolution_follows_ids_and_defaults() -> VortexResult<()> {
     let session = new_scan_session();
     let mut meta: serde_json::Value = serde_json::from_slice(common::TABLE).unwrap();
-    meta["schemas"][0]["fields"][0]["type"] = json!({"type":"struct", "fields":[
-        {"id":5,"name":"a","type":"int","required":true},
-        {"id":6,"name":"b","type":"int","required":true}
-    ]});
+    meta["schemas"][0]["fields"][0] = json!({"id":1,"name":"x","required":false,"type":{"type":"struct","fields":[
+        {"id":5,"name":"renamed","type":"long","required":true},
+        {"id":6,"name":"a","type":"int","required":false},
+        {"id":8,"name":"new","type":"long","required":true,"initial-default":42}
+    ]}});
+    meta["properties"]["schema.name-mapping.default"] = json!(
+        json!([
+            {"field-id":1,"names":["old"],"fields":[
+                {"field-id":5,"names":["b"]},{"field-id":6,"names":["a"]}
+            ]}
+        ])
+        .to_string()
+    );
     let mut table = Table::default();
     table.data(
         &[(1, None, 13, 2), (2, None, 13, 2)],
@@ -1503,16 +1512,18 @@ fn nested_parquet_ids_must_match_the_selected_schema() -> VortexResult<()> {
         false,
         false,
     );
-    table.data[0]["data_file"]["lower_bounds"] = json!([]);
-    for ids in [[5, 6], [6, 5], [5, 7]] {
+    table.data[0]["data_file"]["lower_bounds"] = json!([{"key":5,"value":1i32.to_le_bytes()}]);
+    for ids in [[5, 6], [6, 5], [5, 7], [0, 0], [6, 0], [5, 5]] {
         let children = ["a", "b"]
             .into_iter()
             .zip(ids)
             .map(|(name, id)| {
                 let mut field = Field::new(name, DataType::Int32, false);
-                field
-                    .metadata_mut()
-                    .insert("PARQUET:field_id", id.to_string());
+                if id != 0 {
+                    field
+                        .metadata_mut()
+                        .insert("PARQUET:field_id", id.to_string());
+                }
                 field
             })
             .collect::<Vec<_>>();
@@ -1522,9 +1533,9 @@ fn nested_parquet_ids_must_match_the_selected_schema() -> VortexResult<()> {
                 Arc::new(Int32Array::from(vec![100, 200])),
                 Arc::new(Int32Array::from(vec![1, 2])),
             ],
-            None,
+            Some(vec![true, false].into()),
         )?;
-        table.objects[0] = common::parquet(vec![("old", Some(1), Arc::new(array))], 2, false);
+        table.objects[0] = common::parquet(vec![("before", Some(1), Arc::new(array))], 2, false);
         table.data[0]["data_file"]["file_size_in_bytes"] = json!(table.objects[0].len());
         let plan = table.with_metadata(&session, 10, meta.clone())?;
         let query = Query {
@@ -1534,17 +1545,61 @@ fn nested_parquet_ids_must_match_the_selected_schema() -> VortexResult<()> {
             ordered: true,
             wanted: Wanted::All,
         };
+        let excluded = Query {
+            emit: query.emit.clone(),
+            filter: Some(
+                lt(vortex_expr::get_item("renamed", col("x")), lit(0i64)).bind(plan.dtype())?,
+            ),
+            rows: None,
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        let result = image::scan(
+            plan.clone(),
+            excluded,
+            &session,
+            Default::default(),
+            |_, _| panic!("manifest excludes file"),
+        )?;
+        assert!(result.batches.is_empty());
         let out = image::scan(plan, query, &session, Default::default(), |_, span| {
             Ok(ByteBuffer::copy_from(
                 &table.objects[0][span.start as usize..span.end as usize],
             ))
         });
-        if ids == [5, 6] {
-            assert_eq!(out?.batches[0].array.len(), 2);
-        } else {
-            let err = out.err().expect("mismatched child IDs").to_string();
-            assert!(err.contains("nested Iceberg field IDs"), "{err}");
+        if ids == [5, 5] {
+            assert!(out.is_err_and(|e| e.to_string().contains("duplicate physical field ID")));
+            continue;
         }
+        let mut rows = vec![];
+        let mut ctx = session.create_execution_ctx();
+        for batch in out?.batches {
+            for i in 0..batch.array.len() {
+                rows.push(
+                    batch
+                        .array
+                        .execute_scalar(i, &mut ctx)?
+                        .as_struct()
+                        .field("x")
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].is_null());
+        let row = rows[0].as_struct();
+        let expected = if ids[0] == 5 { 100 } else { 1 };
+        assert_eq!(row.field("renamed"), Some(Scalar::from(expected as i64)));
+        assert_eq!(row.field("new"), Some(Scalar::from(42i64)));
+        let second = row.field("a").unwrap().as_primitive().typed_value::<i32>();
+        assert_eq!(
+            second,
+            match ids {
+                [5, 7] => None,
+                [5, 6] => Some(1),
+                _ => Some(100),
+            }
+        );
     }
     Ok(())
 }

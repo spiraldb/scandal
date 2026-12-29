@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
-use scandal::plan::{Cell, ColumnPlan as Plan, Step};
+use scandal::plan::{Cell, ColumnPlan as Plan, PhysicalPath as Column, Step};
 use vortex_array::dtype::{DType, Nullability::NonNullable};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
@@ -100,14 +100,8 @@ impl Leaf {
     }
 }
 
-/// One value column with the validity of every enclosing row struct.
-pub(super) struct Column {
-    pub values: Arc<Plan>,
-    pub flags: Vec<Arc<Plan>>,
-}
-
-impl Column {
-    fn packed(node: &Node, depth: usize, rows: u64, cell: Cell<Self>) -> Self {
+impl Node {
+    fn packed(&self, depth: usize, rows: u64, cell: Cell<Column>) -> Column {
         let build = |ty, flag: Option<usize>| {
             let get = Cell::read(cell.clone(), move |column| {
                 let part = flag.map_or(&column.values, |i| &column.flags[i]);
@@ -115,26 +109,26 @@ impl Column {
             });
             Arc::new(Plan::packed(rows, ty, get))
         };
-        Self {
-            values: build(node.dtype.clone(), None),
+        Column {
+            values: build(self.dtype.clone(), None),
             flags: (0..depth)
                 .map(|j| build(DType::Bool(NonNullable), Some(j)))
                 .collect(),
         }
     }
 
-    fn concat(node: &Node, depth: usize, parts: Vec<(u64, Cell<Self>)>) -> VortexResult<Self> {
+    fn concat(&self, depth: usize, parts: Vec<(u64, Cell<Column>)>) -> VortexResult<Column> {
         let mut flags = vec![vec![]; depth];
         let mut values = Vec::new();
         for (rows, cell) in parts {
-            let column = Self::packed(node, depth, rows, cell);
+            let column = self.packed(depth, rows, cell);
             for (out, flag) in flags.iter_mut().zip(column.flags) {
                 out.push(flag);
             }
             values.push(column.values);
         }
-        Ok(Self {
-            values: Arc::new(Plan::concat(node.dtype.clone(), values)?),
+        Ok(Column {
+            values: Arc::new(Plan::concat(self.dtype.clone(), values)?),
             flags: flags
                 .into_iter()
                 .map(|parts| Plan::concat(DType::Bool(NonNullable), parts).map(Arc::new))
@@ -142,13 +136,13 @@ impl Column {
         })
     }
 
-    pub fn open(node: Node, leaves: Vec<Leaf>, depth: usize, rows: u64) -> Cell<Self> {
+    pub(super) fn open(self, leaves: Vec<Leaf>, depth: usize, rows: u64) -> Cell<Column> {
         let metadata = leaves
             .iter()
             .map(|leaf| leaf.metadata.clone())
             .collect::<Vec<_>>();
         let leaves: Arc<[_]> = leaves.into();
-        let node = Arc::new(node);
+        let node = Arc::new(self);
         Cell::read(metadata, move |infos| {
             let pages = infos
                 .zip(leaves.iter())
@@ -183,7 +177,7 @@ impl Column {
                 parts.push((end - start, cell));
                 start = end;
             }
-            Ok(Step::Ready(Self::concat(&node, depth, parts)?, 0))
+            Ok(Step::Ready(node.concat(depth, parts)?, 0))
         })
     }
 }
@@ -222,7 +216,7 @@ impl Group {
             .windows(2)
             .map(|w| Ok((w[1] - w[0], self.window(w[0]..w[1])?)))
             .collect::<VortexResult<_>>()?;
-        Column::concat(&self.node, self.depth, windows)
+        self.node.concat(self.depth, windows)
     }
 
     /// A zipped page has one address per row. Construct recipes only for
@@ -240,7 +234,7 @@ impl Group {
                 if slot.get().is_none() {
                     let row = range.start + i as u64;
                     let cell = group.window(row..row + 1)?;
-                    let column = Column::packed(&group.node, group.depth, 1, cell);
+                    let column = group.node.packed(group.depth, 1, cell);
                     let _ = slot.set(column);
                 }
                 let column = slot.get().ok_or_else(|| vortex_err!("missing Lance row"))?;

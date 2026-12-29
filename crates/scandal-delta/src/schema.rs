@@ -1,13 +1,13 @@
 //! A single logical schema for the log's physical statistics and Parquet fields.
 mod metrics;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, TimeUnit};
-use scandal::plan::{FieldMapping, Plan, SchemaEvolution, TargetField};
+use scandal::plan::{FieldOrdinal, Names, Plan, SchemaEvolution, TargetField};
 use serde_json::Value;
-use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
+use vortex_array::dtype::{DType, Nullability};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -15,15 +15,13 @@ use vortex_session::VortexSession;
 pub(crate) use metrics::{Metrics, Parsed};
 
 pub(crate) struct Schema {
-    pub dtype: DType,
-    columns: Vec<Column>,
-    stored: SchemaEvolution,
-    by_id: bool,
+    pub table: SchemaEvolution,
+    pub columns: BTreeMap<Vec<FieldOrdinal>, Column>,
 }
 
-struct Column {
-    physical: String,
-    dtype: DType,
+pub(crate) struct Column {
+    physical: Vec<String>,
+    pub dtype: DType,
     partition: bool,
     widened_float: bool,
 }
@@ -65,89 +63,135 @@ impl Schema {
                     .ok_or_else(|| vortex_err!("invalid Delta partition column"))
             })
             .collect::<VortexResult<BTreeSet<_>>>()?;
-        let mut names = Vec::new();
-        let mut columns = Vec::new();
+        let mut mapping = Mapping {
+            mode: &mode,
+            widening,
+            session,
+            ids: BTreeSet::new(),
+            columns: BTreeMap::new(),
+        };
         let mut targets = Vec::new();
         let mut physical_names = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        for field in fields(&schema)? {
-            let arrow = arrow_field(field, widening)?;
+        for (i, field) in fields(&schema)?.iter().enumerate() {
+            let arrow = arrow_field(field)?;
             let name = arrow.name().as_str();
             let dtype = session.arrow().from_arrow_field(&arrow)?;
-            let meta = &field["metadata"];
-            let physical = if mode == "none" {
-                name
-            } else {
-                vortex_ensure!(
-                    !dtype.is_nested(),
-                    "Delta column mapping on nested field {name} is unsupported"
-                );
-                meta["delta.columnMapping.physicalName"]
-                    .as_str()
-                    .ok_or_else(|| vortex_err!("missing physical name for Delta field {name}"))?
-            };
-            vortex_ensure!(
-                physical_names.insert(physical.to_owned()),
-                "duplicate Delta physical name {physical}"
-            );
-            let mut target = TargetField::new(physical, dtype.clone());
-            if mode == "id" {
-                let id = meta["delta.columnMapping.id"]
-                    .as_u64()
-                    .and_then(|v| i32::try_from(v).ok())
-                    .ok_or_else(|| vortex_err!("invalid Delta field id for {name}"))?;
-                vortex_ensure!(ids.insert(id), "duplicate Delta field id {id}");
-                target = target.with_field_id(id);
-            }
             let partition = partitions.remove(name);
-            if !partition {
-                targets.push(target);
-            }
-            names.push(FieldName::from(name));
-            let widened_float = match widening {
-                Some(feature) => validate_changes(feature, field, &dtype, session)?,
-                None => false,
-            };
-            columns.push(Column {
-                physical: physical.to_owned(),
-                dtype,
+            let mut target = TargetField::new(name, dtype);
+            mapping.field(
+                field,
+                &mut target,
                 partition,
-                widened_float,
-            });
+                &mut vec![FieldOrdinal(i)],
+                &mut vec![],
+            )?;
+            vortex_ensure!(
+                physical_names.insert(target.storage_name().clone()),
+                "duplicate Delta physical name {}",
+                target.storage_name()
+            );
+            targets.push(target);
         }
         vortex_ensure!(
             partitions.is_empty(),
             "unknown Delta partition columns {partitions:?}"
         );
-        let types = columns.iter().map(|c| c.dtype.clone()).collect();
+
         Ok(Self {
-            dtype: DType::Struct(
-                StructFields::try_new(names.into(), types)?,
-                Nullability::NonNullable,
-            ),
-            columns,
-            stored: SchemaEvolution::from_fields(targets, Nullability::NonNullable),
-            by_id: mode == "id",
+            columns: mapping.columns,
+            table: SchemaEvolution::from_fields(targets, Nullability::NonNullable),
         })
     }
 
-    pub fn bind(
-        &self,
-        file: &Arc<Plan>,
-        metrics: &Metrics,
-        session: &VortexSession,
-    ) -> VortexResult<Arc<Plan>> {
-        let ids = file
-            .field_ids()
-            .filter(|_| self.by_id)
-            .map(|fields| fields.iter().map(|f| f.id).collect::<Vec<_>>());
-        let mut mapping = self
-            .stored
-            .resolve_fields(file.dtype(), ids.as_deref(), self.by_id)?;
-        for (index, value) in &metrics.constants {
-            mapping.insert(*index, FieldMapping::Constant(value.clone()));
+    pub fn bind(&self, file: &Arc<Plan>, metrics: &Metrics) -> VortexResult<Arc<Plan>> {
+        self.table.bind_file(file, Names::Exact, &metrics.constants)
+    }
+}
+
+struct Mapping<'a> {
+    mode: &'a str,
+    widening: Option<&'a str>,
+    session: &'a VortexSession,
+    ids: BTreeSet<i32>,
+    columns: BTreeMap<Vec<FieldOrdinal>, Column>,
+}
+
+impl Mapping<'_> {
+    fn field(
+        &mut self,
+        field: &Value,
+        target: &mut TargetField,
+        partition: bool,
+        path: &mut Vec<FieldOrdinal>,
+        physical: &mut Vec<String>,
+    ) -> VortexResult<()> {
+        let meta = &field["metadata"];
+        if self.mode != "none" {
+            target.physical_name = Some(
+                meta["delta.columnMapping.physicalName"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        vortex_err!("missing physical name for Delta field {}", target.name)
+                    })?
+                    .into(),
+            );
         }
-        file.project_file(&self.dtype, mapping, session)
+        if self.mode == "id" {
+            let id = meta["delta.columnMapping.id"]
+                .as_u64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| vortex_err!("invalid Delta field ID for {}", target.name))?;
+            vortex_ensure!(self.ids.insert(id), "duplicate Delta field id {id}");
+            target.field_id = Some(id);
+        }
+        let widened_float = match self.widening {
+            Some(feature) => validate_changes(feature, field, &target.dtype, self.session)?,
+            None => false,
+        };
+        physical.push(target.storage_name().as_ref().to_owned());
+        if path.len() == physical.len() && !target.dtype.is_nested() {
+            self.columns.insert(
+                path.clone(),
+                Column {
+                    physical: physical.clone(),
+                    dtype: target.dtype.clone(),
+                    partition,
+                    widened_float,
+                },
+            );
+        }
+        self.children(&field["type"], target, path, physical)?;
+        physical.pop();
+        Ok(())
+    }
+
+    fn children(
+        &mut self,
+        ty: &Value,
+        target: &mut TargetField,
+        path: &mut Vec<FieldOrdinal>,
+        physical: &mut Vec<String>,
+    ) -> VortexResult<()> {
+        if ty["type"] == "struct" {
+            let mut names = BTreeSet::new();
+            for (i, (child, field)) in target.children.iter_mut().zip(fields(ty)?).enumerate() {
+                path.push(FieldOrdinal(i));
+                self.field(field, child, false, path, physical)?;
+                vortex_ensure!(
+                    names.insert(child.storage_name().clone()),
+                    "duplicate Delta physical name {}",
+                    child.storage_name()
+                );
+                path.pop();
+            }
+        } else {
+            for child in &mut target.children {
+                path.push(FieldOrdinal(0));
+                self.children(&ty[format!("{}Type", child.name)], child, path, physical)?;
+                path.pop();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -173,8 +217,22 @@ fn validate_changes(
     let mut widened_float = false;
     for change in changes(feature, field)? {
         let name = &field["name"];
+        let mut target = target.clone();
+        for part in change["fieldPath"]
+            .as_str()
+            .unwrap_or("")
+            .split('.')
+            .filter(|p| !p.is_empty())
+        {
+            target = match (part, &target) {
+                ("element", DType::List(item, _)) => item.as_ref().clone(),
+                ("key", DType::Map(map, _)) => map.key_dtype(),
+                ("value", DType::Map(map, _)) => map.value_dtype(),
+                _ => vortex_bail!("invalid Delta {feature} fieldPath on {name}"),
+            };
+        }
         let dtype = |value: &Value| {
-            let ty = logical_type(value, None)
+            let ty = logical_type(value)
                 .map_err(|e| e.with_context(format!("invalid Delta {feature} change on {name}")))?;
             session
                 .arrow()
@@ -184,10 +242,9 @@ fn validate_changes(
         let to = dtype(&change["toType"])?;
         vortex_ensure!(
             !target.is_nested()
-                && change["fieldPath"].as_str().is_none_or(str::is_empty)
                 && from != to
                 && SchemaEvolution::is_safe_promotion(&from, &to)
-                && SchemaEvolution::is_safe_promotion(&to, target),
+                && SchemaEvolution::is_safe_promotion(&to, &target),
             "unsupported Delta {feature} on {name}: {} -> {}",
             change["fromType"],
             change["toType"]
@@ -205,18 +262,18 @@ fn fields(schema: &Value) -> VortexResult<&[Value]> {
         .ok_or_else(|| vortex_err!("missing Delta fields"))
 }
 
-fn arrow_field(field: &Value, widening: Option<&str>) -> VortexResult<Field> {
+fn arrow_field(field: &Value) -> VortexResult<Field> {
     let name = field["name"]
         .as_str()
         .ok_or_else(|| vortex_err!("missing Delta field name"))?;
     Ok(Field::new(
         name,
-        logical_type(&field["type"], widening)?,
+        logical_type(&field["type"])?,
         field["nullable"].as_bool().unwrap_or(true),
     ))
 }
 
-fn logical_type(value: &Value, widening: Option<&str>) -> VortexResult<DataType> {
+fn logical_type(value: &Value) -> VortexResult<DataType> {
     let name = value
         .as_str()
         .or_else(|| value["type"].as_str())
@@ -224,7 +281,7 @@ fn logical_type(value: &Value, widening: Option<&str>) -> VortexResult<DataType>
     let child = |name, key: &str, nullable| -> VortexResult<Arc<Field>> {
         Ok(Arc::new(Field::new(
             name,
-            logical_type(&value[key], widening)?,
+            logical_type(&value[key])?,
             nullable,
         )))
     };
@@ -246,16 +303,7 @@ fn logical_type(value: &Value, widening: Option<&str>) -> VortexResult<DataType>
         "struct" => DataType::Struct(
             fields(value)?
                 .iter()
-                .map(|field| {
-                    if let Some(feature) = widening {
-                        vortex_ensure!(
-                            changes(feature, field)?.is_empty(),
-                            "unsupported Delta {feature} on nested field {}",
-                            field["name"]
-                        );
-                    }
-                    arrow_field(field, widening)
-                })
+                .map(arrow_field)
                 .collect::<VortexResult<Vec<_>>>()?
                 .into(),
         ),

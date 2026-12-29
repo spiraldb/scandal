@@ -281,7 +281,7 @@ impl Checkpoint {
             } else {
                 self.field(&child, None, false)?
             };
-            fields.push((name.to_string(), field));
+            fields.push((name.as_ref().to_owned(), field));
         }
         Ok(Field::Struct { valid, fields })
     }
@@ -295,6 +295,7 @@ impl Field {
         arrays: &[Arc<ArrayRef>],
         ctx: &mut ExecutionCtx,
         out: &mut Parsed,
+        path: &mut Vec<String>,
     ) -> VortexResult<()> {
         let Self::Struct { valid, fields } = self else {
             vortex_bail!("invalid Delta checkpoint {group}")
@@ -309,13 +310,17 @@ impl Field {
                 Self::Column(i) => {
                     let value = arrays[*i].execute_scalar(row, ctx)?;
                     if !value.is_null() {
-                        out.insert(group, name, value);
+                        out.insert(group, path, name, value);
                     }
                 }
                 Self::Struct { .. } if group == "stats_parsed" => {
-                    child.typed(name, row, arrays, ctx, out)?
+                    child.typed(name, row, arrays, ctx, out, path)?
                 }
-                Self::Struct { .. } => (),
+                Self::Struct { .. } => {
+                    path.push(name.clone());
+                    child.typed(group, row, arrays, ctx, out, path)?;
+                    path.pop();
+                }
             }
         }
         Ok(())
@@ -345,6 +350,7 @@ impl Field {
                             arrays,
                             ctx,
                             parsed.get_or_insert_with(Parsed::default),
+                            &mut vec![],
                         )?;
                     } else {
                         value.insert(name.clone(), child.value(row, arrays, ctx, parsed)?);

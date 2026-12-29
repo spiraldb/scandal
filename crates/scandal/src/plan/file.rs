@@ -2,18 +2,18 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::plan::SchemaEvolution;
 use rustc_hash::FxHashSet;
-use vortex_array::builtins::ArrayBuiltins;
+
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
+
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::{Children, ColumnPlan, FieldOrdinal, Plan, Shape};
+use super::{Cell, Children, ColumnPlan, FieldOrdinal, FieldPath, Plan, Shape, Step, TargetField};
 
-type BindFields<T> = fn(&[Option<(&T, usize)>], &DType) -> VortexResult<ColumnPlan>;
+type BindFields<T> = fn(&[Option<(&T, usize)>], &DType, usize) -> VortexResult<PhysicalPath>;
 type Layout = [Option<(usize, usize)>];
-type Bind = dyn Fn(&[Arc<Plan>], &Layout, &DType) -> VortexResult<ColumnPlan> + Send + Sync;
+type Bind =
+    dyn Fn(&[Arc<Plan>], &Layout, &DType, usize) -> VortexResult<PhysicalPath> + Send + Sync;
 
 struct PhysicalField {
     file: Box<dyn Any + Send + Sync>,
@@ -26,14 +26,15 @@ pub(super) struct FileMetadata {
     field_ids: Option<Vec<FieldIds>>,
     columns: Option<Vec<Option<usize>>>,
     physical: Option<PhysicalField>,
-    validity_sources: Vec<(Vec<FieldOrdinal>, Arc<ColumnPlan>)>,
+    pub(super) validity_sources: Vec<(Vec<FieldOrdinal>, Arc<ColumnPlan>)>,
 }
 
 /// Logical field IDs recorded in a file. Native storage IDs belong to the file reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FieldIds {
     pub id: Option<i32>,
-    /// Descendant IDs in schema preorder, including list elements and map keys and values.
-    pub child_ids: Vec<Option<i32>>,
+    /// Struct fields, a list element, or a map key and value, in file order.
+    pub children: Vec<Self>,
 }
 
 impl Plan {
@@ -78,7 +79,7 @@ impl Plan {
     ) -> Self {
         self.file_metadata.get_or_insert_default().physical = Some(PhysicalField {
             file: Box::new(file),
-            bind: Box::new(move |files, columns, target| {
+            bind: Box::new(move |files, columns, target, depth| {
                 let mut inputs = Vec::with_capacity(columns.len());
                 for column in columns {
                     let Some((i, index)) = *column else {
@@ -92,38 +93,45 @@ impl Plan {
                         .ok_or_else(|| vortex_err!("missing or incompatible physical file {i}"))?;
                     inputs.push(Some((file, index)));
                 }
-                bind(&inputs, target)
+                bind(&inputs, target, depth)
             }),
         });
         self
     }
 
-    /// File and column indexes in target preorder. Leaves sharing a repeated
-    /// parent must be bound together even when they live in different files.
+    /// Only leaves of one repeated value share offset and element coordinates.
     pub fn physical_field(
         files: &[Arc<Plan>],
         columns: &[Option<(usize, usize)>],
         target: &DType,
-    ) -> VortexResult<Arc<ColumnPlan>> {
+        depth: usize,
+    ) -> VortexResult<PhysicalPath> {
         let first = files
             .first()
             .ok_or_else(|| vortex_err!("no physical files"))?;
-        let Some(physical) = first
+        if let Some(physical) = first
             .file_metadata
             .as_ref()
             .and_then(|m| m.physical.as_ref())
-        else {
-            let [Some((0, index))] = columns else {
-                vortex_bail!("file cannot bind nested physical columns")
-            };
-            return first.physical_column(*index, target);
-        };
-        let mut plan = (physical.bind)(files, columns, target)?;
-        for file in files {
-            plan.check(target, file.rows..=file.rows, "physical field")?;
-            plan.held.extend_from_slice(&file.held);
+        {
+            let mut path = (physical.bind)(files, columns, target, depth)?;
+            for plan in std::iter::once(&mut path.values).chain(&mut path.flags) {
+                if let Some(plan) = Arc::get_mut(plan) {
+                    for file in files {
+                        plan.held.extend_from_slice(&file.held);
+                    }
+                }
+            }
+            return Ok(path);
         }
-        Ok(Arc::new(plan))
+        let [Some((0, index))] = columns else {
+            vortex_bail!("file cannot bind nested physical columns")
+        };
+        vortex_ensure!(depth == 0, "file has no ancestor validity");
+        Ok(PhysicalPath {
+            values: first.physical_column(*index, target)?,
+            flags: vec![],
+        })
     }
 
     /// Visit the row tree in physical order, stopping at the first exclusion.
@@ -221,64 +229,6 @@ impl Plan {
         }
         Ok(result)
     }
-
-    pub(super) fn field_as(&self, ordinal: usize, target: DType) -> VortexResult<Arc<ColumnPlan>> {
-        let rows = self.rows();
-        let ty = self
-            .dtype()
-            .as_struct_fields()
-            .field_by_index(ordinal)
-            .ok_or_else(|| vortex_err!("missing field {ordinal}"))?;
-        vortex_ensure!(
-            SchemaEvolution::is_safe_promotion(&ty, &target) || ty.eq_ignore_nullability(&target),
-            "cannot read {ty} as {target}"
-        );
-        // A nullability-only widening uses the same validity wrapper for
-        // every reader. Ask for typed decoding on a value conversion or
-        // when a fragment manifest requires non-null values.
-        let child = if ty != target
-            && ty.as_nullable() != target
-            && !ty.is_nested()
-            && let Shape::Struct {
-                fields: Children::Lazy(get),
-            } = self.shape()
-        {
-            let child = get(ordinal, Some(&target))?;
-            vortex_ensure!(
-                child.rows() == rows && (child.dtype() == &ty || child.dtype() == &target),
-                "wrong field {ordinal} layout"
-            );
-            child
-        } else {
-            self.field(ordinal)?
-        };
-
-        if child.dtype() == &target {
-            Ok(child)
-        } else if child.dtype().as_nullable() == target {
-            // Widening a required column introduces no nulls in
-            // this file. Its page bounds and membership still apply.
-            let evidence = child.evidence.clone();
-            let mut widened = ColumnPlan::nullable(
-                child,
-                Arc::new(ColumnPlan::constant(rows, Scalar::from(true))),
-            )?;
-            widened.evidence = evidence;
-            Ok(Arc::new(widened))
-        } else {
-            vortex_ensure!(
-                SchemaEvolution::is_safe_promotion(child.dtype(), &target),
-                "cannot read {} as {target}",
-                child.dtype()
-            );
-            Ok(Arc::new(ColumnPlan::array(
-                rows,
-                target.clone(),
-                child.array_value()?,
-                move |array| array.as_ref().clone().cast(target.clone()),
-            )))
-        }
-    }
 }
 
 impl ColumnPlan {
@@ -318,5 +268,114 @@ impl ColumnPlan {
             }
         }
         self.clone()
+    }
+}
+
+/// One independently addressable column with its enclosing struct flags, outermost first.
+#[derive(Clone)]
+pub struct PhysicalPath {
+    pub values: Arc<ColumnPlan>,
+    pub flags: Vec<Arc<ColumnPlan>>,
+}
+
+impl PhysicalPath {
+    /// Each component can be opened independently from a common footer or page layout.
+    pub fn unopened(rows: u64, ty: DType, depth: usize, path: Cell<Self>) -> Self {
+        let part = |dtype, index: Option<usize>| {
+            let get = Cell::read(path.clone(), move |p| {
+                let plan = match index {
+                    Some(i) => p
+                        .flags
+                        .get(i)
+                        .ok_or_else(|| vortex_err!("missing ancestor flags"))?,
+                    None => &p.values,
+                };
+                Ok(Step::Ready(plan.clone(), 0))
+            });
+            Arc::new(ColumnPlan::unopened(rows, dtype, get))
+        };
+        Self {
+            values: part(ty, None),
+            flags: (0..depth)
+                .map(|i| part(DType::Bool(false.into()), Some(i)))
+                .collect(),
+        }
+    }
+}
+
+type Witnesses = Vec<(Vec<FieldOrdinal>, Vec<Arc<ColumnPlan>>)>;
+
+impl TargetField {
+    /// A manifest can locate a row path before opening any file. Repeated
+    /// values bind as a unit because their leaves share element coordinates.
+    pub fn bind_paths(
+        &self,
+        rows: u64,
+        mut locate: impl FnMut(&FieldPath, &DType) -> VortexResult<Option<PhysicalPath>>,
+    ) -> VortexResult<Arc<ColumnPlan>> {
+        let (plan, _) = self.paths(rows, &mut Vec::new(), &mut locate)?;
+        plan.map_or_else(|| self.absent(rows), Ok)
+    }
+
+    fn absent(&self, rows: u64) -> VortexResult<Arc<ColumnPlan>> {
+        Ok(Arc::new(ColumnPlan::constant(
+            rows,
+            self.default_value(None)?,
+        )))
+    }
+
+    fn paths(
+        &self,
+        rows: u64,
+        path: &mut Vec<FieldOrdinal>,
+        locate: &mut impl FnMut(&FieldPath, &DType) -> VortexResult<Option<PhysicalPath>>,
+    ) -> VortexResult<(Option<Arc<ColumnPlan>>, Witnesses)> {
+        let ty = &self.dtype;
+        let depth = path.len();
+        if !ty.is_struct() {
+            let Some(column) = locate(path, ty)? else {
+                return Ok((None, vec![]));
+            };
+            vortex_ensure!(column.flags.len() == depth, "missing ancestor flags");
+            return Ok((
+                Some(column.values.promote(ty)?),
+                vec![(path.clone(), column.flags)],
+            ));
+        }
+        let mut witnesses = Vec::new();
+        let mut children = Vec::new();
+        for (i, field) in self.children.iter().enumerate() {
+            path.push(FieldOrdinal(i));
+            let (child, sources) = field.paths(rows, path, locate)?;
+            path.pop();
+            children.push(child);
+            witnesses.extend(sources);
+        }
+        if witnesses.is_empty() {
+            return Ok((None, vec![]));
+        }
+        let valid = if ty.is_nullable() {
+            let sources = witnesses
+                .iter()
+                .map(|(p, flags)| (p[depth..].to_vec(), flags[depth].clone()))
+                .collect();
+            Some(ColumnPlan::struct_flags(sources)?)
+        } else {
+            None
+        };
+        let children = children
+            .into_iter()
+            .zip(&self.children)
+            .map(|(child, field)| child.map_or_else(|| field.absent(rows), Ok))
+            .collect::<VortexResult<_>>()?;
+        Ok((
+            Some(Arc::new(ColumnPlan::structure(
+                rows,
+                ty.clone(),
+                Children::resident(children),
+                valid,
+            )?)),
+            witnesses,
+        ))
     }
 }

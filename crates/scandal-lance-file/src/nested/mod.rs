@@ -8,15 +8,14 @@ mod tests;
 
 use std::sync::Arc;
 
-use blocks::Column;
 pub(crate) use blocks::Leaf;
 pub(crate) use blocks::{Block, Blocks};
 pub(crate) use levels::Parts;
 use levels::Path;
-use scandal::plan::{Cell, Children, ColumnPlan as Plan, FieldOrdinal, Step};
+use scandal::plan::{Children, ColumnPlan as Plan, PhysicalPath, SchemaEvolution, TargetField};
 use vortex_array::arrays::{FixedSizeListArray, ListViewArray, MapArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable};
-use vortex_array::scalar::Scalar;
+
 use vortex_array::validity::Validity;
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -45,16 +44,6 @@ struct Node {
     session: VortexSession,
 }
 
-type Witness = (Vec<FieldOrdinal>, Cell<Column>);
-
-fn absent(dtype: &DType, rows: u64) -> VortexResult<Plan> {
-    vortex_ensure!(
-        dtype.is_nullable(),
-        "missing required Lance field of type {dtype}"
-    );
-    Ok(Plan::constant(rows, Scalar::null(dtype.clone())))
-}
-
 pub(crate) struct Binding<'a> {
     pub session: &'a VortexSession,
     pub rows: u64,
@@ -62,66 +51,20 @@ pub(crate) struct Binding<'a> {
 }
 
 impl Binding<'_> {
-    pub fn bind(&mut self, dtype: &DType) -> VortexResult<Plan> {
-        let (plan, _) = self.field(dtype, 0)?;
-        plan.ok_or_else(|| vortex_err!("no Lance columns for {dtype}"))
+    pub fn bind(&mut self, dtype: &DType) -> VortexResult<Arc<Plan>> {
+        TargetField::new("", dtype.clone())
+            .bind_paths(self.rows, |path, ty| self.path(ty, path.len()).map(Some))
     }
 
-    fn field(&mut self, dtype: &DType, depth: usize) -> VortexResult<(Option<Plan>, Vec<Witness>)> {
-        let rows = self.rows;
-        if let DType::Struct(fields, nulls) = dtype {
-            let mut witnesses = Vec::new();
-            let mut children = Vec::new();
-            for (i, ty) in fields.fields().enumerate() {
-                let (child, sources) = self.field(&ty, depth + 1)?;
-                children.push((ty, child.map(Arc::new)));
-                for (mut path, source) in sources {
-                    path.insert(0, FieldOrdinal(i));
-                    witnesses.push((path, source));
-                }
-            }
-            if witnesses.is_empty() {
-                return Ok((None, vec![]));
-            }
-            let flags = if nulls.is_nullable() {
-                let sources = witnesses
-                    .iter()
-                    .map(|(path, source)| {
-                        let get = Cell::read(source.clone(), move |column| {
-                            Ok(Step::Ready(Arc::clone(&column.flags[depth]), 0))
-                        });
-                        (
-                            path.clone(),
-                            Arc::new(Plan::unopened(rows, DType::Bool(NonNullable), get)),
-                        )
-                    })
-                    .collect();
-                Some(Plan::struct_flags(sources)?)
-            } else {
-                None
-            };
-            let children = Children::new(move |i| {
-                let (ty, child) = &children[i];
-                match child {
-                    Some(child) => Ok(Arc::clone(child)),
-                    None => absent(ty, rows).map(Arc::new),
-                }
-            });
-            let plan = Plan::structure(rows, dtype.clone(), children, flags)?;
-            return Ok((Some(plan), witnesses));
-        }
+    pub fn path(&mut self, dtype: &DType, depth: usize) -> VortexResult<PhysicalPath> {
         let mut leaves = Vec::new();
         let node = self.node(dtype, &mut vec![None; depth], &mut leaves)?;
-        if leaves.is_empty() {
-            return Ok((None, vec![]));
-        }
-        let column = Column::open(node, leaves, depth, rows);
-        let get = Cell::read(column.clone(), |column| {
-            Ok(Step::Ready(Arc::clone(&column.values), 0))
-        });
-        Ok((
-            Some(Plan::unopened(rows, dtype.clone(), get)),
-            vec![(vec![], column)],
+        vortex_ensure!(!leaves.is_empty(), "no Lance columns for {dtype}");
+        Ok(PhysicalPath::unopened(
+            self.rows,
+            dtype.clone(),
+            depth,
+            node.open(leaves, depth, self.rows),
         ))
     }
 
@@ -169,7 +112,10 @@ impl Binding<'_> {
 impl Node {
     fn assemble(&self, paths: &[Path], depth: usize, rows: u64) -> VortexResult<Arc<Plan>> {
         let Some(source) = self.source else {
-            return absent(&self.dtype, rows).map(Arc::new);
+            return Ok(Arc::new(Plan::constant(
+                rows,
+                SchemaEvolution::missing(&self.dtype)?,
+            )));
         };
         let path = &paths[source];
         let layer = &path.layers[depth];
@@ -179,7 +125,7 @@ impl Node {
             layer.valid.len()
         );
         if self.children.is_empty() {
-            return Ok(Arc::clone(&path.values));
+            return Arc::clone(&path.values).promote(&self.dtype);
         }
         let flags = || self.dtype.is_nullable().then(|| layer.flags());
         let ty = self.dtype.as_nonnullable();

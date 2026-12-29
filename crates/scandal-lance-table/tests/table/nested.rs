@@ -12,7 +12,9 @@ use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
 use vortex_error::vortex_err;
 
-use arrow58::array::{ArrayRef, Int64Array, ListArray, RecordBatchIterator, StructArray};
+use arrow58::array::{
+    ArrayRef, Int32Array, Int64Array, ListArray, RecordBatchIterator, StructArray,
+};
 use arrow58::datatypes::Field;
 use arrow58::record_batch::RecordBatch;
 use lance::Dataset;
@@ -44,7 +46,7 @@ async fn subfields_follow_ids_across_fragment_files() -> Result<()> {
     let a = structure(
         vec![
             ("dropped", values(50)),
-            ("x", values(0)),
+            ("x", Arc::new(Int32Array::from_iter_values(0..12))),
             ("y", values(100)),
         ],
         1,
@@ -69,6 +71,7 @@ async fn subfields_follow_ids_across_fragment_files() -> Result<()> {
     let leaves = &mut manifest.schema.fields[1].children[0].children;
     leaves.remove(0);
     leaves[0].name = "renamed".into();
+    leaves[0].logical_type = leaves[1].logical_type.clone();
     let (x, y) = (leaves[0].id, leaves[1].id);
     leaves.reverse();
     manifest.schema.fields.swap(0, 1);

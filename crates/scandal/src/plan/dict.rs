@@ -67,6 +67,10 @@ impl ColumnPlan {
             );
             Ok(Step::Ready(Dictionary::new(Arc::new(array)), weight))
         });
+        Self::from_entries(dtype, entries)
+    }
+
+    pub(super) fn from_entries(dtype: DType, entries: Cell<Dictionary>) -> Arc<Self> {
         let refine = Cell::read(entries.clone(), |d| {
             Ok(Step::Ready(Self::resident(d.array.as_ref().clone()), 0))
         });
@@ -280,7 +284,7 @@ impl<const R: bool> super::Plan<R> {
 }
 
 impl Dictionary {
-    fn finish<R>(array: ArrayRef) -> VortexResult<Step<Self, R>> {
+    pub(super) fn finish<R>(array: ArrayRef) -> VortexResult<Step<Self, R>> {
         let weight = array.nbytes() as usize;
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
     }

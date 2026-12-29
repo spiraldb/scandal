@@ -4,6 +4,7 @@ mod partition;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BinaryArray, FixedSizeBinaryArray, StringArray};
@@ -25,30 +26,77 @@ use vortex_session::VortexSession;
 use crate::metadata::{DataFile, Field, Schema};
 
 impl Schema {
+    pub(crate) fn field_type(&self, path: &[FieldOrdinal]) -> Option<&Value> {
+        let (root, rest) = path.split_first()?;
+        let mut kind = &self.fields.get(root.0)?.field_type;
+        for i in rest {
+            kind = kind.get("fields")?.get(i.0)?.get("type")?;
+        }
+        Some(kind)
+    }
+
     /// Resolve table IDs against physical file IDs only when a footer is opened.
     pub fn evolution(&self, session: &VortexSession) -> VortexResult<SchemaEvolution> {
+        let mut seen = BTreeSet::new();
         let mut targets = Vec::with_capacity(self.fields.len());
         for field in &self.fields {
-            let arrow = field.arrow_field()?;
-            let dtype = session.arrow().from_arrow_field(&arrow)?;
-            let mut target = TargetField::new(field.name.as_str(), dtype).with_field_id(field.id);
-            if let Some(value) = &field.initial_default {
-                let scalar = field.default_scalar(value, &arrow, session)?;
-                target = target.with_initial_default(scalar);
-            }
+            let dtype = session.arrow().from_arrow_field(&field.arrow_field()?)?;
+            let mut target = TargetField::new(field.name.as_str(), dtype);
+            field.annotate(&mut target, session, &mut seen)?;
             targets.push(target);
         }
-        let mut evolution = SchemaEvolution::from_fields(targets, Nullability::NonNullable);
-        for field in &self.fields {
-            if field.field_type == "unknown" {
-                evolution.set_file_null(field.id);
-            }
-        }
-        Ok(evolution)
+        Ok(SchemaEvolution::from_fields(
+            targets,
+            Nullability::NonNullable,
+        ))
     }
 }
 
 impl Field {
+    fn annotate(
+        &self,
+        target: &mut TargetField,
+        session: &VortexSession,
+        seen: &mut BTreeSet<i32>,
+    ) -> VortexResult<()> {
+        if self.id <= 0 || !seen.insert(self.id) {
+            return Err(vortex_err!(
+                "invalid or duplicate Iceberg field ID {}",
+                self.id
+            ));
+        }
+        target.field_id = Some(self.id);
+        if let Some(value) = &self.initial_default {
+            target.initial_default =
+                Some(self.default_scalar(value, &self.arrow_field()?, session)?);
+        }
+        let ty = &self.field_type;
+        if ty["type"] == "struct" {
+            let fields: Vec<Field> = serde_json::from_value(ty["fields"].clone())
+                .map_err(|e| vortex_err!("invalid Iceberg fields: {e}"))?;
+            for (child, field) in target.children.iter_mut().zip(fields) {
+                field.annotate(child, session, seen)?;
+            }
+        } else {
+            for child in &mut target.children {
+                let name: &str = child.name.as_ref();
+                let id = ty[format!("{name}-id")]
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| vortex_err!("invalid {name} ID"))?;
+                Field {
+                    id,
+                    name: name.to_owned(),
+                    required: !child.dtype.is_nullable(),
+                    field_type: ty[name].clone(),
+                    initial_default: None,
+                }
+                .annotate(child, session, seen)?;
+            }
+        }
+        Ok(())
+    }
+
     fn arrow_field(&self) -> VortexResult<ArrowField> {
         if self.initial_default.is_some() && self.forbids_default() {
             return Err(vortex_err!("non-null default forbidden for {}", self.name));
@@ -308,8 +356,11 @@ impl DataFile {
         (0..schema.fields().len())
             .filter_map(|i| {
                 let ordinal = FieldOrdinal(i);
-                self.column_bound(schema, iceberg, ordinal)
-                    .map(|stats| (ordinal, stats))
+                self.column_bound(
+                    &schema.fields()[i],
+                    iceberg.and_then(|s| s.field_type(&[ordinal])),
+                )
+                .map(|stats| (ordinal, stats))
             })
             .collect()
     }
@@ -317,13 +368,7 @@ impl DataFile {
 
 impl DataFile {
     /// Decode the requested field’s manifest metrics.
-    pub fn column_bound(
-        &self,
-        schema: &SchemaEvolution,
-        iceberg: Option<&Schema>,
-        FieldOrdinal(i): FieldOrdinal,
-    ) -> Option<Zone> {
-        let field = schema.fields().get(i)?;
+    pub(crate) fn column_bound(&self, field: &TargetField, kind: Option<&Value>) -> Option<Zone> {
         if field.dtype == DType::Null {
             return None;
         }
@@ -332,15 +377,7 @@ impl DataFile {
             return None;
         }
         let allow_binary = matches!(field.dtype, DType::Binary(_))
-            && iceberg.is_some_and(|s| {
-                s.fields
-                    .get(i)
-                    .filter(|f| f.id == id)
-                    .or_else(|| s.fields.iter().find(|f| f.id == id))
-                    .is_some_and(|f| {
-                        f.field_type == "binary" || fixed_length(&f.field_type).is_some()
-                    })
-            });
+            && kind.is_some_and(|ty| ty == "binary" || fixed_length(ty).is_some());
         let decode = |bytes: &Vec<u8>| decode_bound(&field.dtype, bytes, allow_binary);
         let min = self.lower_bounds.get(&id).and_then(decode);
         let max = self.upper_bounds.get(&id).and_then(decode);

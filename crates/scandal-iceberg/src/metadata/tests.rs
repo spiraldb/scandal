@@ -2,13 +2,12 @@ use super::*;
 use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
 use flate2::{Compression, write::GzEncoder};
 use scandal::{
-    plan::{FieldMapping, FieldOrdinal},
+    plan::{FieldIds, FieldMapping, FieldOrdinal, Names},
     session::new_scan_session,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
-use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 
 const TABLE: &[u8] = br#"{
@@ -146,57 +145,15 @@ fn explicit_mapping_resolves_missing_ids_without_overriding_embedded_ids()
     let selected =
         TableMetadata::parse(&serde_json::to_vec(&json)?)?.select(SnapshotSelector::Current)?;
     let mapping = selected.name_mapping.as_deref().ok_or("missing mapping")?;
-    let dtype = DType::Struct(
-        [("legacy", DType::Null), ("n", DType::Null)]
-            .into_iter()
-            .collect(),
-        Nullability::NonNullable,
-    );
-    assert_eq!(
-        mapping
-            .children("old.name")
-            .and_then(|m| m.field_id("legacy")),
-        Some(10)
-    );
-    assert_eq!(
-        NameMapping::physical_ids(Some(mapping), &dtype, Some(vec![None, Some(14)]), |_| false)?,
-        [Some(8), Some(14)]
-    );
-    assert!(NameMapping::physical_ids(None, &dtype, None, |_| false).is_err());
-    // A native zero-based ID sequence would shift every column by one.
-    assert!(
-        NameMapping::physical_ids(Some(mapping), &dtype, Some(vec![Some(0), Some(1)]), |_| {
-            false
-        })
-        .is_err()
-    );
-    let mut changed = json.clone();
-    let mut previous = changed["schemas"][1].clone();
-    previous["schema-id"] = json!(124);
-    previous["fields"][0]["type"] = json!({"type":"list","element":"int","element-id":10});
-    changed["schemas"][1]["fields"][0]["type"] =
-        json!({"type":"list","element":"int","element-id":11});
-    changed["schemas"]
-        .as_array_mut()
-        .ok_or("missing schemas")?
-        .push(previous);
-    let snapshot =
-        TableMetadata::parse(&serde_json::to_vec(&changed)?)?.select(SnapshotSelector::Current)?;
-    let id = snapshot.schema.fields[0].id;
-    assert!(
-        snapshot
-            .file_mapping
-            .check_children(id, &[Some(10)])
-            .is_err()
-    );
-    snapshot.file_mapping.check_children(id, &[Some(11)])?;
+    let id = |parent, name, embedded| mapping.physical_id(parent, name, embedded, |_| false);
+    assert_eq!(id(0, "old.name", None)?, Some(9));
+    assert_eq!(id(9, "legacy", None)?, Some(10));
+    assert_eq!(id(0, "legacy", None)?, Some(8));
+    assert_eq!(id(0, "n", Some(14))?, Some(14));
+    assert!(id(0, "n", Some(0)).is_err());
+    assert!(id(9, "n", None).is_err());
     let ignored = NameMapping::parse(r#"[{"names":["legacy","n"]}]"#)?;
-    assert_eq!(
-        NameMapping::physical_ids(Some(&ignored), &dtype, None, |_| false)?,
-        [None, None]
-    );
-    let missing = NameMapping::parse(r#"[{"field-id":8,"names":["legacy"]}]"#)?;
-    assert!(NameMapping::physical_ids(Some(&missing), &dtype, None, |_| false).is_err());
+    assert_eq!(ignored.physical_id(0, "n", None, |_| false)?, None);
     for invalid in [
         r#"[{"field-id":1,"names":["a"]},{"field-id":2,"names":["a"]}]"#,
         r#"[{"field-id":1,"names":["a"]},{"field-id":1,"names":["b"]}]"#,
@@ -239,27 +196,38 @@ fn embedded_field_ids_precede_identity_partitions_then_aliases_then_defaults()
     let file = &resolved.files[0];
     let schema = &resolved.snapshot.schema;
     let session = &new_scan_session();
-    let mut evolution = schema.evolution(session)?;
-    file.apply_identity_partitions(schema, &mut evolution, session)?;
+    let base = schema.evolution(session)?;
+    let mut evolution = base.clone();
+    schema
+        .identity_partition_lowerer(&base)
+        .apply(file, &mut evolution)?;
     let dtype = evolution.table_dtype();
     assert_eq!(
-        evolution.resolve_mappings(dtype, Some(&[Some(12)]))?,
+        evolution.resolve_fields(
+            dtype,
+            &[FieldIds {
+                id: Some(12),
+                children: vec![]
+            }],
+            Names::Exact
+        )?,
         [FieldMapping::Constant(Scalar::from(27_i64))]
     );
     assert_eq!(
-        evolution.resolve_mappings(dtype, Some(&[Some(8)]))?,
+        evolution.resolve_fields(
+            dtype,
+            &[FieldIds {
+                id: Some(8),
+                children: vec![]
+            }],
+            Names::Exact
+        )?,
         [FieldMapping::Physical(FieldOrdinal(0))]
     );
     let mapping = NameMapping::parse(r#"[{"field-id":8,"names":["n"]}]"#)?;
     let has_identity = |id| evolution.missing_default(id).is_some();
-    assert_eq!(
-        NameMapping::physical_ids(Some(&mapping), dtype, None, has_identity)?,
-        [None]
-    );
-    assert_eq!(
-        NameMapping::physical_ids(Some(&mapping), dtype, Some(vec![Some(8)]), has_identity)?,
-        [Some(8)]
-    );
+    assert_eq!(mapping.physical_id(0, "n", None, has_identity)?, None);
+    assert_eq!(mapping.physical_id(0, "n", Some(8), has_identity)?, Some(8));
     assert!(file.column_bounds(&evolution).is_empty());
     Ok(())
 }
@@ -356,17 +324,19 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
 
     let mut evo_fast = base_evolution.clone();
     lowerer.apply(&file, &mut evo_fast)?;
-    let mut evo_direct = base_evolution;
-    file.apply_identity_partitions(&schema, &mut evo_direct, session)?;
-
-    for id in 1..=7 {
-        let fast = evo_fast
+    for (id, expected) in (1..).zip([
+        19_000i64,
+        123_456,
+        1_700_000_000_000_000,
+        1_700_000_000_000_000,
+        1_700_000_000_000_000_000,
+    ]) {
+        let value = evo_fast
             .missing_default(id)
-            .ok_or_else(|| vortex_error::vortex_err!("fast missing default for {id}"))?;
-        let direct = evo_direct
-            .missing_default(id)
-            .ok_or_else(|| vortex_error::vortex_err!("direct missing default for {id}"))?;
-        assert_eq!(fast, direct, "mismatch for field id {id}");
+            .ok_or_else(|| vortex_error::vortex_err!("missing default for {id}"))?
+            .as_extension()
+            .to_storage_scalar();
+        assert_eq!(value.as_primitive().as_::<i64>(), Some(expected));
     }
     assert!(
         evo_fast

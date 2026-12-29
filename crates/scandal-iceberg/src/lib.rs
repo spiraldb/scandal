@@ -2,7 +2,6 @@
 mod deletes;
 mod format;
 pub use format::Iceberg;
-mod file;
 mod lowering;
 pub mod metadata;
 pub mod open;
@@ -12,13 +11,12 @@ mod transforms;
 pub use puffin_dv::PuffinDv;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
-use scandal::condition::{InclusiveUpper, Zone, ZoneTable};
+use scandal::condition::{Zone, ZoneTable};
 use scandal::format::Formats;
-use scandal::plan::FieldOrdinal;
 use scandal::plan::{Cell, Count, Directory, Evidence, Object, Plan, Span};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
@@ -76,7 +74,7 @@ fn plan_at(
     let partitions = schema.identity_partition_lowerer(&table);
     let count = snapshot.files.len();
     vortex_ensure!(count <= Directory::MAX_FILES, "too many Iceberg files");
-    let mut available = vec![false; table.fields().len()];
+
     let mut files = Vec::with_capacity(count);
     let mut shared = vec![];
     let mut inputs = vec![vec![]; count];
@@ -103,14 +101,6 @@ fn plan_at(
             .map_err(|e| e.with_context(format!("Iceberg data file {}", data.path)))?;
         let mut evolution = table.clone();
         partitions.apply(data, &mut evolution)?;
-        for (has, field) in available.iter_mut().zip(&schema.fields) {
-            let id = field.id;
-            *has |= evolution.missing_default(id).is_some()
-                || data.lower_bounds.contains_key(&id)
-                || data.upper_bounds.contains_key(&id)
-                || data.null_counts.contains_key(&id)
-                || data.nan_counts.contains_key(&id);
-        }
         let mut records = Count::new(data.row_count).file(&*format);
         if let Some(dv) = &data.dv {
             records = records.deleting(dv.row_count, dv.row_count);
@@ -131,27 +121,30 @@ fn plan_at(
     }
     // Each footer must agree with its manifest before it can supply rows.
     let files = Arc::new(files);
-    let mut transformed = std::collections::BTreeSet::new();
+    let mut transformed = BTreeSet::new();
+    let mut available = BTreeSet::new();
     for data in &snapshot.files {
+        available.extend(
+            data.lower_bounds
+                .keys()
+                .chain(data.upper_bounds.keys())
+                .chain(data.null_counts.keys())
+                .chain(data.nan_counts.keys())
+                .chain(data.identity_partitions.keys())
+                .copied(),
+        );
         for (id, t, _) in data.transforms.iter() {
             transformed.insert((*id, t.clone()));
         }
     }
-    let metrics = Cell::ready((
-        snapshot.files,
-        snapshot.snapshot.schema,
-        table.clone(),
-        Arc::clone(&files),
-    ));
+    let metrics = Cell::ready((snapshot.files, snapshot.snapshot.schema, Arc::clone(&files)));
     let mapping = snapshot.snapshot.file_mapping;
     let footer_session = session.clone();
-    let plan_session = session.clone();
     let table_dtype = table.table_dtype().clone();
     let footers = vec![OnceLock::new(); count];
     let mut directory = Directory::lazy(table_dtype.clone(), count, move |i| {
         let (object, size, rows, format, evolution, deletes) = files[i].clone();
         let mapping = Arc::clone(&mapping);
-        let bind_session = plan_session.clone();
         let tail = Span::first(object, size, count, link);
         let input = footers[i].get_or_init(|| format.open(tail, &footer_session));
         let footer = Cell::read(input.clone(), move |file| {
@@ -159,7 +152,7 @@ fn plan_at(
                 file.rows() == rows,
                 "manifest and footer disagree on row count"
             );
-            let plan = file::bind(&file, &evolution, &mapping, &bind_session)?;
+            let plan = mapping.bind(&file, &evolution)?;
             Ok(scandal::plan::Step::Ready(plan, 0))
         });
         let schema = table_dtype.clone();
@@ -174,13 +167,19 @@ fn plan_at(
         directory = directory.holding(&cell);
     }
     let mut directory = directory.with_objects(listed.into_inner())?;
+    let fields = table.row_fields();
     for (id, transform) in transformed {
-        let Some(i) = table.fields().iter().position(|f| f.field_id == Some(id)) else {
+        let Some((path, field)) = fields.iter().find(|(_, f)| f.field_id == Some(id)) else {
             continue;
         };
         let session = session.clone();
-        let zones = Cell::zones(metrics.clone(), move |(data, schema, table, _)| {
-            let kind = schema.fields[i].field_type.as_str().unwrap_or_default();
+        let dtype = field.dtype.clone();
+        let key = path.clone();
+        let zones = Cell::zones(metrics.clone(), move |(data, schema, _)| {
+            let kind = schema
+                .field_type(&key)
+                .and_then(|ty| ty.as_str())
+                .unwrap_or_default();
             let values = data.iter().map(|d| {
                 let (_, t, name) = d
                     .transforms
@@ -190,71 +189,55 @@ fn plan_at(
             });
             transforms::files(
                 kind,
-                &table.fields()[i].dtype,
+                &dtype,
                 Directory::row_ends(count),
                 values,
                 &mut ExecutionCtx::new(session.clone()),
             )
         });
+        let key = path.clone();
         directory = directory.with_evidence(Evidence::Zones(Arc::new(move |path| {
-            (path == [FieldOrdinal(i)]).then(|| zones.clone())
+            (path == key).then(|| zones.clone())
         })));
     }
-    if available.contains(&true) {
-        let ends = Directory::row_ends(count);
-        let zones = available
-            .into_iter()
-            .enumerate()
-            .map(|(i, has)| {
-                if !has {
-                    return None;
-                }
-                let (ends, session) = (Arc::clone(&ends), session.clone());
-                Some(Cell::zones(
-                    metrics.clone(),
-                    move |(data, schema, table, files)| {
-                        let id = schema.fields[i].id;
-                        let zones = data
-                            .iter()
-                            .zip(files.iter())
-                            .map(|(data, (_, _, _, _, evolution, _))| {
-                                // Counts used for proofs refer to directory addresses, including holes.
-                                if let Some(value) = evolution.missing_default(id) {
-                                    Zone {
-                                        min: Some(value.clone()),
-                                        upper: Some(InclusiveUpper(value.clone())),
-                                        null_count: Some(if value.is_null() {
-                                            Directory::STRIDE
-                                        } else {
-                                            0
-                                        }),
-                                        ..Zone::default()
-                                    }
-                                } else if let Some(mut zone) =
-                                    data.column_bound(table, Some(schema), FieldOrdinal(i))
-                                {
-                                    if zone.null_count == Some(data.row_count) {
-                                        zone.null_count = Some(Directory::STRIDE);
-                                    }
-                                    zone
-                                } else {
-                                    Zone::default()
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        ZoneTable::from_zones(
-                            table.fields()[i].dtype.clone(),
-                            Arc::clone(&ends),
-                            &zones,
-                            &mut ExecutionCtx::new(session.clone()),
-                        )
-                    },
-                ))
-            })
-            .collect::<Vec<_>>();
+    let ends = Directory::row_ends(count);
+    let mut zones = BTreeMap::new();
+    for (path, field) in fields {
+        let Some(id) = field.field_id else { continue };
+        if !available.contains(&id) {
+            continue;
+        }
+        let (ends, session) = (Arc::clone(&ends), session.clone());
+        let key = path.clone();
+        let field = field.clone();
+        let cell = Cell::zones(metrics.clone(), move |(data, schema, files)| {
+            let kind = schema.field_type(&key);
+            let zones = data
+                .iter()
+                .zip(files.iter())
+                .map(|(data, file)| {
+                    if let Some(value) = file.4.missing_default(id) {
+                        return Zone::from_constant(value, Directory::STRIDE);
+                    }
+                    let mut zone = data.column_bound(&field, kind).unwrap_or_default();
+                    if zone.null_count == Some(data.row_count) {
+                        zone.null_count = Some(Directory::STRIDE)
+                    }
+                    zone
+                })
+                .collect::<Vec<_>>();
+            ZoneTable::from_zones(
+                field.dtype.clone(),
+                Arc::clone(&ends),
+                &zones,
+                &mut ExecutionCtx::new(session.clone()),
+            )
+        });
+        zones.insert(path, cell);
+    }
+    if !zones.is_empty() {
         directory = directory.with_evidence(Evidence::Zones(Arc::new(move |path| {
-            let [field] = path else { return None };
-            zones.get(field.0)?.clone()
+            zones.get(path).cloned()
         })));
     }
     Ok(Arc::new(directory))

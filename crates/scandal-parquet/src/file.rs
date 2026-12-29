@@ -83,18 +83,43 @@ impl Projection {
     }
 }
 
+fn has_ids(field: &Type) -> bool {
+    field.get_basic_info().has_id()
+        || field.is_group() && field.get_fields().iter().any(|f| has_ids(f))
+}
+
 // The repeated wrappers around a list element or map entry are storage
 // details. Only the logical fields have Iceberg identities.
-fn child_ids(field: &Type, ids: &mut Vec<Option<i32>>) {
+fn field_ids(field: &Type, leaf: &mut usize, selected: Option<&[usize]>) -> Option<FieldIds> {
+    let info = field.get_basic_info();
+    let mut children = Vec::new();
     if field.is_group() {
         for child in field.get_fields() {
-            let info = child.get_basic_info();
-            if info.repetition() != Repetition::REPEATED || info.has_id() {
-                ids.push(info.has_id().then(|| info.id()));
+            if let Some(node) = field_ids(child, leaf, selected) {
+                if child.get_basic_info().repetition() == Repetition::REPEATED
+                    && child.is_group()
+                    && node.id.is_none()
+                {
+                    children.extend(node.children);
+                } else {
+                    children.push(node);
+                }
             }
-            child_ids(child, ids);
+        }
+        if children.is_empty() {
+            return None;
+        }
+    } else {
+        let i = *leaf;
+        *leaf += 1;
+        if selected.is_some_and(|indices| indices.binary_search(&i).is_err()) {
+            return None;
         }
     }
+    Some(FieldIds {
+        id: info.has_id().then(|| info.id()),
+        children,
+    })
 }
 
 /// Only flat fields of the root have evidence.
@@ -158,17 +183,22 @@ impl File {
         let plan = Plan::groups(self.dtype.clone(), Arc::clone(&self.row_ends), children)?;
         let schema = self.metadata().file_metadata().schema_descr().root_schema();
         let fields = schema.get_fields();
-        let plan = if fields.iter().any(|f| f.get_basic_info().has_id()) {
+        let plan = if fields.iter().any(|f| has_ids(f)) {
             let identities = (0..self.dtype.as_struct_fields().nfields())
                 .map(|i| {
                     let root = self.projection.as_ref().map_or(i, |p| p.roots[i]);
-                    let info = fields[root].get_basic_info();
-                    let mut children = Vec::new();
-                    child_ids(&fields[root], &mut children);
-                    FieldIds {
-                        id: info.has_id().then(|| info.id()),
-                        child_ids: children,
-                    }
+                    let mut leaf = self
+                        .footer
+                        .schema
+                        .leaf_range(FieldOrdinal(root))
+                        .vortex_expect("root field")
+                        .start;
+                    field_ids(
+                        &fields[root],
+                        &mut leaf,
+                        self.projection.as_ref().map(|p| p.leaves[i].as_slice()),
+                    )
+                    .unwrap_or_default()
                 })
                 .collect();
             plan.with_field_ids(identities)?
@@ -346,7 +376,7 @@ impl File {
         Ok((fields, evidence))
     }
 
-    /// A table may promote flat values after decoding. Pruning bounds stay in the physical domain.
+    /// Direct typed decoding applies to scalar chunks. The plan maps structural fields.
     pub fn column(
         &self,
         group: usize,
@@ -370,10 +400,6 @@ impl File {
             .vortex_expect("root field");
         let arrow = &self.footer.schema.arrow_schema().fields()[original];
         if arrow.data_type().is_nested() {
-            vortex_ensure!(
-                target.is_none_or(|target| &dtype == target),
-                "nested Parquet promotion unsupported"
-            );
             return match &self.projection {
                 Some(p) => nested::plan(
                     &self.footer,
@@ -422,12 +448,12 @@ fn column_chunk(
         (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.output.clone(), refine),
         (whole, None) => whole?,
     })?;
+    if ParquetBloom::leaf(&footer.schema, FieldOrdinal(field)) == Some(leaf)
+        && let Some(filter) = bloom(footer, group, leaf, chunk.rows, &chunk.output)
+    {
+        plan = plan.with_evidence(filter);
+    }
     if chunk.dtype == chunk.output {
-        if let Some(filter) = bloom(&chunk, FieldOrdinal(field)) {
-            plan = plan.with_evidence(Evidence::Membership(Arc::new(move |path| {
-                path.is_empty().then(|| filter.clone())
-            })));
-        }
         let page_zones = index
             .as_ref()
             .map(|index| stats::pages(&chunk, FieldOrdinal(field), index))
@@ -454,29 +480,32 @@ impl Membership for Bloom {
 }
 
 /// One independently priced range covers the header and bitset.
-fn bloom(chunk: &Arc<Chunk>, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
-    let footer = &chunk.footer;
-    let column = chunk.meta();
+pub(crate) fn bloom(
+    footer: &Arc<Footer>,
+    group: usize,
+    leaf: usize,
+    rows: u64,
+    dtype: &DType,
+) -> Option<Evidence> {
+    let column = footer.column(group, leaf).ok()?;
     let start = u64::try_from(column.bloom_filter_offset()?).ok()?;
     let end = match column.bloom_filter_length() {
         Some(len) => start.checked_add(u64::try_from(len).ok()?)?,
         None => footer.next_section(start)?,
     };
-    if end <= start || end > footer.len || ParquetBloom::leaf(&footer.schema, field)? != chunk.leaf
-    {
+    if end <= start || end > footer.len {
         return None;
     }
     let span = footer.need(&(start..end)).ok()?;
-    let owner = Arc::clone(chunk);
-    let dtype = chunk.dtype.clone();
-    let rows = chunk.rows;
+    let owner = Arc::clone(footer);
+    let dtype = dtype.clone();
     let session = footer.session.clone();
     let parsed = Cell::read(span, move |bytes| {
-        let filter = ParquetBloom::decode(bytes, owner.meta())?;
+        let filter = ParquetBloom::decode(bytes, owner.column(group, leaf)?)?;
         Ok(Step::Ready(filter, bytes.len()))
     })
-    .keyed_range::<ParquetBloom>(span, chunk.ordinal());
-    Some(Cell::read(parsed, move |filter| {
+    .keyed_range::<ParquetBloom>(span, footer.ordinal(group, leaf));
+    let cell = Cell::read(parsed, move |filter| {
         let table = ZoneTable::try_new(
             dtype.clone(),
             [rows].into(),
@@ -484,5 +513,8 @@ fn bloom(chunk: &Arc<Chunk>, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
             &mut session.create_execution_ctx(),
         )?;
         Ok(Step::Ready(table.with_membership(Bloom(filter)), 0))
-    }))
+    });
+    Some(Evidence::Membership(Arc::new(move |path| {
+        path.is_empty().then(|| cell.clone())
+    })))
 }

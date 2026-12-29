@@ -68,7 +68,10 @@ impl Snapshot {
         let n = self.files.len();
         vortex_ensure!(n <= Directory::MAX_FILES, "too many Delta files");
         if n == 0 {
-            return Ok(Arc::new(Plan::concat(schema.dtype.clone(), vec![])?));
+            return Ok(Arc::new(Plan::concat(
+                schema.table.table_dtype().clone(),
+                vec![],
+            )?));
         }
         let mut headers = BTreeMap::new();
         let mut numbers = BTreeMap::new();
@@ -116,7 +119,7 @@ impl Snapshot {
             .collect::<BTreeMap<_, _>>();
         let files = Arc::new(files);
         let data = Arc::clone(&files);
-        let dtype = schema.dtype.clone();
+        let dtype = schema.table.table_dtype().clone();
         let metrics = Cell::ready((Arc::clone(&schema), Arc::clone(&files)));
         let open_schema = Arc::clone(&schema);
         let open_session = session.clone();
@@ -131,7 +134,7 @@ impl Snapshot {
                     rows.is_none_or(|r| r == file.rows()),
                     "Delta add and footer row counts disagree"
                 );
-                let bound = table.bind(&file, &f.metrics, &session)?;
+                let bound = table.bind(&file, &f.metrics)?;
                 let bound = if rows.is_none() {
                     f.visible(bound, &session)?
                 } else {
@@ -142,7 +145,7 @@ impl Snapshot {
             let Some(rows) = rows else { return footer };
             let file = Arc::new(Plan::file(
                 rows,
-                open_schema.dtype.clone(),
+                open_schema.table.table_dtype().clone(),
                 footer,
                 format.as_ref(),
             ));
@@ -156,35 +159,32 @@ impl Snapshot {
         .with_objects(objects)?;
         let ends = Directory::row_ends(n);
 
-        let zones = dtype
-            .as_struct_fields()
-            .fields()
-            .enumerate()
-            .map(|(i, ty)| {
-                if !files.iter().any(|file| file.metrics.available(&schema, i)) {
-                    return None;
-                }
-                let ends = Arc::clone(&ends);
-                let session = session.clone();
-                Some(Cell::zones(metrics.clone(), move |(schema, files)| {
+        let mut zones = BTreeMap::new();
+        for (path, column) in &schema.columns {
+            if !files.iter().any(|file| file.metrics.available(column)) {
+                continue;
+            }
+            let ends = Arc::clone(&ends);
+            let session = session.clone();
+            let key = path.clone();
+            zones.insert(
+                path.clone(),
+                Cell::zones(metrics.clone(), move |(schema, files)| {
                     let zones = files
                         .iter()
-                        .map(|f| f.metrics.zone(schema, i))
+                        .map(|f| f.metrics.zone(schema, &key))
                         .collect::<Vec<_>>();
                     ZoneTable::from_zones(
-                        ty.clone(),
+                        schema.columns[&key].dtype.clone(),
                         Arc::clone(&ends),
                         &zones,
                         &mut ExecutionCtx::new(session.clone()),
                     )
-                }))
-            })
-            .collect::<Vec<_>>();
+                }),
+            );
+        }
         Ok(Arc::new(directory.with_evidence(Evidence::Zones(
-            Arc::new(move |path| {
-                let [field] = path else { return None };
-                zones.get(field.0)?.clone()
-            }),
+            Arc::new(move |path| zones.get(path).cloned()),
         ))))
     }
 }

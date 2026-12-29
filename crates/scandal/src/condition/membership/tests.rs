@@ -16,7 +16,7 @@ fn i64_type() -> DType {
 
 fn table() -> DType {
     let inner = DType::Struct(
-        StructFields::new(FieldNames::from(["c"]), vec![i64_type()]),
+        StructFields::new(FieldNames::from(["c", "d"]), vec![i64_type(), i64_type()]),
         Nullability::NonNullable,
     );
     DType::Struct(
@@ -140,11 +140,11 @@ fn disjunctions_that_escape_one_column_yield_nothing() -> VortexResult<()> {
 }
 
 #[test]
-fn null_literals_and_nested_fields_yield_nothing() -> VortexResult<()> {
+fn nested_membership_requires_a_single_path() -> VortexResult<()> {
     let null = Scalar::null(i64_type());
     let nested = eq(get_item("c", col("s")), lit(1_i64));
-    for expr in [eq(col("a"), lit(null)), nested] {
-        assert!(shape(&expr)?.is_empty(), "{expr}");
-    }
+    assert!(shape(&eq(col("a"), lit(null)))?.is_empty());
+    assert_eq!(shape(&nested)?, vec![(FieldOrdinal(3), lits(&[1]))]);
+    assert!(shape(&or(nested, eq(get_item("d", col("s")), lit(1_i64))))?.is_empty());
     Ok(())
 }

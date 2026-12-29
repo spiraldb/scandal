@@ -25,18 +25,25 @@ impl ParquetBloom {
             return None;
         }
         let arrow = schema.arrow_schema().fields().get(field.0)?;
+        Self::supports(schema, arrow, leaves.start).then_some(leaves.start)
+    }
+
+    pub(crate) fn supports(
+        schema: &ParquetSchemaMap,
+        arrow: &arrow_schema::Field,
+        leaf: usize,
+    ) -> bool {
         let descriptor = schema
             .arrow_metadata()
             .metadata()
             .file_metadata()
             .schema_descr()
-            .column(leaves.start);
+            .column(leaf);
         let mut ty = arrow.data_type();
         while let DataType::Dictionary(_, value) = ty {
             ty = value.as_ref();
         }
         if descriptor.max_rep_level() != 0
-            || descriptor.path().parts().len() != 1
             || descriptor.name() != arrow.name().as_str()
             || matches!(
                 (descriptor.physical_type(), ty),
@@ -51,9 +58,9 @@ impl ParquetBloom {
                     )
             )
         {
-            return None;
+            return false;
         }
-        Some(leaves.start)
+        true
     }
 
     pub fn decode(bytes: &ByteBuffer, column: &ColumnChunkMetaData) -> VortexResult<Option<Self>> {

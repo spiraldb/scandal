@@ -22,12 +22,13 @@ use parquet::column::page::PageIterator;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
+use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, FieldOrdinal, Step};
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
+use crate::ParquetBloom;
 use crate::footer::Footer;
 use crate::levels::Node;
 
@@ -91,9 +92,10 @@ impl Anchor {
     }
 }
 
+type Witnesses = Vec<(Vec<FieldOrdinal>, Anchor)>;
+
 impl Nested<'_> {
-    /// Prefer the smallest compressed path for the ancestor definition levels.
-    /// Pass the same decoded cell up through any chain of nullable ancestors.
+    /// Every non-repeated path can supply its enclosing validity streams.
     fn lower(
         &self,
         field: FieldRef,
@@ -101,7 +103,7 @@ impl Nested<'_> {
         leaves: &[usize],
         ancestors: &[Node],
         share: bool,
-    ) -> VortexResult<(Plan, Option<Anchor>)> {
+    ) -> VortexResult<(Plan, Witnesses)> {
         vortex_ensure!(
             !leaves.is_empty() && count_arrow_leaves(field.data_type()) == leaves.len(),
             "inconsistent Parquet leaves for {}",
@@ -125,7 +127,7 @@ impl Nested<'_> {
                     c.column_descr().max_rep_level() == 0
                         && c.statistics().and_then(|s| s.null_count_opt()) == Some(0)
                 });
-            let mut source = None;
+            let mut sources = Vec::new();
             let mut path = ancestors.to_vec();
             path.push(Node::Struct(field.is_nullable()));
             let mut start = 0;
@@ -134,36 +136,58 @@ impl Nested<'_> {
                     .field_by_index(i)
                     .ok_or_else(|| vortex_err!("missing struct child"))?;
                 let end = start + count_arrow_leaves(child.data_type());
-                let anchor = (start..end).contains(&cheapest)
-                    && (share || nullability.is_nullable() && !complete);
-                let (plan, cell) = self.lower(
+                let (plan, witnesses) = self.lower(
                     Arc::clone(child),
                     child_type,
                     &leaves[start..end],
                     &path,
-                    anchor,
+                    share || nullability.is_nullable() && !complete,
                 )?;
-                if anchor {
-                    source = cell;
+                for (mut path, cell) in witnesses {
+                    path.insert(0, FieldOrdinal(i));
+                    sources.push((path, cell));
                 }
+                let plan = if end == start + 1
+                    && !child.data_type().is_nested()
+                    && ParquetBloom::supports(&self.footer.schema, child, leaves[start])
+                    && let Some(bloom) = crate::file::bloom(
+                        self.footer,
+                        self.group,
+                        leaves[start],
+                        self.rows,
+                        plan.dtype(),
+                    ) {
+                    plan.with_evidence(bloom)
+                } else {
+                    plan
+                };
                 plans.push(Arc::new(plan));
                 start = end;
             }
             let validity = if complete {
                 Some(Arc::new(Plan::constant(self.rows, true.into())))
             } else if nullability.is_nullable() {
-                let cell = source
-                    .as_ref()
-                    .ok_or_else(|| vortex_err!("no definition levels for {}", field.name()))?;
-                Some(Arc::new(cell.validity(self.rows, ancestors.len())))
+                Some(Plan::struct_flags(
+                    sources
+                        .iter()
+                        .map(|(path, cell)| {
+                            (
+                                path.clone(),
+                                Arc::new(cell.validity(self.rows, ancestors.len())),
+                            )
+                        })
+                        .collect(),
+                )?)
             } else {
                 None
             };
             let mut plan = Plan::structure(self.rows, dtype, Children::resident(plans), validity)?;
-            if !share && let Some(cell) = &source {
-                plan = cell.hold(plan);
+            if !share {
+                for (_, cell) in sources.drain(..) {
+                    plan = cell.hold(plan);
+                }
             }
-            return Ok((plan, if share { source } else { None }));
+            return Ok((plan, sources));
         }
 
         let schema = self.footer.metadata.file_metadata().schema_descr();
@@ -209,7 +233,7 @@ impl Nested<'_> {
                 pack.chunks.clone(),
                 &[],
             );
-            return Ok((plan, Some(Anchor::Levels(path))));
+            return Ok((plan, vec![(vec![], Anchor::Levels(path))]));
         }
         if share {
             let cell = Cell::read(inputs?, move |inputs| {
@@ -237,7 +261,7 @@ impl Nested<'_> {
             let plan = Plan::array(self.rows, dtype, cell.clone(), move |batch| {
                 pack.import(&batch)
             });
-            return Ok((plan, Some(Anchor::Batch(cell))));
+            return Ok((plan, vec![(vec![], Anchor::Batch(cell))]));
         }
         let coarse = inputs.map(|inputs| {
             whole.plan(
@@ -245,7 +269,7 @@ impl Nested<'_> {
                 pack.chunks.clone(),
             )
         });
-        Ok((pack.refine(coarse)?, None))
+        Ok((pack.refine(coarse)?, vec![]))
     }
 }
 

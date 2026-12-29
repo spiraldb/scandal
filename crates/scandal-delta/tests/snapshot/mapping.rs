@@ -1,5 +1,8 @@
+use super::values;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
+use vortex_expr::{col, get_item, gt, lit};
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -103,6 +106,69 @@ fn declared_changes_are_checked_even_for_metadata_only_queries() -> VortexResult
             let message = e.to_string();
             message.contains(feature) && message.contains("measurement") && message.contains(from)
         }));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires DELTA_PYTHON with deltalake and pyarrow"]
+fn nested_mapping_against_delta_rs() -> VortexResult<()> {
+    let dir = tempdir()?;
+    assert!(
+        Command::new(std::env::var("DELTA_PYTHON").unwrap())
+            .arg("tests/nested.py")
+            .arg(dir.path())
+            .status()?
+            .success()
+    );
+    for mode in ["name", "id"] {
+        let root = dir.path().join(mode);
+        let plan = open(&root, None)?;
+        let (rows, reads) = values(
+            plan.clone(),
+            Some(gt(get_item("renamed", col("record")), lit(21i32))),
+        )?;
+        assert!(rows.is_empty() && reads.is_empty(), "{reads:?}");
+        let reference: Value =
+            serde_json::from_slice(&fs::read(root.join("expected.json"))?).unwrap();
+        let compare = |plan| -> VortexResult<()> {
+            let (rows, _) = values(plan, None)?;
+            let actual = rows
+                .iter()
+                .map(|(_, k, s)| {
+                    let record = if s.is_null() {
+                        Value::Null
+                    } else {
+                        let field = |name: &str| {
+                            s.as_struct()
+                                .field(name)
+                                .unwrap()
+                                .as_primitive()
+                                .as_::<i32>()
+                        };
+                        json!({"renamed":field("renamed"),"added":field("added"),"b":field("b")})
+                    };
+                    json!({"key":k.as_primitive().as_::<i32>(),"record":record})
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(json!(actual), reference, "{mode}");
+            Ok(())
+        };
+        compare(plan)?;
+        // A competing lookup must not shadow the selected mode.
+        let path = root.join("_delta_log/00000000000000000000.json");
+        let commit = fs::read_to_string(&path)?;
+        let changed = if mode == "id" {
+            commit.replace("p.b", "irrelevant")
+        } else {
+            commit.replace(
+                r#"delta.columnMapping.id\": 4"#,
+                r#"delta.columnMapping.id\": 6"#,
+            )
+        };
+        assert_ne!(changed, commit);
+        fs::write(&path, changed)?;
+        compare(open(&root, None)?)?;
     }
     Ok(())
 }

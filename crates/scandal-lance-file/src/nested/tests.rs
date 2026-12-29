@@ -3,6 +3,7 @@ use crate::constant;
 use arrow::datatypes::{DataType, Field};
 use lance_encoding::decoder::{PageEncoding, PageInfo};
 use lance_encoding::format::metadata::{ConstantLayout, PageLayout, RepDefLayer};
+use scandal::plan::Cell;
 use scandal::seam::load;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::Nullability::Nullable;
