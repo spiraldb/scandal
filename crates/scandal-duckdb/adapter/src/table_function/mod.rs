@@ -34,6 +34,7 @@ pub use self::unnest::set_unnest_projected_subfields;
 
 use std::fmt;
 use std::fmt::Formatter;
+#[cfg(feature = "_extension")]
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 
