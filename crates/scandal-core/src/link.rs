@@ -93,6 +93,7 @@ impl Work {
 struct Totals {
     elapsed_ns: u64,
     quickest: u64,
+    peak: f64,
     reads: Work,
     weight: f64,
     /// Time with a read under way: the closed intervals, and the last one with the end of that before it.
@@ -176,6 +177,7 @@ impl Link {
             }
         }
         t.reads.add(bytes, landed - started);
+        t.peak = t.peak.max(bytes as f64 / (landed - started) as f64);
         t.quickest = match t.quickest {
             0 => landed - started,
             best => best.min(landed - started),
@@ -216,7 +218,9 @@ impl Link {
             if t.reads.n == 1. {
                 f64::INFINITY
             } else {
-                service
+                // A small description can set the time floor. A mean
+                // request also needs at least its bytes at peak speed.
+                service.max(t.reads.size / t.peak)
             },
         ]) {
             told.store(now.to_bits(), Relaxed);
@@ -400,13 +404,16 @@ mod tests {
     fn a_serial_queue_cannot_multiply_the_available_slots() {
         let link = Link::new(STORE);
         let bytes = STORE.round_trip_bytes();
+        let varied = Link::new(STORE);
         for n in 1..=64 {
             link.land(bytes, 0, (n + 1) * STORE.latency_ns);
+            varied.land(bytes + n, 0, (n + 1) * STORE.latency_ns);
         }
         // One wait and one transfer fit in the first service interval.
         // The other reads queue behind a single wire.
         assert!(link.depth(0) > 16);
         assert_eq!(link.parallel(), 2);
+        assert_eq!(varied.parallel(), 2);
         assert!(link.capacity().latency_ns <= 2 * STORE.latency_ns);
         assert_eq!(link.capacity().bytes_per_s, STORE.bytes_per_s);
     }
