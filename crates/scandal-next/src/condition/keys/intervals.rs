@@ -1,6 +1,6 @@
 //! A file-local slice of an immutable key set. A layer covers one
 //! table. Only use a cut for rows completely inside its interval.
-use scandal::kernel::{RowSet, SortDirection, ZoneGallop};
+use crate::kernel::{RowSet, SortDirection, ZoneGallop};
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::ExecutionCtx;

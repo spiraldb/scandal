@@ -1,6 +1,6 @@
 //! A count and a null test depend on the same physical flags.
 use super::*;
-use scandal::plan::AggRequest;
+use scandal_next::plan::AggRequest;
 use scandal_next::plan::Span;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::count::Count};
 use vortex_array::arrays::BoolArray;

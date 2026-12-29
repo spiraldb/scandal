@@ -155,7 +155,7 @@ use crate::plan::Plan;
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
 use crossbeam_queue::SegQueue;
-use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
+use crate::kernel::group_by::AtomicGroupByCardinalityPolicy;
 use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};

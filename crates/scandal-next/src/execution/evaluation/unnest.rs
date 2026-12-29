@@ -5,11 +5,11 @@ use super::lists::Keep;
 use super::*;
 use crate::condition::may_fail;
 use crate::query::BoundQuery;
-use scandal::DynamicExprUpdates;
-use scandal::compile::{
+use crate::DynamicExprUpdates;
+use crate::compile::{
     ScanMasks, ScanProgram, apply_bound_rebound, mask::rebind_bound_expr_to_dtype,
 };
-use scandal::plan::{Emit, UnnestSpec};
+use crate::plan::{Emit, UnnestSpec};
 use vortex_array::arrays::{
     BoolArray, ConstantArray, PrimitiveArray, StructArray, bool::BoolArrayExt,
     struct_::StructArrayExt,

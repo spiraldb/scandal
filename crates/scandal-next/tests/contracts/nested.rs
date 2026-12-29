@@ -1,5 +1,5 @@
 use super::*;
-use scandal::plan::AggRequest;
+use scandal_next::plan::AggRequest;
 use scandal_next::plan::{Span, Step};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::count::Count};
 use vortex_array::arrays::BoolArray;
@@ -105,7 +105,7 @@ fn nested_zone_is_evidence_for_the_child_alone() {
 fn fallible_nested_expression_does_not_demand_the_entire_struct() {
     let p = nested(delayed(ints(1..5), 100));
     let expr = binary(NumericOperator::Div, lit(12i64), get_item("x", col("a")));
-    let emit = scandal::plan::Emit::Project(
+    let emit = scandal_next::plan::Emit::Project(
         vortex_expr::pack([("ratio", expr)], Nullability::NonNullable)
             .bind(p.dtype())
             .unwrap(),

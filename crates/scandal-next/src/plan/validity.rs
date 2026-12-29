@@ -60,7 +60,7 @@ mod tests {
 
     #[test]
     fn validity_keeps_dictionary_codes_visible() -> VortexResult<()> {
-        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
         let values = DictArray::try_new(
             PrimitiveArray::from_iter([1u32, 0, 1]).into_array(),
             PrimitiveArray::from_iter([10i64, 20]).into_array(),

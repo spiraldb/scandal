@@ -7,20 +7,56 @@ use std::ops::{Range, RangeInclusive};
 use std::panic::Location;
 use std::sync::{Arc, OnceLock};
 
-pub use scandal::kernel::{NullsOrder, SortDirection};
-use scandal::operator::scan::ColumnFacts;
-pub use scandal::plan::FloatOrder;
-pub use scandal::plan::{
-    AggRequest, BoundFieldExt, Emit, FieldMapping, FieldOrdinal, IntegerSum,
-    NullableSum, RowSet, SchemaEvolution, SumWidth, TargetField, TotalOrderFloatExtremum,
-    TotalOrderFloatOpts, UnnestNullHandling, UnnestSpec,
-};
+pub use crate::kernel::{NullsOrder, SortDirection};
+use crate::operator::scan::ColumnFacts;
+
+mod aggregate;
+mod emit;
+mod fields;
+mod float_extremum;
+mod integer_sum;
+mod nullable_sum;
+mod schema_evolution;
+mod unnest;
+pub use crate::kernel::RowSet;
+pub(crate) use crate::kernel::float_extremum::TotalOrderFloatPartial;
+pub use aggregate::AggRequest;
+pub use emit::Emit;
+pub use fields::{BoundFieldExt, FieldOrdinal};
+pub(crate) use fields::{BoundProjection, ColumnSelection, FieldMaskExt};
+pub use float_extremum::{TotalOrderFloatExtremum, TotalOrderFloatOpts};
+pub use integer_sum::{IntegerSum, SumWidth};
+pub use nullable_sum::NullableSum;
+pub use schema_evolution::{FieldMapping, FileDefault, SchemaEvolution, TargetField};
 use smallvec::SmallVec;
+pub use unnest::{UnnestNullHandling, UnnestSpec};
+pub use vortex_array::aggregate_fn::{
+    Accumulator, AccumulatorRef, AggregateArgs, AggregateDTypes, AggregateFn, AggregateFnId,
+    AggregateFnRef, AggregateFnSatisfaction, AggregateFnVTable, AggregateFnVTableExt,
+    DynAccumulator, EmptyOptions as AggregateEmptyOptions, NumericalAggregateOpts,
+};
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::{DType, Nullability};
+pub use vortex_array::dtype::{Field, FieldMask, FieldName, FieldPathSet};
+pub use vortex_array::expr::BoundExpression;
+pub use vortex_array::scalar::NumericOperator;
+pub use vortex_array::scalar_fn::builtin::operators::{
+    BooleanOperator, CompareMode as ScalarCompareMode, CompareOperator, FloatOrder,
+};
+pub use vortex_array::scalar_fn::{
+    Arity, ChildName, EmptyOptions as ScalarEmptyOptions, ExecutionArgs, ScalarFnExecutionResult,
+    ScalarFnId, ScalarFnVTable, ScalarFnVTableExt,
+};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+pub use vortex_expr::{
+    ArrayExprExt, Expression, Lambda, ScalarFnExprExt, and, and_collect, bound, cast, checked_add,
+    col, compare, compare_with_mode, eq, get_item, gt, gt_eq, is_not_null, lit, lt, lt_eq, mask,
+    not, not_eq, numeric, or, or_collect, pack, root, var,
+};
+pub use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
+pub use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 

@@ -1,7 +1,7 @@
-use scandal::compile::ZoneStats;
-use scandal::kernel::AccumulatorSet;
-use scandal::kernel::group_by::group_by_field_names;
-use scandal::plan::{AggRequest, IntegerSum, TotalOrderFloatExtremum};
+use crate::compile::ZoneStats;
+use crate::kernel::AccumulatorSet;
+use crate::kernel::group_by::group_by_field_names;
+use crate::plan::{AggRequest, IntegerSum, TotalOrderFloatExtremum};
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum::Sum, sum_v2::SumV2};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -29,7 +29,7 @@ pub(crate) fn uses_stats(req: &AggRequest) -> bool {
             || func.is::<IntegerSum>()
             || ((func.is::<Sum>()
                 || func.is::<SumV2>()
-                || func.is::<scandal::plan::NullableSum>())
+                || func.is::<crate::plan::NullableSum>())
                 && !req.is_floating_sum()))
 }
 

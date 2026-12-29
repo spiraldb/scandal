@@ -1,7 +1,7 @@
 //! Generated plans, queries and orders of landing against a model.
 #[path = "support/image.rs"]
 mod image;
-use scandal::FieldOrdinal;
+use scandal_next::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Step};
 use scandal_next::scan::{Batch, Query, Wanted};
@@ -12,8 +12,8 @@ use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::{ExecutionCtx, IntoArray};
 
-use scandal::kernel::RowSet;
-use scandal::plan::{AggRequest, Emit};
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::{AggRequest, Emit};
 use scandal_next::condition::{Advice, InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{Evidence, Span};
 use std::collections::BTreeMap;
@@ -28,7 +28,7 @@ use vortex_expr::{and, binary, col, get_item, gt, lit, lt, or};
 use vortex_functions::expr::{dynamic, is_null};
 
 static SESSION: LazyLock<vortex_session::VortexSession> =
-    LazyLock::new(scandal::session::new_scan_session);
+    LazyLock::new(scandal_next::session::new_scan_session);
 
 fn schema(names: &[&'static str], cols: &[Arc<ColumnPlan>], nulls: Nullability) -> DType {
     DType::Struct(
@@ -464,7 +464,7 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
                     schema,
                     FieldOrdinal(2),
                     if grouped && seed.is_multiple_of(2) {
-                        scandal::plan::NullableSum.bind(Default::default())
+                        scandal_next::plan::NullableSum.bind(Default::default())
                     } else {
                         Sum.bind(Default::default())
                     },

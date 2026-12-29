@@ -474,7 +474,7 @@ impl Facts {
 
     pub(crate) fn get(
         &self,
-        path: &[scandal::FieldOrdinal],
+        path: &[crate::FieldOrdinal],
         row: u64,
         end: &mut u64,
     ) -> Option<Domain> {
@@ -535,7 +535,7 @@ mod tests {
     use vortex_expr::{col, lit, lt, not_eq};
     #[test]
     fn ordered_string_tests_share_decoded_entries_with_gathers() -> VortexResult<()> {
-        let session = scandal::session::new_scan_session();
+        let session = crate::session::new_scan_session();
         let mut ctx = ExecutionCtx::new(session.clone());
         let values = VarBinArray::from_strs(vec!["", "alpha", "omega"]).into_array();
         let root = DType::Struct(

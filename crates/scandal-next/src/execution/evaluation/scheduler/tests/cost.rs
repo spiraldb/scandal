@@ -4,14 +4,14 @@ use crate::execution::evaluation::scheduler::tests::{ints, table};
 use crate::plan::{Cell, Children, Evidence};
 use crate::scan::LinkEstimate;
 use crate::scan::Wanted;
-use scandal::plan::FieldOrdinal;
+use crate::plan::FieldOrdinal;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
 use vortex_expr::{and, col, lit, lt};
 
 #[test]
 #[ignore = "picker cost, run on an isolated worker"]
 fn twenty_conditions() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let ends: Vec<_> = (1..=1000).collect();
     let names: Vec<_> = (0..20).map(|i| format!("c{i}")).collect();
     let filter = names
@@ -95,7 +95,7 @@ fn twenty_conditions() {
 
 #[test]
 fn cheaper_cut_before_the_most_selective_advice() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let plan = table(vec![ints(0..100, &[100], 0)]);
     let candidates =
         [1i64, 10].map(|n| Advice::new(lt(col("a"), lit(n)).bind(plan.dtype()).unwrap()).unwrap());
@@ -139,7 +139,7 @@ fn cheaper_cut_before_the_most_selective_advice() {
 
 #[test]
 fn a_skipped_advisory_trial_releases_its_buyer() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let plan = table(vec![ints(0..100, &[100], 0)]);
     let candidates =
         [1i64].map(|n| Advice::new(lt(col("a"), lit(n)).bind(plan.dtype()).unwrap()).unwrap());
@@ -197,7 +197,7 @@ fn directory() -> Arc<ScanState> {
         wanted: Wanted::First(1),
     };
     let plan = Plan::concat(f.dtype().clone(), vec![f.clone(), f]).unwrap();
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     Program::new(Arc::new(plan), query, session.clone())
         .unwrap()
         .drive(Config::new(session), false)
@@ -237,7 +237,7 @@ fn review_advice_can_spare_a_required_test() {
         rows: None,
         ordered: false,
     };
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let scan = Program::new(plan, query, session.clone())
         .unwrap()
         .drive(Config::new(session), false)

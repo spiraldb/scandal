@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
-use scandal::plan::SchemaEvolution;
+use crate::plan::SchemaEvolution;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;

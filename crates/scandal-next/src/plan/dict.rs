@@ -134,7 +134,7 @@ impl ColumnPlan {
         ExecutionCtx::new(
             session
                 .cloned()
-                .unwrap_or_else(scandal::session::new_scan_session),
+                .unwrap_or_else(crate::session::new_scan_session),
         )
     }
 
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn integer_miss_needs_no_entry_bitmap() -> VortexResult<()> {
-        let session = scandal::session::new_scan_session();
+        let session = crate::session::new_scan_session();
         let mut ctx = ExecutionCtx::new(session.clone());
         let values = PrimitiveArray::from_iter((0..65535i64).map(|i| 2 * i)).into_array();
         let root = DType::Struct(
@@ -350,7 +350,7 @@ fn checked_codes(codes: ArrayRef, len: usize, ctx: &mut ExecutionCtx) -> VortexR
 #[cfg(test)]
 #[test]
 fn unsigned_code_bounds_only_widen_the_maximum() -> VortexResult<()> {
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     let codes = PrimitiveArray::from_iter((0..30000u16).rev()).into_array();
     WIDENED.set(0);
     let checked = checked_codes(codes.clone(), 30000, &mut ctx)?;

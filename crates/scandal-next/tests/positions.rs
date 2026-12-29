@@ -3,8 +3,8 @@
 mod image;
 use std::sync::Arc;
 
-use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
 use scandal_next::scan::{Query, Wanted};
@@ -37,7 +37,7 @@ fn run(plan: Arc<Plan>, rows: Option<RowSet>) -> (Vec<u64>, u64) {
     let answer = image::scan(
         plan,
         query,
-        &scandal::session::new_scan_session(),
+        &scandal_next::session::new_scan_session(),
         setup,
         |_, span| {
             assert_eq!(span, 0..1);

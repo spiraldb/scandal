@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::{
     Cell as Shared, Children, Codec, Directory, Evidence, Opening, Plan, Run as Pieces, Span, Step,
@@ -209,7 +209,7 @@ fn directory(
     filter: Option<i64>,
     catalog: bool,
 ) -> Run {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let baseline = LIVE.get().0;
     LIVE.set((baseline, baseline));

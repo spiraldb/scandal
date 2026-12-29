@@ -7,8 +7,8 @@ use crate::plan::{
 use crate::scan::{Config, Progress, Scan};
 use crate::scan::{Query, Wanted};
 use crossbeam_queue::SegQueue;
-use scandal::plan::IntegerSum;
-use scandal::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
+use crate::plan::IntegerSum;
+use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use std::hash::{BuildHasher, RandomState};
 #[expect(
     clippy::disallowed_types,
@@ -51,7 +51,7 @@ pub(crate) fn partial(
     reason = "Preserve poison detection in the threaded test harness."
 )]
 fn staggered_pages() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
@@ -157,7 +157,7 @@ fn staggered_pages() {
 }
 
 use crate::fields::Path;
-use scandal::plan::{UnnestNullHandling, UnnestSpec};
+use crate::plan::{UnnestNullHandling, UnnestSpec};
 use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
@@ -873,7 +873,7 @@ pub(super) fn case(seed: usize, expand: bool, pick: &mut dyn FnMut(u64) -> u64) 
     if unnested {
         // The elements of l or t.m beside other columns. An element is p and q, or p alone.
         let pair = pick(2) == 0;
-        let path = scandal::plan::FieldPath::from_iter(
+        let path = vortex_array::dtype::FieldPath::from_iter(
             if pair { &["t", "m"][..] } else { &["l"] }
                 .iter()
                 .map(|&n| vortex_array::dtype::Field::from(n)),
@@ -1086,7 +1086,7 @@ pub(super) fn values(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Vec<Vec<Option
 #[test]
 fn generated_cases() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
     'seeds: for seed in first..first + cases {
         let mut state = seed as u64 + 1;
@@ -1143,7 +1143,7 @@ fn idle_seat_waits_only_when_a_second_page_cannot_pay() {
 }
 
 fn stalled_first_read(overlap: bool) {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
         StructFields::new(["x", "y"].into(), vec![dtype.clone(); 2]),
@@ -1239,7 +1239,7 @@ fn stalled_first_read(overlap: bool) {
     reason = "Preserve poison detection in the threaded test harness."
 )]
 fn dense_prefix_refills_only_after_the_last_slice() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
         StructFields::new(["x"].into(), vec![dtype.clone()]),
@@ -1413,7 +1413,7 @@ impl Fixture {
 
 #[test]
 fn only_a_whole_proven_page_skips_its_input() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
@@ -1480,7 +1480,7 @@ fn only_a_whole_proven_page_skips_its_input() {
 
 #[test]
 fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
@@ -1555,7 +1555,7 @@ fn row_pieces_keep_the_dictionary_and_select_only_codes() -> VortexResult<()> {
         Default::default(),
     );
     column.2[0].land(decoded(RowSet::from_range(0..6), array), |_| unreachable!());
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     for rows in [
         RowSet::from_range(1..5),
         RowSet::from_range(1..5).difference(&RowSet::from_range(2..4)),

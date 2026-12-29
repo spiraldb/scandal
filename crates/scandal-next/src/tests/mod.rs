@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
+use crate::kernel::RowSet;
+use crate::plan::FieldOrdinal;
 use smallvec::smallvec;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -253,7 +253,7 @@ fn flat(start: u64, rows: u64, page: [u64; 3], zoned: bool) -> Plan {
 
 fn session() -> VortexSession {
     static SESSION: std::sync::LazyLock<VortexSession> =
-        std::sync::LazyLock::new(scandal::session::new_scan_session);
+        std::sync::LazyLock::new(crate::session::new_scan_session);
     SESSION.clone()
 }
 fn compare(op: CompareOperator, left: Expression, right: Expression) -> Expression {

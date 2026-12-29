@@ -1,7 +1,7 @@
 //! Condition-specific evidence in physical coordinates.
 use super::{Cell, Object, Step};
 use crate::condition::Condition;
-use scandal::kernel::RowSet;
+use crate::kernel::RowSet;
 use std::ops::Range;
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
@@ -51,7 +51,7 @@ impl Candidates {
 ///
 /// ```
 /// use std::sync::Arc;
-/// use scandal::kernel::RowSet;
+/// use scandal_next::kernel::RowSet;
 /// use scandal_next::plan::{Candidates, Cell, Evidence, Index, Object, Plan, Span, Step};
 /// use scandal_next::scan::{Config, Query, Scan};
 /// use vortex_error::VortexResult;

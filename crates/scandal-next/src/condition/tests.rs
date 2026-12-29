@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI32, Ordering as Atomic};
 
-use scandal::ArrayExprExt;
+use crate::ArrayExprExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::dtype::{FieldNames, Nullability, PType, StructFields};
@@ -314,7 +314,7 @@ fn predicate(rng: &mut Rng, mode: CompareMode, depth: usize) -> Expression {
 
 #[test]
 fn unicode_prefix_needs_an_upper_limit() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
     let filter = vortex_functions::expr::like(col("s"), lit("a\u{10ffff}%")).bind(&dtype)?;
@@ -347,7 +347,7 @@ fn unicode_prefix_needs_an_upper_limit() -> VortexResult<()> {
     reason = "One interval, including its boundaries, is the input."
 )]
 fn missing_and_outward_upper_bounds() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
     let filter = compare_with_mode(
@@ -388,7 +388,7 @@ fn missing_and_outward_upper_bounds() -> VortexResult<()> {
 
 #[test]
 fn proofs_agree_with_exact_filters() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     // Proven false, in zones with no match, proven true, in zones where every row matches.
@@ -534,7 +534,7 @@ fn proofs_agree_with_exact_filters() -> VortexResult<()> {
 
 #[test]
 fn guarded_division_waits_for_its_guard() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
     let ratio = binary(NumericOperator::Div, lit(12_i32), col("a"));
@@ -576,7 +576,7 @@ fn guarded_division_waits_for_its_guard() -> VortexResult<()> {
     reason = "One interval, including its boundaries, is the input."
 )]
 fn two_fields_prove_jointly_across_cuts() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
     let filter = compare_with_mode(
@@ -618,7 +618,7 @@ fn two_fields_prove_jointly_across_cuts() -> VortexResult<()> {
 /// Every rule about sets of values, one case each. The oracle checks that they are sound.
 #[test]
 fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let op = |op, value: i32| compare_with_mode(op, CompareMode::TOTAL_ORDER, col("a"), lit(value));
     let ratio = binary(NumericOperator::Div, lit(12_i32), col("a"));
@@ -727,7 +727,7 @@ fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
     reason = "One interval, including its boundaries, is the input."
 )]
 fn dynamic_bound_tightens() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
     let field = DType::Primitive(PType::I32, Nullability::Nullable);
@@ -769,7 +769,7 @@ fn dynamic_bound_tightens() -> VortexResult<()> {
 
 #[test]
 fn null_in_a_literal_list_under_not() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
     let rows = StructArray::try_from_iter([(
@@ -823,7 +823,7 @@ fn null_in_a_literal_list_under_not() -> VortexResult<()> {
 
 #[test]
 fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let root = root_dtype(Nullability::NonNullable);
     let expr = compare_with_mode(
@@ -896,7 +896,7 @@ fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
             true
         }
     }
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let root = root_dtype(Nullability::NonNullable);
     let expr = compare_with_mode(
@@ -991,7 +991,7 @@ fn conjunct(rng: &mut Rng, mode: CompareMode, field: usize, depth: usize) -> Exp
 
 #[test]
 fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut rng = Rng(0x5DEE_CE66_D051_F00D);
     let root = root_dtype(Nullability::NonNullable);
@@ -1156,7 +1156,7 @@ fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<
 
 #[test]
 fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let root = root_dtype(Nullability::NonNullable);
     let rows = 1_u64 << 16;
@@ -1227,7 +1227,7 @@ fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexRes
 
 #[test]
 fn dictionary_test_distinguishes_null_codes_and_unreferenced_values() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
     let codes = PrimitiveArray::from_option_iter([Some(1u32), None, Some(2), Some(1)]);
@@ -1257,7 +1257,7 @@ fn dictionary_test_distinguishes_null_codes_and_unreferenced_values() -> VortexR
 
 #[test]
 fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
     let entries = PrimitiveArray::from_option_iter([Some(7i32), None]).into_array();

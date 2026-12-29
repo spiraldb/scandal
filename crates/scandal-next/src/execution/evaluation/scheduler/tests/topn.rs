@@ -54,7 +54,7 @@ fn winners_keep_boundary_ties_and_leave_offset_to_sort() {
 #[test]
 fn generated_topn() {
     let count = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     // Count only eligible cases, keeping worker assignment stable across shards.
     let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
@@ -339,14 +339,14 @@ fn catalog_order_and_pruning_use_the_seat_bound() {
         DType::Primitive(PType::I64, NonNullable),
         (1..=8).collect(),
         &zones,
-        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+        &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )
     .unwrap();
     let ties = ZoneTable::from_zones(
         DType::Primitive(PType::I64, NonNullable),
         (1..=8).collect(),
         &vec![zones[0].clone(); 8],
-        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+        &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )
     .unwrap();
     let plan = Arc::new(Plan::concat(dtype.clone(), groups).unwrap())
@@ -388,7 +388,7 @@ fn catalog_order_and_pruning_use_the_seat_bound() {
                 revision: vec![],
             }]
             .into(),
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )
     .unwrap();
@@ -481,7 +481,7 @@ fn concurrent_seats_merge_once_after_the_last_stretch() {
         query,
         Config {
             workers: 8,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )
     .unwrap();
@@ -553,7 +553,7 @@ fn a_buffered_topn_does_not_reserve_the_shared_bank() {
                     revision: vec![],
                 }]
                 .into(),
-                ..Config::new(scandal::session::new_scan_session())
+                ..Config::new(crate::session::new_scan_session())
             },
         )
         .unwrap()
@@ -646,7 +646,7 @@ fn idle_link_overlaps_the_last_key_and_eviction_cancels_an_unpulled_page() {
                     revision: vec![],
                 }]
                 .into(),
-                ..Config::new(scandal::session::new_scan_session())
+                ..Config::new(crate::session::new_scan_session())
             },
         )
         .unwrap();
@@ -742,7 +742,7 @@ fn a_leading_cut_can_leave_the_trailing_key_unread() {
             emit: Some(emit.clone()),
         };
         let (out, mut reads) = ask.run_on(None, link).unwrap();
-        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
         let rows: Vec<_> = out
             .iter()
             .flat_map(|b| values(&b.array, &mut ctx))
@@ -775,7 +775,7 @@ fn successful_key_reads_expand_the_window_before_any_output() {
                 revision: vec![],
             }]
             .into(),
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )
     .unwrap();

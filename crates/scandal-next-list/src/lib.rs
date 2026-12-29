@@ -11,7 +11,7 @@
 
 use std::ops::Range;
 
-pub use scandal::kernel::RowSet;
+pub use scandal_next_core::row_set::RowSet;
 use vortex_mask::Mask;
 
 mod facts;

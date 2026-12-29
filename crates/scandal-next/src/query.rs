@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use scandal::compile::{ScanMasks, ScanProgram};
-use scandal::kernel::{AccumulatorSet, RowSet};
-use scandal::plan::{AggRequest, Emit, UnnestSpec};
+use crate::compile::{ScanMasks, ScanProgram};
+use crate::kernel::{AccumulatorSet, RowSet};
+use crate::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;

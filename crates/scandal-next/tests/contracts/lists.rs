@@ -1,5 +1,6 @@
 use super::*;
-use scandal::plan::{AggRequest, Emit, FieldPath, UnnestNullHandling, UnnestSpec};
+use vortex_array::dtype::FieldPath;
+use scandal_next::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
 use scandal_next::condition::InclusiveUpper;
 use scandal_next::plan::Span;
 use vortex_array::aggregate_fn::fns::{max::Max, sum::Sum};

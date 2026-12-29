@@ -26,6 +26,16 @@ pub mod seam;
 #[cfg(test)]
 mod tests;
 
-pub use scandal::{
-    ArrayExprExt, DynamicExprUpdates, FieldOrdinal, compile, expr, io, kernel, operator, session,
-};
+
+pub mod compile;
+pub mod expr;
+pub mod io;
+pub mod kernel;
+pub mod session;
+pub use plan::{FieldOrdinal, DynamicExprUpdates, ArrayExprExt};
+
+pub mod operator {
+    pub mod scan {
+        pub use crate::kernel::cardinality::{Cardinality, ColumnFacts};
+    }
+}

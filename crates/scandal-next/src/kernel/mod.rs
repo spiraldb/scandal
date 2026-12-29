@@ -1,0 +1,41 @@
+//! Synchronous operations on decoded values and physical row sets.
+mod agg;
+pub use agg::AccumulatorSet;
+pub(crate) mod cardinality;
+pub mod decimal;
+mod dict_projection;
+pub(crate) mod dict_filter;
+pub(crate) mod float_extremum;
+mod float_sum;
+pub(crate) mod gallop;
+pub(crate) use gallop::ZoneGallop;
+pub mod group_by;
+pub(crate) mod integer;
+pub mod minute;
+pub(crate) mod project;
+pub use scandal_next_core::row_set;
+pub use row_set::RowSet;
+mod unnest;
+
+/// Physical sort direction of a column.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+/// Physical placement of `NULL`s in a sorted column.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NullsOrder {
+    First,
+    Last,
+}
+
+pub mod cost {
+    pub const FIELD_NS: f64 = 3.;
+    pub const GATHER_NS: f64 = 2.;
+
+    pub fn host_row_ns(fields: usize) -> f64 {
+        FIELD_NS * (fields + 1) as f64
+    }
+}

@@ -4,8 +4,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use scandal::compile::ScanMasks;
-use scandal::plan::{Emit, FieldOrdinal};
+use crate::compile::ScanMasks;
+use crate::plan::{Emit, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::dtype::{DType, Field as Part, FieldMask, FieldName, FieldNames, Nullability};

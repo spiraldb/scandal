@@ -1,8 +1,8 @@
 //! A cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
 use super::{Bytes, ConditionId, Goal, Output, Program, Question::Work, Shape, ZoneTable};
 use crate::condition::Dictionary;
-use scandal::kernel::AccumulatorSet;
-use scandal::kernel::group_by::group_by_field_names;
+use crate::kernel::AccumulatorSet;
+use crate::kernel::group_by::group_by_field_names;
 use scandal_next_core::work::{Cursor, Partition, Slot, Stretch, intersections};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
@@ -24,7 +24,7 @@ pub(super) use pages::extrema;
 use pages::page_at;
 use parking_lot::Mutex;
 use planning::{covering, selected};
-use scandal::kernel::RowSet;
+use crate::kernel::RowSet;
 use scandal_next_core::Worker;
 use scandal_next_core::seam::Failure;
 pub(crate) use scheduler::{Address, Scope};
@@ -46,8 +46,8 @@ struct PageData {
     array: ArrayRef,
     answers: smallvec::SmallVec<[(ConditionId, RowSet); 1]>,
     held: Vec<scheduler::Backing>,
-    values: Vec<scandal::kernel::project::Evaluated>,
-    ranks: Option<Box<scandal::kernel::row_set::RowRanks>>,
+    values: Vec<crate::kernel::project::Evaluated>,
+    ranks: Option<Box<crate::kernel::row_set::RowRanks>>,
 }
 
 fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
@@ -93,7 +93,7 @@ use scheduler::Strip;
 type Sample = ((Goal, u64), u64, u64, u64, u64, u64);
 type Seat = (
     Option<(u64, AccumulatorSet)>,
-    scandal::kernel::group_by::GroupScratch,
+    crate::kernel::group_by::GroupScratch,
     Vec<Sample>,
     usize,
 );

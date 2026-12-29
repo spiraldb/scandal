@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 
-use scandal::kernel::ZoneGallop;
+use crate::kernel::ZoneGallop;
 
 mod decoded;
 mod intervals;

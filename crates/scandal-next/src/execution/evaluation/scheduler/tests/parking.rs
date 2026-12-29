@@ -393,7 +393,7 @@ fn generated_paused_client() {
 fn generated(pause: bool) {
     let first = std::env::var("SCANDAL_SEED").map_or(0, |s| s.parse().unwrap());
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(2000, |s| s.parse().unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     for seed in first..first + cases {
         let primary = match seed % 8 {
             0 => Input::Scan,
@@ -415,7 +415,7 @@ fn generated(pause: bool) {
 
 #[test]
 fn last_pull_and_top_n_retirement() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     // Dead queue entry, refused pull, ranker leaving with one peer parked.
     for seed in [6, 11, 49228] {
         simulate(seed, &session, [Input::Scan; 2], 0, false);

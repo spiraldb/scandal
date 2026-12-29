@@ -6,8 +6,8 @@ use crate::fields::Path;
 use crate::plan::{Cell, Children, Evidence, FloatOrder, SortDirection, SortKey, Step};
 use crate::scan::{self, Wanted};
 use crate::tests::work::ZONES;
-use scandal::plan::IntegerSum;
-use scandal::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
+use crate::plan::IntegerSum;
+use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use std::sync::atomic::AtomicI64;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -92,7 +92,7 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
             notify: Arc::new(move || {
                 ring.fetch_add(1, Relaxed);
             }),
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
         let mut worker = scan.worker();
@@ -179,7 +179,7 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
             revision: vec![0],
         }]
         .into(),
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
     let mut worker = scan.worker();
@@ -246,7 +246,7 @@ fn limit_closes_crossing_pages_without_visiting_the_suffix() {
         memory: 1024,
         reads: 8,
         workers: 32,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
     let mut worker = scan.worker();
@@ -318,7 +318,7 @@ fn check_late_bounds(offsets: &[i64]) {
         workers: 1,
         memory: 1024,
         reads: 1,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
     let mut worker = scan.worker();
@@ -356,7 +356,7 @@ fn generated_unnest() {
 
 fn check_cases(expand: bool) {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
     'seeds: for seed in first..first + cases {
         let mut state = seed as u64 + 1;
@@ -526,7 +526,7 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
             revision: vec![],
         }]
         .into(),
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let mut ctx = ExecutionCtx::new(config.session.clone());
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -595,7 +595,7 @@ fn one_hit_short_on_a_crossing_page() {
             workers: 1,
             memory: 1024,
             reads: 1,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
         let mut worker = scan.worker();
@@ -662,7 +662,7 @@ fn small(memory: usize, reads: usize, bells: Arc<AtomicUsize>, sizes: &[u64]) ->
         notify: Arc::new(move || {
             bells.fetch_add(1, Relaxed);
         }),
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     scan::Scan::open(Arc::new(plan), query, config).unwrap()
 }
@@ -778,7 +778,7 @@ fn bound_after_settlement_suppresses_payload_read() {
         .into(),
         memory: 1024,
         reads: 1,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
@@ -842,7 +842,7 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
         workers: 1,
         memory: 1,
         reads: 1,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
@@ -923,7 +923,7 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
                 revision: vec![],
             }]
             .into(),
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
         let mut worker = scan.worker();
@@ -1014,7 +1014,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         .into(),
         memory: 4096,
         reads: 8,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
@@ -1092,7 +1092,7 @@ fn shared_page_input_is_read_and_funded_once() {
             revision: vec![],
         }]
         .into(),
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
@@ -1132,7 +1132,7 @@ fn shared_irregular_page_ends_need_no_reassembly() {
     let config = Config {
         memory: 1024,
         reads: 1,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
@@ -1151,7 +1151,7 @@ fn shared_irregular_page_ends_need_no_reassembly() {
 #[test]
 fn generated_heaps() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
@@ -1277,7 +1277,7 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
             })
             .collect();
         let ends: Vec<u64> = (1..=8).map(|g| g * 10).collect();
-        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
         let table =
             ZoneTable::from_zones(dtype.clone(), ends.clone().into(), &zones, &mut ctx).unwrap();
         let parts = table.clone();
@@ -1302,7 +1302,7 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
                 dtype.clone(),
                 [10].into(),
                 &zones[g..g + 1],
-                &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+                &mut ExecutionCtx::new(crate::session::new_scan_session()),
             )?;
             let zones = crate::plan::Evidence::Zones(Arc::new(move |_| {
                 Some(crate::plan::Cell::ready(zone.clone()))
@@ -1335,7 +1335,7 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
                 revision: vec![],
             }]
             .into(),
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
         let mut worker = scan.worker();
@@ -1459,7 +1459,7 @@ impl Ask {
                 revision: vec![],
             }]
             .into(),
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).map_err(|e| e.to_string())?;
         let mut seats: Vec<_> = (0..workers).map(|_| scan.worker()).collect();
@@ -1504,7 +1504,7 @@ impl Ask {
         reason = "Keep the fixture and its expected values together."
     )]
     pub fn reads(self, late: Option<u64>) -> Result<(Vec<Vec<Option<i64>>>, Vec<u64>), String> {
-        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
         let (out, mut reads) = self.run(late)?;
         reads.sort_unstable();
         Ok((
@@ -1541,7 +1541,7 @@ fn sorted_catalog_skips_unopened_groups() {
         StructFields::new(["a", "b"].into(), vec![dtype.clone(); 2]),
         NonNullable,
     );
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     let ends: Arc<[u64]> = (1..=1024).collect();
     let zones: Vec<_> = (0..1024_i64)
         .map(|i| Zone {
@@ -1621,7 +1621,7 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
         wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let program = Program::new(plan, query, scandal::session::new_scan_session())?;
+    let program = Program::new(plan, query, crate::session::new_scan_session())?;
     let mut tables = plan::Tables::default();
     let catalog = catalog::Catalog::new(program.plan.clone(), Scope::default(), 0, None);
     assert!(!catalog.excludes(&program, 0..2, &mut tables)?);
@@ -1682,7 +1682,7 @@ fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
         wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let mut program = Program::new(plan, query, scandal::session::new_scan_session())?;
+    let mut program = Program::new(plan, query, crate::session::new_scan_session())?;
     program.prepare_rates();
     let test = program.query.conditions.get(ConditionId(0));
     let before = test.generation();
@@ -1722,7 +1722,7 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
         wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let scan = Program::new(plan, query, session.clone())?.drive(Config::new(session), false)?;
     let mut driver = scan.driver().unwrap();
     while !matches!(scan.step(&mut driver, &|| 1)?, Progress::Idle) {}
@@ -1767,7 +1767,7 @@ fn crossing(mid: u64, bound: Arc<AtomicI64>) -> VortexResult<(Arc<Plan>, Query)>
         b.dtype().clone(),
         vec![mid, 8].into(),
         &zones,
-        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+        &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )?;
     let plan = table(vec![
         ints(0..8, &[mid, 8], 0),
@@ -1804,7 +1804,7 @@ fn check_crossing(mid: u64, workers: usize, slots: usize) -> VortexResult<()> {
         Config {
             workers,
             reads: slots,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )?;
     let mut pollers = (0..workers).map(|_| scan.worker()).collect::<Vec<_>>();
@@ -1862,7 +1862,7 @@ fn each_unary_test_runs_once_per_shared_page() -> VortexResult<()> {
         query,
         Config {
             workers: 1,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )?;
     let mut worker = scan.worker();

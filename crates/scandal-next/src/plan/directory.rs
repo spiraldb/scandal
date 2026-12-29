@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use scandal::plan::{FieldMapping, SchemaEvolution};
+use crate::plan::{FieldMapping, SchemaEvolution};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::scalar::Scalar;

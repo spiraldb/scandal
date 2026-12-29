@@ -4,7 +4,7 @@ use super::*;
 use crate::condition::{InclusiveUpper, Zone};
 use crate::plan::{Cell, Plan};
 use crate::scan::Wanted;
-use scandal::plan::{AggRequest, Emit};
+use crate::plan::{AggRequest, Emit};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::sum::Sum};
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::scalar::NumericOperator;
@@ -191,7 +191,7 @@ fn topn_must_test_even_a_losing_file_for_errors() {
         col("a").bind(&root).unwrap().dtype().clone(),
         vec![1, 2].into(),
         &zones,
-        &mut vortex_array::ExecutionCtx::new(scandal::session::new_scan_session()),
+        &mut vortex_array::ExecutionCtx::new(crate::session::new_scan_session()),
     )
     .unwrap();
     let plan = Arc::new(Plan::concat(root.clone(), files).unwrap())

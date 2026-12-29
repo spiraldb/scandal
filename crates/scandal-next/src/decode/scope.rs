@@ -623,7 +623,7 @@ mod tests {
             .with_objects([(0, object)])
             .unwrap();
         let plan = Plan::concat(DType::Null, vec![Arc::new(file)]).unwrap();
-        let mut config = Config::new(scandal::session::new_scan_session());
+        let mut config = Config::new(crate::session::new_scan_session());
         config.memory = 1024;
         let (_, link) = config.resources();
         let root = Arc::new(Scope::<()>::execution(&mut config, &plan, link));

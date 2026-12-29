@@ -1,6 +1,6 @@
 //! Enumerate the masks a file might have, given just the facts available at bind.
 use super::*;
-use scandal::plan::AggRequest;
+use scandal_next::plan::AggRequest;
 use scandal_next::plan::{Count, Directory, Span, Step};
 
 #[path = "../../../delete_flags.rs"]

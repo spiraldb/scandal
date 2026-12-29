@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::FieldOrdinal;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType, StructFields};
@@ -111,7 +111,7 @@ fn nulls(
     filter: Option<Expression>,
     at_once: bool,
 ) -> VortexResult<(Vec<Option<i32>>, [usize; 2])> {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (batches, reads) = batches(
         plan,
         deletes,
@@ -141,7 +141,7 @@ fn count(
         Some(filter),
         vec![],
         at_once,
-        &scandal::session::new_scan_session(),
+        &scandal_next::session::new_scan_session(),
     )?;
     Ok((batches.iter().map(|batch| batch.len()).sum(), reads))
 }
@@ -509,7 +509,7 @@ fn zones_or_an_infallible_filter_can_discard_the_blob() {
             upper: Some(InclusiveUpper(7i32.into())),
             ..Default::default()
         }],
-        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+        &mut ExecutionCtx::new(scandal_next::session::new_scan_session()),
     )
     .unwrap();
     // A small blob can ride a data read. A blob larger than the
@@ -546,7 +546,7 @@ fn found(
     opened: usize,
     at_once: bool,
 ) -> VortexResult<(Vec<i32>, Vec<usize>)> {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let (batches, reads) = drive(
         plan,
         files,
@@ -746,7 +746,7 @@ fn binding_list_elements_does_not_rematerialize_offsets() {
         None,
         vec![FieldOrdinal(0).into()],
         true,
-        &scandal::session::new_scan_session(),
+        &scandal_next::session::new_scan_session(),
     )
     .unwrap();
     assert_eq!(

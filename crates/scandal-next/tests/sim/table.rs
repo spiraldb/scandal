@@ -2,8 +2,8 @@
 
 use std::cmp::Ordering;
 
-use scandal::ArrayExprExt;
-use scandal::plan::FieldOrdinal;
+use scandal_next::ArrayExprExt;
+use scandal_next::plan::FieldOrdinal;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray, VarBinViewArray};
@@ -625,7 +625,7 @@ pub fn field_expr(field: usize) -> Expression {
 /// The evaluator above agrees with Vortex, apart from division, which has no unguarded meaning.
 #[test]
 fn predicates_mean_the_same_in_vortex() {
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = ExecutionCtx::new(scandal_next::session::new_scan_session());
     let mut rng = Rng::new(11);
     for case in 0..400 {
         let table = Table::random(&mut rng, 200);

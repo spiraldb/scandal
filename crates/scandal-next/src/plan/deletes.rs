@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use scandal::kernel::RowSet;
+use crate::kernel::RowSet;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ChunkedArray};
 use vortex_array::dtype::{DType, Nullability};

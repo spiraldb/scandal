@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn proof_sees_only_available_statistics_and_tests_zones_together() -> VortexResult<()> {
-        let session = scandal::session::new_scan_session();
+        let session = crate::session::new_scan_session();
         let mut ctx = ExecutionCtx::new(session.clone());
         let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
         let field = Fields::new(&dtype).get(&[])?;

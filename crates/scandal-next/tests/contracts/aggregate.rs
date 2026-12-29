@@ -1,6 +1,6 @@
 use super::*;
 use rustc_hash::FxHashSet as HashSet;
-use scandal::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
+use scandal_next::plan::{AggRequest, Emit, UnnestNullHandling, UnnestSpec};
 use scandal_next::condition::InclusiveUpper;
 use scandal_next::plan::{Span, Step};
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
@@ -293,7 +293,7 @@ fn unnest_limits_elements_after_the_element_filter() {
     .unwrap()
     .into_array();
     let p = group(vec![ColumnPlan::resident(lists)]);
-    let path = scandal::plan::FieldPath::from_name("a");
+    let path = vortex_array::dtype::FieldPath::from_name("a");
     let row = UnnestSpec::virtual_row_dtype(p.dtype(), &path, UnnestNullHandling::Drop).unwrap();
     let emit = Emit::unnest(
         UnnestSpec::new(

@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use scandal::kernel::gallop::{Walk, sequence_mask};
+use crate::kernel::gallop::{Walk, sequence_mask};
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::{Chunked, Constant, Dict, PrimitiveArray, VarBinViewArray};
 use vortex_array::scalar::{Scalar, ScalarValue};
@@ -238,10 +238,10 @@ impl Search {
         };
         // Clip to the decoded endpoints too, e.g. when a page is only
         // partly selected or a file has no statistics.
-        let first = scandal::kernel::ZoneGallop::partition_point_from(0, k, |j| {
+        let first = crate::kernel::ZoneGallop::partition_point_from(0, k, |j| {
             compare(0, j) == Ordering::Greater
         });
-        let stop = scandal::kernel::ZoneGallop::partition_point_from(first, k, |j| {
+        let stop = crate::kernel::ZoneGallop::partition_point_from(first, k, |j| {
             compare(n - 1, j) != Ordering::Less
         });
         let k = stop - first;

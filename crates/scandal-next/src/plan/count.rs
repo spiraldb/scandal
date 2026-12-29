@@ -2,8 +2,8 @@
 //! constrain the union even when the positions themselves are not here.
 use std::sync::Arc;
 
-use scandal::kernel::RowSet;
-use scandal::operator::scan::Cardinality;
+use crate::kernel::RowSet;
+use crate::operator::scan::Cardinality;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_session::VortexSession;

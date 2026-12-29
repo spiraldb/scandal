@@ -71,7 +71,7 @@ fn config() -> Config {
         memory: 1 << 20,
         reads: 8,
         workers: 4,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     }
 }
 

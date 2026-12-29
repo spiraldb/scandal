@@ -1,0 +1,333 @@
+use super::*;
+use vortex_array::arrays::{DecimalArray, VarBinArray};
+use vortex_array::dtype::DecimalDType;
+use vortex_array::stats::{Precision, Stat};
+
+fn reduce(keys: ArrayRef, scratch: &mut GroupScratch) -> VortexResult<StructArray> {
+    let n = keys.len();
+    let values = DecimalArray::from_iter((0..n).map(|i| i as i64 - 10), DecimalDType::new(15, 2));
+    let batch = StructArray::from_fields(&[("k", keys), ("v", values.into_array())])?.into_array();
+    let key = get_item("k", root()).bind(batch.dtype())?;
+    let value = get_item("v", root()).bind(batch.dtype())?;
+    let sum = AggRequest::expr(value, SumV2.bind(Default::default()));
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    eval_grouped_partials(&batch, &[key], &[sum], scratch, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)
+}
+
+#[test]
+fn sparse_integer_keys_skip_slots_even_with_scattered_repeats() -> VortexResult<()> {
+    for stride in [1i64, 100003] {
+        let keys = PrimitiveArray::from_iter((0..4096i64).map(|i| (i * 1789 % 3691) * stride))
+            .into_array();
+        let mut scratch = GroupScratch::default();
+        let out = reduce(keys, &mut scratch)?;
+        assert_eq!(out.len(), 4096);
+        assert!(scratch.table.is_empty() && scratch.groups.ids.is_empty());
+        assert!(scratch.groups.rows.is_empty() && scratch.groups.sums.is_empty());
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let sums = out
+            .unmasked_field(1)
+            .clone()
+            .execute::<StructArray>(&mut ctx)?;
+        for row in [0, 3691, 4095] {
+            let sum = sums.unmasked_field(0).execute_scalar(row, &mut ctx)?;
+            assert_eq!(
+                sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
+                Some(row as i64 - 10)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_ordered_keys_need_only_run_boundaries() -> VortexResult<()> {
+    let keys = PrimitiveArray::from_iter((0..8192i64).map(|i| i / 4)).into_array();
+    keys.statistics()
+        .set(Stat::Min, Precision::Inexact(0i64.into()));
+    keys.statistics()
+        .set(Stat::Max, Precision::Inexact(8191i64.into()));
+    let mut scratch = GroupScratch::default();
+    let out = reduce(keys, &mut scratch)?;
+    assert_eq!(out.len(), 2048);
+    assert!(scratch.table.is_empty() && scratch.groups.ids.is_empty());
+    assert!(scratch.groups.rows.is_empty() && scratch.groups.active.is_empty());
+    assert_eq!(scratch.starts.capacity(), 0);
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let sums = out
+        .unmasked_field(1)
+        .clone()
+        .execute::<StructArray>(&mut ctx)?;
+    for row in [0, 127, 2047] {
+        let sum = sums.unmasked_field(0).execute_scalar(row, &mut ctx)?;
+        assert_eq!(
+            sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
+            Some(16 * row as i64 - 34)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tuple_runs_keep_small_string_dictionaries_and_skip_scattered_work() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    for width in [1, 8] {
+        let keys = PrimitiveArray::from_iter((0..8192).map(|i| i / width));
+        let codes = PrimitiveArray::from_iter((0..8192).map(|i| (i / width % 2) as u16));
+        let values =
+            VarBinViewArray::from_iter_str(["long repeated phrase", "another long phrase"]);
+        let labels = DictArray::try_new(codes.into_array(), values.into_array())?;
+        let batch =
+            StructArray::from_fields(&[("k", keys.into_array()), ("s", labels.into_array())])?
+                .into_array();
+        let keys = ["k", "s"].map(|name| get_item(name, root()).bind(batch.dtype()).unwrap());
+        let mut scratch = GroupScratch::default();
+        let out = eval_grouped_partials(
+            &batch,
+            &keys,
+            &[AggRequest::row_count()],
+            &mut scratch,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), 8192 / width as usize);
+        assert!(out.unmasked_field(1).is::<Dict>());
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(1, &mut ctx)?,
+            Scalar::from("another long phrase")
+        );
+        assert_eq!(
+            out.unmasked_field(2).execute_scalar(1, &mut ctx)?,
+            Scalar::from(width as u64)
+        );
+        if width == 1 {
+            assert_eq!(scratch.starts.capacity(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ordered_mixture_of_one_and_two_row_runs_skips_the_table() -> VortexResult<()> {
+    let keys = PrimitiveArray::from_iter((0..240i64).map(|i| (i * 2 / 3) * 100003));
+    let mut scratch = GroupScratch::default();
+    let out = reduce(keys.into_array(), &mut scratch)?;
+    assert_eq!(out.len(), 160);
+    assert!(scratch.table.is_empty() && scratch.groups.rows.is_empty());
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let sums = out
+        .unmasked_field(1)
+        .clone()
+        .execute::<StructArray>(&mut ctx)?;
+    for (row, expected) in [(0, -19), (1, -8), (158, 455), (159, 229)] {
+        let sum = sums.unmasked_field(0).execute_scalar(row, &mut ctx)?;
+        assert_eq!(
+            sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_dictionary_keeps_input_codes_for_singleton_states() -> VortexResult<()> {
+    let codes = PrimitiveArray::from_iter((0..4096u32).map(|i| i * 819 % 4096));
+    let values = VarBinViewArray::from_iter_str((0..4096).map(|i| format!("label {i}")));
+    let keys = DictArray::try_new(codes.into_array(), values.into_array())?;
+    let mut scratch = GroupScratch::default();
+    let out = reduce(keys.into_array(), &mut scratch)?;
+    assert_eq!(out.len(), 4096);
+    assert!(scratch.groups.counts.is_empty());
+    assert!(out.unmasked_field(0).is::<Dict>());
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    assert_eq!(
+        out.unmasked_field(0).execute_scalar(1, &mut ctx)?,
+        Scalar::from("label 819")
+    );
+    Ok(())
+}
+
+#[test]
+fn run_sums_replay_wide_prefixes_and_preserve_empty_groups() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut scratch = GroupScratch::default();
+    let n = 32768;
+    for masked in [false, true] {
+        // The first run exceeds i64 before cancellation. The second
+        // either exceeds i64 at export or contains only nulls.
+        let keys = PrimitiveArray::from_iter((0..n).map(|i| (i / (n / 2)) as i32));
+        let values = DecimalArray::from_option_iter(
+            (0..n).map(|i| {
+                let large = 999_999_999_999_999i64;
+                match i {
+                    12000..16384 => Some(-large),
+                    16384.. if masked => None,
+                    _ => Some(large),
+                }
+            }),
+            DecimalDType::new(15, 2),
+        );
+        let batch = StructArray::from_fields(&[
+            ("k", keys.into_array()),
+            ("v", values.clone().into_array()),
+        ])?
+        .into_array();
+        let key = get_item("k", root()).bind(batch.dtype())?;
+        let value = get_item("v", root()).bind(batch.dtype())?;
+        let sum = AggRequest::expr(value, SumV2.bind(Default::default()));
+        let out = eval_grouped_partials(
+            &batch,
+            &[key],
+            std::slice::from_ref(&sum),
+            &mut scratch,
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), 2);
+        for row in 0..2 {
+            let mut oracle = sum.func().accumulator(&sum.input_dtype())?;
+            let input = values
+                .clone()
+                .into_array()
+                .slice(row * (n / 2)..(row + 1) * (n / 2))?;
+            oracle.accumulate(&input, &mut ctx)?;
+            assert_eq!(
+                out.unmasked_field(1).execute_scalar(row, &mut ctx)?,
+                oracle.flush()?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_integer_runs_share_one_slot_per_key() -> VortexResult<()> {
+    let values = (0..8192i64).map(|i| (i / 5 % 31) * 100003 - 17);
+    let keys = PrimitiveArray::from_iter(values.clone()).into_array();
+    let mut scratch = GroupScratch::default();
+    let out = reduce(keys, &mut scratch)?;
+    assert_eq!(out.len(), 31);
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let sums = out
+        .unmasked_field(1)
+        .clone()
+        .execute::<StructArray>(&mut ctx)?;
+    for row in 0..31 {
+        let key = row as i64 * 100003 - 17;
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(row, &mut ctx)?,
+            key.into()
+        );
+        let expected = values
+            .clone()
+            .enumerate()
+            .filter(|(_, k)| *k == key)
+            .map(|(i, _)| i as i64 - 10)
+            .sum::<i64>();
+        let sum = sums.unmasked_field(0).execute_scalar(row, &mut ctx)?;
+        assert_eq!(
+            sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scattered_runs_return_the_views_used_to_compare_keys() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let values = VarBinViewArray::from_iter_str(["first", "second"]).into_array();
+    let labels = VarBinArray::from_iter_nonnull(
+        ["first", "second"].into_iter().cycle().take(128),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let batch = StructArray::from_fields(&[("s", labels.clone())])?.into_array();
+    let out = adaptive::runs(
+        &batch,
+        &mut [labels],
+        &[AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?
+    .unwrap()
+    .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.len(), 128);
+    let key = out.unmasked_field(0);
+    assert!(key.is_canonical());
+    for i in 0..128 {
+        assert_eq!(
+            key.execute_scalar(i, &mut ctx)?,
+            values.execute_scalar(i % 2, &mut ctx)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn local_slots_keep_equal_codes_from_distinct_domains_apart() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let dtype = DType::Utf8(Nullability::Nullable);
+    let mut parts = vec![];
+    for labels in [[Some("a"), Some("b"), None], [Some("b"), Some("a"), None]] {
+        let values = VarBinViewArray::from_iter(labels, dtype.clone());
+        let codes = PrimitiveArray::from_iter([0u32, 1, 2, 1]);
+        parts.push(DictArray::try_new(codes.into_array(), values.into_array())?.into_array());
+    }
+    let key = ChunkedArray::try_new(parts, dtype)?.into_array();
+    let batch = StructArray::from_fields(&[("s", key.clone())])?.into_array();
+    let mut scratch = GroupScratch::default();
+    let mut opts = GroupByExecOpts {
+        scratch: &mut scratch,
+        reorderable_floats: false,
+    };
+    let out = chunks::indexed(
+        &batch,
+        std::slice::from_ref(&key),
+        &[AggRequest::row_count()],
+        &mut opts,
+        &mut ctx,
+    )?
+    .unwrap()
+    .execute::<StructArray>(&mut ctx)?;
+    assert!(scratch.table.is_empty());
+    assert_eq!(out.len(), 6);
+    for (i, row) in [0, 1, 2, 4, 5, 6].into_iter().enumerate() {
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+            key.execute_scalar(row, &mut ctx)?
+        );
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            Scalar::from(if i % 3 == 1 { 2u64 } else { 1 })
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unreduced_runs_teach_other_workers_to_stream() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let policy = AtomicGroupByCardinalityPolicy::default();
+    let batch = |step: i32| {
+        let keys = PrimitiveArray::from_iter((0..32768i32).map(|i| i / step));
+        StructArray::from_fields(&[("a", keys.into_array())]).map(IntoArray::into_array)
+    };
+    let first = batch(1)?;
+    let keys = [get_item("a", root()).bind(first.dtype())?];
+    let counts = [AggRequest::row_count()];
+    let mut worker = GroupScratch::default();
+    let out = policy.partials(&first, &keys, &counts, &mut worker, &mut ctx)?;
+    assert_eq!(out.len(), first.len());
+    assert!(!policy.should_group());
+
+    let second = batch(32)?;
+    let mut other = GroupScratch::default();
+    let out = policy.partials(&second, &keys, &counts, &mut other, &mut ctx)?;
+    assert_eq!(out.len(), second.len());
+    let fresh = AtomicGroupByCardinalityPolicy::default();
+    let out = fresh.partials(&second, &keys, &counts, &mut other, &mut ctx)?;
+    assert_eq!(out.len(), second.len() / 32);
+    Ok(())
+}

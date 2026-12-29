@@ -2,7 +2,7 @@
 //! lexicographic order. A predicate always sees one complete tuple.
 use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap;
-use scandal::kernel::RowSet;
+use crate::kernel::RowSet;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -505,7 +505,7 @@ mod bench {
     fn rank_10m() {
         const N: usize = 10_000_000;
         const BATCH: usize = 65_536;
-        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
         for text in [false, true] {
             for shape in ["random", "ascending", "descending"] {
                 let mut seed = 1u64;

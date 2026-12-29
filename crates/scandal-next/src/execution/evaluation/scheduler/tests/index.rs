@@ -95,7 +95,7 @@ fn run_case(mut seed: u64, stale: bool, cost: u64) -> VortexResult<(Vec<u64>, Ve
             latency_ns: 1,
             bytes_per_s: 1_000_000,
         },
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config)?;
     let mut worker = scan.worker();
@@ -206,7 +206,7 @@ fn exact_sidecars_save_the_test_and_uninformative_ones_lose_the_bid() {
                 latency_ns: 1,
                 bytes_per_s: 1_000_000,
             },
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(root), query, config).unwrap();
         let mut worker = scan.worker();
@@ -273,7 +273,7 @@ fn only_the_matching_conjunct_can_use_the_file_bitmap() {
         };
         let config = Config {
             objects: vec![pin(0)].into(),
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(file.clone(), query, config).unwrap();
         let mut worker = scan.worker();

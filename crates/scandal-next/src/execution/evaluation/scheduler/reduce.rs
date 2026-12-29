@@ -1,6 +1,6 @@
 //! Handoff, host batches and retirement of the last page user.
 use super::*;
-use scandal::kernel::project::Evaluated;
+use crate::kernel::project::Evaluated;
 use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 
 impl File {

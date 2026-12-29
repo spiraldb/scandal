@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use object_store::ObjectStoreExt;
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{
     Config, LinkEstimate, Query, QueuedReader, ReaderQueue, Scan, Stats, Wanted, Worker,

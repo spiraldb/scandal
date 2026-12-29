@@ -1,10 +1,10 @@
 //! What any engine must answer, and which bytes it may not need for it.
 use std::sync::{Arc, LazyLock};
 
-use scandal::FieldOrdinal;
-use scandal::compile::MembershipClause;
-use scandal::kernel::RowSet;
-use scandal::plan::Emit;
+use scandal_next::FieldOrdinal;
+use scandal_next::compile::MembershipClause;
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::Emit;
 use scandal_next::condition::{Advice, Membership, Zone, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Evidence, Object, Plan};
@@ -31,7 +31,7 @@ mod nested;
 mod validity;
 
 static SESSION: LazyLock<vortex_session::VortexSession> =
-    LazyLock::new(scandal::session::new_scan_session);
+    LazyLock::new(scandal_next::session::new_scan_session);
 
 fn ints(values: impl IntoIterator<Item = i64>) -> Arc<ColumnPlan> {
     ColumnPlan::resident(PrimitiveArray::from_iter(values).into_array())

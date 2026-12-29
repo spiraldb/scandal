@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use scandal::FieldOrdinal;
+use crate::FieldOrdinal;
 use vortex_array::arrays::{ChunkedArray, DictArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::dtype::Nullability::{NonNullable, Nullable};
 use vortex_array::scalar::Scalar;
@@ -18,7 +18,7 @@ use crate::tests::work::ZONES;
 
 #[test]
 fn gallop_skips_zones_without_losing_ties() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = session.create_execution_ctx();
     for descending in [false, true] {
         let mut values: Vec<_> = (0..4096_i32).map(|i| i / 3).collect();
@@ -101,7 +101,7 @@ fn gallop_skips_zones_without_losing_ties() -> VortexResult<()> {
 
 #[test]
 fn byte_dictionary_order_is_checked_on_rows() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = session.create_execution_ctx();
     let values = VarBinViewArray::from_iter_str(["z", "a", "g"]).into_array();
     let keys = ["a", "b", "d", "z", "é"].map(Scalar::from).to_vec();
@@ -128,7 +128,7 @@ fn byte_dictionary_order_is_checked_on_rows() -> VortexResult<()> {
 
 #[test]
 fn bytewise_order_and_sql_nulls() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = session.create_execution_ctx();
     let column = VarBinViewArray::from_iter_nullable_str([
         None,
@@ -217,7 +217,7 @@ fn bytewise_order_and_sql_nulls() -> VortexResult<()> {
 
 #[test]
 fn equal_prefix_does_not_settle_a_struct_key() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = session.create_execution_ctx();
     let x = StructArray::try_from_iter([
         (
@@ -255,7 +255,7 @@ fn equal_prefix_does_not_settle_a_struct_key() -> VortexResult<()> {
 
 #[test]
 fn sequence_positions_match_materialized_rows() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let mut ctx = session.create_execution_ctx();
     for (base, step) in [(i64::MAX, -3), (i64::MIN, 3), (-5, 0), (5, -2)] {
         let seq = Sequence::try_new_typed(base, step, Nullable, 17)?.into_array();

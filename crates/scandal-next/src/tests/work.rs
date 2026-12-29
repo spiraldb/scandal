@@ -4,7 +4,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 
 use super::*;
-use scandal::kernel::row_set::RUN_WORK;
+use crate::kernel::row_set::RUN_WORK;
 
 struct CountAlloc;
 #[global_allocator]

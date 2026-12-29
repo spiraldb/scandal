@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, mpsc};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use scandal::plan::Emit;
+use scandal_next::plan::Emit;
 use scandal_next::condition::{Advice, Conditions};
 use scandal_next::scan::{Config, LinkEstimate, Query, Scan, Wanted};
 use vortex_array::ExecutionCtx;
@@ -376,7 +376,7 @@ pub struct Report {
 fn run_case(seed: u64, host: Host) -> Report {
     let (case, table, toy) = Case::random(seed, host);
     let toy = Arc::new(toy);
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let bound = Arc::new(AtomicI64::new(UNSET));
     let expr = case.filter.iter().map(|p| p.expr(case.floats)).reduce(and);

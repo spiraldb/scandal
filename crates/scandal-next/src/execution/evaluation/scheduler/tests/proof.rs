@@ -21,7 +21,7 @@ fn zoned(
         column.dtype().clone(),
         (1..=column.rows()).collect::<Vec<_>>().into(),
         &zones,
-        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+        &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )
     .unwrap();
     let cell = Cell::read(
@@ -68,7 +68,7 @@ fn remote_with_workers(
         reads: slots,
         memory: 1 << 30,
         link: LinkEstimate::OBJECT_STORE,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     scan::Scan::open(plan, query, config).unwrap()
 }
@@ -213,7 +213,7 @@ fn saving_a_large_read_beats_a_higher_ratio_on_a_tiny_read() {
 fn a_descending_visit_can_save_the_physically_earlier_pages() {
     let ends: Vec<_> = (1..=12).collect();
     let keys = Arc::try_unwrap(ints(0..12, &ends, 200)).ok().unwrap();
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let zones: Vec<_> = (0..12i64)
         .map(|v| Zone {
             min: Some(v.into()),
@@ -269,7 +269,7 @@ fn a_required_map_includes_its_adjacent_speculative_prefix() {
 
 #[test]
 fn a_thousand_keys_charge_the_next_map_for_judging() {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let plan = table(vec![pages(0)]);
     let keys = Scalar::list(
         Arc::new(DType::Primitive(PType::I64, NonNullable)),
@@ -334,7 +334,7 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
 // The host will check a again. Its page is needed either way. Only
 // rejecting a whole stretch avoids fetching the much larger b.
 fn advisory_scan(change: u64) -> (u64, u64) {
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let ends = (1..=256).collect::<Vec<_>>();
     let a = ints((0..256).map(|i| i64::from(i >= change)), &ends, 0);
     let dtype = a.dtype().clone();
@@ -446,7 +446,7 @@ fn only_sustained_host_work_pays_for_a_partial_cut() {
             Config {
                 workers: 1,
                 reads: 1,
-                ..Config::new(scandal::session::new_scan_session())
+                ..Config::new(crate::session::new_scan_session())
             },
         )
         .unwrap();
@@ -510,7 +510,7 @@ fn a_passive_map_retires_when_the_first_test_rejects() {
         filter: Some(filter.bind(plan.dtype()).unwrap()),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
     };
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let config = Config {
         reads: 2,
         workers: 2,
@@ -575,7 +575,7 @@ fn a_second_page_must_earn_its_bytes_from_the_shared_wait() {
                     workers: 1,
                     reads: 2,
                     link,
-                    ..Config::new(scandal::session::new_scan_session())
+                    ..Config::new(crate::session::new_scan_session())
                 },
             )
             .unwrap(),
@@ -626,7 +626,7 @@ fn resident_file_rejection_needs_no_column_layout() {
         DType::Primitive(PType::I64, NonNullable),
         [3].into(),
         &[zone],
-        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+        &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )
     .unwrap();
     let file = Plan::group(
@@ -673,7 +673,7 @@ fn first_trip(bytes: u64, payload: bool) {
             latency_ns: 1_000_000,
             bytes_per_s: bytes * 1000,
         },
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
     let mut worker = scan.worker();
@@ -743,7 +743,7 @@ fn pulling_does_not_multiply_the_first_trip() {
             latency_ns: 1_000_000,
             bytes_per_s: 8000,
         },
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
@@ -795,7 +795,7 @@ fn one_hit_in_a_thousand_wide_files() {
         workers: 8,
         reads: usize::MAX,
         link: LinkEstimate::OBJECT_STORE,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(
         Arc::new(Plan::concat(schema, files).unwrap()),
@@ -833,7 +833,7 @@ fn one_hit_in_a_thousand_wide_files() {
 #[test]
 fn optional_summaries_spend_only_on_remaining_work_and_recover() {
     for bytes in [1, 1_000_000] {
-        let session = scandal::session::new_scan_session();
+        let session = crate::session::new_scan_session();
         let mut ctx = ExecutionCtx::new(session.clone());
         let ty = DType::Primitive(PType::I64, NonNullable);
         let decodes = Arc::new(AtomicUsize::new(0));
@@ -937,7 +937,7 @@ fn a_cut_returns_the_map_reservation() {
         wanted: Wanted::All,
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
     };
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     let scan = Program::new(plan, query, session.clone())
         .unwrap()
         .drive(
@@ -1011,7 +1011,7 @@ fn rejected_catalog_groups_need_no_worker_turns() {
             dtype,
             ends.clone(),
             &zones,
-            &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+            &mut ExecutionCtx::new(crate::session::new_scan_session()),
         )
         .unwrap();
         let plan = Plan::groups(root, ends, move |g| {

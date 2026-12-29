@@ -3,15 +3,15 @@
 //! rows that the host selects.
 use std::sync::Arc;
 
-use scandal_next::kernel::RowSet;
-use vortex_array::dtype::FieldPath;
-use scandal_next::plan::{Emit, FieldOrdinal, UnnestNullHandling, UnnestSpec};
 use scandal_next::fields::Path;
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::{Emit, FieldOrdinal, UnnestNullHandling, UnnestSpec};
 use scandal_next::plan::{Object, Plan};
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::ByteBuffer;

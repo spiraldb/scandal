@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use scandal::plan::RowSet;
+use scandal_next::plan::RowSet;
 use scandal_next::condition::{Conditions, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::*;

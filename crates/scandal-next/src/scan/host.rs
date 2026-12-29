@@ -3,8 +3,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Weak};
 
-use scandal::kernel::RowSet;
-use scandal::plan::Emit;
+use crate::kernel::RowSet;
+use crate::plan::Emit;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;

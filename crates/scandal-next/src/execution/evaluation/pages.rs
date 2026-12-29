@@ -5,7 +5,7 @@ use crate::decode::needs;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
 use rustc_hash::FxHashMap;
-use scandal::plan::AggRequest;
+use crate::plan::AggRequest;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
 use vortex_array::arrays::{ConstantArray, MaskedArray};
 use vortex_array::dtype::{DType, Nullability};

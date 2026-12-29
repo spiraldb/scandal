@@ -16,7 +16,7 @@ use output::Batch;
 pub use output::Delivery;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use scandal::kernel::RowSet;
+use crate::kernel::RowSet;
 use scandal_next_core::work::Charge;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};

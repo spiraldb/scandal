@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType, StructFields};
@@ -154,7 +154,7 @@ impl Table {
         filter: Option<Expression>,
         at_once: bool,
     ) -> VortexResult<(Lists, Vec<usize>)> {
-        let session = scandal::session::new_scan_session();
+        let session = scandal_next::session::new_scan_session();
         let (batches, reads) = self.run(filter, vec![FieldOrdinal(1)], at_once)?;
         let mut ctx = ExecutionCtx::new(session);
         let mut lists = vec![];
@@ -198,7 +198,7 @@ impl Table {
             filter,
             fields.into_iter().map(Into::into).collect(),
             at_once,
-            &scandal::session::new_scan_session(),
+            &scandal_next::session::new_scan_session(),
         )
     }
 }
@@ -431,7 +431,7 @@ fn lists_of_structs_read_both_fields() {
         let (batches, reads) = table
             .run(Some(key(2, 4)), vec![FieldOrdinal(1)], at_once)
             .unwrap();
-        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let mut ctx = ExecutionCtx::new(scandal_next::session::new_scan_session());
         let mut lists = vec![];
         for batch in batches {
             let field = batch

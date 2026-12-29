@@ -13,6 +13,8 @@ counters = ["scandal-next-core/counts"]
 loom = ["dep:loom"]
 
 [dependencies]
+vortex-temporal.workspace = true
+hashbrown.workspace = true
 futures.workspace = true
 once_cell = "1"
 bytes.workspace = true
@@ -20,7 +22,6 @@ arc-swap.workspace = true
 crossbeam-queue = "0.3"
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
-scandal = { workspace = true }
 scandal-next-core = { path = "../scandal-next-core" }
 scandal-next-list = { path = "../scandal-next-list" }
 smallvec = { workspace = true }
@@ -38,8 +39,8 @@ vortex-session = { workspace = true }
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
-scandal-next-core = { path = "../scandal-next-core", features = ["counts"] }
-scandal = { workspace = true, features = ["row-set-work"] }
+bolero = "0.13"
+scandal-next-core = { path = "../scandal-next-core", features = ["counts", "row-set-work"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

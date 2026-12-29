@@ -1,5 +1,5 @@
 //! Validated per-zone claims and optional exact aggregate answers.
-use scandal::compile::MembershipClause;
+use crate::compile::MembershipClause;
 use std::sync::Arc;
 
 /// A negative answer rules out the entire domain. A possible hit proves nothing.
@@ -11,7 +11,7 @@ pub trait Membership: std::fmt::Debug + Send + Sync {
     }
 }
 
-use scandal::operator::scan::ColumnFacts;
+use crate::operator::scan::ColumnFacts;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;

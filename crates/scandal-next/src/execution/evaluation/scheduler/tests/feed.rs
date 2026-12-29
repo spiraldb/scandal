@@ -54,7 +54,7 @@ fn grouped_takes_never_publish_an_empty_tail() {
         workers: 8,
         memory: 1024,
         reads: 1,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
@@ -113,7 +113,7 @@ fn correlated_filters_cannot_end_a_prefix_early() {
             workers: 8,
             memory: 4096,
             reads: 8,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
         let mut worker = scan.worker();
@@ -177,7 +177,7 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
                 revision: vec![],
             }]
             .into(),
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
         let mut worker = scan.worker();
@@ -258,7 +258,7 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
         StructFields::new(["x"].into(), vec![dtype.clone()]),
         NonNullable,
     );
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     for separate in [None, Some(false), Some(true)] {
         let files = [30i64, 20, 10]
             .into_iter()
@@ -403,7 +403,7 @@ fn a_group_can_only_recheck_advice_on_its_keys() {
         wanted: Wanted::Candidates(advice.to_vec()),
         emit: Emit::grouped_aggregate(vec![key], vec![AggRequest::row_count()]).unwrap(),
     };
-    let config = Config::new(scandal::session::new_scan_session());
+    let config = Config::new(crate::session::new_scan_session());
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
     let mut groups = 0;
@@ -474,7 +474,7 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
             }]
             .into(),
             batch_rows: batch,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
         let mut worker = scan.worker();
@@ -521,7 +521,7 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
                 ..Default::default()
             })
             .collect();
-        let session = scandal::session::new_scan_session();
+        let session = crate::session::new_scan_session();
         let map = ZoneTable::from_zones(
             column.dtype().clone(),
             ends.into(),
@@ -598,7 +598,7 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
 
 #[test]
 fn projection_shares_encoded_values() {
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     let entries = PrimitiveArray::from_iter(0..256i64).into_array();
     let codes = PrimitiveArray::from_iter((0..4096u32).map(|i| i % 256)).into_array();
     let ends = PrimitiveArray::from_iter((1..=256u32).map(|i| i * 16)).into_array();
@@ -641,7 +641,7 @@ fn projection_shares_encoded_values() {
         let config = Config {
             workers: 8,
             batch_rows: 512,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
         let mut worker = scan.worker();
@@ -682,7 +682,7 @@ fn one_take_shares_prepared_string_views_across_vectors() {
     let config = Config {
         workers: 1,
         batch_rows: 2,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
     let mut worker = scan.worker();
@@ -742,7 +742,7 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
                 latency_ns: 30_000_000,
                 bytes_per_s: 1000,
             },
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )
     .unwrap();
@@ -794,7 +794,7 @@ fn a_dense_filter_shares_the_dictionary_across_output_batches() {
     };
     let config = Config {
         batch_rows: 512,
-        ..Config::new(scandal::session::new_scan_session())
+        ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
     let mut worker = scan.worker();
@@ -811,7 +811,7 @@ fn a_dense_filter_shares_the_dictionary_across_output_batches() {
 
 #[test]
 fn a_contiguous_projection_releases_unused_page_buffers() {
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     let entries = PrimitiveArray::from_iter(0..8192i64).into_array();
     let codes = PrimitiveArray::from_iter(0..8192u32).into_array();
     let sizes = PrimitiveArray::from_iter([1u32; 8192]).into_array();
@@ -836,7 +836,7 @@ fn a_contiguous_projection_releases_unused_page_buffers() {
         let scan = scan::Scan::open(
             plan,
             query,
-            Config::new(scandal::session::new_scan_session()),
+            Config::new(crate::session::new_scan_session()),
         )
         .unwrap();
         let mut worker = scan.worker();
@@ -893,7 +893,7 @@ fn fragmented_input_is_delivered_once_when_the_consumer_accepts_it() {
             query,
             Config {
                 workers: 8,
-                ..Config::new(scandal::session::new_scan_session())
+                ..Config::new(crate::session::new_scan_session())
             },
         )
         .unwrap();
@@ -905,7 +905,7 @@ fn fragmented_input_is_delivered_once_when_the_consumer_accepts_it() {
 
 #[test]
 fn only_projection_expands_runs_for_host_batches() {
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     let ends = PrimitiveArray::from_iter([2048u32, 4100]).into_array();
     let entries = PrimitiveArray::from_iter([1i64, 2]).into_array();
     let runs = RunEnd::try_new_offset_length(ends, entries, 3, 4096, &mut ctx)
@@ -938,7 +938,7 @@ fn only_projection_expands_runs_for_host_batches() {
             query,
             Config {
                 batch_rows: 512,
-                ..Config::new(scandal::session::new_scan_session())
+                ..Config::new(crate::session::new_scan_session())
             },
         )
         .unwrap();
@@ -992,7 +992,7 @@ fn a_transfer_limit_does_not_split_the_next_cpu_refill() {
                 latency_ns: 3_000_000,
                 bytes_per_s: 1000,
             },
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )
     .unwrap();
@@ -1025,7 +1025,7 @@ fn a_transfer_limit_does_not_split_the_next_cpu_refill() {
 
 #[test]
 fn a_dense_dictionary_slice_sheds_the_read_without_expanding_the_strings() {
-    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
     let codes = PrimitiveArray::from_iter([0u8, 1].into_iter().cycle().take(65536))
         .into_array()
         .slice(256..512)
@@ -1085,7 +1085,7 @@ fn a_cut_pays_for_dispatch_and_shares_the_read() {
             filter,
             emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
         };
-        let session = scandal::session::new_scan_session();
+        let session = crate::session::new_scan_session();
         let scan = Program::new(plan, query, session.clone())
             .unwrap()
             .drive(
@@ -1148,7 +1148,7 @@ fn eight_workers_can_drain_one_surviving_stretch() {
         query,
         Config {
             workers: 8,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )
     .unwrap();

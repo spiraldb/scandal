@@ -18,12 +18,12 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-use scandal::compile::membership::prepare_membership;
-use scandal::compile::{DictPushdownCompiler, MembershipClause, ScanMasks, ScanProgram};
-use scandal::kernel::RowSet;
-use scandal::kernel::dict_filter::eval_codes_mask;
-use scandal::plan::BoundFieldExt;
-use scandal::{DynamicExprUpdates, FieldOrdinal};
+use crate::compile::membership::prepare_membership;
+use crate::compile::{DictPushdownCompiler, MembershipClause, ScanMasks, ScanProgram};
+use crate::kernel::RowSet;
+use crate::kernel::dict_filter::eval_codes_mask;
+use crate::plan::BoundFieldExt;
+use crate::{DynamicExprUpdates, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, Dict, dict::DictArraySlotsExt};
@@ -663,7 +663,7 @@ impl Proofs {
         if !self.is_usable {
             return Ok(Mask::new_true(rows.len()));
         }
-        if let Some(mask) = scandal::kernel::dict_filter::compare_columns(rows, &self.expr) {
+        if let Some(mask) = crate::kernel::dict_filter::compare_columns(rows, &self.expr) {
             return Ok(mask);
         }
         crate::recipes::apply(rows, &self.expr, ctx)?

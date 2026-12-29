@@ -41,7 +41,7 @@ fn fixture(limit: usize) -> (Arc<Gather>, Arc<AtomicUsize>) {
     let plan = Plan::group(12, schema, Children::resident(vec![Arc::new(col)])).unwrap();
     let calls = Arc::new(AtomicUsize::default());
     static SESSION: std::sync::LazyLock<VortexSession> =
-        std::sync::LazyLock::new(scandal::session::new_scan_session);
+        std::sync::LazyLock::new(crate::session::new_scan_session);
     let mut config = Config::new(SESSION.clone());
     config.reads = 8;
     config.memory = limit;
@@ -189,7 +189,7 @@ fn exercise(seed: usize, with_deletes: bool) {
     let deleted = |row: u64| with_deletes && seed as u64 & (1 << row) != 0;
     let g = if with_deletes {
         let rows = (0..12).filter(|&r| deleted(r)).collect();
-        let flags = Cell::ready(scandal::kernel::RowSet::from_indices(rows).unwrap());
+        let flags = Cell::ready(crate::kernel::RowSet::from_indices(rows).unwrap());
         let file = Plan::deleting(g.plan.clone(), flags).unwrap();
         let mut config = Config::new(g.ctx.session().clone());
         config.memory = limit;
@@ -429,7 +429,7 @@ fn published_layout_survives_a_tiny_gather_budget() {
     let store = Store::new(bytes * 2);
     let plan = Arc::new(plan);
     for _ in 0..2 {
-        let mut config = Config::new(scandal::session::new_scan_session());
+        let mut config = Config::new(crate::session::new_scan_session());
         config.store = Some(store.clone());
         config.objects = vec![Object {
             name: vec![0],
@@ -458,7 +458,7 @@ fn a_single_string_must_not_pin_a_page() {
     let schema = DType::Struct(StructFields::new(["s"].into(), vec![ty]), NonNullable);
     let col = ColumnPlan::resident(data.into_array());
     let plan = Plan::group(16384, schema, Children::resident(vec![col])).unwrap();
-    let config = Config::new(scandal::session::new_scan_session());
+    let config = Config::new(crate::session::new_scan_session());
     let g = Gather::open(Arc::new(plan), vec![0], config).unwrap();
     g.announce(1, Arc::from([5000])).unwrap();
     g.end();
@@ -588,7 +588,7 @@ fn one_column(col: Arc<ColumnPlan>, config: Config) -> Arc<Gather> {
 #[test]
 fn moved_child_owns_credit_and_queued_reader_rings_the_host() {
     let (sample, _) = fixture(1 << 20);
-    let mut config = Config::new(scandal::session::new_scan_session());
+    let mut config = Config::new(crate::session::new_scan_session());
     let rang = Arc::new(AtomicBool::new(false));
     let heard = rang.clone();
     config.ring = Some(Arc::new(move |seat| {
@@ -644,7 +644,7 @@ fn codec_panic_is_terminal_even_for_other_workers() {
     );
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(0, Arc::from([0])).unwrap();
     while g.turn().unwrap() {}
@@ -700,7 +700,7 @@ fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
     let col = ColumnPlan::nullable(Arc::new(coarse.with_refine(layout).unwrap()), valid).unwrap();
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(0, Arc::from([4, 5, 4])).unwrap();
     g.end();
@@ -751,7 +751,7 @@ fn cancelling_one_subscriber_removes_its_private_record_waits() {
     let col = ColumnPlan::concat(ty, parts).unwrap();
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(1, Arc::from([0, 1, 2, 3, 4, 5])).unwrap();
     g.announce(2, Arc::from([7, 7])).unwrap();
@@ -785,7 +785,7 @@ fn sparse_vector_releases_the_page_but_pays_for_exported_elements() {
     .unwrap();
     let g = one_column(
         ColumnPlan::resident(vectors.into_array()),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(0, Arc::from([17, 17])).unwrap();
     g.end();
@@ -845,7 +845,7 @@ fn non_head_decode_parks_until_promotion() {
 #[test]
 fn a_panicking_landing_callback_aborts_all_workers() {
     let (sample, _) = fixture(1 << 20);
-    let mut config = Config::new(scandal::session::new_scan_session());
+    let mut config = Config::new(crate::session::new_scan_session());
     let armed = Arc::new(AtomicBool::new(false));
     let once = armed.clone();
     config.notify = Arc::new(move || assert!(!once.swap(false, AcqRel)));
@@ -882,7 +882,7 @@ fn cancellation_during_a_private_decode_does_not_fail_a_shared_block() {
     let col = ColumnPlan::concat(ty, vec![bad, good]).unwrap();
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     target.set(Arc::downgrade(&g)).unwrap();
     g.announce(0, Arc::from([0])).unwrap();
@@ -953,7 +953,7 @@ fn a_packed_column_uses_its_page_index_before_opening_payload() {
         .unwrap();
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(0, Arc::from([4, 5])).unwrap();
     g.end();
@@ -986,7 +986,7 @@ fn closed_wave_releases_bridged_bytes_before_decode() {
     let col = ColumnPlan::concat(ty, parts.into()).unwrap();
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(0, Arc::from([1, 0])).unwrap();
     g.end();
@@ -1041,11 +1041,11 @@ fn a_gather_finishes_while_a_scan_holds_a_loan() {
         rows: None,
         filter: None,
         ordered: true,
-        emit: crate::fields::Path::project(g.plan.dtype(), vec![scandal::FieldOrdinal(0).into()])
+        emit: crate::fields::Path::project(g.plan.dtype(), vec![crate::FieldOrdinal(0).into()])
             .unwrap(),
         wanted: crate::scan::Wanted::All,
     };
-    let mut config = Config::new(scandal::session::new_scan_session());
+    let mut config = Config::new(crate::session::new_scan_session());
     config.bank = Some(g.io.memory.clone());
     let scan = crate::scan::Scan::open(g.plan.clone(), query, config).unwrap();
     let mut worker = scan.worker();
@@ -1075,7 +1075,7 @@ fn delete_cell_precedes_payload_and_preserves_ordinal_holes() {
             len: 2,
         },
         |bytes| {
-            let set = scandal::kernel::RowSet::from_indices(
+            let set = crate::kernel::RowSet::from_indices(
                 bytes.iter().copied().map(u64::from).collect(),
             )?;
             Ok(Step::Ready(set, 16))
@@ -1087,7 +1087,7 @@ fn delete_cell_precedes_payload_and_preserves_ordinal_holes() {
         vec![0],
         Config {
             reads: 2,
-            ..Config::new(scandal::session::new_scan_session())
+            ..Config::new(crate::session::new_scan_session())
         },
     )
     .unwrap();
@@ -1129,12 +1129,12 @@ fn local_delete_flags_under_a_file_delete_keep_physical_positions() {
         vec![source.plan.clone(), Arc::new(group)],
     )
     .unwrap();
-    let set = scandal::kernel::RowSet::from_indices(vec![12]).unwrap();
+    let set = crate::kernel::RowSet::from_indices(vec![12]).unwrap();
     let plan = Plan::deleting(Arc::new(file), Cell::ready(set)).unwrap();
     let g = Gather::open(
         Arc::new(plan),
         vec![0],
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     )
     .unwrap();
     g.announce(0, Arc::from([14, 2, 12, 13, 14])).unwrap();
@@ -1190,7 +1190,7 @@ fn only_addressed_files_open_and_local_numbers_do_not_alias() {
             },
         )
     });
-    let mut config = Config::new(scandal::session::new_scan_session());
+    let mut config = Config::new(crate::session::new_scan_session());
     config.memory = 1 << 20;
     let g = Gather::open(Arc::new(directory), vec![0], config).unwrap();
     assert_eq!(opens.load(Relaxed), 0);
@@ -1238,7 +1238,7 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
     let col = ColumnPlan::concat(chunks[0].dtype().clone(), chunks.to_vec()).unwrap();
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(1, Arc::from([1, 0, 1])).unwrap();
     g.announce(2, Arc::from([0, 0])).unwrap();
@@ -1295,7 +1295,7 @@ fn discovered_pages_use_the_store_for_scan_and_gather() {
                 let Some(page) = found.next() else {
                     return Ok(Step::More(vec![pages[i % 2].clone()]));
                 };
-                let set = scandal::kernel::RowSet::from_indices(vec![u64::from(page[0])])?;
+                let set = crate::kernel::RowSet::from_indices(vec![u64::from(page[0])])?;
                 Ok(Step::Ready(set, 8))
             });
             Cell::ready(Arc::new(Plan::deleting(src.plan.clone(), set).unwrap()))
@@ -1303,7 +1303,7 @@ fn discovered_pages_use_the_store_for_scan_and_gather() {
         .collect();
     let dir = Arc::new(Directory::plan(src.plan.dtype().clone(), files).holding(&index));
     let config = || {
-        let mut c = Config::new(scandal::session::new_scan_session());
+        let mut c = Config::new(crate::session::new_scan_session());
         c.memory = 65536;
         c.store = Some(Store::new(1 << 20));
         c.objects = (0..3)
@@ -1322,7 +1322,7 @@ fn discovered_pages_use_the_store_for_scan_and_gather() {
         rows: None,
         filter: None,
         ordered: true,
-        emit: crate::fields::Path::project(dir.dtype(), vec![scandal::FieldOrdinal(0).into()])
+        emit: crate::fields::Path::project(dir.dtype(), vec![crate::FieldOrdinal(0).into()])
             .unwrap(),
         wanted: crate::scan::Wanted::All,
     };
@@ -1366,7 +1366,7 @@ fn discovered_pages_use_the_store_for_scan_and_gather() {
 fn a_credit_starved_tail_publishes_once_promoted() {
     let text = "payload".repeat(512);
     let col = VarBinViewArray::from_iter_str([text.as_str()]).into_array();
-    let mut config = Config::new(scandal::session::new_scan_session());
+    let mut config = Config::new(crate::session::new_scan_session());
     config.reads = 3;
     config.memory = 1 << 20;
     let g = one_column(ColumnPlan::resident(col), config);
@@ -1401,7 +1401,7 @@ fn a_credit_starved_tail_publishes_once_promoted() {
 #[test]
 fn scatter_keeps_alignment_padding_but_detaches_a_small_slice() {
     let buffer = vortex_buffer::ByteBuffer::copy_from([1u8; 4096]);
-    let mut ctx = vortex_array::ExecutionCtx::new(scandal::session::new_scan_session());
+    let mut ctx = vortex_array::ExecutionCtx::new(crate::session::new_scan_session());
     let compact = |bytes: vortex_buffer::ByteBuffer, ctx: &mut vortex_array::ExecutionCtx| {
         let data = PrimitiveArray::new(bytes, vortex_array::validity::Validity::NonNullable);
         crate::decode::prepare::compact(data.into_array(), ctx)
@@ -1508,7 +1508,7 @@ fn repeated_projection_decodes_one_field() {
     let g = Gather::open(
         source.plan.clone(),
         vec![0, 0],
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     )
     .unwrap();
     g.announce(0, Arc::from([0, 2])).unwrap();
@@ -1555,7 +1555,7 @@ fn a_speculative_lane_cannot_fail_the_head() {
     );
     let g = one_column(
         Arc::new(ColumnPlan::leaf(3, leaf)),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(0, Arc::from([0, 2])).unwrap();
     g.announce(1, Arc::from([1; 16])).unwrap();
@@ -1592,7 +1592,7 @@ fn a_stream_hands_off_blocks_until_demand_moves() {
 #[test]
 fn variable_width_views_must_fit_before_speculation() {
     let data = VarBinViewArray::from_iter_str(std::iter::repeat_n("long string value", 1024));
-    let mut config = Config::new(scandal::session::new_scan_session());
+    let mut config = Config::new(crate::session::new_scan_session());
     config.memory = 4096;
     let g = one_column(ColumnPlan::resident(data.into_array()), config);
     g.announce(0, Arc::from([0, 1023])).unwrap();
@@ -1624,7 +1624,7 @@ fn an_optional_layout_must_beat_the_payload() {
     .unwrap();
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(0, Arc::from([2])).unwrap();
     g.end();
@@ -1670,7 +1670,7 @@ fn cancellation_cannot_replay_routing() {
         let g = Gather::open(
             Arc::new(plan),
             vec![0],
-            Config::new(scandal::session::new_scan_session()),
+            Config::new(crate::session::new_scan_session()),
         )
         .unwrap();
         target.set(Arc::downgrade(&g)).unwrap();
@@ -1722,7 +1722,7 @@ fn failed_speculation_cannot_subscribe_to_private_flags() {
     let col = ColumnPlan::nullable(values, Arc::new(flags)).unwrap();
     let g = one_column(
         Arc::new(col),
-        Config::new(scandal::session::new_scan_session()),
+        Config::new(crate::session::new_scan_session()),
     );
     g.announce(0, Arc::from([2])).unwrap();
     g.announce(1, Arc::from([0, 1].repeat(8))).unwrap();
@@ -1739,7 +1739,7 @@ fn failed_speculation_cannot_subscribe_to_private_flags() {
 fn generated_epochs() {
     let count = std::env::var("SCANDAL_CASE_COUNT").map_or(32, |s| s.parse().unwrap());
     let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
-    let session = scandal::session::new_scan_session();
+    let session = crate::session::new_scan_session();
     for seed in first..first + count {
         // One coarse leaf or its independently addressable blocks. Each
         // pass takes one lane per block, in shuffled order.

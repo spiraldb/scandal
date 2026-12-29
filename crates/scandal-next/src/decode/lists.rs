@@ -2,7 +2,7 @@
 //! rows of their own, known once the offsets of the selected rows are.
 use super::*;
 use crate::execution::evaluation::Membership;
-use scandal::compile::apply_bound_rebound;
+use crate::compile::apply_bound_rebound;
 use scandal_next_list::{Mapping, boundaries};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;

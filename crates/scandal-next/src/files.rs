@@ -1,7 +1,7 @@
 //! A bind and its executions share pins. Only readers own open files.
 use once_cell::race::OnceBox;
 use rustc_hash::FxHashMap;
-use scandal::io::ObjectRevision;
+use crate::io::ObjectRevision;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
