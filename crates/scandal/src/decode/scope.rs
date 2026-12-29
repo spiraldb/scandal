@@ -266,7 +266,9 @@ impl<W> Scope<W> {
         // All retained tails must be known before choosing the key for a prefix.
         for span in spans {
             let addr = self.short(&self.bind(span));
-            let existing = self.ranges(&addr).lock().get(&addr).and_then(Weak::upgrade);
+            let existing = [self, self.root()]
+                .into_iter()
+                .find_map(|s| s.ranges(&addr).lock().get(&addr).and_then(Weak::upgrade));
             let held = self.declared_ranges.entry(addr).or_default();
             if let Some(existing) = existing {
                 held.get_or_init(|| existing);
@@ -444,11 +446,11 @@ impl<W> Scope<W> {
 
     // A shared address is interned at the root. Its lifetime belongs to
     // the enclosing declaration, even if the first page never decodes it.
-    fn declared(&self, key: &Address) -> Option<(&Self, &OnceLock<Arc<RangeSlot<W>>>)> {
+    fn declared(&self, key: &Address) -> Option<&OnceLock<Arc<RangeSlot<W>>>> {
         self.above
             .as_ref()
             .and_then(|a| a.declared(key))
-            .or_else(|| Some((self, self.declared_ranges.get(key)?)))
+            .or_else(|| self.declared_ranges.get(key))
     }
 
     pub(crate) fn keyed(&self, spans: Vec<Address>) -> (Args<W>, usize) {
@@ -473,15 +475,15 @@ impl<W> Scope<W> {
                 let addr = self.short(&s);
                 let span = addr.span;
                 let declared = self.declared(&addr);
-                if let Some((_, held)) = declared
+                if let Some(held) = declared
                     && let Some(value) = held.get()
                 {
                     return (addr, value.clone());
                 }
-                let registry = if addr.shared {
+                let registry = if addr.shared || declared.is_some() {
                     self.root()
                 } else {
-                    declared.map_or(self, |(owner, _)| owner)
+                    self
                 };
                 let mut keys = registry.ranges(&addr).lock();
                 if keys.len() == keys.capacity() {
@@ -503,9 +505,10 @@ impl<W> Scope<W> {
                     *slot = Arc::downgrade(&cell);
                     cell
                 });
-                if let Some((_, held)) = declared {
-                    held.get_or_init(|| value.clone());
-                }
+                let value = match declared {
+                    Some(held) => held.get_or_init(|| value).clone(),
+                    None => value,
+                };
                 (addr, value)
             })
             .collect();

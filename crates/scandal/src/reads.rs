@@ -103,6 +103,16 @@ impl<W> Reads<W> {
         }
     }
 
+    // A queued hint can lose its last consumer before a reader pulls it.
+    pub(crate) fn has_subscriber(&self) -> bool {
+        self.queue
+            .lock()
+            .pending
+            .values()
+            .flatten()
+            .any(|p| p.strong_count() != 0)
+    }
+
     pub(crate) fn outstanding(&self) -> u64 {
         self.bytes.load(Relaxed) + self.traffic.flying.load(Relaxed) as u64
     }

@@ -663,7 +663,7 @@ impl Scheduler {
         let rank_starved = idle && self.top.is_some() && self.history.lock().is_empty();
         if !rank_starved
             && !self.io.blocked.load(Acquire)
-            && (!idle || self.io.link.flying() > 0 || wants > 0)
+            && (!idle || self.io.link.flying() > 0 || (wants > 0 && self.io.has_subscriber()))
         {
             if !idle && self.stay(last, Role::Frontier) {
                 return false;
