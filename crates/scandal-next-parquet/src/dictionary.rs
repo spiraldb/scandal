@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use vortex_error::VortexExpect;
 
+use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::decompress::FastPageDecompressor;
 use crate::pages::vortex_page::decode::finalize_validity;
 use crate::pages::vortex_page::dict_array::append_dict_codes;
@@ -169,6 +170,7 @@ impl Dictionary {
 
 /// Codes of the selected rows of consecutive pages.
 pub(crate) struct Codes {
+    pooled: bool,
     codes: BufferMut<u32>,
     scratch: BufferMut<u32>,
     validity: Option<BitBufferMut>,
@@ -181,8 +183,14 @@ impl Codes {
         // store past the selected rows. Leave it room on the last page so
         // the preceding pages never move to make space for that store.
         let capacity = expected + 64 / size_of::<u32>();
+        let pooled = allocator.ptr_eq(BufferAllocatorRef::static_ref());
         Self {
-            codes: allocator.with_capacity(capacity),
+            pooled,
+            codes: if pooled {
+                CodeStorage::acquire(capacity)
+            } else {
+                allocator.with_capacity(capacity)
+            },
             scratch: BufferMut::empty(),
             validity: None,
             expected,
@@ -213,7 +221,12 @@ impl Codes {
 
     pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
         let validity = finalize_validity(self.validity, dtype)?;
-        let codes = PrimitiveArray::new(self.codes.freeze(), validity);
+        let values = if self.pooled {
+            CodeStorage::share(self.codes)
+        } else {
+            self.codes.freeze()
+        };
+        let codes = PrimitiveArray::new(values, validity);
         Ok(codes.into_array())
     }
 }

@@ -11,6 +11,7 @@ use std::cell::RefCell;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use vortex_buffer::{Alignment, Buffer, BufferMut};
 
 const MIN_POOLED_BYTES: usize = 16 * 1024;
 /// Upper capacity bound for thread-local scratch retention so worker TLS memory stays tightly
@@ -169,6 +170,66 @@ impl Drop for PageBuffer {
             && pool.len() < MAX_POOLED_BUFFERS
         {
             pool.push(buf);
+        }
+    }
+}
+
+thread_local! {
+    static CODES: RefCell<Vec<BufferMut<u32>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Only default-allocator buffers enter this cache. An exported dictionary
+/// can outlive its worker, so return its storage on the final reference.
+pub(crate) struct CodeStorage(Buffer<u32>);
+
+impl CodeStorage {
+    pub fn acquire(capacity: usize) -> BufferMut<u32> {
+        CODES
+            .try_with(|cell| {
+                let mut pool = cell.try_borrow_mut().ok()?;
+                let (i, _) = pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.capacity() >= capacity)
+                    .min_by_key(|(_, b)| b.capacity())?;
+                Some(pool.swap_remove(i))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| BufferMut::with_capacity(capacity))
+    }
+
+    pub fn share(buf: BufferMut<u32>) -> Buffer<u32> {
+        if !(MIN_POOLED_BYTES..=MAX_LOCAL_POOL_BYTES).contains(&(buf.capacity() * size_of::<u32>()))
+        {
+            return buf.freeze();
+        }
+        Buffer::from_bytes_aligned(
+            Bytes::from_owner(Self(buf.freeze())),
+            Alignment::of::<u32>(),
+        )
+    }
+}
+
+impl AsRef<[u8]> for CodeStorage {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl Drop for CodeStorage {
+    fn drop(&mut self) {
+        if let Ok(mut buf) = std::mem::take(&mut self.0).try_into_mut() {
+            buf.clear();
+            let _ = CODES.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut()
+                    && pool.len() < MAX_LOCAL_BUFFERS
+                    && pool.iter().map(BufferMut::capacity).sum::<usize>() + buf.capacity()
+                        <= MAX_LOCAL_POOL_BYTES / size_of::<u32>()
+                {
+                    pool.push(buf);
+                }
+            });
         }
     }
 }
