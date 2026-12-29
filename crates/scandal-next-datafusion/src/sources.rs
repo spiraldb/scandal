@@ -3,18 +3,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{Result, ScalarValue, plan_err};
+use datafusion::common::{DataFusionError, Result, ScalarValue, plan_datafusion_err, plan_err};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use object_store::ObjectMeta;
 use scandal_datafusion::table_function::string_literal;
+use scandal_next::format::{Argument, FileFormat, OptionSpec, Source};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::files::Location;
 use crate::{Formats, NextTable, Options, to_df};
-use scandal_next::format::{Argument, FileFormat, OptionSpec, Source};
 
 pub(crate) type Input = (Location, Option<ObjectMeta>);
 
@@ -112,14 +112,22 @@ struct Function {
 }
 
 impl Function {
+    fn usage(&self) -> DataFusionError {
+        match &self.source {
+            Source::Table(table) if !table.options().is_empty() => {
+                let names = table.options().iter().map(|s| s.name).collect::<Vec<_>>();
+                plan_datafusion_err!(
+                    "{} expects a path and options {}",
+                    self.name,
+                    names.join(", ")
+                )
+            }
+            _ => plan_datafusion_err!("{} expects a path", self.name),
+        }
+    }
+
     fn options(&self, args: &[Expr], specs: &[OptionSpec]) -> Result<Options> {
-        let usage = || {
-            datafusion::common::plan_datafusion_err!(
-                "{} expects path and options {:?}",
-                self.name,
-                specs.iter().map(|s| s.name).collect::<Vec<_>>()
-            )
-        };
+        let usage = || self.usage();
         let literal = |expr: &Expr| match expr {
             Expr::Literal(ScalarValue::Int64(Some(n)), _) => Ok((n.to_string(), true)),
             _ => string_literal(&self.name, expr)
@@ -132,7 +140,11 @@ impl Function {
             if spec.required {
                 let key = spec.name;
                 let (value, tail) = rest.split_first().ok_or_else(usage)?;
-                options.insert(key.to_owned(), literal(value)?.0);
+                let (value, numeric) = literal(value)?;
+                if numeric == (spec.kind == Argument::String) {
+                    return Err(usage());
+                }
+                options.insert(key.to_owned(), value);
                 rest = tail;
             }
         }
@@ -175,15 +187,13 @@ impl TableFunctionImpl for Function {
             return plan_err!("table functions need a multi-thread Tokio runtime");
         }
         let bind = async {
-            let (first, rest) = args.exprs().split_first().ok_or_else(|| {
-                datafusion::common::plan_datafusion_err!("{} expects a path", self.name)
-            })?;
-            let path = string_literal(&self.name, first)?;
+            let (first, rest) = args.exprs().split_first().ok_or_else(|| self.usage())?;
+            let path = string_literal(&self.name, first).map_err(|_| self.usage())?;
             let state = args.session();
             match &self.source {
                 Source::File(reader) => {
                     if !rest.is_empty() {
-                        return plan_err!("{} expects a path", self.name);
+                        return Err(self.usage());
                     }
                     let inputs =
                         expand(state, [path], &self.formats, Some(&**reader), None).await?;

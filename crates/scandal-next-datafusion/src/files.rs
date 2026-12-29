@@ -4,7 +4,7 @@ use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "linux")]
 use {std::os::fd::AsRawFd, std::os::unix::fs::FileExt, vortex_buffer::ByteBufferMut};
@@ -14,6 +14,7 @@ use datafusion::datasource::listing::ListingTableUrl;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
 use scandal::host::LocalFileDriver;
 use scandal_next::files::{FileOps, Reader, object_name};
+use scandal_next::format::FileFormat;
 use scandal_next::link::Link;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{LinkEstimate, Memory};
@@ -27,10 +28,8 @@ use vortex_session::VortexSession;
 
 use crate::Formats;
 use crate::lookup::Selection;
-use scandal_next::format::FileFormat;
 #[cfg(test)]
 use scandal_next_formats::defaults;
-use std::sync::OnceLock;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Version {
@@ -262,15 +261,19 @@ impl std::task::Wake for Progress {
     }
 }
 
+enum Footers {
+    Files(Vec<OnceLock<Cell<Arc<Plan>>>>),
+    Selected(Vec<Cell<Arc<Plan>>>),
+    Snapshot(Alignment),
+}
+
 pub struct Files(
     pub(crate) scandal_next::files::Files<Location, Version>,
     pub(crate) Arc<Store>,
     pub(crate) Arc<Link>,
-    Option<Selection>,
+    Footers,
     bool, // May a pull require blocking I/O?
     pub(crate) Formats,
-    Option<Alignment>, // A manifest can override file extensions.
-    Vec<OnceLock<Cell<Arc<Plan>>>>,
 );
 
 impl Files {
@@ -307,7 +310,11 @@ impl Files {
         if places.is_empty() {
             vortex_bail!("a table needs a file")
         }
-        Ok(Self::build(places, store, table, formats, None))
+        let (footers, args) = match table {
+            Some(selection) => (Footers::Selected(selection.cells), selection.args),
+            None => (Footers::Files(vec![OnceLock::new(); places.len()]), vec![]),
+        };
+        Ok(Self::build(places, store, footers, formats, &args))
     }
 
     // A bound snapshot can have no data objects. Its manifest has already been read.
@@ -317,15 +324,15 @@ impl Files {
         formats: Formats,
     ) -> Arc<Self> {
         let alignment = formats.max_alignment();
-        Self::build(places, store, None, formats, Some(alignment))
+        Self::build(places, store, Footers::Snapshot(alignment), formats, &[])
     }
 
     fn build(
         places: Vec<Location>,
         store: Arc<Store>,
-        table: Option<Selection>,
+        footers: Footers,
         formats: Formats,
-        alignment: Option<Alignment>,
+        args: &[String],
     ) -> Arc<Self> {
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
@@ -333,8 +340,6 @@ impl Files {
             LinkEstimate::OBJECT_STORE
         };
         let blocking = places.iter().any(|p| matches!(p, Location::Path(_)));
-        let entries = places.len();
-        let args = table.as_ref().map_or(&[][..], |s| s.args.as_slice());
         Arc::new(Self(
             scandal_next::files::Files::new(places, |location| match location {
                 Location::Path(path) => object_name(path.as_os_str().as_encoded_bytes(), args),
@@ -342,11 +347,9 @@ impl Files {
             }),
             store,
             Arc::new(Link::new(link)),
-            table,
+            footers,
             blocking,
             formats,
-            alignment,
-            vec![OnceLock::new(); entries],
         ))
     }
 
@@ -372,20 +375,22 @@ impl Files {
             }
         });
         Some(match &self.3 {
-            Some(table) => table.cells[i].clone(),
-            None => {
+            Footers::Snapshot(_) => return None,
+            Footers::Selected(cells) => cells[i].clone(),
+            Footers::Files(cells) => {
                 let reader = self.0.locations[i].format(&self.5).ok()?;
-                self.7[i].get_or_init(|| reader.open(tail, session)).clone()
+                cells[i].get_or_init(|| reader.open(tail, session)).clone()
             }
         })
     }
 
     fn alignment(&self, location: &Location) -> Alignment {
-        self.6.unwrap_or_else(|| {
-            location
+        match self.3 {
+            Footers::Snapshot(alignment) => alignment,
+            _ => location
                 .format(&self.5)
-                .map_or(Alignment::none(), |f| f.alignment())
-        })
+                .map_or(Alignment::none(), |f| f.alignment()),
+        }
     }
 
     pub(crate) fn are_local(&self) -> bool {
@@ -646,8 +651,7 @@ impl Files {
         }
     }
 
-    /// Both formats start with the same suffix. Its response pins the
-    /// revision just like HEAD. When the parsed footer might already be
+    /// A suffix response pins the revision just like HEAD. When the parsed footer might already be
     /// shared, discover only the revision and let Load check for reuse.
     pub(crate) async fn load(
         self: &Arc<Self>,
@@ -659,7 +663,7 @@ impl Files {
         let object = u32::try_from(i)?;
         let trailer = if matches!(location, Location::Object(..))
             && self.1.is_empty()
-            && self.3.is_none()
+            && matches!(self.3, Footers::Files(_))
             && self.0.version(i).is_none()
         {
             Some(self.discover(i, true).await?)

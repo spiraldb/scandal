@@ -1090,6 +1090,28 @@ async fn sources_partition_shadows_exact_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn table_function_arguments_name_the_options() {
+    let ctx = SessionContext::new();
+    scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
+        .unwrap();
+    for (call, option) in [
+        (
+            "next_iceberg('path','unknown',1)",
+            "snapshot_id, ref, timestamp",
+        ),
+        ("next_lance('path','bad')", "version"),
+        ("next_duckdb('path',1)", "table"),
+    ] {
+        let err = ctx
+            .sql(&format!("select * from {call}"))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(option), "{call}: {err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn iceberg_address() {
     let ctx = SessionContext::new();
     scandal_next_datafusion::register_table_functions(&ctx, scandal_next_formats::defaults())
