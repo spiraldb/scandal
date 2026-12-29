@@ -2,7 +2,7 @@
 mod dict_projection;
 mod dict_pushdown;
 mod dynamic;
-pub(crate) use dynamic::snapshot_dynamic_expr;
+pub use dynamic::snapshot_dynamic_expr;
 pub mod evidence;
 pub(crate) mod mask;
 pub mod membership;
