@@ -126,7 +126,13 @@ impl Resolver<'_> {
         }
     }
 
-    fn snapshot(&self, plan: Arc<Plan>) -> Result<NextTable> {
+    fn snapshot(&self, plan: Arc<Plan>, metadata: Option<&Arc<Files>>) -> Result<NextTable> {
+        // In an empty snapshot the metadata revision identifies the position domain.
+        if plan.objects().is_empty()
+            && let Some(files) = metadata
+        {
+            return NextTable::from_plan(Arc::clone(files), plan, self.session.clone(), None);
+        }
         let paths = plan.table_paths().map_err(to_df)?;
         let files = self.files(&paths)?;
         for (slot, (_, object)) in files.0.pinned.iter().zip(plan.objects().iter()) {
@@ -199,7 +205,7 @@ impl NextTable {
             .map_err(to_df)?;
         let (table, files) = resolver.resolve(request).await?;
         if let Lookup::Ready(plan) = table.plan(None).map_err(to_df)? {
-            return resolver.snapshot(plan);
+            return resolver.snapshot(plan, files.as_ref().filter(|_| format.positions()));
         }
         let empty = Plan::concat(table.dtype().clone(), vec![]).map_err(to_df)?;
         let files = files.unwrap_or_else(|| Files::snapshot(vec![], store, formats));
@@ -228,7 +234,7 @@ impl NextTable {
             .resolve(table.plan(filter.as_ref()).map_err(to_df)?)
             .await?;
         Ok(resolver
-            .snapshot(plan)?
+            .snapshot(plan, Some(&self.0.files))?
             .with_projection_pushdown(self.projection_pushdown()))
     }
 }
