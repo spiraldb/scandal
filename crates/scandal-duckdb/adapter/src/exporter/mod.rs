@@ -28,6 +28,7 @@ mod vector;
 pub use cache::ConversionCache;
 #[cfg(feature = "_extension")]
 pub use decimal::precision_to_duckdb_storage_size;
+use scandal_next::destination::Packed;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
@@ -298,6 +299,10 @@ fn new_array_exporter_with_flatten(
         Ok(array) => return rle::new_exporter_with_flatten(array, cache, ctx, flatten),
         Err(array) => array,
     };
+
+    if let Some(dict) = Packed::dictionary(&array, ctx)? {
+        return dict::new_exporter_with_flatten(&dict, cache, ctx, flatten);
+    }
 
     let array = match array.try_downcast::<Dict>() {
         Ok(array) => return dict::new_exporter_with_flatten(&array, cache, ctx, flatten),

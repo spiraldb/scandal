@@ -5457,6 +5457,7 @@ dependencies = [
  "arrow-select 60.2.0",
  "bytes",
  "crc32fast",
+ "memchr",
  "parking_lot",
  "parquet",
  "scandal-next",

@@ -7,8 +7,8 @@ use smallvec::smallvec;
 use vortex_array::arrays::decimal::DecimalArrayExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{
-    Decimal, DecimalArray, Extension, ExtensionArray, Primitive, PrimitiveArray, VarBinView,
-    VarBinViewArray,
+    Decimal, DecimalArray, DictArray, Extension, ExtensionArray, Primitive, PrimitiveArray,
+    VarBinView, VarBinViewArray,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DecimalType;
@@ -256,6 +256,23 @@ impl ArrayEq for PackedData {
 #[derive(Clone, Debug, Default)]
 pub struct Packed;
 impl Packed {
+    /// A consumer of dictionary vectors needs an addressable code buffer.
+    /// Check selected indices while unpacking into that buffer.
+    pub fn dictionary(array: &ArrayRef, ctx: &ExecutionCtx) -> VortexResult<Option<DictArray>> {
+        let Some(packed) = array.as_opt::<Self>() else {
+            return Ok(None);
+        };
+        let [Some(entries)] = array.slots() else {
+            return Ok(None);
+        };
+        let mut out = ctx.allocator().with_capacity(array.len());
+        packed
+            .data()
+            .append(&mut out, |i| ((i as usize) < entries.len()).then_some(i))?;
+        let codes = PrimitiveArray::new(out.freeze(), Validity::from(array.dtype().nullability()));
+        DictArray::try_new(codes.into_array(), entries.clone()).map(Some)
+    }
+
     pub(crate) fn bind(codes: &ArrayRef, values: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
         let Some(indices) = codes.as_opt::<Self>() else {
             return Ok(None);
