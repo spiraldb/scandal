@@ -1,5 +1,7 @@
 """Local plan rules that need arguments absent from Polars' optimized IR."""
 
+from functools import wraps
+
 import polars as pl
 
 from ._engine import _root
@@ -15,16 +17,38 @@ def _key(name):
     return isinstance(name, str) and name != "*" and not name.startswith("^")
 
 
+def _chain(method, *, ranks=False):
+    # Visiting a plan can run schema callbacks. Only inspect a direct chain of
+    # scan operations. The visitor still has to prove the complete shape.
+    @wraps(method)
+    def apply(self, *args, **kwargs):
+        frame = method(self, *args, **kwargs)
+        if self._ranked is not None:
+            frame._ranked = self._ranked or ranks
+        return frame
+
+    return apply
+
+
 class ScanFrame(pl.LazyFrame):
     # Polars constructs a fresh frame through _from_pyldf for each transformation.
     # Only an untouched source or the immediately preceding join has provenance.
     _source_schema = None
     _inner = None
+    _ranked = None
+
+    filter = _chain(pl.LazyFrame.filter)
+    select = _chain(pl.LazyFrame.select)
+    sort = _chain(pl.LazyFrame.sort, ranks=True)
+    top_k = _chain(pl.LazyFrame.top_k, ranks=True)
+    bottom_k = _chain(pl.LazyFrame.bottom_k, ranks=True)
+    slice = _chain(pl.LazyFrame.slice)
 
     @classmethod
     def source(cls, frame, schema):
         result = cls._from_pyldf(frame._ldf)
         result._source_schema = schema
+        result._ranked = False
         return result
 
     def as_polars(self):
@@ -33,9 +57,12 @@ class ScanFrame(pl.LazyFrame):
 
     def collect(self, *, engine="auto", **options):
         # Keep custom engines, callbacks and background execution in charge.
-        if (_select_engine is not None and self._source_schema is None
-                and not options.get("background") and not options.get("post_opt_callback")
-                and type(_select_engine(engine)) in (_AutoEngine, pl.StreamingEngine, pl.InMemoryEngine)):
+        if (
+            self._ranked and _select_engine is not None
+            and not options.get("background")
+            and options.get("post_opt_callback") is None
+            and type(_select_engine(engine)) in (_AutoEngine, pl.StreamingEngine, pl.InMemoryEngine)
+        ):
             frame = _root(self, options.get("optimizations"), top_only=True)
             if frame is not self:
                 return frame.collect(engine=engine, **options)

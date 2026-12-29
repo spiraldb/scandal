@@ -82,6 +82,17 @@ class Pushdown(unittest.TestCase):
             assert_frame_equal(query.as_polars().collect(), expected, check_exact=True)
             pushed.assert_not_called()
 
+    def test_schema_callback_runs_once(self):
+        calls = []
+
+        def resolve(frame, schema):
+            calls.append(schema)
+            return frame.select(pl.lit(len(calls)).alias("value"))
+
+        query = self.ours.pipe_with_schema(resolve).sort("value").head(1)
+        self.assertEqual(query.collect().item(), 1)
+        self.assertEqual(len(calls), 1)
+
     def test_top_fallback(self):
         self.compare(lambda q: q.head(30).sort("id", descending=True).head(7), pushed=False)
         self.compare(lambda q: q.sort(col("id") % 17, "id").head(9), pushed=False)
