@@ -212,13 +212,7 @@ impl ScandalTable {
     ) -> Result<Self> {
         let bank = state.map_or_else(
             || Memory::new(usize::MAX),
-            |s| {
-                let pool = &s.runtime_env().memory_pool;
-                Memory::shared(
-                    Arc::as_ptr(pool).cast::<()>() as usize,
-                    crate::host::memory_limit(pool.memory_limit()),
-                )
-            },
+            |s| crate::host::bank(&s.runtime_env().memory_pool),
         );
         let union =
             columns.is_empty() && inputs.len() > 1 && inputs.iter().any(|(_, meta)| meta.is_some());
