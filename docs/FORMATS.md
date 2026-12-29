@@ -427,5 +427,5 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-next-duckdb`](../crates/scandal-next-duckdb) | 7,387 | Catalog and segment decoders in the reader, compression in `zstd` |
 | [`scandal-next-lance-table`](../crates/scandal-next-lance-table) | 582 | Manifests in `lance-table`, deletions via `roaring` and the registered Arrow reader |
 | [`scandal-next-lance`](../crates/scandal-next-lance) | 2,253 | Protobuf and decompression in `lance-file` and `lance-encoding` |
-| [`scandal-next-parquet`](../crates/scandal-next-parquet) | 14,620 | Page decompression and Arrow fallback in `parquet` |
+| [`scandal-next-parquet`](../crates/scandal-next-parquet) | 14,673 | Page decompression and Arrow fallback in `parquet` |
 | [`scandal-next-delta`](../crates/scandal-next-delta) | 2,068 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
