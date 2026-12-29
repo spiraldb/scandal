@@ -86,3 +86,55 @@ fn ignored_sink_failure_cannot_publish_a_short_output() {
     );
     assert!(result.is_err());
 }
+
+#[cfg(feature = "arrow")]
+mod decimal {
+    use super::*;
+    use crate::kernel::arrow::ScanArrowExt;
+    use vortex_array::arrays::{ChunkedArray, DecimalArray, StructArray};
+    use vortex_array::dtype::DecimalDType;
+    use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, ExecuteArrowExt};
+
+    #[test]
+    fn packed_and_plain_decimals_match_canonical_output_at_each_width() -> VortexResult<()> {
+        let session = crate::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let opts = ArrowExportOptions::default();
+        for precision in [2, 4, 9, 15, 38] {
+            let ty = DecimalDType::new(precision, 2);
+            let entries = DecimalArray::from_iter([-17i64, 0, 5], ty).into_array();
+            let codes = Packed::encode(
+                Bytes(Arc::default()),
+                vec![EncodedPage {
+                    bytes: ByteBuffer::from(vec![2, 3, 1, 0]),
+                    selection: Mask::from_iter([true, false, true, true]),
+                }],
+                DType::Primitive(PType::U32, Nullability::NonNullable),
+            )?;
+            let packed = Packed::bind(&codes, &entries)?.unwrap();
+            let mixed = ChunkedArray::try_new([packed, entries.clone()], entries.dtype().clone())?
+                .into_array();
+            let actual = StructArray::from_fields(&[("x", mixed)])?.into_array();
+            let plain = DecimalArray::from_iter([5i64, 0, -17, -17, 0, 5], ty).into_array();
+            let rows = StructArray::from_fields(&[("x", plain)])?.into_array();
+            let field = session.arrow().default_arrow_export_field(rows.dtype())?;
+            let expected = rows
+                .execute_arrow_with_options(Some(&field), &opts, &mut ctx)?
+                .to_data();
+            assert_eq!(
+                actual
+                    .clone()
+                    .export_struct(&field, &opts, &mut ctx)?
+                    .to_data(),
+                expected
+            );
+            assert_eq!(
+                actual
+                    .execute_arrow_with_options(Some(&field), &opts, &mut ctx)?
+                    .to_data(),
+                expected
+            );
+        }
+        Ok(())
+    }
+}
