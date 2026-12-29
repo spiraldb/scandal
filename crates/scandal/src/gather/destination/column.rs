@@ -108,9 +108,8 @@ impl<'a> Column<'a> {
             let lookup = |idx: u32| values.get(idx as usize).copied().map(convert);
             let written = match source {
                 Source::Packed(data) => data.append(&mut out, lookup),
-                Source::Expanded(codes, selection) => {
-                    Destination::new(&mut out, &selection).append(&codes, lookup)
-                }
+                Source::Expanded(codes, selection) => Destination::new(&mut out, &selection)
+                    .indexed(lookup, |sink| sink.indices(&codes)),
                 Source::Plain => Destination::new(&mut out, &Mask::AllTrue(values.len()))
                     .append(&values, |v| Some(convert(v))),
             };

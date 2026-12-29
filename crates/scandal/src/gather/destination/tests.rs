@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, ExtensionArray, PrimitiveArray};
-use vortex_array::arrays::{ChunkedArray, Struct, StructArray, VarBinViewArray};
+use vortex_array::arrays::{
+    ChunkedArray, DictArray, FilterArray, Struct, StructArray, VarBinViewArray,
+};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{Array, ArrayParts, Canonical, ExecutionCtx, IntoArray};
@@ -175,6 +177,17 @@ fn nullable_dates_preserve_packed_storage_only_for_all_valid_rows() -> VortexRes
             assert_eq!(output.execute_scalar(row, &mut ctx)?, expected);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn dictionary_selection_requires_the_whole_code_stream() -> VortexResult<()> {
+    let ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let codes = PrimitiveArray::from_iter([0u32, 1]).into_array();
+    let filter = FilterArray::new(codes, Mask::from_indices(3, [0, 2]));
+    let entries = PrimitiveArray::from_iter([3i64, 5]).into_array();
+    let array = DictArray::try_new(filter.into_array(), entries)?.into_array();
+    assert!(Column(&array, ctx.allocator()).native().unwrap().is_err());
     Ok(())
 }
 
