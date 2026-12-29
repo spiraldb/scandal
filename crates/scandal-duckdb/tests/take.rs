@@ -19,10 +19,10 @@ fn positions() -> VortexResult<()> {
             "COPY (SELECT i AS x FROM range(8) t(i)) TO '{path}' (FORMAT {format})"
         ))?;
         assert!(
-            conn.query(&format!("select addr from next_{format}('{path}')"))
+            conn.query(&format!("select addr from scandal_{format}('{path}')"))
                 .is_err()
         );
-        let table = format!("next_{format}('{path}', position='addr')");
+        let table = format!("scandal_{format}('{path}', position='addr')");
         conn.query(&format!("select * from scandal_take_{format}('{path}',(select 0::ubigint x),position='x',union_by_name=true)"))?;
         let input =
             "(select i::ubigint addr,s from (values(6,0),(1,1),(6,2),(null,3),(8,4)) t(i,s))";
@@ -36,7 +36,7 @@ fn positions() -> VortexResult<()> {
         for (sql, expected) in [
             (
                 format!(
-                    "select x from next_{format}({files},position='p') where p in (1,{},99) order by x",
+                    "select x from scandal_{format}({files},position='p') where p in (1,{},99) order by x",
                     stride + 2
                 ),
                 vec![1, 10],

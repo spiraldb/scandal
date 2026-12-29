@@ -570,7 +570,7 @@ fn table_scans_reject_a_later_file_with_another_schema() -> VortexResult<()> {
     for format in ["parquet", "vortex", "duckdb"] {
         let source = |last| {
             let table = if format == "duckdb" { ", 't'" } else { "" };
-            format!("next_{format}(['{d}/a.{format}', '{d}/{last}.{format}']{table})")
+            format!("scandal_{format}(['{d}/a.{format}', '{d}/{last}.{format}']{table})")
         };
         for query in ["SELECT COUNT(*) FROM {t}", "SELECT SUM(id) FROM {t}"] {
             assert_same(&conn, &source("b"), query)?;
@@ -922,7 +922,7 @@ fn join_filter_rows(
     };
     let (scan, output) = json
         .as_str()
-        .split_once(&format!("\"next_{format}\""))
+        .split_once(&format!("\"scandal_{format}\""))
         .and_then(|(_, scan)| scan.split_once("\"intermediate_rows\":"))
         .ok_or_else(|| vortex_err!("missing scan metrics: {plan:?}"))?;
     assert!(scan.contains(&format!(" IN {marker}(")), "{plan:?}");
@@ -1063,7 +1063,7 @@ fn prefix_range_filter_reduces_rows_before_the_join() -> VortexResult<()> {
         conn.query(&format!(
             "COPY (SELECT * FROM native ORDER BY k) TO '{path}' (FORMAT {format}{options})"
         ))?;
-        let source = format!("next_{format}('{path}')");
+        let source = format!("scandal_{format}('{path}')");
         let sql = "SELECT payload FROM {t} JOIN build USING (k) ORDER BY payload";
         assert_same(&conn, &source, sql)?;
         // Both clusters contain matches on either side of the required cutoffs.
@@ -1210,7 +1210,7 @@ fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()
                 "CREATE OR REPLACE TABLE native AS {}",
                 files.join(" UNION ALL ")
             ))?;
-            let source = format!("next_{format}('{}/*.{format}')", dir.path().display());
+            let source = format!("scandal_{format}('{}/*.{format}')", dir.path().display());
             check_reduction(&conn, &source, "COUNT(*)", true)?;
             check_aggregate_plan(
                 &conn,

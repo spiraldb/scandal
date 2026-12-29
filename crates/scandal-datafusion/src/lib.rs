@@ -68,7 +68,7 @@ fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionErro
     datafusion::common::DataFusionError::External(Box::new(error))
 }
 
-/// Install chain rewrites over Next scans. Direct projections use the
+/// Install chain rewrites over ScanDAL scans. Direct projections use the
 /// standard DataFusion execution-plan hook even without these rules.
 pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
     register_rules_with_aggregates(builder, true)
@@ -87,7 +87,7 @@ pub fn register_rules_with_join_counts(
     }
 }
 
-/// Count right-side matches by key in a Next scan before a left join.
+/// Count right-side matches by key in a ScanDAL scan before a left join.
 pub fn join_counts() -> PreaggregateJoinCounts {
     PreaggregateJoinCounts::for_provider::<ScandalTable>()
 }

@@ -71,7 +71,7 @@ fn slow_files_are_read_by_async_threads_or_by_workers() -> VortexResult<()> {
     let Some(slow) = slow()? else { return Ok(()) };
     let conn = slow.db.connect()?;
     let sql = format!("SELECT count(id), sum(id) FROM {}", slow.table);
-    let expected = format!("{:?}", rows(&conn, &sql.replace("next_", "read_"))?);
+    let expected = format!("{:?}", rows(&conn, &sql.replace("scandal_", "read_"))?);
     slow.server.gate.delay_ms.store(100, SeqCst);
     for (threads, tasks) in [(1, 0), (1, 3), (4, 0), (4, 16)] {
         conn.query(&format!("SET threads={threads}"))?;

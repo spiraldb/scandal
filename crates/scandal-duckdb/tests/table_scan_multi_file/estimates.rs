@@ -359,7 +359,7 @@ fn nullable_join_keys_after_exact_and_residual_filters() -> Result<(), Box<dyn s
     let scan = format!("scandal_parquet('{path}/*.parquet')");
     let compare = |sql: &str| -> Result<(), Box<dyn std::error::Error>> {
         let actual = rows(&conn, &sql.replace('@', &scan))?;
-        let reference = rows(&conn, &sql.replace('@', &scan.replace("next_", "read_")))?;
+        let reference = rows(&conn, &sql.replace('@', &scan.replace("scandal_", "read_")))?;
         assert_eq!(format!("{actual:?}"), format!("{reference:?}"), "{sql}");
         Ok(())
     };

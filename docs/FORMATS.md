@@ -288,7 +288,7 @@ db.register_formats(session, formats)?;
 
 For the complete distribution use `scandal_formats::defaults()`. An executable can extend it with `.file(scandal_tablet::Tablet)`. Each adapter validates names, extensions, option declarations and SQL collisions before installing functions. File names and extensions match without regard to ASCII case.
 
-Each entry gets `next_<name>`. When a file and a table share a name, the table keeps it and the file gets `_file`. For example, registering both Lance readers gives `scandal_lance` and `scandal_lance_file`. DuckDB reserves the `scandal_take_` and `scandal_revision_` prefixes.
+Each entry gets `scandal_<name>`. When a file and a table share a name, the table keeps it and the file gets `_file`. For example, registering both Lance readers gives `scandal_lance` and `scandal_lance_file`. DuckDB reserves the `scandal_take_` and `scandal_revision_` prefixes.
 
 In DataFusion, directory listings skip relative path components starting with `.` or `_`. Every other file matching the listing or glob must have a recognized extension in `Formats`, and a format-specific function selects files of its own format. Explicit file paths are checked directly. DuckDB uses its native glob expansion with the reader's first registered extension as a hint.
 

@@ -40,7 +40,7 @@ fn one_plan_per_revision_and_one_scalar_per_file() -> VortexResult<()> {
             for (expr, expected) in [("count(*)", n), ("max(x)", n - 1), ("count(*)", n)] {
                 let reads = IO.file_reads.load(Relaxed);
                 let partials = IO.scan_rows.load(Relaxed);
-                let sql = format!("SELECT {expr} FROM next_{format}('{path}')");
+                let sql = format!("SELECT {expr} FROM scandal_{format}('{path}')");
                 let mut values = vec![];
                 for chunk in conn.query(&sql)? {
                     for row in 0..chunk.len() {
@@ -166,7 +166,7 @@ fn later_files_share_their_own_versioned_footers() -> VortexResult<()> {
     for format in ["parquet", "vortex"] {
         let paths = ["a", "b"].map(|name| dir.path().join(format!("{name}.{format}")));
         let sql = format!(
-            "SELECT count(*) FROM next_{format}(['{}','{}'])",
+            "SELECT count(*) FROM scandal_{format}(['{}','{}'])",
             paths[0].display(),
             paths[1].display()
         );

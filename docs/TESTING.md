@@ -93,13 +93,13 @@ Always pass `--cfg scandal_loom` through target-scoped `CARGO_TARGET_X86_64_UNKN
 ```sh
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" \
   cargo test --profile ci --locked -p scandal --features loom --lib loom_ \
-  -- values::models:: --format=pretty --color never 2>&1 | tee /tmp/loom-next.log
-scripts/check-loom-log.sh /tmp/loom-next.log scan::readers::models values::models
+  -- values::models:: --format=pretty --color never 2>&1 | tee /tmp/loom-engine.log
+scripts/check-loom-log.sh /tmp/loom-engine.log scan::readers::models values::models
 
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" \
   cargo test --profile ci --locked -p scandal-core --features loom --lib loom_ \
-  -- --format=pretty --color never 2>&1 | tee /tmp/loom-next-core.log
-scripts/check-loom-log.sh /tmp/loom-next-core.log link work::tests::models
+  -- --format=pretty --color never 2>&1 | tee /tmp/loom-core.log
+scripts/check-loom-log.sh /tmp/loom-core.log link work::tests::models
 
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" \
   cargo test --manifest-path crates/scandal-duckdb/Cargo.toml --profile ci --locked \

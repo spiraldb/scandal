@@ -154,7 +154,7 @@ impl TableFunctionImpl for Function {
 pub fn register_table_functions(ctx: &SessionContext, formats: Formats) -> Result<()> {
     let store = ScandalTable::store(&ctx.state());
     for (stem, source) in formats.functions().map_err(to_df)? {
-        let name = format!("next_{stem}");
+        let name = format!("scandal_{stem}");
         ctx.register_udtf(
             &name,
             Arc::new(Function {

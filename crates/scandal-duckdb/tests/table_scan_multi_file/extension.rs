@@ -51,7 +51,7 @@ fn counters() -> [u64; 7] {
     reason = "The comparison harness uses the exact debug representation as an answer key."
 )]
 fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResult<()> {
-    let source = &format!("next_{format}({args})");
+    let source = &format!("scandal_{format}({args})");
     for (case, sql) in [
         (
             "project",
@@ -133,7 +133,7 @@ fn next_matches_duckdb() -> VortexResult<()> {
         let arg = if format == "duckdb" { ", 't'" } else { "" };
         let source = |part| {
             format!(
-                "next_{format}('{}/part-{part}.{format}'{arg})",
+                "scandal_{format}('{}/part-{part}.{format}'{arg})",
                 dir.path().display()
             )
         };
@@ -247,7 +247,7 @@ fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
                 "EXPLAIN ANALYZE SELECT sum(hash(id+i)) FROM {source} CROSS JOIN range(1000) t(i)"
             ),
         );
-        if source.starts_with("next_") {
+        if source.starts_with("scandal_") {
             assert_eq!(IO.open_files.load(Ordering::Relaxed), handles);
             let result = conn.query(&format!("SELECT id FROM {source} LIMIT 1"))?;
             assert_eq!(result.row_count(), 1);
@@ -280,7 +280,7 @@ fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
         let bad = source.replace("test.parquet", "broken.parquet");
         let before = counters();
         let error = conn.query(&format!("SELECT id FROM {bad}")).unwrap_err();
-        if bad.starts_with("next_") {
+        if bad.starts_with("scandal_") {
             assert_eq!(IO.open_files.load(Ordering::Relaxed), handles);
             assert!(
                 counters()[6] > before[6],
@@ -453,7 +453,7 @@ fn row_fetch_joins_positions_across_snapshots() -> VortexResult<()> {
     for format in ["parquet", "vortex", "duckdb"] {
         let arg = if format == "duckdb" { ", 't'" } else { "" };
         let source = format!(
-            "next_{format}('{}/part-*.{format}'{arg})",
+            "scandal_{format}('{}/part-*.{format}'{arg})",
             dir.path().display()
         );
         assert_same(&conn, &source, &query)?;
@@ -655,7 +655,7 @@ fn sources_path_columns() -> VortexResult<()> {
         for options in ["filename='src'", "filename='src', hive_partitioning=true"] {
             let sql = format!("SELECT yr, src, id FROM @('{pattern}', {options}) WHERE yr=2023");
             let expected = rows(&conn, &sql.replace('@', &format!("read_{format}")))?;
-            let actual = rows(&conn, &sql.replace('@', &format!("next_{format}")))?;
+            let actual = rows(&conn, &sql.replace('@', &format!("scandal_{format}")))?;
             check_rows(&expected, &actual, &sql);
         }
     }
@@ -671,7 +671,7 @@ fn sources_empty_and_union() -> VortexResult<()> {
     let path = dir.path().display();
     for format in ["parquet", "vortex"] {
         let empty =
-            format!("SELECT empty FROM next_{format}('{path}/*.{format}', allow_empty=true)");
+            format!("SELECT empty FROM scandal_{format}('{path}/*.{format}', allow_empty=true)");
         assert!(rows(&conn, &empty)?.is_empty());
         for (i, select) in [
             "42::INTEGER AS id, 'a' AS v",
@@ -685,7 +685,7 @@ fn sources_empty_and_union() -> VortexResult<()> {
             ))?;
         }
         let sql = format!(
-            "SELECT id, v, n FROM next_{format}('{path}/*.{format}', union_by_name=true) ORDER BY id"
+            "SELECT id, v, n FROM scandal_{format}('{path}/*.{format}', union_by_name=true) ORDER BY id"
         );
         let native = format!(
             "SELECT id, v, n FROM read_parquet('{path}/*.parquet', union_by_name=true) ORDER BY id"

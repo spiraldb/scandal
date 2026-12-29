@@ -29,7 +29,7 @@ fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> 
         conn.query(&format!(
             "COPY native TO '{path}/data.{format}' (FORMAT {format})"
         ))?;
-        let source = format!("next_{format}('{path}/data.{format}')");
+        let source = format!("scandal_{format}('{path}/data.{format}')");
 
         // Infallible float arithmetic pushes cleanly.
         for query in [
@@ -103,7 +103,7 @@ fn grouped_wide_sum_and_group_by_const_parity() -> VortexResult<()> {
         conn.query(&format!(
             "COPY native TO '{path}/grouped.{format}' (FORMAT {format})"
         ))?;
-        let source = format!("next_{format}('{path}/grouped.{format}')");
+        let source = format!("scandal_{format}('{path}/grouped.{format}')");
 
         // The scan emits wide BIGINT sums, including a group
         // whose sum exceeds i64::MAX (5000 * 5e15 = 2.5e19) and an all-NULL group (k = 4).
@@ -165,7 +165,7 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
                  TO '{path}/tk_{n}.{format}' (FORMAT {format})"
             ))?;
         }
-        let source = format!("next_{format}('{path}/tk_*.{format}')");
+        let source = format!("scandal_{format}('{path}/tk_*.{format}')");
 
         for query in [
             "SELECT id, val FROM {t} ORDER BY val ASC NULLS FIRST, id ASC LIMIT 5",
