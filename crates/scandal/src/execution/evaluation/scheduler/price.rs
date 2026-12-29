@@ -321,7 +321,7 @@ impl File {
             // A measured zero cut cannot save even an unknown host cost.
             let priced = rate.trials > 0 && (host.is_some() || rate.observed().0 == 0.);
             let advice = test.is_advice() && !self.ranked;
-            let (cut, reject) = if advice {
+            let (cut, reject) = if advice && priced {
                 rate.observed()
             } else {
                 rate.rejection()
