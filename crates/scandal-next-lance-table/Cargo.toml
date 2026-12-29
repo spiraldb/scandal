@@ -17,8 +17,6 @@ bytes.workspace = true
 lance-table.workspace = true
 prost.workspace = true
 roaring.workspace = true
-scandal.workspace = true
-scandal-lance-file.workspace = true
 vortex-array.workspace = true
 vortex-error.workspace = true
 

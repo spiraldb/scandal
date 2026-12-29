@@ -27,7 +27,7 @@ use lance_file::version::LanceFileVersion;
 use lance_table::format::{DeletionFileType, Manifest};
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
-use scandal::session::new_scan_session;
+use scandal_next::session::new_scan_session;
 use scandal_next::format::Formats;
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
@@ -699,7 +699,7 @@ async fn manifest_columns_share_one_tail_read() -> Result<()> {
 mod aggregate;
 #[path = "../../scandal-next/tests/support/image.rs"]
 mod image;
-use scandal::plan::{AggRequest, IntegerSum, SumWidth};
+use scandal_next::plan::{AggRequest, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 
@@ -1046,7 +1046,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         &mut session.create_execution_ctx(),
     )?;
     // Row index 2 has key 3 (already deleted by `% 3 == 0`), rows 0 and 1 have keys 1 and 2 (newly deleted).
-    let extra_set = scandal::kernel::RowSet::from_indices(vec![0, 1, 2])?;
+    let extra_set = scandal_next::kernel::RowSet::from_indices(vec![0, 1, 2])?;
     let extra_flags =
         scandal_next::plan::ColumnPlan::flags(30, scandal_next::plan::Cell::ready(extra_set))
             .with_evidence(scandal_next::plan::Evidence::zones(

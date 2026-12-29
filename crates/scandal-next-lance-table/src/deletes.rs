@@ -5,7 +5,7 @@ use arrow_array::{Array, UInt32Array};
 use arrow_ipc::reader::FileReader;
 use lance_table::format::{DeletionFile, DeletionFileType};
 use roaring::{RoaringBitmap, RoaringTreemap};
-use scandal::kernel::RowSet;
+use scandal_next::kernel::RowSet;
 use scandal_next::plan::{Cell, Span, Step};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
