@@ -1,18 +1,23 @@
 //! A pinned Iceberg snapshot as a directory of unopened files.
 mod deletes;
 mod file;
+mod locations;
+mod lowering;
+pub mod metadata;
 pub mod open;
+mod puffin_dv;
 mod transforms;
+
+pub use puffin_dv::PuffinDv;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
-use scandal::plan::FieldOrdinal;
-pub use scandal_iceberg::metadata;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::format::Formats;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Count, Directory, Evidence, Object, Plan, Span};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};

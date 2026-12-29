@@ -1,7 +1,7 @@
 use super::*;
 use chrono::{DateTime, Datelike};
-use scandal::session::new_scan_session;
 use scandal_next::condition::Conditions;
+use scandal_next::session::new_scan_session;
 use vortex_array::dtype::{DecimalDType, Nullability};
 use vortex_array::scalar::DecimalValue;
 use vortex_expr::{col, eq, lit, lt};

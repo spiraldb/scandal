@@ -2,10 +2,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::lowering::decode_bound;
 use apache_avro::types::Value;
 use chrono::NaiveDate;
-use scandal::compile::MembershipClause;
-use scandal_iceberg::decode_bound;
+use scandal_next::compile::MembershipClause;
 use scandal_next::condition::{InclusiveUpper, Membership, Zone, ZoneTable};
 use scandal_next::plan::Directory;
 use vortex_array::ExecutionCtx;

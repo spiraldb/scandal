@@ -1,6 +1,6 @@
 //! Real footers, manifests, and delete files. Object names have no extensions.
-use scandal::kernel::RowSet;
 use scandal_next::gather::Gather;
+use scandal_next::kernel::RowSet;
 use scandal_next::scan::Config;
 use std::sync::Arc;
 use std::task::Poll;
@@ -8,8 +8,8 @@ use std::task::Poll;
 use arrow_array::{Array, Int32Array, RecordBatch, StructArray as ArrowStruct};
 use arrow_ipc::writer::FileWriter;
 use arrow_schema::{DataType, Field, Schema};
-use scandal::plan::{AggRequest, FieldOrdinal, IntegerSum, SumWidth};
 use scandal_next::fields::Path;
+use scandal_next::plan::{AggRequest, FieldOrdinal, IntegerSum, SumWidth};
 use scandal_next::plan::{Children, ColumnPlan, FloatOrder, Plan, Span};
 use scandal_next::scan::{OrderKey, Query, TopN, Wanted};
 use serde_json::json;

@@ -1,9 +1,9 @@
 //! Bind top-level Iceberg identities before exposing any groups or statistics.
 use std::sync::Arc;
 
-use scandal::plan::SchemaEvolution;
-use scandal_iceberg::metadata::NameMapping;
+use crate::metadata::NameMapping;
 use scandal_next::plan::Plan;
+use scandal_next::plan::SchemaEvolution;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;

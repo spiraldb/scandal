@@ -28,10 +28,10 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use scandal::plan::FieldOrdinal;
-use scandal::session::new_scan_session;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next::session::new_scan_session;
 use scandal_next_iceberg::metadata::{SnapshotSelector, TableMetadata};
 use serde_json::json;
 use vortex_array::dtype::{DecimalDType, Nullability};
@@ -591,7 +591,7 @@ fn promoted_column_in_footer_read() -> VortexResult<()> {
 mod aggregate;
 #[path = "../../scandal-next/tests/support/image.rs"]
 mod image;
-use scandal::plan::{AggRequest, IntegerSum, SumWidth};
+use scandal_next::plan::{AggRequest, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
 

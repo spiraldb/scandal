@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use scandal_iceberg::IcebergLocations;
+use crate::locations::IcebergLocations;
 use scandal_next::condition::{Conditions, Zone};
 use scandal_next::format::Formats;
 use scandal_next::plan::{Cell, Plan, Span, Step};
