@@ -115,3 +115,49 @@ fn fallible_nested_expression_does_not_demand_the_entire_struct() {
     assert_eq!(out[0][0].as_primitive().as_::<i64>(), Some(12));
     assert!(out[1][0].is_null());
 }
+
+#[test]
+fn one_of_ten_thousand_columns_opens_only_its_own_child() {
+    let columns = 10_000;
+    let last = columns - 1;
+    let dtype = DType::Struct(
+        StructFields::new(
+            (0..columns)
+                .map(|i| vortex_array::dtype::FieldName::from(format!("field_{i}")))
+                .collect(),
+            vec![ints([0]).dtype().clone(); columns],
+        ),
+        Nullability::NonNullable,
+    );
+    let children = Children::new(move |i| {
+        assert_eq!(i, last);
+        Ok(ints([42]))
+    });
+    let p = Arc::new(Plan::group(1, dtype, children).unwrap());
+    let emit = Path::project(p.dtype(), vec![Path::from(&[FieldOrdinal(last)][..])]).unwrap();
+    let (out, reads) = run(p, emit, None, Wanted::All);
+    assert!(reads.is_empty());
+    assert_eq!(out, vec![vec![Scalar::from(42i64)]]);
+}
+
+#[test]
+fn a_null_at_any_of_sixteen_levels_hides_the_leaf() {
+    let mut child = ints(0..17);
+    for level in 0..16 {
+        let dtype = DType::struct_([("x", child.dtype().clone())], Nullability::Nullable);
+        let bits =
+            ColumnPlan::resident(BoolArray::from_iter((0..17).map(|i| i != level)).into_array());
+        let validity = Arc::new(Plan::packed(17, bits.dtype().clone(), Cell::ready(bits)));
+        child = Arc::new(
+            Plan::structure(17, dtype, Children::resident(vec![child]), Some(validity)).unwrap(),
+        );
+    }
+    let p = group(vec![child]);
+    let path = Path::from(&[FieldOrdinal(0); 17][..]);
+    let emit = Path::project(p.dtype(), vec![path]).unwrap();
+    let (out, reads) = run(p, emit, None, Wanted::All);
+    assert!(reads.is_empty());
+    assert_eq!(out.len(), 17);
+    assert!(out[..16].iter().all(|row| row[0].is_null()));
+    assert_eq!(out[16][0].as_primitive().as_::<i64>(), Some(16));
+}

@@ -17,6 +17,8 @@ mod common;
 #[path = "../../scandal-next-parquet/tests/common/nested.rs"]
 mod nested;
 mod support;
+#[path = "differential/metadata.rs"]
+mod metadata;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

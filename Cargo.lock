@@ -6594,14 +6594,15 @@ name = "scandal-next"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "bolero",
  "bytes",
  "crossbeam-queue",
  "futures",
+ "hashbrown 0.17.2",
  "loom",
  "once_cell",
  "parking_lot 0.12.5",
  "rustc-hash",
- "scandal",
  "scandal-next-core",
  "scandal-next-list",
  "smallvec",
@@ -6614,6 +6615,7 @@ dependencies = [
  "vortex-row",
  "vortex-sequence",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -6632,7 +6634,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "lz4_flex 0.14.2",
  "rand 0.9.5",
- "scandal",
  "scandal-next",
  "vortex-array",
  "vortex-arrow",
@@ -6684,19 +6685,29 @@ dependencies = [
 name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
+ "bolero",
  "crossbeam-queue",
  "loom",
+ "roaring",
+ "smallvec",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
 ]
 
 [[package]]
 name = "scandal-next-datafusion"
 version = "0.1.0"
 dependencies = [
+ "apache-avro",
  "arc-swap",
  "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
  "arrow-schema 60.2.0",
  "async-trait",
+ "bytes",
  "datafusion 56.0.0",
+ "datafusion-functions 56.0.0",
  "datafusion-physical-expr-common 56.0.0",
  "futures",
  "hashbrown 0.17.2",
@@ -6704,26 +6715,31 @@ dependencies = [
  "object_store 0.14.2",
  "parking_lot 0.12.5",
  "parquet",
+ "roaring",
+ "rustc-hash",
  "rustix",
- "scandal",
- "scandal-datafusion",
  "scandal-next",
  "scandal-next-formats",
  "scandal-next-iceberg",
  "scandal-next-lance-table",
  "scandal-next-tablet",
- "scandal-tokio",
+ "serde_json",
  "tempfile",
  "tokio",
+ "vortex",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
  "vortex-datafusion",
  "vortex-error",
  "vortex-expr",
+ "vortex-file",
  "vortex-io",
+ "vortex-layout",
  "vortex-mask",
+ "vortex-parquet-variant",
  "vortex-session",
+ "vortex-uuid",
 ]
 
 [[package]]
@@ -6736,10 +6752,9 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "bytes",
+ "parking_lot 0.12.5",
  "parquet",
  "rustc-hash",
- "scandal",
- "scandal-duckdb-format",
  "scandal-next",
  "smallvec",
  "tempfile",
@@ -6749,6 +6764,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-session",
+ "vortex-temporal",
  "zstd 0.14.5",
 ]
 
@@ -6772,25 +6788,30 @@ dependencies = [
  "apache-avro",
  "arrow 58.4.2",
  "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "chrono",
+ "crc32fast",
+ "flate2",
  "lance-core",
  "lance-file",
  "lance-io",
  "murmur3",
  "parquet",
  "roaring",
- "scandal",
- "scandal-iceberg",
+ "rustc-hash",
  "scandal-next",
  "scandal-next-arrow",
  "scandal-next-lance",
  "scandal-next-parquet",
  "scandal-next-tablet",
  "scandal-next-vortex",
+ "serde",
+ "serde_bytes",
  "serde_json",
  "tokio",
+ "url",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6823,10 +6844,7 @@ dependencies = [
  "lance-io",
  "parquet",
  "prost",
- "scandal",
- "scandal-lance-file",
  "scandal-next",
- "scandal-tokio",
  "tokio",
  "vortex-array",
  "vortex-arrow",
@@ -6852,8 +6870,6 @@ dependencies = [
  "lance-table",
  "prost",
  "roaring",
- "scandal",
- "scandal-lance-file",
  "scandal-next",
  "scandal-next-arrow",
  "scandal-next-lance",
@@ -6873,7 +6889,7 @@ name = "scandal-next-list"
 version = "0.1.0"
 dependencies = [
  "divan",
- "scandal",
+ "scandal-next-core",
  "vortex-mask",
 ]
 
@@ -6888,12 +6904,10 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "bytes",
+ "crc32fast",
  "parking_lot 0.12.5",
  "parquet",
- "scandal",
  "scandal-next",
- "scandal-parquet",
- "smallvec",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6901,7 +6915,10 @@ dependencies = [
  "vortex-expr",
  "vortex-functions",
  "vortex-mask",
+ "vortex-parquet-variant",
  "vortex-session",
+ "vortex-temporal",
+ "vortex-uuid",
 ]
 
 [[package]]
@@ -6909,7 +6926,6 @@ name = "scandal-next-tablet"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
- "scandal",
  "scandal-next",
  "vortex-array",
  "vortex-buffer",
@@ -6923,7 +6939,6 @@ dependencies = [
 name = "scandal-next-toy"
 version = "0.1.0"
 dependencies = [
- "scandal",
  "scandal-next",
  "serde",
  "serde_json",
@@ -6951,11 +6966,8 @@ dependencies = [
  "object_store 0.14.2",
  "prost",
  "rustix",
- "scandal",
  "scandal-next",
  "scandal-next-parquet",
- "scandal-tokio",
- "scandal-vortex",
  "smallvec",
  "tokio",
  "vortex-array",
