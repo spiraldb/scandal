@@ -1,5 +1,5 @@
 use super::*;
-use scandal::plan::Emit;
+use scandal_next::plan::Emit;
 use scandal_next::scan::{Query, Wanted};
 use vortex_expr::{Lambda, var};
 use vortex_functions::expr::list_transform;

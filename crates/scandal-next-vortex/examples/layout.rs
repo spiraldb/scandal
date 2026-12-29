@@ -61,7 +61,7 @@ fn main() -> VortexResult<()> {
     let bytes = ByteBuffer::from(fs::read(&args[0])?);
     let len = bytes.len() as u64;
     let mut reader =
-        Footer::deserializer(bytes, scandal::session::new_scan_session()).with_size(len);
+        Footer::deserializer(bytes, scandal_next::session::new_scan_session()).with_size(len);
     let DeserializeStep::Done(footer) = reader.deserialize()? else {
         panic!("the whole file is here")
     };

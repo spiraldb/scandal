@@ -30,7 +30,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next_vortex::open;
 use vortex_array::IntoArray;
@@ -64,7 +64,7 @@ use crate::common::{
 };
 
 fn session() -> VortexSession {
-    let session = scandal::session::new_scan_session().with::<RuntimeSession>();
+    let session = scandal_next::session::new_scan_session().with::<RuntimeSession>();
     vortex_layout::initialize(&session);
     register_default_encodings(&session);
     session

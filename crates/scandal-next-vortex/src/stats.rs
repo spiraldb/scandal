@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 use scandal_next::plan::Cell;
-use scandal_vortex::{VortexFileZoneSource, VortexZoneTable};
+mod extract;
+mod zone_table;
+use scandal_next::compile::ZoneStats;
 use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::aggregate_fn::{AggregateArgs, AggregateFnRef, AggregateFnVTable};
 use vortex_array::arrays::StructArray;
@@ -14,7 +16,9 @@ use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_layout::LayoutRef;
+use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::zoned::Zoned;
+use zone_table::VortexZoneTable;
 
 use crate::column::{Column, child};
 use crate::file::File;
@@ -28,7 +32,7 @@ pub(crate) fn file(
     field: Option<usize>,
 ) -> VortexResult<ZoneTable> {
     let exact = |stat: Stat| stats.get(&stat.aggregate_fn()?).as_exact();
-    let Some(bounds) = VortexFileZoneSource::physical_column_stats(stats, dtype) else {
+    let Some(bounds) = physical_column_stats(stats, dtype) else {
         vortex_error::vortex_bail!("missing column statistics");
     };
     let estimated_distinct = field.and_then(|i| {
@@ -93,10 +97,7 @@ pub(crate) fn zones(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<Option
     flat::array(file, &table, move |stats, ctx| {
         let stats = stats.execute::<StructArray>(ctx)?;
         let table = VortexZoneTable::new(&stats, len, rows, dtype.clone(), Arc::clone(&aggregates));
-        let mut column = |stat: Stat| match stat.aggregate_fn() {
-            Some(stat) => table.proof_column(&stat, ctx),
-            None => Ok(None),
-        };
+        let mut column = |stat: Stat| table.proof_column(stat, ctx);
         let columns = ZoneColumns {
             min: column(Stat::Min)?,
             upper: column(Stat::Max)?.map(InclusiveUpper),
@@ -150,4 +151,13 @@ fn sums(
         return Ok(Some(array.execute::<Canonical>(ctx)?.into_array()));
     }
     Ok(stats.unmasked_field_by_name_opt(Stat::Sum.name()).cloned())
+}
+/// The same sanitized physical column is used for pruning, ranking and
+/// exact aggregate fallback. A non-nullable column needs no stored count.
+fn physical_column_stats(stats: &AggregateStats, dtype: &DType) -> Option<ZoneStats> {
+    let mut facts = extract::zone_stats_from_aggregate_stats(stats, dtype)?;
+    if !dtype.is_nullable() {
+        facts.null_count = Some(0);
+    }
+    Some(facts)
 }

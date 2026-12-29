@@ -42,7 +42,7 @@ use vortex_session::VortexSession;
 use crate::common::{Rng, column, concat, expected, predicate, same_rows, types};
 
 fn session() -> VortexSession {
-    let session = scandal::session::new_scan_session().with::<RuntimeSession>();
+    let session = scandal_next::session::new_scan_session().with::<RuntimeSession>();
     vortex_layout::initialize(&session);
     register_default_encodings(&session);
     session
@@ -256,7 +256,7 @@ fn store_keeps_the_parsed_layout_but_releases_the_session() -> VortexResult<()> 
                 std::ptr::eq(&first[0], &fields[0]),
                 "footer schema was parsed again"
             );
-            let _ = plan.resident_zones(scandal::plan::FieldOrdinal(0), &session);
+            let _ = plan.resident_zones(scandal_next::plan::FieldOrdinal(0), &session);
         }
         assert_eq!(Arc::strong_count(&token), 1);
         assert_eq!(reads, 1);

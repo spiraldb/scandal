@@ -3,7 +3,7 @@
 mod partials;
 use std::sync::{Arc, OnceLock};
 
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::FieldOrdinal;
 use vortex_array::ArrayId;
 use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;

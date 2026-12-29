@@ -9,7 +9,7 @@ use vortex_io::session::{RuntimeSession, RuntimeSessionExt};
 
 #[test]
 fn projected_stats_match_the_file_reader() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session().with::<RuntimeSession>();
+    let session = scandal_next::session::new_scan_session().with::<RuntimeSession>();
     vortex_layout::initialize(&session);
     register_default_encodings(&session);
     let middle = StructArray::from(

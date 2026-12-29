@@ -7,12 +7,12 @@
 //! cursor CASE WORKERS [rounds|check]. The image and
 //! footer are warm. Time includes plan placement, wakes and seat flush.
 #[allow(dead_code)]
-#[path = "../../scandal-next-compare/src/queries.rs"]
+#[path = "scan/queries.rs"]
 mod queries;
 
 use arrow_array::Array;
 use rustix::time::{ClockId, clock_gettime};
-use scandal::plan::{AggRequest, Emit, FieldOrdinal};
+use scandal_next::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
 use scandal_next::plan::Shape;
 use scandal_next::plan::{Object, Plan};
@@ -385,7 +385,7 @@ fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     let workers = args[2].parse().unwrap();
     let mode = args.get(3).map_or("check", String::as_str);
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     vortex_layout::initialize(&session);
     vortex_file::register_default_encodings(&session);
     let case = args[1].as_str();

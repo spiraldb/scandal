@@ -15,7 +15,7 @@ mod image;
 
 use std::sync::Arc;
 
-use scandal::FieldOrdinal;
+use scandal_next::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Children, ColumnPlan, Cuts, Input, Inputs, Need, Plan, Shape, Step};
 use scandal_next::scan::{Query, Wanted};
@@ -35,7 +35,7 @@ use vortex_zstd::Zstd;
 
 #[test]
 fn compressed_pages() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session().with::<RuntimeSession>();
+    let session = scandal_next::session::new_scan_session().with::<RuntimeSession>();
     vortex_layout::initialize(&session);
     vortex_file::register_default_encodings(&session);
     vortex_zstd::initialize(&session);

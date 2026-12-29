@@ -12,9 +12,7 @@ join-counts = ["scandal-next/counters"]
 [dependencies]
 flatbuffers.workspace = true
 prost.workspace = true
-scandal = { workspace = true }
 scandal-next = { path = "../scandal-next" }
-scandal-vortex = { workspace = true }
 smallvec = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -28,7 +26,6 @@ async-trait.workspace = true
 futures.workspace = true
 object_store.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-scandal-tokio = { path = "../scandal-tokio" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 rustix = { version = "1", features = ["time"] }
 scandal-next = { path = "../scandal-next", features = ["audit", "counters"] }
