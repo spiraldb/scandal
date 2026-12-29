@@ -11,6 +11,7 @@ use vortex_array::arrays::{ConstantArray, MaskedArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::vortex_ensure;
 use vortex_functions::is_null::IsNull;
@@ -750,11 +751,18 @@ impl Program {
             DType::Utf8(_) | DType::Binary(_)
         ) && (matches!(&self.query.projection, Some((_, Output::Project(expr)))
                 if self.query.columns[index].reads_byte_length(expr))
-            || self
-                .query
-                .conditions
-                .iter()
-                .any(|test| test.input.columns.contains(&index) && test.expr().is::<Like>()));
+            || self.query.conditions.iter().any(|test| {
+                let expr = test.expr();
+                if let Some(options) = expr.as_opt::<Like>()
+                    && self.query.columns[index].matches(expr.child(0))
+                    && let Some(literal) = expr.child(1).as_opt::<Literal>()
+                    && let Some(pattern) = literal.as_utf8().value()
+                {
+                    crate::expr::like_substring(*options, pattern.as_str()).is_some()
+                } else {
+                    false
+                }
+            }));
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
         // Select after the other tests have narrowed the page. The recipe

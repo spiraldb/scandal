@@ -753,8 +753,7 @@ impl LikeKernel for ParquetPage {
         _: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let data = array.data();
-        if options.case_insensitive || data.encoding != Encoding::PLAIN || !array.dtype().is_utf8()
-        {
+        if data.encoding != Encoding::PLAIN || !array.dtype().is_utf8() {
             return Ok(None);
         }
         let Some(pattern_value) = pattern.as_constant() else {
@@ -763,11 +762,7 @@ impl LikeKernel for ParquetPage {
         let Some(text) = pattern_value.as_utf8().value() else {
             return Ok(None);
         };
-        let Some(literal) = text
-            .strip_prefix('%')
-            .and_then(|s| s.strip_suffix('%'))
-            .filter(|s| !s.is_empty() && !s.contains(['%', '_', '\\']))
-        else {
+        let Some(literal) = scandal_next::expr::like_substring(options, text.as_str()) else {
             return Ok(None);
         };
         let bits = PlainDecoder::contains(
