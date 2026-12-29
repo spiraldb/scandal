@@ -17,18 +17,18 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Cell, Need, Requests, Step | Format recipes consume typed arguments in order, return Ready or ask for More. | `plan/inputs.rs`, `plan.rs` | 460 |
 | Leaf, Codec, Cuts, Piece, Run | Describe legal cuts, open once, decode selected lanes of compatible leaves together. | `plan.rs` | 200 |
 | Unopened, Packed, refinement | The planner must open a description, can defer a self-describing payload, can decline a finer layout. | `plan.rs`, `decode/mod.rs` | 125 |
-| Dict, Validity, Deletes, List | Codes address a second column. Flags stay in parent rows. Offsets and sizes address another row space. | `plan/{dict,validity,deletes,list}.rs` | 490 |
+| Dict, Validity, Deletes, List | Codes address a second column. Flags stay in parent rows. Offsets and sizes address another row space. | `plan/{dict,validity,deletes,list}.rs` | 610 |
 | Evidence, ZoneTable, Index | Formats offer bounds, orders, membership, and snapshot-specific candidates to the planner. | `plan/index.rs`, `condition/zones.rs` | 430 |
 
 ## Queries, expressions, and the evidence lattice
 
 | Concept | Job and consumer | Where | Lines |
 | --- | --- | --- | ---: |
-| Query, Wanted, BoundQuery, Output | Bind a row selection and exact filter to a projection, aggregate or UNNEST. | `query.rs`, `scan/host.rs` | 560 |
+| Query, BoundQuery, Frozen | Bind the query and freeze shared sources for each strip or independent output batch. | `query.rs`, `scan/host.rs` | 715 |
 | Fields, Path, Input | Resolve struct paths once, assign column slots and rebuild partial structs with enclosing validity. | `fields.rs` | 410 |
 | FieldMask, FieldOrdinal | Trace expression demand through nested fields and list elements. Resolve direct fields against the schema that owns their statistics. | `fields/mask.rs`, `plan/fields.rs` | 530 |
 | Guarded expressions | Retry failed vector evaluation in demand order for Boolean and CASE branches. | `recipes.rs` | 74 |
-| Conditions, Advice, Proofs | Bind exact conjuncts and hints separately. Respect error guards and refresh the proof state when a hint tightens. | `condition.rs`, `condition/dynamic.rs` | 725 |
+| Conditions, Advice, Proofs | Bind exact conjuncts and hints separately. Respect error guards and refresh the proof state when a hint tightens. | `condition.rs`, `condition/dynamic.rs` | 875 |
 | Intervals, MembershipClause | Combine compatible bounds and prepare literal sets for tests and membership evidence. | `condition/intervals.rs`, `condition/membership/` | 850 |
 | Facts, Runs, Domain, Truth, Conclusion | Meet claims by path. The same predicate walk reports possible SQL outcomes and restrictions on surviving keys. | `condition/{domain,truth,prefix}.rs` | 910 |
 | Dictionary | Evaluate an eligible condition once per entry table. Code pages share its mask and funded projection results. | `condition/domain.rs`, `decode/backing.rs`, `kernel/dict_projection.rs` | 900 |
@@ -41,18 +41,18 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | --- | --- | --- | ---: |
 | Sources, Address, Scope | Resolve names, intern byte and value slots, retain declared inputs, and lend tails to descendants. | `decode/scope.rs` | 490 |
 | Recipe, Store | Reuse completed pinned values across executions. Shards rank remake time saved per byte with frequency and aging. | `values.rs` | 185 |
-| Arrived, Shared | Scan, Gather, and Load resolve cells, detect cycles, and collect missing addresses. Scan and Gather share the decoder. | `decode/mod.rs` | 705 |
+| Arrived, Shared, Page | Resolve cells and collect missing addresses. Apply enclosing validity before decoding codes and offsets. | `decode/mod.rs` | 820 |
 | [Typed output](FORMATS.md#writing-selected-values) | Ordinary arrays work by default. A codec can stream indices to a destination that selects, looks up and widens as it writes. | `gather/destination/{mod,packed}.rs`, `kernel/arrow.rs` | 730 |
 | RowSet, RowRanks, Mask | Kernel sets use ranges, runs, bitmaps, Roaring, or indices. Rank maps physical selections onto compact arrays. A mask indexes the array it accompanies. | `execution/evaluation/planning.rs`, `K/row_set/` | 110 |
-| Wanted, Keep, Resolved | Apply element evidence and predicates in element coordinates. Map the selected positions back to lists, including overlaps. | `decode/lists.rs` | 360 |
-| Membership, Unnest | Stop on a membership witness or bind the parent test that counts surviving occurrences for LIMIT. | `execution/evaluation/{elements,unnest}.rs` | 450 |
+| Wanted, Keep, Resolved | Apply element evidence and predicates in element coordinates. Map the selected positions back to lists, including overlaps. | `decode/lists.rs` | 335 |
+| Membership, Unnest | Stop on a membership witness or bind the parent test that counts surviving occurrences for LIMIT. | `execution/evaluation/{elements,unnest}.rs` | 400 |
 | Expansion | Share the live predicate snapshot between counting and projection. Repeat parent fields on the surviving elements. | `kernel/unnest/` | 805 |
 
 ## Core concurrency, memory, and pull-reads
 
 | Concept | Job and consumer | Where | Lines |
 | --- | --- | --- | ---: |
-| Batch | Track physical positions through filtering, repeated list elements and host slices. | `scan/batch.rs` | 80 |
+| Batch, Positions | Keep parent positions and run ends together through filtering and host slices. | `scan/batch.rs` | 115 |
 | Scan, Worker, Progress | Host polls for Output, Continue, Idle, or Done. ScanState keeps terminal errors through drain. | `scan/host.rs` | 375 |
 | Cursor, Run, seats | A seat takes one unit and republishes the tail. Live units include suspended work. Completion and cancellation wake seats. | `K/work/mod.rs` | 290 |
 | Partition, Stretch, Slot | Verify contiguous claims and delivery, settle once, count coverage. Slots also serialize makers and collect waiters. | `K/work/coverage.rs` | 200 |
@@ -75,7 +75,7 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Group, Catalog, Tables | Visit file roots, test resident claims, and track how far each generation has judged them. | `S/catalog.rs`, `S/plan.rs` | 605 |
 | Column, PageData, Layout | Install page grids, share decoded arrays and evaluations, start stretches on the coarsest tested grid. | `execution/evaluation/{pages,mod}.rs` | 805 |
 | File, Strip, Decision | File owns inputs, pages, and tables. Each strip tracks live rows, remaining tests, versions, pending error, and settlement. | `S/file.rs` | 905 |
-| Maps, Bounds, Inputs | Index evidence by the strips that can use it and retire tables after the last user. | `S/file.rs`, `S/plan.rs`, `S/evidence.rs` | 605 |
+| Bounds, RangeEntry, Maps | Retire resident evidence and pending reads together when the last strip releases a range. | `S/file.rs`, `S/plan.rs`, `S/evidence.rs` | 605 |
 | Question, Ledger, History, Purchase | Keep the first guess and samples by generation. A pending probe counts as a miss for competitors. Its last owner settles or returns the reservation. | `execution.rs`, `ledger.rs` | 165 |
 | Price, Trip, Offer, companions | Charge transfer, shared CPU, and remaining wait. A companion can spend the exposed part of a trip. | `S/price.rs`, `S/io.rs` | 805 |
 | Test, Order, rest | Price an ordered strip through delivery. Pay each input at first use. Compare advice, proofs, and refinements with that continuation. | `S/finish.rs` | 175 |
@@ -84,7 +84,7 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Spans, pieces, Seat | Split survivors at batch and page ends, price handoffs, assemble or reduce, retire after the last piece. | `S/reduce.rs` | 285 |
 | AggRequest, Reduction | Identify specialized reductions and check which partials can be combined or reordered. | `plan/aggregate.rs` | 255 |
 | ZoneFold, extrema | Check coverage and enclosing validity before merging exact statistics in row order. Attained bounds can eliminate later work. | `aggregate.rs`, `execution/evaluation/pages.rs` | 860 |
-| AccumulatorSet, groups | Evaluate shared expressions and accumulate scalar and grouped partials per seat. | `kernel/agg.rs`, `kernel/group_by.rs` | 850 |
+| AccumulatorSet, groups | Accumulate partials per seat or share one ordered scalar accumulator. | `kernel/agg.rs`, `kernel/group_by.rs` | 850 |
 | Traffic, Records, Event, Stats | Read bills, seat-local totals, and optional operator counters for the host and cost feedback. | `scan/profile.rs`, `S/records.rs` | 225 |
 
 ## Gather, bind-time loading, and host adapters
