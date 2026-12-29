@@ -58,7 +58,7 @@ def _scan(name, paths, storage=None, constants=None, **options):
 
     schema = pl.Schema({height: pl.Null, **data_schema})
 
-    def source(columns, predicate, n_rows, batch_size):
+    def batches(columns, predicate, n_rows):
         include_height = columns is None or height in columns
         if columns is not None:
             physical = [c for c in columns if c != height]
@@ -72,8 +72,6 @@ def _scan(name, paths, storage=None, constants=None, **options):
             else:
                 terms = [predicate]
         encoded = [_encode(term) for term in terms]
-        # Polars supplies a size hint. A hard cut here can split a page
-        # across exports and force its values into intermediate storage.
         stream = table.scan(physical, encoded, n_rows, None)
         frames = (pl.DataFrame(batch) for batch in stream)
         if include_height:
@@ -103,6 +101,10 @@ def _scan(name, paths, storage=None, constants=None, **options):
             if columns is not None:
                 empty = empty.select(columns)
             yield pl.concat([empty, *frames], rechunk=False).filter(predicate)
+
+    def source(columns, predicate, n_rows, batch_size):
+        for batch in batches(columns, predicate, n_rows):
+            yield from _options.slices(batch, batch_size)
 
     source._scandal_table = table
     frame = register_io_source(

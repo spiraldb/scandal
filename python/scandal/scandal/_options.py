@@ -9,6 +9,14 @@ from polars.io.scan_options._options import ScanOptions
 REMOVED = object()
 
 
+def slices(frame, batch_size):
+    # Slicing after export keeps scan pages intact and borrows the Arrow buffers.
+    if batch_size and batch_size < frame.height:
+        yield from frame.iter_slices(batch_size)
+    else:
+        yield frame
+
+
 class _Paths(FileReaderBuilder, FileReader):
     """One empty row per path lets Polars parse Hive values without opening files."""
 
@@ -61,7 +69,7 @@ def _align(paths, bind, schema, constants, missing, extra):
             if columns is not None:
                 empty = empty.select(pl.selectors.by_name(columns))
             frames = source(columns, None, n_rows, batch_size)
-            yield pl.concat([empty, *frames], rechunk=False).filter(predicate)
+            yield from slices(pl.concat([empty, *frames], rechunk=False).filter(predicate), batch_size)
             return
         columns = list(schema) if columns is None else columns
         for i, path in enumerate(paths):

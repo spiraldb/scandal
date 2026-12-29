@@ -6,6 +6,8 @@ import math
 import polars as pl
 from polars.io.plugins import register_io_source
 
+from ._options import slices
+
 try:
     from polars._plr import _expr_nodes as ex, _ir_nodes as ir
 except ImportError:
@@ -77,7 +79,7 @@ def _batches(plan, advice=None):
                 n_rows -= df.height
             if predicate is not None:
                 df = df.filter(predicate)
-            yield df
+            yield from slices(df, batch_size)
             if n_rows == 0:
                 break
 

@@ -210,6 +210,11 @@ For a visible prefix across sparse coordinates or a fallible residual,
 ScanDAL projects the supported tests as a private Boolean column. Polars
 evaluates residuals on all required rows before applying that mask.
 
+The plugin slices oversized output batches after Arrow export and residual
+evaluation. This preserves the scan's page boundaries. Polars 2.2 has no row
+estimate slot on this source. An external reader can answer file heights but
+cannot publish a cardinality estimate for the filtered scan.
+
 For a height-only query Polars keeps the first field in the source schema. A
 private Null field occupies that position and is dropped from the public frame.
 This lets `select(pl.len())` request an empty physical projection. A request for

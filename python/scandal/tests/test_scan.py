@@ -139,6 +139,13 @@ class Scan(unittest.TestCase):
                         plan(source).collect(engine=engine), expected, check_exact=True
                     )
 
+    def test_output_batch_hint(self):
+        predicate = col("s").str.contains("[ab]")
+        chunks = list(self.ours._io_source(["s", "id"], predicate, 93, 3))
+        self.assertLessEqual(max(batch.height for batch in chunks), 3)
+        expected = self.native.head(93).filter(predicate).select("s", "id").collect()
+        assert_frame_equal(pl.concat(chunks), expected)
+
     def test_count_projects_no_data(self):
         bind = scandal._native.bind
         projections = []
