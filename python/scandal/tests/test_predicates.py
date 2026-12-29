@@ -92,3 +92,12 @@ class Predicates(unittest.TestCase):
                 got = reader(files, n_rows=n).filter(expr).select("id").collect()
                 expected = pl.concat([self.frame] * 2).head(n).filter(expr).select("id")
                 assert_frame_equal(got, expected)
+
+    def test_rejected_row_still_raises(self):
+        x = col("decimal")
+        predicate = (col("id") < lit(2, pl.Int64)) & (x / x > Decimal("0"))
+        with self.assertRaises(pl.exceptions.ComputeError):
+            self.frame.filter(predicate)
+        source = scandal.scan_parquet(self.path)._io_source
+        with self.assertRaises(pl.exceptions.ComputeError):
+            list(source(["id", "decimal"], predicate, None, None))

@@ -77,7 +77,14 @@ pub fn bind_split(
 fn may_fail(v: &Value) -> bool {
     match variant(v) {
         Some(("Column" | "Literal", _)) => false,
-        Some(("BinaryExpr", e)) => may_fail(&e["left"]) || may_fail(&e["right"]),
+        Some(("BinaryExpr", e))
+            if matches!(
+                e["op"].as_str(),
+                Some("And" | "Or" | "Eq" | "NotEq" | "Lt" | "LtEq" | "Gt" | "GtEq")
+            ) =>
+        {
+            may_fail(&e["left"]) || may_fail(&e["right"])
+        }
         Some(("Function", fun))
             if fun.pointer("/function/StringExpr/Contains").is_some()
                 && let Some(pattern) = fun
