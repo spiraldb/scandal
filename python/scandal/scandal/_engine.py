@@ -40,7 +40,7 @@ def _replace(v, *args):
     v.set_node(root)
 
 
-def _root(lf, optimizations=None):
+def _root(lf, optimizations=None, *, top_only=False):
     if ir is not None:
         try:
             plan = lf._ldf
@@ -48,7 +48,7 @@ def _root(lf, optimizations=None):
                 plan = plan.with_optimizations(optimizations._pyoptflags)
             v = plan.visit()
             if v.version() == (16, 2):
-                return _rewrite(v)
+                return _rewrite(v, top_only=top_only)
         except (Unsupported, NotImplementedError):
             pass
     return lf

@@ -275,12 +275,14 @@ def _has_column(expr):
     return isinstance(expr, list) and any(map(_has_column, expr))
 
 
-def _rewrite(v):
+def _rewrite(v, *, top_only=False):
     node = v.view_current_node()
     schema = v.get_schema()
     if isinstance(node, ir.SimpleProjection):
         v.set_node(node.input)
-        return _rewrite(v).select(pl.selectors.by_name(list(schema)))
+        return _rewrite(v, top_only=top_only).select(pl.selectors.by_name(list(schema)))
+    if top_only and (not isinstance(node, ir.Sort) or node.slice is None):
+        raise Unsupported
     # Polars returns a Gather node but does not export its class in _ir_nodes.
     if type(node).__name__ == "Gather" or (
         isinstance(node, ir.Select) and node.expr
@@ -338,6 +340,8 @@ def _rewrite(v):
         try:
             frame = _batches(_rows(v, node.input, schema, {"Top": top}))
         except Unsupported:
+            if top_only:
+                raise
             v.set_node(node.input)
             frame = _rewrite(v)
     frame = frame.sort(names, descending=descending, nulls_last=last, maintain_order=stable)

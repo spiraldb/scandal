@@ -4,6 +4,7 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import polars as pl
 import scandal
@@ -63,6 +64,23 @@ class Pushdown(unittest.TestCase):
                 ).head(165))
         self.compare(lambda q: q.filter(col("k") > 4).sort("s").head(7))
         self.compare(lambda q: q.sort("k", "id").head(23).select("s", "id"))
+
+    def test_ordinary_top(self):
+        def plan(frame):
+            return frame.filter(col("k") > 0).sort(
+                "f", nulls_last=True, maintain_order=True
+            ).slice(5, 53).select("id", "f")
+
+        query = plan(self.ours)
+        expected = plan(self.native).collect()
+        batches = scandal._optimizer._batches
+        with patch.object(scandal._optimizer, "_batches", wraps=batches) as pushed:
+            for kwargs in ({}, {"engine": "streaming"}, {"engine": "in-memory"}):
+                assert_frame_equal(query.collect(**kwargs), expected, check_exact=True)
+                pushed.assert_called_once()
+                pushed.reset_mock()
+            assert_frame_equal(query.as_polars().collect(), expected, check_exact=True)
+            pushed.assert_not_called()
 
     def test_top_fallback(self):
         self.compare(lambda q: q.head(30).sort("id", descending=True).head(7), pushed=False)

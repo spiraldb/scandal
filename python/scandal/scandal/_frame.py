@@ -2,6 +2,14 @@
 
 import polars as pl
 
+from ._engine import _root
+
+try:
+    from polars.lazyframe.engine import _AutoEngine
+    from polars.lazyframe.engine_config import _select_engine
+except ImportError:
+    _select_engine = None
+
 
 def _key(name):
     return isinstance(name, str) and name != "*" and not name.startswith("^")
@@ -22,6 +30,16 @@ class ScanFrame(pl.LazyFrame):
     def as_polars(self):
         """Share the lazy plan with APIs that require the exact Polars class."""
         return pl.LazyFrame._from_pyldf(self._ldf)
+
+    def collect(self, *, engine="auto", **options):
+        # Keep custom engines, callbacks and background execution in charge.
+        if (_select_engine is not None and self._source_schema is None
+                and not options.get("background") and not options.get("post_opt_callback")
+                and type(_select_engine(engine)) in (_AutoEngine, pl.StreamingEngine, pl.InMemoryEngine)):
+            frame = _root(self, options.get("optimizations"), top_only=True)
+            if frame is not self:
+                return frame.collect(engine=engine, **options)
+        return super().collect(engine=engine, **options)
 
     def join(self, other, on=None, how="inner", **options):
         result = super().join(other, on, how, **options)

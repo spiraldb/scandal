@@ -44,12 +44,15 @@ Polars passes column names, a filter, a source prefix and a batch size hint. Sca
 
 ## Push operations into the scan
 
-Use `scandal.collect` for one query or select a ScanDAL engine for a scope.
+Ordinary `lf.collect()` recognizes a sliced sort over a scan, including
+`sort(...).head(n)`, `top_k` and `bottom_k`. The frame must retain the
+ScanDAL subclass. For the full set of rules, use `scandal.collect` for one
+query or select a ScanDAL engine for a scope.
 The package leaves Polars' default engine alone.
 
 ```python
 top = orders.sort("o_totalprice", "o_orderkey", descending=[True, False]).head(100)
-result = scandal.collect(top, engine="streaming")
+result = top.collect(engine="streaming")
 
 with pl.Config(engine_affinity=scandal.StreamingEngine()):
     result = top.collect()
@@ -60,8 +63,8 @@ Both local engines use the optimized plan exposed by Polars 2.2. Streaming and
 `scandal.collect(lf)` recognize whole plans. Explicit `engine="in-memory"`
 or `lf.collect(engine=scandal.InMemoryEngine())` can also replace a subtree
 under other Polars operations. Each such replacement materializes a DataFrame.
-The engines support synchronous collection. Ordinary `lf.collect()` without
-an engine selection uses the IO plugin alone.
+The engines support synchronous collection. A plan built by a Polars function
+that returns the base class can still use `scandal.collect`.
 
 * A sliced sort ranks candidates in ScanDAL. Polars applies the final sort and
   slice, including stable ties when requested.

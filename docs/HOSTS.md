@@ -224,6 +224,14 @@ readiness notification, plus a way to report scan cardinality to the planner.
 
 #### Synchronous collection
 
+The ScanDAL frame's ordinary `collect()` checks for a sliced sort, optionally
+under a simple projection, on the built-in local engines. It sees the full
+sort and slice through the same visitor as the explicit engines. The external
+reader marker lacks the limit, directions and tie keys. Reordering groups
+would change source order and cannot justify discarding a row on its own.
+Background collection, custom engines, callbacks and functions that return a
+base Polars frame bypass this automatic rule. No Polars class is modified.
+
 `scandal.collect(lf, engine="streaming")` and `scandal.StreamingEngine()` inspect
 the optimized root through `PyLazyFrame.visit()`. A recognized plan becomes a
 bound scan and a Polars finish on the requested engine. Default
