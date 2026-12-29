@@ -154,3 +154,33 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/next.rs
   - No Bloom table filter pushdown.
   - Top-N skips computed sort keys and dynamic-filter queries.
   - SQL and separately loaded extensions cannot register Rust `Format` callbacks at runtime.
+
+### Python Polars (2.2)
+
+The [Python package](../../python/scandal) combines the registered formats with
+[`scandal-next-polars`](../../crates/scandal-next-polars). Each source binds a local
+listing or a table snapshot and returns a `pl.LazyFrame`. Polars receives the schema
+and the batch arrays through the Arrow C Data Interface. Buffer ownership passes to
+Polars without copying where the physical types agree.
+
+The process shares a scan pool sized from `pl.thread_pool_size()` and capped at
+available parallelism, a soft memory bank and a metadata store. Each worker pulls
+a read only when ready to perform it. Polars calls one generator serially per scan.
+Workers can scan and export concurrently, with one pending batch per seat.
+The iterator restores sequence order and cancels the scan on drop. Binding,
+starting a scan and waiting for batches release the GIL.
+
+Polars' `register_io_source` supplies projected names (including predicate inputs),
+a predicate, a prefix length and a batch size hint. The adapter recognizes typed
+comparisons, Boolean combinations, null and NaN checks, intervals and literal
+string tests in `Expr.meta.serialize(format="json")`. Float comparisons use
+canonical NaNs and equal signed zeros. Unknown shapes or literal representations
+leave the entire original expression to Polars. A prefix counts rows before the
+predicate, so a simultaneous predicate runs on the prefix. Polars evaluates
+row-separable residuals on each batch and other residuals on the full input.
+
+Nonzero slice offsets, computed projections, aggregates, group-by, Top-N,
+unnesting and dynamic join filters have no callback argument. The source cannot
+supply cardinality or column statistics. Even `select(pl.len())` can request an
+ordinary column. A custom engine could inspect a Python scan through
+`IOSourceScanFunction.io_source` and lower parent operators after optimization.
