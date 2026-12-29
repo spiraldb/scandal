@@ -547,7 +547,7 @@ impl Condition {
 
     fn outcomes(
         &self,
-        p: &Proofs,
+        p: &Arc<Proofs>,
         inputs: &mut [Domain],
         rows: u64,
         ctx: &mut ExecutionCtx,
@@ -617,8 +617,10 @@ impl Condition {
             let entries = if let Some(dictionary) = dictionary
                 && let [field] = &self.fields[..]
                 && !field.dtype.is_struct()
-                && let Some((hits, _)) = dictionary.mask(self, &p, ctx)?
             {
+                let Some((hits, _)) = dictionary.mask(self, &p, ctx)? else {
+                    return p.filter(&batch(array)?, ctx);
+                };
                 hits
             } else {
                 #[cfg(test)]
@@ -642,8 +644,18 @@ impl Condition {
             };
             // Null codes have no entry. Test one under the same snapshot.
             if codes.dtype().is_nullable() {
-                let null = ConstantArray::new(Scalar::null(array.dtype().clone()), 1).into_array();
-                if p.filter(&batch(&null)?, ctx)?.value(0) {
+                let passes = if let [field] = &self.fields[..]
+                    && field.dtype.is_nullable()
+                    && !field.dtype.is_struct()
+                    && let Some(passes) = self.null_passes(&p, 0, ctx)
+                {
+                    passes
+                } else {
+                    let null =
+                        ConstantArray::new(Scalar::null(array.dtype().clone()), 1).into_array();
+                    p.filter(&batch(&null)?, ctx)?.value(0)
+                };
+                if passes {
                     return Ok(&hits | &!codes.validity()?.execute_mask(array.len(), ctx)?);
                 }
             }

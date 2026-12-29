@@ -1,7 +1,7 @@
 //! One disjoint run list per referenced path. A cut shares the lists.
 //! On the next intersection, seek directly to the changed slice.
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use vortex_array::arrays::{VarBinView, VarBinViewArray};
 use vortex_array::{IntoArray, dtype::DType};
 
@@ -16,7 +16,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use super::truth::Truth;
-use super::{Condition, ConditionId, Generation, Path, Proofs, Zone, ZoneTable};
+use super::{Condition, Path, Proofs, Zone, ZoneTable};
 
 pub(super) const VALUE: u8 = 1;
 pub(super) const NAN: u8 = 2;
@@ -36,7 +36,8 @@ pub(crate) struct Dictionary {
     pub(crate) projected: Mutex<crate::decode::backing::Projections>,
     pub array: Arc<ArrayRef>,
     pub(crate) strings: OnceLock<ArrayRef>,
-    masks: Mutex<Vec<(ConditionId, Generation, Mask, Truth)>>,
+    // A snapshot identifies both the bound condition and the generation.
+    masks: Mutex<Vec<(Weak<Proofs>, Mask, Truth)>>,
     /// Valid entries with their positions, for looking up the bounds of a zone.
     sorted: OnceLock<Vec<(Scalar, usize)>>,
 }
@@ -130,13 +131,13 @@ impl Dictionary {
     pub(super) fn mask(
         &self,
         c: &Condition,
-        p: &Proofs,
+        p: &Arc<Proofs>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(Mask, Truth)>> {
         let mut masks = self.masks.lock();
-        if let Some((_, _, hits, truth)) = masks
+        if let Some((_, hits, truth)) = masks
             .iter()
-            .find(|(id, g, ..)| *id == c.id && *g == p.generation)
+            .find(|(key, ..)| key.as_ptr() == Arc::as_ptr(p))
         {
             return Ok(Some((hits.clone(), *truth)));
         }
@@ -200,8 +201,8 @@ impl Dictionary {
             p.filter(&input, ctx)?
         };
         let truth = Self::summary(&self.array, &hits, ctx)?;
-        masks.retain(|(id, ..)| *id != c.id);
-        masks.push((c.id, p.generation, hits.clone(), truth));
+        masks.retain(|(key, ..)| key.strong_count() != 0);
+        masks.push((Arc::downgrade(p), hits.clone(), truth));
         Ok(Some((hits, truth)))
     }
 }
@@ -346,7 +347,7 @@ impl Domain {
     pub(super) fn dictionary(
         &self,
         c: &Condition,
-        p: &Proofs,
+        p: &Arc<Proofs>,
         rows: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Truth> {

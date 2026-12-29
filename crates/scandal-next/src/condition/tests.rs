@@ -1281,10 +1281,13 @@ fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)?
             .into_array();
-        assert_eq!(
-            c.filter_column(&array, None, &mut ctx)?,
-            c.filter_column(&flat, None, &mut ctx)?
-        );
+        let expected = c.filter_column(&flat, None, &mut ctx)?;
+        BITMAP_EVALS.set(0);
+        NULL_TRIALS.set(0);
+        for _ in 0..2 {
+            assert_eq!(c.filter_column(&array, Some(&dict), &mut ctx)?, expected);
+        }
+        assert_eq!((BITMAP_EVALS.take(), NULL_TRIALS.take()), (1, 1));
     }
     Ok(())
 }
