@@ -130,6 +130,19 @@ pub enum Source {
     Table(Arc<dyn TableFormat>),
 }
 
+impl dyn FileFormat {
+    pub fn matches(&self, path: &Path) -> bool {
+        path.extension().is_some_and(|ext| {
+            self.extensions()
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))
+        })
+    }
+    pub fn requires_options(&self) -> bool {
+        self.options().iter().any(|o| o.required)
+    }
+}
+
 impl Formats {
     pub fn new() -> Self {
         Self::default()
@@ -189,18 +202,24 @@ impl Formats {
     pub fn named(&self, name: &str) -> VortexResult<Arc<dyn FileFormat>> {
         self.readers
             .iter()
-            .filter(|f| !f.options().iter().any(|o| o.required))
+            .filter(|f| !f.requires_options())
             .find(|f| f.name().eq_ignore_ascii_case(name))
             .cloned()
             .ok_or_else(|| vortex_err!("unregistered file format {name}"))
     }
     pub fn of(&self, path: &Path) -> Option<Arc<dyn FileFormat>> {
-        let ext = path.extension()?.to_str()?;
         self.readers
             .iter()
-            .filter(|f| !f.options().iter().any(|o| o.required))
-            .find(|f| f.extensions().iter().any(|e| e.eq_ignore_ascii_case(ext)))
+            .filter(|f| !f.requires_options())
+            .find(|f| f.matches(path))
             .cloned()
+    }
+    pub fn source(&self, stem: &str) -> VortexResult<Source> {
+        self.functions()?
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(stem))
+            .map(|(_, source)| source)
+            .ok_or_else(|| vortex_err!("unregistered format {stem}"))
     }
     pub fn functions(&self) -> VortexResult<Vec<(String, Source)>> {
         self.validate()?;
