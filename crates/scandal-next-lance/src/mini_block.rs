@@ -156,7 +156,7 @@ impl Decoder {
                 const MAX_LEVELS: u64 = ((u16::MAX as u64 - 8) / 3) * u8::MAX as u64;
                 vortex_ensure!(
                     n <= MAX_LEVELS
-                        && n as u16 == count as u16
+                        && n % (u64::from(u16::MAX) + 1) == count
                         && inferred.is_none_or(|prev| n == prev),
                     "inconsistent Lance level counts"
                 );

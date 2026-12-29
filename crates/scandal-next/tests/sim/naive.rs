@@ -141,12 +141,7 @@ impl Inner {
         let start = keep.first().map_or(0, |&row| found.addresses[row]);
         let rows =
             RowSet::from_indices(keep.into_iter().map(|row| found.addresses[row]).collect())?;
-        Ok(Batch {
-            array,
-            rows,
-            start,
-            sequence: 0,
-        })
+        Ok(Batch::new(start, rows, array))
     }
 }
 

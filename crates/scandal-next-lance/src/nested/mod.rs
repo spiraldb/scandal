@@ -211,7 +211,7 @@ impl Node {
                         a.as_ref().clone(),
                         width,
                         Validity::NonNullable,
-                        rows as usize,
+                        usize::try_from(rows)?,
                     )?
                     .into_array())
                 })
@@ -224,9 +224,10 @@ impl Node {
                 let elements = self.children[0].assemble(paths, depth + 1, count)?;
                 if let DType::Map(map, _) = &ty {
                     let map = map.clone();
-                    let offsets =
-                        PrimitiveArray::from_iter(layer.offsets[..rows as usize].iter().copied())
-                            .into_array();
+                    let offsets = PrimitiveArray::from_iter(
+                        layer.offsets[..usize::try_from(rows)?].iter().copied(),
+                    )
+                    .into_array();
                     let sizes =
                         PrimitiveArray::from_iter(layer.offsets.windows(2).map(|w| w[1] - w[0]))
                             .into_array();

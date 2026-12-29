@@ -170,7 +170,10 @@ impl File {
                     Evaluated::new(child, ctx)
                 };
                 let mut batch = self.positioned(&rows, batch)?;
-                let array = if crate::kernel::project::expr_contains_row_idx(expr) {
+                let array = if program.projects_positions
+                    || program.dynamic_projection
+                        && crate::kernel::project::expr_contains_row_idx(expr)
+                {
                     crate::kernel::project::execute_with(batch.apply(expr)?, &mut ctx, &mut values)?
                 } else {
                     crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)?

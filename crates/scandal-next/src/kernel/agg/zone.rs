@@ -33,7 +33,8 @@ impl Zone {
         {
             return None;
         }
-        if value.dtype().is_float() && (self.nan_count != Some(0) || value.is_zero() != Some(false))
+        if crate::condition::is_float(value.dtype())
+            && (self.nan_count != Some(0) || value.is_zero() != Some(false))
         {
             return None;
         }
@@ -59,7 +60,7 @@ impl Zone {
             Reduction::Count { skip_nans } => {
                 let n = rows.checked_sub(nulls?)?;
                 Some(
-                    if skip_nans && dt.is_float() {
+                    if skip_nans && crate::condition::is_float(dt) {
                         n.saturating_sub(self.nan_count?)
                     } else {
                         n
@@ -74,7 +75,7 @@ impl Zone {
                 if nulls == Some(rows) {
                     return Some(Scalar::null(out));
                 }
-                if dt.is_float() {
+                if crate::condition::is_float(dt) {
                     match order {
                         NanPolicy::Skip => {
                             if nulls
@@ -104,7 +105,7 @@ impl Zone {
                     }
                 }
                 let value = self.attained(max, rows)?;
-                if dt.is_float() && value.is_zero() == Some(true) {
+                if crate::condition::is_float(dt) && value.is_zero() == Some(true) {
                     return None;
                 }
                 if value.dtype().eq_ignore_nullability(dt) {

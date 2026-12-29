@@ -40,7 +40,7 @@ pub(crate) fn uses_stats(req: &AggRequest) -> bool {
         .is_some_and(|path| path.parts().len() == 1)
         && match req.reduction() {
             Reduction::Sum(SumKind::Mean { .. }) => false,
-            Reduction::Sum(_) => !req.input_dtype().is_float(),
+            Reduction::Sum(_) => !crate::condition::is_float(&req.input_dtype()),
             _ => true,
         }
 }
@@ -78,6 +78,7 @@ impl ZoneFold {
         }
         let dtype = req.input_dtype();
         if !dtype.is_nullable()
+            && matches!(req.reduction(), Reduction::Count { .. } | Reduction::Nulls)
             && let Some(value) = Zone::default().partial(req, self.rows, self.bound, ctx)
         {
             self.state.merge_partial(slot, &value)?;

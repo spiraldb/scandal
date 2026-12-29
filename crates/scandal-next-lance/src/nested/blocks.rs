@@ -288,7 +288,7 @@ impl Group {
             let values = node.assemble(&paths, depth, rows)?;
             Ok(Step::Ready(
                 Column { values, flags },
-                rows as usize * (depth + 1),
+                usize::try_from(rows)? * (depth + 1),
             ))
         }))
     }

@@ -36,6 +36,16 @@ pub(in crate::kernel::group_by) fn singleton_sum(
 
     match kind {
         SumKind::Nullable { skip_nans } => {
+            // Adding to the host's positive zero changes only negative zero.
+            // Keep the original buffer when every value already has its sum.
+            if !skip_nans
+                && prim.ptype() == PType::F64
+                && !prim.as_slice::<f64>().iter().fold(false, |found, v| {
+                    found | (v.to_bits() == (-0.0f64).to_bits())
+                })
+            {
+                return prim.into_array().cast(out.clone());
+            }
             if prim.dtype().is_float() {
                 let values = singleton_sum_v2_f64(&prim, &valid, widen_to_f64, skip_nans)?;
                 return values.mask(prim.validity()?.to_array(n));

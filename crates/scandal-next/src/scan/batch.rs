@@ -7,6 +7,7 @@ use vortex_array::arrays::Primitive;
 use vortex_array::dtype::PType;
 use vortex_error::VortexResult;
 
+#[derive(Clone)]
 pub struct Batch {
     /// Distinct root positions in array order. Empty for aggregates.
     pub rows: RowSet,
@@ -25,7 +26,8 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn new(start: u64, rows: RowSet, array: ArrayRef) -> Self {
+    /// A batch before expansion or sequencing.
+    pub fn new(start: u64, rows: RowSet, array: ArrayRef) -> Self {
         Self {
             start,
             rows,
