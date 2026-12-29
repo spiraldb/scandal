@@ -300,9 +300,10 @@ use advice valid for every occurrence and never publish a branch's subset.
 A prefix or residual predicate disables transfer on that scan.
 
 After successful exhaustion a scan publishes a bit set or conservative range
-as `Wanted::Candidates`. The scheduler can read key columns early and price
-advice that arrives during execution. No scan waits for a partner. Null probes
-always survive. Polars owns the join, tuple equality and requested order.
+as `Wanted::Candidates`. Projected keys and payload can travel together while
+a partner runs. ScanDAL prices published advice on the remaining work and
+can recheck decoded keys before delivery. Null probes always survive.
+Polars owns the join, tuple equality and requested order.
 
 - **Automatic on `ScanFrame`:**
   - Ordinary `lf.collect()` on Polars’ built-in local engines (`auto`, `streaming`, `in-memory`) inspects direct ranking chains (`sort(...).head(n)`, `top_k`, `bottom_k`, optionally under simple projection) and pushes them to ScanDAL Top-N. Background collection, custom engines, callbacks, and functions returning the base `pl.LazyFrame` bypass this check; no Polars class is modified. Use `lf.as_polars()` for APIs such as `pl.align_frames` that require the exact Polars class.

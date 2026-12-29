@@ -1046,7 +1046,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         }]
         .into(),
         memory: 4096,
-        reads: 8,
+        reads: 3,
         ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -1056,7 +1056,10 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
     let mut rows = vec![];
     for (turn, limit, expected) in [
         (None, -1, vec![0]),
-        (Some(0), 8, vec![1, 2]),
+        // A bound that kept every page leaves all three readers busy.
+        // Tightening it wastes page three. Do not refill its slot.
+        (Some(0), 8, vec![1, 2, 3]),
+        (Some(3), 2, vec![1, 2]),
         (Some(2), 2, vec![1]),
     ] {
         bound.store(limit, Relaxed);

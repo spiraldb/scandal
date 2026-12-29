@@ -732,6 +732,15 @@ impl File {
             if d.program.winner_only(col) {
                 continue;
             }
+            // Install every input so later advice can use it. Only a
+            // current consumer contributes to the transfer and memory budget.
+            let used = col < self.known.len()
+                || !d.streaming()
+                || d.program
+                    .query
+                    .conditions
+                    .iter()
+                    .any(|t| t.input.columns.contains(&col) && t.is_usable());
             let [read, made] = d.grown[col].each_ref().map(|n| n.load(Relaxed) as usize);
             for j in covering(column, span) {
                 let page = &column.2[j];
@@ -741,6 +750,9 @@ impl File {
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
                     *input = Some(self.page_input(col, j, None)?);
+                }
+                if !used {
+                    continue;
                 }
                 let input = input.as_ref().unwrap();
                 for (addr, _) in &input.args[..input.direct] {

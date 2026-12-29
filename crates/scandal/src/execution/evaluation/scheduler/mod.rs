@@ -305,7 +305,9 @@ impl Program {
             .collect();
         let prefix = program.limit != u64::MAX;
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
-        let width = AtomicUsize::new(if speculative {
+        // A cutoff can strand the suffix by position alone. A streaming
+        // scan limits exposure only after a tightening has wasted work.
+        let width = AtomicUsize::new(if prefix || program.query.top.is_some() {
             config.workers
         } else {
             usize::MAX
@@ -554,8 +556,7 @@ impl Scheduler {
         // File descriptions supply reads too. A worker can cover the
         // measured wait with independent files before their rows run.
         (lead < self.workers || lead < self.need())
-            && (ahead.saturating_add(lead) < self.width.load(Acquire)
-                || self.speculative && self.streaming() && self.proof_version() == 0)
+            && ahead.saturating_add(lead) < self.width.load(Acquire)
             && !self.io.blocked.load(Acquire)
     }
     // 1. Worker ns per completed turn and per landed read.
@@ -737,9 +738,12 @@ impl Scheduler {
         if !self.speculative {
             return;
         }
+        // On a loss halve the exposure actually reached. The allowance
+        // can be much larger when the link or memory limits the flight.
+        let exposed = (lost && self.streaming()).then(|| self.history.lock().len() + 1);
         let _ = self.width.try_update(AcqRel, Acquire, |w| {
             Some(if lost {
-                (w / 2).max(self.workers)
+                (w.min(exposed.unwrap_or(w)) / 2).max(self.workers)
             } else {
                 w.saturating_mul(2)
             })

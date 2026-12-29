@@ -107,7 +107,10 @@ impl Driver for Scheduler {
                 return 0;
             }
         }
-        if self.scattered() && self.program.query.conditions.is_empty() && !self.speculative {
+        if self.scattered()
+            && self.streaming()
+            && !self.program.query.conditions.iter().any(|c| c.is_usable())
+        {
             let flying = self.io.link.flying();
             if flying != 0 && self.io.traffic.flying.load(Relaxed) >= self.io.memory.available() {
                 return 0;
