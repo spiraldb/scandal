@@ -60,6 +60,9 @@ fn topn_reuses_planner_zones_after_the_first_batch() -> VortexResult<()> {
     let before = IO.scan_rows.load(Relaxed);
     assert_eq!(scan("id LIMIT 3 OFFSET 7")?, [9, 10, 11]);
     assert_eq!(IO.scan_rows.load(Relaxed) - before, 10);
+    let before = IO.scan_rows.load(Relaxed);
+    assert_eq!(scan("id > 12, id DESC LIMIT 3 OFFSET 1")?, [11, 10, 9]);
+    assert_eq!(IO.scan_rows.load(Relaxed) - before, 4);
     // An expression the host must finish leaves ties to the host.
     let before = IO.scan_rows.load(Relaxed);
     let ids = scan("category DESC, id % 10000000 LIMIT 3 OFFSET 1")?;

@@ -2,9 +2,16 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include "duckdb/parallel/pipeline.hpp"
+#include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/common/vector/unified_vector_format.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/planner/binder.hpp"
 
 #include "data.hpp"
 #include "error.hpp"
@@ -15,6 +22,12 @@
 #include "adapter.h"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/function/copy_function.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/common/enums/file_glob_options.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
@@ -36,6 +49,8 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
+#include "duckdb/storage/statistics/struct_stats.hpp"
+#include "duckdb/function/partition_stats.hpp"
 
 namespace {
 
@@ -83,7 +98,9 @@ struct TableScanBindData final : TableFunctionData {
 
     unique_ptr<FunctionData> Copy() const override {
         const duckdb_vx_data copy = duckdb_table_scan_bind_clone(ffi_table->DataPtr());
-        return make_uniq<TableScanBindData>(unique_ptr<CData>(reinterpret_cast<CData *>(copy)), source);
+        auto result = make_uniq<TableScanBindData>(unique_ptr<CData>(reinterpret_cast<CData *>(copy)), source);
+        result->output_limit = output_limit;
+        return result;
     }
 
     bool Equals(const FunctionData &other) const override {
@@ -95,17 +112,18 @@ struct TableScanBindData final : TableFunctionData {
     /// The scan bind state inside `ffi_table`, which the shared pushdowns take.
     void *ffi_bind = nullptr;
     shared_ptr<const TableScanSource> source;
-    // Only valid below this plan's LIMIT. A copied or deserialized scan can
-    // run without the optimization because DuckDB still applies the LIMIT.
     idx_t output_limit = DConstants::INVALID_INDEX;
 };
 
 struct TableScanGlobalState final : GlobalTableFunctionState {
+    vector<column_t> partition_keys;
     vector<JoinFilter> filters;
     idx_t MaxThreads() const override {
         return max_threads;
     }
 
+    std::once_flag open;
+    std::atomic<bool> ready {false};
     unique_ptr<CData> ffi_global;
     idx_t max_threads = 1;
 };
@@ -118,8 +136,12 @@ struct TableScanLocalState final : LocalTableFunctionState {
     unique_ptr<CData> ffi_local;
 };
 
+struct TakeGlobal final : GlobalTableFunctionState {
+    unique_ptr<CData> shared;
+    std::atomic<uint64_t> next {0};
+};
+
 struct TakeState final : LocalTableFunctionState {
-    unique_ptr<CData> ffi_local;
     unique_ptr<DataChunk> pending;
     vector<idx_t> outputs;
     vector<idx_t> fields;
@@ -371,6 +393,7 @@ void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData>
     serialize_scan_state(serializer, bind.ffi_bind);
     serializer.WriteProperty(106, "constants", bind.source->constants);
     serializer.WriteProperty(107, "union_by_name", bind.source->union_by_name);
+    serializer.WriteProperty(108, "output_limit", bind.output_limit + 1);
 }
 
 unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
@@ -394,6 +417,7 @@ unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundT
     if (bind->source->types != expected_types || bind->source->names != expected_names) {
         throw SerializationException("ScanDAL table schema changed since the scan was bound");
     }
+    bind->output_limit = deserializer.ReadPropertyWithDefault<idx_t>(108, "output_limit") - 1;
     // Recover projected and unnested types from the expressions and physical schema.
     vector<LogicalType> projected_types;
     deserialize_scan_state(bind->ffi_bind, state, projected_types);
@@ -414,9 +438,29 @@ static void AppendProjection(const ColumnIndex &column, const LogicalType &type,
 }
 
 unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
-                                                         TableFunctionInitInput &input) {
+                                                         TableFunctionInitInput &) {
+    auto result = make_uniq<TableScanGlobalState>();
+    result->max_threads = TaskScheduler::GetScheduler(context).NumberOfThreads();
+    return result;
+}
+
+// The pipeline first becomes available when a local worker attaches. Open
+// once with the sink's order requirement before handing out worker seats.
+void OpenScan(ExecutionContext &execution, TableFunctionInitInput &input, TableScanGlobalState &global) {
+    auto &context = execution.client;
+    auto pipeline = execution.pipeline;
+    auto sink = pipeline ? pipeline->GetSink() : optional_ptr<PhysicalOperator>();
+    const bool ordered = !pipeline || pipeline->IsOrderDependent() ||
+                         (sink && sink->RequiredPartitionInfo().RequiresBatchIndex());
     const TableScanBindData &bind = input.bind_data->Cast<TableScanBindData>();
 
+    if (sink) {
+        const auto required = sink->RequiredPartitionInfo();
+        for (auto slot : required.partition_columns) {
+            auto index = input.projection_ids.empty() ? slot : input.projection_ids.at(slot);
+            global.partition_keys.push_back(input.column_ids.at(index));
+        }
+    }
     vector<idx_t> column_ids(input.column_ids.begin(), input.column_ids.end());
     vector<idx_t> extracts;
     if (duckdb_vx_scan_rows(bind.ffi_bind)) {
@@ -440,25 +484,24 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
     };
 
     duckdb_vx_error error = nullptr;
-    auto result = make_uniq<TableScanGlobalState>();
     duckdb_vx_data ffi_global;
     {
-        JoinScope scope(result->filters, &result->filters);
+        JoinScope scope(global.filters, &global.filters);
         ffi_global = duckdb_table_scan_init_global(
-            bind.ffi_table->DataPtr(), &ffi_input, bind.output_limit, &error);
+            bind.ffi_table->DataPtr(), &ffi_input, bind.output_limit, ordered, &error);
     }
     if (error) {
         throw BinderException(IntoErrString(error));
     }
-    result->ffi_global = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_global));
-    result->max_threads = duckdb_table_scan_max_threads(result->ffi_global->DataPtr());
-    return result;
+    global.ffi_global = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_global));
+    global.ready.store(true);
 }
 
-unique_ptr<LocalTableFunctionState> TableScanInitLocal(ExecutionContext &,
-                                                       TableFunctionInitInput &,
+unique_ptr<LocalTableFunctionState> TableScanInitLocal(ExecutionContext &context,
+                                                       TableFunctionInitInput &input,
                                                        GlobalTableFunctionState *global_state) {
-    const TableScanGlobalState &global = global_state->Cast<TableScanGlobalState>();
+    auto &global = global_state->Cast<TableScanGlobalState>();
+    std::call_once(global.open, [&] { OpenScan(context, input, global); });
     duckdb_vx_error error = nullptr;
     const duckdb_vx_data ffi_local = duckdb_table_scan_init_local(global.ffi_global->DataPtr(), &error);
     if (error) {
@@ -544,10 +587,11 @@ bool OutsideDomain(const LogicalGet &get, const TableScanBindData &bind, const E
     if (index >= bind.source->types.size() || bind.source->types[index] != left->GetReturnType()) {
         return false;
     }
-    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), index);
+    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), &index, 1, true);
+    unique_ptr<Value> low(reinterpret_cast<Value *>(facts.low));
+    unique_ptr<Value> high(reinterpret_cast<Value *>(facts.high));
     const auto &v = right->Cast<BoundConstantExpression>().GetValue();
-    return facts.has_bounds && !v.IsNull() &&
-           (v < Value::Numeric(v.type(), facts.minimum) || v > Value::Numeric(v.type(), facts.maximum));
+    return low && !v.IsNull() && low->type() == v.type() && (v < *low || v > *high);
 }
 
 bool UsesPosition(const LogicalGet &get, const Expression &expr) {
@@ -580,7 +624,7 @@ bool ReportsNoNulls(const LogicalGet &get, const TableScanBindData &bind, const 
         return false;
     }
     const auto index = ids[col.column_index].GetPrimaryIndex();
-    return index < bind.source->types.size() && duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), index).no_nulls;
+    return index < bind.source->types.size() && duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), &index, 1, false).no_nulls;
 }
 
 void TableScanPushdownComplexFilter(ClientContext &,
@@ -651,52 +695,54 @@ bool TableScanPushdownProjectionExpression(ClientContext &,
     return pushed;
 }
 
-unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionData *data, column_t column) {
-    const auto &bind = data->Cast<TableScanBindData>();
-    if (column >= bind.source->types.size()) {
-        return nullptr;
-    }
-    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), column);
-    const auto &type = bind.source->types[column];
-    if (!facts.has_bounds && !facts.no_nulls && !facts.low && !facts.distinct) {
-        return nullptr;
-    }
+static unique_ptr<BaseStatistics> FieldStatistics(const TableScanBindData &bind, const LogicalType &type,
+                                                   vector<idx_t> &path) {
+    auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), path.data(), path.size(), true);
     auto stats = BaseStatistics::CreateUnknown(type);
-    if (facts.no_nulls) {
-        stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
-    }
-    if (facts.has_bounds) {
-        const auto bound = [&](int64_t n) {
-            if (type.id() == LogicalTypeId::DECIMAL) {
-                return Value::DECIMAL(n, DecimalType::GetWidth(type), DecimalType::GetScale(type));
+    bool known = facts.no_nulls || facts.distinct;
+    if (type.id() == LogicalTypeId::STRUCT) {
+        for (idx_t i = 0; i < StructType::GetChildCount(type); ++i) {
+            path.push_back(i);
+            auto child = FieldStatistics(bind, StructType::GetChildType(type, i), path);
+            path.pop_back();
+            if (child) {
+                StructStats::SetChildStats(stats, i, std::move(child));
+                known = true;
             }
-            if (type.id() == LogicalTypeId::DATE) {
-                return Value::DATE(date_t(NumericCast<int32_t>(n)));
-            }
-            return Value::Numeric(type, n);
-        };
-        NumericStats::SetMin(stats, bound(facts.minimum));
-        NumericStats::SetMax(stats, bound(facts.maximum));
-    }
-    if (facts.low && type.id() == LogicalTypeId::VARCHAR) {
-        const string_t low(reinterpret_cast<const char *>(facts.low), facts.low_len);
-        const string_t high(reinterpret_cast<const char *>(facts.high), facts.high_len);
-        if (low == high) {
-            // Coincident inclusive bounds prove a constant even if rounded.
-            stats = BaseStatistics::FromConstant(Value(low.GetString()));
-            if (!facts.no_nulls) {
-                stats.SetHasNull();
-            }
-        } else {
-            StringStats::SetMin(stats, low, StringStatsType::TRUNCATED_STATS);
-            StringStats::SetMax(stats, high, StringStatsType::TRUNCATED_STATS);
         }
     }
-
-    if (facts.distinct) {
-        stats.SetDistinctCount(facts.distinct);
+    if (facts.low) {
+        unique_ptr<Value> low(reinterpret_cast<Value *>(facts.low));
+        unique_ptr<Value> high(reinterpret_cast<Value *>(facts.high));
+        if (low->type() == type && high->type() == type) {
+            known = true;
+            if (type.id() == LogicalTypeId::VARCHAR) {
+                if (*low == *high) {
+                    stats = BaseStatistics::FromConstant(*low);
+                    if (!facts.no_nulls) stats.SetHasNull();
+                } else {
+                    StringStats::SetMin(stats, StringValue::Get(*low), StringStatsType::TRUNCATED_STATS);
+                    StringStats::SetMax(stats, StringValue::Get(*high), StringStatsType::TRUNCATED_STATS);
+                }
+            } else {
+                NumericStats::SetMin(stats, *low);
+                NumericStats::SetMax(stats, *high);
+            }
+        }
     }
-    return stats.ToUnique();
+    if (facts.no_nulls) stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+    if (facts.distinct) stats.SetDistinctCount(facts.distinct);
+    return known ? stats.ToUnique() : nullptr;
+}
+
+unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, TableFunctionGetStatisticsInput &input) {
+    const auto &bind = input.bind_data->Cast<TableScanBindData>();
+    const auto &index = input.column_index;
+    if (!index.HasPrimaryIndex() || index.IsPushdownExtract()) return nullptr;
+    auto column = index.GetPrimaryIndex();
+    if (column >= bind.source->types.size()) return nullptr;
+    vector<idx_t> path {column};
+    return FieldStatistics(bind, bind.source->types[column], path);
 }
 
 unique_ptr<NodeStatistics> TableScanCardinality(ClientContext &, const FunctionData *bind_data) {
@@ -716,6 +762,7 @@ double TableScanProgress(ClientContext &, const FunctionData *, const GlobalTabl
         return 0;
     }
     const auto &global = state->Cast<TableScanGlobalState>();
+    if (!global.ready.load()) return 0;
     return duckdb_table_scan_progress(global.ffi_global->DataPtr());
 }
 
@@ -725,6 +772,7 @@ void TableScanMetrics(TableFunctionGetMetricsInput &input) {
     }
     const auto &global = input.global_state->Cast<TableScanGlobalState>();
     InsertionOrderPreservingMap<string> result;
+    if (!global.ready.load()) return;
     duckdb_table_scan_metrics(global.ffi_global->DataPtr(), reinterpret_cast<duckdb_vx_string_map>(&result));
     for (const auto &entry : result) {
         input.operator_metrics.AddExtraInfo(entry.first, entry.second);
@@ -755,11 +803,10 @@ virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<Funct
     return result;
 }
 
-// A pipeline worker owns its Gather and one copied input. DuckDB may
+// A pipeline worker owns one copied input and its ticket. DuckDB may
 // recycle the input as soon as NEED_MORE_INPUT is returned.
 unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionInitInput &input, GlobalTableFunctionState *) {
     auto local = make_uniq<TakeState>();
-    duckdb_vx_error error = nullptr;
     auto &types = input.bind_data->Cast<TableScanBindData>().source->types;
     for (auto id : input.column_ids) {
         local->outputs.push_back(id);
@@ -768,30 +815,30 @@ unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionI
             local->payload_types.push_back(types[id]);
         }
     }
-    local->ffi_local.reset(reinterpret_cast<CData *>(duckdb_table_take_init(&error)));
-    if (error) {
-        throw IOException(IntoErrString(error));
-    }
     return local;
 }
 
-void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint64_t> &ids, DataChunk &output) {
+void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint64_t> &ids, DataChunk &output, DataChunk *current = nullptr) {
     auto &bind = data.bind_data->Cast<TableScanBindData>();
     auto &local = data.local_state->Cast<TakeState>();
-    auto input = std::move(local.pending);
+    auto saved = std::move(local.pending);
+    auto input = current ? current : saved.get();
     DataChunk payload;
     if (!local.fields.empty()) {
         payload.Initialize(ctx.client, local.payload_types);
     }
+    auto &global = data.global_state->Cast<TakeGlobal>();
+    const auto ticket = global.next.fetch_add(1);
     auto previous = input ? input->size() : 0;
     SelectionVector keep(previous);
     duckdb_vx_error error = nullptr;
     auto count = duckdb_table_take(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_client_context>(&ctx.client),
-                      local.ffi_local->DataPtr(), local.fields.data(), local.fields.size(), local.announcement++, ids.data(), ids.size(),
+                      global.shared->DataPtr(), local.fields.data(), local.fields.size(), current ? ticket : local.announcement, ticket, ids.data(), ids.size(),
                       reinterpret_cast<duckdb_data_chunk>(&payload), keep.data(), previous, &error);
     if (error) {
         throw IOException(IntoErrString(error));
     }
+    local.announcement = ticket;
     if (input && count) {
         idx_t field = 0;
         for (idx_t i = 0; i < local.outputs.size(); ++i) {
@@ -819,12 +866,39 @@ OperatorResultType Take(ExecutionContext &ctx, TableFunctionInput &data, DataChu
         auto j = key.sel->get_index(i);
         ids[i] = key.validity.RowIsValid(j) ? values[j] : UINT64_MAX;
     }
+    // A batch-indexed sink associates output with the current source batch.
+    // Do not carry an input across a change of batch index.
+    auto sink = ctx.pipeline ? ctx.pipeline->GetSink() : optional_ptr<PhysicalOperator>();
+    if (sink && sink->RequiredPartitionInfo().RequiresBatchIndex()) {
+        Deliver(ctx, data, ids, output, &input);
+        return OperatorResultType::NEED_MORE_INPUT;
+    }
     Deliver(ctx, data, ids, output);
     auto &pending = data.local_state->Cast<TakeState>().pending;
     pending = make_uniq<DataChunk>();
     pending->Initialize(ctx.client, input.GetTypes());
     input.Copy(*pending);
     return OperatorResultType::NEED_MORE_INPUT;
+}
+
+void SetTakeCallbacks(TableFunction &fn) {
+    fn.projection_pushdown = true;
+    fn.init_global = [](ClientContext &ctx, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+        auto global = make_uniq<TakeGlobal>();
+        duckdb_vx_error error = nullptr;
+        auto workers = TaskScheduler::GetScheduler(ctx).NumberOfThreads();
+        global->shared.reset(reinterpret_cast<CData *>(duckdb_table_take_init(workers, &error)));
+        if (error) throw IOException(IntoErrString(error));
+        return global;
+    };
+    fn.init_local = TakeLocal;
+    fn.in_out_function = Take;
+    fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {
+        if (data.local_state->Cast<TakeState>().pending) {
+            Deliver(ctx, data, {}, output);
+        }
+        return OperatorFinalizeResultType::FINISHED;
+    };
 }
 
 void ScanOptions(TableFunction &fn, const shared_ptr<TableScanInfo> &info, bool revision = false) {
@@ -847,6 +921,20 @@ void ScanOptions(TableFunction &fn, const shared_ptr<TableScanInfo> &info, bool 
     });
 }
 
+// A name is followed by one typed value per file. The first value's
+// offset is always positive. Each scan batch belongs to one file.
+static idx_t FileConstant(const TableScanBindData &bind, column_t column) {
+    const auto &source = *bind.source;
+    if (source.constants.empty() || column >= source.names.size() ||
+        !duckdb_vx_partition_key(bind.ffi_bind, column)) return 0;
+    for (idx_t i = 0; i < source.constants.size(); i += source.files.size() + 1) {
+        if (Identifier(source.names[column]) == Identifier(StringValue::Get(source.constants[i]))) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
 TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_args,
                             vector<LogicalType> arguments, bool replayable) {
     for (idx_t idx = 0; idx < extra_args; idx++) {
@@ -857,8 +945,26 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.function_info = info;
     fn.init_global = TableScanInitGlobal;
     fn.init_local = TableScanInitLocal;
-    // Claiming insertion order can force DuckDB to run the source on one worker.
-    fn.order_preservation_type = OrderPreservationType::NO_ORDER;
+    fn.order_preservation_type = OrderPreservationType::INSERTION_ORDER;
+    fn.get_partition_info = [](ClientContext &, TableFunctionPartitionInput &input) {
+        const auto &bind = input.bind_data->Cast<TableScanBindData>();
+        for (auto column : input.partition_ids) {
+            if (!FileConstant(bind, column)) return TablePartitionInfo::NOT_PARTITIONED;
+        }
+        return TablePartitionInfo::SINGLE_VALUE_PARTITIONS;
+    };
+    fn.get_partition_data = [](ClientContext &, TableFunctionGetPartitionInput &input) {
+        auto &local = input.local_state->Cast<TableScanLocalState>();
+        size_t file;
+        OperatorPartitionData result(duckdb_table_scan_sequence(local.ffi_local->DataPtr(), &file));
+        for (auto column : input.global_state->Cast<TableScanGlobalState>().partition_keys) {
+            const auto &bind = input.bind_data->Cast<TableScanBindData>();
+            auto offset = FileConstant(bind, column);
+            if (!offset) throw InternalException("Missing file partition key %llu", column);
+            result.partition_data.emplace_back(bind.source->constants.at(offset + file));
+        }
+        return result;
+    };
     fn.projection_pushdown = true;
     fn.projection_expression_pushdown = TableScanPushdownProjectionExpression;
     fn.filter_pushdown = true;
@@ -868,7 +974,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     };
     fn.pushdown_complex_filter = TableScanPushdownComplexFilter;
     fn.cardinality = TableScanCardinality;
-    fn.statistics = TableScanStatistics;
+    fn.statistics_extended = TableScanStatistics;
     fn.to_string = TableScanToString;
     fn.get_metrics = TableScanMetrics;
     fn.table_scan_progress = TableScanProgress;
@@ -881,7 +987,110 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     return fn;
 }
 
+struct ScanSuffix final : ReplacementScanData {
+    explicit ScanSuffix(const TableScanInfo &info) : name(info.name), suffix("." + info.extension + ".scandal") {}
+    string name;
+    string suffix;
+};
+
+unique_ptr<TableRef> ReplaceFile(ClientContext &, ReplacementScanInput &input, optional_ptr<ReplacementScanData> data) {
+    const auto &reader = data->Cast<ScanSuffix>();
+    auto path = ReplacementScan::GetFullPath(input);
+    if (!StringUtil::EndsWith(path, reader.suffix)) return nullptr;
+    path.resize(path.size() - string(".scandal").size());
+    vector<unique_ptr<ParsedExpression>> args;
+    args.push_back(ConstantExpression::String(path));
+    auto table = make_uniq<TableFunctionRef>();
+    table->function = make_uniq<FunctionExpression>(Identifier(reader.name), std::move(args));
+    return table;
+}
+
+unique_ptr<FunctionData> CopyFile(ClientContext &context, CopyFromFunctionBindInput &input,
+                                  vector<Identifier> &, vector<LogicalType> &target) {
+    if (!input.info.options.empty()) throw BinderException("ScanDAL COPY accepts only FORMAT");
+    const auto &info = input.tf.function_info->Cast<TableScanInfo>();
+    vector<LogicalType> types;
+    vector<Identifier> names;
+    auto bind = BindSource(context, info, {input.info.file_path}, {}, types, names);
+    if (types != target) throw BinderException("ScanDAL COPY requires matching column types in file order");
+    return bind;
+}
+
 } // namespace
+
+// Before filter pushdown both sides still expose their original bindings.
+// Preserve the join layout so parent projection maps remain valid.
+void plan_position_joins(Binder &binder, unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &node) {
+    for (auto &child : node->children) plan_position_joins(binder, root, child);
+    if (node->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) return;
+    auto &join = node->Cast<LogicalComparisonJoin>();
+    if (join.join_type != JoinType::INNER || join.conditions.size() != 1 || !join.expressions.empty()) return;
+    auto &condition = join.conditions.front();
+    if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
+        condition.GetLHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        condition.GetRHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        condition.GetLHS().GetReturnType() != LogicalType::UBIGINT ||
+        condition.GetRHS().GetReturnType() != LogicalType::UBIGINT) return;
+    for (idx_t side = 0; side < 2; ++side) {
+        if (join.children[side]->type != LogicalOperatorType::LOGICAL_GET) continue;
+        auto &get = join.children[side]->Cast<LogicalGet>();
+        if (!is_table_scan(get.function) || !get.bind_data || has_ordinality(get) ||
+            get.extra_info.sample_options || get.table_filters.HasFilters() || get.has_pushed_projection ||
+            !get.projection_ids.empty() || !get.children.empty() || get.dynamic_filters) continue;
+        auto &bind = get.bind_data->Cast<TableScanBindData>();
+        if (bind.source->position.empty()) continue;
+        const auto &pos = (side ? condition.GetRHS() : condition.GetLHS()).Cast<BoundColumnRefExpression>().Binding();
+        const auto &key = (side ? condition.GetLHS() : condition.GetRHS()).Cast<BoundColumnRefExpression>().Binding();
+        const auto &ids = get.GetColumnIds();
+        if (pos.table_index != get.table_index || pos.column_index >= ids.size() ||
+            ids[pos.column_index].GetPrimaryIndex() != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) continue;
+
+        auto &input = join.children[1-side];
+        input->ResolveOperatorTypes();
+        auto inputs = input->GetColumnBindings();
+        auto found = std::find(inputs.begin(), inputs.end(), key);
+        if (found == inputs.end() || inputs.size() != input->types.size()) continue;
+        const idx_t key_slot = found - inputs.begin();
+        const auto old = join.GetColumnBindings();
+        vector<ColumnIndex> columns;
+        auto types = bind.source->types;
+        vector<Identifier> names;
+        for (auto &name : bind.source->names) names.emplace_back(name);
+        for (auto &column : old) {
+            if (column.table_index == get.table_index) {
+                const auto &id = ids.at(column.column_index);
+                if (id.HasChildren() || (id.IsVirtualColumn() && column != pos)) return;
+                columns.emplace_back(column == pos ? types.size() + key_slot : id.GetPrimaryIndex());
+            } else {
+                auto it = std::find(inputs.begin(), inputs.end(), column);
+                if (it == inputs.end()) return;
+                columns.emplace_back(types.size() + (it - inputs.begin()));
+            }
+        }
+        auto source = make_shared_ptr<TableScanSource>(*bind.source);
+        source->key = key_slot;
+        bind.source = std::move(source);
+        vector<Identifier> input_names;
+        for (idx_t i = 0; i < inputs.size(); ++i) input_names.emplace_back("input_" + to_string(i));
+        names.insert(names.end(), input_names.begin(), input_names.end());
+        types.insert(types.end(), input->types.begin(), input->types.end());
+        TableFunction fn(Identifier("scandal_take"), {LogicalType::TABLE}, nullptr, TableScanBind);
+        SetTakeCallbacks(fn);
+        fn.verify_serialization = false;
+        auto take = make_uniq<LogicalGet>(binder.GenerateTableIndex(), BoundTableFunction(fn),
+                                         std::move(get.bind_data), std::move(types), std::move(names));
+        take->input_table_types = input->types;
+        take->input_table_names = std::move(input_names);
+        take->SetColumnIds(std::move(columns));
+        take->children.push_back(std::move(input));
+        ColumnBindingReplacer remap;
+        remap.AddReplacements(old, take->GetColumnBindings());
+        remap.stop_operator = take.get();
+        node = std::move(take);
+        remap.VisitOperator(*root);
+        return;
+    }
+}
 
 void set_table_scan_limit(FunctionData *bind_data, idx_t output_limit) {
     auto &bind = bind_data->Cast<TableScanBindData>();
@@ -958,18 +1167,20 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         Identifier take_name("scandal_take_" + string(name));
         TableFunction fn(take_name, args, nullptr, TableScanBind);
         fn.function_info = info;
-        fn.projection_pushdown = true;
-        fn.init_local = TakeLocal;
-        fn.in_out_function = Take;
-        fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {
-            if (data.local_state->Cast<TakeState>().pending) {
-                Deliver(ctx, data, {}, output);
-            }
-            return OperatorFinalizeResultType::FINISHED;
-        };
+        SetTakeCallbacks(fn);
         ScanOptions(fn, info);
         CreateTableFunctionInfo take_create(std::move(fn));
         catalog.CreateFunction(transaction, take_create);
+        if (info->lists_files && !extra_args) {
+            CopyFunction copy(Identifier(info->name));
+            copy.copy_from_function = MakeTableScan(info, 0, {LogicalType::VARCHAR}, false);
+            copy.copy_from_bind = CopyFile;
+            CreateCopyFunctionInfo entry(std::move(copy));
+            catalog.CreateCopyFunction(transaction, entry);
+            if (!info->extension.empty()) {
+                DBConfig::GetConfig(db).replacement_scans.emplace_back(ReplaceFile, make_uniq<ScanSuffix>(*info));
+            }
+        }
         return DuckDBSuccess;
     } catch (const std::exception &e) {
         DUCKDB_LOG_ERROR(db, "Failed to create the " + string(name) + " function: " + ErrorData(e).Message());

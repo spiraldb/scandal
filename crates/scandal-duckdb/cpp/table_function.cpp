@@ -136,7 +136,7 @@ bool aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateIn
         return false;
     }
     // ClearFilters would drop filters Vortex doesn't see
-    if (input.get.table_filters.HasMultiColumnFilters()) {
+    if (!is_table_scan(input.get.function) && input.get.table_filters.HasMultiColumnFilters()) {
         return false;
     }
     // DuckDB evaluates hive and filename filters per file by column_ids, which
@@ -166,7 +166,7 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
                                 const vector<const char *> &measure_kinds,
                                 const vector<unique_ptr<Expression>> &measure_exprs,
                                 idx_t offset, idx_t limit, const vector<unique_ptr<Expression>> &predicates) {
-    if (!is_table_scan(get.function) || get.table_filters.HasMultiColumnFilters()) {
+    if (!is_table_scan(get.function)) {
         return false;
     }
     vector<duckdb_vx_expr> ffi_keys;

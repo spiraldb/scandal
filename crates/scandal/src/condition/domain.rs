@@ -277,6 +277,13 @@ impl Domain {
         self
     }
 
+    pub(crate) fn scalar_bounds(&self) -> Option<(&Scalar, &Scalar)> {
+        if self.kinds & NAN != 0 {
+            return None;
+        }
+        Some((self.lo.as_ref()?, self.hi.as_ref()?))
+    }
+
     pub(crate) fn string_bounds(&self) -> Option<(&str, &str)> {
         Some((
             self.lo.as_ref()?.as_utf8_opt()?.value()?.as_str(),

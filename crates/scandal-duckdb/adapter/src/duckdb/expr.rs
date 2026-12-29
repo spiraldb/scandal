@@ -85,8 +85,11 @@ impl ExpressionRef {
                         cpp::duckdb_vx_expr_get_bound_conjunction(self.as_ptr(), &raw mut out)
                     };
 
-                    let children =
-                        unsafe { std::slice::from_raw_parts(out.children, out.children_count) };
+                    let children = if out.children_count == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(out.children, out.children_count) }
+                    };
 
                     ExpressionClass::BoundConjunction(BoundConjunction {
                         children,
@@ -101,8 +104,11 @@ impl ExpressionRef {
                     };
                     unsafe { cpp::duckdb_vx_expr_get_bound_operator(self.as_ptr(), &raw mut out) };
 
-                    let children =
-                        unsafe { std::slice::from_raw_parts(out.children, out.children_count) };
+                    let children = if out.children_count == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(out.children, out.children_count) }
+                    };
 
                     ExpressionClass::BoundOperator(BoundOperator {
                         children,
@@ -167,8 +173,11 @@ impl ExpressionRef {
                             cpp::duckdb_vx_expr_get_bound_function(self.as_ptr(), &raw mut out)
                         };
 
-                        let children =
-                            unsafe { std::slice::from_raw_parts(out.children, out.children_count) };
+                        let children = if out.children_count == 0 {
+                            &[]
+                        } else {
+                            unsafe { std::slice::from_raw_parts(out.children, out.children_count) }
+                        };
 
                         let expr = self;
                         ExpressionClass::BoundFunction(BoundFunction {

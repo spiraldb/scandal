@@ -13,24 +13,26 @@ use vortex::array::match_each_integer_ptype;
 use vortex::array::scalar_fn::builtin::get_item::GetItem;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex::buffer::{BitBuffer, BitBufferMut};
-use vortex::dtype::{DType, Nullability, PType};
+use vortex::dtype::{DType, Nullability};
 use vortex::error::{VortexResult, vortex_ensure};
 use vortex::expr::{BoundExpression, Expression};
+use vortex::extension::datetime::Date;
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 
 use super::dtype::FromLogicalType;
 use crate::cpp;
-use crate::duckdb::{ExpressionClass, ExpressionRef};
+use crate::duckdb::{ExpressionClass, ExpressionRef, LogicalType, Vector};
+use crate::exporter::{ConversionCache, canonical};
 
 #[derive(Debug, Clone)]
 struct JoinFilter;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Options {
     id: u64,
-    key: PType,
+    key: DType,
     drop_nulls: bool,
     supports_range: bool,
 }
@@ -42,17 +44,18 @@ impl fmt::Display for Options {
 }
 
 pub(super) fn bind(expr: &ExpressionRef, column: &Expression) -> Option<Expression> {
-    if !column.is::<GetItem>() || !column.child(0).is_root() {
+    if !column.is_root() && (!column.is::<GetItem>() || !column.child(0).is_root()) {
         return None;
     }
     let ExpressionClass::BoundFunction(function) = expr.as_class()? else {
         return None;
     };
     let ty = function.children().next()?.return_type();
-    let DType::Primitive(key, _) = DType::from_logical_type(ty, Nullability::Nullable).ok()? else {
-        return None;
-    };
-    if !key.is_int() {
+    let key = DType::from_logical_type(ty, Nullability::Nullable).ok()?;
+    if !(key.is_int()
+        || matches!(&key, DType::Utf8(_) | DType::Decimal(..))
+        || key.as_extension_opt().is_some_and(|e| e.is::<Date>()))
+    {
         return None;
     }
     let mut drop_nulls = false;
@@ -79,10 +82,13 @@ pub(super) fn bind(expr: &ExpressionRef, column: &Expression) -> Option<Expressi
 pub(crate) fn bitmap(expr: &BoundExpression, _: &VortexSession) -> Option<MayContain> {
     let &Options {
         id,
-        key,
+        key: DType::Primitive(key, _),
         drop_nulls,
         supports_range,
-    } = expr.as_opt::<JoinFilter>()?;
+    } = expr.as_opt::<JoinFilter>()?
+    else {
+        return None;
+    };
     if !supports_range || (!drop_nulls && expr.child(0).dtype().is_nullable()) {
         return None;
     }
@@ -128,8 +134,7 @@ impl ScalarFnVTable for JoinFilter {
 
     fn return_dtype(&self, options: &Options, args: &[DType]) -> VortexResult<DType> {
         vortex_ensure!(
-            args.iter()
-                .all(|arg| matches!(arg, DType::Primitive(p, _) if *p == options.key)),
+            matches!(args, [arg] if arg.eq_ignore_nullability(&options.key)),
             "Unexpected DuckDB join key type"
         );
         Ok(DType::Bool(Nullability::NonNullable))
@@ -139,7 +144,7 @@ impl ScalarFnVTable for JoinFilter {
         self.return_dtype(options, args).is_ok()
     }
 
-    // Every integer key is legal. An unavailable DuckDB lookup discards
+    // Every matching key is legal. An unavailable DuckDB lookup discards
     // partial writes and keeps all candidates, including nulls.
     fn is_infallible(&self, _: &Options) -> bool {
         true
@@ -152,28 +157,53 @@ impl ScalarFnVTable for JoinFilter {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let len = args.row_count();
-        let keys = args.get(0)?.execute::<PrimitiveArray>(ctx)?;
+        let keys = args.get(0)?;
         vortex_ensure!(
-            keys.len() == len && keys.ptype() == options.key,
+            keys.len() == len && keys.dtype().eq_ignore_nullability(&options.key),
             "Invalid DuckDB join key buffer"
         );
         let valid = keys.validity()?.execute_mask(len, ctx)?;
+        if matches!(valid, Mask::AllFalse(_)) {
+            return Ok(BoolArray::from(if options.drop_nulls {
+                BitBuffer::new_unset(len)
+            } else {
+                BitBuffer::new_set(len)
+            })
+            .into_array());
+        }
         let mut out = BitBufferMut::new_unset(len);
-        let available = match_each_integer_ptype!(options.key, |T| {
-            let data = |a: &PrimitiveArray| a.as_slice::<T>().as_ptr().cast::<u8>();
-            // SAFETY: inputs have len entries and out has len zeroed bits
-            // and remain live throughout this synchronous lookup.
+        let mut lookup = |data, width| {
+            // SAFETY: the canonical buffer has len values of the bound DuckDB
+            // type and remains live through this synchronous call.
             unsafe {
                 cpp::duckdb_vx_join_lookup(
                     options.id,
-                    data(&keys),
+                    data,
                     ptr::null(),
                     len,
-                    size_of::<T>(),
+                    width,
                     out.as_mut_slice().as_mut_ptr(),
                 )
             }
-        });
+        };
+        let available = if let DType::Primitive(key, _) = options.key {
+            let keys = keys.execute::<PrimitiveArray>(ctx)?;
+            match_each_integer_ptype!(key, |T| {
+                lookup(keys.as_slice::<T>().as_ptr().cast(), size_of::<T>())
+            })
+        } else {
+            // Use the output conversion for DuckDB's date, decimal width and
+            // string layout. Hashing Vortex views would hash buffer offsets.
+            let ty = LogicalType::try_from(&options.key)?;
+            let mut vector = Vector::with_capacity(&ty, len);
+            canonical::new_exporter(keys, &ConversionCache::default(), ctx)?.export(
+                0,
+                len,
+                &mut vector,
+                ctx,
+            )?;
+            lookup(vector.as_ptr().cast(), 0)
+        };
         let keep_nulls = !options.drop_nulls;
         let bits = if !available {
             BitBuffer::new_set(len)
