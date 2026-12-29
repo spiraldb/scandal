@@ -36,7 +36,7 @@ impl Bound {
         filter: Option<&BoundExpression>,
     ) -> VortexResult<(Arc<Input>, Arc<Plan>)> {
         match self {
-            Self::Files(input, plan) => Ok((input.clone(), plan.clone())),
+            Self::Files(input, plan) => Ok((Arc::clone(input), Arc::clone(plan))),
             Self::Table(table, alignment) => {
                 let plan = host.lookup(table.plan(filter)?)?;
                 let mut paths = Vec::new();
@@ -161,7 +161,7 @@ impl Host {
         };
         let schema: Schema = self.session.arrow().to_arrow_schema(bound.dtype())?;
         Ok(Table {
-            host: self.clone(),
+            host: Arc::clone(self),
             bound,
             schema,
         })

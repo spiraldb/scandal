@@ -25,7 +25,7 @@ use files::Input;
 
 fn now() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_nanos() as u64
+    START.elapsed().as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
 pub struct Host {
@@ -38,6 +38,10 @@ pub struct Host {
 
 impl Host {
     pub fn new(session: VortexSession, threads: usize) -> VortexResult<Arc<Self>> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The host caps its pool at the process CPU allocation"
+        )]
         let workers = threads
             .max(1)
             .min(std::thread::available_parallelism()?.get());
@@ -102,27 +106,27 @@ impl Table {
         };
         let host = &self.host;
         let wake = Arc::new(Notify::new());
-        let signal = wake.clone();
+        let signal = Arc::clone(&wake);
         let mut config = Config::new(host.session.clone());
         config.clock = now;
-        config.bank = Some(host.bank.clone());
-        config.store = Some(host.store.clone());
+        config.bank = Some(Arc::clone(&host.bank));
+        config.store = Some(Arc::clone(&host.store));
         config.workers = host.workers;
         config.reads = host.workers;
-        config.objects = Sources::Pinned(input.pins().clone());
+        config.objects = Sources::Pinned(Arc::clone(input.pins()));
         if let Some(rows) = batch_rows {
             config.batch_rows = rows;
         }
         config.notify = Arc::new(move || signal.notify_waiters());
-        config.reader = config.notify.clone();
+        config.reader = Arc::clone(&config.notify);
         let scan = Arc::new(Scan::open(plan, query, config)?);
         let export = Field::new_struct("", schema.fields, false);
         let (send, receive) = mpsc::channel(host.workers);
         let mut tasks = JoinSet::new();
         for _ in 0..host.workers {
-            let scan = scan.clone();
-            let wake = wake.clone();
-            let input = input.clone();
+            let scan = Arc::clone(&scan);
+            let wake = Arc::clone(&wake);
+            let input = Arc::clone(&input);
             let send = send.clone();
             let export = export.clone();
             let mut ctx = ExecutionCtx::new(host.session.clone());
@@ -176,7 +180,7 @@ impl Table {
             );
         }
         Ok(Batches {
-            host: host.clone(),
+            host: Arc::clone(host),
             scan,
             receive,
             tasks,
@@ -206,7 +210,7 @@ impl Batches {
     }
 
     pub fn take_next(&mut self) -> VortexResult<Option<ArrayRef>> {
-        let host = self.host.clone();
+        let host = Arc::clone(&self.host);
         host.pool.block_on(async {
             loop {
                 if let Some((frame, consumed)) = self.pending.remove(&self.sequence) {

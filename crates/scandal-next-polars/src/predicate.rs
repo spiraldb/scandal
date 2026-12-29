@@ -2,6 +2,8 @@
 mod decimal;
 mod pattern;
 
+use std::sync::Arc;
+
 use arrow_ipc::reader::StreamReader;
 use serde_json::Value;
 use vortex_array::ExecutionCtx;
@@ -92,7 +94,7 @@ fn scalar(value: &Value) -> Option<Scalar> {
         "UInt16" => Scalar::from(u16::try_from(v.as_u64()?).ok()?),
         "UInt32" => Scalar::from(u32::try_from(v.as_u64()?).ok()?),
         "UInt64" => Scalar::from(v.as_u64()?),
-        "Float32" => Scalar::from(v.as_f64()? as f32),
+        "Float32" => Scalar::from(serde_json::from_value::<f32>(v.clone()).ok()?),
         "Float64" => Scalar::from(v.as_f64()?),
         "Date" => Scalar::extension::<Date>(
             TimeUnit::Days,
@@ -235,7 +237,7 @@ impl Binder<'_> {
             let array = self
                 .session
                 .arrow()
-                .from_arrow_array(array.clone(), true)
+                .from_arrow_array(Arc::clone(array), true)
                 .ok()?;
             for i in 0..array.len() {
                 let value = array.execute_scalar(i, &mut ctx).ok()?;

@@ -107,10 +107,10 @@ impl Input {
         let mut reader = Reader::default();
         Load::new(&root, &host.session, &[])
             .with_store(
-                Some(host.store.clone()),
+                Some(Arc::clone(&host.store)),
                 LinkEstimate::LOCAL_DISK,
                 now,
-                self.pins().clone(),
+                Arc::clone(self.pins()),
             )
             .run(
                 |s| self.read(&mut reader, s),
@@ -127,9 +127,9 @@ impl Input {
         let len = self.files.locations.len();
         let tasks: Vec<_> = Directory::sample(len)
             .map(|i| {
-                let input = self.clone();
-                let open = open.clone();
-                let h = host.clone();
+                let input = Arc::clone(self);
+                let open = Arc::clone(&open);
+                let h = Arc::clone(host);
                 host.pool.spawn(async move {
                     input.read(
                         &mut Reader::default(),
@@ -148,7 +148,7 @@ impl Input {
         for task in tasks {
             sample.push(host.pool.block_on(task).map_err(|e| vortex_err!("{e}"))??);
         }
-        let input = self.clone();
+        let input = Arc::clone(self);
         Directory::with_columns(
             sample,
             len,
