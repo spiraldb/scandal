@@ -30,7 +30,6 @@ mod tests;
 
 pub mod compile;
 pub mod expr;
-pub mod io;
 pub mod kernel;
 pub mod session;
 pub use plan::{ArrayExprExt, DynamicExprUpdates, FieldOrdinal};

@@ -44,6 +44,7 @@ use expr::{
 pub use join_counts::PreaggregateJoinCounts;
 
 use vortex::VortexSessionDefault;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_session::VortexSession;
 
 use crate::rules::fetch::RestoreFetch;
@@ -165,6 +166,7 @@ pub fn new_scandal_session() -> VortexSession {
     scandal_next::session::register_scan_plugins(&session);
     vortex_parquet_variant::initialize(&session);
     vortex_uuid::initialize(&session);
+    session.kernels().register_scalar_fn(expr::WrappingIntMath);
     crate::expr::register_hash_lookup(&session);
 
     session

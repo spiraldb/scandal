@@ -60,11 +60,11 @@ impl Version {
                 *id,
                 std::time::SystemTime::now(),
             ),
-            Version::Store(m) => scandal_next::io::ObjectRevision::validated(
+            Version::Store(m) => scandal_next::files::object_revision(
+                m.size,
                 m.e_tag.as_deref(),
                 m.version.as_deref(),
             )
-            .map(|revision| scandal_next::files::object_revision(m.size, &revision))
             .unwrap_or_default(),
         }
     }

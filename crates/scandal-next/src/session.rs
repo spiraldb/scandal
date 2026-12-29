@@ -3,7 +3,7 @@ use std::any::Any;
 use std::sync::Once;
 
 use crate::compile::EvidenceEvaluator;
-use crate::expr::{Utf8PrefixIn, WrappingIntMath};
+use crate::expr::Utf8PrefixIn;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::MemorySession;
@@ -13,8 +13,7 @@ use vortex_array::session::{ArraySession, SessionRegisterExt};
 use vortex_expr::stats::StatsSession;
 use vortex_session::{SessionExt, SessionVar, VortexSession};
 
-/// Registers ScanDAL's standard extensions, core scalar kernels (`WrappingIntMath`,
-/// `Utf8PrefixIn`), and `EvidenceEvaluator` pruning rules on an existing [`VortexSession`].
+/// Register ScanDAL scalar functions and pruning rules on an existing session.
 ///
 /// Hosts that start from `vortex::VortexSessionDefault::default()` (for full Vortex array
 /// encodings and Arrow/File plugins) can call this or [`ScanSessionExt::with_scan_plugins`]
@@ -27,14 +26,13 @@ pub fn register_scan_plugins(session: &VortexSession) {
     session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
     session.register_scalar_fn(crate::kernel::minute::Minute);
     let kernels = session.kernels();
-    kernels.register_scalar_fn(WrappingIntMath);
     kernels.register_scalar_fn(Utf8PrefixIn);
     EvidenceEvaluator::register_rules(session);
 }
 
 /// Builds a fresh sans-IO core [`VortexSession`] with all standard ScanDAL registries
 /// (`ArraySession`, `KernelSession`, `ScalarFnSession`, `AggregateFnSession`, `StatsSession`,
-/// `temporal`, `WrappingIntMath`, `Utf8PrefixIn`, and `EvidenceEvaluator` pruning rules).
+/// `temporal`, `Utf8PrefixIn`, and `EvidenceEvaluator` pruning rules).
 #[must_use]
 pub fn new_scan_session() -> VortexSession {
     let session = VortexSession::empty()
@@ -72,8 +70,7 @@ impl SessionVar for ScanSession {
 
 /// Install the scan functions on a host session.
 pub trait ScanSessionExt: SessionExt {
-    /// Registers ScanDAL's standard plugins (`temporal`, `uuid`, `WrappingIntMath`,
-    /// `Utf8PrefixIn`, and `EvidenceEvaluator` rules) on this session and returns it.
+    /// Install ScanDAL scalar functions and pruning rules.
     fn with_scan_plugins(self) -> VortexSession {
         let session = self.session();
         register_scan_plugins(&session);
