@@ -5284,6 +5284,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-temporal",
+ "vortex-uuid",
 ]
 
 [[package]]
@@ -5445,6 +5446,7 @@ dependencies = [
  "vortex-parquet-variant",
  "vortex-session",
  "vortex-temporal",
+ "vortex-uuid",
 ]
 
 [[package]]

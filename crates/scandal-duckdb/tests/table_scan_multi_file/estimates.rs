@@ -275,7 +275,8 @@ fn iceberg_summary_without_opening_the_manifest_list() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn absorbed_filter_keeps_the_join_key_domain() -> Result<(), Box<dyn std::error::Error>> {
+fn absorbed_filter_reports_the_surviving_join_key_domain() -> Result<(), Box<dyn std::error::Error>>
+{
     let dir = tempdir()?;
     let path = dir.path().display();
     let db = Database::open_in_memory()?;
@@ -299,6 +300,18 @@ fn absorbed_filter_keeps_the_join_key_domain() -> Result<(), Box<dyn std::error:
         "{plan}"
     );
     assert_eq!(rows(&conn, &sql)?.len(), 200);
+
+    // The selected keys are contained in the two fact files, although
+    // the unfiltered lookup table covers a much larger domain.
+    conn.query(&format!(
+        "COPY (SELECT i k, i // 10 bucket FROM range(1000) t(i)) TO '{path}/wide.parquet'"
+    ))?;
+    let wide = sql
+        .replace("dim.parquet", "wide.parquet")
+        .replace("flag", "bucket");
+    let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {wide}"))?);
+    assert!(plan.contains("~200 rows"), "{plan}");
+    assert_eq!(rows(&conn, &wide)?.len(), 200);
     Ok(())
 }
 

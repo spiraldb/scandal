@@ -51,7 +51,13 @@ impl ColumnFacts {
             .map(|(count, hint, pair)| {
                 let mut zone = Self::from_zones(dtype, None, [pair]).with_distinct(count);
                 if count.is_none() {
-                    zone.distinct = hint.filter(|&n| n > 0).map(Cardinality::Estimate);
+                    // Dictionaries can repeat entries across chunks. Even a
+                    // hinted population must fit in its own interval before
+                    // the overlap with another zone can be estimated.
+                    zone.distinct = hint.filter(|&n| n > 0).map(|n| {
+                        let capacity = zone.bounds.and_then(Self::span).unwrap_or(u64::MAX);
+                        Cardinality::Estimate(n.min(capacity))
+                    });
                 }
                 zone
             })
@@ -80,7 +86,7 @@ impl ColumnFacts {
         }
     }
 
-    fn span((lo, hi): (i128, i128)) -> Option<u64> {
+    pub(super) fn span((lo, hi): (i128, i128)) -> Option<u64> {
         u64::try_from(hi.checked_sub(lo)?).ok()?.checked_add(1)
     }
 
@@ -245,6 +251,42 @@ mod tests {
             scan.distinct(FieldOrdinal(0), &sparse, None),
             Some(Estimate(1))
         );
+    }
+
+    #[test]
+    fn shared_keys_cannot_outnumber_the_intersection() {
+        // Enumerate actual sets, including holes. The estimated union is
+        // the smallest compatible with both counts and both intervals.
+        let facts = |mask: u8| {
+            let lo = i128::from(mask.trailing_zeros());
+            let hi = i128::from(u8::BITS - 1 - mask.leading_zeros());
+            bounds(lo, hi).with_distinct(Some(u64::from(mask.count_ones())))
+        };
+        for a in 1_u8..64 {
+            for b in 1_u8..64 {
+                let union = facts(a).concat(facts(b)).distinct(Exact(12)).unwrap();
+                let actual = u64::from((a | b).count_ones());
+                assert!(union.rows() <= actual);
+                let dense = |x: u8| (x >> x.trailing_zeros()).wrapping_add(1).is_power_of_two();
+                if dense(a) && dense(b) || union.exact_rows().is_some() {
+                    assert_eq!(union.rows(), actual);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_dictionary_entries_cannot_expand_the_key_interval() {
+        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let zone = |lo: i64| (None, Some(20), Some((lo.into(), (lo + 9).into())));
+        for start in 0_u32..=10 {
+            let facts =
+                ColumnFacts::from_counted_zones(&dtype, None, [zone(0), zone(i64::from(start))]);
+            assert_eq!(
+                facts.distinct(Exact(100)),
+                Some(Estimate(10 + u64::from(start)))
+            );
+        }
     }
 
     #[test]

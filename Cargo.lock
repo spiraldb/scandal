@@ -6110,6 +6110,7 @@ dependencies = [
  "vortex-sequence",
  "vortex-session",
  "vortex-temporal",
+ "vortex-uuid",
 ]
 
 [[package]]

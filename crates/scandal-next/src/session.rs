@@ -23,6 +23,7 @@ pub fn register_scan_plugins(session: &VortexSession) {
     vortex_expr::initialize(session);
     vortex_functions::initialize(session);
     vortex_temporal::initialize(session);
+    vortex_uuid::initialize(session);
     session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
     session.register_scalar_fn(crate::kernel::minute::Minute);
     let kernels = session.kernels();

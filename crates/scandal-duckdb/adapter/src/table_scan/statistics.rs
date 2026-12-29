@@ -45,9 +45,12 @@ impl TableBindState {
         let numeric = matches!(dtype, DType::Primitive(p, _) if p.is_int())
             || matches!(dtype, DType::Decimal(..))
             || dtype.as_extension_opt().is_some_and(|e| e.is::<Date>());
+        let scan = self
+            .bind
+            .estimate(self.bind.first_cardinality, |key| self.column_facts(key));
         let mut stats = DuckDbScanStats {
-            distinct: facts
-                .distinct(self.bind.first_cardinality)
+            distinct: scan
+                .distinct(field, &facts, None)
                 .map_or(0, |count| count.rows()),
             no_nulls: !dtype.is_nullable() || facts.null_count() == Some(0),
             ..Default::default()

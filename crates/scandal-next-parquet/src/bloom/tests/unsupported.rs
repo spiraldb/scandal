@@ -10,6 +10,7 @@ use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal_next::plan::FieldOrdinal;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::ParquetBloom;
@@ -80,9 +81,8 @@ fn malformed_filter_is_unknown_and_not_fetched_again() -> VortexResult<()> {
     let chunk = metadata.row_group(0).column(1);
     let offset = chunk.bloom_filter_offset().unwrap() as usize;
     let length = chunk.bloom_filter_length().unwrap() as usize;
-    let descriptor = metadata.file_metadata().schema_descr().column(1);
-    let payload = &bytes[offset..offset + length];
-    ParquetBloom::decode(payload, Arc::clone(&descriptor))?;
-    assert!(ParquetBloom::decode(&payload[..2], descriptor).is_err());
+    let payload = ByteBuffer::copy_from(&bytes[offset..offset + length]);
+    assert!(ParquetBloom::decode(&payload, chunk)?.is_some());
+    assert!(ParquetBloom::decode(&payload.slice(0..2), chunk).is_err());
     Ok(())
 }

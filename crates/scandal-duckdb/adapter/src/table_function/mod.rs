@@ -32,16 +32,15 @@ pub use self::unnest::set_unnest_projected_subfields;
 
 use std::fmt;
 use std::fmt::Formatter;
-use std::sync::OnceLock;
-#[cfg(feature = "_extension")]
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 
 use itertools::Itertools;
 use num_traits::AsPrimitive;
 #[cfg(feature = "_extension")]
 use parking_lot::Mutex;
 pub use scandal_next::operator::scan::Cardinality;
-use scandal_next::operator::scan::ColumnFacts;
+use scandal_next::operator::scan::{ColumnFacts, ScanEstimate};
 use static_assertions::assert_impl_all;
 #[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;
@@ -97,7 +96,7 @@ pub struct BindState {
     pub session: VortexSession,
     pub(crate) revision: Vec<u8>,
     pub filters: FilterConjuncts,
-    filtered_rows: OnceLock<(Cardinality, Cardinality)>,
+    scan_estimate: OnceLock<(Cardinality, Arc<ScanEstimate>)>,
     pub columns: Vec<DuckdbField>,
     reduction: Option<reduction::BoundReduction>,
     // Whether the bound scan targets remote object storage / HTTP URLs.
@@ -118,8 +117,25 @@ impl BindState {
     // The join search revisits a binding. Compute selectivity (including
     // normalization of literal sets) only once per set of owned filters.
     fn required_mut(&mut self) -> &mut Vec<Expression> {
-        self.filtered_rows.take();
+        self.scan_estimate.take();
         &mut self.filters.required
+    }
+
+    // Both callbacks describe the same relation, after the filters removed
+    // from DuckDB's tree. MultiFileReader can ask about another population.
+    pub(crate) fn estimate(
+        &self,
+        input: Cardinality,
+        mut facts: impl FnMut(scandal_next::plan::FieldOrdinal) -> ColumnFacts,
+    ) -> Arc<ScanEstimate> {
+        let mut estimate =
+            || Arc::new(input.estimate(&self.dtype, &self.filters.required, &mut facts));
+        let (population, cached) = self.scan_estimate.get_or_init(|| (input, estimate()));
+        if *population == input {
+            Arc::clone(cached)
+        } else {
+            estimate()
+        }
     }
 
     pub(crate) fn needs_survivor_limit(&self) -> bool {
@@ -135,7 +151,7 @@ impl BindState {
             first_cardinality: Cardinality::Estimate(1),
             session: crate::SESSION.clone(),
             filters: FilterConjuncts::default(),
-            filtered_rows: OnceLock::new(),
+            scan_estimate: OnceLock::new(),
             columns: vec![],
             reduction: None,
             is_remote: false,
@@ -166,7 +182,7 @@ impl BindState {
             first_cardinality,
             session,
             filters: FilterConjuncts::default(),
-            filtered_rows: OnceLock::new(),
+            scan_estimate: OnceLock::new(),
             columns,
             reduction: None,
             is_remote,
@@ -246,21 +262,14 @@ pub fn optimize_and_bind(expr: Expression, dtype: &DType) -> VortexResult<BoundE
 pub(crate) fn cardinality(
     bind: &BindState,
     files: u64,
-    mut facts: impl FnMut(scandal_next::plan::FieldOrdinal) -> ColumnFacts,
+    facts: impl FnMut(scandal_next::plan::FieldOrdinal) -> ColumnFacts,
 ) -> Cardinality {
     let input = bind.first_cardinality.extrapolate(files);
     if bind.has_reduction() {
         // DuckDB sizes parallel partial aggregation from the input weight.
         return Cardinality::Estimate(input.rows().max(1));
     }
-    // MultiFileReader can ask about a different number of files.
-    let mut estimate = || input.filtered(&bind.dtype, &bind.filters.required, &mut facts);
-    let &(population, cached) = bind.filtered_rows.get_or_init(|| (input, estimate()));
-    let rows = if population == input {
-        cached
-    } else {
-        estimate()
-    };
+    let rows = bind.estimate(input, facts).cardinality();
     if bind.unnest.is_some() {
         // Parent selectivity is useful for planning but never bounds the
         // number of emitted elements. Element filters have a different domain.

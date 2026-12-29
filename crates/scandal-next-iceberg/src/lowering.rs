@@ -27,7 +27,6 @@ use crate::metadata::{DataFile, Field, Schema};
 impl Schema {
     /// Resolve table IDs against physical file IDs only when a footer is opened.
     pub fn evolution(&self, session: &VortexSession) -> VortexResult<SchemaEvolution> {
-        scandal_next_parquet::initialize_session(session);
         let mut targets = Vec::with_capacity(self.fields.len());
         for field in &self.fields {
             let arrow = field.arrow_field()?;

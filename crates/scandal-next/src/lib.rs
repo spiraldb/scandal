@@ -36,6 +36,6 @@ pub use plan::{ArrayExprExt, DynamicExprUpdates, FieldOrdinal};
 
 pub mod operator {
     pub mod scan {
-        pub use crate::kernel::cardinality::{Cardinality, ColumnFacts};
+        pub use crate::kernel::cardinality::{Cardinality, ColumnFacts, ScanEstimate};
     }
 }

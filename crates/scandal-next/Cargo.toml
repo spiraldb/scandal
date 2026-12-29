@@ -14,6 +14,7 @@ loom = ["dep:loom"]
 
 [dependencies]
 vortex-temporal.workspace = true
+vortex-uuid.workspace = true
 hashbrown.workspace = true
 futures.workspace = true
 once_cell = "1"
