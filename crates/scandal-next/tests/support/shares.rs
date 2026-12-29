@@ -3,8 +3,9 @@
 //! rows that the host selects.
 use std::sync::Arc;
 
-use scandal::kernel::RowSet;
-use scandal::plan::{Emit, FieldOrdinal, FieldPath, UnnestNullHandling, UnnestSpec};
+use scandal_next::kernel::RowSet;
+use vortex_array::dtype::FieldPath;
+use scandal_next::plan::{Emit, FieldOrdinal, UnnestNullHandling, UnnestSpec};
 use scandal_next::fields::Path;
 use scandal_next::plan::{Object, Plan};
 use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};

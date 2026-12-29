@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int32Array, ListArray, RecordBatch, StructArray, types::Int32Type};
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
-use scandal::FieldOrdinal;
+use scandal_next::FieldOrdinal;
 use scandal_next::counters;
 use scandal_next::fields::Path;
 use scandal_next::scan::{Query, Wanted};

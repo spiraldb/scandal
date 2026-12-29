@@ -1,4 +1,4 @@
-use scandal::FieldOrdinal;
+use crate::FieldOrdinal;
 use vortex_array::ArrayRef;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;

@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use scandal::plan::{AggRequest, Emit};
+use scandal_next::plan::{AggRequest, Emit};
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Batch, Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next::seam::Object;

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use bytes::Bytes;
-use scandal::plan::FieldOrdinal;
 use scandal_next::plan::Directory;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::scan::Wanted;
 use vortex_expr::Expression;
 use vortex_session::VortexSession;

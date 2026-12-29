@@ -9,8 +9,12 @@ use std::sync::{Arc, OnceLock};
 
 pub use scandal::kernel::{NullsOrder, SortDirection};
 use scandal::operator::scan::ColumnFacts;
-use scandal::plan::FieldOrdinal;
 pub use scandal::plan::FloatOrder;
+pub use scandal::plan::{
+    AggRequest, BoundFieldExt, Emit, FieldMapping, FieldOrdinal, IntegerSum,
+    NullableSum, RowSet, SchemaEvolution, SumWidth, TargetField, TotalOrderFloatExtremum,
+    TotalOrderFloatOpts, UnnestNullHandling, UnnestSpec,
+};
 use smallvec::SmallVec;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::{DType, Nullability};

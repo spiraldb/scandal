@@ -6,7 +6,7 @@ use arrow_array::types::{Int64Type, UInt64Type};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
-use scandal::plan::AggRequest;
+use scandal_next::plan::AggRequest;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::{
     AggregateFnVTableExt,

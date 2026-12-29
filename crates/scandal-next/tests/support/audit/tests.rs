@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use scandal::kernel::RowSet;
+use crate::kernel::RowSet;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::{IntoArray, VortexSessionExecute};

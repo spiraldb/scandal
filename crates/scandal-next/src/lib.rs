@@ -25,3 +25,7 @@ pub mod scan;
 pub mod seam;
 #[cfg(test)]
 mod tests;
+
+pub use scandal::{
+    ArrayExprExt, DynamicExprUpdates, FieldOrdinal, compile, expr, io, kernel, operator, session,
+};

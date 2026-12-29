@@ -10,9 +10,9 @@ pub(super) mod image;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use scandal::plan::FieldOrdinal;
 use scandal_next::counters;
 use scandal_next::fields::Path;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::{Query, Wanted};
 use vortex_array::ArrayRef;

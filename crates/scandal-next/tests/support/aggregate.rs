@@ -1,8 +1,8 @@
 //! Merge each emitted state as a host would, including across file boundaries.
 use std::sync::Arc;
 
-use scandal::kernel::RowSet;
-use scandal::plan::{AggRequest, Emit};
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::{AggRequest, Emit};
 use scandal_next::plan::{Object, Plan};
 use scandal_next::scan::{Config, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::VortexSessionExecute;

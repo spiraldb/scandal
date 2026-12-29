@@ -5,8 +5,8 @@ use arrow_array::{
     ArrayRef, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
     UInt64Array,
 };
-use scandal::kernel::RowSet;
-use scandal::plan::{AggRequest, FieldOrdinal, IntegerSum, SumWidth};
+use scandal_next::kernel::RowSet;
+use scandal_next::plan::{AggRequest, FieldOrdinal, IntegerSum, SumWidth};
 use scandal_next::plan::Plan;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum_v2::SumV2};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
