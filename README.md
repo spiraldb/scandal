@@ -103,7 +103,7 @@ ScanDAL only reads. The table below summarizes how to start with each host; see 
 | --- | --- | --- | --- |
 | **Apache DataFusion** (56) ([`scandal-datafusion`](crates/scandal-datafusion)) | `register_rules` and `register_table_functions` (`scandal_*` functions and `CREATE EXTERNAL TABLE ... STORED AS SCANDAL_*` registering existing files under a name), or `ScandalTable`. | Filters, join filters, projections, aggregates, Top-N, `LIMIT`/`OFFSET`, `UNNEST`, position joins, stats and order. | Soft `MemoryReservation` can overdraw; SQL functions require multi-thread Tokio and omit Hive/`filename` (use `CREATE EXTERNAL TABLE` or `open_partitioned`); no empty listings. |
 | **DuckDB** (v2.0) ([`scandal-duckdb`](crates/scandal-duckdb)) | `scandal_duckdb::initialize(&db)` (`scandal_*`, `scandal_take_*`, `scandal_revision_*`) or `register_formats`. | Filters, join range/Bloom filters, projections, aggregates, Top-N, `LIMIT`, `UNNEST`, position joins, stats and insertion order. | Table formats take one location; `scandal_take_*` blocks its worker while waiting for a batch; no general sorted-output callback (TPC-DS Q17, Q25, Q29, Q72 Parquet join order). |
-| **Python Polars** (2.2) ([`scandal-polars`](crates/scandal-polars), [package](python/scandal)) | `scandal.scan_*` (`LazyFrame`), plus `scandal.collect`, `StreamingEngine`, or `InMemoryEngine`. | Projections, typed filters, prefix limits, automatic Top-N; opt-in aggregates, `explode`, slices, semi-join bounds and literal `gather`. | Local files only; float/decimal sums, ordered grouping and general joins stay in Polars; no planner statistics callback. |
+| **Python Polars** (2.2) ([`scandal-polars`](crates/scandal-polars), [package](python/scandal)) | `scandal.scan_*` (`LazyFrame`), plus `scandal.collect`, `StreamingEngine`, or `InMemoryEngine`. | Projections, typed filters, prefix limits, automatic Top-N; opt-in aggregates, `explode`, slices, semi-join bounds and literal `gather`. | Polars passes no runtime join filters to scans; float/decimal sums, ordered grouping and general joins stay in Polars; no planner statistics callback. |
 
 ### What is missing or out of scope
 
@@ -153,7 +153,7 @@ Slow cases include TPC-DS Q72, Q17, Q25 and Q29 on DuckDB Parquet, from join ord
 
 ### Code size
 
-The engine contains **39,638** production Rust lines (**36,427** in `scandal` and **3,211** in `scandal-core`). The host adapters contain **10,151** lines for DataFusion, **19,564** for DuckDB, and **1,973** for Polars plus **278** for the Python package. Shared object storage and file code in `scandal-store` adds **1,011** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
+The engine contains **39,639** production Rust lines (**36,428** in `scandal` and **3,211** in `scandal-core`). The host adapters contain **10,151** lines for DataFusion, **19,587** for DuckDB, and **1,973** for Polars plus **278** for the Python package. Shared object storage and file code in `scandal-store` adds **1,011** lines. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
 
 ## How to try it
 
@@ -275,7 +275,7 @@ python3 benchmarks/run.py --suite tpch --host duckdb --format parquet \
 
 ### Query files in Python Polars
 
-Build [`python/scandal`](python/scandal) with `maturin develop --release` in a virtual environment with Polars 2.2 installed. Ordinary `collect()` pushes column projection, typed filters, prefix limits, and sliced sorts (Top-N); `scandal.collect`, `scandal.StreamingEngine`, and `scandal.InMemoryEngine` enable the rest of the local pushdowns:
+Build [`python/scandal`](python/scandal) with `maturin develop --release` in a virtual environment with Polars 2.2 installed. Ordinary `collect()` pushes column projection, typed filters, prefix limits, and sliced sorts (Top-N); `scandal.collect`, `scandal.StreamingEngine`, and `scandal.InMemoryEngine` enable the rest of the pushdowns:
 
 ```python
 import polars as pl
@@ -353,7 +353,7 @@ So yes, the repo is AI authored. But without AI I don’t think it would be able
 | **Reference** | [`scandal-tablet`](crates/scandal-tablet), [`scandal-toy`](crates/scandal-toy) | Small reference formats for testing and format authoring |
 | **Hosts** | [`scandal-datafusion`](crates/scandal-datafusion) | DataFusion 56 `TableProvider`, SQL functions, external table factories, optimizer rules, and `Take` |
 | **Hosts** | [`scandal-duckdb`](crates/scandal-duckdb) | Standalone DuckDB v2.0 extension and C++/Rust adapter (`scandal_*` table, revision, and take functions) |
-| **Hosts** | [`scandal-polars`](crates/scandal-polars), [`python/scandal`](python/scandal) | Polars 2.2 IO source, Python package (`scan_*`), and local pushdown engines (`scandal.collect`, `StreamingEngine`, `InMemoryEngine`) |
+| **Hosts** | [`scandal-polars`](crates/scandal-polars), [`python/scandal`](python/scandal) | Polars 2.2 IO source, Python package (`scan_*`), and pushdown engines (`scandal.collect`, `StreamingEngine`, `InMemoryEngine`) |
 
 ## Documentation
 
