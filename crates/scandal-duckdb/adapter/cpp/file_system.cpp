@@ -16,6 +16,8 @@
 #include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/buffer/buffer_pool.hpp"
+#include "duckdb/main/capi/capi_internal.hpp"
 
 #include <exception>
 #include <utility>
@@ -140,6 +142,24 @@ extern "C" duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_cont
 
 extern "C" bool duckdb_vx_interrupted(duckdb_client_context context) {
     return reinterpret_cast<ClientContext *>(context)->IsInterrupted();
+}
+
+// Exported vectors can outlive their connection or even the database.
+using MemoryOwner = weak_ptr<DatabaseInstance>;
+
+extern "C" void *duckdb_vx_memory_owner(duckdb_database db, duckdb_client_context context) {
+    if (db) return new MemoryOwner(reinterpret_cast<DatabaseWrapper *>(db)->database->instance);
+    return new MemoryOwner(reinterpret_cast<ClientContext *>(context)->db);
+}
+
+extern "C" void duckdb_vx_memory_change(void *ptr, int64_t delta) {
+    if (auto db = static_cast<MemoryOwner *>(ptr)->lock()) {
+        db->GetBufferManager().GetBufferPool().UpdateUsedMemory(MemoryTag::EXTENSION, delta);
+    }
+}
+
+extern "C" void duckdb_vx_memory_release(void *ptr) {
+    delete static_cast<MemoryOwner *>(ptr);
 }
 
 extern "C" uint64_t duckdb_vx_memory_limit(duckdb_client_context context, uintptr_t *manager) {

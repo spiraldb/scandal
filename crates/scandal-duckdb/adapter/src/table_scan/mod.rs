@@ -202,7 +202,9 @@ pub(crate) fn table_scan_init_global(
             })
         })
         .collect::<Vec<_>>();
-    let engine = table.source.start(init_input, output, output_limit, ordered)?;
+    let engine = table
+        .source
+        .start(init_input, output, output_limit, ordered)?;
     Ok(TableGlobalState {
         max_threads: if matches!(engine, Engine::Metadata(_)) {
             1
@@ -210,7 +212,9 @@ pub(crate) fn table_scan_init_global(
             init_input.max_threads() as u64
         },
         engine,
-        cache: Arc::default(),
+        cache: Arc::new(ConversionCache::accounted(crate::allocator::Account::new(
+            init_input.client_context(),
+        ))),
         session: table.bind.session.clone(),
         sums,
     })

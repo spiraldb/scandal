@@ -24,6 +24,9 @@ use parquet::arrow::ArrowWriter;
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
 use tempfile::tempdir;
+use vortex::array::memory::MemorySessionExt;
+use vortex::buffer::BufferMut;
+use vortex::session::VortexSession;
 use vortex_error::{VortexResult, vortex_err};
 
 #[path = "table_scan_multi_file/estimates.rs"]
@@ -2002,5 +2005,27 @@ fn nul_in_bound_string() -> VortexResult<()> {
         &format!("scandal_parquet('{}')", file.display()),
         "SELECT i, s = ('a' || chr(0) || 'b') FROM {t} ORDER BY i",
     )?;
+    Ok(())
+}
+
+#[test]
+fn only_the_owning_database_counts_cached_storage() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    let other = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    let peer = other.connect()?;
+    let usage = "SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag='EXTENSION'";
+    let before = rows(&peer, usage)?;
+    let session = db.scan_allocator(VortexSession::empty());
+    let allocate = || BufferMut::<u8>::with_capacity_in(524288, session.allocator());
+    drop(allocate());
+    let after = rows(&conn, usage)?;
+    assert!(matches!(after[0][0], ExtractedValue::BigInt(n) if n>=524288));
+    assert_eq!(format!("{before:?}"), format!("{:?}", rows(&peer, usage)?));
+    let held = allocate();
+    assert_eq!(format!("{before:?}"), format!("{:?}", rows(&conn, usage)?));
+    drop(conn);
+    drop(db);
+    drop(held);
     Ok(())
 }

@@ -51,7 +51,16 @@ pub struct ConversionCache {
     values_cache: Conversions<Arc<Mutex<Vector>>>,
     canonical_cache: Conversions<Canonical>,
     total_bytes: AtomicUsize,
+    account: Option<crate::allocator::Account>,
     budget_bytes: usize,
+}
+
+impl Drop for ConversionCache {
+    fn drop(&mut self) {
+        if let Some(account) = &self.account {
+            account.update(-(*self.total_bytes.get_mut() as i64));
+        }
+    }
 }
 
 impl Default for ConversionCache {
@@ -61,12 +70,19 @@ impl Default for ConversionCache {
 }
 
 impl ConversionCache {
+    pub(crate) fn accounted(account: crate::allocator::Account) -> Self {
+        let mut cache = Self::default();
+        cache.account = Some(account);
+        cache
+    }
+
     pub(crate) fn with_budget_bytes(budget_bytes: usize) -> Self {
         Self {
             dict_cache: Mutex::default(),
             values_cache: Mutex::default(),
             canonical_cache: Mutex::default(),
             total_bytes: AtomicUsize::new(0),
+            account: None,
             budget_bytes,
         }
     }
@@ -80,6 +96,9 @@ impl ConversionCache {
             {
                 if let Some((source, value, bytes)) = guard.map.remove(&oldest) {
                     guard.bytes = guard.bytes.saturating_sub(bytes);
+                    if let Some(account) = &self.account {
+                        account.update(-(bytes as i64));
+                    }
                     self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     // Drop DuckDB vectors and Vortex arrays outside the lock.
                     evicted.push((source, value));
@@ -124,6 +143,9 @@ impl ConversionCache {
                 let inserted = entry.insert((source, value, entry_bytes)).1.clone();
                 cache.fifo.push_back(key);
                 cache.bytes = cache.bytes.saturating_add(entry_bytes);
+                if let Some(account) = &self.account {
+                    account.update(entry_bytes as i64);
+                }
                 self.total_bytes.fetch_add(entry_bytes, Ordering::Relaxed);
                 inserted
             }

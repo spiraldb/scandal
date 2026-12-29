@@ -25,7 +25,6 @@ use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::{PrimitiveArray, StructArray};
-use vortex::array::memory::MemorySessionExt;
 use vortex::array::scalar::Scalar;
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::buffer::{BufferAllocatorRef, ByteBuffer};
@@ -61,7 +60,10 @@ fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
     // SAFETY: bind and global init hold a live DuckDB context.
     let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
     let bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-    (bytes, Memory::shared(manager, bytes))
+    (
+        bytes,
+        Memory::shared_accounted(manager, bytes, crate::allocator::Account::new(context)),
+    )
 }
 
 fn connection_store(context: cpp::duckdb_client_context, limit: usize) -> VortexResult<Arc<Store>> {
@@ -508,7 +510,7 @@ impl Drop for Drain {
 impl File {
     fn new(files: Arc<Files>, context: cpp::duckdb_client_context) -> Self {
         Self {
-            allocator: DuckDbAllocator::for_read(files.session.allocator()),
+            allocator: DuckDbAllocator::session_read(&files.session),
             handles: Vec::new(),
             context: ClientContextPtr(context),
             files,
@@ -632,7 +634,16 @@ impl File {
         mut reader: Reader<FsFile>,
     ) -> VortexResult<Arc<T>> {
         let link = self.files.link();
-        let mut load = Load::new(cell, &self.files.session, &[]).with_store(
+        let latch = Arc::new(Latch::default());
+        let wake = Arc::clone(&latch);
+        let mut load = Load::with_bank(
+            cell,
+            &self.files.session,
+            &[],
+            memory(self.context.0).1,
+            move || wake.wake_by_ref(),
+        )
+        .with_store(
             Some(Arc::clone(&self.files.store)),
             link,
             now,
@@ -681,7 +692,7 @@ impl File {
                 }
                 self.fetch(span, &mut reader)
             },
-            || Ok(()),
+            || latch.wait_interruptible(|| self.interrupted()),
         )
     }
 
