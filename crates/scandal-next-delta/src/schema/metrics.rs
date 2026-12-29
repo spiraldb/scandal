@@ -17,23 +17,21 @@ use super::{Column, Schema};
 
 pub(crate) struct Metrics {
     pub rows: Option<u64>,
-    pub zones: Vec<Zone>,
+    stats: Stats,
+    deleted: u64,
     pub(super) constants: Vec<(usize, Scalar)>,
 }
 
-type Values<'a> = BTreeMap<String, &'a RawValue>;
+type Values = BTreeMap<String, Box<RawValue>>;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct Stats<'a> {
+struct Stats {
     num_records: Option<u64>,
     tight_bounds: Option<bool>,
-    #[serde(borrow)]
-    min_values: Option<Values<'a>>,
-    #[serde(borrow)]
-    max_values: Option<Values<'a>>,
-    #[serde(borrow)]
-    null_count: Option<Values<'a>>,
+    min_values: Option<Values>,
+    max_values: Option<Values>,
+    null_count: Option<Values>,
 }
 
 impl Schema {
@@ -47,10 +45,9 @@ impl Schema {
         } else {
             "{}"
         };
-        let stats: Stats<'_> = serde_json::from_str(text).unwrap_or_default();
+        let stats: Stats = serde_json::from_str(text).unwrap_or_default();
         let deleted = add["deletionVector"]["cardinality"].as_u64().unwrap_or(0);
         let mut constants = Vec::new();
-        let mut zones = Vec::with_capacity(self.columns.len());
         for (index, column) in self.columns.iter().enumerate() {
             if column.partition {
                 let value = column.partition_value(add).ok_or_else(|| {
@@ -59,21 +56,45 @@ impl Schema {
                         column.physical
                     )
                 })?;
-                zones.push(Zone::from_constant(&value, Directory::STRIDE));
                 constants.push((index, value));
-            } else {
-                zones.push(stats.zone(column, deleted));
             }
         }
         Ok(Metrics {
             rows: stats.num_records,
-            zones,
+            stats,
+            deleted,
             constants,
         })
     }
 }
 
-impl Stats<'_> {
+impl Metrics {
+    pub fn available(&self, schema: &Schema, i: usize) -> bool {
+        let column = &schema.columns[i];
+        column.partition
+            || [
+                &self.stats.min_values,
+                &self.stats.max_values,
+                &self.stats.null_count,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|values| values.contains_key(&column.physical))
+    }
+
+    // Keep the original numeric tokens until a query needs this field.
+    pub fn zone(&self, schema: &Schema, i: usize) -> Zone {
+        let column = &schema.columns[i];
+        if column.partition
+            && let Some((_, value)) = self.constants.iter().find(|(index, _)| *index == i)
+        {
+            return Zone::from_constant(value, Directory::STRIDE);
+        }
+        self.stats.zone(column, self.deleted)
+    }
+}
+
+impl Stats {
     fn zone(&self, column: &Column, deleted: u64) -> Zone {
         let tight = self.tight_bounds.unwrap_or(true);
         let null_count = self
@@ -94,7 +115,7 @@ impl Stats<'_> {
                     (tight && deleted == 0).then_some(n)
                 }
             });
-        let bound = |values: &Option<Values<'_>>, upper| {
+        let bound = |values: &Option<Values>, upper| {
             let token = values.as_ref()?.get(&column.physical)?.get();
             let text = match token {
                 "null" => return None,
@@ -231,9 +252,7 @@ mod tests {
         }"#;
         let mut add = json!({"stats":stats, "deletionVector":{"cardinality":2}});
         let wide = schema.file(&add)?;
-        let [amount, at, description] = &wide.zones[..] else {
-            return Err(vortex_err!("expected three zones"));
-        };
+        let [amount, at, description] = [0, 1, 2].map(|i| wide.zone(&schema, i));
         assert_eq!(
             amount
                 .min
@@ -256,7 +275,7 @@ mod tests {
         assert_eq!(description.null_count, Some(Directory::STRIDE));
         add["stats"] = json!(r#"{"numRecords":9,"tightBounds":true,"nullCount":{"amount":7}}"#);
         assert_eq!(
-            schema.file(&add)?.zones[0].null_count,
+            schema.file(&add)?.zone(&schema, 0).null_count,
             Some(Directory::STRIDE)
         );
         Ok(())

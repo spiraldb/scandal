@@ -120,12 +120,14 @@ impl Snapshot {
         let files = Arc::new(files);
         let data = Arc::clone(&files);
         let dtype = schema.dtype.clone();
+        let metrics = Cell::ready((Arc::clone(&schema), Arc::clone(&files)));
+        let open_schema = Arc::clone(&schema);
         let open_session = session.clone();
         let directory = Directory::lazy(dtype.clone(), n, move |i| {
             let f = Arc::clone(&data[i]);
             let rows = f.metrics.rows;
             let input = format.open(Span::first(f.object, f.size, n, link), &open_session);
-            let table = Arc::clone(&schema);
+            let table = Arc::clone(&open_schema);
             let session = open_session.clone();
             let footer = Cell::read(input, move |file| {
                 vortex_ensure!(
@@ -143,7 +145,7 @@ impl Snapshot {
             let Some(rows) = rows else { return footer };
             let file = Arc::new(Plan::file(
                 rows,
-                schema.dtype.clone(),
+                open_schema.dtype.clone(),
                 footer,
                 format.as_ref(),
             ));
@@ -156,18 +158,21 @@ impl Snapshot {
         .with_counts(counts)?
         .with_objects(objects)?;
         let ends = Directory::row_ends(n);
-        let metrics = Cell::ready(files);
+
         let zones = dtype
             .as_struct_fields()
             .fields()
             .enumerate()
             .map(|(i, ty)| {
+                if !files.iter().any(|file| file.metrics.available(&schema, i)) {
+                    return None;
+                }
                 let ends = Arc::clone(&ends);
                 let session = session.clone();
-                Cell::zones(metrics.clone(), move |files| {
+                Some(Cell::zones(metrics.clone(), move |(schema, files)| {
                     let zones = files
                         .iter()
-                        .map(|f| f.metrics.zones[i].clone())
+                        .map(|f| f.metrics.zone(schema, i))
                         .collect::<Vec<_>>();
                     ZoneTable::from_zones(
                         ty.clone(),
@@ -175,13 +180,13 @@ impl Snapshot {
                         &zones,
                         &mut ExecutionCtx::new(session.clone()),
                     )
-                })
+                }))
             })
             .collect::<Vec<_>>();
         Ok(Arc::new(directory.with_evidence(Evidence::Zones(
             Arc::new(move |path| {
                 let [field] = path else { return None };
-                zones.get(field.0).cloned()
+                zones.get(field.0)?.clone()
             }),
         ))))
     }
