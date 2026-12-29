@@ -38,14 +38,16 @@ impl Names {
                 let mut names = Vec::new();
                 let mut fields: Vec<Vec<DType>> = Vec::new();
                 let mut indices = FxHashMap::default();
-                for ty in types {
+                for (file, ty) in types.iter().enumerate() {
                     let DType::Struct(schema, _) = ty else {
                         vortex_bail!("expected struct, found {ty}")
                     };
                     for (name, ty) in schema.names().iter().zip(schema.fields()) {
-                        let i = *indices
+                        let (index, last) = indices
                             .entry(self.key(name.as_ref()))
-                            .or_insert(names.len());
+                            .or_insert((names.len(), None));
+                        vortex_ensure!(last.replace(file) != Some(file), "ambiguous field {name}");
+                        let i = *index;
                         if i == names.len() {
                             names.push(name.clone());
                             fields.push(Vec::new());

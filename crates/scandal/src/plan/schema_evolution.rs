@@ -263,6 +263,43 @@ impl SchemaEvolution {
         file.project_file(self.table_dtype(), fields)
     }
 
+    fn absent(&self, field: &TargetField, masked: bool) -> VortexResult<Scalar> {
+        let supplied = field.field_id.and_then(|id| self.missing_default(id));
+        // A non-null descendant proves the omitted struct is present.
+        if field.dtype.is_struct() && !self.file_defaults.is_empty() {
+            let present = field.children.iter().any(|child| self.has_value(child));
+            if present
+                || !field.dtype.is_nullable()
+                    && field.children.iter().any(|child| self.has_override(child))
+            {
+                let values = field
+                    .children
+                    .iter()
+                    .map(|child| self.absent(child, false))
+                    .collect::<VortexResult<Vec<_>>>()?;
+                return Ok(Scalar::struct_(field.dtype.clone(), values));
+            }
+        }
+        if masked && !field.dtype.is_nullable() && supplied.is_some_and(Scalar::is_null) {
+            return Ok(Scalar::default_value(&field.dtype));
+        }
+        field.default_value(supplied)
+    }
+
+    fn has_override(&self, field: &TargetField) -> bool {
+        field
+            .field_id
+            .is_some_and(|id| self.file_defaults.contains_key(&id))
+            || field.children.iter().any(|child| self.has_override(child))
+    }
+    fn has_value(&self, field: &TargetField) -> bool {
+        field
+            .field_id
+            .and_then(|id| self.missing_default(id))
+            .is_some_and(|v| !v.is_null())
+            || field.children.iter().any(|child| self.has_value(child))
+    }
+
     pub fn missing(dtype: &DType) -> VortexResult<Scalar> {
         vortex_ensure!(
             dtype.is_nullable(),
@@ -340,6 +377,7 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
             );
         }
         let mut target_ids = FxHashSet::default();
+        let mut target_names = FxHashSet::default();
         let mut out = Vec::with_capacity(targets.len());
         for (ordinal, target) in targets.iter().enumerate() {
             if let Ok(i) = constants.binary_search_by_key(&ordinal, |&(j, _)| j) {
@@ -351,9 +389,16 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                     vortex_ensure!(target_ids.insert(id), "duplicate table field ID {id}");
                     by_id.get(&id).copied()
                 }
-                None => by_name
-                    .get(&names.key(target.storage_name().as_ref()))
-                    .copied(),
+                None => {
+                    let key = names.key(target.storage_name().as_ref());
+                    let index = by_name.get(&key).copied();
+                    vortex_ensure!(
+                        target_names.insert(key),
+                        "duplicate storage name {}",
+                        target.storage_name()
+                    );
+                    index
+                }
             };
             if !to.is_struct() {
                 vortex_ensure!(
@@ -398,17 +443,7 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                 }
                 out.push(FieldMapping::Physical(FieldOrdinal(i)));
             } else {
-                let supplied = target
-                    .field_id
-                    .and_then(|id| self.schema.missing_default(id));
-                // A null identity partition for a required child proves that
-                // every parent is null. The child still needs a typed slot.
-                let value = if !ty.is_nullable() && supplied.is_some_and(Scalar::is_null) && masked
-                {
-                    Scalar::default_value(ty)
-                } else {
-                    target.default_value(supplied)?
-                };
+                let value = self.schema.absent(target, masked)?;
                 out.push(FieldMapping::Constant(value));
             }
         }

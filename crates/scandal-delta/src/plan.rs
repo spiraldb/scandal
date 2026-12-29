@@ -123,7 +123,7 @@ impl Snapshot {
         let metrics = Cell::ready((Arc::clone(&schema), Arc::clone(&files)));
         let open_schema = Arc::clone(&schema);
         let open_session = session.clone();
-        let directory = Directory::lazy(dtype.clone(), n, move |i| {
+        let directory = Directory::lazy(dtype, n, move |i| {
             let f = Arc::clone(&data[i]);
             let rows = f.metrics.rows;
             let input = format.open(Span::first(f.object, f.size, n, link), &open_session);

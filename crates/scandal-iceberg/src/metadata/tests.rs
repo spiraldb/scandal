@@ -344,6 +344,14 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
     assert!(
         matches!(&map[7],FieldMapping::Nested(_,children) if matches!(&children[0],FieldMapping::Constant(v) if !v.is_null()))
     );
+    ids[7].id = Some(11);
+    let omitted = evo_fast.resolve_fields(evo_fast.table_dtype(), &ids, Names::Exact)?;
+    assert!(matches!(&omitted[7],FieldMapping::Constant(v) if v.is_null()));
+    evo_fast.set_missing_default(9, Scalar::from(7i32));
+    let omitted = evo_fast.resolve_fields(evo_fast.table_dtype(), &ids, Names::Exact)?;
+    assert!(
+        matches!(&omitted[7],FieldMapping::Constant(v) if !v.is_null() && v.as_struct().field("required") == Some(Scalar::from(7i32)))
+    );
     for (id, expected) in (1..).zip([
         19_000i64,
         123_456,

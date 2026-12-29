@@ -43,7 +43,7 @@ impl ParquetBloom {
         while let DataType::Dictionary(_, value) = ty {
             ty = value.as_ref();
         }
-        if descriptor.max_rep_level() != 0
+        !(descriptor.max_rep_level() != 0
             || descriptor.name() != arrow.name().as_str()
             || matches!(
                 (descriptor.physical_type(), ty),
@@ -56,11 +56,7 @@ impl ParquetBloom {
                             | DataType::Decimal128(..)
                             | DataType::Decimal256(..)
                     )
-            )
-        {
-            return false;
-        }
-        true
+            ))
     }
 
     pub fn decode(bytes: &ByteBuffer, column: &ColumnChunkMetaData) -> VortexResult<Option<Self>> {

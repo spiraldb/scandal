@@ -7,7 +7,7 @@ use crate::ParquetStatsExtractor;
 use crate::metadata::arrow_schema_to_vortex_dtype;
 use arrow_schema::SchemaRef;
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
-use parquet::basic::Repetition;
+use parquet::basic::{ConvertedType, Repetition};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::Type;
 use scandal::condition::MembershipClause;
@@ -96,10 +96,19 @@ fn field_ids(field: &Type, leaf: &mut usize, selected: Option<&[usize]>) -> Opti
     if field.is_group() {
         for child in field.get_fields() {
             if let Some(node) = field_ids(child, leaf, selected) {
-                if child.get_basic_info().repetition() == Repetition::REPEATED
-                    && child.is_group()
-                    && node.id.is_none()
-                {
+                // Apply the Parquet LIST compatibility rules before projection.
+                // Two-level groups are elements in their own right.
+                let wrapper = child.is_group()
+                    && child.get_basic_info().repetition() == Repetition::REPEATED
+                    && match info.converted_type() {
+                        ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE => true,
+                        ConvertedType::LIST => matches!(child.get_fields(), [item] if
+                            item.get_basic_info().repetition() == Repetition::REPEATED ||
+                            child.get_basic_info().converted_type()==ConvertedType::LIST ||
+                            child.name()!="array" && child.name().strip_suffix("_tuple")!=Some(field.name())),
+                        _ => false,
+                    };
+                if wrapper {
                     children.extend(node.children);
                 } else {
                     children.push(node);
