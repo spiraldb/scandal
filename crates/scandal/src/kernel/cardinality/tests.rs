@@ -539,3 +539,26 @@ fn hinted_dictionary_intersections_match_a_cartesian_product() -> vortex_error::
     );
     Ok(())
 }
+
+#[test]
+fn joint_key_estimate_balances_independent_and_correlated_populations() {
+    let x = eq(col("x"), lit(1_i64));
+    let y = eq(col("y"), lit(1_i64));
+    for n in [2_i64, 3, 10] {
+        let rows = n.pow(4);
+        let count = |aligned: bool| {
+            (0..rows)
+                .filter(|&i| i % n == 1 && (if aligned { i } else { i / n }) % n == 1)
+                .count() as u64
+        };
+        let facts = |_| bounds(0, i128::from(n - 1)).with_distinct(Some(n as u64));
+        let input = Exact(rows as u64);
+        let independent = count(false);
+        let aligned = count(true);
+        for filters in [[&x, &y, &x], [&y, &x, &y]] {
+            let estimate = input.filtered(&schema(), filters, facts);
+            assert_eq!(estimate.rows().pow(2), independent * aligned);
+            assert_eq!(estimate.exact_rows(), None);
+        }
+    }
+}

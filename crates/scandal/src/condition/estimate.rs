@@ -76,15 +76,16 @@ impl Cardinality {
                 };
             }
             let mut rows = group.other.unwrap_or(self.rows());
-            // Repeated predicates on a key have already been combined.
-            // For distinct fields with explicit population evidence model
-            // independent draws. Unpriced predicates retain the tightest
-            // marginal, so missing evidence cannot multiply discounts.
+            // Key counts describe each field separately. Without joint
+            // counts, balance independent draws and complete correlation
+            // at their geometric mean (equal multiplicative error).
             let mut draws = self.rows();
+            let mut tightest = self.rows();
             for (&field, set) in &group.fields {
                 let facts = estimator.facts(field);
                 let marginal = set.estimate(self.rows(), facts);
                 if set.counted_keys(facts).is_some() && self.rows() > 0 {
+                    tightest = tightest.min(marginal);
                     draws = u64::try_from(
                         (u128::from(draws) * u128::from(marginal))
                             .div_ceil(u128::from(self.rows())),
@@ -93,7 +94,10 @@ impl Cardinality {
                 }
                 rows = rows.min(marginal);
             }
-            rows = rows.min(draws);
+            if draws < rows {
+                let joint = (u128::from(draws) * u128::from(tightest)).isqrt();
+                rows = rows.min(u64::try_from(joint).unwrap_or(tightest));
+            }
             output = Self::Estimate(rows);
         }
         ScanEstimate {
