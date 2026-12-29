@@ -126,6 +126,13 @@ impl ColumnFacts {
         self.domain.string_bounds()
     }
 
+    /// Inclusive directional bounds on every non-null value, only when
+    /// NaNs are excluded. Neither endpoint is necessarily attained.
+    #[must_use]
+    pub fn scalar_bounds(&self) -> Option<(&Scalar, &Scalar)> {
+        self.domain.scalar_bounds()
+    }
+
     /// The number of nulls, if known across the entire input.
     #[must_use]
     pub fn null_count(&self) -> Option<u64> {

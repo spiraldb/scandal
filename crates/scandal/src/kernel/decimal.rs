@@ -13,7 +13,7 @@ use vortex_array::scalar_fn::{
     Arity, ChildName, ExecutionArgs, ReduceNode, ReduceNodeValidity, ScalarFnId, ScalarFnVTable,
 };
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_decimal_value_type};
-use vortex_buffer::{Buffer, BufferMut};
+use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, ScalarFnExprExt};
 use vortex_mask::Mask;
@@ -206,7 +206,7 @@ impl Output {
         let l = Operand::<W>::new(left, &mask)?;
         let r = Operand::<W>::new(right, &mask)?;
         match_each_decimal_value_type!(self.dtype.canonical_values_type(), |T| {
-            let mut values = BufferMut::<T>::with_capacity(left.len());
+            let mut values = ctx.allocator().with_capacity::<T>(left.len());
             for i in 0..left.len() {
                 let (a, b) = (l.at(i), r.at(i));
                 let value = match self.op {

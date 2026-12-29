@@ -12,6 +12,8 @@
 )]
 //! Random files and queries against parquet-rs.
 
+#[path = "differential/allocator.rs"]
+mod allocator;
 mod common;
 #[path = "differential/dremel/mod.rs"]
 mod dremel;

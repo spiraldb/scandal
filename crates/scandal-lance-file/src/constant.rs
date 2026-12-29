@@ -13,9 +13,12 @@ use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::ConstantLayout;
 use scandal::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal::plan::{Cell, ColumnPlan as Plan, Evidence, Span, Step};
-use vortex_array::arrays::{ConstantArray, PrimitiveArray};
+use vortex_array::arrays::ConstantArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::external;
@@ -138,6 +141,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
         );
     };
     let nullable = pages.dtype.is_nullable() && definitions.is_some();
+    let allocator = pages.session.allocator();
     let codes = Plan::array(
         rows,
         DType::Primitive(PType::U8, nullable.into()),
@@ -158,10 +162,11 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
                 );
                 return Ok(ConstantArray::new(0u8, usize::try_from(rows)?).into_array());
             }
-            Ok(
-                PrimitiveArray::from_option_iter(levels.iter().map(|&l| (l == 0).then_some(0u8)))
-                    .into_array(),
-            )
+            let valid =
+                BitBuffer::collect_bool_in(levels.len(), |i| levels[i] == 0, allocator.clone());
+            ConstantArray::new(0u8, levels.len())
+                .into_array()
+                .mask(valid.into_array())
         },
     );
     let entries = Plan::array(1, pages.dtype.clone(), value.clone(), |a| {
@@ -213,7 +218,7 @@ fn scalar(
             let span = pages.buffer(page, 0)?;
             Some(
                 Cell::read(span, move |data| {
-                    let value = stored(&of, Bytes::copy_from_slice(data))?;
+                    let value = stored(&of, data.clone().into_bytes())?;
                     let weight = usize::try_from(value.nbytes())
                         .vortex_expect("buffer fits the address space");
                     Ok(Step::Ready(value, weight))

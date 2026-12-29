@@ -13,6 +13,8 @@ use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
+use vortex_array::memory::MemorySessionExt;
+use vortex_array::validity::Validity;
 use vortex_error::{VortexResult, vortex_err};
 
 use super::{Pack, Window, streams::Column, values::Values};
@@ -109,6 +111,7 @@ impl Pack {
             self.footer.metadata.row_group(self.group).column(leaf),
             &values.dtype,
             &values.dtype,
+            self.footer.session.allocator(),
         ))
     }
 }
@@ -167,6 +170,7 @@ impl Window {
             };
             return (plan, anchor);
         }
+        let allocator = pack.footer.session.allocator();
         let lists = Cell::read(anchor.clone(), move |first| {
             let DType::List(element, _) = &dtype else {
                 unreachable!()
@@ -201,11 +205,18 @@ impl Window {
                 Arc::clone(&first.values)
             };
             let offsets = Plan::resident(
-                PrimitiveArray::from_iter(first.lists.offsets.iter().copied()).into_array(),
+                PrimitiveArray::new(
+                    allocator.copy_from(&first.lists.offsets).freeze(),
+                    Validity::NonNullable,
+                )
+                .into_array(),
             );
             let lists = Plan::list(dtype.as_nonnullable(), offsets, values, None)?;
             let plan = if dtype.is_nullable() {
-                Plan::nullable(Arc::new(lists), Plan::resident(first.valid()))?
+                Plan::nullable(
+                    Arc::new(lists),
+                    Plan::resident(first.valid(allocator.clone())),
+                )?
             } else {
                 lists
             };
@@ -275,38 +286,38 @@ impl Pack {
                 });
                 if i == self.anchor {
                     // Sizes avoid asking for the next page at a page boundary.
+                    let allocator = self.footer.session.allocator();
                     starts.push(Arc::new(Plan::array(
                         parents,
                         index.clone(),
                         path.clone(),
                         move |c| {
-                            Ok(PrimitiveArray::from_iter(
-                                c.lists
-                                    .offsets
-                                    .iter()
-                                    .take(usize::try_from(parents)?)
-                                    .map(|&o| base + o),
-                            )
-                            .into_array())
+                            let count = usize::try_from(parents)?;
+                            let mut offsets = allocator.with_capacity(count);
+                            offsets.extend(c.lists.offsets.iter().take(count).map(|&o| base + o));
+                            Ok(PrimitiveArray::new(offsets.freeze(), Validity::NonNullable)
+                                .into_array())
                         },
                     )));
+                    let allocator = self.footer.session.allocator();
                     sizes.push(Arc::new(Plan::array(
                         parents,
                         index.clone(),
                         path.clone(),
-                        |c| {
-                            Ok(PrimitiveArray::from_iter(
-                                c.lists.offsets.windows(2).map(|w| w[1] - w[0]),
-                            )
-                            .into_array())
+                        move |c| {
+                            let mut sizes = allocator.with_capacity(usize::try_from(parents)?);
+                            sizes.extend(c.lists.offsets.windows(2).map(|w| w[1] - w[0]));
+                            Ok(PrimitiveArray::new(sizes.freeze(), Validity::NonNullable)
+                                .into_array())
                         },
                     )));
                     if self.dtype.is_nullable() {
+                        let allocator = self.footer.session.allocator();
                         flags.push(Arc::new(Plan::array(
                             parents,
                             boolean.clone(),
                             path.clone(),
-                            |c| Ok(c.valid()),
+                            move |c| Ok(c.valid(allocator.clone())),
                         )));
                     }
                     if count != 0 && element.is_struct() && element.is_nullable() {

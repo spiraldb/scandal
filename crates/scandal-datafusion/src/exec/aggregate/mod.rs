@@ -45,12 +45,12 @@ pub enum ScandalAggExpr {
         /// Unprojected table column index.
         col: FieldOrdinal,
     },
-    /// Exact `COUNT(DISTINCT col)` on an Int64 column in partial mode.
-    CountDistinct {
+    /// Distinct Int64 values for a list-state accumulator in partial mode.
+    DistinctInt64 {
         /// Unprojected table column index.
         col: FieldOrdinal,
     },
-    /// Local key whose values feed the host's final COUNT(DISTINCT) union.
+    /// Local key whose values feed the host's final DISTINCT union.
     DistinctKey { expr: Expression },
     /// `COUNT(expr)` over an arbitrary non-distinct scalar expression.
     CountExpr {
@@ -140,7 +140,7 @@ impl ScandalAggExpr {
                     "a DISTINCT key must be bound with the grouping keys".into(),
                 ));
             }
-            Self::CountDistinct { col } => {
+            Self::DistinctInt64 { col } => {
                 out.push(
                     AggRequest::top_field(
                         root_dtype,
@@ -310,7 +310,10 @@ fn push_f64_sum(
     }
 }
 
-fn top_field_ordinal(expr: &BoundExpression, root_dtype: &DType) -> Option<FieldOrdinal> {
+pub(super) fn top_field_ordinal(
+    expr: &BoundExpression,
+    root_dtype: &DType,
+) -> Option<FieldOrdinal> {
     let name = expr.as_opt::<GetItem>()?;
     expr.child(0).is_root().then_some(())?;
     root_dtype
@@ -417,14 +420,14 @@ impl AggregateEmit {
 }
 impl ScandalAggExpr {
     pub(crate) const fn requires_streaming_partial(&self) -> bool {
-        matches!(self, Self::CountDistinct { .. })
+        matches!(self, Self::DistinctInt64 { .. })
     }
 
     /// Each companion must have a stable input and a single, order-independent
     /// state. Wrapping SUM already emits DataFusion's nullable integer state.
     pub(crate) fn supports_streaming_partial(&self) -> bool {
         match self {
-            Self::CountDistinct { .. } | Self::CountStar | Self::CountCol { .. } => true,
+            Self::DistinctInt64 { .. } | Self::CountStar | Self::CountCol { .. } => true,
             Self::Min { data_type, .. } | Self::Max { data_type, .. } => data_type.is_integer(),
             Self::Sum { data_type, .. } => matches!(data_type, DataType::Int64 | DataType::UInt64),
             _ => false,
@@ -479,7 +482,7 @@ pub fn output_agg_batch(
                     "a DISTINCT key requires a grouped partial".into(),
                 ));
             }
-            ScandalAggExpr::CountDistinct { .. } => {
+            ScandalAggExpr::DistinctInt64 { .. } => {
                 let state = value
                     .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;
                 columns.push(DistinctCount::arrow_state(&state, target)?);

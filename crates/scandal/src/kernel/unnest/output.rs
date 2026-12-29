@@ -1,4 +1,5 @@
 //! Assemble the virtual row and run post-filter and projection in that order.
+use crate::kernel::output;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, RunEnd, StructArray};
@@ -7,7 +8,7 @@ use vortex_array::dtype::{DType, Field, FieldNames, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::BufferMut;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
@@ -22,20 +23,24 @@ use scandal_list::{Kind, Resolved};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::expr::BoundExpression;
 
-pub(super) fn build_ends_array(ends: &[u64], last: u64) -> ArrayRef {
+pub(super) fn build_ends_array(ends: &[u64], last: u64, alloc: &BufferAllocatorRef) -> ArrayRef {
     if last <= i32::MAX as u64 {
-        PrimitiveArray::from_iter(ends.iter().map(|&end| end as u32)).into_array()
+        output::primitive(alloc, ends.iter().map(|&end| end as u32)).into_array()
     } else {
-        PrimitiveArray::from_iter(ends.iter().copied()).into_array()
+        output::primitive(alloc, ends.iter().copied()).into_array()
     }
 }
 
 impl Batch {
-    pub(crate) fn apply(&self, expr: &BoundExpression) -> VortexResult<ArrayRef> {
+    pub(crate) fn apply(
+        &self,
+        expr: &BoundExpression,
+        alloc: &BufferAllocatorRef,
+    ) -> VortexResult<ArrayRef> {
         if !expr_contains_row_idx(expr) {
             return apply_bound_rebound(self.array.clone(), expr);
         }
-        let mut ids = BufferMut::<u64>::with_capacity(self.rows.len() as usize);
+        let mut ids = alloc.with_capacity::<u64>(self.rows.len() as usize);
         self.rows.visit_runs(|run| ids.extend(run));
         let ids = PrimitiveArray::new(ids.freeze(), Validity::NonNullable).into_array();
         let ids = if let Some(ends) = self.rows.ends() {
@@ -89,7 +94,7 @@ impl Expansion {
             return Ok(None);
         }
         let len = usize::try_from(total)?;
-        let ends_arr = build_ends_array(&ends, total);
+        let ends_arr = build_ends_array(&ends, total, ctx.allocator());
         let mut parent = (self.masks.project_parent || synthetic).then(|| decoded.array.clone());
         if parents.len() != decoded.array.len() {
             let mask =
@@ -111,11 +116,15 @@ impl Expansion {
                 }
                 Some(array) if gather => {
                     let indices = if synthetic {
-                        PrimitiveArray::from_option_iter(
+                        output::nullable(
+                            ctx.allocator(),
                             map.unnest(spec.null_handling, true).map(|(_, i)| i),
                         )
                     } else {
-                        PrimitiveArray::from_iter(map.lists().flat_map(|list| list.elements()))
+                        output::primitive(
+                            ctx.allocator(),
+                            map.lists().flat_map(|list| list.elements()),
+                        )
                     }
                     .into_array();
                     materialize_gather_take(&array, indices, ctx)?
@@ -248,7 +257,10 @@ fn finish_unnest_virtual_row(
 ) -> VortexResult<Option<Batch>> {
     batch.rows.repeat(ends_arr.clone());
     if let Some(post_expr) = &spec.post_filter {
-        let post = batch.apply(post_expr.as_ref().map_err(Clone::clone)?)?;
+        let post = batch.apply(
+            post_expr.as_ref().map_err(Clone::clone)?,
+            exec_ctx.allocator(),
+        )?;
         let post_mask = post
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx)?;
@@ -282,7 +294,8 @@ fn finish_unnest_virtual_row(
     }
     let projection = spec.projection.as_ref().map_err(Clone::clone)?;
     if !projection.is_root() {
-        batch.array = execute_projected_array(batch.apply(projection)?, exec_ctx)?;
+        batch.array =
+            execute_projected_array(batch.apply(projection, exec_ctx.allocator())?, exec_ctx)?;
     }
     Ok(Some(batch))
 }

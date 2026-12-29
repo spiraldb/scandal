@@ -32,6 +32,7 @@ use crate::table_function::pushdown_projection_aggregates;
 use crate::table_function::pushdown_projection_expression;
 use crate::table_function::serialize;
 use crate::table_function::to_string;
+use crate::table_function::{Ranking, SortKey};
 use crate::table_scan::Reader;
 use crate::table_scan::TableBindState;
 use crate::table_scan::TableGlobalState;
@@ -40,11 +41,11 @@ use crate::table_scan::table_scan_bind;
 use crate::table_scan::table_scan_init_global;
 use crate::table_scan::table_scan_init_local;
 use crate::table_scan::table_scan_scan;
-use scandal::plan::FloatOrder;
-use scandal::scan::{OrderKey, TopN};
+use scandal::scan::OrderKey;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
+use vortex::expr::proto::ExprSerializeProtoExt;
 use vortex::scan::selection::Selection;
 
 use crate::TableScan;
@@ -210,6 +211,55 @@ pub unsafe extern "C-unwind" fn duckdb_vx_scan_rows(bind: *const c_void) -> bool
     bind.pinned_reader && bind.unnest.is_none() && !bind.has_reduction()
 }
 
+/// # Safety
+/// DuckDB borrows a live scan binding.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_exact_limit(bind: *const c_void) -> bool {
+    let bind = unsafe { &*bind.cast::<BindState>() };
+    bind.filters.advisory.is_empty() && bind.top_n.is_none()
+}
+
+/// # Safety
+/// The optimizer owns the GET and borrows all expressions for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_project(
+    bind: *mut c_void,
+    expressions: *const cpp::duckdb_vx_expr,
+    count: usize,
+    first: usize,
+) -> bool {
+    if !unsafe { duckdb_vx_scan_rows(bind) } {
+        return false;
+    }
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    if first != bind.columns.len() {
+        return false;
+    }
+    let mut outputs = Vec::with_capacity(count);
+    for &expr in unsafe { std::slice::from_raw_parts(expressions, count) } {
+        let expr = unsafe { Expression::borrow(expr) };
+        let Ok(Some(value)) = crate::convert::try_from_bound_expression(expr, &bind.columns) else {
+            return false;
+        };
+        let Ok(dtype) = value.return_dtype(&bind.dtype) else {
+            return false;
+        };
+        if !crate::table_function::duckdb_type_matches(expr.return_type(), &dtype)
+            || value.serialize_proto().is_err()
+        {
+            return false;
+        }
+        outputs.push(crate::projection::DuckdbField {
+            name: format!("expr_{}", first + outputs.len()),
+            logical_type: expr.return_type().to_owned(),
+            dtype,
+            projection_expr: Some(value),
+        });
+    }
+    bind.columns.extend(outputs);
+    true
+}
+
 /// Append a leading key. A short prefix retains the whole boundary bucket.
 ///
 /// # Safety
@@ -217,7 +267,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_scan_rows(bind: *const c_void) -> bool
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
     bind: *mut c_void,
-    index: usize,
+    expression: cpp::duckdb_vx_expr,
     descending: bool,
     nulls_first: bool,
     limit: u64,
@@ -229,28 +279,36 @@ pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
     if ordinal == 0 {
         bind.top_n = None;
     }
-    let Some(field) = bind.columns.get(index) else {
+    let expression = unsafe { Expression::borrow(expression) };
+    let Ok(Some(expr)) = crate::convert::try_from_bound_expression(expression, &bind.columns)
+    else {
         return false;
     };
-    let Ok(expr) = field.expression().bind(&bind.dtype) else {
+    let (Ok(bound), Ok(expr)) = (expr.bind(&bind.dtype), expr.serialize_proto()) else {
         return false;
     };
-    let key = OrderKey {
+    if !crate::table_function::duckdb_type_matches(expression.return_type(), bound.dtype()) {
+        return false;
+    }
+    if !(OrderKey {
+        expr: bound,
+        descending,
+        nulls_first,
+    })
+    .supported()
+    {
+        return false;
+    }
+    let top = bind.top_n.get_or_insert_with(|| Ranking {
+        limit,
+        offset,
+        ..Default::default()
+    });
+    top.keys.push(SortKey {
         expr,
         descending,
         nulls_first,
-    };
-    if !key.supported() {
-        return false;
-    }
-    let top = bind.top_n.get_or_insert_with(|| TopN {
-        keys: vec![],
-        limit,
-        offset,
-        float_order: FloatOrder::Canonical,
-        complete: false,
     });
-    top.keys.push(key);
     top.complete = top.keys.len() == count;
     true
 }
@@ -409,25 +467,23 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind_clone(
 #[derive(Default)]
 pub struct DuckDbScanStats {
     pub distinct: u64,
-    pub minimum: i64,
-    pub maximum: i64,
-    // Borrowed from the bound file for the duration of the statistics callback.
-    pub low: *const u8,
-    pub high: *const u8,
-    pub low_len: usize,
-    pub high_len: usize,
-    pub has_bounds: bool,
+    // Owned by the caller, released with duckdb_destroy_value.
+    pub low: cpp::duckdb_value,
+    pub high: cpp::duckdb_value,
     pub no_nulls: bool,
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_scan_statistics(
     table: *const c_void,
-    column: usize,
+    path: *const u64,
+    depth: usize,
+    bounds: bool,
 ) -> DuckDbScanStats {
     // SAFETY: the bound table is owned by DuckDB throughout this callback.
     let table = unsafe { &*table.cast::<TableBindState>() };
-    catch_unwind(AssertUnwindSafe(|| table.statistics(column)))
+    let path = unsafe { std::slice::from_raw_parts(path, depth) };
+    catch_unwind(AssertUnwindSafe(|| table.statistics(path, bounds)))
         .ok()
         .flatten()
         .unwrap_or_default()
@@ -458,13 +514,14 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_init_global(
     table: *const c_void,
     input: *const cpp::duckdb_vx_tfunc_init_input,
     output_limit: u64,
+    ordered: bool,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     let table = unsafe { table.cast::<TableBindState>().as_ref() }.vortex_expect("null pointer");
     let input = unsafe { TableInitInput::new(&*input) };
     try_or_null(unsafe { &mut *error }, || {
         let limit = (output_limit != u64::MAX).then_some(output_limit);
-        let global = table_scan_init_global(table, &input, limit)?;
+        let global = table_scan_init_global(table, &input, limit, ordered)?;
         Ok(Data::from(Box::new(global)).as_ptr())
     })
 }
@@ -503,6 +560,34 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_files(table: *const c_void) ->
     unsafe { table.cast::<TableBindState>().as_ref() }
         .vortex_expect("null pointer")
         .file_count
+}
+
+/// # Safety
+/// The local state owns the batch whose current slice DuckDB is consuming.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_sequence(
+    local: *const c_void,
+    file: *mut usize,
+) -> u64 {
+    let (sequence, index) = unsafe { &*local.cast::<TableLocalState>() }.partition();
+    unsafe { file.write(index) };
+    sequence
+}
+
+/// # Safety
+/// DuckDB holds the binding throughout the partition lookup.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_partition_key(
+    bind: *const c_void,
+    column: usize,
+) -> bool {
+    let state = unsafe { &*bind.cast::<BindState>() };
+    (unsafe { duckdb_vx_scan_rows(bind) })
+        && state.top_n.is_none()
+        && state
+            .columns
+            .get(column)
+            .is_some_and(|c| c.projection_expr.is_none())
 }
 
 #[unsafe(no_mangle)]
@@ -558,11 +643,12 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_scan(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_take_init(
+    workers: usize,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     // SAFETY: the caller provides one writable error slot.
     try_or_null(unsafe { &mut *error }, || {
-        let state: crate::table_scan::TakeState = None;
+        let state = crate::table_scan::TakeState::new(workers);
         Ok(Data::from(Box::new(state)).as_ptr())
     })
 }
@@ -574,6 +660,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
     state: *mut c_void,
     fields: *const usize,
     nfields: usize,
+    previous_id: u64,
     id: u64,
     ids: *const u64,
     count: usize,
@@ -582,7 +669,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
     previous: usize,
     error: *mut cpp::duckdb_vx_error,
 ) -> usize {
-    // SAFETY: DuckDB exclusively lends the local from take_init. The input
+    // SAFETY: DuckDB retains the shared state from take_init. The input
     // has count entries and the output map holds the previous input length.
     let (table, ids, chunk, keep, error) = unsafe {
         (
@@ -610,9 +697,9 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
         };
         table.take(
             context,
-            unsafe { &mut *state.cast() },
+            unsafe { &*state.cast() },
             fields,
-            (id, ids),
+            (previous_id, id, ids),
             chunk,
             keep,
         )

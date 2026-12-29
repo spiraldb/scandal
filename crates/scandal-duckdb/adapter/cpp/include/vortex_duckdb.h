@@ -70,7 +70,7 @@ duckdb_value duckdb_vx_value_create_geometry(const uint8_t *wkb, idx_t len, cons
 /// Extracts the raw WKB bytes from a GEOMETRY value as a duckdb_blob.
 /// The returned `data` pointer must be freed with `duckdb_free`. Returns `{nullptr, 0}`
 /// if `value` is null or not a GEOMETRY value.
-duckdb_blob duckdb_vx_value_get_geometry(duckdb_value value);
+duckdb_blob duckdb_vx_value_get_bytes(duckdb_value value);
 
 /// Returns the number of elements of an ARRAY value, or 0 if `value` is null or not an ARRAY.
 idx_t duckdb_vx_value_get_array_size(duckdb_value value);

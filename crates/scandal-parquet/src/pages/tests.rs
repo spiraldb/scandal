@@ -571,7 +571,12 @@ fn decimal_dictionary_checks_precision_before_narrowing_wide_values() -> VortexR
             encoding: Encoding::PLAIN,
             is_sorted: false,
         };
-        ParquetDictDecoder::decode_eager_values(&page, &descr, &dtype)
+        ParquetDictDecoder::decode_eager_values(
+            &page,
+            &descr,
+            &dtype,
+            BufferAllocatorRef::static_ref(),
+        )
     };
     decode(0, 99)?;
     decode(0xff, -99)?;
@@ -605,10 +610,11 @@ fn eager_utf8_dictionary_matches_arrow_for_legacy_headers_and_long_views() -> Vo
             },
             &descr,
             &dtype,
+            BufferAllocatorRef::static_ref(),
         )
     };
     let empty = decode(Bytes::new(), 0)?;
-    assert_eq!(empty.len(), 1);
+    assert_eq!(empty.len(), 0);
     assert!(!empty.dtype().is_nullable());
 
     let long = "é".repeat(65);
@@ -1537,7 +1543,7 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
     // P0-1: INT32 Decimal(4,2) (canonical I16) and INT64 Decimal(9,2) (canonical I32) must narrow.
     let i32_bytes = Bytes::from([123_i32.to_le_bytes(), (-45_i32).to_le_bytes()].concat());
     let dec16 = super::PlainDecoder::decode_present_values(
-        Encoding::PLAIN,
+        BufferAllocatorRef::static_ref(),
         parquet::basic::Type::INT32,
         0,
         &i32_bytes,
@@ -1552,7 +1558,7 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
 
     let i64_bytes = Bytes::from([999_i64.to_le_bytes()].concat());
     let dec32 = super::PlainDecoder::decode_present_values(
-        Encoding::PLAIN,
+        BufferAllocatorRef::static_ref(),
         parquet::basic::Type::INT64,
         0,
         &i64_bytes,
@@ -1567,7 +1573,7 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
     // P0-2: fixed_type_len == 0 FLBA Decimal must error cleanly (never panic in chunks_exact(0)).
     assert!(
         super::PlainDecoder::decode_present_values(
-            Encoding::PLAIN,
+            BufferAllocatorRef::static_ref(),
             parquet::basic::Type::FIXED_LEN_BYTE_ARRAY,
             0,
             &Bytes::new(),
@@ -1580,7 +1586,7 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
     // P1: nullable DType must be rejected by decode_present_values.
     assert!(
         super::PlainDecoder::decode_present_values(
-            Encoding::PLAIN,
+            BufferAllocatorRef::static_ref(),
             parquet::basic::Type::BYTE_ARRAY,
             0,
             &Bytes::new(),

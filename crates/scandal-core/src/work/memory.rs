@@ -19,7 +19,15 @@ use std::sync::{
 };
 
 type Wake = dyn Fn() + Send + Sync;
+/// Mirrors admitted credit, including temporary overdrafts. Implementations
+/// must not fail, wait for credit or call back into the bank.
+pub trait MemoryAccount: Send + Sync {
+    fn grow(&self, bytes: usize);
+    fn shrink(&self, bytes: usize);
+}
+
 pub struct Memory {
+    account: Option<Box<dyn MemoryAccount>>,
     total: AtomicUsize,
     drawn: AtomicUsize,
     peak: AtomicUsize,
@@ -76,7 +84,12 @@ fn wake(waiters: Vec<Waiter>) {
 
 impl Memory {
     pub fn new(total: usize) -> Arc<Self> {
+        Self::create(total, None)
+    }
+
+    fn create(total: usize, account: Option<Box<dyn MemoryAccount>>) -> Arc<Self> {
         Arc::new(Self {
+            account,
             total: AtomicUsize::new(total),
             drawn: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -88,6 +101,20 @@ impl Memory {
     /// One live bank per host pool. The host identifies its pool by
     /// a stable address across scans. Keep only weak references here.
     pub fn shared(pool: usize, total: usize) -> Arc<Self> {
+        Self::pool(pool, total, None)
+    }
+
+    /// Supply one host reservation per live pool. All users of a pool must
+    /// agree on its accounting, as the first registration owns the ledger.
+    pub fn shared_accounted(
+        pool: usize,
+        total: usize,
+        account: impl MemoryAccount + 'static,
+    ) -> Arc<Self> {
+        Self::pool(pool, total, Some(Box::new(account)))
+    }
+
+    fn pool(pool: usize, total: usize, account: Option<Box<dyn MemoryAccount>>) -> Arc<Self> {
         static POOLS: std::sync::Mutex<Vec<(usize, Weak<Memory>)>> =
             std::sync::Mutex::new(Vec::new());
         let mut pools = POOLS.lock().unwrap();
@@ -105,7 +132,7 @@ impl Memory {
             }
             return bank;
         }
-        let bank = Self::new(total);
+        let bank = Self::create(total, account);
         pools.push((pool, Arc::downgrade(&bank)));
         bank
     }
@@ -158,7 +185,14 @@ impl Memory {
 
     fn add(&self, bytes: usize) {
         let before = self.drawn.fetch_add(bytes, AcqRel);
+        self.admitted(before, bytes);
+    }
+
+    fn admitted(&self, before: usize, bytes: usize) {
         self.peak.fetch_max(before + bytes, Relaxed);
+        if let Some(account) = &self.account {
+            account.grow(bytes);
+        }
     }
 
     /// The client has established that these bytes serve its head.
@@ -203,6 +237,11 @@ impl Memory {
     }
 
     fn refund(&self, bytes: usize) {
+        if bytes != 0
+            && let Some(account) = &self.account
+        {
+            account.shrink(bytes);
+        }
         let left = self.drawn.fetch_sub(bytes, AcqRel) - bytes;
         if !self.slow.load(Acquire) {
             return;
@@ -238,7 +277,7 @@ impl Charge {
                 Err(actual) => n = actual,
             }
         }
-        self.bank.peak.fetch_max(n + extra, Relaxed);
+        self.bank.admitted(n, extra);
         self.bytes += extra;
         true
     }

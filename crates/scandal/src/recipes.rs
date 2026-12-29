@@ -8,7 +8,6 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexResult;
 use vortex_functions::case_when::CaseWhen;
 
@@ -30,8 +29,7 @@ pub(crate) fn apply_with(
     if whole.is_ok() || !(expr.contains::<Boolean>()? || expr.contains::<CaseWhen>()?) {
         return whole;
     }
-    let mut out =
-        builder_with_capacity_in(expr.dtype(), rows.len(), BufferAllocatorRef::static_ref());
+    let mut out = builder_with_capacity_in(expr.dtype(), rows.len(), ctx.allocator());
     for i in 0..rows.len() {
         out.append_scalar(&lazy(rows, expr, i, ctx)?)?;
     }

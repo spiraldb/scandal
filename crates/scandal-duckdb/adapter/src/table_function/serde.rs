@@ -3,7 +3,8 @@
 
 use num_traits::AsPrimitive;
 use prost::Message;
-use scandal::plan::UnnestSpec;
+use scandal::plan::{FloatOrder, UnnestSpec};
+use scandal::scan::{OrderKey, TopN};
 use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -22,10 +23,61 @@ use super::UnnestPushdown;
 use super::reduction::Reduction;
 
 #[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct Ranking {
+    #[prost(message, repeated, tag = "1")]
+    pub keys: Vec<SortKey>,
+    #[prost(uint64, tag = "2")]
+    pub limit: u64,
+    #[prost(uint64, tag = "3")]
+    pub offset: u64,
+    #[prost(bool, tag = "4")]
+    pub complete: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct SortKey {
+    #[prost(message, required, tag = "1")]
+    pub expr: expr_pb::Expr,
+    #[prost(bool, tag = "2")]
+    pub descending: bool,
+    #[prost(bool, tag = "3")]
+    pub nulls_first: bool,
+}
+
+impl Ranking {
+    pub(crate) fn bind(&self, bind: &BindState) -> VortexResult<TopN> {
+        let keys = self
+            .keys
+            .iter()
+            .map(|key| {
+                let expr = Expression::from_proto(&key.expr, &bind.session)?.bind(&bind.dtype)?;
+                let key = OrderKey {
+                    expr,
+                    descending: key.descending,
+                    nulls_first: key.nulls_first,
+                };
+                vortex_ensure!(key.supported(), "unsupported saved order key");
+                Ok(key)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        vortex_ensure!(!keys.is_empty(), "missing saved order keys");
+        Ok(TopN {
+            keys,
+            limit: self.limit,
+            offset: self.offset,
+            complete: self.complete,
+            float_order: FloatOrder::Canonical,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct SerializedBindState {
     // Part of DuckDB's common-subplan key only. Replay binds fresh files.
     #[prost(bytes, tag = "22")]
     revision: Vec<u8>,
+    #[prost(message, optional, tag = "23")]
+    top_n: Option<Ranking>,
     // Tag 1 retired. The serialized predicates identify scan-owned filters.
     #[prost(message, repeated, tag = "2")]
     pub(super) filters: Vec<expr_pb::Expr>,
@@ -59,6 +111,7 @@ pub(super) struct SerializedBindState {
 pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     let mut state = SerializedBindState {
         revision: bind_data.revision.clone(),
+        top_n: bind_data.top_n.clone(),
         extension_mode: bind_data.extension_mode,
         reduction: bind_data.reduction.as_ref().map(|r| r.description.clone()),
         ..Default::default()
@@ -70,7 +123,11 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
         state.filters.push(expr.serialize_proto()?);
     }
     // Synthetic scalar inputs are rebuilt from their measures.
-    let physical = bind_data.dtype.as_struct_fields().nfields();
+    let physical = if bind_data.has_reduction() {
+        bind_data.dtype.as_struct_fields().nfields()
+    } else {
+        bind_data.columns.len()
+    };
     for (column, field) in bind_data.columns.iter().take(physical).enumerate() {
         if let Some(expr) = &field.projection_expr {
             state.projection_columns.push(column.as_());
@@ -106,6 +163,7 @@ pub fn deserialize(
             && state.projection_columns.len() == state.projection_exprs.len(),
         "incompatible scan binding, replan the query"
     );
+    bind_data.top_n = state.top_n;
     bind_data.extension_mode = state.extension_mode.or(bind_data.extension_mode);
     bind_data.filters.advisory = state
         .advisory_filters
@@ -121,6 +179,15 @@ pub fn deserialize(
         let column: usize = column.as_();
         let expr = Expression::from_proto(expr, &bind_data.session)?;
         let dtype = expr.return_dtype(&bind_data.dtype)?;
+        if column == bind_data.columns.len() && state.reduction.is_none() {
+            bind_data.columns.push(crate::projection::DuckdbField {
+                name: format!("expr_{column}"),
+                logical_type: LogicalType::try_from(&dtype)?,
+                dtype,
+                projection_expr: Some(expr),
+            });
+            continue;
+        }
         let Some(field) = bind_data.columns.get_mut(column) else {
             vortex_bail!("pushed projection {column} is out of range");
         };

@@ -213,12 +213,12 @@ extern "C" duckdb_value duckdb_vx_value_create_geometry(const uint8_t *wkb, idx_
     return reinterpret_cast<duckdb_value>(owned.release());
 }
 
-extern "C" duckdb_blob duckdb_vx_value_get_geometry(duckdb_value value) {
+extern "C" duckdb_blob duckdb_vx_value_get_bytes(duckdb_value value) {
     if (value == nullptr) {
         return {nullptr, 0};
     }
     const auto val = reinterpret_cast<Value *>(value);
-    if (val->type().id() != LogicalTypeId::GEOMETRY) {
+    if (val->type().id() != LogicalTypeId::GEOMETRY && val->type().id() != LogicalTypeId::VARCHAR) {
         return {nullptr, 0};
     }
     const auto &str = StringValue::Get(*val);

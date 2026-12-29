@@ -6352,6 +6352,8 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-data 60.2.0",
  "arrow-schema 60.2.0",
  "bolero",
  "bytes",
@@ -6665,6 +6667,7 @@ dependencies = [
 name = "scandal-parquet"
 version = "0.1.0"
 dependencies = [
+ "allocator-api2",
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
  "arrow-cast 60.2.0",

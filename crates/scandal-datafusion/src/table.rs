@@ -8,7 +8,7 @@ use crate::expr::is_infallible;
 use crate::{TranslatedFilter, default_scandal_session, translate_logical_expr};
 use arrow_schema::{DataType, Field, SchemaRef};
 use async_trait::async_trait;
-use datafusion::catalog::{Session, TableProvider};
+use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result, Statistics};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
@@ -20,6 +20,7 @@ use scandal::plan::{Directory, Plan};
 use scandal::scan::Memory;
 use scandal::values::Store;
 use vortex_array::ExecutionCtx;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -153,6 +154,21 @@ impl ScandalTable {
     ) -> Result<Self> {
         formats.validate().map_err(to_df)?;
         let inputs = expand(state, locations, &formats, None).await?;
+        let session = default_scandal_session();
+        let columns = Self::partition_columns(&inputs, keys, filename, &session)?;
+        let store = Self::store(state);
+        Self::open_all(inputs, store, None, columns, Some(state), formats, session).await
+    }
+
+    pub(crate) fn partition_columns(
+        inputs: &[Input],
+        keys: &[(String, DataType)],
+        filename: Option<&str>,
+        session: &VortexSession,
+    ) -> Result<Vec<(String, Vec<Scalar>)>> {
+        if keys.is_empty() && filename.is_none() {
+            return Ok(vec![]);
+        }
         let paths = inputs
             .iter()
             .map(|(place, _)| match place {
@@ -160,7 +176,6 @@ impl ScandalTable {
                 Location::Object(_, url) => url.to_string(),
             })
             .collect::<Vec<_>>();
-        let session = default_scandal_session();
         let mut ctx = ExecutionCtx::new(session.clone());
         let mut columns = Vec::new();
         for (key, ty) in keys {
@@ -197,8 +212,7 @@ impl ScandalTable {
                 paths.iter().map(|s| Scalar::from(s.as_str())).collect(),
             ));
         }
-        let store = Self::store(state);
-        Self::open_all(inputs, store, None, columns, Some(state), formats, session).await
+        Ok(columns)
     }
 
     pub(crate) async fn open_all(
@@ -212,20 +226,15 @@ impl ScandalTable {
     ) -> Result<Self> {
         let bank = state.map_or_else(
             || Memory::new(usize::MAX),
-            |s| {
-                let pool = &s.runtime_env().memory_pool;
-                Memory::shared(
-                    Arc::as_ptr(pool).cast::<()>() as usize,
-                    crate::host::memory_limit(pool.memory_limit()),
-                )
-            },
+            |s| crate::host::bank(&s.runtime_env().memory_pool),
         );
         let union =
             columns.is_empty() && inputs.len() > 1 && inputs.iter().any(|(_, meta)| meta.is_some());
         let (places, metadata): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
         let concurrency = state.map_or(1, |s| s.config().target_partitions());
         Resolver::check(state, &places, &formats, table.as_ref(), &session, &store).await?;
-        let files = Files::new(places, store, table, formats).map_err(to_df)?;
+        let files =
+            Files::new(places, store, table, formats, session.allocator()).map_err(to_df)?;
         for (i, meta) in metadata.into_iter().enumerate() {
             if let Some(meta) = meta
                 && matches!(files.0.locations[i], Location::Object(..))
@@ -410,6 +419,26 @@ impl TableProvider for ScandalTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let args = ScanArgs::default()
+            .with_projection(projection)
+            .with_filters(Some(filters))
+            .with_limit(limit);
+        Ok(self.scan_with_args(state, args).await?.into_inner())
+    }
+
+    fn supports_skip_pushdown(&self) -> bool {
+        true
+    }
+
+    async fn scan_with_args<'a>(
+        &self,
+        state: &dyn Session,
+        args: ScanArgs<'a>,
+    ) -> Result<ScanResult> {
+        let projection = args.projection();
+        let filters = args.filters().unwrap_or_default();
+        let limit = args.limit();
+        let skip = args.skip().unwrap_or_default();
         self.0.files.validate(None).await.map_err(to_df)?;
         let mut rows: Option<scandal::kernel::RowSet> = None;
         let mut predicates = Vec::new();
@@ -429,6 +458,9 @@ impl TableProvider for ScandalTable {
             let translated = self.translate(filter);
             // Rows that DataFusion still has to reject must not count.
             if !translated.is_exact() {
+                if skip != 0 {
+                    return datafusion::common::plan_err!("OFFSET requires exact scan filters");
+                }
                 limit = None;
             }
             predicates.extend(translated.into_predicate());
@@ -449,7 +481,7 @@ impl TableProvider for ScandalTable {
             state.config().target_partitions(),
         )?;
         scan.addresses = rows;
-        Ok(Arc::new(scan))
+        Ok(ScanResult::new(scan.with_skip(skip)))
     }
 }
 

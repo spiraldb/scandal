@@ -57,9 +57,9 @@ LogicalGet *AggregateInput::Find(const LogicalOperator &parent) {
         return nullptr;
     }
     LogicalGet &get = op->Cast<LogicalGet>();
-    if (!is_table_scan(get.function) || !get.bind_data || get.dynamic_filters ||
+    if (!is_table_scan(get.function) || !get.bind_data ||
         has_ordinality(get) ||
-        get.extra_info.sample_options || get.row_group_order_options || get.table_filters.HasMultiColumnFilters()) {
+        get.extra_info.sample_options || get.row_group_order_options) {
         return nullptr;
     }
     for (auto *filter : filters) {

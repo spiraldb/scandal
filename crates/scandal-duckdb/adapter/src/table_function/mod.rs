@@ -17,12 +17,14 @@ pub use self::filter::pushdown_complex_filter;
 pub use self::filter::pushdown_projection_expression;
 pub use self::grouped::GroupedAggregatePushdown;
 pub use self::grouped::GroupedMeasure;
+pub(crate) use self::grouped::duckdb_type_matches;
 pub use self::grouped::pushdown_grouped_aggregates;
 pub(crate) use self::init::{accepts_parallel, bind_output, write_aggregates};
 #[cfg(feature = "_extension")]
 pub use self::init::{build_partials, convert_result, finalize_scan, init_scan};
 pub use self::serde::deserialize;
 pub use self::serde::serialize;
+pub(crate) use self::serde::{Ranking, SortKey};
 #[cfg(feature = "_extension")]
 pub use self::unnest::pushdown_unnest;
 #[cfg(feature = "_extension")]
@@ -109,7 +111,7 @@ pub struct BindState {
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` rewrote a `LOGICAL_UNNEST` into this scan.
     pub unnest: Option<UnnestPushdown>,
-    pub(crate) top_n: Option<scandal::scan::TopN>,
+    pub(crate) top_n: Option<Ranking>,
 }
 assert_impl_all!(BindState: Send, Clone);
 

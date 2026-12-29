@@ -813,7 +813,9 @@ impl Proofs {
         if !self.is_usable {
             return Ok(Mask::new_true(rows.len()));
         }
-        if let Some(mask) = crate::kernel::dict_filter::compare_columns(rows, &self.expr) {
+        if let Some(mask) =
+            crate::kernel::dict_filter::compare_columns(rows, &self.expr, ctx.allocator())
+        {
             return Ok(mask);
         }
         crate::recipes::apply(rows, &self.expr, ctx)?

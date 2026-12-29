@@ -6,11 +6,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use arc_swap::ArcSwapOption;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::MemoryLimit;
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 use scandal::scan::{Batch, Config, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker};
+use scandal::scan::{Memory, MemoryAccount};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -103,6 +106,23 @@ pub(crate) fn memory_limit(limit: MemoryLimit) -> usize {
     }
 }
 
+struct Reservation(MemoryReservation);
+
+impl MemoryAccount for Reservation {
+    fn grow(&self, bytes: usize) {
+        self.0.grow(bytes);
+    }
+    fn shrink(&self, bytes: usize) {
+        self.0.shrink(bytes);
+    }
+}
+
+pub(crate) fn bank(pool: &Arc<dyn MemoryPool>) -> Arc<Memory> {
+    let id = Arc::as_ptr(pool).cast::<()>() as usize;
+    let account = Reservation(MemoryConsumer::new("ScanDAL").register(pool));
+    Memory::shared_accounted(id, memory_limit(pool.memory_limit()), account)
+}
+
 impl Host {
     pub(crate) fn config(
         files: &Files,
@@ -127,8 +147,7 @@ impl Host {
         }
         let pool = task.memory_pool();
         config.memory = memory_limit(pool.memory_limit());
-        let id = Arc::as_ptr(pool).cast::<()>() as usize;
-        config.bank = Some(scandal::scan::Memory::shared(id, config.memory));
+        config.bank = Some(bank(pool));
         config
     }
 
@@ -814,4 +833,25 @@ fn a_parked_partition_cannot_keep_the_only_wake() {
             assert_eq!(rows, 70_000);
             busy.await.unwrap();
         });
+}
+
+#[cfg(test)]
+#[test]
+fn pool_tracks_split_credit_and_overdraft_across_clients() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(100),
+    );
+    let first = bank(&pool);
+    let second = bank(&pool);
+    let mut credit = first.borrow(60);
+    assert!(credit.extend(40));
+    assert!(!credit.extend(1));
+    let payload = credit.split(45).unwrap();
+    let head = second.borrow(30);
+    assert_eq!(pool.reserved(), 130);
+    assert_eq!(first.debt(), 30);
+    drop((first, second, credit, head));
+    assert_eq!(pool.reserved(), 45);
+    drop(payload);
+    assert_eq!(pool.reserved(), 0);
 }

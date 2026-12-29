@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use vortex_buffer::BufferMut;
 use vortex_error::{VortexExpect, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::kernel::RowSet;
@@ -139,7 +140,7 @@ macro_rules! packed_word {
         }
 
         impl BitPackingDecoder {
-            pub fn $decode(bytes: &[u8], count: usize, rows: &RowSet, $($flag: bool,)? out: &mut Vec<$t>) -> VortexResult<()> {
+            pub fn $decode(bytes: &[u8], count: usize, rows: &RowSet, $($flag: bool,)? out: &mut BufferMut<$t>) -> VortexResult<()> {
                 Self::decode(bytes, count, rows, packed_word!(@flag $($flag)?), out)
             }
         }
@@ -234,7 +235,7 @@ impl BitPackingDecoder {
         count: usize,
         rows: &RowSet,
         is_bool: bool,
-        out: &mut Vec<T>,
+        out: &mut BufferMut<T>,
     ) -> VortexResult<()> {
         let (_, groups) = Self::parse_group_table(bytes, count)?;
         let size = size_of::<T>();
@@ -261,7 +262,7 @@ impl BitPackingDecoder {
                 } else {
                     frame
                 };
-                out.resize(out.len() + sub.len() as usize, value);
+                out.push_n(value, sub.len() as usize);
                 continue;
             }
             let second = T::read(&data[size..]);
@@ -293,7 +294,7 @@ impl BitPackingDecoder {
             } else {
                 for run in runs {
                     let start = out.len();
-                    out.resize(start + (run.end - run.start) as usize, T::default());
+                    out.push_n(T::default(), (run.end - run.start) as usize);
                     T::unpack(packed, width, run.start as usize - base, &mut out[start..]);
                     for value in &mut out[start..] {
                         *value = value.add(frame);
@@ -310,7 +311,7 @@ pub(crate) fn emit_selected_from_group<T: Copy>(
     group_vals: &[T],
     group_base_row: u64,
     sub_rows: &RowSet,
-    out: &mut Vec<T>,
+    out: &mut BufferMut<T>,
 ) {
     for r in sub_rows.to_runs_vec() {
         let Range { start, end } = r;

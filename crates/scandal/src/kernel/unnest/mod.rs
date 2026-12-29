@@ -16,7 +16,7 @@ use vortex_array::matcher::Matcher;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{BitBuffer, BufferMut};
+use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 use crate::condition::{Conditions, Snapshot, is_dynamic};
@@ -285,7 +285,7 @@ impl Expansion {
             if map.rows().is_empty() || (!project && self.predicates()?.is_empty()) {
                 (map, None)
             } else {
-                let selected = select_elements(elements, map.rows())?;
+                let selected = select_elements(elements, map.rows(), exec_ctx.allocator())?;
                 let (rows, filtered) =
                     self.predicates()?
                         .select_elements(map.rows().clone(), selected, exec_ctx)?;
@@ -307,7 +307,11 @@ impl Expansion {
 
 /// Compact the physical union before filtering or replaying list views.
 /// Bound sparse selection storage by the smaller of the index and mask sizes.
-fn select_elements(elements: &ArrayRef, rows: &RowSet) -> VortexResult<ArrayRef> {
+fn select_elements(
+    elements: &ArrayRef,
+    rows: &RowSet,
+    alloc: &BufferAllocatorRef,
+) -> VortexResult<ArrayRef> {
     let span = rows
         .bounds()
         .ok_or_else(|| vortex_err!("Missing UNNEST elements"))?;
@@ -316,7 +320,7 @@ fn select_elements(elements: &ArrayRef, rows: &RowSet) -> VortexResult<ArrayRef>
         return elements.slice(span.start as usize..span.end as usize);
     }
     if rows.len() <= width / u64::from(u64::BITS) {
-        let mut indices = BufferMut::with_capacity(rows.len() as usize);
+        let mut indices = alloc.with_capacity(rows.len() as usize);
         rows.visit_runs(|run| indices.extend(run));
         return elements
             .take(PrimitiveArray::new(indices.freeze(), Validity::NonNullable).into_array());

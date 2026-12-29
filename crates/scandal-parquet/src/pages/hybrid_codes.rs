@@ -8,7 +8,6 @@ use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
 use scandal::destination::{Destination, IndexSink, IndexStream};
-use vortex_array::validity::Validity;
 #[cfg(test)]
 use vortex_buffer::Buffer;
 use vortex_buffer::{BitBuffer, BufferMut, ByteBuffer, ByteBufferMut};
@@ -56,41 +55,6 @@ impl PageValidity {
     #[must_use]
     pub const fn is_all_present(&self) -> bool {
         matches!(self, Self::NonNullable(_) | Self::AllValid(_))
-    }
-
-    /// Converts this `PageValidity` into a Vortex [`Validity`] matching `target_nullable`.
-    #[must_use]
-    pub fn to_vortex_validity(&self, target_nullable: bool) -> Validity {
-        match self {
-            Self::NonNullable(_) => {
-                if target_nullable {
-                    Validity::AllValid
-                } else {
-                    Validity::NonNullable
-                }
-            }
-            Self::AllValid(_) => {
-                if target_nullable {
-                    Validity::AllValid
-                } else {
-                    Validity::NonNullable
-                }
-            }
-            Self::Nullable {
-                valid,
-                present_count,
-            } => {
-                if *present_count == valid.len() {
-                    if target_nullable {
-                        Validity::AllValid
-                    } else {
-                        Validity::NonNullable
-                    }
-                } else {
-                    Validity::from(valid.clone())
-                }
-            }
-        }
     }
 }
 

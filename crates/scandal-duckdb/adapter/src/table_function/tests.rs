@@ -13,6 +13,7 @@ use vortex::error::vortex_err;
 use vortex::expr::col;
 use vortex::expr::gt;
 use vortex::expr::lit;
+use vortex::expr::proto::ExprSerializeProtoExt;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::operators::{CompareMode, FloatOrder};
 
@@ -140,5 +141,32 @@ fn replay_replaces_only_the_cloned_scans_null_proof() -> VortexResult<()> {
     deserialize(&mut replay, &advisory, &[])?;
     assert!(!rejects(&replay));
     assert!(rejects(&bind));
+    Ok(())
+}
+
+#[test]
+fn replay_rebinds_computed_order_and_preserves_boundary_ties() -> VortexResult<()> {
+    let mut bind = BindState::empty();
+    bind.dtype = DType::Struct(
+        StructFields::from_iter([("a", DType::Primitive(PType::I32, Nullability::Nullable))]),
+        Nullability::NonNullable,
+    );
+    let mut replay = bind.clone();
+    bind.top_n = Some(super::Ranking {
+        keys: vec![super::SortKey {
+            expr: gt(col("a"), lit(3i32)).serialize_proto()?,
+            descending: true,
+            nulls_first: false,
+        }],
+        limit: 7,
+        offset: 4,
+        complete: false,
+    });
+    let bytes = serialize(&bind)?;
+    deserialize(&mut replay, &bytes, &[])?;
+    let top = replay.top_n.as_ref().unwrap().bind(&replay)?;
+    assert_eq!((top.limit, top.offset, top.complete), (7, 4, false));
+    assert!(top.keys[0].descending && !top.keys[0].nulls_first);
+    assert_eq!(top.keys[0].expr, gt(col("a"), lit(3i32)).bind(&bind.dtype)?);
     Ok(())
 }

@@ -7,8 +7,9 @@ use lance_encoding::format::EncodingUtils;
 use lance_encoding::repdef::DefinitionInterpretation as Meaning;
 use scandal::plan::{Children, ColumnPlan as Plan};
 use vortex_array::IntoArray;
-use vortex_array::arrays::BoolArray;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::memory::MemorySessionExt;
+use vortex_buffer::{BitBuffer, BitBufferMut, Buffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::page::Pages;
@@ -26,13 +27,13 @@ pub(crate) struct Parts {
 
 #[derive(PartialEq)]
 pub(super) struct Layer {
-    pub valid: Vec<bool>,
-    pub offsets: Vec<u64>,
+    pub valid: BitBuffer,
+    pub offsets: Buffer<u64>,
 }
 
 impl Layer {
     pub fn flags(&self) -> Arc<Plan> {
-        Plan::resident(BoolArray::from_iter(self.valid.iter().copied()).into_array())
+        Plan::resident(self.valid.clone().into_array())
     }
 }
 
@@ -197,6 +198,7 @@ impl Path {
                 break;
             }
         }
+        let allocator = pages.session.allocator();
         let mut layers = Vec::with_capacity(meanings.len());
         let mut base = 0;
         // Collapse one repeated domain at a time. Retain outer null/empty
@@ -214,8 +216,8 @@ impl Path {
             }
             let end = base + meaning.num_def_levels();
             let limit = end + lance_encoding::repdef::max_visible_level(&meanings[i + 1..]);
-            let mut valid = Vec::new();
-            let mut offsets = Vec::new();
+            let mut valid = BitBufferMut::empty_in(allocator.clone());
+            let mut offsets = allocator.with_capacity(0);
             if meaning.is_list() {
                 let mut child = 0;
                 levels.retain_mut(|(rep, def)| {
@@ -224,7 +226,7 @@ impl Path {
                         *rep -= 1;
                         if *def <= limit {
                             offsets.push(child);
-                            valid.push(
+                            valid.append(
                                 *def <= base
                                     || (*def == end
                                         && matches!(
@@ -252,13 +254,16 @@ impl Path {
                     });
                     vortex_ensure!(items % size == 0, "incomplete fixed-size list");
                 }
-                valid.extend(
-                    levels
-                        .iter()
-                        .filter_map(|&(_, def)| (def <= limit).then_some(def <= base)),
-                );
+                for &(_, def) in &levels {
+                    if def <= limit {
+                        valid.append(def <= base);
+                    }
+                }
             }
-            layers.push(Layer { valid, offsets });
+            layers.push(Layer {
+                valid: valid.freeze(),
+                offsets: offsets.freeze(),
+            });
             base = end;
         }
         layers.reverse();

@@ -26,6 +26,9 @@ duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
 
 bool duckdb_vx_interrupted(duckdb_client_context context);
 // The `memory_limit` of the database, in bytes.
+void *duckdb_vx_memory_owner(duckdb_database db, duckdb_client_context context);
+void duckdb_vx_memory_change(void *ptr, int64_t delta);
+void duckdb_vx_memory_release(void *ptr);
 uint64_t duckdb_vx_memory_limit(duckdb_client_context context, uintptr_t *manager);
 typedef struct {
     const char *path;

@@ -342,7 +342,8 @@ impl<W> Arrived<'_, W> {
             )?;
         }
         // Repeat the preceding boundary, never the first list's elements.
-        let ends = if let Some(live) = visible
+        let mut offsets = ctx.allocator().with_capacity(selected.len() as usize + 1);
+        if let Some(live) = visible
             && live.len() < selected.len()
         {
             let mask = selected.subset_positional_mask(&live);
@@ -351,10 +352,11 @@ impl<W> Arrived<'_, W> {
                 i += usize::from(ok);
                 ends[i]
             });
-            PrimitiveArray::from_iter(std::iter::once(0).chain(boundaries))
+            offsets.extend(std::iter::once(0).chain(boundaries));
         } else {
-            PrimitiveArray::new(vortex_buffer::Buffer::from(ends), Validity::NonNullable)
-        };
+            offsets.extend_from_slice(&ends);
+        }
+        let ends = PrimitiveArray::new(offsets.freeze(), Validity::NonNullable);
         Ok(Some(
             ListArray::try_new(values, ends.into_array(), Validity::NonNullable, ctx)?.into_array(),
         ))

@@ -767,7 +767,8 @@ impl Scheduler {
                 self.program.rates[&Work(Goal::Host)].returned(rows, ns);
             }
         }
-        if let Some((out, _, inputs)) = self.output.pop() {
+        if let Some((mut out, _, inputs)) = self.output.pop() {
+            out.array = crate::decode::prepare::handoff(out.array, &self.program.ctx)?;
             *left = Some((now(), inputs));
             return Ok(Progress::Output(out));
         }

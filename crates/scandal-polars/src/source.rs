@@ -15,6 +15,7 @@ use scandal::plan::{
 use scandal::scan::LinkEstimate;
 use std::time::UNIX_EPOCH;
 use url::Url;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{dtype::DType, expr::BoundExpression};
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::Alignment;
@@ -47,6 +48,7 @@ impl Bound {
                 let input = Arc::new(Input {
                     files: Files::from_plan(&plan, |path| local(&path))?,
                     alignment: *alignment,
+                    allocator: host.session.allocator(),
                 });
                 Ok((input, plan))
             }
@@ -105,7 +107,11 @@ impl LookupHost for Host {
     }
 
     fn whole(&self, path: String, parse: Parser) -> VortexResult<(Arc<Value>, ())> {
-        let input = Input::new(vec![local(&path)?], Alignment::none());
+        let input = Input::new(
+            vec![local(&path)?],
+            Alignment::none(),
+            self.session.allocator(),
+        );
         let mut reader = Reader::default();
         input.read(
             &mut reader,
@@ -134,7 +140,7 @@ impl LookupHost for Host {
             .iter()
             .map(|s| local(s))
             .collect::<VortexResult<_>>()?;
-        let input = Input::new(paths, Alignment::none());
+        let input = Input::new(paths, Alignment::none(), self.session.allocator());
         if immutable {
             input.files.publish_immutable();
         }
@@ -160,7 +166,12 @@ impl Host {
                         local(path)
                     })
                     .collect::<VortexResult<_>>()?;
-                let input = Input::with_args(paths, reader.alignment(), &cache_args(&options));
+                let input = Input::with_args(
+                    paths,
+                    reader.alignment(),
+                    self.session.allocator(),
+                    &cache_args(&options),
+                );
                 let session = self.session.clone();
                 let plan = input.listing(self, move |span| reader.open(span, &session))?;
                 Bound::Files(input, plan)

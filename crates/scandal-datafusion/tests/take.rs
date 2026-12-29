@@ -8,6 +8,7 @@ use arrow_array::types::{Int64Type, UInt64Type};
 use arrow_array::{Int64Array, RecordBatch};
 use datafusion::common::{Result, exec_datafusion_err};
 use datafusion::execution::TaskContext;
+use datafusion::physical_plan::{ExecutionPlan, execution_plan::SchedulingType};
 use parquet::arrow::ArrowWriter;
 use scandal::plan::Directory;
 use scandal_datafusion::{ScandalTable, Take, TakeBatch};
@@ -199,7 +200,28 @@ async fn sql_positions() -> Result<()> {
             sql.contains(" join ") && !sql.contains("left"),
             "{sql}"
         );
-        let out = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+        fn gather(plan: &Arc<dyn ExecutionPlan>) -> Option<&dyn ExecutionPlan> {
+            if plan.name() == "PositionGather" {
+                return Some(plan.as_ref());
+            }
+            plan.children().into_iter().find_map(gather)
+        }
+        let out = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        if let Some(node) = gather(&plan) {
+            assert_eq!(
+                (
+                    node.maintains_input_order(),
+                    node.properties().scheduling_type,
+                    node.metrics().and_then(|m| m.output_rows())
+                ),
+                (
+                    vec![true],
+                    SchedulingType::Cooperative,
+                    Some(expected.len())
+                ),
+                "{display}"
+            );
+        }
         let got: Vec<_> = out
             .iter()
             .flat_map(|b| {

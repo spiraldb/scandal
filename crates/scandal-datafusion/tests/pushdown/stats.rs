@@ -5,7 +5,7 @@ use datafusion::common::stats::Precision;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 
 #[tokio::test]
-async fn estimates_follow_projection_and_scalar_reduction() {
+async fn estimates_follow_pushdowns() {
     let dir = TempDir::new().unwrap();
     let (paths, _) = write_probe_files(&dir, 1, 2000);
     let table = ScandalTable::open(paths, scandal_formats::defaults())
@@ -31,6 +31,8 @@ async fn estimates_follow_projection_and_scalar_reduction() {
         for (sql, marker) in [
             ("SELECT x > 42 AS flag, k AS key FROM t", "emit=project"),
             ("SELECT sum(x) FROM t WHERE k > 13", "emit=aggregate"),
+            ("SELECT k, count(*) FROM t GROUP BY k", "emit=group_by"),
+            ("SELECT k, unnest(xs) FROM t", "emit=unnest"),
         ] {
             let plan = ctx
                 .sql(sql)
@@ -61,6 +63,20 @@ async fn estimates_follow_projection_and_scalar_reduction() {
                         Precision::Absent
                     }
                 );
+            } else if matches!(marker, "emit=group_by" | "emit=unnest") {
+                // Partial groups may repeat. A list can be empty or have
+                // many elements. Only the parent bounds survive both.
+                assert_eq!(total.num_rows, Precision::Absent);
+                let key = &total.column_statistics[0];
+                assert_eq!(
+                    key.min_value,
+                    Precision::Inexact(ScalarValue::Int64(Some(1)))
+                );
+                assert_eq!(
+                    key.max_value,
+                    Precision::Inexact(ScalarValue::Int64(Some(1999)))
+                );
+                assert_eq!(key.null_count, Precision::Absent);
             } else {
                 let n = scan.properties().partitioning.partition_count();
                 assert_eq!(total.num_rows, Precision::Exact(n));

@@ -24,6 +24,7 @@ use vortex::scalar::Scalar;
 use vortex::scan::selection::Selection;
 use vortex_utils::aliases::hash_set::HashSet;
 
+use crate::convert::ConvertCtx;
 use crate::convert::FilterConjuncts;
 use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
@@ -203,6 +204,24 @@ fn push_filter_expr(filter_exprs: &mut Vec<Expression>, expr: &Expression) {
 }
 
 impl FilterConjuncts {
+    pub(crate) fn collect_multi<'a>(
+        &mut self,
+        filters: &TableFilterSetRef,
+        field: impl Fn(u64) -> Option<&'a DuckdbField>,
+    ) -> VortexResult<()> {
+        // References are local to the filter. Map through the GET's projection
+        // to the stored columns before applying output expressions.
+        for (expr, slots) in filters.multi() {
+            let columns = slots
+                .into_iter()
+                .map(|slot| Some(col(field(slot)?.name.as_str())))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| vortex_err!("invalid multi-column filter projection"))?;
+            self.collect_bound_filter(expr, ConvertCtx::References(&columns))?;
+        }
+        Ok(())
+    }
+
     fn bind(
         mut self,
         dtype: &DType,
@@ -238,6 +257,10 @@ impl Filter {
         let mut filters = FilterConjuncts::default();
         let mut unnest_elem_filter_exprs = Vec::new();
         if let Some(filter) = table_filter_set {
+            filters.collect_multi(filter, |slot| {
+                let field = column_ids.get(usize::try_from(slot).ok()?)?;
+                column_fields.get(usize::try_from(*field).ok()?)
+            })?;
             for (idx, ex) in filter.into_iter().filter(|(idx, _)| {
                 let idx_u: usize = idx.as_();
                 !is_virtual_column(column_ids[idx_u])

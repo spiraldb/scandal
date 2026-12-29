@@ -13,11 +13,10 @@ use crate::{BlockPayloadMap, DuckDbCompression, DuckDbSegmentDesc};
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::kernel::RowSet;
 use scandal::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Cuts, Need, Opening, Run, Step};
-use vortex_array::arrays::ChunkedArray;
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::DType;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::column::{Blocks, Column, Payloads};
@@ -162,7 +161,7 @@ pub(crate) fn refine(column: &Arc<Column>, part: usize, inputs: Blocks) -> Cell<
             vectors,
         });
         let mut leaves: Vec<Arc<Plan>> = (0..codec.vectors.len())
-            .map(|at| codec.vector_plan(at, Payloads::default()))
+            .map(|at| codec.vector_plan(at, Payloads::new(&column)))
             .collect::<VortexResult<_>>()?;
         let mut plan = if leaves.len() == 1 {
             match Arc::try_unwrap(leaves.remove(0)) {
@@ -351,63 +350,44 @@ impl Codec for ZstdSegment {
         ))
     }
 
-    fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let dtype = self.dtype();
         let check_utf8 = dtype.is_utf8();
-        let mut chunks = Vec::with_capacity(run.iter().len());
-        for piece in run.iter() {
-            let selected = piece.mask.true_count();
-            let mut builder = VarBinViewBuilder::with_capacity_in(
-                dtype.clone(),
-                selected,
-                BufferAllocatorRef::statically_allocated(),
+        let mut builder =
+            VarBinViewBuilder::with_capacity_in(dtype, run.selected(), ctx.allocator().clone());
+        for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
+            let opened = piece.opened;
+            let vec_rows = self.vectors[opened.index].rows;
+            let (start, end) = (
+                usize::try_from(piece.rows.start)?,
+                usize::try_from(piece.rows.end)?,
             );
-            if selected > 0 {
-                let opened = piece.opened;
-                let vec_rows = self.vectors[opened.index].rows;
-                let (start, end) = (
-                    usize::try_from(piece.rows.start)?,
-                    usize::try_from(piece.rows.end)?,
-                );
-                vortex_ensure!(
-                    start <= end && end <= vec_rows && piece.mask.len() == end - start,
-                    "DuckDB ZSTD piece range {}..{} invalid for vector of {} rows",
-                    piece.rows.start,
-                    piece.rows.end,
-                    vec_rows
-                );
-                for (i, row) in (start..end).enumerate() {
-                    if !piece.mask.value(i) {
-                        continue;
-                    }
-                    if !opened.valid.is_valid(row) {
-                        builder.append_null();
-                        continue;
-                    }
-                    let bytes = opened
-                        .raw
-                        .get(opened.offsets[row]..opened.offsets[row + 1])
-                        .ok_or_else(|| vortex_err!("DuckDB ZSTD string slice out of bounds"))?;
-                    if check_utf8 && std::str::from_utf8(bytes).is_err() {
-                        vortex_bail!("Invalid UTF-8 in DuckDB ZSTD string at row {row}");
-                    }
-                    builder.append_value(bytes);
+            vortex_ensure!(
+                start <= end && end <= vec_rows && piece.mask.len() == end - start,
+                "DuckDB ZSTD piece range {}..{} invalid for vector of {} rows",
+                piece.rows.start,
+                piece.rows.end,
+                vec_rows
+            );
+            for (i, row) in (start..end).enumerate() {
+                if !piece.mask.value(i) {
+                    continue;
                 }
+                if !opened.valid.is_valid(row) {
+                    builder.append_null();
+                    continue;
+                }
+                let bytes = opened
+                    .raw
+                    .get(opened.offsets[row]..opened.offsets[row + 1])
+                    .ok_or_else(|| vortex_err!("DuckDB ZSTD string slice out of bounds"))?;
+                if check_utf8 && std::str::from_utf8(bytes).is_err() {
+                    vortex_bail!("Invalid UTF-8 in DuckDB ZSTD string at row {row}");
+                }
+                builder.append_value(bytes);
             }
-            chunks.push(builder.finish());
         }
-        if chunks.is_empty() {
-            return Ok(VarBinViewBuilder::with_capacity_in(
-                dtype,
-                0,
-                BufferAllocatorRef::statically_allocated(),
-            )
-            .finish());
-        }
-        if chunks.len() == 1 {
-            return Ok(chunks.remove(0));
-        }
-        Ok(ChunkedArray::try_new(chunks, dtype)?.into_array())
+        Ok(builder.finish())
     }
 }
 

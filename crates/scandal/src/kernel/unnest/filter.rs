@@ -5,17 +5,21 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{DictArray, Filter, PrimitiveArray, RunEnd, StructArray};
 use vortex_array::matcher::Matcher;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_buffer::{BitBuffer, BitBufferMut};
+use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use super::output::build_ends_array;
 use super::output::wrap_in_run_end;
 
-fn compact_run_ends<E: Copy + TryInto<usize>>(ends: &[E], bits: &BitBuffer) -> (ArrayRef, Mask) {
+fn compact_run_ends<E: Copy + TryInto<usize>>(
+    ends: &[E],
+    bits: &BitBuffer,
+    alloc: &BufferAllocatorRef,
+) -> (ArrayRef, Mask) {
     let total_len = bits.len();
     let mut new_ends_u64: Vec<u64> = Vec::with_capacity(ends.len());
-    let mut run_keep_bits = BitBufferMut::with_capacity(ends.len());
+    let mut run_keep_bits = BitBufferMut::with_capacity_in(ends.len(), alloc.clone());
     let mut new_cum = 0_u64;
     let mut set_iter = bits.set_indices();
     let mut cur = set_iter.next();
@@ -40,7 +44,7 @@ fn compact_run_ends<E: Copy + TryInto<usize>>(ends: &[E], bits: &BitBuffer) -> (
         }
     }
 
-    let new_ends_arr = build_ends_array(&new_ends_u64, new_cum);
+    let new_ends_arr = build_ends_array(&new_ends_u64, new_cum, alloc);
     let run_keep_mask = Mask::from_buffer(run_keep_bits.freeze());
     (new_ends_arr, run_keep_mask)
 }
@@ -57,13 +61,13 @@ pub(super) fn filter_virtual_row_preserving_run_end(
         Mask::Values(values) => {
             let bits = values.bit_buffer();
             vortex_array::match_each_integer_ptype!(ends_prim.ptype(), |E| {
-                compact_run_ends(ends_prim.as_slice::<E>(), bits)
+                compact_run_ends(ends_prim.as_slice::<E>(), bits, exec_ctx.allocator())
             })
         }
         _ => {
             let bits = post_mask.to_bit_buffer();
             vortex_array::match_each_integer_ptype!(ends_prim.ptype(), |E| {
-                compact_run_ends(ends_prim.as_slice::<E>(), &bits)
+                compact_run_ends(ends_prim.as_slice::<E>(), &bits, exec_ctx.allocator())
             })
         }
     };

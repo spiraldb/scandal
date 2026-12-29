@@ -32,7 +32,6 @@ use crate::duckdb::duckdb_vector_size;
 use vortex::session::VortexSession;
 
 pub(crate) use self::readers::Reader;
-pub(crate) type TakeState = Option<(Arc<scandal::gather::Gather>, Arc<crate::native_io::Latch>)>;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
@@ -43,6 +42,7 @@ use crate::native_io::ReaderScan;
 use crate::registration::Source;
 use crate::table_function::Cardinality;
 use crate::{BindInput, TableScan};
+pub(crate) use scan::TakeState;
 
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
@@ -166,6 +166,7 @@ pub(crate) fn table_scan_init_global(
     table: &TableBindState,
     init_input: &TableInitInput,
     output_limit: Option<u64>,
+    ordered: bool,
 ) -> VortexResult<TableGlobalState> {
     // A direct table function emits only the requested columns, in projection
     // order. Filters still address the complete scan column list.
@@ -201,7 +202,9 @@ pub(crate) fn table_scan_init_global(
             })
         })
         .collect::<Vec<_>>();
-    let engine = table.source.start(init_input, output, output_limit)?;
+    let engine = table
+        .source
+        .start(init_input, output, output_limit, ordered)?;
     Ok(TableGlobalState {
         max_threads: if matches!(engine, Engine::Metadata(_)) {
             1
@@ -209,7 +212,9 @@ pub(crate) fn table_scan_init_global(
             init_input.max_threads() as u64
         },
         engine,
-        cache: Arc::default(),
+        cache: Arc::new(ConversionCache::accounted(crate::allocator::Account::new(
+            init_input.client_context(),
+        ))),
         session: table.bind.session.clone(),
         sums,
     })
@@ -224,6 +229,15 @@ enum LocalWorker {
 pub(crate) struct TableLocalState {
     worker: Option<LocalWorker>,
     output: Output,
+}
+
+impl TableLocalState {
+    pub(crate) fn partition(&self) -> (u64, usize) {
+        match &self.worker {
+            Some(LocalWorker::Scan(worker)) => (worker.sequence, worker.file),
+            _ => (0, 0),
+        }
+    }
 }
 
 struct Output {

@@ -22,6 +22,24 @@ use crate::lifetime_wrapper;
 lifetime_wrapper!(TableFilterSet, cpp::duckdb_vx_table_filter_set, |_| {});
 
 impl TableFilterSetRef {
+    pub(crate) fn multi(&self) -> impl Iterator<Item = (&ExpressionRef, Vec<idx_t>)> {
+        (0..).map_while(|i| {
+            let mut count = 0;
+            // SAFETY: DuckDB owns the immutable set and its expressions throughout
+            // binding. The filter supplies the number of referenced columns.
+            unsafe {
+                let expr = cpp::duckdb_vx_multi_filter(self.as_ptr(), i, &raw mut count);
+                if expr.is_null() {
+                    return None;
+                }
+                let columns = (0..count)
+                    .map(|j| cpp::duckdb_vx_multi_column(self.as_ptr(), i, j))
+                    .collect();
+                Some((Expression::borrow(expr), columns))
+            }
+        })
+    }
+
     pub fn get(&self, index: u64) -> Option<(idx_t, &TableFilterRef)> {
         let mut filter_set: duckdb_vx_table_filter = ptr::null_mut();
 
@@ -180,9 +198,9 @@ impl TableFilterRef {
                 };
                 TableFilterClass::ExpressionRef(expr)
             }
-            cpp::DUCKDB_VX_TABLE_FILTER_TYPE::DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER => {
-                // TODO(aduffy): actually extract these parameters
-                TableFilterClass::Bloom
+            cpp::DUCKDB_VX_TABLE_FILTER_TYPE::DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER
+            | cpp::DUCKDB_VX_TABLE_FILTER_TYPE::DUCKDB_VX_TABLE_FILTER_TYPE_PREFIX_RANGE_FILTER => {
+                TableFilterClass::LegacyJoin
             }
         }
     }
@@ -209,7 +227,7 @@ pub enum TableFilterClass<'a> {
     InFilter(Values<'a>),
     Dynamic(DynamicFilter),
     ExpressionRef(&'a ExpressionRef),
-    Bloom,
+    LegacyJoin,
 }
 
 pub struct ConstantComparison<'a> {

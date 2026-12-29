@@ -40,7 +40,7 @@ File scans accept a local path or a glob in lexical order. Python glob expansion
 
 Set `POLARS_MAX_THREADS` before importing Polars. A shared scan pool follows the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
 
-Polars passes column names, a filter, a source prefix and a batch size hint. ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. ScanDAL sets a sorted hint only when the bound input proves a compatible order.
+Polars passes column names, a filter, a source prefix and a batch size hint (ScanDAL ignores the batch size hint so pages are not split across exports). ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. ScanDAL sets a sorted hint only when the bound input proves a compatible order.
 
 ## Push operations into the scan
 
@@ -60,7 +60,7 @@ with pl.Config(engine_affinity=scandal.StreamingEngine()):
 ```
 
 Both local engines use the optimized plan exposed by Polars 2.2. Streaming and
-`scandal.collect(lf)` recognize whole plans. Explicit `engine="in-memory"`
+`scandal.collect(lf)` recognize whole plans. `scandal.collect(lf, engine="in-memory")`
 or `lf.collect(engine=scandal.InMemoryEngine())` can also replace a subtree
 under other Polars operations. Each such replacement materializes a DataFrame.
 The engines support synchronous collection. A plan built by a Polars function
