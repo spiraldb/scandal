@@ -1,4 +1,4 @@
-//! Core ScanDAL scalar functions reusable across DataFusion, DuckDB, and C-FFI hosts.
+//! ScanDAL scalar functions shared by the DataFusion and DuckDB hosts.
 
 pub mod utf8_prefix_in;
 pub mod wrapping_math;

@@ -1,5 +1,4 @@
-//! Native expression conversion independent of file readers.
-//!
+//! Native expression conversion and projection splitting for DataFusion.
 
 use std::any::Any;
 use std::sync::Arc;

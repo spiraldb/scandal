@@ -22,7 +22,7 @@ datafusion-physical-expr-common.workspace = true
 arrow-array.workspace = true
 arrow-cast.workspace = true
 rustc-hash.workspace = true
-vortex = { workspace = true, features = ["tokio", "files", "object_store", "zstd"] }
+vortex.workspace = true
 vortex-datafusion.workspace = true
 vortex-expr.workspace = true
 vortex-parquet-variant.workspace = true
@@ -45,6 +45,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+vortex = { workspace = true, features = ["tokio", "files", "object_store", "zstd"] }
 apache-avro = "0.22"
 roaring.workspace = true
 serde_json = "1"
