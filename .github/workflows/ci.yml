@@ -136,13 +136,13 @@ jobs:
         run: |
           cargo test --profile ci --locked -p scandal --no-default-features --features loom --lib loom \
             -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom.log"
-          scripts/check-loom-log.sh "$RUNNER_TEMP/loom.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom.log" 'kernel::cursor::.*' 'sync::flight::.*' 'sync::waiter::.*' 'scan::steal::.*'
       - name: Loom models of scandal-next
         shell: bash
         run: |
           cargo test --profile ci --locked -p scandal-next --features loom --lib loom_ \
-            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-next.log"
-          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-next.log" scan::readers::models
+            -- values::models:: --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-next.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-next.log" scan::readers::models values::models
       - name: Loom models of scandal-next-core
         shell: bash
         run: |
