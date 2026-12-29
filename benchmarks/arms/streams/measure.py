@@ -58,9 +58,9 @@ async def run(host,fmt,far,arm,n):
         env['STREAMS']=str(n)
         if far:env['DELAY_ROOT']=str(root)
         paths=[p.stem+'='+('test://tables/'+p.name if far else str(p)) for p in root.glob('*.'+fmt) if p.stem!='region']
-        cmd=[bin_dir/'compare','queries',*paths,'--engines',{'native':'df' if fmt=='parquet' else 'v2','current':'old','next':'cursor'}[arm]]
+        cmd=[bin_dir/'compare','queries',*paths,'--engines',{'native':'df' if fmt=='parquet' else 'v2','next':'cursor'}[arm]]
     else:
-        reader={'native':'read','current':'scandal','next':'next'}[arm]
+        reader={'native':'read','next':'next'}[arm]
         cmd=[bin_dir/'duckdb_native_suites','streams',reader,fmt,url if far else root,str(n)]
     proc=await asyncio.create_subprocess_exec('/usr/bin/time','-f','%M','-o','rss','taskset','-c','0-7',*cmd,cwd=root,env=env,stdout=-1,start_new_session=True)
     elapsed=cpu=hits=0
@@ -97,7 +97,7 @@ async def main():
     for host in ('duck','df'):
         for fmt in ('parquet','vortex'):
             for far in (0,1):
-                for arm in ('native','current','next'):
+                for arm in ('native','next'):
                     for n in (1,4,16):
                         tag=f'{host}-{fmt}-{far}-{arm}-{n}'
                         if len(sys.argv)>3 and not re.fullmatch(sys.argv[3],tag):continue

@@ -14,29 +14,29 @@ class Comparison(unittest.TestCase):
     def test_rotation_and_resume(self):
         args = Namespace(proof=True)
         jobs = list(run.jobs(args))
-        self.assertEqual(len(set(jobs)), 336)
-        self.assertEqual([j[4] for j in jobs[:9:3]], [run.CURSOR, run.OLD, "DataFusion\'s own reader"])
+        self.assertEqual(len(set(jobs)), 240)
+        self.assertEqual([j[4] for j in jobs[:2]], [run.CURSOR, "DataFusion\'s own reader"])
         with TemporaryDirectory() as tmp, chdir(tmp):
             Path("samples").mkdir()
             def record(job, digest):
                 record = dict(answer=digest, stats=[(3, 1, 2)[job[-1]], 4, 5, 6, 7, ""])
                 run.checkpoint(job).write_text(json.dumps(record))
-            for job in jobs[:8]:
+            for job in jobs[:5]:
                 record(job, "correct")
             run.report(args)
             self.assertEqual(len(Path("results.csv").read_text().splitlines()), 1)
-            record(jobs[8], "different")
-            self.assertEqual(run.report(args)[0][-1], [jobs[8][4]])
-            record(jobs[8], "correct")
+            record(jobs[5], "different")
+            self.assertEqual(run.report(args)[0][-1], [jobs[5][4]])
+            record(jobs[5], "correct")
             self.assertFalse(run.report(args))
             with open("results.csv") as f:
                 rows = list(csv.DictReader(f))
-            self.assertEqual([r["wall_ms"] for r in rows], ["2"] * 3)
+            self.assertEqual([r["wall_ms"] for r in rows], ["2"] * 2)
             self.assertTrue(all(r["rows_handed_over"] == "" for r in rows))
 
     def test_full_matrix(self):
         jobs = list(run.jobs(Namespace(proof=False)))
-        self.assertEqual(len(set(jobs)), 3402)
+        self.assertEqual(len(set(jobs)), 2430)
         for host, fmt, q, w, arm, rep in jobs:
             if w != 8:
                 self.assertIn(q, run.SHORT)

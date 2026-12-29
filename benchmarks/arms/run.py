@@ -25,14 +25,11 @@ SHORT = "T1 T6 T9 T18 C2 C13 C20 C24".split()
 HOSTS = ("DataFusion", "DuckDB")
 FORMATS = ("Parquet", "Vortex")
 V1, V2 = "Vortex V1", "Vortex V2"
-CURSOR, OLD = "cursor", "current Scandal"
+CURSOR = "cursor"
 
 
 def sql_queries():
-    # Same DataFusion queries and deterministic tie breaks as the two-engine suite.
-    tp = (ROOT / "crates/scandal-bench/src/tpch_gen.rs").read_text()
-    queries = {"T" + n: sql for n, sql in re.findall(r'"Q(\d+)",\s*"([^"]+)"', tp)}
-    queries["T11"] += ", ps_partkey"
+    queries = json.loads((ROOT / "benchmarks/sql/tpch.json").read_text())
     cb = (ROOT / "benchmarks/sql/clickbench_queries.sql").read_text()
     for i, line in enumerate(filter(str.strip, cb.splitlines())):
         sql = line.split(";")[0]
@@ -61,7 +58,7 @@ def inputs(fmt, click):
 
 
 def arms(host, fmt):
-    names = [CURSOR, OLD]
+    names = [CURSOR]
     return names + ([V1, V2] if fmt == "Vortex" else [host + "'s own reader"])
 
 
@@ -74,14 +71,14 @@ def invoke(host, fmt, q, workers, arm, sql):
     click = q.startswith("C")
     files = inputs(fmt, click)
     if host == "DataFusion":
-        mode = {CURSOR: "cursor", OLD: "old", V2: "v2"}.get(arm, "df")
+        mode = {CURSOR: "cursor", V2: "v2"}.get(arm, "df")
         tables = ["hits=" + ",".join(map(str, files))] if click else [f"{p.stem}={p}" for p in files]
         Path("query.sql").write_text(f"-- {q}\n{sql};\n")
         cmd = [BIN / "compare", "query.sql", *tables, "--partitions", workers, "--engines", mode]
     else:
         native = arm in (V1, V2)
         binary = "vortex_native_suites" if native else "duckdb_native_suites"
-        env["MODES"] = {CURSOR: "cursor", OLD: "scandal"}.get(arm, "read")
+        env["MODES"] = {CURSOR: "cursor"}.get(arm, "read")
         env["VORTEX_SCAN_V2"] = str(int(arm == V2))
         suite = fmt.lower() if click else ("tpchv" if fmt == "Vortex" else "tpch")
         stem = files[0].parent
@@ -193,7 +190,7 @@ def main():
     files = [p for fmt in FORMATS for click in (False, True) for p in inputs(fmt, click)]
     binaries = [BIN / n for n in ("compare", "duckdb_native_suites", "vortex_native_suites")]
     stamp = {}
-    for p in binaries + [HERE / "run.py", BENCH / "sql/clickbench_queries.sql", *sorted((BENCH / "sql/tpch").glob("q*.sql"))]:
+    for p in binaries + [HERE / "run.py", ROOT / "benchmarks/sql/tpch.json", BENCH / "sql/clickbench_queries.sql", *sorted((BENCH / "sql/tpch").glob("q*.sql"))]:
         with p.open("rb") as source:
             stamp[str(p)] = hashlib.file_digest(source, "sha256").hexdigest()
     stamp.update({str(p): [p.stat().st_size, p.stat().st_mtime_ns] for p in files})
@@ -205,7 +202,7 @@ def main():
         Path("manifest.tmp").write_text(json.dumps(stamp, indent=2))
         Path("manifest.tmp").replace(manifest)
     Path("samples").mkdir(exist_ok=True)
-    cmd = [SN / "quiet.sh", "timeout", "-k", "2", "112", sys.executable, HERE / "run.py", "--session"]
+    cmd = [SN / "quiet.sh", "timeout", "-k", "2", "112", sys.executable, HERE / "run.py", ROOT / "benchmarks/sql/tpch.json", "--session"]
     if args.proof:
         cmd.append("--proof")
     remaining = lambda: sum(not checkpoint(j).exists() for j in jobs(args))
