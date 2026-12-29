@@ -245,7 +245,7 @@ prices coalescing from observed transfers. Each remote binding scopes its
 cache to its own clients. Listing revisions pin the bytes of each object.
 Table metadata resolves inside the binding's storage authority.
 
-Polars' `register_io_source` supplies projected names (including predicate inputs),
+Polars' Python IO plugin supplies projected names (including predicate inputs),
 a predicate, a prefix length and a batch size hint. The package splits top-level
 row-local conjunctions and retains the original Polars expressions for residuals.
 ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
@@ -282,6 +282,28 @@ the first data column still reads its values.
 
 #### Join planning and synchronous pushdowns
 
+Ordinary synchronous collection and the ScanDAL engines can transfer integer
+keys between scans. The optimized visitor traces equal, unchanged keys through
+column aliases, row-local filters, unsliced sorts, sorted hints, caches and
+ordinary group keys with group-local reductions. Inner and semi joins allow
+both directions. Left and anti joins can filter the right input. A right join
+can filter the left input. Only the preserved side carries keys past an outer
+join. Full joins, cross joins, windows, slices and computed keys stop transfer.
+The visitor omits uniqueness validation, so the frame must also establish that
+every join uses `validate="m:m"`. Row indices, unions and unknown provenance
+disable the rule.
+
+The IO plugin uses `LazyFrame._scan_python_function` with a callable that
+Polars can copy through its binary plan codec. Each collection gets a private
+callback per binding. The callback retains the bound table. Shared scans can
+use advice valid for every occurrence and never publish a branch's subset.
+A prefix or residual predicate disables transfer on that scan.
+
+After successful exhaustion a scan publishes a bit set or conservative range
+as `Wanted::Candidates`. The scheduler can read key columns early and price
+advice that arrives during execution. No scan waits for a partner. Null probes
+always survive. Polars owns the join, tuple equality and requested order.
+
 - **Automatic on `ScanFrame`:**
   - Ordinary `lf.collect()` on Polars’ built-in local engines (`auto`, `streaming`, `in-memory`) inspects direct ranking chains (`sort(...).head(n)`, `top_k`, `bottom_k`, optionally under simple projection) and pushes them to ScanDAL Top-N. Background collection, custom engines, callbacks, and functions returning the base `pl.LazyFrame` bypass this check; no Polars class is modified. Use `lf.as_polars()` for APIs such as `pl.align_frames` that require the exact Polars class.
   - On `ScanFrame.join`, when two direct scans with disjoint schemas join via an unordered, unvalidated (`m:m`) inner join on same-type named columns, a following semi-join on a payload column filters the owning scan first.
@@ -292,7 +314,7 @@ the first data column still reads its values.
   - **Aggregates:** `Emit::Aggregate` emits partial groups for Polars to merge: `len`, `count` (excludes nulls, includes NaNs), wrapping integer `sum` (promoting 8/16-bit integers to `Int64`, zero for empty groups), and `min`/`max` (ignoring float NaNs while tracking non-null counts). Float/decimal sums and `maintain_order` grouping stay in Polars.
   - **Conditional aggregates:** A measure can filter its input or use `when(...).then(...)` with a null default. Integer sums also accept a zero default. Filtered `len` includes matching nulls and filtered `count` excludes them.
   - **Projections, slices, and `explode`:** `Emit::Project` shares DataFusion’s wrapping arithmetic kernel (`+`, `-`, `*`, comparisons, null/NaN checks). Filtered slices use `Wanted::First` through slice end; dense file slices use physical row intervals. Single-column `explode` uses `Emit::Unnest` for dropping null and empty lists, keeping null lists, or keeping both (`keep_empty=True, empty_as_null=False` stays in Polars).
-  - **Semi-join advice:** For a semi-join on same-type integer, float, or string columns from a materialized frame or direct ScanDAL build, ScanDAL passes whole-build key bounds as `Wanted::Candidates` while Polars rechecks tuple equality and preserves requested left order. General joins stay in Polars because inner joins omit `validate` from the visitor (pruning an unmatched duplicate could hide a uniqueness error) and the Python plugin lacks a runtime build-filter callback and planner cardinality hook.
+  - **Semi-join advice:** For a semi-join on same-type integer, float, or string columns from a materialized frame or direct ScanDAL build, ScanDAL passes whole-build key bounds as `Wanted::Candidates` while Polars rechecks tuple equality and preserves requested left order.
   - **Literal `gather`:** Unfiltered dense file prefixes use `Gather` on the pinned plan (negative indices require exact length). Late reads through joins need revision-bound physical ordinals from Polars.
 
 The [SF10 comparison](../benchmarks/polars/README.md) checks ScanDAL against native Parquet with both Polars engines.
