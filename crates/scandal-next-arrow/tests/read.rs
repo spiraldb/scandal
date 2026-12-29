@@ -32,8 +32,8 @@ use arrow_select::filter::filter_record_batch;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
-use scandal::plan::AggRequest;
-use scandal::plan::FieldOrdinal;
+use scandal_next::plan::AggRequest;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Directory, Span};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Stats, Wanted};
@@ -646,7 +646,7 @@ mod extremes;
 
 #[test]
 fn exact_extremes_and_repeated_file() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     extremes::check(&session, |batch| {
         let file = write(std::slice::from_ref(&batch), None);
         let dtype = session.arrow().from_arrow_schema(&batch.schema()).unwrap();
@@ -657,7 +657,7 @@ fn exact_extremes_and_repeated_file() {
 
 #[test]
 fn exact_dictionary_and_parent_nulls() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let entries = Int32Array::from(vec![Some(-99), Some(7), None, Some(99)]);
     let codes = Int8Array::from(vec![Some(1), Some(2), None, Some(1)]);
     let dict = DictionaryArray::<Int8Type>::new(codes, Arc::new(entries));
@@ -702,7 +702,7 @@ mod shares;
 
 #[test]
 fn shares_match_source() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let groups: Vec<_> = (0..3)
         .map(|g| {
             batch(vec![

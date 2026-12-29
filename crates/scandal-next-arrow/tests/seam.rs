@@ -71,7 +71,7 @@ fn write(rng: &mut Rng) -> (Bytes, RecordBatch) {
 
 #[test]
 fn random_ipc() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut total = readers::Totals::default();
     let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
     let count = std::env::var("SCANDAL_CASE_COUNT").map_or(100, |s| s.parse().unwrap());

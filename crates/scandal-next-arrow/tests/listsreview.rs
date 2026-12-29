@@ -13,7 +13,7 @@
 mod image;
 use arrow_array::{ArrayRef, Int32Array, ListArray, RecordBatch, types::Int32Type};
 use arrow_ipc::writer::FileWriter;
-use scandal::FieldOrdinal;
+use scandal_next::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::{Query, Wanted};
@@ -38,7 +38,7 @@ fn ipc_list() {
     let mut w = FileWriter::try_new(Vec::new(), &b.schema()).unwrap();
     w.write(&b).unwrap();
     let bytes = w.into_inner().unwrap();
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let dt = session.arrow().from_arrow_schema(&b.schema()).unwrap();
     let q = Query {
         rows: None,

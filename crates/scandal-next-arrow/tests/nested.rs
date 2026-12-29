@@ -50,7 +50,7 @@ fn write(batch: &RecordBatch, compression: Option<CompressionType>) -> Bytes {
 
 #[test]
 fn random_nested() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let count = std::env::var("NESTED_FILES")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -74,7 +74,7 @@ fn random_nested() {
 
 #[test]
 fn large_fixed_and_overlapping_views() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let item = Arc::new(Field::new("item", DataType::Int32, true));
     let values = Arc::new(Int32Array::from(vec![Some(1), None, Some(3), Some(4)]));
     let view = ListViewArray::new(
@@ -124,7 +124,7 @@ fn large_fixed_and_overlapping_views() {
 
 #[test]
 fn unsupported_before_id() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let binary = FixedSizeBinaryArray::try_from_iter([b"ab", b"cd"].into_iter()).unwrap();
     let id = Arc::new(Int32Array::from(vec![10, 11])) as ArrayRef;
     let unsupported = Arc::new(binary) as ArrayRef;

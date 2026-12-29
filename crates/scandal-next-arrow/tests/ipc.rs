@@ -17,7 +17,7 @@ use arrow_array::{DictionaryArray, Int8Array, Int64Array, RecordBatch, StructArr
 use arrow_cast::cast;
 use arrow_ipc::{root_as_footer, writer::FileWriter};
 use arrow_schema::DataType;
-use scandal::FieldOrdinal;
+use scandal_next::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Directory, Span};
 use scandal_next::scan::{Query as ScanQuery, Wanted};
@@ -60,7 +60,7 @@ fn run(column: arrow_array::ArrayRef) {
 }
 
 fn scan_suffix(bytes: &[u8], batch: &RecordBatch, start: usize) {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let dtype = session.arrow().from_arrow_schema(&batch.schema()).unwrap();
     let scan = ScanQuery {
         rows: None,
