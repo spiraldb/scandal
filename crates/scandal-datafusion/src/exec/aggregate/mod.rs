@@ -10,7 +10,6 @@ use datafusion::common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
-use scandal::kernel::decimal::{DecimalMath, Output};
 use scandal::plan::{
     AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth, TotalOrderFloatExtremum,
     TotalOrderFloatOpts,
@@ -31,7 +30,7 @@ use vortex_array::scalar_fn::{
 };
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_arrow::ExecuteArrowExt;
-use vortex_expr::{Expression, ScalarFnExprExt};
+use vortex_expr::Expression;
 
 use self::distinct::DistinctCount;
 use crate::to_df;
@@ -210,7 +209,7 @@ impl ScandalAggExpr {
             Self::SumExpr {
                 expr, data_type, ..
             } => {
-                let bound = i128_sum_input(expr)
+                let bound = expr
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(to_df)?;
@@ -222,7 +221,7 @@ impl ScandalAggExpr {
                 sum_data_type,
                 ..
             } => {
-                let bound = i128_sum_input(expr)
+                let bound = expr
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(to_df)?;
@@ -264,21 +263,6 @@ impl ScandalAggExpr {
             }
         }
         Ok(())
-    }
-}
-
-/// Arrow checks arithmetic against i128, which can produce 39 digits even
-/// when the SQL precision is capped at 38. Keep them until SUM exports its state.
-fn i128_sum_input(expr: &Expression) -> Expression {
-    match expr.as_opt::<DecimalMath>() {
-        Some(out) if out.dtype.precision() == 38 => DecimalMath.new_expr(
-            Output::checked_i128(out.op, out.dtype.scale()),
-            expr.children()
-                .iter()
-                .map(i128_sum_input)
-                .collect::<Vec<_>>(),
-        ),
-        _ => expr.clone(),
     }
 }
 
@@ -510,15 +494,14 @@ pub fn output_agg_batch(
             ScandalAggExpr::Min { .. }
             | ScandalAggExpr::MinExpr { .. }
             | ScandalAggExpr::Max { .. }
-            | ScandalAggExpr::MaxExpr { .. } => {
-                columns.push(output_scalar(ctx, value.as_ref(), target)?.to_array_of_size(1)?);
-            }
-            ScandalAggExpr::Sum { .. } | ScandalAggExpr::SumExpr { .. } => {
-                columns.push(output_sum(ctx, value.as_ref(), target)?);
+            | ScandalAggExpr::MaxExpr { .. }
+            | ScandalAggExpr::Sum { .. }
+            | ScandalAggExpr::SumExpr { .. } => {
+                columns.push(output_array(ctx, value.as_ref(), target)?);
             }
             ScandalAggExpr::AvgPartial { sum_data_type, .. } => {
                 let count = count_value(value.as_ref())?;
-                let sum = output_sum(ctx, next()?.as_ref(), sum_data_type)?;
+                let sum = output_array(ctx, next()?.as_ref(), sum_data_type)?;
                 columns.push(Arc::new(UInt64Array::from(vec![
                     (count != 0).then_some(count),
                 ])));
@@ -549,13 +532,13 @@ fn count_value(value: Option<&Scalar>) -> DFResult<u64> {
         .ok_or_else(|| DataFusionError::Internal("Invalid COUNT state".into()))
 }
 
-/// DataFusion adds SUM states modulo the accumulator width. A SQL cast
-/// checks precision instead, rejecting even states that later cancel.
+/// Export checked decimal expressions and wrapping SUM states at Arrow's
+/// physical width. A SQL cast would reject values above the precision cap.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "SUM state arithmetic wraps at the accumulator width."
 )]
-pub(super) fn sum_array(array: ArrowArrayRef, target: &DataType) -> DFResult<ArrowArrayRef> {
+pub(super) fn partial_array(array: ArrowArrayRef, target: &DataType) -> DFResult<ArrowArrayRef> {
     if array.data_type() == target {
         return Ok(array);
     }
@@ -593,7 +576,7 @@ pub(super) fn sum_array(array: ArrowArrayRef, target: &DataType) -> DFResult<Arr
     }
 }
 
-fn output_sum(
+fn output_array(
     ctx: &mut ExecutionCtx,
     value: Option<&Scalar>,
     target: &DataType,
@@ -605,7 +588,7 @@ fn output_sum(
         .into_array()
         .execute_arrow(None, ctx)
         .map_err(to_df)?;
-    sum_array(array, target)
+    partial_array(array, target)
 }
 
 pub(crate) fn output_scalar(

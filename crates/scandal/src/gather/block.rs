@@ -451,6 +451,9 @@ impl Work {
                 && (matches!(plan.shape(), Shape::Unopened(_)) || plan.refinement().is_none())
             {
                 let Some(open) = at.plan(cell)? else {
+                    if page.guarded() {
+                        at.flags(&page, &selection()?, None, &mut g.ctx.clone())?;
+                    }
                     return Ok(None);
                 };
                 page = page.descend(plan.refined(open)?, 0);
@@ -485,6 +488,7 @@ impl Work {
                 }
                 Err(e) if short.get() => return Err(e),
                 Ok(None) if layout(g, at, plan, selected.insert(selection()?), width) => {
+                    at.flags(&page, selected.as_ref().unwrap(), None, &mut g.ctx.clone())?;
                     return Ok(None);
                 }
                 _ => {

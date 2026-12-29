@@ -107,8 +107,13 @@ impl Page {
     }
 
     #[cfg(feature = "gather")]
+    pub fn guarded(&self) -> bool {
+        self.flags.is_some()
+    }
+
+    #[cfg(feature = "gather")]
     pub fn independent(&self) -> bool {
-        self.flags.is_none()
+        !self.guarded()
             && matches!(self.values.shape(), Shape::Leaf(_))
             && self.values.refinement().is_none()
     }
@@ -412,29 +417,25 @@ impl<'a, W> Arrived<'a, W> {
             }
         }
         let inner = plan.dtype().is_struct();
+        let descend = |p: &Arc<ColumnPlan>, path, zones| {
+            self.reach(p, path, dtype, flags, validity_only, zones)
+        };
         match plan.shape() {
-            Shape::Unopened(cell) => match self.plan(cell)? {
-                Some(finer) => self.reach(
-                    &plan.refined(finer)?,
-                    path,
-                    dtype,
-                    flags,
-                    validity_only,
-                    zones,
-                ),
-                None => Ok(None),
-            },
-            Shape::Packed(cell) if inner => match self.plan(cell)? {
-                Some(finer) => self.reach(&finer, path, dtype, flags, validity_only, zones),
-                None => Ok(None),
-            },
+            Shape::Unopened(cell) | Shape::Packed(cell)
+                if inner || matches!(plan.shape(), Shape::Unopened(_)) =>
+            {
+                match self.plan(cell)? {
+                    Some(finer) => descend(&plan.refined(finer)?, path, zones),
+                    None => Ok(None),
+                }
+            }
             // A single part speaks of all the rows too.
             Shape::Concat { row_ends, .. } if row_ends.len() == 1 => {
-                self.reach(&plan.get(0)?, path, dtype, flags, validity_only, zones)
+                descend(&plan.get(0)?, path, zones)
             }
             Shape::Concat { row_ends, .. } if inner => {
                 let parts = (0..row_ends.len())
-                    .map(|i| self.reach(&plan.get(i)?, path, dtype, flags, validity_only, None))
+                    .map(|i| descend(&plan.get(i)?, path, None))
                     .collect::<VortexResult<Vec<_>>>()?;
                 parts
                     .into_iter()
@@ -445,15 +446,10 @@ impl<'a, W> Arrived<'a, W> {
             Shape::Validity { valid, .. } if inner && path.is_empty() => {
                 self.reach(&flags(valid, 0), path, dtype, flags, false, None)
             }
-            Shape::Validity { child, valid } if inner => Ok(self
-                .reach(child, path, dtype, flags, validity_only, zones)?
-                .map(|field| {
-                    if matches!(field.shape(), Shape::Leaf(_)) && field.refinement().is_none() {
-                        field
-                    } else {
-                        field.under(flags(valid, path.len()))
-                    }
-                })),
+            Shape::Validity { child, valid } if inner => {
+                Ok(descend(child, path, zones)?
+                    .map(|field| field.under(|| flags(valid, path.len()))))
+            }
             // Keep the field's own validity, including below nullable structs.
             // Its value stream is unnecessary even when the flags have pages.
             Shape::Validity { child, valid } if validity_only => {
@@ -461,14 +457,7 @@ impl<'a, W> Arrived<'a, W> {
                 Ok(Some(plan.with_validity(placeholder, valid.clone())))
             }
             Shape::Struct { .. } => match path.split_first() {
-                Some((field, rest)) => self.reach(
-                    &plan.field(field.0)?,
-                    rest,
-                    dtype,
-                    flags,
-                    validity_only,
-                    zones,
-                ),
+                Some((field, rest)) => descend(&plan.field(field.0)?, rest, zones),
                 None => Ok(Some(all_valid(plan.rows()))),
             },
             _ => Ok(Some(plan.clone())),
@@ -487,12 +476,6 @@ impl<'a, W> Arrived<'a, W> {
         if !rows.overlaps_range(base..base + plan.rows()) {
             return Ok(Some(lists::empty(plan.dtype())));
         }
-        if matches!(plan.shape(), Shape::Validity { .. }) {
-            let selected = rows
-                .intersect(&RowSet::from_range(base..base + plan.rows()))
-                .shifted_back(base);
-            return self.page(&Page::new(plan.clone()), &selected, wanted, ctx);
-        }
         let mut parts = vec![];
         let mut all = self.parts(plan, base, rows, &mut parts)?;
         let mut arrays = Vec::new();
@@ -510,6 +493,26 @@ impl<'a, W> Arrived<'a, W> {
         ))
     }
 
+    pub(crate) fn flags(
+        &self,
+        page: &Page,
+        rows: &RowSet,
+        visible: Option<&RowSet>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let Some((parent, offset)) = &page.flags else {
+            return Ok(None);
+        };
+        let Shape::Validity { valid, .. } = parent.shape() else {
+            unreachable!()
+        };
+        self.hold(parent);
+        let visible = visible.map(|r| r.shifted_forward(*offset)).transpose()?;
+        let mut whole: lists::Wanted = vec![FieldMask::All].into();
+        whole.visible = visible.as_ref();
+        self.chunk(valid, 0, &rows.shifted_forward(*offset)?, &whole, ctx)
+    }
+
     /// Select visible rows before crossing into a child domain. The flags
     /// can span several independently scheduled gather pages. A physical
     /// child under a nullable struct needs placeholders of its original type.
@@ -521,57 +524,44 @@ impl<'a, W> Arrived<'a, W> {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let child = &page.values;
-        let Some((parent, offset)) = &page.flags else {
+        let Some((parent, _)) = &page.flags else {
             return self.chunk(child, 0, rows, wanted, ctx);
         };
-        let Shape::Validity { valid, .. } = parent.shape() else {
-            unreachable!()
-        };
-        let nullable = parent.dtype() != child.dtype();
-        self.hold(parent);
-        let flags = self.chunk(
-            valid,
-            0,
-            &rows.shifted_forward(*offset)?,
-            &vec![FieldMask::All].into(),
-            ctx,
-        )?;
-        // A scalar leaf has no offsets or codes to interpret. It can
-        // start at the same time as its flags and keep its encoding.
-        if nullable && matches!(child.shape(), Shape::Leaf(_)) {
-            let array = self.chunk(child, 0, rows, wanted, ctx)?;
-            return array
-                .zip(flags)
-                .map(|(a, f)| ColumnPlan::mask(a, f, ctx))
-                .transpose();
-        }
-        let Some(flags) = flags else { return Ok(None) };
-        let mask = flags
-            .clone()
-            .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx)?;
-        let live = rows.try_intersect_by_rank(&mask)?;
-        if live.is_empty() {
-            return Ok(Some(lists::unread(parent.dtype(), rows.len())));
-        }
-        let Some(mut array) = self.chunk(child, 0, &live, wanted, ctx)? else {
-            return Ok(None);
-        };
-        if !mask.all_true() {
-            let mut indices = 0u64..;
-            let repeats = mask.iter().map(|visible| {
-                if visible {
-                    indices.next().expect("bounded by page length")
-                } else {
-                    0
+        let flags = self.flags(page, rows, wanted.visible, ctx)?;
+        // Keep physical parent positions until an offset or code changes
+        // domains. A missing mask permits input discovery but no dereference.
+        let local;
+        let mut guarded;
+        let mut demand = wanted;
+        if !matches!(child.shape(), Shape::Leaf(_)) {
+            local = match &flags {
+                Some(flags) => {
+                    let mask = flags
+                        .clone()
+                        .execute::<BoolArray>(ctx)?
+                        .to_mask_fill_null_false(ctx)?;
+                    let live = rows.try_intersect_by_rank(&mask)?;
+                    if live.is_empty() {
+                        return Ok(Some(lists::unread(parent.dtype(), rows.len())));
+                    }
+                    match wanted.visible {
+                        Some(outer) => live.intersect(outer),
+                        None => live,
+                    }
                 }
-            });
-            array = array.take(PrimitiveArray::from_iter(repeats).into_array())?;
+                None => RowSet::empty(),
+            };
+            guarded = wanted.clone();
+            guarded.visible = Some(&local);
+            demand = &guarded;
         }
-        if nullable {
-            array = ColumnPlan::mask(array, flags, ctx)?;
+        let array = self.chunk(child, 0, rows, demand, ctx)?;
+        match array.zip(flags) {
+            Some((a, f)) if parent.dtype() != child.dtype() => {
+                ColumnPlan::mask(a, f, ctx).map(Some)
+            }
+            pair => Ok(pair.map(|(a, _)| a)),
         }
-        Ok(Some(array))
     }
 
     /// The nodes that hold the selected rows, with their first rows. False if a layout is missing.
@@ -644,21 +634,43 @@ impl<'a, W> Arrived<'a, W> {
                 } else {
                     self.chunk(codes, *base, rows, wanted, ctx)?
                 };
-                match codes.zip(entries.map(|v| v.downcast::<Dictionary>().unwrap())) {
-                    Some((codes, dict)) => {
-                        if let Some(array) = crate::destination::Packed::bind(&codes, &dict.array)?
-                        {
-                            Some(array)
-                        } else {
-                            let selected = dict.select(dict.checked(codes, ctx)?)?;
-                            self.dictionary.set(Some(dict));
-                            Some(selected)
-                        }
+                let Some((mut codes, entries)) = codes.zip(entries) else {
+                    return Ok(None);
+                };
+                let dict = entries.downcast::<Dictionary>().unwrap();
+                // Keep codes in the physical child type. Only visible
+                // codes can be used as placeholders under a null.
+                if let Some(active) = wanted.visible {
+                    let (end, last) = run.last().unwrap();
+                    let selected = rows.intersect(&RowSet::from_range(*base..end + last.rows()));
+                    let mask = selected.subset_positional_mask(&selected.intersect(active));
+                    let Some(first) = mask.first() else {
+                        return Ok(Some(lists::unread(plan.dtype(), codes.len() as u64)));
+                    };
+                    if !mask.all_true() {
+                        let indices = mask
+                            .iter()
+                            .enumerate()
+                            .map(|(i, ok)| if ok { i as u64 } else { first as u64 });
+                        codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
-                    None => None,
+                }
+                if let Some(array) = crate::destination::Packed::bind(&codes, &dict.array)? {
+                    Some(array)
+                } else {
+                    let selected = dict.select(dict.checked(codes, ctx)?)?;
+                    self.dictionary.set(Some(dict));
+                    Some(selected)
                 }
             }
-            Shape::Validity { .. } => self.chunk(plan, *base, rows, wanted, ctx)?,
+            Shape::Validity { .. } => {
+                let span = RowSet::from_range(*base..*base + plan.rows());
+                let local = |set: &RowSet| set.intersect(&span).shifted_back(*base);
+                let outer = wanted.visible.map(local);
+                let mut demand = wanted.clone();
+                demand.visible = outer.as_ref();
+                self.page(&Page::new(plan.clone()), &local(rows), &demand, ctx)?
+            }
             Shape::Leaf(first) => {
                 let (mut pieces, mut anywhere, mut count) = (vec![], true, 0);
                 for (base, plan) in run {

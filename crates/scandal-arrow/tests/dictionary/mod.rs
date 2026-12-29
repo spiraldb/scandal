@@ -121,3 +121,41 @@ fn extension_on_dictionary_values() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].column(0).as_ref(), &Int32Array::from(vec![2]));
 }
+
+#[test]
+fn signed_key_under_a_null_struct() {
+    let dict = DictionaryArray::<Int8Type>::new(
+        Int8Array::from(vec![0, 1, 0]),
+        Arc::new(StringArray::from(vec!["a", "b"])),
+    );
+    let parent = StructArray::new(
+        vec![Field::new("d", dict.data_type().clone(), false)].into(),
+        vec![Arc::new(dict)],
+        Some(NullBuffer::from(vec![true, false, true])),
+    );
+    let data = batch(vec![("s", Arc::new(parent))]);
+    let mut file = write(std::slice::from_ref(&data), None);
+    // The IPC writer checks every key. A null struct leaves the child bytes unspecified.
+    let end = file.len() - 10;
+    let len = u32::from_le_bytes(file[end..end + 4].try_into().unwrap()) as usize;
+    let footer = root_as_footer(&file[end - len..end]).unwrap();
+    let block = footer.recordBatches().unwrap().get(0);
+    let start = block.offset() as usize;
+    let body = start + block.metaDataLength() as usize;
+    let header = root_as_message(&file[start + 8..body]).unwrap();
+    let record = header.header_as_record_batch().unwrap();
+    let keys = body + record.buffers().unwrap().get(2).offset() as usize;
+    assert_eq!(file[keys + 1], 1);
+    file[keys + 1] = 0xff;
+    let (out, _, _) = scan(
+        &file,
+        &data.schema(),
+        vec![Path::from(&[FieldOrdinal(0), FieldOrdinal(0)][..])],
+        None,
+    );
+    let result = cast(out[0].column(0), &DataType::Utf8).unwrap();
+    assert_eq!(
+        result.as_ref(),
+        &StringArray::from(vec![Some("a"), None, Some("a")])
+    );
+}

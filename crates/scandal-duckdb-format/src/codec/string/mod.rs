@@ -307,11 +307,11 @@ impl StringDecoder {
     ) -> VortexResult<PrimitiveArray> {
         let mut codes =
             unpack_selected_u32_codes(data, count, width, rows, usize::try_from(rows.len())?)?;
+        apply_validity_to_zero_code(&mut codes, validity);
         vortex_ensure!(
             codes.iter().all(|&c| (c as usize) < len),
             "invalid DuckDB dictionary index"
         );
-        apply_validity_to_zero_code(&mut codes, validity);
         Ok(PrimitiveArray::new(
             Buffer::from(codes),
             Validity::NonNullable,

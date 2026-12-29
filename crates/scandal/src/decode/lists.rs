@@ -19,6 +19,7 @@ use crate::plan::FieldMaskExt;
 #[derive(Clone, Default)]
 pub(crate) struct Wanted<'a> {
     pub masks: Vec<FieldMask>,
+    pub visible: Option<&'a RowSet>,
     pub keep: Option<&'a Keep>,
     pub(crate) limit: Option<u64>,
     pub decode: crate::plan::Decode,
@@ -105,11 +106,21 @@ impl<W> Arrived<'_, W> {
             .len();
         let mut fields = vec![];
         for (i, name) in schema.names().iter().enumerate() {
-            let wanted = wanted.masks.step(&Field::Name(name.clone()));
-            fields.push(if wanted.is_empty() {
+            let masks = wanted.masks.step(&Field::Name(name.clone()));
+            fields.push(if masks.is_empty() {
                 Some(unread(&schema.field_by_index(i).unwrap(), count))
             } else {
-                self.chunk(&plan.field(i)?, base, rows, &wanted.into(), ctx)?
+                self.chunk(
+                    &plan.field(i)?,
+                    base,
+                    rows,
+                    &Wanted {
+                        masks,
+                        visible: wanted.visible,
+                        ..Default::default()
+                    },
+                    ctx,
+                )?
             });
         }
         let Some(fields) = fields.into_iter().collect::<Option<Vec<_>>>() else {
@@ -199,13 +210,21 @@ impl<W> Arrived<'_, W> {
             unreachable!()
         };
         let selected = rows.intersect(&RowSet::from_range(base..base + plan.rows()));
-        let own = selected.shifted_back(base);
+        let visible = wanted.visible.map(|active| selected.intersect(active));
+        let own = visible
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&selected)
+            .shifted_back(base);
         let at = if sizes.is_some() {
             own.clone()
         } else {
             boundaries(&own).map_err(|e| vortex_err!("offsets: {e:?}"))?
         };
-        let whole = &vec![FieldMask::All].into();
+        let whole = &Wanted {
+            visible: visible.as_ref().filter(|set| set.is_empty()),
+            ..vec![FieldMask::All].into()
+        };
         let starts = self.chunk(offsets, 0, &at, whole, ctx)?;
         let lengths = sizes
             .as_ref()
@@ -214,6 +233,9 @@ impl<W> Arrived<'_, W> {
         let (Some(starts), false) = (starts, matches!(lengths, Some(None))) else {
             return Ok(None);
         };
+        if visible.as_ref().is_some_and(RowSet::is_empty) {
+            return Ok(Some(unread(plan.dtype(), selected.len())));
+        }
         let starts = numbers(starts, ctx)?;
         let lengths = lengths.flatten().map(|l| numbers(l, ctx)).transpose()?;
         let mapping = match &lengths {
@@ -319,14 +341,22 @@ impl<W> Arrived<'_, W> {
                 PrimitiveArray::from_iter(map.lists().flat_map(|l| l.elements())).into_array(),
             )?;
         }
+        // Repeat the preceding boundary, never the first list's elements.
+        let ends = if let Some(live) = visible
+            && live.len() < selected.len()
+        {
+            let mask = selected.subset_positional_mask(&live);
+            let mut i = 0;
+            let boundaries = mask.iter().map(|ok| {
+                i += usize::from(ok);
+                ends[i]
+            });
+            PrimitiveArray::from_iter(std::iter::once(0).chain(boundaries))
+        } else {
+            PrimitiveArray::new(vortex_buffer::Buffer::from(ends), Validity::NonNullable)
+        };
         Ok(Some(
-            ListArray::try_new(
-                values,
-                PrimitiveArray::from_iter(ends).into_array(),
-                Validity::NonNullable,
-                ctx,
-            )?
-            .into_array(),
+            ListArray::try_new(values, ends.into_array(), Validity::NonNullable, ctx)?.into_array(),
         ))
     }
 }

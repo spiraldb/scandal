@@ -481,3 +481,39 @@ async fn decimal_totals() {
         }
     }
 }
+
+#[tokio::test]
+async fn decimal_above_precision_within_i128() {
+    let dir = tempdir().unwrap();
+    let (batch, paths) = cases::overflow(dir.path(), 4, 1);
+    let native = SessionContext::new();
+    native.register_batch("t", batch).unwrap();
+    let next = SessionContext::new_with_state(
+        register_rules(SessionStateBuilder::new().with_default_features()).build(),
+    );
+    next.register_table(
+        "t",
+        Arc::new(
+            ScandalTable::open(paths, scandal_formats::defaults())
+                .await
+                .unwrap(),
+        ),
+    )
+    .unwrap();
+    for sql in [
+        "select count(d+d) from t",
+        "select min(d+d) from t",
+        "select max(d+d) from t",
+        "select d+d, count(*) from t group by d+d",
+        "select sum(case when k>0 then d+d else 0 end) from t",
+        "select k, min(d+d) from t group by k",
+    ] {
+        let expected = query(&native, sql, &mut 0).await.unwrap();
+        let mut emitted = 0;
+        let actual = query(&next, sql, &mut emitted).await;
+        assert_eq!(actual.unwrap(), expected, "{sql}");
+        if !sql.contains("case") {
+            assert_eq!(emitted, 1, "{sql}");
+        }
+    }
+}

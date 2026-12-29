@@ -75,3 +75,12 @@ fn independent_dictionaries_slice_validity_in_selection_order() -> VortexResult<
     assert_eq!(values.bytes_at(4).as_slice(), b"b");
     Ok(())
 }
+
+#[test]
+fn null_dictionary_rows_need_no_entry() -> VortexResult<()> {
+    let codes =
+        |validity| StringDecoder::indices(&[255; 8], 1, 2, 3, &RowSet::from_range(0..1), &validity);
+    assert!(codes(DecodedValidity::AllValid).is_err());
+    assert_eq!(codes(DecodedValidity::AllInvalid)?.as_slice::<u32>(), &[0]);
+    Ok(())
+}
