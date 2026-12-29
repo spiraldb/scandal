@@ -14,7 +14,7 @@ use datafusion::physical_expr_common::physical_expr::{
 };
 use datafusion::physical_plan::joins::HashTableLookupExpr;
 use parking_lot::Mutex;
-use scandal_next::compile::membership::prepare_membership;
+use scandal_next::condition::membership::prepare_membership;
 use scandal_next::plan::FieldOrdinal;
 use std::fmt;
 use std::sync::Arc;

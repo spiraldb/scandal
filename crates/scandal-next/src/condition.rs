@@ -1,5 +1,10 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
 mod domain;
+mod dynamic;
+mod intervals;
+pub mod membership;
+pub use dynamic::snapshot_dynamic_expr;
+pub use membership::MembershipClause;
 mod estimate;
 mod keys;
 mod prefix;
@@ -21,8 +26,8 @@ use std::sync::{Arc, OnceLock};
 use crate::DynamicExprUpdates;
 #[cfg(test)]
 use crate::FieldOrdinal;
-use crate::compile::membership::prepare_membership;
-use crate::compile::{DictPushdownCompiler, MembershipClause, ScanMasks};
+use crate::condition::membership::prepare_membership;
+use crate::fields::ScanMasks;
 use crate::kernel::RowSet;
 use crate::kernel::dict_filter::eval_codes_mask;
 use crate::kernel::unnest::Expansion;
@@ -188,7 +193,7 @@ impl Conditions {
                 whole.is_root_bound_to(&schema.root.dtype),
                 "condition is bound to a different root dtype"
             );
-            for expr in Self::split_conjuncts(Some(whole), None).0 {
+            for expr in Self::split_conjuncts(whole) {
                 let id = ConditionId(u32::try_from(conditions.len())?);
                 conditions.push(Condition::compile(id, schema, expr, hint)?);
             }
@@ -695,7 +700,7 @@ impl Proofs {
         fields: &[Arc<Binding>],
     ) -> Self {
         let has_values = has_values(expr);
-        let expr = crate::compile::snapshot_dynamic_expr(expr);
+        let expr = crate::condition::snapshot_dynamic_expr(expr);
         let mut sets = vec![];
         keys::Keys::collect(&expr, &mut sets);
         Self {
@@ -719,7 +724,7 @@ pub(crate) fn may_fail(expr: &BoundExpression) -> bool {
     match expr.as_opt::<Boolean>() {
         Some(BooleanOperator::And | BooleanOperator::Or) => expr.children().iter().any(may_fail),
         _ if expr.is::<DynamicExpression>() => expr.children().iter().any(may_fail),
-        _ => !DictPushdownCompiler::is_infallible_expr(expr),
+        _ => !crate::expr::is_infallible_expr(expr),
     }
 }
 

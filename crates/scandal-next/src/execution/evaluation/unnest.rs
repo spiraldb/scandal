@@ -4,8 +4,8 @@
 use super::lists::Keep;
 use super::*;
 use crate::DynamicExprUpdates;
-use crate::compile::apply_bound_rebound;
 use crate::condition::may_fail;
+use crate::fields::apply_bound_rebound;
 use crate::plan::UnnestSpec;
 use crate::query::BoundQuery;
 use vortex_array::arrays::{BoolArray, ConstantArray, bool::BoolArrayExt};

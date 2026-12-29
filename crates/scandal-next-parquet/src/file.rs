@@ -10,7 +10,7 @@ use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 use parquet::basic::Repetition;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::Type;
-use scandal_next::compile::MembershipClause;
+use scandal_next::condition::MembershipClause;
 use scandal_next::condition::{Membership, ZoneColumns, ZoneTable};
 use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{

@@ -13,7 +13,7 @@ use vortex_mask::Mask;
 
 use super::Expansion;
 use super::filter::{filter_virtual_row_preserving_run_end, materialize_gather_take};
-use crate::compile::{apply_bound_rebound, rebind_bound_expr};
+use crate::fields::{apply_bound_rebound, rebind_bound_expr};
 use crate::kernel::project::{
     apply_bound_with_row_idx, execute_projected_array, expr_contains_row_idx,
 };
@@ -238,7 +238,7 @@ fn finish_unnest_virtual_row(
     let mut active_ends = ends_arr.clone();
     let mut post_run_keep: Option<Mask> = None;
     if let Some(post_expr) = &spec.post_filter {
-        let live_post = crate::compile::snapshot_dynamic_expr(post_expr);
+        let live_post = crate::condition::snapshot_dynamic_expr(post_expr);
         let post = if expr_contains_row_idx(&live_post) {
             let row_ids = wrap_in_run_end(
                 ends_arr.clone(),

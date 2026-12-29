@@ -19,12 +19,12 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBuffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-use crate::compile::{
+use crate::condition::Conditions;
+use crate::fields::{Fields, Input};
+use crate::fields::{
     ScanMasks,
     mask::{UnnestMaskSplit, rebind_bound_expr_to_dtype},
 };
-use crate::condition::Conditions;
-use crate::fields::{Fields, Input};
 use crate::kernel::RowSet;
 use crate::plan::{DynamicExprUpdates, FieldMaskExt, UnnestSpec};
 use filter::materialize_filter_preserving_encodings;
@@ -218,7 +218,8 @@ impl Expansion {
             .map_err(|e| vortex_err!("invalid UNNEST lists: {e:?}"))?;
         let live;
         let predicates = if self.dynamic {
-            let expr = crate::compile::snapshot_dynamic_expr(spec.element_filter.as_ref().unwrap());
+            let expr =
+                crate::condition::snapshot_dynamic_expr(spec.element_filter.as_ref().unwrap());
             live = Conditions::bind(&mut Fields::new(elements.dtype()), Some(&expr), &[])?;
             &live
         } else {

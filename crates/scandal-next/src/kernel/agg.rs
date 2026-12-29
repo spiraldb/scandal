@@ -375,7 +375,7 @@ impl ExprUseCounts {
                     !sf.signature().is_strict() || sf.id().as_ref().contains("case_when")
                 });
             for child in expr.children() {
-                if !conditional || crate::compile::DictPushdownCompiler::is_infallible_expr(child) {
+                if !conditional || crate::expr::is_infallible_expr(child) {
                     Self::count_expr(child, counts);
                 }
             }
@@ -461,7 +461,7 @@ impl<'a> AggregateExprCse<'a> {
             }
             ScalarFnArray::try_new(sf.clone(), children)?.into_array()
         } else {
-            crate::compile::apply_bound_rebound(batch.clone(), expr)?
+            crate::fields::apply_bound_rebound(batch.clone(), expr)?
         };
 
         if self.uses.is_shared(expr) {
@@ -509,7 +509,7 @@ fn extract_pure_field_path(batch: &ArrayRef, expr: &BoundExpression) -> VortexRe
             return Ok(cur);
         }
     }
-    crate::compile::apply_bound_rebound(batch.clone(), expr)
+    crate::fields::apply_bound_rebound(batch.clone(), expr)
 }
 
 fn align_scalar_nullability(scalar: &Scalar, expected_dt: &DType) -> VortexResult<Scalar> {

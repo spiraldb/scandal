@@ -2,7 +2,7 @@
 use std::sync::{Arc, LazyLock};
 
 use scandal_next::FieldOrdinal;
-use scandal_next::compile::MembershipClause;
+use scandal_next::condition::MembershipClause;
 use scandal_next::condition::{Advice, Membership, Zone, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::kernel::RowSet;

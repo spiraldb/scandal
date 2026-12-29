@@ -1,5 +1,5 @@
 //! Validated per-zone claims and optional exact aggregate answers.
-use crate::compile::MembershipClause;
+use crate::condition::MembershipClause;
 use std::sync::Arc;
 
 /// A negative answer rules out the entire domain. A possible hit proves nothing.

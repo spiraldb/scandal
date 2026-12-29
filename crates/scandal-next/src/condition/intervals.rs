@@ -17,9 +17,7 @@ use vortex_expr::ScalarFnExprExt;
 use vortex_expr::bound::{and as bound_and, compare_with_mode as bound_cmp_mode, or as bound_or};
 use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
 
-use crate::compile::dict_pushdown::DictPushdownCompiler;
-
-use super::ScanProgram;
+use super::Conditions;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IntervalGroupKey {
@@ -44,27 +42,8 @@ struct ParsedInterval {
     merged_count: usize,
 }
 
-impl ScanProgram {
-    /// Keep required terms first. A fused interval must never make a required
-    /// bound optional or force evaluation of a host-rechecked bound.
-    pub fn split_conjuncts(
-        required: Option<&BoundExpression>,
-        advisory: Option<&BoundExpression>,
-    ) -> (Vec<BoundExpression>, usize) {
-        let required = required.map(Self::distinct_terms).unwrap_or_default();
-        let mut advisory = advisory.map(Self::distinct_terms).unwrap_or_default();
-        advisory.retain(|term| !required.contains(term));
-        let mut terms = Self::fuse_conjunctive_intervals(required);
-        let required_count = terms.len();
-        for term in Self::fuse_conjunctive_intervals(advisory) {
-            if !terms.contains(&term) {
-                terms.push(term);
-            }
-        }
-        (terms, required_count)
-    }
-
-    fn distinct_terms(expr: &BoundExpression) -> Vec<BoundExpression> {
+impl Conditions {
+    pub(super) fn split_conjuncts(expr: &BoundExpression) -> Vec<BoundExpression> {
         let mut raw = Vec::new();
         Self::collect_conjuncts(expr, &mut raw);
         let mut out = Vec::with_capacity(raw.len());
@@ -77,7 +56,7 @@ impl ScanProgram {
                 deduped.push(c);
             }
         }
-        deduped
+        Self::fuse_conjunctive_intervals(deduped)
     }
 
     /// Fuses top-level conjunctive range bounds on the same deterministic column target
@@ -335,7 +314,7 @@ impl ScanProgram {
 
     /// Distributive Kleene 3VL common-factor extraction over `OR`-of-`AND` trees:
     /// `(c AND x) OR (c AND y) === c AND (x OR y)` holds unconditionally for all `{true, false, NULL}`
-    /// whenever `c` is infallible (`DictPushdownCompiler::is_infallible_expr(c)`), unlocking
+    /// whenever `c` is infallible (`crate::expr::is_infallible_expr(c)`), unlocking
     /// single-column `Plan::Dict` pushdown and zone pruning on queries like TPC-H `Q19`!
     fn extract_or_common_conjuncts(expr: &BoundExpression, out: &mut Vec<BoundExpression>) {
         let mut branches = Vec::new();
@@ -361,8 +340,7 @@ impl ScanProgram {
         let common: Vec<BoundExpression> = branch_sets[0]
             .iter()
             .filter(|c| {
-                DictPushdownCompiler::is_infallible_expr(c)
-                    && branch_sets[1..].iter().all(|s| s.contains(c))
+                crate::expr::is_infallible_expr(c) && branch_sets[1..].iter().all(|s| s.contains(c))
             })
             .cloned()
             .collect();

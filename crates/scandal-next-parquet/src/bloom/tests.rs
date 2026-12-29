@@ -9,7 +9,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_functions::list_contains::{InList, ListContains};
 
-use scandal_next::compile::MembershipClause;
+use scandal_next::condition::MembershipClause;
 use scandal_next::plan::FloatOrder;
 use vortex_array::scalar_fn::builtin::operators::CompareMode as ScalarCompareMode;
 use vortex_expr::{ScalarFnExprExt, col, lit};

@@ -3,8 +3,10 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::compile::ScanMasks;
+pub(crate) mod mask;
 use crate::plan::{Emit, FieldOrdinal};
+pub use mask::apply_bound_rebound;
+pub(crate) use mask::{ScanMasks, rebind_bound_expr};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use vortex_array::arrays::{ConstantArray, StructArray};

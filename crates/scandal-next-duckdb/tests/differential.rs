@@ -23,7 +23,7 @@ use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use scandal_next::compile::apply_bound_rebound;
+use scandal_next::fields::apply_bound_rebound;
 use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Object, Plan, Shape, Span};
 use scandal_next::scan::{Config, Progress, Query, Scan, Stats, Wanted};

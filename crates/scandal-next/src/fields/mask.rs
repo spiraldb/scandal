@@ -28,15 +28,10 @@ pub struct UnnestMaskSplit {
     pub elem_filter_masks: Vec<FieldMask>,
     /// Element-scoped masks needed by `UnnestSpec::post_filter` + `projection` (`root()` = element).
     pub elem_project_masks: Vec<FieldMask>,
-    /// Element-scoped masks in `elem_project_masks` not already decoded in `elem_filter_masks`.
-    pub elem_remaining_project_masks: Vec<FieldMask>,
     /// Union of `elem_filter_masks` and `elem_project_masks` (`root()` = element).
     pub elem_total_masks: Vec<FieldMask>,
     /// Root-scoped masks for sibling parent columns referenced by `post_filter` + `projection`.
     pub parent_masks: Vec<FieldMask>,
-    /// Physical root-scoped masks covering `parent_masks` plus `list_path` (always marking
-    /// `list_path` needed even when `projection` is `pack([])` for `COUNT(*)`).
-    pub physical_root_masks: Vec<FieldMask>,
 }
 
 /// Dependencies of a projection or a list expansion.
@@ -82,7 +77,7 @@ impl ScanMasks {
         Ok(collector.finish())
     }
 
-    pub(super) fn find_root_in_expr(expr: &BoundExpression) -> Option<&DType> {
+    pub(crate) fn find_root_in_expr(expr: &BoundExpression) -> Option<&DType> {
         if expr.is_root() {
             return Some(expr.dtype());
         }
@@ -106,9 +101,7 @@ impl ScanMasks {
         }
     }
 
-    /// Computes [`UnnestMaskSplit`] for `spec`, separating `elem_filter_masks`,
-    /// `elem_project_masks`, `elem_remaining_project_masks`, `parent_masks`, and physical root
-    /// masks (always marking `spec.list_path` needed even on `COUNT(*)` / `pack([])`).
+    /// Separate parent fields from demand in element coordinates.
     #[must_use]
     pub fn split_unnest_masks(spec: &UnnestSpec) -> UnnestMaskSplit {
         let lp = spec.list_path.parts();
@@ -210,103 +203,13 @@ impl ScanMasks {
             &elem_project_masks,
         );
 
-        let elem_remaining_project_masks = if elem_filter_masks.iter().any(FieldMask::matches_all) {
-            Vec::new()
-        } else if elem_project_masks.iter().any(FieldMask::matches_all) {
-            vec![FieldMask::All]
-        } else if elem_filter_masks.is_empty() {
-            elem_project_masks.clone()
-        } else {
-            // We can merge cached struct fields by name, but independently decoded
-            // lists may use different offsets and element coordinates. If a list
-            // needs any new descendant, decode its entire projected subset together.
-            let mut fresh_lists = FxHashSet::default();
-            let mut residual = Vec::with_capacity(elem_project_masks.len());
-            for mask in &elem_project_masks {
-                let needed = !Self::elem_mask_covered_by(&elem_filter_masks, mask);
-                if needed && let Some(prefix) = Self::list_boundary(mask) {
-                    fresh_lists.insert(prefix);
-                }
-                residual.push(needed);
-            }
-            elem_project_masks
-                .iter()
-                .zip(residual)
-                .filter_map(|(mask, needed)| {
-                    let decode = needed
-                        || Self::list_boundary(mask)
-                            .is_some_and(|prefix| fresh_lists.contains(prefix));
-                    decode.then(|| mask.clone())
-                })
-                .collect()
-        };
-
-        let mut physical_root_masks: Vec<FieldMask> = Vec::new();
-        let mut phys_all = false;
-        Self::merge_masks(&mut physical_root_masks, &mut phys_all, &parent_masks);
-        if elem_total_masks.is_empty() {
-            let list_req = if spec.list_path.is_root() {
-                FieldMask::All
-            } else {
-                FieldMask::Exact(spec.list_path.clone())
-            };
-            Self::merge_masks(&mut physical_root_masks, &mut phys_all, &[list_req]);
-        } else if elem_total_masks.iter().any(FieldMask::matches_all) {
-            let mut full_elem_parts = lp.to_vec();
-            full_elem_parts.push(Field::ElementType);
-            Self::merge_masks(
-                &mut physical_root_masks,
-                &mut phys_all,
-                &[FieldMask::Exact(FieldPath::from(full_elem_parts))],
-            );
-        } else {
-            for em in &elem_total_masks {
-                if let FieldMask::Exact(efp) | FieldMask::Prefix(efp) = em {
-                    let mut full_parts = Vec::with_capacity(lp.len() + 1 + efp.parts().len());
-                    full_parts.extend_from_slice(lp);
-                    full_parts.push(Field::ElementType);
-                    full_parts.extend_from_slice(efp.parts());
-                    Self::merge_masks(
-                        &mut physical_root_masks,
-                        &mut phys_all,
-                        &[FieldMask::Exact(FieldPath::from(full_parts))],
-                    );
-                }
-            }
-        }
-
         UnnestMaskSplit {
             virtual_input: virt_root_dt.map(|dt| virt_masks.project_dtype(dt)),
             elem_filter_masks,
             elem_project_masks,
-            elem_remaining_project_masks,
             elem_total_masks,
             parent_masks,
-            physical_root_masks,
         }
-    }
-
-    fn list_boundary(mask: &FieldMask) -> Option<&[Field]> {
-        let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
-            return None;
-        };
-        let parts = path.parts();
-        let idx = parts
-            .iter()
-            .position(|field| matches!(field, Field::ElementType))?;
-        Some(&parts[..idx])
-    }
-
-    fn elem_mask_covered_by(filter_masks: &[FieldMask], pm: &FieldMask) -> bool {
-        let (FieldMask::Exact(pfp) | FieldMask::Prefix(pfp)) = pm else {
-            return false;
-        };
-        filter_masks.iter().any(|fm| match fm {
-            FieldMask::All => true,
-            FieldMask::Exact(ffp) | FieldMask::Prefix(ffp) => {
-                ffp.parts().len() <= pfp.parts().len() && pfp.parts().starts_with(ffp.parts())
-            }
-        })
     }
 
     fn resolve_dtype_at_parts(cur: &DType, parts: &[Field]) -> Option<DType> {

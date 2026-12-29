@@ -12,7 +12,7 @@ mod intervals;
 mod tests;
 pub(crate) use intervals::Search;
 
-use crate::compile::membership::LiteralSet;
+use crate::condition::membership::LiteralSet;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;

@@ -7,7 +7,7 @@ mod price;
 use hashbrown::HashSet;
 use std::sync::Arc;
 
-use scandal_next::compile::MembershipClause;
+use scandal_next::condition::MembershipClause;
 use scandal_next::condition::{InclusiveUpper, Membership, ZoneColumns, ZoneTable};
 use scandal_next::format::FileFormat;
 use scandal_next::plan::{Cell, Children, Codec, ColumnPlan, Evidence, Plan, Span, Step};

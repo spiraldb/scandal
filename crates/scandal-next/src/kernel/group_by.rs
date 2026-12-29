@@ -59,7 +59,7 @@ use vortex_array::{
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::AnyTemporal;
 
-use crate::compile::apply_bound_rebound;
+use crate::fields::apply_bound_rebound;
 use crate::kernel::minute::{Minute, MinuteOp};
 use crate::plan::AggRequest;
 use crate::plan::BoundFieldExt;

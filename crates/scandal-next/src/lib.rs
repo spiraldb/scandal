@@ -28,7 +28,6 @@ pub mod seam;
 #[cfg(test)]
 mod tests;
 
-pub mod compile;
 pub mod expr;
 pub mod kernel;
 pub mod session;

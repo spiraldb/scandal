@@ -53,9 +53,12 @@ impl AggRequest {
         path: &FieldPath,
         func: AggregateFnRef,
     ) -> VortexResult<Self> {
-        crate::plan::ColumnSelection::from_paths([path.clone()]).bind(root_dtype)?;
+        super::fields::check_names(root_dtype)?;
         let mut expr = BoundExpression::new_root(root_dtype.clone());
-        for part in path.parts() {
+        for (depth, part) in path.parts().iter().enumerate() {
+            if depth != 0 {
+                super::fields::check_names(expr.dtype())?;
+            }
             let Field::Name(name) = part else {
                 vortex_bail!("AggRequest::column expects struct field names, got {path}");
             };
@@ -249,7 +252,7 @@ impl AggRequest {
         let Some(expr) = &self.input else {
             return Vec::new();
         };
-        crate::compile::ScanMasks::referenced_field_masks(expr)
+        crate::fields::ScanMasks::referenced_field_masks(expr)
     }
 }
 

@@ -3,7 +3,7 @@
 
 use super::{Cardinality, ColumnFacts, cardinality};
 use prost::Message;
-use scandal_next::compile::membership::integer_in_list;
+use scandal_next::condition::membership::integer_in_list;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;

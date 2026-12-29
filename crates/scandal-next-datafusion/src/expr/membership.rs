@@ -4,7 +4,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     CastExpr, Column as PhysicalColumn, InListExpr as PhysicalInListExpr, TryCastExpr,
 };
-use scandal_next::compile::membership::integer_in_list;
+use scandal_next::condition::membership::integer_in_list;
 use scandal_next::plan::FieldOrdinal;
 use std::sync::Arc;
 use vortex::functions::expr::in_list_of_with_mode;

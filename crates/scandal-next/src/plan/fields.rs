@@ -1,9 +1,8 @@
-mod binding;
+#[cfg(test)]
+mod tests;
 use crate::plan::ScalarFnVTableExt;
 use std::sync::Arc;
-use vortex_array::dtype::{
-    DType, Field, FieldMask, FieldNames, FieldPath, FieldPathSet, StructFields,
-};
+use vortex_array::dtype::{DType, Field, FieldMask, FieldNames, FieldPath, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_error::{VortexResult, vortex_bail};
@@ -12,7 +11,7 @@ use vortex_error::{VortexResult, vortex_bail};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FieldOrdinal(pub usize);
 
-/// Conservative physical demand. Use `ColumnSelection::bind` for explicit host output.
+/// Conservative physical demand.
 pub trait FieldMaskExt {
     /// Steps `self` one level into `field` without ever calling `FieldPath::starts_with_field`
     /// (which panics on `FieldPath::root()` and `Field::ElementType`).
@@ -187,42 +186,6 @@ impl BoundFieldExt for BoundExpression {
         let fields = physical.as_struct_fields_opt()?;
         let idx = fields.find(name)?;
         (fields.field_by_index(idx)? == *self.dtype()).then_some(FieldOrdinal(idx))
-    }
-}
-
-/// Explicit paths, including those hidden by a wider selection until binding.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColumnSelection(Vec<FieldMask>);
-
-impl ColumnSelection {
-    #[must_use]
-    pub fn from_masks(masks: Vec<FieldMask>) -> Self {
-        Self(masks)
-    }
-
-    /// Creates a `ColumnSelection` from exact [`FieldPath`]s (e.g. `field_path!(user.address.zip)`).
-    #[must_use]
-    pub fn from_paths(paths: impl IntoIterator<Item = FieldPath>) -> Self {
-        let masks: Vec<FieldMask> = paths.into_iter().map(FieldMask::Exact).collect();
-        Self::from_masks(masks)
-    }
-}
-
-impl From<Vec<FieldMask>> for ColumnSelection {
-    fn from(masks: Vec<FieldMask>) -> Self {
-        Self::from_masks(masks)
-    }
-}
-
-impl From<&[FieldMask]> for ColumnSelection {
-    fn from(masks: &[FieldMask]) -> Self {
-        Self::from_masks(masks.to_vec())
-    }
-}
-
-impl From<FieldPathSet> for ColumnSelection {
-    fn from(set: FieldPathSet) -> Self {
-        Self::from_paths(set)
     }
 }
 

@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use crate::compile::ScanMasks;
+use crate::fields::ScanMasks;
 use crate::kernel::unnest::Expansion;
 use crate::kernel::{AccumulatorSet, RowSet};
 use crate::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::aggregate_fn::fns::count::Count;
-use vortex_array::dtype::{DType, Nullability, StructFields};
+use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{col, eq, lit};
@@ -129,7 +129,13 @@ impl BoundQuery {
                     "invalid UNNEST projection"
                 );
                 let masks = ScanMasks::split_unnest_masks(&spec);
-                let dependencies = fields.read(masks.physical_root_masks.iter().cloned())?;
+                let dependencies = fields.read(
+                    masks
+                        .parent_masks
+                        .iter()
+                        .cloned()
+                        .chain([FieldMask::Exact(spec.list_path.clone())]),
+                )?;
                 let root_expr = BoundExpression::new_root(root.clone());
                 let input = fields.input(&dependencies, &root_expr)?;
                 let expansion = Expansion::bind(*spec, masks, &row, &element, &mut fields, &list)?;
