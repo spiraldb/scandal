@@ -53,7 +53,7 @@ Every source of pruning or metadata feeds the same lattice in any order:
 
 - **Zone maps (`ZoneTable`):** min/max bounds with exact attainment flags (`min_exact`/`max_exact`), `null_count`, `nan_count`, and exact `sum`.
 - **Membership exclusion (`Evidence::Membership`):** Bloom filters, dictionary vocabularies, and hash-bucket proofs that can exclude equality or `IN` clauses.
-- **Dictionaries (`ColumnPlan::dict`):** predicates evaluate on the entry table first and map into code masks, skipping codes or values when entries settle the rows.
+- **Dictionaries (`ColumnPlan::dict`):** predicates evaluate on the entry table first and map into code masks, skipping codes or values when entries settle the rows. The scan's dictionary holds whole-vocabulary verdicts and projected entries with their memory charges across code pages. A page-local encoding can share results only among slices of that page.
 - **Sort order (`Evidence::Sorted`, `Evidence::FieldOrder`):** enables logarithmic search for `IN` lists and tighter range pruning.
 - **Candidate indexes (`Evidence::Index`):** snapshot-verified candidate or exact row sets for bound predicates.
 - **Dynamic advice (`Advice`):** monotone join and Top-N bounds that invalidate cached proof generations as they tighten.

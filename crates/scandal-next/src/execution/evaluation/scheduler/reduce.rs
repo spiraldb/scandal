@@ -1,6 +1,7 @@
 //! Handoff, host batches and retirement of the last page user.
 use super::*;
 use crate::kernel::project::Evaluated;
+use vortex_array::arrays::{Dict, dict::DictArraySlotsExt};
 use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 
 impl File {
@@ -58,12 +59,12 @@ impl File {
         };
         let span = rows.bounds().unwrap();
         let mut inputs = Vec::new();
-        let mut shared = smallvec::SmallVec::<[&Decoded; 2]>::new();
+        let mut shared = smallvec::SmallVec::<[(usize, &Decoded); 2]>::new();
         let batch = input.build(rows.len() as usize, |col| {
             planning::select(&cols[col], &span, &rows, |held, page| {
                 if !matches!(out, Output::Aggregate { .. }) {
                     inputs.extend_from_slice(held);
-                    shared.extend(page);
+                    shared.extend(page.map(|p| (col, p)));
                 }
             })
         })?;
@@ -110,37 +111,38 @@ impl File {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
                 let mut resume = Some(park);
                 let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
-                    // The page owns both the evaluated values and their credit.
-                    // A slice can remove a chunk wrapper around the same buffer.
-                    for page in &shared {
+                    for &(col, page) in &shared {
                         let mut slot = page.lock();
-                        let PageData {
-                            array: source,
-                            held,
-                            values: cache,
-                            ..
-                        } = slot.as_mut().unwrap();
+                        let source = slot.as_mut().unwrap();
+                        let fund = |array: &ArrayRef, held: &[Backing]| {
+                            resume.as_ref()?;
+                            d.output_credit(op, array, held, || resume.take().unwrap()())
+                        };
+                        if let Some(dictionary) = self.dictionaries.get(&col)
+                            && let Some(dict) = source.array.as_opt::<Dict>()
+                            && child
+                                .depth_first_traversal()
+                                .any(|a| a.array_eq(dict.values(), EqMode::Ptr))
+                        {
+                            drop(slot);
+                            return dictionary.lock().project(child, ctx, &mut inputs, fund);
+                        }
+                        // Run ends, list views and opaque encodings share only
+                        // within the page. A slice may strip a chunk wrapper.
                         if !child.depth_first_traversal().any(|a| {
                             source
+                                .array
                                 .depth_first_traversal()
                                 .any(|b| a.array_eq(&b, EqMode::Ptr))
                         }) {
                             continue;
                         }
-                        if let Some(v) = cache.iter().find(|v| v.matches(child)) {
-                            inputs.extend_from_slice(held);
-                            return Ok(v.clone());
-                        }
-                        let v = Evaluated::new(child, ctx)?;
-                        if resume.is_some()
-                            && let Some(paid) =
-                                d.output_credit(op, v.result(), held, || resume.take().unwrap()())
-                        {
-                            inputs.extend_from_slice(&paid);
-                            held.extend(paid);
-                            cache.push(v.clone());
-                        }
-                        return Ok(v);
+                        return source.dictionary.get_or_insert_with(Box::default).project(
+                            child,
+                            ctx,
+                            &mut inputs,
+                            fund,
+                        );
                     }
                     Evaluated::new(child, ctx)
                 };

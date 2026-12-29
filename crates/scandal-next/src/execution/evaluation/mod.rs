@@ -1,8 +1,10 @@
 //! A cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
 use super::{Bytes, ConditionId, Goal, Output, Program, Question::Work, Shape, ZoneTable};
-use crate::condition::Dictionary;
+use crate::condition::Dictionary as Entries;
+mod dictionary;
 use crate::kernel::AccumulatorSet;
 use crate::kernel::group_by::group_by_field_names;
+use dictionary::Dictionary;
 use scandal_next_core::work::{Cursor, Partition, Slot, Stretch, intersections};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
@@ -46,7 +48,7 @@ struct PageData {
     array: ArrayRef,
     answers: smallvec::SmallVec<[(ConditionId, RowSet); 1]>,
     held: Vec<scheduler::Backing>,
-    values: Vec<crate::kernel::project::Evaluated>,
+    dictionary: Option<Box<Dictionary>>,
     ranks: Option<Box<crate::kernel::row_set::RowRanks>>,
 }
 
@@ -56,7 +58,7 @@ fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
         array,
         answers: Default::default(),
         held: vec![],
-        values: vec![],
+        dictionary: None,
         ranks: None,
     }))
 }
