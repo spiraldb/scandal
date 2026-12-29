@@ -231,12 +231,13 @@ SELECT * FROM next_take_parquet(
 );
 ```
 
-To run the DuckDB comparison harness (requires `VORTEX_BENCH_DIR` pointing at `vortex-bench` for SQL queries):
+For a paired DuckDB comparison, [prepare the input tables](benchmarks/README.md)
+and run
 
 ```bash
-VORTEX_BENCH_DIR=/path/to/vortex/vortex-bench \
-cargo run --manifest-path crates/scandal-duckdb/Cargo.toml --release \
-    --example duckdb_native_suites -- tpch 8 3 /path/to/tpch-dir
+python3 benchmarks/build.py
+python3 benchmarks/run.py --suite tpch --host duckdb --format parquet \
+    --data data/tpch --workers 8 --queries Q6 --output duckdb.jsonl
 ```
 
 ### Run tests

@@ -96,10 +96,10 @@ SELECT * FROM next_take_parquet(
   (SELECT pos FROM hits),
   position := 'pos'
 );</code></pre>
-<p>To run the DuckDB comparison harness (set <code>VORTEX_BENCH_DIR</code> to a <code>vortex-bench</code> directory for SQL queries):</p>
-<pre><code>VORTEX_BENCH_DIR=/path/to/vortex/vortex-bench \
-cargo run --manifest-path crates/scandal-duckdb/Cargo.toml --release \
-    --example duckdb_native_suites -- tpch 8 3 /path/to/tpch-dir</code></pre>
+<p>Run a paired DuckDB comparison with multi-file TPC-H data.</p>
+<pre><code>python3 benchmarks/build.py
+python3 benchmarks/run.py --suite tpch --host duckdb --format parquet \
+    --data data/tpch --workers 8 --queries Q6 --output duckdb.jsonl</code></pre>
 
 <h2 id="formats">Supported formats</h2>
 <p>Hosts take an explicit <code>Formats</code> registry (<code>scandal_next_formats::defaults()</code> bundles Arrow IPC, DuckDB, Lance, Parquet, and Vortex files plus Delta Lake, Iceberg, and Lance tables). Embedding programs can add custom readers with <code>Formats::file</code> or <code>Formats::table</code>.</p>

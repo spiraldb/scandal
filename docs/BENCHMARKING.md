@@ -33,14 +33,50 @@ benchmarks/ab.py -w 1 -r 3 -- COMMAND_A -- COMMAND_B
 - **Separate cold vs warm and OS page cache.** Record registration and fresh-session timings separately from warm iterations. Use `/proc/self/io` (`read_bytes`/`rchar`) or `POSIX_FADV_DONTNEED` eviction on an isolated copy when separating Linux page-cache hits from device reads.
 - **Published numbers requirements.** Published suite numbers use TPC-H and TPC-DS at scale factor 10 or larger and all 100 million ClickBench rows, on multi-file tables, with every answer verified equal to the baseline. Explicitly state whenever object storage is simulated.
 
-## Benchmark suites and arms
+## Reproduce a suite
 
-- **DataFusion SQL comparison:** `crates/scandal-next-datafusion/examples/compare.rs` runs SQL files (such as `crates/scandal-next-datafusion/examples/queries/tpch.sql`) across native DataFusion Parquet, upstream Vortex V2, and ScanDAL with exact row comparison.
-- **DuckDB SQL comparison:** `crates/scandal-duckdb/examples/duckdb_native_suites.rs` runs TPC-H and ClickBench across native DuckDB readers and ScanDAL; `benchmarks/arms/upstream/` compiles the same harness with `--features upstream` as `vortex_native_suites` for upstream Vortex V1/V2 baselines.
-- **Paired arm orchestration (`benchmarks/arms/`):** `benchmarks/arms/build.sh` builds the release arms and `benchmarks/arms/run.py` rotates starting arms across fresh warmed processes for DataFusion and DuckDB (Parquet and Vortex), hashing framed answers (doubles rounded to 10 significant figures, floats to 6, unordered outputs sorted with tie-breakers) and aggregating results via `benchmarks/arms/summary.py`. `benchmarks/arms/streams/` exercises 1, 4, and 16 concurrent clients over local files and a throttled 30 ms / 100 MiB/s HTTP server.
-- **Polars comparison (`benchmarks/polars/`):** `benchmarks/polars/compare.py` and `benchmarks/polars/replay.py` compare native Polars (streaming and in-memory) against `scandal-next-polars` on SF10 TPC-H Parquet; see [`benchmarks/polars/README.md`](../benchmarks/polars/README.md).
-- **Random-access epoch reads:** `crates/scandal-next-datafusion/examples/epoch.rs` benchmarks shuffled physical-position `Gather` (`NextTable::take`) lookups.
-- **Microbenchmarks:** `crates/scandal-next-list/benches/lists.rs` (Divan list-mapping kernel benchmark) and `crates/scandal-duckdb/benches/decimal_export.rs` (Divan DuckDB `ArrayExporter` decimal benchmark).
+[Build the readers and prepare multi-file tables](../benchmarks/README.md).
+From the repository root, choose a CPU set and a separate log per configuration.
+
+```sh
+python3 benchmarks/run.py --suite tpch --host datafusion --format vortex \
+  --data data/tpch --workers 8 --cores 0-7 --queries Q1,Q6,Q3 --reps 3 \
+  --output tpch.jsonl --records tpch.json
+python3 benchmarks/run.py --suite tpcds --host duckdb --format parquet \
+  --data data/tpcds --queries Q3,Q72 --output ds.jsonl
+python3 benchmarks/run.py --suite clickbench --host duckdb --format parquet \
+  --data data/clickbench --queries C6,C20 --output hits.jsonl
+python3 benchmarks/run.py --suite iceberg --host datafusion --format parquet \
+  --data data/iceberg --simulated --queries Q6 --output simulated.jsonl
+```
+
+Each reader runs once in a fresh process per query and repetition.
+The starting reader rotates by query and repetition. CPU affinity applies
+to the runner and its children. The operating system page cache can stay
+warm. DataFusion times registration through collection. DuckDB sets up views
+before timing the query. Both exclude answer serialization and comparison.
+The runner sets the allocator thresholds above and passes the worker count
+to the host, Tokio and Rayon.
+
+The examples write complete answers to temporary files. The runner compares
+SHA-256 digests across readers and repetitions. Doubles have ten significant
+digits and DuckDB single-precision values have six. Unordered rows are sorted.
+ClickBench uses zero-based query numbers and adds tie-breakers before limits.
+TPC-DS compares row multisets, including duplicates, because sort keys can tie.
+A failed query or different answer exits nonzero. A matching log resumes
+without repeating successful samples.
+
+Each JSON line includes reader, query, repetition, configuration and timing
+in milliseconds. The examples also report process read calls and bytes where
+available. These include page-cache hits. The summary takes wall and CPU
+medians independently, then the geometric mean of per-query baseline time
+divided by ScanDAL time. Best and worst refer to wall speedup. A value above
+one favors ScanDAL. Report simulated storage explicitly and inspect request
+counts, transferred bytes and waits in sequence alongside wall time.
+
+For [Polars](../benchmarks/polars/README.md), use `benchmarks/polars/compare.py`.
+For random physical positions use the DataFusion `epoch` example. The `lists`
+and `decimal_export` microbenchmarks cover list mapping and DuckDB decimal export.
 
 ## Publishing results to the website (`benchmarks/bench.py`)
 
