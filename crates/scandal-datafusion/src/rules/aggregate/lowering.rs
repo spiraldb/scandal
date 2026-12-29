@@ -295,6 +295,7 @@ pub(super) fn try_lower_aggs_full(
 
     let is_partial = !matches!(output, AggOutput::Final);
     let streamed = matches!(output, AggOutput::Streamed);
+    let mut distinct_filter = None;
     for (agg, filter) in aggs.iter().zip(aggregate.filter_expr()) {
         if !agg.order_bys().is_empty() || agg.ignore_nulls() {
             return Ok(None);
@@ -324,6 +325,14 @@ pub(super) fn try_lower_aggs_full(
         // Duplicate inputs never affect extrema. COUNT, SUM and AVG have
         // a list state that DataFusion unions at the final merge.
         if agg.is_distinct() && !(function.is::<Min>() || function.is::<Max>()) {
+            // A grouped partial has one tuple of DISTINCT keys. Independent
+            // filtered sets need separate unions in DataFusion.
+            if distinct_filter
+                .replace(filter)
+                .is_some_and(|prev| prev != filter)
+            {
+                return Ok(None);
+            }
             let keyed = matches!(output, AggOutput::Grouped);
             if !(streamed || keyed)
                 || !(function.is::<Count>() || function.is::<Sum>() || function.is::<Avg>())

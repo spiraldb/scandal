@@ -578,6 +578,10 @@ async fn filtered_and_distinct_measures_preserve_empty_groups_and_nulls() {
                 true,
             ),
             (
+                "select k, sum(case when k=5 then v else 0 end), sum(case when k=5 then v end), count(case when k=5 then v end), sum(case when k=1 then v else 0 end) from t group by k",
+                true,
+            ),
+            (
                 "select sum(distinct v), avg(distinct v), min(distinct v), max(distinct v), count(*) from t",
                 true,
             ),
@@ -603,8 +607,9 @@ async fn filtered_and_distinct_measures_preserve_empty_groups_and_nulls() {
                 leaf = leaf.children()[0];
             }
             let partials = leaf.metrics().unwrap().output_rows().unwrap();
-            assert!(
+            assert_eq!(
                 text.contains("emit=aggregate") || text.contains("emit=group_by"),
+                reduces,
                 "{text}"
             );
             assert!(
