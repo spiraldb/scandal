@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use std::thread;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::arrays::{Dict, DictArray, dict::DictArraySlotsExt};
 use vortex_array::dtype::{
     DType,
@@ -162,7 +163,7 @@ use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_expr::{Expression, Lambda, and, var};
-use vortex_functions::expr::{in_list, list_length, list_transform};
+use vortex_functions::expr::{case_when, in_list, list_length, list_transform};
 
 /// Marks 0, 0.1, 50, 99.9 or 100% of the rows. The two shares next to the ends are one row of these few.
 pub(super) fn share(n: u64, pick: &mut dyn FnMut(u64) -> u64) -> Vec<bool> {
@@ -1095,7 +1096,33 @@ fn generated_cases() {
             (state >> 32) % n
         };
         let workers = [1, 2, 8, 32][seed % 4];
-        let case = case(seed, false, &mut pick);
+        let mut case = case(seed, false, &mut pick);
+        let reduce = seed.is_multiple_of(7) && matches!(case.emit, Emit::Project(_));
+        if reduce {
+            let bound = pick(case.n + 1) as i64;
+            let test = lt(col("x"), lit(bound));
+            let value = vortex_expr::get_item("a", col("s"));
+            let measure = |other| {
+                case_when(test.clone(), value.clone(), lit(other))
+                    .bind(case.plan.dtype())
+                    .unwrap()
+            };
+            let sum = IntegerSum.bind(SumWidth::Wrapping);
+            case.emit = Emit::scalar_aggregate(vec![
+                AggRequest::expr(measure(None::<i64>), Count.bind(Default::default())),
+                AggRequest::expr(measure(None), sum.clone()),
+                AggRequest::expr(measure(Some(0)), sum),
+            ]);
+            for (_, row) in &mut case.rows {
+                let matched = row[1].is_some_and(|x| x < bound);
+                let value = row[2].filter(|_| matched);
+                *row = vec![
+                    Some(i64::from(value.is_some())),
+                    value,
+                    value.or((!matched).then_some(0)),
+                ];
+            }
+        }
         let query = Query {
             rows: case.given,
             filter: Some(case.filter),
@@ -1126,8 +1153,18 @@ fn generated_cases() {
         drop(poll);
         let mut ctx = ExecutionCtx::new(session.clone());
         let mut got: Vec<_> = finish().iter().flat_map(|a| values(a, &mut ctx)).collect();
-        got.sort_unstable();
         let mut expected: Vec<_> = case.rows.into_iter().map(|(_, row)| row).collect();
+        if reduce {
+            let merge = |rows: &[Vec<Option<i64>>]| {
+                let total = |i: usize| rows.iter().filter_map(|r| r[i]).reduce(|a, b| a + b);
+                let valid: i64 = rows.iter().map(|r| r[0].unwrap()).sum();
+                (valid, total(1), total(2))
+            };
+            assert!(!got.is_empty(), "seed {seed}");
+            assert_eq!(merge(&got), merge(&expected), "seed {seed}");
+            continue;
+        }
+        got.sort_unstable();
         expected.sort_unstable();
         assert_eq!(got, expected, "seed {seed}");
     }

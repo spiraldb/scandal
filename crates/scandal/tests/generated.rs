@@ -20,12 +20,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use vortex_array::aggregate_fn::{
     AggregateFnVTableExt,
-    fns::{max::Max, min::Min, sum::Sum},
+    fns::{count::Count, max::Max, min::Min, sum::Sum},
 };
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_expr::{and, binary, col, get_item, gt, lit, lt, or};
-use vortex_functions::expr::{dynamic, is_null};
+use vortex_functions::expr::{case_when, dynamic, is_null};
 
 static SESSION: LazyLock<vortex_session::VortexSession> =
     LazyLock::new(scandal::session::new_scan_session);
@@ -396,15 +396,17 @@ struct Row {
     k: i64,
     dead: bool,
 }
-type State = (i64, i64, Option<i64>, Option<i64>);
+type State = (i64, i64, Option<i64>, Option<i64>, i64, Option<i64>);
 type Groups = BTreeMap<Option<i64>, State>;
 
-fn merge(g: &mut Groups, key: Option<i64>, (count, sum, min, max): State) {
+fn merge(g: &mut Groups, key: Option<i64>, (count, sum, min, max, valid, amount): State) {
     let s = g.entry(key).or_default();
     s.0 += count;
     s.1 += sum;
     s.2 = s.2.into_iter().chain(min).min();
     s.3 = s.3.into_iter().chain(max).max();
+    s.4 += valid;
+    s.5 = s.5.into_iter().chain(amount).reduce(|a, b| a + b);
 }
 
 #[expect(
@@ -461,10 +463,22 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
         _ => Some(is_null(x())),
     };
     let count_only = aggregate && !grouped && seed.is_multiple_of(4);
+    let else_zero = seed.is_multiple_of(2);
+    let test_key = seed.is_multiple_of(3);
     let emit = if aggregate {
         let requests = if count_only {
             vec![AggRequest::row_count()]
         } else {
+            let conditional = |other| {
+                let (test, value) = if test_key {
+                    (small(), x())
+                } else {
+                    (pos(), col("d"))
+                };
+                case_when(test, value, lit(other)).bind(schema).unwrap()
+            };
+            let selected = conditional(None::<i64>);
+            let amount = conditional(else_zero.then_some(0i64));
             vec![
                 AggRequest::row_count(),
                 AggRequest::top_field(
@@ -481,6 +495,8 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
                     .unwrap(),
                 AggRequest::top_field(schema, FieldOrdinal(0), Max.bind(Default::default()))
                     .unwrap(),
+                AggRequest::expr(selected, Count.bind(Default::default())),
+                AggRequest::expr(amount, scandal::plan::NullableSum.bind(Default::default())),
             ]
         };
         if grouped {
@@ -569,9 +585,15 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
             &mut expected_groups,
             if grouped { r.d } else { None },
             if count_only {
-                (1, 0, None, None)
+                (1, 0, None, None, 0, None)
             } else {
-                (1, r.k, r.d, r.d)
+                let (test, value) = if test_key {
+                    (small, r.x)
+                } else {
+                    (positive, r.d)
+                };
+                let amount = if test { value } else { else_zero.then_some(0) };
+                (1, r.k, r.d, r.d, i64::from(test && value.is_some()), amount)
             },
         );
     }
@@ -613,13 +635,15 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
                     &mut actual,
                     key,
                     if count_only {
-                        (field(n).unwrap(), 0, None, None)
+                        (field(n).unwrap(), 0, None, None, 0, None)
                     } else {
                         (
                             field(n).unwrap(),
                             field(n + 1).unwrap_or(0),
                             field(n + 2),
                             field(n + 3),
+                            field(n + 4).unwrap(),
+                            field(n + 5),
                         )
                     },
                 );
