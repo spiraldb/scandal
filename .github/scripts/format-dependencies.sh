@@ -13,7 +13,7 @@ check_tree() {
         scandal-next-duckdb) own=scandal-duckdb-format ;;
     esac
     graph=$("${cargo_cmd[@]}" tree --locked -p "$root" --edges normal --prefix none "$@")
-    forbidden='^(scandal-next-(formats|parquet|lance|vortex|arrow|tablet|iceberg|duckdb|lance-table)|scandal-(parquet|lance-file|vortex|duckdb-format|iceberg)|parquet|lance|lance-table|lance-file|vortex-file|iceberg|duckdb)$'
+    forbidden='^(scandal-next-(formats|parquet|lance|vortex|arrow|tablet|iceberg|delta|duckdb|lance-table)|scandal-(parquet|lance-file|vortex|duckdb-format|iceberg)|parquet|lance|lance-table|lance-file|vortex-file|iceberg|duckdb|deltalake|deltalake-core|delta_kernel)$'
     if awk -v own="$own" 'NR>1 && $1 != own {print $1}' <<<"$graph" | sort -u | grep -E "$forbidden"; then
         echo "Unexpected format dependency of $root" >&2
         exit 1
@@ -26,5 +26,6 @@ check_tree scandal-next-datafusion
 check_tree scandal-duckdb-adapter --manifest-path crates/scandal-duckdb/Cargo.toml
 # The upstream manifest library itself requires lance-file.
 check_tree scandal-next-lance-table --prune lance-table
+check_tree scandal-next-delta
 check_tree scandal-next-iceberg
 check_tree scandal-next-duckdb
