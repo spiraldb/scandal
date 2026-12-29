@@ -159,7 +159,7 @@ duckdb_vx_scan_status duckdb_table_scan_scan(const void *global,
                                              duckdb_vx_interrupt interrupt,
                                              duckdb_vx_error *error);
 
-extern duckdb_vx_data duckdb_table_take_init(duckdb_vx_error *error);
+extern duckdb_vx_data duckdb_table_take_init(size_t workers, duckdb_vx_error *error);
 
 extern
 size_t duckdb_table_take(const void *table,
@@ -167,6 +167,7 @@ size_t duckdb_table_take(const void *table,
                          void *state,
                          const size_t *fields,
                          size_t nfields,
+                         uint64_t previous_id,
                          uint64_t id,
                          const uint64_t *ids,
                          size_t count,

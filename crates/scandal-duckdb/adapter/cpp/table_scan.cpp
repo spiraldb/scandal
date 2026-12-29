@@ -127,8 +127,12 @@ struct TableScanLocalState final : LocalTableFunctionState {
     unique_ptr<CData> ffi_local;
 };
 
+struct TakeGlobal final : GlobalTableFunctionState {
+    unique_ptr<CData> shared;
+    std::atomic<uint64_t> next {0};
+};
+
 struct TakeState final : LocalTableFunctionState {
-    unique_ptr<CData> ffi_local;
     unique_ptr<DataChunk> pending;
     vector<idx_t> outputs;
     vector<idx_t> fields;
@@ -790,11 +794,10 @@ virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<Funct
     return result;
 }
 
-// A pipeline worker owns its Gather and one copied input. DuckDB may
+// A pipeline worker owns one copied input and its ticket. DuckDB may
 // recycle the input as soon as NEED_MORE_INPUT is returned.
 unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionInitInput &input, GlobalTableFunctionState *) {
     auto local = make_uniq<TakeState>();
-    duckdb_vx_error error = nullptr;
     auto &types = input.bind_data->Cast<TableScanBindData>().source->types;
     for (auto id : input.column_ids) {
         local->outputs.push_back(id);
@@ -802,10 +805,6 @@ unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionI
             local->fields.push_back(id);
             local->payload_types.push_back(types[id]);
         }
-    }
-    local->ffi_local.reset(reinterpret_cast<CData *>(duckdb_table_take_init(&error)));
-    if (error) {
-        throw IOException(IntoErrString(error));
     }
     return local;
 }
@@ -818,15 +817,18 @@ void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint6
     if (!local.fields.empty()) {
         payload.Initialize(ctx.client, local.payload_types);
     }
+    auto &global = data.global_state->Cast<TakeGlobal>();
+    const auto ticket = global.next.fetch_add(1);
     auto previous = input ? input->size() : 0;
     SelectionVector keep(previous);
     duckdb_vx_error error = nullptr;
     auto count = duckdb_table_take(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_client_context>(&ctx.client),
-                      local.ffi_local->DataPtr(), local.fields.data(), local.fields.size(), local.announcement++, ids.data(), ids.size(),
+                      global.shared->DataPtr(), local.fields.data(), local.fields.size(), local.announcement, ticket, ids.data(), ids.size(),
                       reinterpret_cast<duckdb_data_chunk>(&payload), keep.data(), previous, &error);
     if (error) {
         throw IOException(IntoErrString(error));
     }
+    local.announcement = ticket;
     if (input && count) {
         idx_t field = 0;
         for (idx_t i = 0; i < local.outputs.size(); ++i) {
@@ -1026,6 +1028,14 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         TableFunction fn(take_name, args, nullptr, TableScanBind);
         fn.function_info = info;
         fn.projection_pushdown = true;
+        fn.init_global = [](ClientContext &ctx, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+            auto global = make_uniq<TakeGlobal>();
+            duckdb_vx_error error = nullptr;
+            auto workers = TaskScheduler::GetScheduler(ctx).NumberOfThreads();
+            global->shared.reset(reinterpret_cast<CData *>(duckdb_table_take_init(workers, &error)));
+            if (error) throw IOException(IntoErrString(error));
+            return global;
+        };
         fn.init_local = TakeLocal;
         fn.in_out_function = Take;
         fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {

@@ -145,3 +145,31 @@ fn positions() -> VortexResult<()> {
     assert_eq!(count, 1);
     Ok(())
 }
+
+#[test]
+fn parallel_tickets_keep_their_inputs() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    conn.query("SET preserve_insertion_order=false")?;
+    let path = dir.path().join("parallel.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY (SELECT i AS x FROM range(32768) t(i)) TO '{path}'"
+    ))?;
+    conn.query("CREATE TABLE keys AS SELECT i, (i%32769)::UBIGINT AS p FROM range(600000) t(i)")?;
+    let sql = format!(
+        "SELECT count(*) FROM scandal_take_parquet('{path}', (SELECT * FROM keys), position='p') WHERE x=i%32769"
+    );
+    for chunk in conn.query(&sql)? {
+        let count = chunk
+            .get_vector(0)
+            .get_value(0, chunk.len())
+            .unwrap()
+            .extract();
+        assert!(matches!(count, ExtractedValue::BigInt(599982)), "{count:?}");
+    }
+    Ok(())
+}

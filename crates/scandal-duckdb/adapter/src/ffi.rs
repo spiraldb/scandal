@@ -643,11 +643,12 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_scan(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_take_init(
+    workers: usize,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     // SAFETY: the caller provides one writable error slot.
     try_or_null(unsafe { &mut *error }, || {
-        let state: crate::table_scan::TakeState = None;
+        let state = crate::table_scan::TakeState::new(workers);
         Ok(Data::from(Box::new(state)).as_ptr())
     })
 }
@@ -659,6 +660,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
     state: *mut c_void,
     fields: *const usize,
     nfields: usize,
+    previous_id: u64,
     id: u64,
     ids: *const u64,
     count: usize,
@@ -667,7 +669,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
     previous: usize,
     error: *mut cpp::duckdb_vx_error,
 ) -> usize {
-    // SAFETY: DuckDB exclusively lends the local from take_init. The input
+    // SAFETY: DuckDB retains the shared state from take_init. The input
     // has count entries and the output map holds the previous input length.
     let (table, ids, chunk, keep, error) = unsafe {
         (
@@ -695,9 +697,9 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
         };
         table.take(
             context,
-            unsafe { &mut *state.cast() },
+            unsafe { &*state.cast() },
             fields,
-            (id, ids),
+            (previous_id, id, ids),
             chunk,
             keep,
         )

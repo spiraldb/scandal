@@ -32,7 +32,6 @@ use crate::duckdb::duckdb_vector_size;
 use vortex::session::VortexSession;
 
 pub(crate) use self::readers::Reader;
-pub(crate) type TakeState = Option<(Arc<scandal::gather::Gather>, Arc<crate::native_io::Latch>)>;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
@@ -43,6 +42,7 @@ use crate::native_io::ReaderScan;
 use crate::registration::Source;
 use crate::table_function::Cardinality;
 use crate::{BindInput, TableScan};
+pub(crate) use scan::TakeState;
 
 use crate::native_io::Polled;
 use crate::native_io::Waiting;
