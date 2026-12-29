@@ -9,7 +9,7 @@ from itertools import product
 from pathlib import Path
 from statistics import geometric_mean, median
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 sys.path.insert(0, str(ROOT / "crates/scandal-bench"))
 import latency_report

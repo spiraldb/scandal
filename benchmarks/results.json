@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "run": {
+    "date": null,
+    "revision": null,
+    "hardware": null,
+    "workers": null,
+    "notes": []
+  },
+  "not_applicable": [],
+  "records": []
+}
