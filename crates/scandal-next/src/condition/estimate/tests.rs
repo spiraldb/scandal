@@ -9,8 +9,8 @@ use vortex_array::dtype::{
 };
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, FloatOrder};
 use vortex_error::VortexResult;
-use vortex_expr::{col, lit, lt, not};
-use vortex_functions::expr::{in_list_of_with_mode, like};
+use vortex_expr::{and, col, lit, lt, not, or};
+use vortex_functions::expr::{in_list_of_with_mode, is_null, like};
 
 #[test]
 fn decisive_regions_fix_both_populations() -> VortexResult<()> {
@@ -123,4 +123,30 @@ fn non_ordered_keys_and_malformed_prefixes_cannot_prove_absence() -> VortexResul
         assert_eq!(d.prefixes(&malformed).decision(), None);
     }
     Ok(())
+}
+
+#[test]
+fn null_proofs_follow_all_passing_branches() {
+    let int = DType::Primitive(PType::I64, Nullable);
+    let root = DType::struct_([("x", int.clone()), ("y", int)], NonNullable);
+    let xy = lt(col("x"), col("y"));
+    let x = lt(col("x"), lit(2_i64));
+    let y = lt(col("y"), lit(2_i64));
+    for (filter, required) in [
+        (xy.clone(), [true, true]),
+        (or(x.clone(), xy), [true, false]),
+        (or(x.clone(), y.clone()), [false, false]),
+        (not(and(x.clone(), y.clone())), [false, false]),
+        (not(or(x.clone(), y)), [true, true]),
+        (or(x.clone(), is_null(col("x"))), [false, false]),
+        (and(x, is_null(col("y"))), [true, false]),
+        (not(is_null(col("y"))), [false, true]),
+    ] {
+        let scan = Cardinality::Estimate(0).estimate(&root, [&filter], |_| ColumnFacts::default());
+        assert_eq!(
+            [0, 1].map(|i| scan.rejects_null(FieldOrdinal(i))),
+            required,
+            "{filter}"
+        );
+    }
 }

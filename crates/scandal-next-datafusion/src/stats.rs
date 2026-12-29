@@ -102,6 +102,12 @@ impl NextTable {
                 stats.distinct_count = precision(ndv);
             }
             *out = if selected { stats.to_inexact() } else { stats };
+            if estimate
+                .as_ref()
+                .is_some_and(|scan| scan.rejects_null(field))
+            {
+                out.null_count = Precision::Exact(0);
+            }
         }
         stats
     }
@@ -216,6 +222,35 @@ mod tests {
     use vortex_expr::{col, gt, lit};
 
     use super::*;
+
+    #[tokio::test]
+    async fn only_owned_filters_prove_zero_nulls() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nullable.parquet");
+        let data = RecordBatch::try_from_iter([(
+            "k",
+            Arc::new(Int64Array::from(vec![Some(7), None])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), data.schema(), None)
+                .unwrap();
+        writer.write(&data).unwrap();
+        writer.close().unwrap();
+        let table = NextTable::open([path], scandal_next_formats::defaults())
+            .await
+            .unwrap();
+        let nulls = |filters: &[PushedPredicate]| {
+            table
+                .scan_statistics(&[0], &table.0.schema, filters, false, None)
+                .column_statistics[0]
+                .null_count
+        };
+        let filter = PushedPredicate::new(gt(col("k"), lit(0i64)));
+        assert_eq!(nulls(std::slice::from_ref(&filter)), Precision::Exact(0));
+        assert_ne!(nulls(&[filter.with_residual()]), Precision::Exact(0));
+        assert_eq!(nulls(&[]), Precision::Exact(1));
+    }
 
     #[tokio::test]
     async fn planning_keeps_the_group_bounds_for_late_advice() {

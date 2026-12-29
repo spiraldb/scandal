@@ -337,3 +337,78 @@ fn listing_estimate_uses_the_ends_without_pruning_the_middle()
     }
     Ok(())
 }
+
+#[test]
+fn nullable_join_keys_after_exact_and_residual_filters() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().display();
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET debug_verify_serializer=true")?;
+    conn.query("CREATE TABLE keys AS SELECT * FROM (VALUES (NULL), (1), (2), (9)) t(k)")?;
+    for i in 0..2 {
+        conn.query(&format!(
+            "COPY (SELECT * FROM (VALUES (NULL, 2), (1, 3), (2, 1), (3, 4)) t(fk, v))
+             TO '{path}/{i}.parquet'"
+        ))?;
+    }
+    let scan = format!("next_parquet('{path}/*.parquet')");
+    let compare = |sql: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let actual = rows(&conn, &sql.replace('@', &scan))?;
+        let reference = rows(&conn, &sql.replace('@', &scan.replace("next_", "read_")))?;
+        assert_eq!(format!("{actual:?}"), format!("{reference:?}"), "{sql}");
+        Ok(())
+    };
+    let explain = |sql: &str| {
+        let sql = format!("EXPLAIN (FORMAT JSON) {}", sql.replace('@', &scan));
+        rows(&conn, &sql).map(|plan| match &plan[0][1] {
+            super::ExtractedValue::Varchar(json) => json.to_string(),
+            _ => panic!("unexpected plan {plan:?}"),
+        })
+    };
+    // The null test costs one row in the scan and nothing above it.
+    let plan = explain(&format!(
+        "SELECT fk FROM next_parquet('{path}/0.parquet') WHERE fk IS NOT NULL"
+    ))?;
+    assert!(
+        !plan.contains("FILTER")
+            && plan.matches("Estimated Cardinality").count() == 1
+            && plan.contains(r#""Estimated Cardinality": "3""#),
+        "{plan}"
+    );
+    let exists = "SELECT k FROM keys WHERE EXISTS (SELECT * FROM @ WHERE k=fk AND v>1) ORDER BY k";
+    let plan = explain(exists)?;
+    assert!(
+        plan.contains("HASH_JOIN") && !plan.contains("NOT DISTINCT FROM"),
+        "{plan}"
+    );
+    for sql in [
+        exists,
+        "SELECT k FROM keys WHERE NOT EXISTS (SELECT * FROM @ WHERE k=fk) ORDER BY k",
+        "SELECT k FROM keys ANTI JOIN @ ON k IS NOT DISTINCT FROM fk ORDER BY k",
+        "SELECT count(*) FROM keys WHERE k NOT IN (SELECT fk FROM @)",
+        "SELECT k FROM keys WHERE k NOT IN (SELECT fk FROM @ WHERE fk<v) ORDER BY k",
+        "SELECT k, fk FROM keys JOIN @ ON k IS NOT DISTINCT FROM fk ORDER BY ALL",
+        "SELECT k, fk FROM keys JOIN @ ON k IS NOT DISTINCT FROM fk WHERE fk<v ORDER BY ALL",
+        "SELECT k, fk FROM keys JOIN @ ON k IS NOT DISTINCT FROM fk WHERE fk IS NULL OR fk<v ORDER BY ALL",
+    ] {
+        compare(sql)?;
+    }
+    // A host expression can accept a null from either side of the join.
+    let residual = "SELECT k, fk FROM keys JOIN @ ON k IS NOT DISTINCT FROM fk
+                    WHERE coalesce(fk % 2, 1)=1 ORDER BY ALL";
+    let plan = explain(residual)?;
+    assert!(plan.contains("FILTER"), "{plan}");
+    compare(residual)?;
+
+    conn.query(&format!(
+        "PREPARE nullable AS SELECT k, fk FROM keys JOIN {scan} ON k IS NOT DISTINCT FROM fk
+         WHERE $1 OR fk<v ORDER BY ALL"
+    ))?;
+    for pass in [false, true, false, true] {
+        let actual = rows(&conn, &format!("EXECUTE nullable({pass})"))?;
+        assert_eq!(actual.len(), if pass { 6 } else { 2 });
+    }
+    Ok(())
+}

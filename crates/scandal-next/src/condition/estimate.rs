@@ -1,12 +1,16 @@
 //! Price the restrictions reported by the condition walk. Only the truth
 //! of a predicate can override the population with a proof.
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::{
+    boolean::Boolean, is_not_null::IsNotNull, not::Not, operators::BooleanOperator,
+};
 use vortex_expr::Expression;
+use vortex_functions::{between::Between, is_null::IsNull};
 
 use super::domain::{Domain, NAN};
 use super::truth::{Reader, Restriction, Truth};
@@ -47,11 +51,15 @@ impl Cardinality {
         };
         let mut group = Group::default();
         let mut output = self;
+        let mut non_null = FxHashSet::default();
         if predicates.peek().is_some() && self != Self::Exact(0) {
             let mut truth = Truth::YES;
             for predicate in predicates {
                 let part = match predicate.bind(dtype) {
-                    Ok(expr) => estimator.read(&expr, None, false, false, &mut group),
+                    Ok(expr) => {
+                        required_fields(dtype, &expr, Some(true), &mut non_null);
+                        estimator.read(&expr, None, false, false, &mut group)
+                    }
                     Err(_) => {
                         group.include(unknown(self.rows()));
                         Truth::ANY
@@ -64,6 +72,7 @@ impl Cardinality {
                     input: self,
                     output: Self::Estimate(if pass { self.rows() } else { 0 }),
                     fields: FxHashMap::default(),
+                    non_null,
                 };
             }
             let mut rows = group.other.unwrap_or(self.rows());
@@ -91,6 +100,48 @@ impl Cardinality {
             input: self,
             output,
             fields: group.fields,
+            non_null,
+        }
+    }
+}
+
+/// Inputs that must be present for a particular Boolean result, or for
+/// any non-null result when `value` is None. An OR proves only what both
+/// arms guarantee. The limiting field chosen for costing cannot prove this.
+fn required_fields(
+    dtype: &DType,
+    expr: &BoundExpression,
+    value: Option<bool>,
+    out: &mut FxHashSet<FieldOrdinal>,
+) {
+    if let Some(name) = expr.as_opt::<GetItem>()
+        && expr.child(0).is_root()
+        && let Some(i) = dtype.as_struct_fields_opt().and_then(|s| s.find(name))
+    {
+        out.insert(FieldOrdinal(i));
+    } else if expr.is::<Not>() {
+        required_fields(dtype, expr.child(0), value.map(|v| !v), out);
+    } else if let Some(op @ (BooleanOperator::And | BooleanOperator::Or)) = expr.as_opt::<Boolean>()
+    {
+        if value == Some(*op == BooleanOperator::And) {
+            for child in expr.children() {
+                required_fields(dtype, child, value, out);
+            }
+        } else {
+            let mut left = FxHashSet::default();
+            let mut right = FxHashSet::default();
+            required_fields(dtype, expr.child(0), value, &mut left);
+            required_fields(dtype, expr.child(1), value, &mut right);
+            out.extend(left.intersection(&right).copied());
+        }
+    } else if (expr.is::<IsNotNull>() && value == Some(true))
+        || (expr.is::<IsNull>() && value == Some(false))
+        || (expr.is::<Between>() && value != Some(true))
+    {
+        required_fields(dtype, expr.child(0), None, out);
+    } else if expr.is::<Between>() || expr.as_scalar().is_some_and(|f| f.signature().is_strict()) {
+        for child in expr.children() {
+            required_fields(dtype, child, None, out);
         }
     }
 }

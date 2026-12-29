@@ -117,3 +117,28 @@ fn join_search_reuses_long_membership_until_filters_change() -> VortexResult<()>
     assert_eq!(cardinality(&state, 1, facts).rows(), 4);
     Ok(())
 }
+
+#[test]
+fn replay_replaces_only_the_cloned_scans_null_proof() -> VortexResult<()> {
+    let mut bind = BindState::empty();
+    bind.dtype = DType::struct_(
+        [("k", DType::Primitive(PType::I32, Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let rejects = |state: &BindState| {
+        state
+            .estimate(Cardinality::Estimate(10), |_| ColumnFacts::default())
+            .rejects_null(scandal_next::plan::FieldOrdinal(0))
+    };
+    let filter = gt(col("k"), lit(0i32));
+    bind.filters.advisory.push(filter.clone());
+    let advisory = serialize(&bind)?;
+    assert!(!rejects(&bind));
+    bind.required_mut().push(filter);
+    assert!(rejects(&bind));
+    let mut replay = bind.clone();
+    deserialize(&mut replay, &advisory, &[])?;
+    assert!(!rejects(&replay));
+    assert!(rejects(&bind));
+    Ok(())
+}

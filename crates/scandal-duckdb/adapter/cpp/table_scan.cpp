@@ -562,6 +562,27 @@ bool UsesPosition(const LogicalGet &get, const Expression &expr) {
     return found;
 }
 
+// DuckDB's join optimizer uses a visible IS NOT NULL before statistics
+// propagation. Keep that proof visible only when the scan can report it,
+// so statistics propagation can remove the redundant test.
+bool ReportsNoNulls(const LogicalGet &get, const TableScanBindData &bind, const Expression &expr) {
+    const auto type = expr.GetExpressionType();
+    if (type != ExpressionType::OPERATOR_IS_NOT_NULL && type != ExpressionType::OPERATOR_IS_NULL) {
+        return false;
+    }
+    const auto &child = expr.Cast<BoundOperatorExpression>().GetChildren().front();
+    if (child->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+        return false;
+    }
+    const auto &col = child->Cast<BoundColumnRefExpression>().Binding();
+    const auto &ids = get.GetColumnIds();
+    if (col.table_index != get.table_index || col.column_index >= ids.size() || ids[col.column_index].HasChildren()) {
+        return false;
+    }
+    const auto index = ids[col.column_index].GetPrimaryIndex();
+    return index < bind.source->types.size() && duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), index).no_nulls;
+}
+
 void TableScanPushdownComplexFilter(ClientContext &,
                                     LogicalGet &get,
                                     FunctionData *bind_data,
@@ -578,36 +599,9 @@ void TableScanPushdownComplexFilter(ClientContext &,
             }
             continue;
         }
-        if (OutsideDomain(get, bind, **iter)) {
+        if (OutsideDomain(get, bind, **iter) || ReportsNoNulls(get, bind, **iter)) {
             ++iter;
             continue;
-        }
-        // Leave single-column IS [NOT] NULL in DuckDB's filters when
-        // TableScanStatistics proves `no_nulls` (single-file `null_count == 0`
-        // or a pinned non-nullable schema). DuckDB knows exact selectivity
-        // (1.0 / 0.0) and simplifies `IS NOT DISTINCT FROM` to `=` (unlocking
-        // dynamic join filters, e.g. TPC-H Q4). Nullable columns MUST be erased
-        // into ScanDAL so DuckDB does not multiply its default 0.2 selectivity
-        // on top of ScanDAL's exact null-fraction estimate.
-        const auto type = (*iter)->GetExpressionType();
-        if (type == ExpressionType::OPERATOR_IS_NOT_NULL || type == ExpressionType::OPERATOR_IS_NULL) {
-            const auto &op = (*iter)->Cast<BoundOperatorExpression>();
-            const auto &children = op.GetChildren();
-            if (children.size() == 1 &&
-                children[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-                const auto &col_ref = children[0]->Cast<BoundColumnRefExpression>();
-                const auto &col_ids = get.GetColumnIds();
-                const auto col_idx = col_ref.Binding().column_index;
-                if (col_ref.Binding().table_index == get.table_index && col_idx < col_ids.size() &&
-                    !col_ids[col_idx].HasChildren()) {
-                    const auto primary = col_ids[col_idx].GetPrimaryIndex();
-                    if (primary < bind.source->types.size() &&
-                        duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), primary).no_nulls) {
-                        iter = std::next(iter);
-                        continue;
-                    }
-                }
-            }
         }
         const bool pushed =
             duckdb_table_function_pushdown_complex_filter(ffi_bind,
@@ -622,7 +616,7 @@ void TableScanPushdownComplexFilter(ClientContext &,
             !duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
             get.function.late_materialization = true;
         }
-        iter = pushed ? filters.erase(iter) : std::next(iter);
+        iter = pushed && !ReportsNoNulls(get, bind, **iter) ? filters.erase(iter) : std::next(iter);
     }
 }
 

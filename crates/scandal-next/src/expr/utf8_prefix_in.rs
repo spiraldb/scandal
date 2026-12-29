@@ -196,6 +196,10 @@ impl ScalarFnVTable for Utf8PrefixIn {
         ChildName::from("input")
     }
 
+    fn is_strict(&self, _options: &Self::Options) -> bool {
+        true
+    }
+
     fn is_infallible(&self, _options: &Self::Options) -> bool {
         true
     }
