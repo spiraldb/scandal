@@ -8,7 +8,9 @@ import polars as pl
 from polars.io.plugins import register_io_source
 
 from . import _native
-from ._optimizer import collect as collect
+from ._engine import InMemoryEngine as InMemoryEngine
+from ._engine import StreamingEngine as StreamingEngine
+from ._engine import collect as collect
 
 
 def _conjuncts(expr):

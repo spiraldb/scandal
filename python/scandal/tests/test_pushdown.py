@@ -170,3 +170,12 @@ class Pushdown(unittest.TestCase):
                     scandal.collect(plan(source), engine=engine),
                     plan(pl.scan_parquet(path)).collect(engine=engine),
                 )
+
+    def test_affinity(self):
+        plan = self.ours.sort("id", descending=True).head(15)
+        expected = plan.collect()
+        for engine in (scandal.StreamingEngine(), scandal.InMemoryEngine()):
+            with pl.Config(engine_affinity=engine):
+                assert_frame_equal(plan.collect(), expected)
+                assert_frame_equal(self.native.head(3).collect(), self.ours.head(3).collect())
+        assert_frame_equal(plan.collect(), expected)
