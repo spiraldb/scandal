@@ -40,6 +40,7 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
+#include "duckdb/storage/statistics/struct_stats.hpp"
 
 namespace {
 
@@ -564,10 +565,11 @@ bool OutsideDomain(const LogicalGet &get, const TableScanBindData &bind, const E
     if (index >= bind.source->types.size() || bind.source->types[index] != left->GetReturnType()) {
         return false;
     }
-    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), index);
+    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), &index, 1, true);
+    unique_ptr<Value> low(reinterpret_cast<Value *>(facts.low));
+    unique_ptr<Value> high(reinterpret_cast<Value *>(facts.high));
     const auto &v = right->Cast<BoundConstantExpression>().GetValue();
-    return facts.has_bounds && !v.IsNull() &&
-           (v < Value::Numeric(v.type(), facts.minimum) || v > Value::Numeric(v.type(), facts.maximum));
+    return low && !v.IsNull() && low->type() == v.type() && (v < *low || v > *high);
 }
 
 bool UsesPosition(const LogicalGet &get, const Expression &expr) {
@@ -600,7 +602,7 @@ bool ReportsNoNulls(const LogicalGet &get, const TableScanBindData &bind, const 
         return false;
     }
     const auto index = ids[col.column_index].GetPrimaryIndex();
-    return index < bind.source->types.size() && duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), index).no_nulls;
+    return index < bind.source->types.size() && duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), &index, 1, false).no_nulls;
 }
 
 void TableScanPushdownComplexFilter(ClientContext &,
@@ -671,52 +673,54 @@ bool TableScanPushdownProjectionExpression(ClientContext &,
     return pushed;
 }
 
-unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionData *data, column_t column) {
-    const auto &bind = data->Cast<TableScanBindData>();
-    if (column >= bind.source->types.size()) {
-        return nullptr;
-    }
-    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), column);
-    const auto &type = bind.source->types[column];
-    if (!facts.has_bounds && !facts.no_nulls && !facts.low && !facts.distinct) {
-        return nullptr;
-    }
+static unique_ptr<BaseStatistics> FieldStatistics(const TableScanBindData &bind, const LogicalType &type,
+                                                   vector<idx_t> &path) {
+    auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), path.data(), path.size(), true);
     auto stats = BaseStatistics::CreateUnknown(type);
-    if (facts.no_nulls) {
-        stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
-    }
-    if (facts.has_bounds) {
-        const auto bound = [&](int64_t n) {
-            if (type.id() == LogicalTypeId::DECIMAL) {
-                return Value::DECIMAL(n, DecimalType::GetWidth(type), DecimalType::GetScale(type));
+    bool known = facts.no_nulls || facts.distinct;
+    if (type.id() == LogicalTypeId::STRUCT) {
+        for (idx_t i = 0; i < StructType::GetChildCount(type); ++i) {
+            path.push_back(i);
+            auto child = FieldStatistics(bind, StructType::GetChildType(type, i), path);
+            path.pop_back();
+            if (child) {
+                StructStats::SetChildStats(stats, i, std::move(child));
+                known = true;
             }
-            if (type.id() == LogicalTypeId::DATE) {
-                return Value::DATE(date_t(NumericCast<int32_t>(n)));
-            }
-            return Value::Numeric(type, n);
-        };
-        NumericStats::SetMin(stats, bound(facts.minimum));
-        NumericStats::SetMax(stats, bound(facts.maximum));
-    }
-    if (facts.low && type.id() == LogicalTypeId::VARCHAR) {
-        const string_t low(reinterpret_cast<const char *>(facts.low), facts.low_len);
-        const string_t high(reinterpret_cast<const char *>(facts.high), facts.high_len);
-        if (low == high) {
-            // Coincident inclusive bounds prove a constant even if rounded.
-            stats = BaseStatistics::FromConstant(Value(low.GetString()));
-            if (!facts.no_nulls) {
-                stats.SetHasNull();
-            }
-        } else {
-            StringStats::SetMin(stats, low, StringStatsType::TRUNCATED_STATS);
-            StringStats::SetMax(stats, high, StringStatsType::TRUNCATED_STATS);
         }
     }
-
-    if (facts.distinct) {
-        stats.SetDistinctCount(facts.distinct);
+    if (facts.low) {
+        unique_ptr<Value> low(reinterpret_cast<Value *>(facts.low));
+        unique_ptr<Value> high(reinterpret_cast<Value *>(facts.high));
+        if (low->type() == type && high->type() == type) {
+            known = true;
+            if (type.id() == LogicalTypeId::VARCHAR) {
+                if (*low == *high) {
+                    stats = BaseStatistics::FromConstant(*low);
+                    if (!facts.no_nulls) stats.SetHasNull();
+                } else {
+                    StringStats::SetMin(stats, StringValue::Get(*low), StringStatsType::TRUNCATED_STATS);
+                    StringStats::SetMax(stats, StringValue::Get(*high), StringStatsType::TRUNCATED_STATS);
+                }
+            } else {
+                NumericStats::SetMin(stats, *low);
+                NumericStats::SetMax(stats, *high);
+            }
+        }
     }
-    return stats.ToUnique();
+    if (facts.no_nulls) stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+    if (facts.distinct) stats.SetDistinctCount(facts.distinct);
+    return known ? stats.ToUnique() : nullptr;
+}
+
+unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, TableFunctionGetStatisticsInput &input) {
+    const auto &bind = input.bind_data->Cast<TableScanBindData>();
+    const auto &index = input.column_index;
+    if (!index.HasPrimaryIndex() || index.IsPushdownExtract()) return nullptr;
+    auto column = index.GetPrimaryIndex();
+    if (column >= bind.source->types.size()) return nullptr;
+    vector<idx_t> path {column};
+    return FieldStatistics(bind, bind.source->types[column], path);
 }
 
 unique_ptr<NodeStatistics> TableScanCardinality(ClientContext &, const FunctionData *bind_data) {
@@ -893,7 +897,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     };
     fn.pushdown_complex_filter = TableScanPushdownComplexFilter;
     fn.cardinality = TableScanCardinality;
-    fn.statistics = TableScanStatistics;
+    fn.statistics_extended = TableScanStatistics;
     fn.to_string = TableScanToString;
     fn.get_metrics = TableScanMetrics;
     fn.table_scan_progress = TableScanProgress;

@@ -415,3 +415,36 @@ fn nullable_join_keys_after_exact_and_residual_filters() -> Result<(), Box<dyn s
     }
     Ok(())
 }
+
+#[test]
+fn extended_bounds_survive_wide_values_and_nan() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("typed.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i, (100000000000000000000 + i)::DECIMAL(30,0) AS w,
+         TIMESTAMP '2020-01-01' + i * INTERVAL 1 SECOND AS ts,
+         CASE WHEN i = 1 THEN 'NaN'::DOUBLE ELSE 3.0 END AS f,
+         CASE WHEN i = 1 THEN struct_pack(x := i) END AS s FROM range(2) t(i))
+         TO '{}' (FORMAT parquet)",
+        file.display()
+    ))?;
+    let sql = format!(
+        "SELECT i FROM scandal_parquet('{}') JOIN (VALUES (0,1),(1,1)) v(id,n) ON i=id
+         WHERE (w < 90000000000000000000 OR n=1) AND (ts > TIMESTAMP '2022-01-01' OR n=1)
+         AND (f > 4 OR s.x IS NULL) ORDER BY i",
+        file.display()
+    );
+    let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+    assert!(
+        !plan.contains("9000000000") && !plan.contains("2022-01-01"),
+        "{plan}"
+    );
+    assert_eq!(
+        format!("{:?}", rows(&conn, &sql)?),
+        format!("{:?}", rows(&conn, "SELECT * FROM range(2)")?)
+    );
+    Ok(())
+}

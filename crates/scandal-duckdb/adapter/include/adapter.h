@@ -17,13 +17,8 @@
 
 typedef struct {
   uint64_t distinct;
-  int64_t minimum;
-  int64_t maximum;
-  const uint8_t *low;
-  const uint8_t *high;
-  size_t low_len;
-  size_t high_len;
-  bool has_bounds;
+  duckdb_value low;
+  duckdb_value high;
   bool no_nulls;
 } DuckDbScanStats;
 
@@ -128,7 +123,11 @@ extern void *duckdb_table_scan_bind_state(void *table);
 
 extern duckdb_vx_data duckdb_table_scan_bind_clone(const void *table);
 
-extern DuckDbScanStats duckdb_table_scan_statistics(const void *table, size_t column);
+extern
+DuckDbScanStats duckdb_table_scan_statistics(const void *table,
+                                             const uint64_t *path,
+                                             size_t depth,
+                                             bool bounds);
 
 extern void duckdb_table_scan_cardinality(const void *table, duckdb_vx_node_statistics *stats);
 

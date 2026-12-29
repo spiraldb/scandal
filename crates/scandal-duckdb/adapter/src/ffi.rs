@@ -467,25 +467,23 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind_clone(
 #[derive(Default)]
 pub struct DuckDbScanStats {
     pub distinct: u64,
-    pub minimum: i64,
-    pub maximum: i64,
-    // Borrowed from the bound file for the duration of the statistics callback.
-    pub low: *const u8,
-    pub high: *const u8,
-    pub low_len: usize,
-    pub high_len: usize,
-    pub has_bounds: bool,
+    // Owned by the caller, released with duckdb_destroy_value.
+    pub low: cpp::duckdb_value,
+    pub high: cpp::duckdb_value,
     pub no_nulls: bool,
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_scan_statistics(
     table: *const c_void,
-    column: usize,
+    path: *const u64,
+    depth: usize,
+    bounds: bool,
 ) -> DuckDbScanStats {
     // SAFETY: the bound table is owned by DuckDB throughout this callback.
     let table = unsafe { &*table.cast::<TableBindState>() };
-    catch_unwind(AssertUnwindSafe(|| table.statistics(column)))
+    let path = unsafe { std::slice::from_raw_parts(path, depth) };
+    catch_unwind(AssertUnwindSafe(|| table.statistics(path, bounds)))
         .ok()
         .flatten()
         .unwrap_or_default()

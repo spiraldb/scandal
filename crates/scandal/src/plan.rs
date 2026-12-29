@@ -1371,12 +1371,21 @@ impl Plan {
         field: FieldOrdinal,
         session: &VortexSession,
     ) -> Option<Arc<ZoneTable>> {
+        self.resident_zones_at(&[field], session)
+    }
+
+    /// Whole-relation resident evidence for a path through struct fields.
+    pub fn resident_zones_at(
+        &self,
+        path: &[FieldOrdinal],
+        session: &VortexSession,
+    ) -> Option<Arc<ZoneTable>> {
         // Deletion only narrows the input domain. These are physical
         // statistics, and a selection cannot claim the extrema still occur.
         if let Shape::Deletes { child, .. } = self.shape() {
-            return child.resident_zones(field, session);
+            return child.resident_zones_at(path, session);
         }
-        let zones = self.resident_path(&[field], session)?;
+        let zones = self.resident_path(path, session)?;
         // Execution proofs use addresses. Planning counts records, including
         // for an all-null zone whose proof spans an entire reserved slot.
         match self.records() {
