@@ -39,8 +39,8 @@ impl Entry {
 
 #[derive(Default)]
 pub struct Log {
-    commits: BTreeMap<u64, Entry>,
-    checkpoints: BTreeMap<(u64, String), BTreeMap<u32, Entry>>,
+    pub(crate) commits: BTreeMap<u64, Entry>,
+    pub(crate) checkpoints: BTreeMap<(u64, String), BTreeMap<u32, Entry>>,
 }
 
 pub struct Replay {
