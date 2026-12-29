@@ -261,7 +261,7 @@ impl Slots<'_> {
             {
                 let (mut rows, mut counts);
                 let slots = if mask.all_true() {
-                    Slots { ..*self }
+                    self
                 } else {
                     rows = Vec::with_capacity(mask.true_count());
                     counts = vec![0; self.counts.len()];
@@ -291,7 +291,8 @@ impl Slots<'_> {
                         values = ChunkedArray::try_new(vec![values, tail.into_array()], dtype)?
                             .into_array();
                     }
-                    Slots {
+                    &Slots {
+                        alloc: self.alloc.clone(),
                         rows: &rows,
                         counts: &counts,
                         active: self.active,
