@@ -101,9 +101,18 @@ impl ColumnFacts {
                 if disjoint {
                     a.concat(b)
                 } else {
-                    // A recurring dictionary is observed in several zones.
-                    // Without a proof of disjointness do not count it twice.
-                    Cardinality::Estimate(a.rows().max(b.rows()))
+                    // At most one shared key per coordinate in the intersection.
+                    // With no discrete bounds the smaller set could be contained.
+                    let shared = self
+                        .bounds
+                        .zip(other.bounds)
+                        .and_then(|((lo, hi), (start, end))| {
+                            Self::span((lo.max(start), hi.min(end)))
+                        })
+                        .unwrap_or(u64::MAX)
+                        .min(a.rows())
+                        .min(b.rows());
+                    Cardinality::Estimate(a.rows().saturating_add(b.rows() - shared))
                 }
             }),
             nulls: self

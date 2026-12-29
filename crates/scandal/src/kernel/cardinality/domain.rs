@@ -79,7 +79,7 @@ impl ColumnFacts {
         }
     }
 
-    fn span((lo, hi): (i128, i128)) -> Option<u64> {
+    pub(super) fn span((lo, hi): (i128, i128)) -> Option<u64> {
         u64::try_from(hi.checked_sub(lo)?).ok()?.checked_add(1)
     }
 
@@ -231,6 +231,28 @@ mod tests {
             scan.distinct(FieldOrdinal(0), &sparse, None),
             Some(Estimate(1))
         );
+    }
+
+    #[test]
+    fn shared_keys_cannot_outnumber_the_intersection() {
+        // Enumerate actual sets, including holes. The estimated union is
+        // the smallest compatible with both counts and both intervals.
+        let facts = |mask: u8| {
+            let lo = i128::from(mask.trailing_zeros());
+            let hi = i128::from(u8::BITS - 1 - mask.leading_zeros());
+            bounds(lo, hi).with_distinct(Some(u64::from(mask.count_ones())))
+        };
+        for a in 1_u8..64 {
+            for b in 1_u8..64 {
+                let union = facts(a).concat(facts(b)).distinct(Exact(12)).unwrap();
+                let actual = u64::from((a | b).count_ones());
+                assert!(union.rows() <= actual);
+                let dense = |x: u8| (x >> x.trailing_zeros()).wrapping_add(1).is_power_of_two();
+                if dense(a) && dense(b) || union.exact_rows().is_some() {
+                    assert_eq!(union.rows(), actual);
+                }
+            }
+        }
     }
 
     #[test]
