@@ -9,13 +9,24 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use scandal::format::Options;
 use scandal::session::ScanSessionExt;
-use scandal_polars::{Batches, Credentials, Host, Prepared, Settings, Storage, Table};
+use scandal_polars::{Batches, Credentials, Host, Prepared, SchemaIssue, Settings, Storage, Table};
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
 use vortex_session::VortexSession;
 
 mod allocator;
+
+pyo3::import_exception!(polars.exceptions, ColumnNotFoundError);
+pyo3::import_exception!(polars.exceptions, SchemaError);
+
+fn scan_error(e: impl std::error::Error) -> PyErr {
+    match e.source().and_then(|err| err.downcast_ref::<SchemaIssue>()) {
+        Some(SchemaIssue::Missing(_)) => ColumnNotFoundError::new_err(e.to_string()),
+        Some(_) => SchemaError::new_err(e.to_string()),
+        None => error(e),
+    }
+}
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -98,7 +109,7 @@ impl Stream {
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Batch>> {
         py.detach(|| self.0.take_next())
             .map(|batch| batch.map(Batch))
-            .map_err(error)
+            .map_err(scan_error)
     }
 
     fn stats(&self) -> (u64, u64, u64, u64, u64) {

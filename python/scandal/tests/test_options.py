@@ -93,3 +93,17 @@ class FileOptions(unittest.TestCase):
                 scan(self.paths).select("id").collect()
             with self.assertRaises(pl.exceptions.SchemaError):
                 scan(self.paths, include_file_paths="more").collect()
+
+    def test_lazy_middle_schema(self):
+        paths = [*self.paths, self.paths[0]]
+        for fields, error in (
+            ({"id": [9], "s": [123]}, pl.exceptions.SchemaError),
+            ({"id": [9]}, pl.exceptions.ColumnNotFoundError),
+            ({"id": [9], "s": ["b"], "other": [1]}, pl.exceptions.SchemaError),
+        ):
+            pl.DataFrame(fields).write_parquet(self.paths[1])
+            if "other" not in fields:
+                self.compare(paths, lambda f: f.select("id"))
+            for scan in (pl.scan_parquet, scandal.scan_parquet):
+                with self.assertRaises(error):
+                    scan(paths).collect()

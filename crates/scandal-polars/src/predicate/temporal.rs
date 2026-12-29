@@ -34,6 +34,9 @@ fn rescale(x: Expression, from: TimeUnit, to: TimeUnit) -> Option<Expression> {
 pub(super) fn cast_to(x: Expression, ty: &DType, target: &Value) -> Option<Expression> {
     let ts = ty.as_extension_opt()?.metadata_opt::<Timestamp>()?;
     if target.as_str() == Some("Date") {
+        if ts.unit.units_per_day() <= TimeUnit::Milliseconds.units_per_day() {
+            return None; // The day can exceed i32. Polars owns the cast mode.
+        }
         // Cast uses the UTC day. dt.date() below uses the local day.
         return Some(timestamp_to_date(if ts.tz.is_some() {
             convert_time_zone(x, "UTC")
@@ -54,7 +57,7 @@ pub(super) fn lower(x: Expression, ty: &DType, function: &Value) -> Option<Expre
     let ext = ty.as_extension_opt()?;
     if let Some(ts) = ext.metadata_opt::<Timestamp>() {
         if function.as_str() == Some("Date") {
-            return Some(timestamp_to_date(x));
+            return (ts.unit.units_per_day() > TimeUnit::Milliseconds.units_per_day()).then(|| timestamp_to_date(x));
         }
         if let Some(zone) = function.pointer("/ConvertTimeZone/inner") {
             return Some(convert_time_zone(x, zone.as_str()?.to_owned()));

@@ -31,6 +31,7 @@ mod predicate;
 mod pushdown;
 pub use pushdown::Prepared;
 mod source;
+pub use source::SchemaIssue;
 use driver::{Job, Running};
 pub use files::{Credentials, Settings, Storage};
 

@@ -73,7 +73,7 @@ pub fn bind_split(
 }
 
 // Require a positive proof before suppressing rows under a residual.
-// Even a strict regex search is total on strings for a valid fixed pattern.
+// Even a strict regex search is total on strings for a fixed pattern that compiles.
 fn may_fail(v: &Value) -> bool {
     match variant(v) {
         Some(("Column" | "Literal", _)) => false,
@@ -90,7 +90,7 @@ fn may_fail(v: &Value) -> bool {
                 && let Some(pattern) = fun
                     .pointer("/input/1/Literal/Scalar/String")
                     .and_then(Value::as_str)
-                && regex_syntax::parse(pattern).is_ok() =>
+                && regex::Regex::new(pattern).is_ok() =>
         {
             may_fail(&fun["input"][0])
         }

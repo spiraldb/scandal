@@ -9,6 +9,8 @@ scandal-store = { path = "../scandal-store" }
 scandal = { path = "../scandal", features = ["arrow", "gather"] }
 arrow-array = { workspace = true, features = ["chrono-tz"] }
 arrow-arith = "60.2"
+thiserror = "2"
+regex = "1"
 regex-syntax = "0.8"
 arrow-schema.workspace = true
 vortex-array.workspace = true

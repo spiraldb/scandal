@@ -13,9 +13,19 @@ use scandal_store::{Files, Version, lookup::Resolver};
 use std::sync::Arc;
 use vortex_array::{ExecutionCtx, dtype::DType, expr::BoundExpression};
 use vortex_arrow::ArrowSessionExt;
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::{VortexError,VortexResult, vortex_ensure};
 
 use crate::{Host, Storage, Table};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SchemaIssue {
+    #[error("did not find column {0}")]
+    Missing(String),
+    #[error("extra column {0}")]
+    Extra(String),
+    #[error("data type mismatch for column {0}")]
+    Type(String),
+}
 
 // A missing column is an error only when requested. Bind the check to
 // the projection while sharing the same revision-pinned lazy footer cells.
@@ -172,16 +182,16 @@ impl Host {
                             let fields = actual.as_struct_fields();
                             let target = expected.as_struct_fields();
                             for name in fields.names().iter() {
-                                vortex_ensure!(target.find(name).is_some(), "extra column {name}");
+                                if target.find(name).is_none() {
+                                    return Err(VortexError::external(SchemaIssue::Extra(name.to_string())));
+                                }
                             }
                             for name in &required {
                                 if let Some(ty) = target.field(name) {
-                                    vortex_ensure!(
-                                        fields
-                                            .field(name)
-                                            .is_some_and(|t| t.eq_ignore_nullability(&ty)),
-                                        "missing or incompatible Parquet column {name}"
-                                    );
+                                    let actual = fields.field(name).ok_or_else(|| VortexError::external(SchemaIssue::Missing(name.clone())))?;
+                                    if !actual.eq_ignore_nullability(&ty) {
+                                        return Err(VortexError::external(SchemaIssue::Type(name.clone())));
+                                    }
                                 }
                             }
                         }

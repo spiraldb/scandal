@@ -101,3 +101,19 @@ class Predicates(unittest.TestCase):
         source = scandal.scan_parquet(self.path)._io_source
         with self.assertRaises(pl.exceptions.ComputeError):
             list(source(["id", "decimal"], predicate, None, None))
+
+    def test_out_of_range_day(self):
+        path = self.path.parent / "ms.parquet"
+        pl.DataFrame({"t": [2**62, 0, None]}, schema={"t": pl.Datetime("ms")}).write_parquet(path)
+        for day in (col("t").dt.date(), col("t").cast(pl.Date, strict=False)):
+            predicate = day < date(2020, 1, 1)
+            assert_frame_equal(scandal.scan_parquet(path).filter(predicate).collect(),
+                               pl.scan_parquet(path).filter(predicate).collect())
+
+    def test_oversized_regex(self):
+        path = self.path.parent / "regex.parquet"
+        pl.DataFrame({"id": [1], "s": ["x"]}).write_parquet(path)
+        predicate = (col("id") == 99) & col("s").str.contains("a{10000000}")
+        for scan in (pl.scan_parquet, scandal.scan_parquet):
+            with self.assertRaises(pl.exceptions.ComputeError):
+                scan(path).filter(predicate).collect()
