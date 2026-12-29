@@ -18,4 +18,5 @@ Only publish results at scale factor 10 or larger, with every answer compared to
 
 Open `docs/index.html` directly, or run `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs`.
 
-The [arms](arms) folder drives the paired runs.
+The [arms](arms) folder drives the paired runs. See [`docs/BENCHMARKING.md`](../docs/BENCHMARKING.md)
+for `ab.py`, build profiles, measurement hygiene, and suite details.

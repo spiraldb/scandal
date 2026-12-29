@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate light and dark SVG diagrams for docs/next/assets/.
+"""Generate light and dark SVG diagrams for docs/assets/.
 
 Run from the repository root:
-    python3 docs/next/assets/generate.py
+    python3 docs/assets/generate.py
 """
 
 from __future__ import annotations

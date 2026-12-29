@@ -39,7 +39,7 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Sources, Address, Scope | Resolve names, intern byte and value slots, retain declared inputs, and lend tails to descendants. | `decode/scope.rs` | 490 |
 | Recipe, Store | Reuse completed pinned values across executions. Shards rank remake time saved per byte with frequency and aging. | `values.rs` | 185 |
 | Arrived, Shared | Scan, Gather, and Load resolve cells, detect cycles, and collect missing addresses. Scan and Gather share the decoder. | `decode/mod.rs` | 705 |
-| RowSet, RowRanks, Mask | Kernel sets use ranges or bitmaps. Rank maps physical selections onto compact arrays. A mask indexes the array it accompanies. | `execution/evaluation/planning.rs`, `scandal` kernel | 110 |
+| RowSet, RowRanks, Mask | Kernel sets use ranges, runs, bitmaps, Roaring, or indices. Rank maps physical selections onto compact arrays. A mask indexes the array it accompanies. | `execution/evaluation/planning.rs`, `K/row_set/` | 110 |
 | Wanted, Keep, Resolved | Map selected lists to element ranges and back, including overlapping lists. | `decode/lists.rs` | 375 |
 | Membership, Unnest | Stop on a witness or count repeated parent positions for expansion and LIMIT. | `execution/evaluation/{elements,unnest}.rs` | 525 |
 
@@ -88,6 +88,13 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Load, Bind, Landed | A parser names missing inputs. Each host pull subtracts delivered and flying bytes, joins one range, and takes credit. Only started calls can wait. | `seam/load.rs` | 340 |
 | Take, TakeBatch | Announce and cancel between calls to `next_batch`. The caller polls reads. Return Arrow rows and missing ordinals. | `scandal-next-datafusion/src/take.rs` | 180 |
 | NextExec, PositionJoin, PositionGather | A scan can emit a named position. A bare inner address equality can feed Gather from one input. | `scandal-next-datafusion/src/exec/position.rs` | 220 |
+
+## Workspace boundaries and lints
+
+- **Separate DuckDB workspace:** the main Cargo workspace (Rust 2024, `rust-version = 1.95`) excludes `crates/scandal-duckdb`, which keeps its own `Cargo.lock` because it builds and links DuckDB.
+- **Inward dependency boundary:** `.github/scripts/format-dependencies.sh` enforces that `scandal-next`, `scandal-next-core`, host adapters (`scandal-next-datafusion`, `scandal-duckdb-adapter`, `scandal-next-polars`), and table formats (`scandal-next-iceberg`, `scandal-next-delta`, `scandal-next-lance-table`) do not take normal dependencies on concrete file format readers.
+- **Workspace lints:** `Cargo.toml` and `clippy.toml` deny `unwrap_used`, `expect_used`, `panic`, `clone_on_ref_ptr`, `redundant_clone`, `cast_possible_truncation`, `tests_outside_test_module`, `std::collections::{HashMap, HashSet}`, `std::sync::{Mutex, RwLock}`, `Result::and`, and `std::thread::available_parallelism`.
+- **Slot, seat, and read-queue ownership:** in `K/work/coverage.rs` and `S/file.rs`, registering the first waiter on a `Slot` queues its maker under the slot lock (no orphan pending slots), `Worker::drop` disarms its seat and hands off consumed wakes before reuse, and read queues hold weak references so `LIMIT` revokes waits per page, proof, or directory without fake landings.
 
 ## Where a choice remains
 
