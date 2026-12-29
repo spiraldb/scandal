@@ -301,7 +301,7 @@ async fn a_late_stream_can_finish_after_the_plan_is_dropped() {
     assert_eq!(rows, 1_200_000);
 }
 
-/// What DataFusion no longer does itself, and what it still does.
+/// What runs inside ScanDAL versus what remains in DataFusion.
 #[tokio::test]
 async fn work_moves_into_the_scan() {
     let (_dir, ctx, _) = contexts(1, 1_000, 1).await;

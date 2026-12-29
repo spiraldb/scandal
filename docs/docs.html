@@ -32,13 +32,15 @@
 <p>Register ScanDAL’s physical rules and SQL table functions on a multi-thread Tokio runtime:</p>
 <pre><code>use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
+use scandal_next::format::Formats;
 use scandal_next_datafusion::{register_rules, register_table_functions};
+use scandal_next_parquet::Parquet;
 
 #[tokio::main]
 async fn main() -&gt; datafusion::common::Result&lt;()&gt; {
     let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
     let ctx = SessionContext::new_with_state(state);
-    register_table_functions(&amp;ctx)?;
+    register_table_functions(&amp;ctx, Formats::new().file(Parquet))?;
 
     let df = ctx
         .sql("SELECT COUNT(*) FROM next_parquet('data/lineitem.parquet') WHERE l_quantity &lt; 24")
@@ -100,7 +102,7 @@ cargo run --manifest-path crates/scandal-duckdb/Cargo.toml --release \
     --example duckdb_native_suites -- tpch 8 3 /path/to/tpch-dir</code></pre>
 
 <h2 id="formats">Supported formats</h2>
-<p>Hosts take an explicit <code>Formats</code> list (<code>scandal_next_formats::defaults()</code> ships Arrow IPC, Lance, Parquet, and Vortex). Embedding programs can add custom readers with <code>Formats::with</code>.</p>
+<p>Hosts take an explicit <code>Formats</code> registry (<code>scandal_next_formats::defaults()</code> bundles Arrow IPC, DuckDB, Lance, Parquet, and Vortex files plus Delta Lake, Iceberg, and Lance tables). Embedding programs can add custom readers with <code>Formats::file</code> or <code>Formats::table</code>.</p>
 <div class="scroll">
   <table>
     <thead>
@@ -189,12 +191,12 @@ cargo run --manifest-path crates/scandal-duckdb/Cargo.toml --release \
 <h2 id="extend">Add a format or a host</h2>
 
 <h3 id="add-format">Implementing a format</h3>
-<p>A single-table reader exports one <code>Format</code> value with a pure synchronous <code>open_tail(Span, &amp;VortexSession) -&gt; Cell&lt;Arc&lt;Plan&gt;&gt;</code> callback and registers it once:</p>
-<pre><code>let formats = scandal_next_formats::defaults().with(scandal_next_tablet::FORMAT)?;
-scandal_next_datafusion::register_table_functions_with(&amp;ctx, formats.clone())?;
-db.register_next_formats_with(session, formats)?;</code></pre>
+<p>A file reader implements <code>FileFormat</code> with a pure synchronous <code>open(Span, &amp;VortexSession) -&gt; Cell&lt;Arc&lt;Plan&gt;&gt;</code> callback and registers it once:</p>
+<pre><code>let formats = scandal_next_formats::defaults().file(scandal_next_tablet::Tablet);
+scandal_next_datafusion::register_table_functions(&amp;ctx, formats.clone())?;
+db.register_next_formats(session, formats)?;</code></pre>
 <p>Start with <code>ColumnPlan::array</code> to decode whole buffers, then add optional hooks as the format allows: <code>Codec</code> + <code>Cuts::Anywhere</code> / <code>block_end</code>, <code>with_refine</code> for lazy page indexes, <code>ColumnPlan::dict</code> / <code>nullable</code> / <code>list</code>, <code>Evidence::Zones</code> / <code>Membership</code> / <code>Sorted</code> / <code>Index</code>, <code>Cell::keyed</code> for cross-scan <code>Store</code> reuse, and <code>Plan::with_field_ids</code> / <code>with_physical_columns</code> for table binding. Validate structure, refinements, and statistics with <code>scandal_next::audit</code>.</p>
-<p>See the complete walkthrough of the 542-line reference reader (<code>crates/scandal-next-tablet</code>) in the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/next/FORMATS.md">Format author guide ↗</a>.</p>
+<p>See the complete walkthrough of the 555-line reference reader (<code>crates/scandal-next-tablet</code>) in the <a href="https://github.com/spiraldb/scandal/blob/develop/docs/FORMATS.md">Format author guide ↗</a>.</p>
 
 <h3 id="add-host">Integrating a host</h3>
 <p>A host connects ScanDAL’s sans-I/O state machine to its own workers and storage layer in four steps:</p>
@@ -237,12 +239,18 @@ python3 -m unittest discover -s benchmarks</code></pre>
 
 <h2 id="references">Workspace &amp; design docs</h2>
 <dl class="topics">
-  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/next/FORMATS.md">Format author guide ↗</a></dt>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/FORMATS.md">Format author guide ↗</a></dt>
   <dd>Walkthrough of <code>scandal-next-tablet</code>, required vs. optional hooks, <code>scandal_next::audit</code>, host registration, table column identities, and reader sizes.</dd>
-  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/next/DESIGN.md">Engine design ↗</a></dt>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/HOSTS.md">Host integration guide ↗</a></dt>
+  <dd>Minimal pull-read loop, bind-time loading, <code>Gather</code>, pushdowns, and DataFusion, DuckDB, and Polars host references.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/DESIGN.md">Engine design ↗</a></dt>
   <dd>Plans, evidence lattice, cost model, pull-read driving loop, soft memory bank, physical positions, <code>Gather</code>, and host bindings.</dd>
-  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/next/MAP.md">Codebase map ↗</a></dt>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/MAP.md">Codebase map ↗</a></dt>
   <dd>Half-hour map of every core concept, its module path, and approximate line count.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/TESTING.md">Testing guide ↗</a></dt>
+  <dd>Differential generators, simulator, Bolero fuzzing, contract suites, Loom concurrency models, and CI campaigns.</dd>
+  <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/BENCHMARKING.md">Benchmarking guide ↗</a></dt>
+  <dd>Paired A/B comparisons with <code>ab.py</code>, build profiles, measurement hygiene, benchmark arms, and site rendering.</dd>
   <dt><a href="https://github.com/spiraldb/scandal/blob/develop/docs/next/owner.md">Design requirements ↗</a></dt>
   <dd>The binding invariants every engine change and review is checked against.</dd>
   <dt><a href="explainer/index.html">The Book</a></dt>
