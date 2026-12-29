@@ -6,9 +6,11 @@ use crate::fields::ScanMasks;
 use crate::kernel::unnest::Expansion;
 use crate::kernel::{AccumulatorSet, RowSet};
 use crate::plan::{AggRequest, BoundFieldExt, Decode, Emit, UnnestSpec};
+use crate::plan::{Reduction, SumKind};
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::pack::Pack;
+use vortex_functions::case_when::CaseWhen;
 use vortex_functions::like::Like;
 use vortex_session::VortexSession;
 
@@ -84,13 +86,62 @@ pub(crate) enum Template {
     Live(Output),
 }
 
+/// A measure consumes only its selection. A zero default contributes once
+/// per group with at least one rejected row.
+#[derive(Clone, Copy)]
+pub(crate) struct Selection {
+    pub test: usize,
+    pub zero: bool,
+}
+
+impl AggRequest {
+    fn conditional(&self) -> Option<(BoundExpression, Self, bool)> {
+        let expr = self.input()?;
+        let case = expr.as_opt::<CaseWhen>()?;
+        if case.num_when_then_pairs != 1 || is_dynamic(expr) {
+            return None;
+        }
+        let value = expr.child(1);
+        let zero = case.has_else && !expr.child(2).as_opt::<Literal>()?.is_null();
+        match self.reduction() {
+            Reduction::Sum(SumKind::Mean { .. })
+            | Reduction::Count { .. }
+            | Reduction::Extremum { .. }
+                if !zero =>
+            {
+                ()
+            }
+            Reduction::Sum(kind) if !matches!(kind, SumKind::Mean { .. }) => (),
+            Reduction::Wrapping => (),
+            _ => return None,
+        }
+        if zero && expr.child(2).as_opt::<Literal>()?.is_zero() != Some(true) {
+            return None;
+        }
+        if !value.dtype().eq_ignore_nullability(expr.dtype()) {
+            return None;
+        }
+        let req = if self.func().is::<Count>()
+            && value
+                .as_opt::<Literal>()
+                .is_some_and(|s| !s.is_null() && !s.dtype().is_float())
+        {
+            Self::row_count()
+        } else {
+            Self::expr(value.clone(), self.func().clone())
+        };
+        (req.partial_dtype() == self.partial_dtype()).then(|| (expr.child(0).clone(), req, zero))
+    }
+}
+
 pub(crate) struct BoundQuery {
     pub top: Option<Arc<crate::execution::topn::Order>>,
     pub(crate) rows: Option<RowSet>,
     pub(crate) conditions: Conditions,
     pub(crate) input: Input,
     pub(crate) template: Template,
-    /// Scalar slots only, when zone answers can make their input rows differ.
+    pub(crate) selections: Vec<Option<Selection>>,
+    /// Individual dependencies for zone folds and selected measures.
     pub(crate) measures: Vec<Input>,
     pub(crate) columns: Vec<Arc<Field>>,
     pub(crate) projected: usize,
@@ -178,6 +229,8 @@ impl BoundQuery {
         };
         let mut fields = Fields::new(root);
         let mut measures = vec![];
+        let mut selectors = vec![];
+        let mut selections = vec![];
         let (input, output) = match query.emit {
             Emit::Project(expr) => {
                 vortex_ensure!(
@@ -228,7 +281,22 @@ impl BoundQuery {
                         "aggregate bound to a different root dtype"
                     );
                 }
-                for req in &mut requests {
+                let requests_len = requests.len();
+                for (i, req) in requests.iter_mut().enumerate() {
+                    if let Some((predicate, value, zero)) = req.conditional()
+                        && (limit == u64::MAX || !crate::condition::may_fail(&predicate))
+                    {
+                        let test = selectors
+                            .iter()
+                            .position(|e| e == &predicate)
+                            .unwrap_or_else(|| {
+                                selectors.push(predicate);
+                                selectors.len() - 1
+                            });
+                        selections.resize(requests_len, None);
+                        selections[i] = Some(Selection { test, zero });
+                        *req = value;
+                    }
                     if req.func().is::<Count>()
                         && req.top_field_ordinal().is_some()
                         && !req.input_dtype().is_nullable()
@@ -247,13 +315,15 @@ impl BoundQuery {
                     .collect::<Vec<_>>();
                 let zones = keys.is_empty() && requests.iter().any(crate::aggregate::uses_stats);
                 let root_expr = BoundExpression::new_root(root.clone());
-                for req in &requests {
+                for (slot, req) in requests.iter().enumerate() {
                     let refs = req.referenced_field_masks();
-                    if zones {
+                    if zones || !selections.is_empty() {
                         let dependencies = fields.read(refs.iter().cloned())?;
                         measures.push(fields.input(&dependencies, &root_expr)?);
                     }
-                    masks.extend(refs);
+                    if selections.get(slot).is_none_or(Option::is_none) {
+                        masks.extend(refs);
+                    }
                 }
                 let dependencies = fields.read(masks)?;
                 let input = fields.input(&dependencies, &root_expr)?;
@@ -267,7 +337,11 @@ impl BoundQuery {
         } else {
             Reading::Advice
         };
-        let conditions = Conditions::build(&mut fields, query.filter.as_ref(), &advice, reading)?;
+        let mut conditions =
+            Conditions::build(&mut fields, query.filter.as_ref(), &advice, reading)?;
+        for expr in selectors {
+            conditions.select(&mut fields, expr)?;
+        }
         let rows = if top.as_ref().is_some_and(|order| order.k() == 0) {
             Some(RowSet::empty())
         } else {
@@ -288,6 +362,7 @@ impl BoundQuery {
                     }))
                 },
                 measures,
+                selections,
                 columns: fields.columns,
                 projected,
                 deletes: false,
@@ -322,6 +397,7 @@ impl BoundQuery {
         let column = &self.columns[i];
         let tests = self
             .conditions
+            .all_tests()
             .iter()
             .filter(|t| t.input.columns.contains(&i));
         let output = self.output();

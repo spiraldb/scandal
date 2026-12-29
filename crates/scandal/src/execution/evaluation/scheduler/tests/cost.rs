@@ -81,6 +81,7 @@ fn twenty_conditions() {
         vec![],
         vec![Seen::default(); 20],
         None,
+        vec![],
     );
     for _ in 0..1000 {
         state.1.extend((0..20).map(ConditionId));
@@ -133,6 +134,7 @@ fn cheaper_cut_before_the_most_selective_advice() {
         vec![ConditionId(0), ConditionId(1)],
         vec![Seen::default(); 2],
         None,
+        vec![],
     );
     assert_eq!(file.pick(d, 0, &mut state, None).unwrap().0, 1);
 }
@@ -178,6 +180,7 @@ fn a_skipped_advisory_trial_releases_its_buyer() {
         vec![id],
         vec![Seen::default()],
         None,
+        vec![],
     );
     let mut fields = Fields::default();
     let chosen = file.pick(d, 0, &mut state, Some(&mut fields));
@@ -256,6 +259,7 @@ fn review_advice_can_spare_a_required_test() {
         vec![ConditionId(0), ConditionId(1)],
         vec![Seen::default(); 2],
         None,
+        vec![],
     );
     assert_eq!(
         d.active[0]

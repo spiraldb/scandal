@@ -66,7 +66,7 @@ impl File {
             }
             let id = state.1[best];
             if !state.2[id.0 as usize].entries {
-                self.dictionary(d, i, id, &mut state.0)?;
+                self.dictionary(d, i, id, &mut state.0, None)?;
             }
             if self.g == 0 && i == 0 {
                 d.records.order[state.1.len() - 1].store(id.0 as usize + 1, Relaxed);
@@ -94,6 +94,34 @@ impl File {
                 &test.input.columns,
                 &needed,
             );
+        }
+        // A measure narrows only its argument. Keep the scan's survivors
+        // intact for grouping and for every other measure.
+        while !state.0.is_empty()
+            && let Some(c) = program.query.conditions.selectors().get(state.4.len())
+        {
+            let id = c.id();
+            let facts = self.proofs.load();
+            let (_, accept, reject) = &facts.as_ref().unwrap().1[id.0 as usize];
+            let mut yes = accept.intersect(&state.0);
+            let mut needed = state.0.difference(reject).difference(&yes);
+            if !needed.is_empty() {
+                self.dictionary(d, i, id, &mut needed, Some(&mut yes))?;
+                needed = needed.difference(&yes);
+            }
+            state.4.push(yes);
+            if !needed.is_empty() {
+                state.4.push(needed.clone());
+                drop(state);
+                return self.require(
+                    d,
+                    push,
+                    fields,
+                    (Goal::Test(id), i, None),
+                    &c.input.columns,
+                    &needed,
+                );
+            }
         }
         if let Some(top) = &d.top {
             top.requesting.fetch_sub(1, AcqRel);
@@ -326,7 +354,10 @@ impl File {
                 }
                 for j in covering(c, &strip.rows) {
                     if c.2[j].rows.end > strip.rows.end
-                        && state.0.overlaps_range(c.2[j].rows.clone())
+                        && d.program
+                            .query
+                            .demand(col, &state)
+                            .overlaps_range(c.2[j].rows.clone())
                     {
                         fields.wants.push(Want::Page(col, j, false));
                     }
@@ -356,10 +387,9 @@ impl File {
             for j in run {
                 let page = &cols[col].2[j];
                 let used = self.users(page).any(|k| {
-                    self.strip(k)
-                        .state
-                        .lock()
-                        .0
+                    d.program
+                        .query
+                        .demand(col, &self.strip(k).state.lock())
                         .overlaps_range(page.rows.clone())
                 });
                 if !used && !d.advice[col] {

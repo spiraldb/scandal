@@ -236,9 +236,38 @@ impl AccumulatorSet {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        self.accumulate_selected(requests, batch, &[], ctx)
+    }
+
+    pub(crate) fn accumulate_selected(
+        &mut self,
+        requests: &[AggRequest],
+        batch: &ArrayRef,
+        selected: &[super::Selected],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         let mut cse = AggregateExprCse::new(&self.use_counts);
-        for (slot, request) in self.slots.iter_mut().zip(requests) {
-            slot.accumulate_array(request, batch, &mut cse, ctx)?;
+        for (i, (slot, request)) in self.slots.iter_mut().zip(requests).enumerate() {
+            if let Some(Some((_, values, zero))) = selected.get(i) {
+                // Expressions evaluated over different selections cannot share arrays.
+                if !values.is_empty() {
+                    slot.accumulate_array(
+                        request,
+                        values,
+                        &mut AggregateExprCse::new(&self.use_counts),
+                        ctx,
+                    )?;
+                }
+                if *zero
+                    && values.len() < batch.len()
+                    && let AccumulatorSlot::Accumulator { acc, .. } = slot
+                {
+                    let value = Scalar::from(0i64).cast(&request.input_dtype())?;
+                    acc.accumulate(&ConstantArray::new(value, 1).into_array(), ctx)?;
+                }
+            } else {
+                slot.accumulate_array(request, batch, &mut cse, ctx)?;
+            }
         }
         Ok(())
     }

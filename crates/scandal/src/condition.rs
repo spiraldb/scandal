@@ -125,7 +125,7 @@ impl Advice {
 
 /// The conjuncts of a filter in written order, and after them those of the advice.
 #[derive(Default)]
-pub struct Conditions(Vec<Condition>, Option<ArcSwap<Snapshot>>);
+pub struct Conditions(Vec<Condition>, Option<ArcSwap<Snapshot>>, usize);
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Reading {
@@ -257,7 +257,7 @@ impl Conditions {
             .iter()
             .any(|c| c.reading == Reading::Advice)
             .then(|| ArcSwap::from_pointee(snapshot));
-        Ok(Self(conditions, watch))
+        Ok(Self(conditions, watch, 0))
     }
 
     /// One more test, before those that are there.
@@ -298,16 +298,43 @@ impl Conditions {
         Ok(())
     }
 
+    /// Measure predicates share evidence and page answers, but never exclude scan rows.
+    pub(crate) fn select(
+        &mut self,
+        fields: &mut Fields,
+        expr: BoundExpression,
+    ) -> VortexResult<()> {
+        let id = ConditionId(u32::try_from(self.0.len())?);
+        self.0.push(Condition::compile(
+            id,
+            fields,
+            expr,
+            None,
+            Reading::Fixed,
+            &mut Snapshot::default(),
+        )?);
+        self.2 += 1;
+        Ok(())
+    }
+
+    pub(crate) fn selectors(&self) -> &[Condition] {
+        &self.0[self.len()..]
+    }
+
+    pub(crate) fn all_tests(&self) -> &[Condition] {
+        &self.0
+    }
+
     pub fn iter(&self) -> std::slice::Iter<'_, Condition> {
-        self.0.iter()
+        self.0[..self.len()].iter()
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.0.len() - self.2
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 
     pub fn get(&self, id: ConditionId) -> &Condition {

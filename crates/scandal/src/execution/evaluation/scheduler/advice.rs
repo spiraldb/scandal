@@ -14,6 +14,37 @@ impl crate::condition::Condition {
     }
 }
 
+impl BoundQuery {
+    /// A shared page must cover the union of all its consumers. Before
+    /// settlement any row may still be needed by a test.
+    pub(super) fn demand(&self, col: usize, state: &Facts) -> RowSet {
+        if self.selections.is_empty()
+            || self.input.columns.contains(&col)
+            || col >= self.projected
+            || state.4.len() != self.conditions.selectors().len()
+            || self
+                .conditions
+                .all_tests()
+                .iter()
+                .any(|c| c.input.columns.contains(&col))
+        {
+            return state.0.clone();
+        }
+        RowSet::union_all(
+            self.measures
+                .iter()
+                .zip(&self.selections)
+                .filter_map(|(input, s)| {
+                    input
+                        .columns
+                        .contains(&col)
+                        .then(|| state.4[s.unwrap().test].clone())
+                }),
+        )
+        .intersect(&state.0)
+    }
+}
+
 impl Strip {
     // An expansion and any tests sharing sources with output bind at strip
     // granularity. Independent host batches may observe later values.

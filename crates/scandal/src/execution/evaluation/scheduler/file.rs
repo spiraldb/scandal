@@ -191,7 +191,7 @@ impl Scheduler {
         if g == 0
             && !self.prefix
             && program.query.rows.is_none()
-            && program.query.conditions.len() == usize::from(program.query.deletes)
+            && program.query.conditions.all_tests().len() == usize::from(program.query.deletes)
             && let Output::Aggregate { keys, requests } = program.query.output()
             && keys.is_empty()
             && let Some(answer) = program
@@ -270,7 +270,8 @@ impl Scheduler {
             loop {
                 if !self.prefix
                     && selected_rows.is_none()
-                    && program.query.conditions.len() == usize::from(program.query.deletes)
+                    && program.query.conditions.all_tests().len()
+                        == usize::from(program.query.deletes)
                     && let Output::Aggregate { keys, requests } = program.query.output()
                     && keys.is_empty()
                     && let Some(mut state) = root.scalar_state(
@@ -316,7 +317,7 @@ impl Scheduler {
             if self.prefix
                 && !program.query.expands()
                 && selected_rows.is_none()
-                && program.query.conditions.len() == usize::from(program.query.deletes)
+                && program.query.conditions.all_tests().len() == usize::from(program.query.deletes)
                 && root.is_dense()
                 && root.rows() > program.limit
                 && let Shape::Concat { row_ends, .. } = root.shape()
@@ -669,7 +670,13 @@ impl File {
                     rows: range,
                     claim: OnceLock::new(),
                 },
-                state: Mutex::new((live, vec![], vec![Seen::default(); self.conditions], None)),
+                state: Mutex::new((
+                    live,
+                    vec![],
+                    vec![Seen::default(); self.conditions],
+                    None,
+                    vec![],
+                )),
                 // The final selection is one more input to the projection.
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
@@ -818,7 +825,7 @@ impl File {
                 self.proofs.store(Some(proofs.clone()));
             }
             let mut state = self.strip(i).state.lock();
-            for (id, accept, reject) in &proofs.1 {
+            for (id, accept, reject) in &proofs.1[..self.conditions] {
                 state.2[id.0 as usize].generation = tests.get(*id).revision();
                 state.0 = state.0.difference(reject);
                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
@@ -856,9 +863,11 @@ impl File {
                 let page = &cols[col].2[j];
                 let mut used = false;
                 for k in self.users(page) {
-                    used |= self
-                        .current(d, k, seat, now)?
-                        .0
+                    let state = self.current(d, k, seat, now)?;
+                    used |= d
+                        .program
+                        .query
+                        .demand(col, &state)
                         .overlaps_range(page.rows.clone());
                 }
                 self.payload(push, fields, col, j, used);
@@ -915,8 +924,12 @@ impl File {
                     let selected = self
                         .users(page)
                         .map(|j| {
-                            self.current(d, j, seat, now)
-                                .map(|r| r.0.intersect(&RowSet::from_range(page.rows.clone())))
+                            self.current(d, j, seat, now).map(|r| {
+                                program
+                                    .query
+                                    .demand(col, &r)
+                                    .intersect(&RowSet::from_range(page.rows.clone()))
+                            })
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
@@ -1074,6 +1087,23 @@ impl File {
                     }
                     let state = &self.strip(i).state;
                     let facts = self.proofs.load();
+                    if id.0 as usize >= self.conditions {
+                        let under = state.lock().4.pop().unwrap();
+                        let hits = program.test_rows(
+                            (id, None, ticket),
+                            self,
+                            self.strip(i),
+                            &under,
+                            seat,
+                            now,
+                        )?;
+                        let mut locked = state.lock();
+                        let yes = locked.4.last_mut().unwrap();
+                        *yes = yes.union(&hits);
+                        drop(locked);
+                        self.choose(d, push, fields, false, i, None)?;
+                        continue;
+                    }
                     let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
                     let live = state.lock().0.clone();
                     let under = live.difference(accepted);
