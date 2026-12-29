@@ -7,10 +7,11 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import polars as pl
-from polars.io.plugins import register_io_source
+
 
 from . import _native, _options
 from ._frame import ScanFrame
+from ._joins import Source
 from ._engine import InMemoryEngine as InMemoryEngine
 from ._engine import StreamingEngine as StreamingEngine
 from ._engine import collect as collect
@@ -59,7 +60,7 @@ def _scan(name, paths, storage=None, constants=None, **options):
 
     schema = pl.Schema({height: pl.Null, **data_schema})
 
-    def batches(columns, predicate, n_rows):
+    def batches(columns, predicate, n_rows, joins):
         include_height = columns is None or height in columns
         if columns is not None:
             physical = [c for c in columns if c != height]
@@ -73,7 +74,7 @@ def _scan(name, paths, storage=None, constants=None, **options):
             else:
                 terms = [predicate]
         encoded = [_encode(term) for term in terms]
-        stream = table.scan(physical, encoded, n_rows, None)
+        stream = table.scan(physical, encoded, n_rows, None, joins)
         frames = (pl.DataFrame(batch) for batch in stream)
         if include_height:
             index = 0 if columns is None else columns.index(height)
@@ -103,13 +104,13 @@ def _scan(name, paths, storage=None, constants=None, **options):
                 empty = empty.select(columns)
             yield pl.concat([empty, *frames], rechunk=False).filter(predicate)
 
-    def source(columns, predicate, n_rows, batch_size):
-        for batch in batches(columns, predicate, n_rows):
+    def source(columns, predicate, n_rows, batch_size, joins=None):
+        for batch in batches(columns, predicate, n_rows, joins):
             yield from _options.slices(batch, batch_size)
 
     source._scandal_table = table
-    frame = register_io_source(
-        source,
+    frame = pl.LazyFrame._scan_python_function(
+        scan_fn=Source(source),
         schema=schema,
         validate_schema=True,
         is_pure=True,

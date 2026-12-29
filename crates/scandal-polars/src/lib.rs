@@ -25,6 +25,8 @@ use vortex_expr::ScalarFnExprExt;
 use vortex_session::VortexSession;
 
 mod driver;
+mod join;
+pub use join::Joins;
 mod files;
 
 mod predicate;
@@ -126,6 +128,7 @@ impl Table {
         predicates: &[Option<String>],
         prefix: Option<u64>,
         batch_rows: Option<usize>,
+        joins: Joins,
     ) -> VortexResult<Batches> {
         let indices: Vec<_> = match &columns {
             None => (0..self.schema.fields.len()).collect(),
@@ -180,9 +183,14 @@ impl Table {
             emit = Emit::Project(Pack.try_new_bound_expr(options, children)?);
             mask = Some(name);
         }
-        let wanted = prefix
+        let mut wanted = prefix
             .filter(|_| rows.is_none())
             .map_or(Wanted::All, Wanted::First);
+        let publishers = if prefix.is_none() && residual.is_empty() {
+            joins.bind(self, &schema, &mut wanted)
+        } else {
+            join::Publishers::default()
+        };
         let query = Query {
             rows,
             filter,
@@ -192,6 +200,7 @@ impl Table {
         };
         let mut batches = self.start(Job::Scan(query), schema, residual, batch_rows, columns)?;
         batches.mask = mask;
+        batches.publishers = publishers;
         Ok(batches)
     }
 
@@ -286,6 +295,7 @@ impl Table {
             remote,
             pending: BTreeMap::new(),
             sequence: 0,
+            publishers: join::Publishers::default(),
             mask: None,
             residual,
         })
@@ -303,6 +313,7 @@ pub struct Batches {
     remote: bool,
     pending: BTreeMap<u64, Delivery>,
     sequence: u64,
+    publishers: join::Publishers,
     /// Indices of the original conjuncts Polars must evaluate.
     pub residual: Vec<usize>,
     pub mask: Option<String>,
@@ -324,6 +335,7 @@ impl Batches {
                 if let Some((frame, consumed)) = self.pending.remove(&self.sequence) {
                     let _ = consumed.send(());
                     self.sequence += 1;
+                    self.publishers.observe(&frame);
                     return Ok(Some(frame));
                 }
                 tokio::select! {
@@ -338,6 +350,7 @@ impl Batches {
                             return Err(vortex_err!("missing output batch {}", self.sequence));
                         }
                         self.validate()?;
+                        self.publishers.finish();
                         return Ok(None);
                     }
                 }

@@ -2,6 +2,7 @@
 mod domain;
 mod dynamic;
 mod intervals;
+pub mod join;
 pub mod membership;
 pub use dynamic::snapshot_dynamic_expr;
 pub(crate) use dynamic::{Snapshot, is_dynamic};

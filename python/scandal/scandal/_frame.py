@@ -3,8 +3,10 @@
 from functools import wraps
 
 import polars as pl
+from polars.lazyframe.group_by import LazyGroupBy
 
-from ._engine import _root
+from ._engine import InMemoryEngine, StreamingEngine, _root
+from ._joins import advised
 
 try:
     from polars.lazyframe.engine import _AutoEngine
@@ -23,11 +25,19 @@ def _chain(method, *, ranks=False):
     @wraps(method)
     def apply(self, *args, **kwargs):
         frame = method(self, *args, **kwargs)
+        frame._joins = self._joins
         if self._ranked is not None:
             frame._ranked = self._ranked or ranks
         return frame
 
     return apply
+
+
+class _Groups(LazyGroupBy):
+    def agg(self, *args, **kwargs):
+        frame = ScanFrame._from_pyldf(super().agg(*args, **kwargs)._ldf)
+        frame._joins = self._joins
+        return frame
 
 
 class ScanFrame(pl.LazyFrame):
@@ -36,6 +46,9 @@ class ScanFrame(pl.LazyFrame):
     _source_schema = None
     _inner = None
     _ranked = None
+    # The visitor omits validation. Only a chain of known operations, all of
+    # whose joins requested m:m, can prove we cannot hide a uniqueness error.
+    _joins = None
 
     filter = _chain(pl.LazyFrame.filter)
     select = _chain(pl.LazyFrame.select)
@@ -43,12 +56,22 @@ class ScanFrame(pl.LazyFrame):
     top_k = _chain(pl.LazyFrame.top_k, ranks=True)
     bottom_k = _chain(pl.LazyFrame.bottom_k, ranks=True)
     slice = _chain(pl.LazyFrame.slice)
+    with_columns = _chain(pl.LazyFrame.with_columns)
+    rename = _chain(pl.LazyFrame.rename)
+    set_sorted = _chain(pl.LazyFrame.set_sorted)
+    cache = _chain(pl.LazyFrame.cache)
+
+    def group_by(self, *args, **kwargs):
+        groups = _Groups(super().group_by(*args, **kwargs).lgb)
+        groups._joins = self._joins
+        return groups
 
     @classmethod
     def source(cls, frame, schema):
         result = cls._from_pyldf(frame._ldf)
         result._source_schema = schema
         result._ranked = False
+        result._joins = False
         return result
 
     def as_polars(self):
@@ -58,18 +81,22 @@ class ScanFrame(pl.LazyFrame):
     def collect(self, *, engine="auto", **options):
         # Keep custom engines, callbacks and background execution in charge.
         if (
-            self._ranked and _select_engine is not None
+            (self._ranked or self._joins) and _select_engine is not None
             and not options.get("background")
             and options.get("post_opt_callback") is None
-            and type(_select_engine(engine)) in (_AutoEngine, pl.StreamingEngine, pl.InMemoryEngine)
+            and type(_select_engine(engine)) in (_AutoEngine, pl.StreamingEngine, pl.InMemoryEngine, StreamingEngine, InMemoryEngine)
         ):
-            frame = _root(self, options.get("optimizations"), top_only=True)
+            optimizations = options.get("optimizations")
+            frame = advised(self, optimizations) if self._joins else _root(self, optimizations, top_only=True)
             if frame is not self:
                 return frame.collect(engine=engine, **options)
         return super().collect(engine=engine, **options)
 
     def join(self, other, on=None, how="inner", **options):
         result = super().join(other, on, how, **options)
+        if (self._joins is not None and isinstance(other, ScanFrame)
+                and other._joins is not None and options.get("validate", "m:m") == "m:m"):
+            result._joins = True
         left = options.get("left_on", on)
         right = options.get("right_on", on)
         if not (
