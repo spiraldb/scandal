@@ -479,7 +479,7 @@ fn adaptive_cardinality_policy_reduces_medium_card_and_bypasses_high_card_sticki
     use crate::kernel::cardinality::{GroupByCardinalityConfig, GroupByCardinalityPolicy};
 
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
-    // Medium cardinality (2048 rows, 769 distinct = 37.5%): previously bailed out at 1024 rows!
+    // Medium cardinality (2048 rows, 769 distinct = 37.5%).
     // Must reduce cleanly to 769 groups on single-key Utf8, integer, and wide multi-key.
     let med_n = 2048usize;
     let med_strs: Vec<String> = (0..med_n).map(|i| format!("k{:05}", i % 769)).collect();

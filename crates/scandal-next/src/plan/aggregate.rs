@@ -16,8 +16,7 @@ use vortex_array::scalar::{PValue, Scalar};
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_error::{VortexResult, vortex_bail};
 
-/// Aggregate evaluated by a scan, [`crate::plan::LazyNode::metadata_query`] or [`crate::plan::ZoneSource::eval_aggregates`].
-/// Each partial must represent exactly its input rows. Use [`crate::plan::ValueBound`] for conservative bounds.
+/// A bound aggregate. Each partial represents exactly the rows supplied to it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AggRequest {
     /// `None` for row-count (`COUNT(*)` — 0-I/O fast path);
