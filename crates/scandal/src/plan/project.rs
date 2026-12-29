@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use crate::condition::{Dictionary, ZoneTable};
+use crate::kernel::RowSet;
 use smallvec::SmallVec;
 use vortex_array::arrays::{
     ConstantArray, FixedSizeListArray, ListViewArray, MapArray, StructArray,
@@ -303,7 +304,7 @@ impl ErasedCodec for Convert {
     }
     fn decode_projected(
         &self,
-        run: &[Piece],
+        run: &[Piece<Opened, RowSet>],
         decode: Decode,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
