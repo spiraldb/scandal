@@ -17,8 +17,12 @@ use vortex_error::{VortexResult, vortex_ensure};
 
 use crate::{Host, Storage, Table};
 
+// A missing column is an error only when requested. Bind the check to
+// the projection while sharing the same revision-pinned lazy footer cells.
+type Projected = Box<dyn Fn(Vec<String>) -> VortexResult<Arc<Plan>> + Send + Sync>;
+
 pub(crate) enum Bound {
-    Files(Arc<Files>, Arc<Plan>),
+    Files(Arc<Files>, Arc<Plan>, Option<Projected>),
     Table(Arc<dyn Snapshot>, Box<SnapshotInput>),
 }
 
@@ -32,7 +36,7 @@ pub(crate) struct SnapshotInput {
 impl Bound {
     pub fn dtype(&self) -> &DType {
         match self {
-            Self::Files(_, plan) => plan.dtype(),
+            Self::Files(_, plan, _) => plan.dtype(),
             Self::Table(table, _) => table.dtype(),
         }
     }
@@ -41,9 +45,16 @@ impl Bound {
         &self,
         host: &Host,
         filter: Option<&BoundExpression>,
+        columns: Option<Vec<String>>,
     ) -> VortexResult<(Arc<Files>, Arc<Plan>)> {
         match self {
-            Self::Files(input, plan) => Ok((Arc::clone(input), Arc::clone(plan))),
+            Self::Files(input, plan, project) => {
+                let plan = match (project, columns) {
+                    (Some(build), Some(columns)) => build(columns)?,
+                    _ => Arc::clone(plan),
+                };
+                Ok((Arc::clone(input), plan))
+            }
             Self::Table(table, input) => {
                 let resolver = host.resolver(&input.storage, &input.store);
                 resolver.listed.lock().extend(input.listed.iter().cloned());
@@ -142,28 +153,59 @@ impl Host {
                 if strict && sample.iter().any(|plan| plan.dtype() != &expected) {
                     return Ok(None);
                 }
-                let plan = Directory::with_columns(
-                    sample,
-                    files.len(),
-                    move |i| {
-                        let cell = directory.footer(i, &session)?;
-                        if !strict {
-                            return Some(cell);
+                let check = strict && files.len() > sample.len();
+                let all_columns = expected
+                    .as_struct_fields()
+                    .names()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let build = move |required: Vec<String>| {
+                    let files = Arc::clone(&directory);
+                    let session = session.clone();
+                    let expected = expected.clone();
+                    let mut ctx = ExecutionCtx::new(session.clone());
+                    let validate = Arc::new(move |actual: &DType| -> VortexResult<()> {
+                        if actual != &expected {
+                            let fields = actual.as_struct_fields();
+                            let target = expected.as_struct_fields();
+                            for name in fields.names().iter() {
+                                vortex_ensure!(target.find(name).is_some(), "extra column {name}");
+                            }
+                            for name in &required {
+                                if let Some(ty) = target.field(name) {
+                                    vortex_ensure!(
+                                        fields
+                                            .field(name)
+                                            .is_some_and(|t| t.eq_ignore_nullability(&ty)),
+                                        "missing or incompatible Parquet column {name}"
+                                    );
+                                }
+                            }
                         }
-                        let expected = expected.clone();
-                        Some(Cell::read(cell, move |plan| {
-                            vortex_ensure!(
-                                plan.dtype() == &expected,
-                                "Parquet schema mismatch. Set schema, missing_columns or extra_columns for per-file alignment"
-                            );
-                            Ok(Step::Ready(Arc::clone(&*plan), 0))
-                        }))
-                    },
-                    columns,
-                    &mut ctx,
-                    Names::Exact,
-                )?;
-                Bound::Files(files, plan)
+                        Ok(())
+                    });
+                    Directory::with_columns(
+                        sample.clone(),
+                        files.len(),
+                        move |i| {
+                            let cell = files.footer(i, &session)?;
+                            if !check {
+                                return Some(cell);
+                            }
+                            let validate = Arc::clone(&validate);
+                            Some(Cell::read(cell, move |plan| {
+                                validate(plan.dtype())?;
+                                Ok(Step::Ready(Arc::clone(&*plan), 0))
+                            }))
+                        },
+                        columns.clone(),
+                        &mut ctx,
+                        Names::Exact,
+                    )
+                };
+                let plan = build(all_columns)?;
+                Bound::Files(files, plan, check.then(|| Box::new(build) as Projected))
             }
             Source::Table(reader) => {
                 vortex_ensure!(paths.len() == 1, "expected a single table path");
@@ -202,7 +244,7 @@ impl Table {
     /// Only a declaration on the entire pinned input can justify a Polars hint.
     /// A per-group order says nothing about the next group's first row.
     pub fn sorted(&self) -> Option<(String, bool, bool)> {
-        let Bound::Files(_, plan) = &self.bound else {
+        let Bound::Files(_, plan, _) = &self.bound else {
             return None;
         };
         for offer in plan.evidence() {

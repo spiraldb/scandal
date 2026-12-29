@@ -96,7 +96,7 @@ impl Table {
         prefix: Option<u64>,
         batch_rows: Option<usize>,
     ) -> VortexResult<Batches> {
-        let indices: Vec<_> = match columns {
+        let indices: Vec<_> = match &columns {
             None => (0..self.schema.fields.len()).collect(),
             Some(names) => names
                 .iter()
@@ -115,7 +115,7 @@ impl Table {
         let (mut filter, residual, fallible) =
             predicate::bind_split(predicates, dtype, &self.host.session, self.host.decode_list);
         let rows = match (&self.bound, prefix) {
-            (source::Bound::Files(_, plan), Some(n))
+            (source::Bound::Files(_, plan, _), Some(n))
                 if filter.is_some()
                     && (plan.is_dense() || plan.dense_prefix().is_some_and(|end| n <= end)) =>
             {
@@ -159,7 +159,7 @@ impl Table {
             ordered: true,
             wanted,
         };
-        let mut batches = self.start(Job::Scan(query), schema, residual, batch_rows)?;
+        let mut batches = self.start(Job::Scan(query), schema, residual, batch_rows, columns)?;
         batches.mask = mask;
         Ok(batches)
     }
@@ -170,12 +170,13 @@ impl Table {
         schema: Schema,
         residual: Vec<usize>,
         batch_rows: Option<usize>,
+        columns: Option<Vec<String>>,
     ) -> VortexResult<Batches> {
         let filter = match &job {
             Job::Scan(query) => query.filter.as_ref(),
             Job::Take(..) => None,
         };
-        let (input, plan) = self.bound.resolve(&self.host, filter)?;
+        let (input, plan) = self.bound.resolve(&self.host, filter, columns)?;
         let host = &self.host;
         let wake = Arc::new(Notify::new());
         let signal = Arc::clone(&wake);

@@ -86,7 +86,7 @@ def _batches(plan, advice=None):
 
 def _prepare(v, index, operation):
     table, predicate = _input(v, index)
-    plan = table.prepare(json.dumps(dict(filter=predicate, operation=operation)))
+    plan = table.prepare(json.dumps(dict(filter=predicate, operation=operation, columns=list(v.get_schema()))))
     if plan is None:
         raise Unsupported
     return plan

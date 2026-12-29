@@ -82,6 +82,7 @@ class FileOptions(unittest.TestCase):
         pl.DataFrame({"id": [9]}).write_parquet(self.paths[1])
         self.compare(self.paths, lambda f: f.select("id"))
         self.compare(self.paths, n_rows=1)
+        self.compare([*self.paths, self.paths[0]], lambda f: f.select("id"))
         for scan in (pl.scan_parquet, scandal.scan_parquet):
             with self.assertRaises(pl.exceptions.ColumnNotFoundError):
                 scan(self.paths).collect()

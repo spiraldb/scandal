@@ -25,6 +25,7 @@ use crate::{Batches, Job, Table, predicate, source::Bound};
 struct Request {
     filter: Option<String>,
     operation: Operation,
+    columns: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +67,7 @@ enum Rows {
 pub struct Prepared {
     table: Arc<Table>,
     job: Job,
+    columns: Option<Vec<String>>,
     pub schema: Schema,
 }
 
@@ -93,7 +95,8 @@ impl Prepared {
     }
 
     pub fn start(self) -> VortexResult<Batches> {
-        self.table.start(self.job, self.schema, vec![], None)
+        self.table
+            .start(self.job, self.schema, vec![], None, self.columns)
     }
 }
 
@@ -118,7 +121,7 @@ impl Table {
             Operation::Gather { columns, positions } => {
                 // Polars indexes visible rows. Only a proven dense prefix has
                 // the same ordinals as the pinned physical plan.
-                let Bound::Files(_, plan) = &self.bound else {
+                let Bound::Files(_, plan, _) = &self.bound else {
                     return None;
                 };
                 if filter.is_some() {
@@ -141,6 +144,7 @@ impl Table {
                     .map(|n| self.schema.index_of(n).ok())
                     .collect::<Option<Vec<_>>>()?;
                 return Some(Prepared {
+                    columns: req.columns,
                     table: Arc::clone(self),
                     schema: self.schema.project(&indices).ok()?,
                     job: Job::Take(indices, positions),
@@ -238,7 +242,7 @@ impl Table {
                 let emit = Path::project(dtype, paths).ok()?;
                 let (wanted, ordered) = match wanted {
                     Rows::Slice(offset, length) => {
-                        let Bound::Files(_, plan) = &self.bound else {
+                        let Bound::Files(_, plan, _) = &self.bound else {
                             return None;
                         };
                         if filter.is_some() || !plan.is_dense() {
@@ -290,6 +294,7 @@ impl Table {
             }
         };
         Some(Prepared {
+            columns: req.columns,
             table: Arc::clone(self),
             job: Job::Scan(Query {
                 rows,
