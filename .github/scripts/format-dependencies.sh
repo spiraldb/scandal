@@ -12,7 +12,7 @@ check_tree() {
     forbidden='^(scandal-.*|parquet|lance|lance-table|lance-file|vortex-file|iceberg|duckdb|deltalake|deltalake-core|delta_kernel|polars-io|polars-parquet)$'
     # DataFusion itself uses IPC for interchange and spilling.
     if [[ "$root" != scandal-datafusion ]]; then forbidden+='|^arrow-ipc$'; fi
-    if awk 'NR>1 && $1 !~ /^scandal-(core|list)$/ { print $1 }' \
+    if awk 'NR>1 && $1 !~ /^scandal-(core|list|store)$/ { print $1 }' \
         <<<"$graph" | sort -u | grep -E "$forbidden"; then
         echo "Unexpected format dependency of $root" >&2
         exit 1
@@ -21,6 +21,7 @@ check_tree() {
 
 check_tree scandal
 check_tree scandal-core
+check_tree scandal-store
 # The upstream expression converter enables vortex/files on the shared
 # Vortex library. Keep this exception confined to these two upstream crates.
 check_tree scandal-datafusion --prune vortex-datafusion --prune vortex
