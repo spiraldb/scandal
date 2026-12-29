@@ -8,6 +8,8 @@ use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
 use vortex_array::validity::Validity;
+#[cfg(test)]
+use vortex_buffer::Buffer;
 use vortex_buffer::{BitBuffer, BufferMut, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
