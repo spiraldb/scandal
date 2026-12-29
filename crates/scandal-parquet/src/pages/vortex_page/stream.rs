@@ -132,7 +132,7 @@ impl SingleColumnRowGroup<'_> {
                 return Ok(None);
             }
 
-            let (bytes, page_valid) = DefLevelSplitter::split_flat_page(&page, max_def_level)?;
+            let (bytes, page_valid) = DefLevelSplitter::split_flat_page(page, max_def_level)?;
             let slice_len = selection.len();
             let selected = selection.true_count();
             let mask = (!selection.all_true()).then_some(&selection);

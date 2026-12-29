@@ -481,7 +481,7 @@ impl Codec for Pages {
                 .head
                 .decode(&opened.raw, chunk.data_start, compression)?;
             let (values, validity) =
-                DefLevelSplitter::split_flat_page(&decoded, chunk.column.max_def_level())?;
+                DefLevelSplitter::split_flat_page(decoded, chunk.column.max_def_level())?;
             let n = validity.logical_len();
             let from = usize::try_from(rows.start)?;
             let filter = (!mask.all_true()).then_some(&mask);

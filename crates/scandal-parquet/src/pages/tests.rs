@@ -61,7 +61,7 @@ fn flat_v2_requires_header_and_definition_levels_to_agree() {
         };
         let expected = num_rows == 2 && num_nulls == if bit == 0 { 2 } else { 0 };
         assert_eq!(
-            super::DefLevelSplitter::split_flat_page(&page, 1).is_ok(),
+            super::DefLevelSplitter::split_flat_page(page, 1).is_ok(),
             expected
         );
     }
@@ -1469,8 +1469,14 @@ fn crc_protected_dictionary_with_unknown_collections() -> VortexResult<()> {
 
 #[test]
 fn packed_levels_across_unaligned_run_boundaries() -> VortexResult<()> {
-    let (valid, present) =
-        HybridRleDecoder::decode_bool_levels(&[6, 1, 3, 0b0101_0010, 4, 0, 3, 0xff], 16)?;
+    let levels = Bytes::from_static(&[6, 1, 3, 0b0101_0010, 4, 0, 3, 0xff]);
+    let super::PageValidity::Nullable {
+        valid,
+        present_count,
+    } = HybridRleDecoder::decode_bool_levels(&levels, levels.len(), 16)?
+    else {
+        unreachable!()
+    };
     assert_eq!(
         valid.iter().collect::<Vec<_>>(),
         [
@@ -1478,7 +1484,7 @@ fn packed_levels_across_unaligned_run_boundaries() -> VortexResult<()> {
             true, true, true,
         ]
     );
-    assert_eq!(present, 9);
+    assert_eq!(present_count, 9);
     Ok(())
 }
 
@@ -1493,7 +1499,7 @@ fn legacy_levels_are_msb_first_and_ignore_tail_padding() -> VortexResult<()> {
         rep_level_encoding: Encoding::RLE,
         statistics: None,
     };
-    let (data, validity) = super::DefLevelSplitter::split_flat_page(&page, 1)?;
+    let (data, validity) = super::DefLevelSplitter::split_flat_page(page, 1)?;
     assert_eq!(&data[..], &[42, 43]);
     let super::PageValidity::Nullable {
         valid,
