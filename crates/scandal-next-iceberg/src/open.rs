@@ -137,6 +137,7 @@ pub fn metadata(
         let meta = TableMetadata::parse(bytes)?;
         let selected = match &selector {
             Selector::Current if !meta.has_current_snapshot() => None,
+            Selector::Ref(name) if name == "main" && !meta.has_current_snapshot() => None,
             Selector::Current => Some(meta.select(SnapshotSelector::Current)?),
             Selector::Id(id) => Some(meta.select(SnapshotSelector::Id(*id))?),
             Selector::Ref(name) => Some(meta.select(SnapshotSelector::Ref(name))?),

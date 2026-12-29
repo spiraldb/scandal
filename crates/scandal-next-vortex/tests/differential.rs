@@ -55,6 +55,7 @@ use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::dict::writer::{DictLayoutOptions, DictStrategy};
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_layout::layouts::struct_::StructStrategy;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
 use vortex_session::VortexSession;
@@ -327,6 +328,50 @@ fn existing(
         .with_some_filter(filter)
         .with_projection(projection.bind(file.dtype())?);
     scan.into_array_iter(&runtime)?.collect()
+}
+
+#[test]
+fn flat_structs_match_the_existing_reader() -> VortexResult<()> {
+    let session = session();
+    let batch = nested_stats::batch(true);
+    let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
+    let input = session
+        .arrow()
+        .from_arrow_array(Arc::new(StructArray::from(batch.clone())), &schema)?;
+    for root in [true, false] {
+        let file = block_on(|handle| async {
+            let session = session.clone().with_handle(handle);
+            let flat = || Arc::new(FlatLayoutStrategy::default());
+            let mut out = ByteBufferMut::empty();
+            session
+                .write_options()
+                .disable_editions()
+                .with_strategy(if root {
+                    flat()
+                } else {
+                    Arc::new(StructStrategy::new(flat(), flat()))
+                })
+                .write(&mut out, input.clone().to_array_stream())
+                .await?;
+            VortexResult::Ok(Bytes::copy_from_slice(out.freeze().as_slice()))
+        })?;
+        let mut seen = BTreeMap::new();
+        layouts(&file, &session, &mut seen);
+        assert_eq!(seen.get("vortex.flat"), Some(&1), "{seen:?}");
+        assert_eq!(seen.len() == 1, root, "{seen:?}");
+        common::audit(open, &file, &batch, &session, 0);
+        let projection = pack([("s", col("s"))], Nullability::NonNullable);
+        let filter = gt(get_item("x", col("s")), lit(4_i64));
+        let want = existing(&file, Some(&filter), &projection, &session)?;
+        let (got, stats) = scan(&mut Rng(0), open, &file, Some(&filter), &[0], &session)?;
+        assert_eq!(stats.bytes_overlapping, 0);
+        let form = arrow(want[0].clone(), &session);
+        assert!(same_rows(
+            &concat(got, &form, &session),
+            &concat(want, &form, &session)
+        ));
+    }
+    Ok(())
 }
 
 #[test]

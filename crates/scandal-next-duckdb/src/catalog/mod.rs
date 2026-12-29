@@ -100,8 +100,8 @@ pub struct DuckDbCatalog {
 }
 
 impl DuckDbCatalog {
-    /// Drops every table but `name`.
-    pub fn select_table(&mut self, name: &str) -> VortexResult<()> {
+    /// Resolve a qualified or unqualified table name.
+    pub fn table(&self, name: &str) -> VortexResult<&DuckDbTableMeta> {
         let index = self.table_index(name).ok_or_else(|| {
             vortex_err!(
                 "DuckDB table {name:?} not found in catalog (available: {:?})",
@@ -111,9 +111,7 @@ impl DuckDbCatalog {
                     .collect::<Vec<_>>()
             )
         })?;
-        self.tables.swap(0, index);
-        self.tables.truncate(1);
-        Ok(())
+        Ok(&self.tables[index])
     }
 
     fn table_index(&self, name: &str) -> Option<usize> {

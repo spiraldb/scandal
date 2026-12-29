@@ -33,6 +33,7 @@ use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next::session::new_scan_session;
 use scandal_next_iceberg::metadata::{SnapshotSelector, TableMetadata};
+use scandal_next_iceberg::open::{Selector, metadata};
 use serde_json::json;
 use vortex_array::dtype::{DecimalDType, Nullability};
 use vortex_array::scalar::{DecimalValue, Scalar};
@@ -235,6 +236,41 @@ fn object(i: usize) -> scandal_next::plan::Object {
         name: i.to_string().into_bytes(),
         revision: b"iceberg-immutable".to_vec(),
     }
+}
+
+#[test]
+fn empty_main_uses_the_current_iceberg_schema() -> VortexResult<()> {
+    let session = new_scan_session();
+    for snapshot in [json!(null), json!(-1)] {
+        let doc = json!({
+            "format-version": 2, "table-uuid": "12345678-1234-1234-1234-123456789abc",
+            "location": "file:///example", "last-updated-ms": 1700000000000_i64,
+            "last-column-id": 1, "last-sequence-number": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "default-spec-id": 0, "last-partition-id": 999,
+            "sort-orders": [{"order-id": 0, "fields": []}], "default-sort-order-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 3, "fields": [
+                {"id": 1, "name": "n", "type": "long", "required": true}
+            ]}],
+            "current-schema-id": 3, "current-snapshot-id": snapshot, "snapshots": []
+        })
+        .to_string();
+        // PyIceberg StaticTable.scan().to_arrow() returns no rows and one required int64.
+        let expected = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+        let open = |selector| {
+            let cell = metadata("v1.metadata.json", doc.len() as u64, selector, &session)?;
+            scandal_next::seam::load(&cell, &session, |_| {
+                Ok(ByteBuffer::copy_from(doc.as_bytes()))
+            })
+        };
+        for selector in [Selector::Current, Selector::Ref("main".into())] {
+            let table = open(selector)?;
+            assert_eq!(table.dtype, session.arrow().from_arrow_schema(&expected)?);
+            assert!(table.list.is_none());
+        }
+        assert!(open(Selector::Ref("unknown".into())).is_err());
+    }
+    Ok(())
 }
 
 #[test]

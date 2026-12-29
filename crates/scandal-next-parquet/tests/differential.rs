@@ -22,8 +22,10 @@ mod serial;
 
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::*;
+use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, Json, Uuid};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
@@ -32,6 +34,7 @@ use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
+use parquet::variant::{VariantArrayBuilder, VariantBuilderExt};
 use scandal_next::fields::Path;
 use scandal_next::plan::AggRequest;
 use scandal_next::plan::FieldOrdinal;
@@ -40,15 +43,105 @@ use scandal_next::scan::{Config, Query, Scan, Wanted};
 use scandal_next::values::Store;
 use scandal_next_parquet::open;
 use scandal_next_parquet::open_with;
+use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::{
     AggregateFnVTableExt,
     fns::{count::Count, max::Max, min::Min},
 };
+use vortex_arrow::ExecuteArrowExt;
 use vortex_expr::{col, gt, lit};
+use vortex_session::VortexSession;
 
 use crate::common::{
     Rng, column, concat, expected, predicate, same_rows, scan, scan_directory, types,
 };
+
+#[test]
+fn parquet_extensions_match_parquet_rs() {
+    let mut variants = VariantArrayBuilder::new(2);
+    variants.new_object().with_field("n", 7_i32).finish();
+    variants.append_null();
+    let variants = variants.build();
+    let mut uuid = Field::new("id", DataType::FixedSizeBinary(16), false);
+    uuid.try_with_extension_type(Uuid).unwrap();
+    let mut json = Field::new("doc", DataType::Utf8, false);
+    json.try_with_extension_type(Json::default()).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        uuid,
+        json,
+        variants.field("v").with_nullable(true),
+    ]));
+    let ids = FixedSizeBinaryArray::try_from_iter([[1_u8; 16], [2; 16]].into_iter()).unwrap();
+    let docs = StringArray::from(vec![r#"{"a":1}"#, "null"]);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(ids), Arc::new(docs), variants.into()],
+    )
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    let file = Bytes::from(writer.into_inner().unwrap());
+    let expected = ParquetRecordBatchReaderBuilder::try_new(file.clone())
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let target = Field::new(
+        "",
+        DataType::Struct(expected.schema().fields().clone()),
+        false,
+    );
+    let prepared = scandal_next::session::new_scan_session();
+    vortex_uuid::initialize(&prepared);
+    vortex_parquet_variant::initialize(&prepared);
+    for session in [
+        VortexSession::empty(),
+        scandal_next::session::new_scan_session(),
+        prepared,
+    ] {
+        let (got, _) = scan(&mut Rng(0), open, &file, None, &[0, 1, 2], &session).unwrap();
+        let ty = got[0].dtype().as_struct_fields();
+        assert!(
+            ty.field_by_index(0)
+                .unwrap()
+                .as_extension()
+                .is::<vortex_uuid::Uuid>()
+        );
+        assert!(ty.field_by_index(1).unwrap().is_extension());
+        assert!(ty.field_by_index(2).unwrap().is_variant());
+        let mut ctx = session.create_execution_ctx();
+        let arrays = got
+            .into_iter()
+            .map(|a| a.execute_arrow(Some(&target), &mut ctx).unwrap())
+            .collect::<Vec<_>>();
+        let refs = arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+        let values = arrow_select::concat::concat(&refs).unwrap();
+        assert_eq!(values.as_struct(), &StructArray::from(expected.clone()));
+    }
+}
+
+#[test]
+fn unknown_fixed_width_extension_keeps_binary_storage() {
+    let field = Field::new("opaque", DataType::FixedSizeBinary(3), false).with_metadata([(
+        EXTENSION_TYPE_NAME_KEY.to_owned(),
+        "custom.opaque".to_owned(),
+    )]);
+    let ids = FixedSizeBinaryArray::try_from_iter([[1_u8; 3], [2; 3]].into_iter()).unwrap();
+    let batch =
+        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(ids)]).unwrap();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    let file = Bytes::from(writer.into_inner().unwrap());
+    let session = scandal_next::session::new_scan_session();
+    let (got, _) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
+    let array = common::arrow(got[0].clone(), &session);
+    assert_eq!(
+        array.as_struct().column(0).as_binary_view().value(1),
+        &[2; 3]
+    );
+}
 
 /// Of a small file, read at once.
 const TAIL: usize = scandal_next::plan::Span::TRAILER_BYTES as usize;

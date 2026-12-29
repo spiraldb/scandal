@@ -1,10 +1,13 @@
 //! Parquet split-block Bloom filters and physical literal encodings.
 use crate::metadata::{ParquetSchemaMap, pq_err};
 use arrow_schema::DataType;
+use parquet::DecodeResult;
 use parquet::basic::Type as PhysicalType;
-use parquet::bloom_filter::Sbbf;
+use parquet::bloom_filter::{Sbbf, SbbfPushDecoder};
+use parquet::file::metadata::ColumnChunkMetaData;
 use scandal_next::compile::MembershipClause;
 use scandal_next::plan::FieldOrdinal;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 mod scalar;
 
@@ -53,14 +56,30 @@ impl ParquetBloom {
         Some(leaves.start)
     }
 
-    pub fn decode(
-        bytes: &[u8],
-        descriptor: parquet::schema::types::ColumnDescPtr,
-    ) -> VortexResult<Self> {
-        Ok(Self {
-            filter: Sbbf::from_bytes(bytes).map_err(pq_err)?,
-            descriptor,
-        })
+    pub fn decode(bytes: &ByteBuffer, column: &ColumnChunkMetaData) -> VortexResult<Option<Self>> {
+        let filter = if column.bloom_filter_length().is_some() {
+            Sbbf::from_bytes(bytes).map_err(pq_err)?
+        } else {
+            let Some(mut decoder) = SbbfPushDecoder::try_new(column).map_err(pq_err)? else {
+                return Ok(None);
+            };
+            let start = u64::try_from(column.bloom_filter_offset().unwrap_or_default())?;
+            decoder
+                .push_range(
+                    start..start + bytes.len() as u64,
+                    bytes.clone().into_bytes(),
+                )
+                .map_err(pq_err)?;
+            // Missing or unusable optional evidence never triggers a second read.
+            let Ok(DecodeResult::Data(filter)) = decoder.try_decode() else {
+                return Ok(None);
+            };
+            filter
+        };
+        Ok(Some(Self {
+            filter,
+            descriptor: column.column_descr_ptr(),
+        }))
     }
 
     pub fn excludes(&self, clause: &MembershipClause) -> bool {

@@ -72,9 +72,9 @@ impl ParquetPageDecoder {
                     PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
                 )
             }
-            DType::FixedSizeList(..) => {
-                // UUID storage uses the array reader for fixed-length byte arrays.
-                array_reader::target_arrow_type_for_flat_column(descr, dtype).is_some()
+            DType::FixedSizeList(elem, _, _) => {
+                phys == PhysicalType::FIXED_LEN_BYTE_ARRAY
+                    && matches!(elem.as_ref(), DType::Primitive(PType::U8, _))
             }
             DType::Extension(ext) => {
                 if phys == PhysicalType::INT96 {

@@ -49,14 +49,14 @@ use vortex_session::{SessionExt, SessionVar, VortexSession};
 use self::decode::{PageLayout, is_supported_page};
 use crate::pages::{PageValidity, PlainDecoder};
 
-/// Session marker guaranteeing [`register_parquet_page_kernels`] runs at most once per
+/// Session marker guaranteeing [`initialize_session`] runs at most once per
 /// [`VortexSession`].
 #[derive(Clone, Debug, Default)]
-struct ParquetPageSession {
+struct ParquetSession {
     initialized: Arc<Once>,
 }
 
-impl SessionVar for ParquetPageSession {
+impl SessionVar for ParquetSession {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -567,11 +567,12 @@ impl ParquetPage {
     }
 }
 
-/// Idempotently registers [`ParquetPage`]'s fused `Filter` and `Slice` reduce/execute kernels on
-/// `session`.
-pub fn register_parquet_page_kernels(session: &VortexSession) {
-    let marker = session.get::<ParquetPageSession>();
+/// Install Arrow extension types and fused page kernels before looking up a cached footer.
+pub fn initialize_session(session: &VortexSession) {
+    let marker = session.get::<ParquetSession>();
     marker.initialized.call_once(|| {
+        vortex_parquet_variant::initialize(session);
+        vortex_uuid::initialize(session);
         let kernels = session.kernels();
         kernels.register_execute_parent_kernel(
             Filter.id(),

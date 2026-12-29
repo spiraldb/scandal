@@ -27,6 +27,8 @@ use scandal_next::compile::apply_bound_rebound;
 use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Object, Plan, Shape, Span};
 use scandal_next::scan::{Config, Progress, Query, Scan, Stats, Wanted};
+use scandal_next::seam::Load;
+use scandal_next::values::Store;
 use scandal_next_duckdb::DuckDbChecksum;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::decimal::DecimalArrayExt;
@@ -836,6 +838,77 @@ fn a_nested_column_is_an_error() {
 }
 
 /// Their names have the same FxHash.
+#[test]
+fn cached_catalog_and_blocks_follow_the_file_revision() -> VortexResult<()> {
+    let store = Store::new(1 << 26);
+    for revision in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        duckdb(dir.path(), &format!(
+            "ATTACH 'f.duckdb' AS f;
+             CREATE TABLE f.t AS SELECT (hash(i + {revision}) % 1000000000)::BIGINT AS x FROM range(10000) r(i);
+             CREATE TABLE f.u AS SELECT -42::BIGINT AS x;
+             COPY f.t TO 't.parquet'; COPY f.u TO 'u.parquet';"
+        ));
+        let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
+        let object = Object {
+            name: b"f.duckdb".to_vec(),
+            revision: vec![revision],
+        };
+        for (name, warm) in [("t", false), ("u", true), ("t", true)] {
+            let session = scandal_next::session::new_scan_session();
+            let exported = std::fs::read(dir.path().join(format!("{name}.parquet"))).unwrap();
+            let expected = oracle(exported.into(), &session).unwrap();
+            let cell = scandal_next_duckdb::open(0, name, &session);
+            let mut reads = vec![];
+            let plan = Load::new(&cell, &session, std::slice::from_ref(&object))
+                .with_store(
+                    Some(Arc::clone(&store)),
+                    Default::default(),
+                    || 0,
+                    Default::default(),
+                )
+                .run(
+                    |span| {
+                        reads.push(span);
+                        Ok(slice(&file, span))
+                    },
+                    || unreachable!(),
+                )?;
+            assert_eq!(reads.iter().any(|s| s.offset == 0), !warm);
+            let query = Query {
+                rows: None,
+                filter: None,
+                ordered: true,
+                wanted: Wanted::All,
+                emit: scandal_next::fields::Path::project(
+                    plan.dtype(),
+                    vec![FieldOrdinal(0).into()],
+                )?,
+            };
+            let mut config = Config::new(session.clone());
+            config.objects = vec![object.clone()].into();
+            config.store = Some(Arc::clone(&store));
+            let scan = Scan::open(Arc::clone(&plan), query, config)?;
+            let result = drive(&mut Rng(0), &scan, &file)?;
+            let arrays = result
+                .batches
+                .into_iter()
+                .map(|a| arrow(a, &session))
+                .collect::<Vec<_>>();
+            let refs = arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+            assert_eq!(
+                &arrow_select::concat::concat(&refs)?,
+                &arrow(expected, &session)
+            );
+            if name == "t" {
+                assert_eq!(result.stats.reads == 0, warm);
+                assert_eq!(reads.is_empty(), warm);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn two_tables_of_one_file_are_apart() {
     let dir = tempfile::tempdir().unwrap();

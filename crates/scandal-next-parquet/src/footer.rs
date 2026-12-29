@@ -34,6 +34,8 @@ pub(crate) struct Parsed {
     pub schema: ParquetSchemaMap,
     pub zones: Arc<[OnceLock<Arc<ZoneTable>>]>,
     payload: Option<(u64, ByteBuffer)>,
+    metadata_start: u64,
+    boundaries: OnceLock<Option<Vec<u64>>>,
 }
 
 impl std::ops::Deref for Footer {
@@ -66,6 +68,41 @@ impl Footer {
 
     pub fn ordinal(&self, group: usize, leaf: usize) -> usize {
         group * self.metadata.file_metadata().schema_descr().num_columns() + leaf
+    }
+
+    /// A filter without a length ends no later than the next physical section.
+    /// Build this directory only for files that need it, from resident metadata.
+    pub fn next_section(&self, start: u64) -> Option<u64> {
+        let offsets = self
+            .boundaries
+            .get_or_init(|| {
+                let mut offsets = vec![self.metadata_start];
+                if let Some(index) = &self.index {
+                    index.boundaries(&mut offsets)?;
+                } else {
+                    for column in self.metadata.row_groups().iter().flat_map(|g| g.columns()) {
+                        for offset in [
+                            column.dictionary_page_offset(),
+                            Some(column.data_page_offset()),
+                            column.index_page_offset(),
+                            column.offset_index_offset(),
+                            column.column_index_offset(),
+                            column.bloom_filter_offset(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            offsets.push(u64::try_from(offset).ok()?);
+                        }
+                    }
+                }
+                offsets.sort_unstable();
+                Some(offsets)
+            })
+            .as_ref()?;
+        offsets
+            .get(offsets.partition_point(|&at| at <= start))
+            .copied()
     }
 
     pub fn need(&self, range: &Range<u64>) -> VortexResult<Span> {
@@ -136,7 +173,7 @@ fn open_file(
 ) -> Cell<Arc<Plan>> {
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
-    crate::pages::vortex_page::register_parquet_page_kernels(session);
+    crate::pages::vortex_page::initialize_session(session);
     let session = session.clone();
     let decode = session.clone();
     let parsed = Cell::read((tail, None::<Span>), move |(last, prefix)| {
@@ -184,6 +221,8 @@ fn open_file(
                 metadata,
                 index,
                 schema,
+                metadata_start: len - 8 - size as u64,
+                boundaries: OnceLock::new(),
                 payload: (payload > 0).then(|| (start, last.slice_unaligned(..payload))),
             },
             weight,

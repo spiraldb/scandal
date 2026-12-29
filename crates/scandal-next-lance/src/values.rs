@@ -100,6 +100,18 @@ fn data(
         .nulls(nulls.clone())
         .align_buffers(true);
     let array = match (block, dtype) {
+        // The position and size of a blob are packed into a required struct.
+        (DataBlock::Struct(block), DataType::Struct(fields)) => {
+            vortex_ensure!(
+                block.children.len() == fields.len() && block.validity.is_none(),
+                "invalid packed Lance descriptor"
+            );
+            let mut array = array;
+            for (child, field) in block.children.into_iter().zip(fields) {
+                array = array.add_child_data(data(child, field.data_type(), len, None)?);
+            }
+            array
+        }
         (DataBlock::FixedSizeList(list), DataType::FixedSizeList(item, size)) => array
             .add_child_data(data(
                 *list.child,

@@ -62,9 +62,7 @@ fn needs_custom_arrow_import(field: &Field, dtype: &DType) -> bool {
         .is_some_and(|ext| ext == PARQUET_VARIANT_EXT_NAME)
         || dtype.is_variant()
     {
-        // Use custom Variant importer when `ParquetVariant` plugin is unregistered on bare
-        // `VortexSession::empty()`, when `typed_value` was pruned leaving only `metadata`,
-        // or when nested `typed_value` contains plain `FixedSizeBinary(N)`.
+        // A projection may prune `typed_value` or leave nested fixed-width binary fields.
         return true;
     }
     if matches!(dtype, DType::Extension(_)) {
