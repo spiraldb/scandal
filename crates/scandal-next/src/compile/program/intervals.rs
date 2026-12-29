@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::expr::BoundExpression;
-use vortex_array::scalar::{PValue, Scalar};
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
 use vortex_array::scalar_fn::builtin::compare::Compare;
@@ -18,8 +18,6 @@ use vortex_expr::bound::{and as bound_and, compare_with_mode as bound_cmp_mode, 
 use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
 
 use crate::compile::dict_pushdown::DictPushdownCompiler;
-use crate::compile::evidence::EvidenceEvaluator;
-use crate::compile::stats_expr::ZoneStats;
 
 use super::ScanProgram;
 
@@ -108,27 +106,7 @@ impl ScanProgram {
                 continue;
             };
             if let Some(g) = groups.iter_mut().find(|g| g.key == key) {
-                let mode = g.key.mode;
-                if let Some(lo_ep) = cand_lo {
-                    g.lo = Some(match g.lo.take() {
-                        Some(cur)
-                            if Self::cmp_lower(&lo_ep, &cur, mode) != Some(Ordering::Greater) =>
-                        {
-                            cur
-                        }
-                        _ => lo_ep,
-                    });
-                }
-                if let Some(hi_ep) = cand_hi {
-                    g.hi = Some(match g.hi.take() {
-                        Some(cur)
-                            if Self::cmp_upper(&hi_ep, &cur, mode) != Some(Ordering::Less) =>
-                        {
-                            cur
-                        }
-                        _ => hi_ep,
-                    });
-                }
+                Self::intersect(&mut g.lo, &mut g.hi, cand_lo, cand_hi, g.key.mode);
                 g.count += 1;
                 g.only_orig = None;
             } else {
@@ -194,10 +172,7 @@ impl ScanProgram {
                         } else {
                             None
                         };
-                        if let Some(bw) = bw_opt
-                            && EvidenceEvaluator::compile_falsify(&bw).is_some()
-                            && EvidenceEvaluator::compile_satisfy(&bw).is_some()
-                        {
+                        if let Some(bw) = bw_opt {
                             bw
                         } else {
                             let lo_op = if lo.inclusive {
@@ -267,8 +242,8 @@ impl ScanProgram {
             let hi_sc = hi_lit.as_opt::<Literal>()?;
             if lo_sc.is_null()
                 || hi_sc.is_null()
-                || ZoneStats::is_nan_scalar(lo_sc)
-                || ZoneStats::is_nan_scalar(hi_sc)
+                || lo_sc.as_primitive_opt().is_some_and(|p| p.is_nan())
+                || hi_sc.as_primitive_opt().is_some_and(|p| p.is_nan())
                 || !lo_sc.dtype().eq_ignore_nullability(target.dtype())
                 || !hi_sc.dtype().eq_ignore_nullability(target.dtype())
                 || lo_lit.dtype().nullability() != hi_lit.dtype().nullability()
@@ -305,14 +280,7 @@ impl ScanProgram {
         } else if !conj.child(1).is::<Literal>()
             && let Some(sc) = conj.child(0).as_opt::<Literal>()
         {
-            let flipped = match opts.operator() {
-                CompareOperator::Lt => CompareOperator::Gt,
-                CompareOperator::Lte => CompareOperator::Gte,
-                CompareOperator::Gt => CompareOperator::Lt,
-                CompareOperator::Gte => CompareOperator::Lte,
-                CompareOperator::Eq => CompareOperator::Eq,
-                CompareOperator::NotEq => return None,
-            };
+            let flipped = opts.operator().swap();
             (conj.child(1), flipped, conj.child(0), sc)
         } else {
             return None;
@@ -321,7 +289,7 @@ impl ScanProgram {
         if op == CompareOperator::NotEq
             || !Self::is_pure_interval_target(target)
             || lit_sc.is_null()
-            || ZoneStats::is_nan_scalar(lit_sc)
+            || lit_sc.as_primitive_opt().is_some_and(|p| p.is_nan())
             || !lit_sc.dtype().eq_ignore_nullability(target.dtype())
         {
             return None;
@@ -562,160 +530,22 @@ impl ScanProgram {
         branch: &BoundExpression,
         pos: usize,
     ) -> Option<(IntervalGroupKey, ParsedInterval)> {
-        if let Some(bw_opts) = branch.as_opt::<Between>()
-            && branch.children().len() == 3
-        {
-            let target = branch.child(0);
-            if !Self::is_pure_interval_target(target) {
-                return None;
-            }
-            let lo_lit = branch.child(1);
-            let hi_lit = branch.child(2);
-            let lo_sc = lo_lit.as_opt::<Literal>()?;
-            let hi_sc = hi_lit.as_opt::<Literal>()?;
-            if lo_sc.is_null()
-                || hi_sc.is_null()
-                || ZoneStats::is_nan_scalar(lo_sc)
-                || ZoneStats::is_nan_scalar(hi_sc)
-                || !lo_sc.dtype().eq_ignore_nullability(target.dtype())
-                || !hi_sc.dtype().eq_ignore_nullability(target.dtype())
-                || lo_lit.dtype().nullability() != hi_lit.dtype().nullability()
-            {
-                return None;
-            }
-            let mode = ScalarCompareMode::TOTAL_ORDER.for_dtype(target.dtype());
-            let lo = IntervalEndpoint {
-                scalar: lo_sc.clone(),
-                lit_expr: lo_lit.clone(),
-                inclusive: !bw_opts.lower_strict.is_strict(),
-            };
-            let hi = IntervalEndpoint {
-                scalar: hi_sc.clone(),
-                lit_expr: hi_lit.clone(),
-                inclusive: !bw_opts.upper_strict.is_strict(),
-            };
-            if !Self::is_non_empty_interval(&lo, &hi, mode) {
-                return None;
-            }
-            let key = IntervalGroupKey {
-                target: target.clone(),
-                mode,
-                lit_nullability: lo_lit.dtype().nullability(),
-            };
-            return Some((
-                key,
-                ParsedInterval {
-                    lo,
-                    hi,
-                    orig_expr: branch.clone(),
-                    first_pos: pos,
-                    merged_count: 1,
-                },
-            ));
-        }
-
         let mut atoms = Vec::new();
         Self::collect_conjuncts(branch, &mut atoms);
-        let mut group_key: Option<IntervalGroupKey> = None;
-        let mut lo: Option<IntervalEndpoint> = None;
-        let mut hi: Option<IntervalEndpoint> = None;
-
+        let mut group_key = None;
+        let (mut lo, mut hi) = (None, None);
         for atom in &atoms {
-            let opts = atom.as_opt::<Compare>()?;
-            if atom.children().len() != 2 {
+            // Only a single BETWEEN or a conjunction of comparisons.
+            if atoms.len() > 1 && atom.is::<Between>() {
                 return None;
             }
-            let (target, op, lit_expr, lit_sc) = if !atom.child(0).is::<Literal>()
-                && let Some(sc) = atom.child(1).as_opt::<Literal>()
-            {
-                (atom.child(0), opts.operator(), atom.child(1), sc)
-            } else if !atom.child(1).is::<Literal>()
-                && let Some(sc) = atom.child(0).as_opt::<Literal>()
-            {
-                let flipped = match opts.operator() {
-                    CompareOperator::Lt => CompareOperator::Gt,
-                    CompareOperator::Lte => CompareOperator::Gte,
-                    CompareOperator::Gt => CompareOperator::Lt,
-                    CompareOperator::Gte => CompareOperator::Lte,
-                    CompareOperator::Eq => CompareOperator::Eq,
-                    CompareOperator::NotEq => return None,
-                };
-                (atom.child(1), flipped, atom.child(0), sc)
-            } else {
-                return None;
-            };
-
-            if op == CompareOperator::NotEq
-                || !Self::is_pure_interval_target(target)
-                || lit_sc.is_null()
-                || ZoneStats::is_nan_scalar(lit_sc)
-                || !lit_sc.dtype().eq_ignore_nullability(target.dtype())
-            {
+            let (key, lower, upper) = Self::parse_conjunctive_bound(atom)?;
+            if group_key.as_ref().is_some_and(|k| *k != key) {
                 return None;
             }
-
-            let key = IntervalGroupKey {
-                target: target.clone(),
-                mode: opts.compare_mode().for_dtype(target.dtype()),
-                lit_nullability: lit_expr.dtype().nullability(),
-            };
-            match &group_key {
-                Some(existing) if *existing != key => return None,
-                None => group_key = Some(key),
-                Some(_) => {}
-            }
-            let mode = opts.compare_mode().for_dtype(target.dtype());
-
-            let make_ep = |inclusive: bool| IntervalEndpoint {
-                scalar: lit_sc.clone(),
-                lit_expr: lit_expr.clone(),
-                inclusive,
-            };
-            match op {
-                CompareOperator::Gt | CompareOperator::Gte => {
-                    let cand = make_ep(op == CompareOperator::Gte);
-                    lo = Some(match lo {
-                        Some(cur)
-                            if Self::cmp_lower(&cand, &cur, mode) != Some(Ordering::Greater) =>
-                        {
-                            cur
-                        }
-                        _ => cand,
-                    });
-                }
-                CompareOperator::Lt | CompareOperator::Lte => {
-                    let cand = make_ep(op == CompareOperator::Lte);
-                    hi = Some(match hi {
-                        Some(cur) if Self::cmp_upper(&cand, &cur, mode) != Some(Ordering::Less) => {
-                            cur
-                        }
-                        _ => cand,
-                    });
-                }
-                CompareOperator::Eq => {
-                    let cand_lo = make_ep(true);
-                    let cand_hi = make_ep(true);
-                    lo = Some(match lo {
-                        Some(cur)
-                            if Self::cmp_lower(&cand_lo, &cur, mode) != Some(Ordering::Greater) =>
-                        {
-                            cur
-                        }
-                        _ => cand_lo,
-                    });
-                    hi = Some(match hi {
-                        Some(cur)
-                            if Self::cmp_upper(&cand_hi, &cur, mode) != Some(Ordering::Less) =>
-                        {
-                            cur
-                        }
-                        _ => cand_hi,
-                    });
-                }
-                CompareOperator::NotEq => return None,
-            }
+            Self::intersect(&mut lo, &mut hi, lower, upper, key.mode);
+            group_key = Some(key);
         }
-
         let (key, lo, hi) = (group_key?, lo?, hi?);
         if !Self::is_non_empty_interval(&lo, &hi, key.mode) {
             return None;
@@ -772,23 +602,34 @@ impl ScanProgram {
         false
     }
 
-    fn is_zero_float_scalar(s: &Scalar) -> bool {
-        let Some(prim) = s.as_primitive_opt() else {
-            return false;
-        };
-        match prim.pvalue() {
-            Some(PValue::F16(v)) => v.to_f32() == 0.0,
-            Some(PValue::F32(v)) => v == 0.0,
-            Some(PValue::F64(v)) => v == 0.0,
-            _ => false,
+    fn intersect(
+        lo: &mut Option<IntervalEndpoint>,
+        hi: &mut Option<IntervalEndpoint>,
+        lower: Option<IntervalEndpoint>,
+        upper: Option<IntervalEndpoint>,
+        mode: ScalarCompareMode,
+    ) {
+        if let Some(l) = lower
+            && lo
+                .as_ref()
+                .is_none_or(|old| Self::cmp_lower(&l, old, mode) == Some(Ordering::Greater))
+        {
+            *lo = Some(l);
+        }
+        if let Some(h) = upper
+            && hi
+                .as_ref()
+                .is_none_or(|old| Self::cmp_upper(&h, old, mode) == Some(Ordering::Less))
+        {
+            *hi = Some(h);
         }
     }
 
     fn cmp_scalar_in_mode(a: &Scalar, b: &Scalar, mode: ScalarCompareMode) -> Option<Ordering> {
         if a.dtype().is_float()
             && mode.float_order() != FloatOrder::TotalOrder
-            && Self::is_zero_float_scalar(a)
-            && Self::is_zero_float_scalar(b)
+            && a.is_zero() == Some(true)
+            && b.is_zero() == Some(true)
         {
             return Some(Ordering::Equal);
         }

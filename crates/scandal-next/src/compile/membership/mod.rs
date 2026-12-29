@@ -5,7 +5,6 @@ use vortex_array::dtype::{DType, FieldName, NativePType, Nullability::NonNullabl
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::{PValue, ScalarValue};
-use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -119,11 +118,33 @@ pub fn prepare_membership(expr: BoundExpression) -> BoundExpression {
         .unwrap_or(expr)
 }
 
-/// Preparing a list changes its execution strategy, never its literal value.
-pub(crate) fn literal_value(function: &ScalarFnRef) -> Option<&Scalar> {
-    function
-        .as_opt::<Literal>()
-        .or_else(|| function.as_opt::<PreparedSet>().map(|set| set.list()))
+/// Borrow the literal set in either argument order, including a prepared lookup.
+pub(crate) struct LiteralSet<'a> {
+    pub needle: &'a BoundExpression,
+    pub list: &'a Scalar,
+    pub mode: FloatOrder,
+    /// IN propagates a null entry on a miss. ListContains ignores it.
+    pub sql: bool,
+}
+
+impl<'a> LiteralSet<'a> {
+    pub fn get(expr: &'a BoundExpression) -> Option<Self> {
+        let [a, b] = expr.children() else { return None };
+        let (needle, values, mode, sql) = if let Some(mode) = expr.as_opt::<InList>() {
+            (a, b, mode, true)
+        } else {
+            (b, a, expr.as_opt::<ListContains>()?, false)
+        };
+        let list = values
+            .as_opt::<Literal>()
+            .or_else(|| values.as_opt::<PreparedSet>().map(|s| s.list()))?;
+        Some(Self {
+            needle,
+            list,
+            mode: mode.float_order(),
+            sql,
+        })
+    }
 }
 
 type NamedField = (FieldName, DType);
@@ -193,31 +214,18 @@ impl MembershipClause {
                 }
             }
         }
-        let membership = expr
-            .as_opt::<ListContains>()
-            .filter(|_| expr.children().len() == 2)
-            .map(|mode| (*mode, expr.child(0), expr.child(1)))
-            .or_else(|| {
-                expr.as_opt::<InList>()
-                    .filter(|_| expr.children().len() == 2)
-                    .map(|mode| (*mode, expr.child(1), expr.child(0)))
-            });
-        if let Some((compare_mode, list_child, needle_child)) = membership
-            && let Some(list_lit) = list_child.as_scalar().and_then(literal_value)
-            && let Some(list_sc) = list_lit.as_list_opt()
-            && let Some(elems) = list_sc.elements()
-            && !elems.is_empty()
-            && elems.iter().all(|s| !s.is_null())
-            && let Some((column, named_field)) = top_column(needle_child)
-        {
-            return Some(Self {
-                column,
-                named_field,
-                float_order: compare_mode.float_order(),
-                literals: elems,
-            });
+        let set = LiteralSet::get(expr)?;
+        let (column, named_field) = top_column(set.needle)?;
+        let literals = set.list.as_list_opt()?.elements()?;
+        if literals.is_empty() || literals.iter().any(Scalar::is_null) {
+            return None;
         }
-        None
+        Some(Self {
+            column,
+            named_field,
+            float_order: set.mode,
+            literals,
+        })
     }
 
     /// `lhs OR rhs` where every leaf is a membership clause on one column with one float order.

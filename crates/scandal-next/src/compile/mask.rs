@@ -1,4 +1,4 @@
-//! Minimal $O(K)$ `FieldMask` & `ColumnSelection` extraction for open `BoundExpression` filters,
+//! Field mask extraction for open `BoundExpression` filters,
 //! projections, and aggregates (`GetItem`, `Select`, `ListTransform`, and `DynamicExpression`),
 //! plus depth-arbitrary [`rebind_bound_expr`] for pruned nested `List<Struct>` / `Struct` schemas.
 
@@ -16,7 +16,7 @@ use vortex_expr::{ArrayExprExt, BoundLambda, Expression, Lambda};
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
 use vortex_functions::select::Select;
 
-use crate::plan::{ColumnSelection, FieldMaskExt, FieldOrdinal, UnnestSpec};
+use crate::plan::{FieldMaskExt, UnnestSpec};
 
 /// Partitioned parent and element [`FieldMask`]s extracted for [`UnnestSpec`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub(crate) struct ScanMasks;
 
 impl ScanMasks {
     /// Only a final empty select on a required root can synthesize its output.
-    pub(crate) fn compute_for_emit(expr: &BoundExpression) -> ColumnSelection {
+    pub(crate) fn compute_for_emit(expr: &BoundExpression) -> Vec<FieldMask> {
         if expr.as_opt::<Select>().is_some()
             && expr.child(0).is_root()
             && !expr.child(0).dtype().is_nullable()
@@ -53,12 +53,9 @@ impl ScanMasks {
                 .as_struct_fields_opt()
                 .is_some_and(|sf| sf.nfields() == 0)
         {
-            return ColumnSelection::from_indices(Vec::new());
+            return vec![];
         }
-        Self::masks_to_column_selection(
-            &Self::referenced_field_masks(expr),
-            Self::find_root_in_expr(expr),
-        )
+        Self::referenced_field_masks(expr)
     }
 
     /// Extracts prefix-minimal [`FieldMask`]s referenced by `expr` in deterministic AST order
@@ -355,50 +352,6 @@ impl ScanMasks {
                 );
             }
         }
-    }
-
-    pub(crate) fn masks_to_column_selection(
-        masks: &[FieldMask],
-        root_dt: Option<&DType>,
-    ) -> ColumnSelection {
-        if masks.is_empty() {
-            return ColumnSelection::from_indices(Vec::new());
-        }
-        if masks.iter().any(FieldMask::matches_all) {
-            return ColumnSelection::all();
-        }
-        // When every mask is a single-step top-level struct field `Field::Name(col)` and `root_dt`
-        // is `DType::Struct`, represent as fast sorted `FieldOrdinal` indices while preserving `ColumnSelection::Masks`
-        // whenever nested multi-step paths (`a.b`, `items.<elem>.f_7`) are present!
-        if let Some(DType::Struct(sf, _)) = root_dt {
-            let mut ids = Vec::with_capacity(masks.len());
-            let mut all_top_level = true;
-            for m in masks {
-                match m {
-                    FieldMask::Exact(fp) | FieldMask::Prefix(fp) => match fp.parts() {
-                        [Field::Name(name)] => {
-                            if let Some(idx) = sf.find(name) {
-                                ids.push(FieldOrdinal(idx));
-                            } else {
-                                all_top_level = false;
-                                break;
-                            }
-                        }
-                        _ => {
-                            all_top_level = false;
-                            break;
-                        }
-                    },
-                    FieldMask::All => {
-                        return ColumnSelection::all();
-                    }
-                }
-            }
-            if all_top_level {
-                return ColumnSelection::from_indices(ids);
-            }
-        }
-        ColumnSelection::from_masks(masks.to_vec())
     }
 }
 

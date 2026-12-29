@@ -1,6 +1,5 @@
 //! Single-pass native Vortex `ScalarFnVTable` for `SUBSTRING(col, 1, k) IN (...)` prefix matching,
-//! with inline `BinaryView::prefix()` fast path for `k <= 4` ASCII prefixes and native
-//! `EvidenceEvaluator` zone-pruning support.
+//! with inline `BinaryView::prefix()` fast path for `k <= 4` ASCII prefixes.
 
 use std::fmt;
 use std::sync::Arc;

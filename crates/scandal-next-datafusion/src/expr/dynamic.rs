@@ -34,7 +34,7 @@ use vortex_session::VortexSession;
 use super::opaque::{DataFusionExprFn, SelectivityGate, input_indices, physical_expr_options};
 use super::topk::extract_topk_lex_prefix_bound;
 use super::{
-    PushedPredicate, TranslatedFilter, and_pushed_predicates, expr_any, hash_lookup,
+    PushedPredicate, TranslatedFilter, and_pushed_predicates, expr_any,
     remap_physical_expr_to_table, translate_leaf,
 };
 
@@ -470,7 +470,6 @@ pub fn convert_dynamic_filter_to_vortex(
     projected_schema: &SchemaRef,
     session: &VortexSession,
 ) -> Option<PushedPredicate> {
-    hash_lookup::register(session);
     // Split only the stable physical tree. A live source can replace
     // its snapshot, so its declared inputs must survive every update.
     let projection = Arc::<[usize]>::from(projection);

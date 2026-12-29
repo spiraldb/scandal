@@ -12,14 +12,15 @@ mod intervals;
 mod tests;
 pub(crate) use intervals::Search;
 
+use crate::compile::membership::LiteralSet;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::{literal::Literal, operators::FloatOrder};
+use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 use vortex_array::validity::Validity;
-use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
+use vortex_functions::list_contains::ListContains;
 
 use super::domain::{Domain, NAN, NULL, VALUE};
 use super::truth::Truth;
@@ -59,16 +60,10 @@ impl Keys {
     }
 
     fn new(expr: &BoundExpression) -> Option<Self> {
-        let (mode, j) = expr
-            .as_opt::<InList>()
-            .map(|m| (m, 1))
-            .or_else(|| expr.as_opt::<ListContains>().map(|m| (m, 0)))?;
-        let mode = mode.float_order();
-        let list = expr
-            .child(j)
-            .as_opt::<Literal>()
-            .or_else(|| expr.child(j).as_opt::<PreparedSet>().map(|s| s.list()))?
-            .as_list_opt()?;
+        let LiteralSet {
+            mode, list, sql, ..
+        } = LiteralSet::get(expr)?;
+        let list = list.as_list_opt()?;
         let raw = list.element_values()?;
         let dtype = list.element_dtype();
         let mut nan = false;
@@ -111,7 +106,7 @@ impl Keys {
             values,
             mode,
             nan,
-            null: j == 1 && null,
+            null: sql && null,
             empty: raw.is_empty(),
             prices: Default::default(),
             materialize: Default::default(),

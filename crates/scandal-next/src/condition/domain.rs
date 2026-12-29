@@ -221,6 +221,12 @@ impl Domain {
         }
     }
 
+    pub(super) fn integer_bounds(&self) -> Option<(i128, i128)> {
+        let key = |bound: &Option<Scalar>| bound.as_ref()?.as_primitive_opt()?.pvalue()?.as_i128();
+        let (lo, hi) = (key(&self.lo)?, key(&self.hi)?);
+        (lo <= hi).then_some((lo, hi))
+    }
+
     pub fn point(s: Scalar) -> Self {
         let kinds = if s.is_null() {
             NULL

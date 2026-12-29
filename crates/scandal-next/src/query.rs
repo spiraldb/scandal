@@ -111,7 +111,7 @@ impl BoundQuery {
                     "projection is bound to a different root dtype"
                 );
                 let masks = ScanMasks::compute_for_emit(&expr);
-                let dependencies = fields_read(&mut fields, masks.to_field_masks(root))?;
+                let dependencies = fields_read(&mut fields, masks)?;
                 (fields.input(&dependencies, &expr)?, Output::Project(expr))
             }
             Emit::Unnest(spec) => {

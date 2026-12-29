@@ -2,7 +2,7 @@
 //! translation into Vortex expressions and dynamic expression sources.
 
 mod hash_lookup;
-pub(crate) use hash_lookup::register as register_hash_lookup;
+pub(crate) use hash_lookup::bitmap;
 mod decimal;
 mod dynamic;
 mod membership;

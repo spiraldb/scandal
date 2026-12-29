@@ -1,6 +1,5 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
 mod domain;
-mod extension;
 mod keys;
 pub(crate) use keys::Search;
 mod truth;
@@ -62,13 +61,20 @@ pub type Generation = u64;
 /// must imply the one before. A bound without a value, or one that could fail on some value, decides
 /// nothing for as long as it is so.
 #[derive(Clone)]
-pub struct Advice(BoundExpression);
+pub struct Advice {
+    expr: BoundExpression,
+    lookup: Option<Lookup>,
+}
+
+/// Test an inclusive integer interval against the keys of one immutable snapshot.
+pub type MayContain = Box<dyn Fn(i128, i128) -> bool + Send + Sync>;
+type Lookup = fn(&BoundExpression, &vortex_session::VortexSession) -> Option<MayContain>;
 
 impl Advice {
     /// A partial can be rechecked only by its group keys. A measure or
     /// a component of a computed key can vary within a surviving group.
     pub(crate) fn on_keys(&self, keys: &[BoundExpression]) -> bool {
-        let masks = ScanMasks::referenced_field_masks(&self.0);
+        let masks = ScanMasks::referenced_field_masks(&self.expr);
         !masks.is_empty()
             && masks.iter().all(|mask| {
                 let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
@@ -88,7 +94,16 @@ impl Advice {
             "advice that may let more rows through later: {expr}"
         );
         vortex_ensure!(!may_fail(&expr), "advice that may fail: {expr}");
-        Ok(Self(expr))
+        Ok(Self { expr, lookup: None })
+    }
+
+    /// Bind a positive membership test to each unary integer snapshot.
+    /// Return None for unrecognized expressions. A negative answer must rule
+    /// out every key in the interval and NULL must never match.
+    #[must_use]
+    pub fn with_integer_lookup(mut self, lookup: Lookup) -> Self {
+        self.lookup = Some(lookup);
+        self
     }
 }
 
@@ -105,6 +120,7 @@ pub struct Condition {
     pub(crate) input: Input,
     fallible: bool,
     is_advice: bool,
+    lookup: Option<Lookup>,
     updates: Option<DynamicExprUpdates>,
     /// Instead of an expression, the rows that an UNNEST puts anything out for.
     expands: Option<Box<ScanProgram>>,
@@ -114,7 +130,7 @@ pub struct Condition {
 }
 
 struct Proofs {
-    range: OnceLock<Option<extension::RangeProof>>,
+    range: OnceLock<Option<MayContain>>,
     generation: Generation,
     /// As it was in this generation.
     expr: BoundExpression,
@@ -162,10 +178,10 @@ impl Conditions {
             "filter must be boolean"
         );
         let mut conditions = vec![];
-        for (whole, is_advice) in filter
-            .map(|filter| (filter, false))
+        for (whole, hint) in filter
+            .map(|filter| (filter, None))
             .into_iter()
-            .chain(advice.iter().map(|advice| (&advice.0, true)))
+            .chain(advice.iter().map(|advice| (&advice.expr, Some(advice))))
         {
             vortex_ensure!(
                 whole.is_root_bound_to(&schema.root.dtype),
@@ -173,9 +189,9 @@ impl Conditions {
             );
             for expr in ScanProgram::split_conjuncts(Some(whole), None).0 {
                 let id = ConditionId(u32::try_from(conditions.len())?);
-                conditions.push(Condition::compile(id, schema, expr, is_advice)?);
+                conditions.push(Condition::compile(id, schema, expr, hint)?);
             }
-            if !is_advice {
+            if hint.is_none() {
                 demanded = schema.columns.len();
             }
         }
@@ -189,7 +205,7 @@ impl Conditions {
         expr: BoundExpression,
     ) -> VortexResult<()> {
         self.0
-            .insert(0, Condition::compile(ConditionId(0), schema, expr, false)?);
+            .insert(0, Condition::compile(ConditionId(0), schema, expr, None)?);
         for (id, test) in (0..).zip(&mut self.0) {
             test.id = ConditionId(id)
         }
@@ -208,7 +224,7 @@ impl Conditions {
             ConditionId(u32::try_from(self.0.len())?),
             &mut Fields::new(&DType::Null),
             vortex_expr::lit(true).bind(&DType::Null)?,
-            false,
+            None,
         )?;
         (test.input, test.fallible, test.expands) = (input, fallible, Some(Box::new(program)));
         self.0.push(test);
@@ -245,8 +261,9 @@ impl Condition {
         id: ConditionId,
         schema: &mut Fields,
         predicate: BoundExpression,
-        is_advice: bool,
+        hint: Option<&Advice>,
     ) -> VortexResult<Self> {
+        let is_advice = hint.is_some();
         let expr = prepare_membership(predicate.clone());
         let updates = DynamicExprUpdates::new(&expr);
         vortex_ensure!(
@@ -267,6 +284,7 @@ impl Condition {
             membership: OnceLock::new(),
             fallible,
             is_advice,
+            lookup: hint.and_then(|a| a.lookup),
             updates,
             expands: None,
             proofs: Mutex::new(Arc::new(proofs)),
@@ -461,19 +479,34 @@ impl Condition {
         #[cfg(test)]
         ZONE_TRIALS.set(ZONE_TRIALS.get() + 1);
         let (mut no, mut yes) = (vec![], vec![]);
-        let proof = self.range(&p, ctx);
-        let mut zones = Vec::new();
+        let lookup = self.lookup.and_then(|bind| {
+            p.range
+                .get_or_init(|| {
+                    let [field] = &self.fields[..] else {
+                        return None;
+                    };
+                    let [arg] = p.expr.children() else {
+                        return None;
+                    };
+                    if !field.dtype.is_int() || !field.matches(arg) {
+                        return None;
+                    }
+                    bind(&p.expr, ctx.session())
+                })
+                .as_deref()
+        });
         let mut at = rows.start;
         while at < rows.end {
             let mut end = rows.end;
             let mut inputs = facts.inputs(self, at, &mut end, valid);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
-            if let [d] = inputs.as_slice()
-                && proof.is_some_and(|proof| proof.accepts(d))
-                && let Some(d) = inputs.pop()
+            if let Some(may_contain) = lookup
+                && let [d] = inputs.as_slice()
+                && let Some((lo, hi)) = d.integer_bounds()
+                && !may_contain(lo, hi)
             {
-                zones.push((at..end, d));
+                no.push(at..end);
                 at = end;
                 continue;
             }
@@ -486,22 +519,6 @@ impl Condition {
                 _ => {}
             }
             at = end;
-        }
-        if let Some(proof) = proof
-            && !zones.is_empty()
-        {
-            // A failed advisory lookup leaves ordinary proofs available.
-            let rejected = proof.reject(&zones, ctx).ok();
-            for (i, (span, mut d)) in zones.into_iter().enumerate() {
-                if rejected.as_ref().is_some_and(|mask| mask.value(i))
-                    || self
-                        .outcomes(&p, std::slice::from_mut(&mut d), rows.end - rows.start, ctx)?
-                        .decision()
-                        == Some(false)
-                {
-                    no.push(span);
-                }
-            }
         }
         Ok(Conclusion {
             reject: RowSet::from_ranges(no),
