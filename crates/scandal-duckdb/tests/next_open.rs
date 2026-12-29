@@ -35,11 +35,18 @@ fn cold_and_warm_table_binds() -> VortexResult<()> {
             for (n, start) in work.iter_mut().zip(before) {
                 *n -= start;
             }
-            eprintln!("{phase} {source} reads, bytes, waits {work:?}");
-            assert!(
-                work.iter().zip(budget).all(|(n, max)| *n <= max),
-                "{phase} {source} reads, bytes, waits {work:?} exceed {budget:?}"
-            );
+            let [reads, bytes, waits] = work;
+            eprintln!("{phase} {source} {reads} reads, {bytes} bytes, {waits} waits");
+            for ((count, max), name) in work
+                .into_iter()
+                .zip(budget)
+                .zip(["reads", "bytes", "waits"])
+            {
+                assert!(
+                    count <= max,
+                    "{phase} {source} {count} {name} exceeds {max}"
+                );
+            }
         }
         Ok(())
     };
@@ -83,6 +90,20 @@ fn cold_and_warm_table_binds() -> VortexResult<()> {
             ))
         },
     )?;
+    for (call, option) in [
+        (
+            "next_iceberg('unused', ref='name', snapshot_id=1)".into(),
+            "snapshot_id",
+        ),
+        ("next_lance('unused', version=NULL)".into(), "version"),
+        (format!("next_duckdb('{}', NULL)", path.display()), "table"),
+    ] {
+        let error = conn.query(&format!("SELECT * FROM {call}")).unwrap_err();
+        assert!(
+            error.to_string().contains(option),
+            "{call} failed with {error}"
+        );
+    }
     let probes = scandal_next_duckdb::wal_paths(&path.to_string_lossy()).len() as u64;
     check(
         format!("next_duckdb('{}', 't')", path.display()),
