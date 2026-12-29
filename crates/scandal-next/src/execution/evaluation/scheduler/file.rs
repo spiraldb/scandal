@@ -59,7 +59,6 @@ pub(super) struct File {
     selected: Option<RowSet>,
     conditions: usize,
     ranked: bool,
-    dictionaries: rustc_hash::FxHashMap<usize, Mutex<Dictionary>>,
     pub(super) scope: Scope,
 }
 struct Projection {
@@ -563,12 +562,6 @@ impl Scheduler {
             end,
             at,
             rows,
-            dictionaries: cols
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| matches!(c.1.shape(), Shape::Dict { .. }))
-                .map(|(i, _)| (i, Mutex::default()))
-                .collect(),
             cols,
             known,
             through,

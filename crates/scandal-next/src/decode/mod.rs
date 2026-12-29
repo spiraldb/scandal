@@ -53,6 +53,8 @@ pub(crate) struct Arrived<'a, W> {
         (usize, usize),
         &'a crate::ledger::Ledger,
     )>,
+    /// The entries selected by the codes, if the final page still uses them.
+    pub dictionary: std::cell::Cell<Option<Arc<Dictionary>>>,
     pub probe: std::cell::Cell<Option<Arc<crate::ledger::Purchase>>>,
     pub storage: Option<&'a dyn Fn(usize) -> VortexResult<Charge>>,
     opened: RefCell<Vec<Charge>>,
@@ -75,6 +77,7 @@ impl<'a, W> Arrived<'a, W> {
             ctx,
             scope,
             offers: None,
+            dictionary: Default::default(),
             probe: Default::default(),
             storage: None,
             opened: Default::default(),
@@ -507,7 +510,11 @@ impl<'a, W> Arrived<'a, W> {
                     self.chunk(codes, *base, rows, wanted, ctx)?
                 };
                 match codes.zip(entries.map(|v| v.downcast::<Dictionary>().unwrap())) {
-                    Some((codes, dict)) => Some(dict.select(dict.checked(codes, ctx)?)?),
+                    Some((codes, dict)) => {
+                        let selected = dict.select(dict.checked(codes, ctx)?)?;
+                        self.dictionary.set(Some(dict));
+                        Some(selected)
+                    }
                     None => None,
                 }
             }

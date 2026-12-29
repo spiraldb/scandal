@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernel::project::Evaluated;
 use smallvec::SmallVec;
 use vortex_buffer::ByteBuffer;
 
@@ -106,4 +107,34 @@ pub(crate) fn export(mut array: ArrayRef, held: &[Backing]) -> VortexResult<Arra
     }
     // SAFETY: each replacement retains the identical bytes, address and alignment.
     unsafe { array.with_buffers(handles) }
+}
+
+/// A plan dictionary shares results across code pages. Inside an opaque
+/// encoding only slices of the decoded page share them.
+#[derive(Default)]
+pub(crate) struct Projections {
+    projected: Vec<(Evaluated, Vec<Backing>)>,
+}
+
+impl Projections {
+    /// Keep the physical result and its charge together. The expression
+    /// includes the identity of its operands, even across chunk boundaries.
+    pub(crate) fn project(
+        &mut self,
+        expr: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+        inputs: &mut Vec<Backing>,
+        fund: impl FnOnce(&ArrayRef, &[Backing]) -> Option<Vec<Backing>>,
+    ) -> VortexResult<Evaluated> {
+        if let Some((result, paid)) = self.projected.iter().find(|(v, _)| v.matches(expr)) {
+            inputs.extend_from_slice(paid);
+            return Ok(result.clone());
+        }
+        let result = Evaluated::new(expr, ctx)?;
+        if let Some(paid) = fund(result.result(), inputs) {
+            inputs.extend_from_slice(&paid);
+            self.projected.push((result.clone(), paid));
+        }
+        Ok(result)
+    }
 }

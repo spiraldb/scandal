@@ -59,12 +59,12 @@ impl File {
         };
         let span = rows.bounds().unwrap();
         let mut inputs = Vec::new();
-        let mut shared = smallvec::SmallVec::<[(usize, &Decoded); 2]>::new();
+        let mut shared = smallvec::SmallVec::<[&Decoded; 2]>::new();
         let batch = input.build(rows.len() as usize, |col| {
             planning::select(&cols[col], &span, &rows, |held, page| {
                 if !matches!(out, Output::Aggregate { .. }) {
                     inputs.extend_from_slice(held);
-                    shared.extend(page.map(|p| (col, p)));
+                    shared.extend(page);
                 }
             })
         })?;
@@ -111,21 +111,27 @@ impl File {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
                 let mut resume = Some(park);
                 let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
-                    for &(col, page) in &shared {
+                    for &page in &shared {
                         let mut slot = page.lock();
                         let source = slot.as_mut().unwrap();
                         let fund = |array: &ArrayRef, held: &[Backing]| {
                             resume.as_ref()?;
                             d.output_credit(op, array, held, || resume.take().unwrap()())
                         };
-                        if let Some(dictionary) = self.dictionaries.get(&col)
+                        if let Some(dictionary) = &source.dictionary
                             && let Some(dict) = source.array.as_opt::<Dict>()
                             && child
                                 .depth_first_traversal()
                                 .any(|a| a.array_eq(dict.values(), EqMode::Ptr))
                         {
+                            let dictionary = dictionary.clone();
                             drop(slot);
-                            return dictionary.lock().project(child, ctx, &mut inputs, fund);
+                            return dictionary.projected.lock().project(
+                                child,
+                                ctx,
+                                &mut inputs,
+                                fund,
+                            );
                         }
                         // Run ends, list views and opaque encodings share only
                         // within the page. A slice may strip a chunk wrapper.
@@ -137,7 +143,7 @@ impl File {
                         }) {
                             continue;
                         }
-                        return source.dictionary.get_or_insert_with(Box::default).project(
+                        return source.projected.get_or_insert_with(Box::default).project(
                             child,
                             ctx,
                             &mut inputs,

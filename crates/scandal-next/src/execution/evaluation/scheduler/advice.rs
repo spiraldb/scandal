@@ -65,11 +65,11 @@ impl Program {
         }
         let version = c.generation();
         let mut evaluated = 0;
-        let mut unary = |rows: &Range<u64>, array: &ArrayRef| {
+        let mut unary = |rows: &Range<u64>, array: &ArrayRef, entries: Option<&Dictionary>| {
             evaluated += array.len() as u64;
             let mut ctx = self.ctx.clone();
             let ordinary = |array: &ArrayRef, ctx: &mut vortex_array::ExecutionCtx| {
-                c.filter_column(array, ctx)
+                c.filter_column(array, entries, ctx)
             };
             match search.filter(|s| s.current(c)) {
                 Some(s) => s.filter(rows, array, &mut ctx, now, ordinary),
@@ -89,12 +89,13 @@ impl Program {
                     rows,
                     array,
                     answers,
+                    dictionary,
                     ..
                 } = value.as_mut().unwrap();
                 let (_, answer) = if let Some(hit) = answers.iter().find(|(key, _)| *key == id) {
                     hit
                 } else {
-                    let mask = unary(&page.rows, array)?;
+                    let mask = unary(&page.rows, array, dictionary.as_deref())?;
                     answers.push((id, rows.try_intersect_by_rank(&mask)?));
                     answers.last().unwrap()
                 };
@@ -105,7 +106,7 @@ impl Program {
             && (search.is_some() || !c.can_fail())
         {
             let array = selected(&cols[col], span, under)?;
-            under.try_intersect_by_rank(&unary(span, &array)?)?
+            under.try_intersect_by_rank(&unary(span, &array, None)?)?
         } else {
             let batch = c.input.build(under.len() as usize, |col| {
                 selected(&cols[col], span, under)

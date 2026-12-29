@@ -1248,7 +1248,7 @@ fn dictionary_test_distinguishes_null_codes_and_unreferenced_values() -> VortexR
         let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
         let c = conditions.get(ConditionId(0));
         assert_eq!(
-            c.filter_column(&dict, &mut ctx)?,
+            c.filter_column(&dict, None, &mut ctx)?,
             Mask::from_indices(4, expected)
         );
     }
@@ -1282,8 +1282,8 @@ fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
             .execute::<PrimitiveArray>(&mut ctx)?
             .into_array();
         assert_eq!(
-            c.filter_column(&array, &mut ctx)?,
-            c.filter_column(&flat, &mut ctx)?
+            c.filter_column(&array, None, &mut ctx)?,
+            c.filter_column(&flat, None, &mut ctx)?
         );
     }
     Ok(())

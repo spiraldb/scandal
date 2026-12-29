@@ -228,13 +228,6 @@ impl File {
             return Ok(0.);
         };
         let column = &self.cols[col];
-        let dictionary = self.dictionaries.get(&col);
-        if let Some(reject) = dictionary.and_then(|d| d.lock().rejects(id)) {
-            if reject {
-                *live = RowSet::empty()
-            }
-            return Ok(f64::from(reject));
-        }
         let (mut tried, mut saved) = (0, 0);
         let facts = self.proofs.load();
         let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
@@ -256,38 +249,25 @@ impl File {
             let read = |s: &Address| io::bytes(&input.args, s);
             let at = Arrived::new(&read, &d.program.ctx, &self.scope);
             if let Some(entries) = at.value(&values.entries().erase())? {
-                let dict = entries.downcast::<Entries>().unwrap();
-                // A shared verdict must hold for every page of this dictionary.
-                let zone = if dictionary.is_some() {
-                    None
-                } else {
-                    self.tables.try_lock().and_then(|t| {
-                        t.bounds.iter().find_map(|(r, group)| {
-                            if r.start > page.start || r.end < page.end {
-                                return None;
-                            }
-                            group
-                                .iter()
-                                .find(|(c, _, _)| *c == col)
-                                .map(|(_, table, _)| (r.start, table.clone()))
-                        })
+                let dict = entries.downcast::<Dictionary>().unwrap();
+                let zone = self.tables.try_lock().and_then(|t| {
+                    t.bounds.iter().find_map(|(r, group)| {
+                        if r.start > page.start || r.end < page.end {
+                            return None;
+                        }
+                        group
+                            .iter()
+                            .find(|(c, _, _)| *c == col)
+                            .map(|(_, table, _)| (r.start, table.clone()))
                     })
-                };
+                });
                 let proof = test.entries(
                     page.clone(),
-                    dict.local(),
+                    dict,
                     zone.as_ref().map(|(base, t)| (*base, t.as_ref())),
                     false,
                     &mut d.program.ctx.clone(),
                 )?;
-                if let Some(dictionary) = dictionary
-                    && !dictionary
-                        .lock()
-                        .record(id, proof.reject.len() == page.end - page.start)
-                {
-                    *live = live.difference(&proof.reject);
-                    continue;
-                }
                 tried += page.end - page.start;
                 if proof.reject.len() == page.end - page.start {
                     Event::zones_dict.add(1);

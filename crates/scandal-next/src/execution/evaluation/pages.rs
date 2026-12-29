@@ -7,7 +7,7 @@ use crate::plan::AggRequest;
 use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
-use vortex_array::arrays::{ConstantArray, MaskedArray};
+use vortex_array::arrays::{ConstantArray, Dict, MaskedArray, dict::DictArraySlotsExt};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
@@ -647,7 +647,7 @@ impl Program {
                             let rows = RowSet::from_range(page.rows.clone());
                             let array =
                                 ConstantArray::new(value.clone(), rows.len() as usize).into_array();
-                            page.land(decoded(rows, array), |_| unreachable!());
+                            page.land(decoded(rows, array, None), |_| unreachable!());
                         }
                     }
                 }
@@ -785,6 +785,17 @@ impl Program {
                 .map(|a| test.whole(&self.query, a, &mut ctx))
                 .transpose()?;
         }
-        Ok(array.map(|array| decoded(selected, array)))
+        Ok(array.map(|array| {
+            let dictionary = at.dictionary.take().filter(|entries| {
+                array.as_opt::<Dict>().is_some_and(|dict| {
+                    ArrayRef::ptr_eq(dict.values(), &entries.array)
+                        || entries
+                            .strings
+                            .get()
+                            .is_some_and(|a| ArrayRef::ptr_eq(a, dict.values()))
+                })
+            });
+            decoded(selected, array, dictionary)
+        }))
     }
 }

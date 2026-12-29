@@ -30,31 +30,26 @@ pub(crate) struct Domain {
     dictionaries: Vec<Arc<Dictionary>>,
 }
 
+/// The entries cell is local to a scan. Its condition ids, masks and
+/// projection credits live as long as the pages that share it.
 pub(crate) struct Dictionary {
+    pub(crate) projected: Mutex<crate::decode::backing::Projections>,
     pub array: Arc<ArrayRef>,
-    pub(crate) strings: Arc<OnceLock<ArrayRef>>,
+    pub(crate) strings: OnceLock<ArrayRef>,
     masks: Mutex<Vec<(ConditionId, Generation, Mask, Truth)>>,
     /// Valid entries with their positions, for looking up the bounds of a zone.
-    sorted: Arc<OnceLock<Vec<(Scalar, usize)>>>,
+    sorted: OnceLock<Vec<(Scalar, usize)>>,
 }
 
 impl Dictionary {
     pub fn new(array: Arc<ArrayRef>) -> Self {
         Self {
             array,
-            strings: Arc::default(),
-            sorted: Arc::default(),
+            strings: OnceLock::new(),
+            projected: Mutex::default(),
+            sorted: OnceLock::new(),
             masks: Mutex::default(),
         }
-    }
-
-    // Entries may be stored across scans. Test ids belong to this query.
-    pub(crate) fn local(&self) -> Arc<Self> {
-        Arc::new(Self {
-            strings: self.strings.clone(),
-            sorted: self.sorted.clone(),
-            ..Self::new(self.array.clone())
-        })
     }
 
     pub fn from_array(array: &ArrayRef) -> Arc<Self> {
@@ -132,7 +127,7 @@ impl Dictionary {
 
     // Preserve entry positions for code lookup. Null entries participate in
     // that lookup, but only valid entries constrain the non-null domain.
-    fn mask(
+    pub(super) fn mask(
         &self,
         c: &Condition,
         p: &Proofs,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::condition::ZONE_TRIALS;
+use crate::condition::{BITMAP_EVALS, ZONE_TRIALS};
 use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
 use vortex_array::aggregate_fn::{NumericalAggregateOpts, fns::sum::Sum};
@@ -1176,54 +1176,69 @@ fn eight_workers_can_drain_one_surviving_stretch() {
 }
 
 #[test]
-fn projection_uses_one_vocabulary_across_code_pages() {
-    let entries = ColumnPlan::resident(PrimitiveArray::from_iter(0..64i64).into_array());
-    let pages = (0..4)
-        .map(|_| {
-            ColumnPlan::resident(
-                PrimitiveArray::from_iter((0..1024u32).map(|i| i % 64)).into_array(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let codes = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
-    let plan = table(vec![Arc::new(
-        ColumnPlan::dict(Arc::new(codes), entries).unwrap(),
-    )]);
-    let value = vortex_expr::cast(
-        vortex_expr::col("a"),
-        DType::Primitive(PType::F64, NonNullable),
-    );
-    let query = Query {
-        rows: None,
-        ordered: true,
-        filter: Some(
-            vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(60i64))
-                .bind(plan.dtype())
-                .unwrap(),
-        ),
-        wanted: Wanted::All,
-        emit: Emit::Project(
-            vortex_expr::pack([("v", value)], NonNullable)
-                .bind(plan.dtype())
-                .unwrap(),
-        ),
-    };
-    let config = Config {
-        batch_rows: 256,
-        ..Config::new(crate::session::new_scan_session())
-    };
-    let scan = scan::Scan::open(plan, query, config).unwrap();
-    let mut worker = scan.worker();
-    let mut values = vec![];
-    let mut rows = 0;
-    while let Progress::Output(batch) = advance(&mut worker).unwrap() {
-        let fields = batch.array.as_::<Struct>();
-        let field = fields.unmasked_field(0);
-        rows += field.len();
-        values.push(field.as_::<Dict>().values().clone());
+fn filter_and_projection_share_one_dictionary_across_code_pages() {
+    for siblings in [false, true] {
+        BITMAP_EVALS.set(0);
+        let entries = ColumnPlan::resident(PrimitiveArray::from_iter(0..64i64).into_array());
+        let pages = (0..4)
+            .map(|_| {
+                ColumnPlan::resident(
+                    PrimitiveArray::from_iter((0..1024u32).map(|i| i % 64)).into_array(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let column = if siblings {
+            let parts = pages
+                .into_iter()
+                .map(|codes| Arc::new(ColumnPlan::dict(codes, entries.clone()).unwrap()))
+                .collect::<Vec<_>>();
+            // Sibling pages declare their common scope on the chunk.
+            ColumnPlan::concat(parts[0].dtype().clone(), parts)
+                .unwrap()
+                .holding_column(&entries)
+                .unwrap()
+        } else {
+            let codes = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
+            ColumnPlan::dict(Arc::new(codes), entries).unwrap()
+        };
+        let plan = table(vec![Arc::new(column)]);
+        let value = vortex_expr::cast(
+            vortex_expr::col("a"),
+            DType::Primitive(PType::F64, NonNullable),
+        );
+        let query = Query {
+            rows: None,
+            ordered: true,
+            filter: Some(
+                vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(60i64))
+                    .bind(plan.dtype())
+                    .unwrap(),
+            ),
+            wanted: Wanted::All,
+            emit: Emit::Project(
+                vortex_expr::pack([("v", value)], NonNullable)
+                    .bind(plan.dtype())
+                    .unwrap(),
+            ),
+        };
+        let config = Config {
+            batch_rows: 256,
+            ..Config::new(crate::session::new_scan_session())
+        };
+        let scan = scan::Scan::open(plan, query, config).unwrap();
+        let mut worker = scan.worker();
+        let mut values = vec![];
+        let mut rows = 0;
+        while let Progress::Output(batch) = advance(&mut worker).unwrap() {
+            let fields = batch.array.as_::<Struct>();
+            let field = fields.unmasked_field(0);
+            rows += field.len();
+            values.push(field.as_::<Dict>().values().clone());
+        }
+        assert_eq!(rows, 3840);
+        assert_eq!(BITMAP_EVALS.take(), 1, "siblings={siblings}");
+        assert!(values.iter().all(|v| ArrayRef::ptr_eq(v, &values[0])));
+        drop(values);
+        assert_eq!(scan.drawn(), 0);
     }
-    assert_eq!(rows, 3840);
-    assert!(values.iter().all(|v| ArrayRef::ptr_eq(v, &values[0])));
-    drop(values);
-    assert_eq!(scan.drawn(), 0);
 }

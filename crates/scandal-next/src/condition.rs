@@ -604,16 +604,27 @@ impl Condition {
     pub(crate) fn filter_column(
         &self,
         array: &ArrayRef,
+        dictionary: Option<&Dictionary>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Mask> {
         let batch = |a: &ArrayRef| self.input.build(a.len(), |_| Ok(a.clone()));
         if !self.can_fail()
             && self.expands.is_none()
             && let Some(dict) = array.as_opt::<Dict>()
-            && dict.values().len() < array.len()
+            && (dictionary.is_some() || dict.values().len() < array.len())
         {
             let p = self.proofs();
-            let entries = p.filter(&batch(dict.values())?, ctx)?;
+            let entries = if let Some(dictionary) = dictionary
+                && let [field] = &self.fields[..]
+                && !field.dtype.is_struct()
+                && let Some((hits, _)) = dictionary.mask(self, &p, ctx)?
+            {
+                hits
+            } else {
+                #[cfg(test)]
+                BITMAP_EVALS.set(BITMAP_EVALS.get() + 1);
+                p.filter(&batch(dict.values())?, ctx)?
+            };
             let codes = dict.codes();
             let hits = if let Some(runs) = codes.as_opt::<RunEnd>() {
                 let keep = eval_codes_mask(runs.values(), &entries, ctx)?;
