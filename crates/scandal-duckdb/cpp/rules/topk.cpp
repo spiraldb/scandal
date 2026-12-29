@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "rules/topk.hpp"
+#include "rules/binding_remap.hpp"
 
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -14,7 +15,7 @@
 #include <cstdint>
 
 extern "C" bool duckdb_vx_scan_rows(const void *bind);
-extern "C" bool duckdb_vx_topn_key(void *bind, size_t index, bool descending, bool nulls_first,
+extern "C" bool duckdb_vx_topn_key(void *bind, const void *expr, bool descending, bool nulls_first,
                                    uint64_t limit, uint64_t offset, size_t ordinal, size_t count);
 
 namespace duckdb {
@@ -53,32 +54,10 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
         get.row_group_order_options || has_ordinality(get)) {
         return false;
     }
-    const auto &columns = get.GetColumnIds();
     idx_t n = 0;
     for (auto &key : keys) {
-        auto *expr = key.expression.get();
-        for (auto *proj : projections) {
-            if (!expr || expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-                break;
-            }
-            auto &ref = expr->Cast<BoundColumnRefExpression>();
-            auto binding = ref.Binding();
-            if (ref.Depth() != 0 || binding.table_index != proj->table_index ||
-                binding.column_index >= proj->expressions.size()) {
-                return n != 0;
-            }
-            expr = proj->expressions[binding.column_index].get();
-        }
-        if (!expr || expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-            break;
-        }
-        auto &ref = expr->Cast<BoundColumnRefExpression>();
-        auto binding = ref.Binding();
-        if (ref.Depth() != 0 || binding.table_index != get.table_index || binding.column_index >= columns.size()) {
-            break;
-        }
-        auto &col = columns[binding.column_index];
-        if (!col.HasPrimaryIndex() || col.HasChildren() || IsVirtualColumn(col.GetPrimaryIndex())) {
+        auto expr = key.expression->Copy();
+        if (!InlineProjectionRefs(expr, projections.empty() ? nullptr : projections.front(), get, true)) {
             break;
         }
         if (before) {
@@ -91,8 +70,7 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
         }
         const bool desc = key.type == OrderType::DESCENDING;
         const bool first = key.null_order == OrderByNullType::NULLS_FIRST;
-        const idx_t field = col.GetPrimaryIndex();
-        if (!duckdb_vx_topn_key(bind, field, desc, first, limit, offset, n, keys.size())) {
+        if (!duckdb_vx_topn_key(bind, expr.get(), desc, first, limit, offset, n, keys.size())) {
             break;
         }
         n++;

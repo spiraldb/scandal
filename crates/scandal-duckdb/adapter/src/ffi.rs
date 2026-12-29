@@ -32,6 +32,7 @@ use crate::table_function::pushdown_projection_aggregates;
 use crate::table_function::pushdown_projection_expression;
 use crate::table_function::serialize;
 use crate::table_function::to_string;
+use crate::table_function::{Ranking, SortKey};
 use crate::table_scan::Reader;
 use crate::table_scan::TableBindState;
 use crate::table_scan::TableGlobalState;
@@ -40,11 +41,11 @@ use crate::table_scan::table_scan_bind;
 use crate::table_scan::table_scan_init_global;
 use crate::table_scan::table_scan_init_local;
 use crate::table_scan::table_scan_scan;
-use scandal::plan::FloatOrder;
-use scandal::scan::{OrderKey, TopN};
+use scandal::scan::OrderKey;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
+use vortex::expr::proto::ExprSerializeProtoExt;
 use vortex::scan::selection::Selection;
 
 use crate::TableScan;
@@ -217,7 +218,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_scan_rows(bind: *const c_void) -> bool
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
     bind: *mut c_void,
-    index: usize,
+    expression: cpp::duckdb_vx_expr,
     descending: bool,
     nulls_first: bool,
     limit: u64,
@@ -229,28 +230,33 @@ pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
     if ordinal == 0 {
         bind.top_n = None;
     }
-    let Some(field) = bind.columns.get(index) else {
+    let expression = unsafe { Expression::borrow(expression) };
+    let Ok(Some(expr)) = crate::convert::try_from_bound_expression(expression, &bind.columns)
+    else {
         return false;
     };
-    let Ok(expr) = field.expression().bind(&bind.dtype) else {
+    let (Ok(bound), Ok(expr)) = (expr.bind(&bind.dtype), expr.serialize_proto()) else {
         return false;
     };
-    let key = OrderKey {
+    if !(OrderKey {
+        expr: bound,
+        descending,
+        nulls_first,
+    })
+    .supported()
+    {
+        return false;
+    }
+    let top = bind.top_n.get_or_insert_with(|| Ranking {
+        limit,
+        offset,
+        ..Default::default()
+    });
+    top.keys.push(SortKey {
         expr,
         descending,
         nulls_first,
-    };
-    if !key.supported() {
-        return false;
-    }
-    let top = bind.top_n.get_or_insert_with(|| TopN {
-        keys: vec![],
-        limit,
-        offset,
-        float_order: FloatOrder::Canonical,
-        complete: false,
     });
-    top.keys.push(key);
     top.complete = top.keys.len() == count;
     true
 }

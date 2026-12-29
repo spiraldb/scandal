@@ -88,7 +88,6 @@ impl<'a> ConvertCtx<'a> {
     }
 }
 
-#[cfg(feature = "_extension")]
 pub fn try_from_bound_expression(
     value: &ExpressionRef,
     fields: &[DuckdbField],

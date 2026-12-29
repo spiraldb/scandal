@@ -71,7 +71,7 @@ extern bool duckdb_vx_scan_rows(const void *bind);
 
 extern
 bool duckdb_vx_topn_key(void *bind,
-                        size_t index,
+                        duckdb_vx_expr expression,
                         bool descending,
                         bool nulls_first,
                         uint64_t limit,

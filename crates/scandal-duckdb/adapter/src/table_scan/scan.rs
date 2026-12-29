@@ -366,7 +366,7 @@ impl Bound {
         let wanted = if let Some(top) = &bind.top_n
             && limit.is_none()
         {
-            Wanted::TopN(top.clone())
+            Wanted::TopN(top.bind(bind)?)
         } else if let Some(expr) = advisory {
             Advice::new(expr).map_or(Wanted::All, |advice| {
                 if cfg!(any(test, feature = "_test-harness")) {
