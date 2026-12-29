@@ -150,3 +150,11 @@ fn generated_live_counts() {
         check(seed);
     }
 }
+
+#[test]
+fn resident_deletion_masks_are_checked_at_bind() {
+    for (bits, count) in [(0b1000, None), (0b0101, Some(1))] {
+        let set = Cell::ready(positions(bits));
+        assert!(ColumnPlan::checked_flags(3, set, count, &SESSION).is_err());
+    }
+}

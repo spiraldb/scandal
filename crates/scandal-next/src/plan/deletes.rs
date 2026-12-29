@@ -79,13 +79,23 @@ impl ColumnPlan {
         count: Option<u64>,
         session: &VortexSession,
     ) -> VortexResult<Self> {
-        let checked = Cell::read(set, move |set| {
+        let check = move |set: &RowSet| -> VortexResult<()> {
             vortex_ensure!(
                 set.bounds().is_none_or(|r| r.end <= rows) && count.is_none_or(|n| n == set.len()),
                 "invalid deletion positions or cardinality"
             );
-            Ok(Step::Ready(set.as_ref().clone(), 0))
-        });
+            Ok(())
+        };
+        // Keep resident masks available to pruning without a decode step.
+        let checked = if let Some(mask) = set.resident() {
+            check(mask)?;
+            set
+        } else {
+            Cell::read(set, move |mask| {
+                check(&mask)?;
+                Ok(Step::Ready(mask.as_ref().clone(), 0))
+            })
+        };
         let flags = Self::flags(rows, checked);
         let Some(deleted) = count else {
             return Ok(flags);
