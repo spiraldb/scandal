@@ -247,6 +247,7 @@ pub(crate) struct Scheduler {
     io: Reads<Resume<Op>>,
     reads: usize,
     spent: [AtomicU64; 2],
+    extent: AtomicU64,
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
     host: AtomicU64,
@@ -400,6 +401,7 @@ impl Program {
             ),
             notify,
             reads: config.reads.max(1),
+            extent: AtomicU64::default(),
             grown,
             spent: Default::default(),
             output: Default::default(),
@@ -527,7 +529,7 @@ impl Scheduler {
         }
         // Without catalog evidence a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
-        if lead > 0 && !self.prefix && !self.has_catalog {
+        if lead > 0 && self.heap() && !self.has_catalog {
             return lead <= self.reads && !self.io.blocked.load(Acquire);
         }
         if self.prefix {
@@ -558,6 +560,11 @@ impl Scheduler {
         let unit = spent.checked_div(units).unwrap_or(0);
         let read = spent.checked_div(self.io.landed.load(Relaxed)).unwrap_or(0);
         (unit, read)
+    }
+
+    fn streaming(&self) -> bool {
+        !self.speculative
+            || (!self.prefix && self.program.order.is_empty() && self.proof_version() != 0)
     }
 
     fn first_trip(&self, flying: usize) -> bool {
