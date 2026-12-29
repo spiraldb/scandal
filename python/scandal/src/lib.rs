@@ -16,7 +16,6 @@ use vortex::buffer::BufferAllocatorRef;
 use vortex_session::VortexSession;
 
 mod allocator;
-mod plugin;
 
 pyo3::import_exception!(polars.exceptions, ColumnNotFoundError);
 pyo3::import_exception!(polars.exceptions, SchemaError);
@@ -162,10 +161,6 @@ impl Pushdown {
 
 #[pymethods]
 impl Binding {
-    fn resolver<'py>(&self, py: Python<'py>, estimate: bool) -> PyResult<Bound<'py, PyCapsule>> {
-        plugin::handle(py, Arc::clone(&self.0), estimate)
-    }
-
     fn validate(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(move || self.0.validate()).map_err(error)
     }
@@ -255,7 +250,6 @@ fn bind(
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    plugin::register(module)?;
     module.add_function(wrap_pyfunction!(expand, module)?)?;
     module.add_function(wrap_pyfunction!(bind, module)?)?;
     Ok(())
