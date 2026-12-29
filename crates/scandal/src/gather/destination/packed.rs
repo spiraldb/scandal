@@ -25,6 +25,7 @@ use vortex_mask::Mask;
 pub struct PackedData {
     decoder: Arc<dyn IndexStream>,
     pages: Arc<[EncodedPage]>,
+    len: usize,
 }
 impl PackedData {
     pub(crate) fn buffers(&self) -> impl Iterator<Item = &ByteBuffer> {
@@ -139,6 +140,7 @@ impl Packed {
         let data = PackedData {
             decoder: Arc::new(decoder),
             pages: pages.into(),
+            len,
         };
         Ok(
             Array::try_from_parts(ArrayParts::new(Self, dtype, len, data, Default::default()))?
@@ -163,12 +165,7 @@ impl ArrayVTable for Packed {
         vortex_ensure!(
             ((slots.is_empty() && matches!(dtype, DType::Primitive(PType::U32, _)))
                 || matches!(slots,[Some(values)] if values.dtype().eq_ignore_nullability(dtype) && Self::supports(values)?))
-                && len
-                    == data
-                        .pages
-                        .iter()
-                        .map(|p| p.selection.true_count())
-                        .sum::<usize>(),
+                && len == data.len,
             "invalid packed indices"
         );
         Ok(())
@@ -191,6 +188,7 @@ impl ArrayVTable for Packed {
         let pages = &array.data().pages;
         let mut masks = buffers[pages.len()..].iter();
         let mut data = array.data().clone();
+        data.len = 0;
         data.pages = pages
             .iter()
             .zip(buffers)
@@ -205,6 +203,7 @@ impl ArrayVTable for Packed {
                 } else {
                     p.selection.clone()
                 };
+                data.len += selection.true_count();
                 EncodedPage {
                     bytes: b.as_host().clone(),
                     selection,
