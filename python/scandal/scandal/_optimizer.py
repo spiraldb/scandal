@@ -199,6 +199,57 @@ def _aggregate(v, node, schema):
     return frame.group_by(groups).agg(finish)
 
 
+def _indices(e):
+    if not isinstance(e, ex.Literal) or not e.dtype.is_integer():
+        raise Unsupported
+    if type(e.value) is int:
+        return [e.value]
+    if not hasattr(e.value, "to_list"):
+        raise Unsupported
+    return e.value.to_list()
+
+
+def _gather(v, node, schema):
+    if isinstance(node, ir.Select):
+        columns, positions = [], None
+        for e in node.expr:
+            g = v.view_expression(e.node)
+            if not isinstance(g, ex.Gather) or g.scalar:
+                raise Unsupported
+            indices = _indices(v.view_expression(g.idx))
+            if positions is not None and indices != positions:
+                raise Unsupported
+            positions = indices
+            columns.append(_column(v, g.expr))
+        if len(set(columns)) != len(columns):
+            raise Unsupported
+    else:
+        columns = list(schema)
+        v.set_node(node.idxs)
+        idx = v.view_current_node()
+        if isinstance(idx, ir.Select) and len(idx.expr) == 1:
+            positions = _indices(v.view_expression(idx.expr[0].node))
+            source, predicate = _input(v, idx.input)
+            if predicate is not None or source is not _input(v, node.input)[0]:
+                raise Unsupported
+        elif isinstance(idx, ir.DataFrameScan) and idx.selection is None:
+            if len(v.get_schema()) != 1:
+                raise Unsupported
+            series = pl.DataFrame._from_pydf(idx.df)[next(iter(v.get_schema()))]
+            if not series.dtype.is_integer():
+                raise Unsupported
+            positions = series.to_list()
+        else:
+            raise Unsupported
+    spec = dict(columns=columns, positions=positions)
+    plan = _prepare(v, node.input, {"Gather": spec})
+    if columns == list(schema):
+        return _batches(plan)
+    return _batches(plan).select([
+        pl.col(name).alias(alias) for name, alias in zip(columns, schema, strict=True)
+    ])
+
+
 def _project(v, node, schema):
     exprs = node.expr if isinstance(node, ir.Select) else node.exprs
     values = {e.output_name: _expr(v, e.node) for e in exprs}
@@ -224,6 +275,12 @@ def _rewrite(v):
     if isinstance(node, ir.SimpleProjection):
         v.set_node(node.input)
         return _rewrite(v).select(pl.selectors.by_name(list(schema)))
+    # Polars returns a Gather node but does not export its class in _ir_nodes.
+    if type(node).__name__ == "Gather" or (
+        isinstance(node, ir.Select) and node.expr
+        and isinstance(v.view_expression(node.expr[0].node), ex.Gather)
+    ):
+        return _gather(v, node, schema)
     if isinstance(node, ir.Join):
         return _semi(v, node, schema)
     if isinstance(node, ir.Slice) and node.offset >= 0:

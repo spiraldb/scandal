@@ -11,7 +11,7 @@ use scandal::format::Formats;
 use scandal::kernel::arrow::ScanArrowExt;
 use scandal::kernel::wrapping_math::WrappingIntMath;
 use scandal::plan::FieldOrdinal;
-use scandal::scan::{Config, Memory, Progress, Query, Scan, Sources, Stats, Wanted};
+use scandal::scan::{Config, Memory, Query, Sources, Stats, Wanted};
 use scandal::values::Store;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -22,6 +22,7 @@ use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
+mod driver;
 mod files;
 #[path = "../../local.rs"]
 mod local;
@@ -29,6 +30,7 @@ mod predicate;
 mod pushdown;
 pub use pushdown::Prepared;
 mod source;
+use driver::{Job, Running};
 use files::Input;
 
 fn now() -> u64 {
@@ -125,17 +127,21 @@ impl Table {
             ordered: true,
             wanted: prefix.map_or(Wanted::All, Wanted::First),
         };
-        self.start(query, schema, residual, batch_rows)
+        self.start(Job::Scan(query), schema, residual, batch_rows)
     }
 
     fn start(
         &self,
-        query: Query,
+        job: Job,
         schema: Schema,
         residual: Vec<usize>,
         batch_rows: Option<usize>,
     ) -> VortexResult<Batches> {
-        let (input, plan) = self.bound.resolve(&self.host, query.filter.as_ref())?;
+        let filter = match &job {
+            Job::Scan(query) => query.filter.as_ref(),
+            Job::Take(..) => None,
+        };
+        let (input, plan) = self.bound.resolve(&self.host, filter)?;
         let host = &self.host;
         let wake = Arc::new(Notify::new());
         let signal = Arc::clone(&wake);
@@ -151,7 +157,7 @@ impl Table {
         }
         config.notify = Arc::new(move || signal.notify_waiters());
         config.reader = Arc::clone(&config.notify);
-        let scan = Arc::new(Scan::open(plan, query, config)?);
+        let scan = Arc::new(job.open(plan, config)?);
         let export = Field::new_struct("", schema.fields, false);
         let (send, receive) = mpsc::channel(host.workers);
         let mut tasks = JoinSet::new();
@@ -167,42 +173,22 @@ impl Table {
                     let mut worker = scan.worker();
                     let mut reader = Reader::default();
                     let opts = ArrowExportOptions::default().with(CompactBuffers(false));
-                    loop {
-                        let progress = wake.notified();
-                        let step = worker.step(now)?;
-                        match step {
-                            Progress::Done => return Ok(()),
-                            Progress::Output(batch) => {
-                                worker.handoff(None);
-                                let frame = batch.array.export_struct(&export, &opts, &mut ctx)?;
-                                if frame.null_count() != 0 {
-                                    return Err(vortex_err!("null struct rows in scan output"));
-                                }
-                                // One outstanding export per seat also bounds the reorder buffer.
-                                let (consumed, ack) = oneshot::channel();
-                                if send
-                                    .send((batch.sequence, (frame, consumed)))
-                                    .await
-                                    .is_err()
-                                    || ack.await.is_err()
-                                {
-                                    return Ok(());
-                                }
-                            }
-                            Progress::Continue | Progress::Idle => {
-                                let sent = now();
-                                if let Some(read) = scan.next_read(sent) {
-                                    let bytes = input
-                                        .files
-                                        .span(&read)
-                                        .and_then(|span| input.read(&mut reader, span));
-                                    read.complete_timed(sent, now, bytes);
-                                } else if matches!(step, Progress::Idle) {
-                                    progress.await;
-                                }
-                            }
+                    while let Some((sequence, array)) =
+                        worker.next(&input, &mut reader, &wake).await?
+                    {
+                        let frame = array.export_struct(&export, &opts, &mut ctx)?;
+                        if frame.null_count() != 0 {
+                            return Err(vortex_err!("null struct rows in scan output"));
+                        }
+                        // One outstanding export per seat also bounds the reorder buffer.
+                        let (consumed, ack) = oneshot::channel();
+                        if send.send((sequence, (frame, consumed))).await.is_err()
+                            || ack.await.is_err()
+                        {
+                            break;
                         }
                     }
+                    Ok(())
                 },
                 host.pool.handle(),
             );
@@ -223,7 +209,7 @@ type Delivery = (ArrayRef, oneshot::Sender<()>);
 
 pub struct Batches {
     host: Arc<Host>,
-    scan: Arc<Scan>,
+    scan: Arc<Running>,
     receive: mpsc::Receiver<(u64, Delivery)>,
     tasks: JoinSet<VortexResult<()>>,
     pending: BTreeMap<u64, Delivery>,
@@ -267,7 +253,7 @@ impl Batches {
 
 impl Drop for Batches {
     fn drop(&mut self) {
-        self.scan.cancel(vortex_err!("Polars closed the iterator"));
+        self.scan.cancel();
         self.tasks.abort_all();
     }
 }

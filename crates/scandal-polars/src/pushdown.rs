@@ -19,7 +19,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_expr::{col, pack};
 
-use crate::{Batches, Table, predicate};
+use crate::{Batches, Job, Table, predicate, source::Bound};
 
 #[derive(Deserialize)]
 struct Request {
@@ -29,6 +29,10 @@ struct Request {
 
 #[derive(Deserialize)]
 enum Operation {
+    Gather {
+        columns: Vec<String>,
+        positions: Vec<i64>,
+    },
     Project(Vec<(String, Value)>),
     Explode {
         columns: Vec<String>,
@@ -60,15 +64,17 @@ enum Rows {
 
 pub struct Prepared {
     table: Arc<Table>,
-    query: Query,
+    job: Job,
     pub schema: Schema,
 }
 
 impl Prepared {
     /// The host rechecks every match. Missing or unbindable bounds leave all rows eligible.
     pub fn advise(&mut self, predicates: &[Option<String>]) {
-        if !matches!(self.query.wanted, Wanted::All) || !matches!(self.query.emit, Emit::Project(_))
-        {
+        let Job::Scan(query) = &mut self.job else {
+            return;
+        };
+        if !matches!(query.wanted, Wanted::All) || !matches!(query.emit, Emit::Project(_)) {
             return;
         }
         let table = &self.table;
@@ -81,12 +87,12 @@ impl Prepared {
         if let Some(expr) = filter
             && let Ok(hint) = Advice::new(expr)
         {
-            self.query.wanted = Wanted::Candidates(vec![hint]);
+            query.wanted = Wanted::Candidates(vec![hint]);
         }
     }
 
     pub fn start(self) -> VortexResult<Batches> {
-        self.table.start(self.query, self.schema, vec![], None)
+        self.table.start(self.job, self.schema, vec![], None)
     }
 }
 
@@ -107,6 +113,37 @@ impl Table {
             ),
         };
         let (emit, wanted, schema, ordered) = match req.operation {
+            Operation::Gather { columns, positions } => {
+                // Polars indexes visible rows. Only a proven dense prefix has
+                // the same ordinals as the pinned physical plan.
+                let Bound::Files(_, plan) = &self.bound else {
+                    return None;
+                };
+                if filter.is_some() {
+                    return None;
+                }
+                let prefix = plan.dense_prefix()?;
+                let positions = positions
+                    .into_iter()
+                    .map(|i| {
+                        let pos = if i < 0 && plan.is_dense() {
+                            prefix.checked_sub(i.unsigned_abs())?
+                        } else {
+                            u64::try_from(i).ok()?
+                        };
+                        (pos < prefix).then_some(pos)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let indices = columns
+                    .iter()
+                    .map(|n| self.schema.index_of(n).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                return Some(Prepared {
+                    table: Arc::clone(self),
+                    schema: self.schema.project(&indices).ok()?,
+                    job: Job::Take(indices, positions),
+                });
+            }
             Operation::Project(entries) => {
                 let fields = entries
                     .into_iter()
@@ -236,13 +273,13 @@ impl Table {
         };
         Some(Prepared {
             table: Arc::clone(self),
-            query: Query {
+            job: Job::Scan(Query {
                 rows: None,
                 filter,
                 emit,
                 ordered,
                 wanted,
-            },
+            }),
             schema,
         })
     }

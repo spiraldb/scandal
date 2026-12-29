@@ -122,3 +122,10 @@ class Pushdown(unittest.TestCase):
                 self.compare(lambda q: q.select("id", "items", "s").explode(
                     "items", empty_as_null=empty, keep_nulls=nulls
                 ), pushed=not (empty and not nulls))
+
+    def test_gather(self):
+        self.compare(lambda q: q.gather([52, 1, -1, 52, 46]))
+        self.compare(lambda q: q.select("s", "id").gather(12))
+        self.compare(lambda q: q.select(col("s").gather([5, 0, 5]).alias("picked")))
+        self.compare(lambda q: q.gather([1, 999], null_on_oob=True), pushed=False)
+        self.compare(lambda q: q.filter(col("id") > 100).gather([1, 0]), pushed=False)
