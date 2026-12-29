@@ -39,8 +39,7 @@ impl Batch {
         let mut ids = BufferMut::<u64>::with_capacity(self.rows.len() as usize);
         self.rows.visit_runs(|run| ids.extend(run));
         let ids = PrimitiveArray::new(ids.freeze(), Validity::NonNullable).into_array();
-        let ids = if let Some((ends, offset)) = &self.runs {
-            debug_assert_eq!(*offset, 0);
+        let ids = if let Some(ends) = self.rows.ends() {
             wrap_in_run_end(ends.clone(), ids, self.array.len())
         } else {
             ids
@@ -96,7 +95,7 @@ impl Expansion {
         if parents.len() != decoded.array.len() {
             let mask =
                 Mask::from_indices(decoded.array.len(), parents.into_iter().map(|i| i as usize));
-            decoded.rows = decoded.rows.try_intersect_by_rank(&mask)?;
+            decoded.rows.select(&mask, None)?;
             if let Some(array) = parent {
                 parent = Some(super::materialize_filter_preserving_encodings(
                     array.filter(mask)?,
@@ -248,7 +247,7 @@ fn finish_unnest_virtual_row(
     counts: Option<&mut Vec<u64>>,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Batch>> {
-    batch.runs = Some((ends_arr.clone(), 0));
+    batch.rows.repeat(ends_arr.clone());
     if let Some(post_expr) = &spec.post_filter {
         let post = batch.apply(post_expr)?;
         let post_mask = post
@@ -279,8 +278,7 @@ fn finish_unnest_virtual_row(
                 exec_ctx,
             )?;
             batch.array = filtered;
-            batch.runs = Some((new_ends, 0));
-            batch.rows = batch.rows.try_intersect_by_rank(&run_keep_mask)?;
+            batch.rows.select(&run_keep_mask, Some(new_ends))?;
         }
     }
     if !spec.projection.is_root() {

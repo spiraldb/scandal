@@ -49,7 +49,7 @@ fn only_unguarded_divisions_can_fail() {
     };
     let answer = scan(or(guard.clone(), test.clone())).unwrap();
     assert_eq!(
-        RowSet::union_all(answer.batches.into_iter().map(|b| b.rows)),
+        RowSet::union_all(answer.batches.into_iter().map(|b| b.rows.into_parents())),
         RowSet::from_range(0..2)
     );
     let error = scan(or(test, guard))

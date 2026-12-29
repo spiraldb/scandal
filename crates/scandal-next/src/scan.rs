@@ -1,5 +1,5 @@
 mod batch;
-pub use batch::Batch;
+pub use batch::{Batch, Positions};
 mod host;
 pub(crate) mod profile;
 mod readers;

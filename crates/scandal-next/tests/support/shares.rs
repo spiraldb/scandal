@@ -88,7 +88,7 @@ fn execute(
         }
         match action {
             Progress::Output(batch) => {
-                places.push(batch.rows);
+                places.push(batch.rows.into_parents());
                 let batch = batch.array.execute::<StructArray>(&mut ctx).unwrap();
                 let columns: Vec<_> = (0..width)
                     .map(|i| batch.unmasked_field(i).clone())
