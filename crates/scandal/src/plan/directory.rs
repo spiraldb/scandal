@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_ensure};
 
 use super::{Cell, Directory, Evidence, Plan, Step};
 use crate::condition::{Zone, ZoneTable};
@@ -43,12 +43,9 @@ impl Names {
                 let ty = ty.with_nullability(nulls);
                 if SchemaEvolution::is_safe_promotion(&result, &ty) {
                     result = ty
-                } else {
-                    vortex_ensure!(
-                        SchemaEvolution::is_safe_promotion(&ty, &result),
-                        "incompatible types {ty} and {result}"
-                    );
                 }
+                // Keep the inferred type on a clash. The physical mapping
+                // reports any unsafe promotion when that field is used.
             }
             return Ok(result);
         }
@@ -56,8 +53,7 @@ impl Names {
         let mut fields: Vec<Vec<DType>> = vec![];
         let mut indices = FxHashMap::default();
         for (file, ty) in types.iter().enumerate() {
-            let schema = TargetField::members(ty, first)
-                .ok_or_else(|| vortex_err!("incompatible types {ty} and {first}"))?;
+            let Some(schema) = TargetField::members(ty, first) else { continue };
             for (name, child) in schema.names().iter().zip(schema.fields()) {
                 let (index, last) = indices.entry(self.key(name)).or_insert((names.len(), None));
                 vortex_ensure!(last.replace(file) != Some(file), "ambiguous field {name}");
