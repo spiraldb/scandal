@@ -131,9 +131,7 @@ pub(super) fn runs(
     if single_integer && !keys[0].is::<Chunked>() {
         return stream::integer(batch, &keys[0], aggs, scratch, ctx);
     }
-    // Equal keys can occur in separated runs. Merging their totals can
-    // conceal checked overflow even when we preserve encounter order.
-    if !aggs.iter().all(AggRequest::permits_concatenated_partials) {
+    if !aggs.iter().all(|agg| agg.permits_run_partials(n)) {
         return Ok(None);
     }
     // A change in the leading key alone ends a tuple run. Check a

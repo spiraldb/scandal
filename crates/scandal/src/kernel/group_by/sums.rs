@@ -3,6 +3,7 @@
 use super::*;
 
 mod singleton;
+use crate::kernel::agg::unwrap_int_to_f64_cast;
 use crate::kernel::float_sum::{FLOAT_SUM_LANES, reduce_lanes_16};
 use crate::plan::{Reduction, SumKind, SumWidth};
 pub(super) use singleton::singleton_sum;
@@ -58,6 +59,24 @@ pub(super) fn decimal_sum_out_dtype(out: &DType) -> VortexResult<DecimalDType> {
 fn decimal_fits_precision<I: NativeDecimalType>(value: I, out_dec: DecimalDType) -> bool {
     let p = usize::from(out_dec.precision());
     value >= I::MIN_BY_PRECISION[p] && value <= I::MAX_BY_PRECISION[p]
+}
+
+impl AggRequest {
+    /// Runs of the same key can be separated. Starting from zero, every
+    /// prefix of their merge is bounded by the entire input batch.
+    pub(super) fn permits_run_partials(&self, rows: usize) -> bool {
+        if self.permits_concatenated_partials() {
+            return true;
+        }
+        if !matches!(self.reduction(), Reduction::Sum(_)) {
+            return false;
+        }
+        let input = self.input().unwrap();
+        if let Some(inner) = unwrap_int_to_f64_cast(input) {
+            return Slots::exact_double(inner.dtype().as_ptype(), rows);
+        }
+        matches!(input.dtype(), DType::Primitive(p, _) if Self::integer_sum_fits(*p, rows as u64))
+    }
 }
 
 impl SumKind {
