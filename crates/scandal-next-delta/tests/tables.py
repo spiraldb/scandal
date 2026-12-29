@@ -94,3 +94,49 @@ with path.open("r+b") as f:
             if i == 1 or column.path_in_schema in ("add.dataChange", "add.modificationTime"):
                 f.seek(column.data_page_offset)
                 f.write(b"\xff" * 5)
+
+# Keep the physical timestamp unit in the checkpoint independent of the
+# microsecond data file. Include binary partition bytes that are not UTF-8.
+def checkpoint(name, fields, partitions, data, add_fields, values, int96=False):
+    dest = root / name
+    log = dest / "_delta_log"
+    log.mkdir(parents=True)
+    file = dest / "data.parquet"
+    pq.write_table(data, file)
+    schema = {"type": "struct", "fields": [
+        dict(name=k, type=t, nullable=True, metadata={}) for k, t in fields.items()]}
+    actions = [
+        {"protocol": {"minReaderVersion": 3, "readerFeatures": ["deletionVectors"]}},
+        {"metaData": {"format": {"provider": "parquet"}, "schemaString": json.dumps(schema),
+                      "partitionColumns": partitions}},
+        {"add": {"path": file.name, "size": file.stat().st_size, **values}},
+    ]
+    types = pa.schema([
+        ("protocol", pa.struct([("minReaderVersion", pa.int32()),
+                                ("readerFeatures", pa.list_(pa.string()))])),
+        ("metaData", pa.struct([("format", pa.struct([("provider", pa.string())])),
+                                ("schemaString", pa.string()), ("partitionColumns", pa.list_(pa.string()))])),
+        ("add", pa.struct([("path", pa.string()), ("size", pa.int64()), *add_fields])),
+    ])
+    pq.write_table(pa.Table.from_pylist(actions, schema=types), log / f"{0:020}.checkpoint.parquet",
+                   use_deprecated_int96_timestamps=int96)
+
+for unit, factor in [("ms", 1), ("us", 1000), ("ns", 1000000)]:
+    stamp = pa.timestamp(unit, tz="UTC")
+    bound = pa.struct([("ts", stamp)])
+    checkpoint(unit, {"part":"timestamp", "raw":"binary", "ts":"timestamp"}, ["part","raw"],
+               pa.table({"ts":pa.array([1234000], type=pa.timestamp("us", tz="UTC"))}),
+               [("partitionValues_parsed", pa.struct([("part", stamp), ("raw", pa.binary())])),
+                ("stats_parsed", pa.struct([("numRecords",pa.int64()), ("minValues",bound), ("maxValues",bound)]))],
+               {"partitionValues_parsed":{"part":-1234*factor, "raw":b"\xff\x00"},
+                "stats_parsed":{"numRecords":1, "minValues":{"ts":1234*factor}, "maxValues":{"ts":1234*factor}}},
+               int96=unit=="ns")
+
+# Rows 1 and 3 are deleted nulls. The physical null count equals the live
+# row count even though two live rows have values.
+checkpoint("wide", {"id":"long", "x":"long"}, [],
+           pa.table({"id":range(10), "x":[7, None, 9] + [None]*7}),
+           [("deletionVector", pa.struct([("storageType",pa.string()),("pathOrInlineDv",pa.string()),
+                                          ("sizeInBytes",pa.int32()),("cardinality",pa.int64())])),
+            ("stats_parsed",pa.struct([("numRecords",pa.int64()), ("nullCount",pa.struct([("x",pa.int64())]))]))],
+           {"deletionVector":json.loads(sys.argv[2]), "stats_parsed":{"numRecords":10, "nullCount":{"x":8}}})

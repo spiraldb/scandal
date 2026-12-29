@@ -6749,6 +6749,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-session",
+ "vortex-temporal",
  "z85",
 ]
 

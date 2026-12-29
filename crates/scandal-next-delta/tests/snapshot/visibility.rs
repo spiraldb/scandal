@@ -2,13 +2,20 @@ use super::{count, open, scan};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use roaring::RoaringTreemap;
 use scandal::kernel::RowSet;
+use scandal::session::new_scan_session;
+use scandal_next::format::{Formats, Lookup, Options, TableFormat};
+use scandal_next::lookup::Entry;
 use scandal_next::plan::Directory;
+use scandal_next::seam::load;
+use scandal_next_delta::Delta;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use uuid::Uuid;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_expr::{col, lit, lt};
 
@@ -27,10 +34,22 @@ fn write(root: &Path, mode: &str, entries: &[Value]) -> VortexResult<()> {
     let physical = if mode == "name" { "old" } else { "renamed" };
     let schema =
         json!({"type":"struct","fields":[field("logical",7,physical),field("added",8,"absent")]});
-    let metadata = json!({"metaData":{"schemaString":schema.to_string(),"partitionColumns":[],
+    let mut metadata = json!({"metaData":{"schemaString":schema.to_string(),"partitionColumns":[],
          "format":{"provider":"parquet"},"configuration":{"delta.columnMapping.mode":mode}}});
-    let protocol = json!({"protocol":{"minReaderVersion":3,"minWriterVersion":7,
+    let mut protocol = json!({"protocol":{"minReaderVersion":3,"minWriterVersion":7,
          "readerFeatures":["columnMapping","typeWidening","deletionVectors"]}});
+    if entries
+        .iter()
+        .any(|a| a["commitInfo"]["inCommitTimestamp"].is_number())
+    {
+        metadata["metaData"]["configuration"]["delta.enableInCommitTimestamps"] = json!("true");
+        protocol["protocol"]["writerFeatures"] = json!([
+            "columnMapping",
+            "typeWidening",
+            "deletionVectors",
+            "inCommitTimestamp"
+        ]);
+    }
     let mut actions = vec![protocol, metadata];
     actions.extend_from_slice(entries);
     fs::write(
@@ -44,7 +63,7 @@ fn write(root: &Path, mode: &str, entries: &[Value]) -> VortexResult<()> {
     Ok(())
 }
 
-fn vector(root: &Path, kind: &str) -> VortexResult<Value> {
+pub(super) fn vector(root: &Path, kind: &str) -> VortexResult<Value> {
     let mut payload = RowSet::DV_MAGIC.to_vec();
     RoaringTreemap::from_iter([1, 3]).serialize_into(&mut payload)?;
     let id = Uuid::from_u128(83);
@@ -147,5 +166,106 @@ fn in_commit_time_and_protocol_at_the_requested_snapshot() -> VortexResult<()> {
     count(at(110)?, 0);
     assert!(at(120).is_err_and(|e| e.to_string().contains("variantType")));
     assert!(open(root, None).is_err_and(|e| e.to_string().contains("variantType")));
+    Ok(())
+}
+
+#[test]
+fn timestamp_travel_across_ict_enablement() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let log = root.join("_delta_log");
+    let commit = |v: u64| log.join(format!("{v:020}.json"));
+    let file = |name| json!({"add":{"path":name,"size":DATA.len(),"stats":"{\"numRecords\":4}"}});
+    write(root, "name", &[file("a")])?;
+    let at = |ms: i64| open(root, Some(("timestamp", ms.to_string())));
+    let mut initial = serde_json::Deserializer::from_slice(&fs::read(commit(0))?)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut metadata = initial.remove(1);
+    let mut protocol = initial.remove(0);
+    protocol["protocol"]["writerFeatures"] = json!([
+        "columnMapping",
+        "typeWidening",
+        "deletionVectors",
+        "inCommitTimestamp"
+    ]);
+    metadata["metaData"]["configuration"] = json!({
+        "delta.columnMapping.mode":"name",
+        "delta.enableInCommitTimestamps":"true",
+        "delta.inCommitTimestampEnablementVersion":"2",
+        "delta.inCommitTimestampEnablementTimestamp":"2000"
+    });
+    fs::write(commit(1), r#"{"remove":{"path":"a"}}"#)?;
+    fs::write(
+        commit(2),
+        format!(
+            "{}\n{protocol}\n{metadata}\n{}",
+            json!({"commitInfo":{"inCommitTimestamp":2000}}),
+            file("b")
+        ),
+    )?;
+    fs::write(
+        commit(3),
+        format!(
+            "{}\n{}",
+            json!({"commitInfo":{"inCommitTimestamp":3000}}),
+            file("c")
+        ),
+    )?;
+    for (v, modified) in [(0, 1000), (1, 1000), (2, 5000), (3, 6000)] {
+        fs::File::open(commit(v))?.set_modified(UNIX_EPOCH + Duration::from_millis(modified))?;
+    }
+    for (ms, rows) in [
+        (1000, 4),
+        (1001, 0),
+        (1999, 0),
+        (2000, 4),
+        (2999, 4),
+        (3000, 8),
+    ] {
+        count(at(ms)?, rows);
+    }
+    // A checkpoint can supply the boundary without reading its file actions.
+    let checkpoint = log.join(format!("{:020}.checkpoint.{}.json", 2, Uuid::nil()));
+    let sidecar = json!({"sidecar":{"path":"unavailable.parquet","sizeInBytes":1024}});
+    fs::write(
+        checkpoint,
+        format!(
+            "{}\n{protocol}\n{metadata}\n{sidecar}",
+            json!({"checkpointMetadata":{"version":2}})
+        ),
+    )?;
+    count(at(1000)?, 4);
+
+    // ICT is disabled in the current snapshot. Even v2 now uses its mtime.
+    metadata["metaData"]["configuration"] = json!({"delta.columnMapping.mode":"name"});
+    fs::write(commit(4), metadata.to_string())?;
+    count(at(2500)?, 0);
+    Ok(())
+}
+
+#[test]
+fn missing_mtime_cannot_use_writer_clock() -> VortexResult<()> {
+    let session = new_scan_session();
+    let formats = Formats::new().file(scandal_next_parquet::Parquet);
+    let options = Options::from([("timestamp".into(), "1234".into())]);
+    let Lookup::List(_, listing) =
+        Delta.open("table", &options, &formats, &session, Default::default())?
+    else {
+        panic!("expected Delta listing");
+    };
+    let Lookup::Whole(_, parse, resume) = listing(vec![Entry {
+        path: "table/_delta_log/00000000000000000000.json".into(),
+        ..Entry::default()
+    }])?
+    else {
+        panic!("expected latest commit probe");
+    };
+    let commit = br#"{"commitInfo":{"timestamp":1234}}"#;
+    let batch = load(&parse(commit.len() as u64)?, &session, |_| {
+        Ok(ByteBuffer::copy_from(commit))
+    })?;
+    assert!(resume(batch).is_err_and(|e| e.to_string().contains("modification time")));
     Ok(())
 }

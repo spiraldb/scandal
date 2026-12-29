@@ -2,6 +2,7 @@
 #[path = "../../delete_flags.rs"]
 mod delete_flags;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
@@ -25,6 +26,7 @@ fn decode(text: &str) -> VortexResult<Vec<u8>> {
 impl Vector {
     pub(crate) fn new(
         dv: &Value,
+        headers: &mut BTreeMap<u32, Cell<()>>,
         object: impl FnOnce(&str) -> VortexResult<u32>,
     ) -> VortexResult<Option<Self>> {
         if dv.is_null() {
@@ -90,11 +92,17 @@ impl Vector {
                     offset: 0,
                     len: 1,
                 };
-                Cell::read((header, span), |(version, bytes)| {
-                    vortex_ensure!(
-                        version.as_slice() == [1],
-                        "unsupported Delta deletion vector file version"
-                    );
+                let version = headers.entry(id).or_insert_with(|| {
+                    Cell::read(header, |version| {
+                        vortex_ensure!(
+                            version.as_slice() == [1],
+                            "unsupported Delta deletion vector file version"
+                        );
+                        Ok(Step::Ready((), 0))
+                    })
+                    .keyed_range::<Self>(header, 0)
+                });
+                Cell::read((version.clone(), span), |(_, bytes)| {
                     let set = RowSet::framed_deletion_vector(bytes)?;
                     let weight = set.memory_bytes();
                     Ok(Step::Ready(set, weight))

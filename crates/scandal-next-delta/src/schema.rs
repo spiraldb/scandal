@@ -13,7 +13,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-pub(crate) use metrics::Metrics;
+pub(crate) use metrics::{Metrics, Parsed};
 
 pub(crate) struct Schema {
     pub dtype: DType,
@@ -30,18 +30,31 @@ struct Column {
 }
 
 impl Schema {
-    pub fn new(metadata: &Value, session: &VortexSession) -> VortexResult<Self> {
+    pub fn new(metadata: &Value, session: &VortexSession, protocol: &Value) -> VortexResult<Self> {
         let schema: Value = serde_json::from_str(
             metadata["schemaString"]
                 .as_str()
                 .ok_or_else(|| vortex_err!("missing Delta schemaString"))?,
         )
         .map_err(|e| vortex_err!("invalid Delta schemaString: {e}"))?;
+        let version = protocol["minReaderVersion"].as_u64();
+        let enabled = |name: &str| {
+            version == Some(3)
+                && protocol["readerFeatures"]
+                    .as_array()
+                    .is_some_and(|features| features.iter().any(|f| f == name))
+        };
+        let widening = ["typeWidening", "typeWidening-preview"]
+            .into_iter()
+            .find(|name| enabled(name));
+        // Properties and field annotations may outlive a protocol feature.
         let mode = metadata["configuration"]["delta.columnMapping.mode"]
             .as_str()
-            .unwrap_or("none");
+            .filter(|_| version == Some(2) || enabled("columnMapping"))
+            .unwrap_or("none")
+            .to_ascii_lowercase();
         vortex_ensure!(
-            matches!(mode, "none" | "name" | "id"),
+            matches!(mode.as_str(), "none" | "name" | "id"),
             "unsupported Delta column mapping mode {mode}"
         );
         let mut partitions = metadata["partitionColumns"]
@@ -59,7 +72,7 @@ impl Schema {
         let mut physical_names = BTreeSet::new();
         let mut ids = BTreeSet::new();
         for field in fields(&schema)? {
-            let arrow = arrow_field(field)?;
+            let arrow = arrow_field(field, widening)?;
             let name = arrow.name().as_str();
             let dtype = session.arrow().from_arrow_field(&arrow)?;
             let meta = &field["metadata"];
@@ -81,9 +94,8 @@ impl Schema {
             let mut target = TargetField::new(physical, dtype.clone());
             if mode == "id" {
                 let id = meta["delta.columnMapping.id"]
-                    .as_i64()
+                    .as_u64()
                     .and_then(|v| i32::try_from(v).ok())
-                    .filter(|v| *v > 0)
                     .ok_or_else(|| vortex_err!("invalid Delta field id for {name}"))?;
                 vortex_ensure!(ids.insert(id), "duplicate Delta field id {id}");
                 target = target.with_field_id(id);
@@ -93,14 +105,15 @@ impl Schema {
                 targets.push(target);
             }
             names.push(FieldName::from(name));
+            let widened_float = match widening {
+                Some(feature) => validate_changes(feature, field, &dtype, session)?,
+                None => false,
+            };
             columns.push(Column {
                 physical: physical.to_owned(),
                 dtype,
                 partition,
-                widened_float: arrow.data_type() == &DataType::Float64
-                    && meta["delta.typeChanges"]
-                        .as_array()
-                        .is_some_and(|changes| changes.iter().any(|c| c["fromType"] == "float")),
+                widened_float,
             });
         }
         vortex_ensure!(
@@ -150,6 +163,52 @@ impl Schema {
     }
 }
 
+fn changes<'a>(feature: &str, field: &'a Value) -> VortexResult<&'a [Value]> {
+    match field["metadata"].get("delta.typeChanges") {
+        None => Ok(&[]),
+        Some(Value::Array(changes)) => Ok(changes),
+        Some(_) => vortex_bail!(
+            "invalid Delta {feature} delta.typeChanges on {}",
+            field["name"]
+        ),
+    }
+}
+
+// Resolve the declared history at bind, including changes to files that a
+// query may never open. The same promotion check governs the physical plan.
+fn validate_changes(
+    feature: &str,
+    field: &Value,
+    target: &DType,
+    session: &VortexSession,
+) -> VortexResult<bool> {
+    let mut widened_float = false;
+    for change in changes(feature, field)? {
+        let name = &field["name"];
+        let dtype = |value: &Value| {
+            let ty = logical_type(value, None)
+                .map_err(|e| e.with_context(format!("invalid Delta {feature} change on {name}")))?;
+            session
+                .arrow()
+                .from_arrow_field(&Field::new("", ty, target.is_nullable()))
+        };
+        let from = dtype(&change["fromType"])?;
+        let to = dtype(&change["toType"])?;
+        vortex_ensure!(
+            !target.is_nested()
+                && change["fieldPath"].as_str().is_none_or(str::is_empty)
+                && from != to
+                && SchemaEvolution::is_safe_promotion(&from, &to)
+                && SchemaEvolution::is_safe_promotion(&to, target),
+            "unsupported Delta {feature} on {name}: {} -> {}",
+            change["fromType"],
+            change["toType"]
+        );
+        widened_float |= change["fromType"] == "float";
+    }
+    Ok(widened_float)
+}
+
 fn fields(schema: &Value) -> VortexResult<&[Value]> {
     vortex_ensure!(schema["type"] == "struct", "expected Delta struct");
     schema["fields"]
@@ -158,18 +217,18 @@ fn fields(schema: &Value) -> VortexResult<&[Value]> {
         .ok_or_else(|| vortex_err!("missing Delta fields"))
 }
 
-fn arrow_field(field: &Value) -> VortexResult<Field> {
+fn arrow_field(field: &Value, widening: Option<&str>) -> VortexResult<Field> {
     let name = field["name"]
         .as_str()
         .ok_or_else(|| vortex_err!("missing Delta field name"))?;
     Ok(Field::new(
         name,
-        logical_type(&field["type"])?,
+        logical_type(&field["type"], widening)?,
         field["nullable"].as_bool().unwrap_or(true),
     ))
 }
 
-fn logical_type(value: &Value) -> VortexResult<DataType> {
+fn logical_type(value: &Value, widening: Option<&str>) -> VortexResult<DataType> {
     let name = value
         .as_str()
         .or_else(|| value["type"].as_str())
@@ -177,7 +236,7 @@ fn logical_type(value: &Value) -> VortexResult<DataType> {
     let child = |name, key: &str, nullable| -> VortexResult<Arc<Field>> {
         Ok(Arc::new(Field::new(
             name,
-            logical_type(&value[key])?,
+            logical_type(&value[key], widening)?,
             nullable,
         )))
     };
@@ -199,7 +258,16 @@ fn logical_type(value: &Value) -> VortexResult<DataType> {
         "struct" => DataType::Struct(
             fields(value)?
                 .iter()
-                .map(arrow_field)
+                .map(|field| {
+                    if let Some(feature) = widening {
+                        vortex_ensure!(
+                            changes(feature, field)?.is_empty(),
+                            "unsupported Delta {feature} on nested field {}",
+                            field["name"]
+                        );
+                    }
+                    arrow_field(field, widening)
+                })
                 .collect::<VortexResult<Vec<_>>>()?
                 .into(),
         ),

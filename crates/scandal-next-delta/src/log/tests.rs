@@ -39,19 +39,46 @@ fn newest_complete_set_and_contiguous_tail() -> VortexResult<()> {
 fn tombstones_and_replaced_vectors() -> VortexResult<()> {
     let old = json!({"path":"x","deletionVector":{"storageType":"i","pathOrInlineDv":"old"}});
     let new = json!({"path":"x","deletionVector":{"storageType":"i","pathOrInlineDv":"new"}});
-    let checkpoint = Arc::new(vec![
-        json!({"protocol":{"minReaderVersion":3,"readerFeatures":["deletionVectors"]}}),
-        json!({"metaData":{"format":{"provider":"parquet"}}}),
-        json!({"add":old}),
-        json!({"remove":{"path":"x"}}),
-        json!({"add":{"path":"y"}}),
-    ]);
+    let checkpoint = Arc::new(
+        vec![
+            json!({"protocol":{"minReaderVersion":3,"readerFeatures":["deletionVectors"]}}),
+            json!({"metaData":{"format":{"provider":"parquet"}}}),
+            json!({"add":old}),
+            json!({"remove":{"path":"x"}}),
+            json!({"add":{"path":"y"}}),
+        ]
+        .into_iter()
+        .map(Action::from)
+        .collect(),
+    );
     let change = Arc::new(vec![
         json!({"add":new}),
         json!({"remove":old}),
         json!({"remove":{"path":"y"}}),
     ]);
     let state = Snapshot::replay(&[checkpoint], &[change])?;
-    assert_eq!(state.files, BTreeMap::from([("x".into(), new)]));
+    assert_eq!(state.files.len(), 1);
+    assert_eq!(state.files["x"].0, new);
+    Ok(())
+}
+
+#[test]
+fn complete_intervals_skip_aborted_checkpoints_and_stop_at_target() -> VortexResult<()> {
+    let mut aborted = entry(3, "checkpoint.parquet");
+    aborted.size = Some(0);
+    let whole = entry(0, "00000000000000000003.compacted.json");
+    let half = entry(0, "00000000000000000001.compacted.json");
+    let log = Log::new([
+        aborted,
+        whole.clone(),
+        half.clone(),
+        entry(2, "json"),
+        entry(3, "json"),
+    ]);
+    let latest = log.select(None, None)?;
+    assert!(latest.checkpoint.is_empty());
+    assert_eq!(latest.commits, [whole]);
+    assert_eq!(log.select(Some(2), None)?.commits, [half, entry(2, "json")]);
+    assert!(log.select(Some(0), None).is_err());
     Ok(())
 }

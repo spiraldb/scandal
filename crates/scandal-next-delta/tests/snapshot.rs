@@ -7,8 +7,12 @@
     clippy::tests_outside_test_module
 )]
 
+#[path = "snapshot/generated.rs"]
+mod generated;
 #[path = "../../scandal-next/tests/support/image.rs"]
 mod image;
+#[path = "snapshot/mapping.rs"]
+mod mapping;
 #[path = "snapshot/visibility.rs"]
 mod visibility;
 
@@ -30,9 +34,10 @@ use tempfile::tempdir;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::scalar::Scalar;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
-use vortex_expr::{Expression, col, eq, lit};
+use vortex_expr::{Expression, col, eq, is_not_null, lit};
 
 fn bytes(path: &str, span: Span) -> VortexResult<ByteBuffer> {
     let mut file = fs::File::open(path).map_err(|e| vortex_err!("{path}: {e}"))?;
@@ -43,6 +48,14 @@ fn bytes(path: &str, span: Span) -> VortexResult<ByteBuffer> {
 }
 
 fn open(root: &Path, option: Option<(&str, String)>) -> VortexResult<Arc<Plan>> {
+    open_with(root, option, |_| {})
+}
+
+fn open_with(
+    root: &Path,
+    option: Option<(&str, String)>,
+    mut observe: impl FnMut(&[String]),
+) -> VortexResult<Arc<Plan>> {
     let session = new_scan_session();
     let formats = Formats::new()
         .file(scandal_next_parquet::Parquet)
@@ -90,9 +103,12 @@ fn open(root: &Path, option: Option<(&str, String)>) -> VortexResult<Arc<Plan>> 
                 let cell = make(fs::metadata(&path)?.len())?;
                 resume(load(&cell, &session, |s| bytes(&path, s))?)?
             }
-            Lookup::Read(paths, cell, resume) => resume(load(&cell, &session, |s| {
-                bytes(&paths[s.object as usize], s)
-            })?)?,
+            Lookup::Read(paths, cell, resume) => {
+                observe(&paths);
+                resume(load(&cell, &session, |s| {
+                    bytes(&paths[s.object as usize], s)
+                })?)?
+            }
             Lookup::Ready(table) => {
                 let Lookup::Ready(plan) = table.plan(None)? else {
                     panic!("incomplete snapshot")
@@ -138,6 +154,24 @@ fn sf10() -> VortexResult<()> {
 
 type Row = (u64, i64, Option<i64>);
 fn scan(plan: Arc<Plan>, filter: Option<Expression>) -> VortexResult<(Vec<Row>, Vec<String>)> {
+    let (rows, reads) = values(plan, filter)?;
+    Ok((
+        rows.into_iter()
+            .map(|(i, a, b)| {
+                (
+                    i,
+                    a.as_primitive().typed_value::<i64>().unwrap(),
+                    b.as_primitive().typed_value::<i64>(),
+                )
+            })
+            .collect(),
+        reads,
+    ))
+}
+
+type Values = Vec<(u64, Scalar, Scalar)>;
+
+fn values(plan: Arc<Plan>, filter: Option<Expression>) -> VortexResult<(Values, Vec<String>)> {
     let session = new_scan_session();
     let query = Query {
         rows: None,
@@ -167,15 +201,11 @@ fn scan(plan: Arc<Plan>, filter: Option<Expression>) -> VortexResult<(Vec<Row>, 
     for batch in result.batches {
         let a = batch.array.execute::<StructArray>(&mut ctx)?;
         for (i, address) in batch.rows.to_runs_vec().into_iter().flatten().enumerate() {
-            let mut field = |j| {
-                Ok::<_, vortex_error::VortexError>(
-                    a.unmasked_field(j)
-                        .execute_scalar(i, &mut ctx)?
-                        .as_primitive()
-                        .typed_value::<i64>(),
-                )
-            };
-            rows.push((address, field(0)?.unwrap(), field(1)?));
+            rows.push((
+                address,
+                a.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+                a.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            ));
         }
     }
     Ok((rows, reads))
@@ -189,13 +219,30 @@ fn checkpoints() -> VortexResult<()> {
         Command::new(std::env::var("DELTA_PYTHON").unwrap())
             .arg("tests/tables.py")
             .arg(dir.path())
+            .arg(visibility::vector(dir.path(), "i")?.to_string())
             .status()?
             .success()
     );
+    wide_null_count(dir.path())?;
+    typed_partitions_and_bounds(dir.path())?;
     for variant in ["classic", "multipart", "json", "parquet", "parsed"] {
         eprintln!("{variant}");
         let root = dir.path().join(variant);
-        let plan = open(&root, None)?;
+        let mut reads = Vec::new();
+        let plan = open_with(&root, None, |paths| reads.push(paths.to_vec()))?;
+        if matches!(variant, "json" | "parquet") {
+            assert!(
+                reads
+                    .iter()
+                    .any(|group| group.iter().any(|p| p.contains("_sidecars/"))
+                        && group
+                            .iter()
+                            .any(|p| p.ends_with("00000000000000000002.json"))),
+                "{reads:?}"
+            );
+        } else {
+            assert_eq!(reads.len(), 1);
+        }
         count(Arc::clone(&plan), 5);
         let (rows, _) = scan(Arc::clone(&plan), None)?;
         let mut values = rows
@@ -223,6 +270,37 @@ fn checkpoints() -> VortexResult<()> {
         if variant == "classic" {
             count(open(&root, Some(("timestamp", "100500".into())))?, 3);
         }
+    }
+    Ok(())
+}
+
+fn wide_null_count(root: &Path) -> VortexResult<()> {
+    let plan = open(&root.join("wide"), None)?;
+    count(Arc::clone(&plan), 8);
+    let (rows, _) = scan(plan, Some(is_not_null(col("x"))))?;
+    assert_eq!(rows, [(0, 0, Some(7)), (2, 2, Some(9))]);
+    Ok(())
+}
+
+fn typed_partitions_and_bounds(root: &Path) -> VortexResult<()> {
+    for unit in ["ms", "us", "ns"] {
+        let plan = open(&root.join(unit), None)?;
+        count(Arc::clone(&plan), 1);
+        let dtype = plan.dtype().as_struct_fields().field_by_index(2).unwrap();
+        let ts = Scalar::try_new(dtype, Scalar::from(1_234_000i64).into_value())?;
+        let (rows, _) = values(plan, Some(eq(col("ts"), lit(ts))))?;
+        assert_eq!(rows.len(), 1, "{unit}");
+        assert_eq!(
+            rows[0]
+                .1
+                .as_extension()
+                .to_storage_scalar()
+                .as_primitive()
+                .as_::<i64>(),
+            Some(-1_234_000),
+            "{unit}"
+        );
+        assert_eq!(rows[0].2.as_binary().value().unwrap().as_slice(), &[255, 0]);
     }
     Ok(())
 }

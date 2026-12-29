@@ -81,12 +81,13 @@ impl Snapshot {
         link: LinkEstimate,
     ) -> VortexResult<Arc<Plan>> {
         let format = formats.named("parquet")?;
-        let schema = Arc::new(Schema::new(&self.metadata, session)?);
+        let schema = Arc::new(Schema::new(&self.metadata, session, &self.protocol)?);
         let n = self.files.len();
         vortex_ensure!(n <= Directory::MAX_FILES, "too many Delta files");
         if n == 0 {
             return Ok(Arc::new(Plan::concat(schema.dtype.clone(), vec![])?));
         }
+        let mut headers = BTreeMap::new();
         let mut numbers = BTreeMap::new();
         let mut object = |path: &str| {
             let name = resolve(root, path)?.into_bytes();
@@ -95,9 +96,9 @@ impl Snapshot {
         };
         let mut files = Vec::with_capacity(n);
         let mut counts = Vec::with_capacity(n);
-        for (path, add) in &self.files {
-            let metrics = schema.file(add)?;
-            let vector = Vector::new(&add["deletionVector"], &mut object)?;
+        for (path, (add, parsed)) in &self.files {
+            let metrics = schema.file(add, parsed.as_deref())?;
+            let vector = Vector::new(&add["deletionVector"], &mut headers, &mut object)?;
             let mut count = metrics.rows.map_or_else(
                 || Count::unknown(Directory::STRIDE),
                 |rows| Count::new(rows).file(format.as_ref()),

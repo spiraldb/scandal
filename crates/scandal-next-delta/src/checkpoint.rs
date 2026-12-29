@@ -13,18 +13,56 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
+use crate::schema::Parsed;
+
+pub(crate) struct Action {
+    pub value: Value,
+    pub parsed: Option<Arc<Parsed>>,
+}
+
+impl From<Value> for Action {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            parsed: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Projection {
+    Checkpoint,
+    Sidecar,
+    Configuration,
+}
+
+pub(crate) fn configuration(
+    object: u32,
+    size: u64,
+    formats: &Formats,
+    session: &VortexSession,
+) -> VortexResult<Cell<Vec<Value>>> {
+    let input = read(object, size, formats, session, Projection::Configuration)?;
+    Ok(Cell::read(input, |batch| {
+        Ok(Step::Ready(
+            batch.iter().map(|a| a.value.clone()).collect(),
+            0,
+        ))
+    }))
+}
+
 pub(crate) fn read(
     object: u32,
     size: u64,
     formats: &Formats,
     session: &VortexSession,
-    sidecar: bool,
-) -> VortexResult<Cell<Vec<Value>>> {
+    projection: Projection,
+) -> VortexResult<Cell<Vec<Action>>> {
     let file = formats
         .named("parquet")?
         .open(Span::trailer(object, size), session);
     let index = Cell::read(file.clone(), move |file| {
-        let index = Checkpoint::project(&file, sidecar)?;
+        let index = Checkpoint::project(&file, projection)?;
         let weight = size_of_val(index.columns.as_slice());
         Ok(Step::Ready(index, weight))
     });
@@ -38,17 +76,24 @@ pub(crate) fn read(
         let mut actions = Vec::new();
         for (name, rows, action) in &index.actions {
             for row in 0..*rows {
-                let value = action.value(row, &arrays, &mut ctx)?;
+                let mut parsed = None;
+                let value = action.value(row, &arrays, &mut ctx, &mut parsed)?;
                 if !value.is_null() {
-                    actions.push(Value::Object(Map::from_iter([(name.to_string(), value)])));
+                    actions.push(Action {
+                        value: Value::Object(Map::from_iter([(name.to_string(), value)])),
+                        parsed: parsed.map(Arc::new),
+                    });
                 }
             }
         }
-        let weight = arrays.iter().map(|a| a.nbytes() as usize).sum::<usize>()
-            + size_of_val(actions.as_slice());
+        let weight = arrays
+            .iter()
+            .map(|a| usize::try_from(a.nbytes()).unwrap_or(usize::MAX))
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(size_of_val(actions.as_slice()));
         Ok(Step::Ready(actions, weight))
     })
-    .keyed::<Checkpoint>(object, size, usize::from(sidecar)))
+    .keyed::<Checkpoint>(object, size, projection as usize))
 }
 
 #[derive(Default)]
@@ -119,7 +164,7 @@ impl Groups<'_> {
 }
 
 impl Checkpoint {
-    fn project(file: &Plan, sidecar: bool) -> VortexResult<Self> {
+    fn project(file: &Plan, projection: Projection) -> VortexResult<Self> {
         let Shape::Concat { row_ends, .. } = file.shape() else {
             vortex_bail!("expected Parquet checkpoint groups");
         };
@@ -131,7 +176,9 @@ impl Checkpoint {
         let mut index = Self::default();
         let schema = file.dtype().as_struct_fields();
         for &(name, fields) in ACTIONS {
-            if sidecar && name != "add" {
+            if (projection == Projection::Sidecar && name != "add")
+                || (projection == Projection::Configuration && name != "metaData")
+            {
                 continue;
             }
             let Some(root) = schema.find(name) else {
@@ -154,6 +201,9 @@ impl Checkpoint {
                 let action = file.get(group)?.field(root)?;
                 let mut selected = Vec::new();
                 for &field in fields {
+                    if projection == Projection::Configuration && field != "configuration" {
+                        continue;
+                    }
                     let mut child = children.find(field);
                     if field == "partitionValues" && child.is_none() {
                         child = children.find("partitionValues_parsed");
@@ -240,11 +290,45 @@ impl Checkpoint {
 }
 
 impl Field {
+    fn typed(
+        &self,
+        group: &str,
+        row: usize,
+        arrays: &[Arc<ArrayRef>],
+        ctx: &mut ExecutionCtx,
+        out: &mut Parsed,
+    ) -> VortexResult<()> {
+        let Self::Struct { valid, fields } = self else {
+            vortex_bail!("invalid Delta checkpoint {group}")
+        };
+        if let Some(i) = valid
+            && arrays[*i].execute_scalar(row, ctx)?.as_bool().value() != Some(true)
+        {
+            return Ok(());
+        }
+        for (name, child) in fields {
+            match child {
+                Self::Column(i) => {
+                    let value = arrays[*i].execute_scalar(row, ctx)?;
+                    if !value.is_null() {
+                        out.insert(group, name, value);
+                    }
+                }
+                Self::Struct { .. } if group == "stats_parsed" => {
+                    child.typed(name, row, arrays, ctx, out)?
+                }
+                Self::Struct { .. } => (),
+            }
+        }
+        Ok(())
+    }
+
     fn value(
         &self,
         row: usize,
         arrays: &[Arc<ArrayRef>],
         ctx: &mut ExecutionCtx,
+        parsed: &mut Option<Parsed>,
     ) -> VortexResult<Value> {
         match self {
             Self::Column(i) => json(&arrays[*i].execute_scalar(row, ctx)?),
@@ -256,7 +340,17 @@ impl Field {
                 }
                 let mut value = Map::new();
                 for (name, child) in fields {
-                    value.insert(name.clone(), child.value(row, arrays, ctx)?);
+                    if matches!(name.as_str(), "partitionValues_parsed" | "stats_parsed") {
+                        child.typed(
+                            name,
+                            row,
+                            arrays,
+                            ctx,
+                            parsed.get_or_insert_with(Parsed::default),
+                        )?;
+                    } else {
+                        value.insert(name.clone(), child.value(row, arrays, ctx, parsed)?);
+                    }
                 }
                 Ok(Value::Object(value))
             }
@@ -272,17 +366,6 @@ fn json(s: &Scalar) -> VortexResult<Value> {
         DType::Utf8(_) => Value::from(s.as_utf8().value().map(|s| s.as_str())),
         DType::Bool(_) => Value::from(s.as_bool().value()),
         DType::Primitive(..) if s.dtype().is_int() => Value::from(s.as_primitive().as_::<i64>()),
-        DType::Primitive(..) => {
-            let n = s
-                .as_primitive()
-                .as_::<f64>()
-                .ok_or_else(|| vortex_err!("invalid checkpoint float"))?;
-            if n.is_finite() {
-                Value::from(n)
-            } else {
-                Value::String(n.to_string())
-            }
-        }
         DType::List(..) => Value::Array(
             s.as_list()
                 .elements()
@@ -301,24 +384,6 @@ fn json(s: &Scalar) -> VortexResult<Value> {
                 object.insert(name.to_string(), json(&val)?);
             }
             Value::Object(object)
-        }
-        // Delta dates and timestamps are stored as epoch days and microseconds.
-        DType::Extension(_) => json(&s.as_extension().to_storage_scalar())?,
-        DType::Decimal(dtype, _) => {
-            let n = s
-                .as_decimal()
-                .decimal_value()
-                .and_then(|v| v.cast::<i128>())
-                .ok_or_else(|| vortex_err!("unsupported checkpoint decimal"))?;
-            let scale = usize::try_from(dtype.scale())?;
-            let mut digits = format!("{:0width$}", n.unsigned_abs(), width = scale + 1);
-            if scale > 0 {
-                digits.insert(digits.len() - scale, '.');
-            }
-            if n < 0 {
-                digits.insert(0, '-');
-            }
-            Value::String(digits)
         }
         dtype => vortex_bail!("unsupported checkpoint value {dtype}"),
     })

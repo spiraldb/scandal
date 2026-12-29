@@ -21,6 +21,7 @@ uuid.workspace = true
 vortex-array.workspace = true
 vortex-error.workspace = true
 vortex-session.workspace = true
+vortex-temporal.workspace = true
 z85 = "3"
 
 [dev-dependencies]
