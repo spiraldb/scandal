@@ -43,6 +43,7 @@
    - A surprising result means the model is wrong somewhere. Find the false assumption before changing code.
    - Common formats and queries come first. Damaged files, exotic types and upstream changes come later. Judge a feature by the workloads that need it, including index lookups and shuffled training reads, not only by TPC-H and ClickBench.
    - Documentation describes the current state only: no history, renames or comparisons with earlier versions.
+   - Blog posts, announcements and their drafts or notes don't belong in the repository. Keep them outside the checkout.
 10. **Measure the hot path, not the suite**
     - Count first: reads, bytes, rows, evaluations, allocations. That often settles the question without timing.
     - Then compare two builds on the smallest real work that contains the changed path with `benchmarks/ab.py`. It alternates both on the same cores, so the CPU ratio is good to about 1–2% on a busy machine. Take the path from a profile.
