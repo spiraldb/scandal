@@ -18,7 +18,6 @@
 mod pairs;
 #[path = "compare/rows.rs"]
 mod rows;
-use object_store::ObjectStoreExt;
 use rows::rows;
 
 use std::collections::BTreeMap;

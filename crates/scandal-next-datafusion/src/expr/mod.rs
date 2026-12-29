@@ -23,11 +23,9 @@ use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::{
     Column as PhysicalColumn, Literal as PhysicalLiteral,
 };
-use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     PhysicalExpr, create_physical_expr, split_conjunction as split_physical_conjunction,
 };
-use scandal_next::plan::FieldOrdinal;
 use std::any::Any;
 use std::sync::Arc;
 use vortex_array::dtype::DType;
@@ -54,25 +52,18 @@ fn expr_any(expr: &Arc<dyn PhysicalExpr>) -> &dyn Any {
     expr.as_ref()
 }
 
-/// An open Vortex [`Expression`] pushed down from DataFusion along with its referenced top-level
-/// table [`FieldOrdinal`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushedPredicate {
     expr: Expression,
-    cols: Arc<[FieldOrdinal]>,
     // DataFusion retains a FilterExec for this predicate and costs it there.
     residual: bool,
 }
 
 impl PushedPredicate {
-    /// Creates a new [`PushedPredicate`] from an open Vortex `expr` and referenced table `cols`.
     #[must_use]
-    pub fn new(expr: Expression, mut cols: Vec<FieldOrdinal>) -> Self {
-        cols.sort_unstable();
-        cols.dedup();
+    pub fn new(expr: Expression) -> Self {
         Self {
             expr,
-            cols: Arc::from(cols),
             residual: false,
         }
     }
@@ -91,13 +82,6 @@ impl PushedPredicate {
     #[must_use]
     pub const fn expr(&self) -> &Expression {
         &self.expr
-    }
-
-    /// Sorted, deduplicated top-level table [`FieldOrdinal`]s referenced by this predicate.
-    #[inline]
-    #[must_use]
-    pub fn referenced_cols(&self) -> &[FieldOrdinal] {
-        &self.cols
     }
 
     /// Binds this predicate against `root_dtype`, validating that its result is `DType::Bool(_)`.
@@ -131,15 +115,15 @@ impl PushedPredicate {
     }
 }
 
-/// Outcome of translating a DataFusion logical or physical filter into `scandal`.
+/// Outcome of translating a DataFusion logical or physical filter into ScanDAL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranslatedFilter {
-    /// `scandal` evaluates this predicate with 100% SQL parity; DataFusion may drop `FilterExec`.
+    /// ScanDAL evaluates this predicate exactly. DataFusion may drop `FilterExec`.
     Exact(PushedPredicate),
-    /// `scandal` evaluates this predicate as a sound superset / zone pruner; DataFusion retains
+    /// ScanDAL returns a superset of matching rows. DataFusion retains
     /// a residual filter for exact row semantics.
     Inexact(PushedPredicate),
-    /// Predicate cannot be pushed down into `scandal`.
+    /// Predicate cannot be pushed down into ScanDAL.
     Unsupported,
 }
 
@@ -196,7 +180,7 @@ pub(crate) fn translate_logical_expr_with_cached(
 }
 
 /// Translates a DataFusion physical [`PhysicalExpr`] (whose column indices refer to `projection`
-/// into `table_schema`) into a [`TranslatedFilter`] with table-level [`FieldOrdinal`]s.
+/// into `table_schema`) into a [`TranslatedFilter`] in table coordinates.
 #[must_use]
 pub fn translate_physical_expr(
     expr: &Arc<dyn PhysicalExpr>,
@@ -273,17 +257,7 @@ fn translate_leaf(
         return TranslatedFilter::Unsupported;
     }
 
-    let mut cols: Vec<FieldOrdinal> = collect_columns(&remapped)
-        .into_iter()
-        .filter_map(|c| {
-            let idx = c.index();
-            (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
-        })
-        .collect();
-    cols.sort_unstable();
-    cols.dedup();
-
-    TranslatedFilter::Exact(PushedPredicate::new(vx_expr, cols))
+    TranslatedFilter::Exact(PushedPredicate::new(vx_expr))
 }
 
 fn combine_and(lhs: TranslatedFilter, rhs: TranslatedFilter) -> TranslatedFilter {
@@ -310,15 +284,13 @@ fn combine_and(lhs: TranslatedFilter, rhs: TranslatedFilter) -> TranslatedFilter
 }
 
 fn and_pushed_predicates(lhs: PushedPredicate, rhs: PushedPredicate) -> PushedPredicate {
-    let mut cols = lhs.cols.to_vec();
-    cols.extend_from_slice(&rhs.cols);
     let expr = vortex_expr::and(lhs.expr, rhs.expr);
-    PushedPredicate::new(expr, cols)
+    PushedPredicate::new(expr)
 }
 
 /// Rewrites `PhysicalColumn` indices in `expr` from `projection` (projected output positions)
 /// to `table_schema` positions so `DynamicFilterPhysicalExpr` snapshots and pushed physical
-/// expressions reference table [`FieldOrdinal`]s.
+/// expressions reference table columns.
 #[must_use]
 pub fn remap_physical_expr_to_table(
     expr: &Arc<dyn PhysicalExpr>,

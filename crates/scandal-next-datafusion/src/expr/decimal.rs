@@ -7,7 +7,6 @@ use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, CastExpr, Column as PhysicalColumn,
     Literal as PhysicalLiteral, TryCastExpr,
 };
-use scandal_next::plan::FieldOrdinal;
 use std::sync::Arc;
 use vortex_array::dtype::DType;
 
@@ -316,7 +315,7 @@ pub(super) fn try_translate_decimal_cast_comparison(
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    let pred = PushedPredicate::new(vx_expr, vec![FieldOrdinal(col_idx)]);
+    let pred = PushedPredicate::new(vx_expr);
     Some(if is_exact {
         TranslatedFilter::Exact(pred)
     } else {

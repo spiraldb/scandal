@@ -9,7 +9,6 @@ use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::PlanProperties;
-use datafusion::physical_plan::aggregates::AggregateMode;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
 use scandal_next::plan::{
     AggRequest, Emit, FieldOrdinal, IntegerSum, SumWidth, TotalOrderFloatExtremum,
@@ -132,7 +131,7 @@ impl ScandalAggExpr {
         }
     }
 
-    /// Appends one or two open Vortex v3 [`AggRequest`]s (`AVG` expands to `[COUNT, SUM]`) onto `out`.
+    /// Appends one or two [`AggRequest`]s (`AVG` expands to `[COUNT, SUM]`) onto `out`.
     pub fn push_agg_requests(&self, root_dtype: &DType, out: &mut Vec<AggRequest>) -> DFResult<()> {
         match self {
             Self::CountStar => out.push(AggRequest::row_count()),
@@ -348,10 +347,9 @@ fn bind_extremum_fn(data_type: &DataType, is_max: bool) -> AggregateFnRef {
     }
 }
 
-/// State carried by [`ScanEmit::Aggregate`] inside [`NextExec`].
+/// State carried by [`super::ScanEmit::Aggregate`] inside [`super::NextExec`].
 #[derive(Clone, Debug)]
 pub struct AggregateEmit {
-    pub(crate) mode: AggregateMode,
     pub(crate) aggs: Arc<[ScandalAggExpr]>,
 }
 
@@ -401,12 +399,6 @@ impl AggregateEmit {
                 .collect::<DFResult<Vec<_>>>()?;
             Emit::grouped_aggregate(bound_keys, requests).map_err(to_df)
         }
-    }
-
-    /// Configured DataFusion [`AggregateMode`].
-    #[must_use]
-    pub const fn mode(&self) -> AggregateMode {
-        self.mode
     }
 
     /// Lowered aggregate expressions.

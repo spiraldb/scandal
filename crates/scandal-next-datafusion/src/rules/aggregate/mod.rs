@@ -3,6 +3,8 @@
 
 mod grouped;
 mod lowering;
+#[cfg(test)]
+mod tests;
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -36,10 +38,6 @@ pub trait AggregateSource: ExecutionPlan + Sized {
     fn table_slot_projection(&self) -> Option<&[usize]>;
     fn vortex_session(&self) -> &VortexSession;
     fn dynamic_filters(&self) -> &[PhysicalExprRef];
-    /// True only if every producer retains its own check above the scan.
-    fn dynamic_filters_are_hints(&self) -> bool {
-        false
-    }
     fn without_dynamic_filters(&self) -> Self;
     fn can_reduce(&self) -> bool;
     /// Prepare exact input rows before substituting keys and measures.
@@ -47,14 +45,7 @@ pub trait AggregateSource: ExecutionPlan + Sized {
         self: Arc<Self>,
         rows: Option<std::ops::Range<usize>>,
         filter: Option<&PhysicalExprRef>,
-    ) -> Option<Arc<Self>> {
-        (rows.is_none() && filter.is_none() && self.fetch().is_none() && self.can_reduce())
-            .then_some(self)
-    }
-    /// The host can expose extra local keys as singleton DISTINCT states.
-    fn distinct_keys(&self) -> bool {
-        false
-    }
+    ) -> Option<Arc<Self>>;
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self;
 
     fn output_partitions(&self) -> usize {
@@ -63,15 +54,11 @@ pub trait AggregateSource: ExecutionPlan + Sized {
 
     fn with_aggregate(
         &self,
-        mode: AggregateMode,
         aggs: Vec<ScandalAggExpr>,
         schema: SchemaRef,
         partitions: usize,
     ) -> Self {
-        let output = AggregateEmit {
-            mode,
-            aggs: aggs.into(),
-        };
+        let output = AggregateEmit { aggs: aggs.into() };
         let properties = output.properties(schema, partitions);
         self.reduced(ScanEmit::Aggregate(Box::new(output)), properties)
     }
@@ -118,7 +105,7 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
 
                 match *agg_exec.mode() {
                     // Multi-partition canonical shape:
-                    // `AggregateExec(Final) -> CoalescePartitionsExec -> AggregateExec(Partial) | ScandalAggExec(Partial)`
+                    // `AggregateExec(Final) -> CoalescePartitionsExec -> AggregateExec(Partial) | NextExec(Partial)`
                     AggregateMode::Final => {
                         if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
                             if agg_exec.input().properties().partitioning.partition_count() == 1
@@ -171,12 +158,8 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                                 })
                                 .sum();
                             if expected_cols == agg_exec.schema().fields().len() {
-                                let collapsed = scandal_agg.with_aggregate(
-                                    AggregateMode::Single,
-                                    single_aggs,
-                                    agg_exec.schema(),
-                                    1,
-                                );
+                                let collapsed =
+                                    scandal_agg.with_aggregate(single_aggs, agg_exec.schema(), 1);
                                 return Ok(Transformed::yes(Arc::new(collapsed)));
                             }
                         }
@@ -200,12 +183,8 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                                 proj_exprs.as_deref(),
                             )?
                         {
-                            let collapsed = scandal_exec.with_aggregate(
-                                AggregateMode::Single,
-                                lowered,
-                                agg_exec.schema(),
-                                1,
-                            );
+                            let collapsed =
+                                scandal_exec.with_aggregate(lowered, agg_exec.schema(), 1);
                             return Ok(Transformed::yes(Arc::new(collapsed)));
                         }
                         Ok(Transformed::no(node))
@@ -237,9 +216,7 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                         )?;
                         let (lowered, wrap_single_in_final) = match lowered {
                             Some(lowered) => (lowered, matches!(output, AggOutput::Streamed)),
-                            None if matches!(output, AggOutput::Streamed)
-                                && scandal_exec.distinct_keys() =>
-                            {
+                            None if matches!(output, AggOutput::Streamed) => {
                                 return match try_rewrite_grouped_aggregate::<T>(agg_exec)? {
                                     Some(plan) => Ok(Transformed::yes(plan)),
                                     None => Ok(Transformed::no(node)),
@@ -278,7 +255,6 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                                 states.extend(agg.state_fields()?);
                             }
                             let partial = scandal_exec.with_aggregate(
-                                AggregateMode::Partial,
                                 lowered,
                                 Arc::new(Schema::new_with_metadata(
                                     states,
@@ -296,12 +272,8 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                             )?;
                             return Ok(Transformed::yes(Arc::new(final_agg)));
                         }
-                        let rewritten = scandal_exec.with_aggregate(
-                            *agg_exec.mode(),
-                            lowered,
-                            agg_exec.schema(),
-                            out_parts,
-                        );
+                        let rewritten =
+                            scandal_exec.with_aggregate(lowered, agg_exec.schema(), out_parts);
                         Ok(Transformed::yes(Arc::new(rewritten)))
                     }
                     _ => Ok(Transformed::no(node)),
@@ -363,14 +335,9 @@ fn stream_into_final<T: AggregateSource>(
         projection.as_deref(),
     )?
     else {
-        return if scan.distinct_keys() {
-            try_rewrite_grouped_aggregate::<T>(partial)
-        } else {
-            Ok(None)
-        };
+        return try_rewrite_grouped_aggregate::<T>(partial);
     };
     Ok(Some(Arc::new(scan.with_aggregate(
-        AggregateMode::Partial,
         lowered,
         partial.schema(),
         partial.properties().partitioning.partition_count(),

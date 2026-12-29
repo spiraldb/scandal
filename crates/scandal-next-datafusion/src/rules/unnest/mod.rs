@@ -67,8 +67,7 @@ pub trait UnnestSource: ExecutionPlan {
 const RESIDUAL_ALIAS: &str = "__scandal_unnest_residual";
 
 /// Physical optimizer rule pushing DataFusion [`UnnestExec`] (+ surrounding subfield projections
-/// and element/mixed filters) onto [`NextExec`] (`ScanEmit::Unnest` / `Emit::Unnest`) across
-/// Vortex, Parquet, Iceberg, DuckDB, and Mixed tables.
+/// and element/mixed filters) onto [`NextExec`] as `ScanEmit::Unnest`.
 #[derive(Debug, Clone)]
 pub struct ScandalUnnestRule<T = NextExec>(PhantomData<T>);
 

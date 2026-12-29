@@ -2,8 +2,12 @@
 use core::ffi::{c_int, c_void};
 use std::fs::File;
 use std::io;
+#[cfg(not(any(unix, windows)))]
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
 use vortex_error::{SharedVortexResult, vortex_err};
@@ -115,7 +119,6 @@ fn read_exact_positional_aligned(
     let mut dst = buf.as_mut_slice();
     #[cfg(windows)]
     {
-        use std::os::windows::fs::FileExt;
         while !dst.is_empty() {
             let n = file
                 .seek_read(dst, offset)
@@ -131,7 +134,6 @@ fn read_exact_positional_aligned(
     }
     #[cfg(not(windows))]
     {
-        use std::io::{Read, Seek, SeekFrom};
         let mut f = file
             .try_clone()
             .map_err(|e| Arc::new(vortex_err!("LocalFileDriver try_clone failed: {e}")))?;

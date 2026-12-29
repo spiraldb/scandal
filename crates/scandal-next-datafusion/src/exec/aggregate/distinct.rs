@@ -45,6 +45,7 @@ impl DistinctCount {
         Ok(words)
     }
 
+    #[cfg(test)]
     pub(super) fn extend_set(scalar: &Scalar, out: &mut FxHashSet<i64>) -> VortexResult<()> {
         let words = Self::words(scalar)?;
         for &word in words {

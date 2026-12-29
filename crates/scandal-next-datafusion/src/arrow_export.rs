@@ -296,3 +296,6 @@ impl ArrowBatchExport {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

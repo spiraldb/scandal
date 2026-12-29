@@ -388,8 +388,5 @@ pub(super) fn try_translate_substr_prefix(
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    Some(TranslatedFilter::Exact(PushedPredicate::new(
-        vx_expr,
-        vec![col_id],
-    )))
+    Some(TranslatedFilter::Exact(PushedPredicate::new(vx_expr)))
 }

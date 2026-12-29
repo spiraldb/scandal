@@ -1,14 +1,24 @@
 //! The leaf of a physical plan.
 
+pub(crate) mod aggregate;
+mod group_by;
 pub(crate) mod position;
 pub(crate) mod probe;
+mod project;
 mod reduce;
+mod stream;
 pub(crate) mod topk;
+mod unnest;
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use crate::arrow_export::ArrowBatchExport;
 use crate::exec::aggregate::{extract_row_scalars, output_agg_batch};
+use crate::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts, rebind_columns};
+use crate::rules::aggregate::AggregateSource;
+use crate::rules::unnest::{UnnestInput, UnnestSource};
+use crate::{PushedPredicate, remap_physical_expr_to_table};
 use arrow_schema::SchemaRef;
 use datafusion::arrow::array::{RecordBatch, UInt64Array};
 use datafusion::common::config::ConfigOptions;
@@ -33,14 +43,19 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
+use scandal_next::condition::Advice;
 use scandal_next::kernel::RowSet;
 use scandal_next::kernel::group_by::PartialMerger;
 use scandal_next::plan::{Emit, FieldOrdinal};
-pub(crate) mod aggregate;
-mod group_by;
-mod project;
-mod stream;
-mod unnest;
+use scandal_next::scan::{Query, Scan, Stats, TopN, Wanted};
+use vortex_array::VortexSessionExecute;
+use vortex_arrow::{ArrowExportOptions, CompactBuffers};
+use vortex_session::VortexSession;
+
+use crate::host::{Host, Partition};
+use crate::table::NextTable;
+use crate::to_df;
+
 pub(crate) use aggregate::{AggregateEmit, ScandalAggExpr};
 pub(crate) use group_by::{GroupByEmit, convert_raw_group_by_record_batch};
 pub(crate) use project::ProjectEmit;
@@ -60,21 +75,6 @@ pub enum ScanEmit {
     /// Scalar ungrouped aggregates (`Emit::scalar_aggregate`, including streaming `COUNT(DISTINCT)`).
     Aggregate(Box<AggregateEmit>),
 }
-
-use crate::arrow_export::ArrowBatchExport;
-use crate::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts, rebind_columns};
-use crate::rules::aggregate::AggregateSource;
-use crate::rules::unnest::{UnnestInput, UnnestSource};
-use crate::{PushedPredicate, remap_physical_expr_to_table};
-use scandal_next::condition::Advice;
-use scandal_next::scan::{Query, Scan, Stats, TopN, Wanted};
-use vortex_array::VortexSessionExecute;
-use vortex_arrow::{ArrowExportOptions, CompactBuffers};
-use vortex_session::VortexSession;
-
-use crate::host::{Host, Partition};
-use crate::table::NextTable;
-use crate::to_df;
 
 /// Partitions that share one scan. Any of them may produce any row.
 pub struct NextExec {
@@ -308,10 +308,6 @@ impl AggregateSource for NextExec {
     fn dynamic_filters(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.dynamic
     }
-    // handle_child_pushdown_result returns PushedDown::No for every hint.
-    fn dynamic_filters_are_hints(&self) -> bool {
-        true
-    }
     fn without_dynamic_filters(&self) -> Self {
         let mut next = self.fresh();
         next.dynamic.clear();
@@ -321,9 +317,6 @@ impl AggregateSource for NextExec {
         !self.positioned()
             && !self.filters.iter().any(PushedPredicate::has_residual)
             && !self.needs_survivor_limit()
-    }
-    fn distinct_keys(&self) -> bool {
-        true
     }
     fn aggregate_input(
         self: Arc<Self>,

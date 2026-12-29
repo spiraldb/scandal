@@ -218,7 +218,7 @@ mod tests {
         let io = table.files().io();
         // A filter on a field omitted from the output must also see
         // the footer and publish it. All four rows lie above zero.
-        let test = PushedPredicate::new(gt(col("k"), lit(0i64)), vec![FieldOrdinal(0)]);
+        let test = PushedPredicate::new(gt(col("k"), lit(0i64)));
         let estimate = table.statistics(&[], &Schema::empty(), &[test], false, None);
         assert_eq!(estimate.num_rows, Precision::Inexact(4));
         let stats = table.statistics(&[0], &table.0.schema, &[], false, None);
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(stats.num_rows, Precision::Exact(3));
         let limited = table.statistics(&[], &Schema::empty(), &[], false, Some(2));
         assert_eq!(limited.num_rows, Precision::Exact(2));
-        let test = PushedPredicate::new(gt(col("k"), lit(0i64)), vec![FieldOrdinal(0)]);
+        let test = PushedPredicate::new(gt(col("k"), lit(0i64)));
         let filtered = table.statistics(&[], &Schema::empty(), &[test], false, None);
         assert_eq!(filtered.num_rows, Precision::Inexact(3));
         assert_eq!(table.files().io(), io);

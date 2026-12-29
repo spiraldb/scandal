@@ -15,49 +15,50 @@
 //! several partitions that share one scan. The stream of each partition steps that scan on the thread
 //! that polls it. Reads are tasks of the same runtime, as many as the scan asks for.
 
-use std::sync::Arc;
-
-use datafusion::execution::SessionStateBuilder;
 mod arrow_export;
 mod convert;
+mod exec;
 mod expr;
+mod files;
+mod host;
+mod iceberg;
 mod join_counts;
+mod lance;
 mod local;
 mod rules;
+mod sources;
+mod stats;
+mod table;
+mod take;
+#[cfg(test)]
+mod tests;
+
+use std::sync::{Arc, LazyLock};
+
 use datafusion::common::{Result as DFResult, ScalarValue, plan_err};
+use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::Expr;
 use expr::{
     PushedPredicate, TranslatedFilter, remap_physical_expr_to_table, translate_logical_expr,
     translate_physical_expr,
 };
 pub use join_counts::PreaggregateJoinCounts;
-use std::sync::LazyLock;
+
 use vortex::VortexSessionDefault;
 use vortex_session::VortexSession;
 
 use crate::rules::fetch::RestoreFetch;
 use crate::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
-mod exec;
-use exec::position::PositionJoin;
-pub use scandal_next::scan::Stats;
-mod files;
-mod host;
-mod iceberg;
-mod lance;
-mod sources;
-pub use sources::{register_table_functions, register_table_functions_with};
-mod stats;
-mod table;
-mod take;
-pub use take::{Take, TakeBatch};
-#[cfg(test)]
-mod tests;
 #[doc(hidden)]
 pub use exec::NextExec;
+use exec::position::PositionJoin;
 pub use files::Files;
+pub use scandal_next::scan::Stats;
 pub use scandal_next_formats::{Format, Formats, defaults};
+pub use sources::{register_table_functions, register_table_functions_with};
 pub use table::NextTable;
+pub use take::{Take, TakeBatch};
 
 fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionError {
     datafusion::common::DataFusionError::External(Box::new(error))

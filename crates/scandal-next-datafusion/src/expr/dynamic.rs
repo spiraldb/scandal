@@ -339,7 +339,7 @@ impl SharedDynamicState {
                 }
             }
             // Keep HashTableLookupExpr in the separate opaque conjunct so
-            // ScanDAL's EWMA filter ordering evaluates cheap native bounds first
+            // ScanDAL can evaluate cheap native bounds first
             // and the selectivity circuit breaker can disable probing cleanly.
             if expr_any(conj).is::<HashTableLookupExpr>()
                 && let Some(predicate) = self.opaque_predicate(conj, &gate)
@@ -506,25 +506,19 @@ fn dynamic_leaf(
         &cols,
         session,
     ));
-    let native = PushedPredicate::new(
-        dynamic_expression(
-            Arc::new(ScandalDynamicFilterSource {
-                shared: Arc::clone(&shared),
-                kind: DynamicFilterKind::NativeBounds,
-            }),
-            inputs.clone(),
-        ),
-        cols.clone(),
-    );
-    let opaque = PushedPredicate::new(
-        dynamic_expression(
-            Arc::new(ScandalDynamicFilterSource {
-                shared,
-                kind: DynamicFilterKind::OpaqueLookup,
-            }),
-            inputs,
-        ),
-        cols,
-    );
+    let native = PushedPredicate::new(dynamic_expression(
+        Arc::new(ScandalDynamicFilterSource {
+            shared: Arc::clone(&shared),
+            kind: DynamicFilterKind::NativeBounds,
+        }),
+        inputs.clone(),
+    ));
+    let opaque = PushedPredicate::new(dynamic_expression(
+        Arc::new(ScandalDynamicFilterSource {
+            shared,
+            kind: DynamicFilterKind::OpaqueLookup,
+        }),
+        inputs,
+    ));
     Some(and_pushed_predicates(native, opaque))
 }

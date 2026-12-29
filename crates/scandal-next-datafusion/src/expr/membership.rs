@@ -94,10 +94,7 @@ pub(super) fn try_translate_pure_col_in_list(
     if !matches!(bound.dtype(), DType::Bool(_)) {
         return None;
     }
-    Some(TranslatedFilter::Exact(PushedPredicate::new(
-        vx_expr,
-        vec![col_id],
-    )))
+    Some(TranslatedFilter::Exact(PushedPredicate::new(vx_expr)))
 }
 
 fn try_unwrap_lossless_col<'a>(

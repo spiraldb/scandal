@@ -120,11 +120,9 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
                         .is_some_and(|owner| all_dynamic_filters_from_agg(&*scan, owner))
                     {
                         Arc::new(scan.without_dynamic_filters())
-                    } else if scan.dynamic_filters_are_hints() {
+                    } else {
                         // A join above the reduction still owns its filter.
                         scan
-                    } else {
-                        return None;
                     };
                     return Some((
                         scan.aggregate_input(rows, conjunction_opt(filters).as_ref())?,
@@ -304,7 +302,7 @@ pub(super) fn try_lower_aggs_full(
         if agg.is_distinct() {
             // The list state is a contract with DataFusion's own Count accumulator.
             // A UDAF with the same SQL name need not have the same merge semantics.
-            let keyed = matches!(output, AggOutput::Grouped) && scandal_exec.distinct_keys();
+            let keyed = matches!(output, AggOutput::Grouped);
             if !(streamed || keyed) || !function.is::<Count>() {
                 return Ok(None);
             }
