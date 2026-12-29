@@ -231,7 +231,9 @@ class Scan(unittest.TestCase):
         import duckdb
 
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "tables.duckdb"
+            path = Path(tmp) / "tables[1].duckdb"
+            with duckdb.connect(str(Path(tmp) / "tables1.duckdb"), config={"threads": 1}) as db:
+                db.execute("CREATE TABLE a AS SELECT 99::BIGINT AS id")
             with duckdb.connect(str(path), config={"threads": 1}) as db:
                 db.execute("CREATE TABLE a AS SELECT 1::BIGINT AS id")
                 db.execute("CREATE TABLE b AS SELECT 2::BIGINT AS id")

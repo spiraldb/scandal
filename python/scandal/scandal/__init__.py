@@ -93,7 +93,9 @@ def _scan(name, paths, **options):
 
 def _files(name, path, **options):
     pattern = os.fspath(path)
-    paths = sorted(glob.glob(pattern, recursive=True)) if glob.has_magic(pattern) else [pattern]
+    paths = [pattern]
+    if glob.has_magic(pattern) and not os.path.isfile(pattern):
+        paths = sorted(glob.glob(pattern, recursive=True))
     if not paths:
         raise FileNotFoundError(pattern)
     return _scan(name, [str(Path(p).absolute()) for p in paths], **options)

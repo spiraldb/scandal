@@ -86,7 +86,7 @@ jobs:
           export DELTA_PYTHON="$VIRTUAL_ENV/bin/python"
           export SCANDAL_CASE_COUNT=2000
           cargo test --profile ci --locked -p scandal-next-delta --test snapshot -- --ignored checkpoints generated_delta
-          cargo build --profile ci --locked -p scandal-python
+          PYO3_BUILD_EXTENSION_MODULE=1 cargo build --profile ci --locked -p scandal-python
           cp "${CARGO_TARGET_DIR:-target}/ci/lib_native.so" python/scandal/scandal/_native.so
           PYTHONPATH=python/scandal python -m unittest discover -s python/scandal/tests
       # nextest does not run doctests.
