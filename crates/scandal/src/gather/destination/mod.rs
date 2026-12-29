@@ -61,32 +61,32 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
         let out = &mut *self.out;
         let len = out.len();
         let error = || vortex_err!("invalid selected value or dictionary index");
-        let mut written = 0;
         let slots = out.spare_capacity_mut();
-        if let Some(mask) = self.selection.values() {
-            let bits = mask.bit_buffer();
-            if bits.count_range(start, self.row) != input.len() {
-                bits.slice(start..self.row).try_for_each_set_index(|i| {
-                    slots[written].write(convert(input[i]).ok_or_else(error)?);
-                    written += 1;
-                    Ok::<_, vortex_error::VortexError>(())
-                })?;
-                // SAFETY: each selected index initialized exactly one consecutive slot.
-                unsafe {
-                    out.set_len(len + written);
+        let written = match self.selection {
+            Mask::AllFalse(_) => 0,
+            Mask::AllTrue(_) => {
+                let slots = &mut slots[..input.len()];
+                for i in 0..input.len() {
+                    slots[i].write(convert(input[i]).ok_or_else(error)?);
                 }
-                return Ok(());
+                input.len()
             }
-        } else if !self.selection.all_true() {
-            return Ok(());
-        }
-        for (slot, &v) in slots[..input.len()].iter_mut().zip(input) {
-            slot.write(convert(v).ok_or_else(error)?);
-        }
-        // SAFETY: the loop filled exactly input.len() spare slots.
-        unsafe {
-            out.set_len(len + input.len());
-        }
+            Mask::Values(mask) => {
+                let bits = mask.bit_buffer().as_view().slice(start..self.row);
+                let mut written = 0;
+                for (i, mut word) in bits.chunks().iter_padded().enumerate() {
+                    while word != 0 {
+                        let row = i * u64::BITS as usize + word.trailing_zeros() as usize;
+                        slots[written].write(convert(input[row]).ok_or_else(error)?);
+                        written += 1;
+                        word &= word - 1;
+                    }
+                }
+                written
+            }
+        };
+        // SAFETY: only initialized slots are published, in selection order.
+        unsafe { out.set_len(len + written) };
         Ok(())
     }
 

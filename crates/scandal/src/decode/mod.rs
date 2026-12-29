@@ -9,6 +9,8 @@ use crate::plan::{ColumnPlan, Shape, Span};
 use crate::seam::Bytes;
 use scandal_core::work::{Charge, Slot};
 use scope::{Address, Scope};
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::ArrayRef;
@@ -148,7 +150,7 @@ impl<'a, W> Arrived<'a, W> {
         &self,
         scope: &Scope<W>,
         needs: &[Need],
-        args: &mut Vec<Input>,
+        args: &mut SmallVec<[Input; 2]>,
         mut cost: Option<&mut (usize, f64, u64)>,
     ) -> VortexResult<bool> {
         let mut all = true;
@@ -203,7 +205,7 @@ impl<'a, W> Arrived<'a, W> {
         needs: &[Need],
         parse: impl Fn(&Inputs) -> VortexResult<Step<plan::Value>>,
     ) -> VortexResult<Option<plan::Value>> {
-        let (mut args, mut more) = (vec![], needs.to_vec());
+        let (mut args, mut more) = (SmallVec::new(), Cow::Borrowed(needs));
         while self.inputs(scope, &more, &mut args, None)? {
             match parse(&Inputs(&args))? {
                 Step::Ready(value, weight) => {
@@ -226,7 +228,7 @@ impl<'a, W> Arrived<'a, W> {
                 Step::More(next) if next.is_empty() => {
                     vortex_bail!("a parser asked for more and named nothing")
                 }
-                Step::More(next) => more = next,
+                Step::More(next) => more = Cow::Owned(next),
             }
         }
         Ok(None)
@@ -267,9 +269,9 @@ impl<'a, W> Arrived<'a, W> {
         // Resolve prerequisites outside the maker lock. Even two concurrent
         // walks entering a cycle from opposite ends must be able to report it.
         let answer = (|| {
-            let mut args = vec![];
+            let mut args = SmallVec::new();
             let cache = owner.store.as_ref().zip(owner.key(cell));
-            let mut needs = cell.inputs().to_vec();
+            let mut needs = Cow::Borrowed(cell.inputs());
             // Attribute direct input work to the nearest cacheable
             // ancestor. Independently keyed dependencies price themselves.
             let mut own = (0, 0., 0u64);
@@ -312,7 +314,7 @@ impl<'a, W> Arrived<'a, W> {
                                 !next.is_empty(),
                                 "a parser asked for more and named nothing"
                             );
-                            needs = next;
+                            needs = Cow::Owned(next);
                             Ok(None)
                         }
                     }
@@ -476,9 +478,9 @@ impl<'a, W> Arrived<'a, W> {
         if !rows.overlaps_range(base..base + plan.rows()) {
             return Ok(Some(lists::empty(plan.dtype())));
         }
-        let mut parts = vec![];
+        let mut parts = SmallVec::new();
         let mut all = self.parts(plan, base, rows, &mut parts)?;
-        let mut arrays = Vec::new();
+        let mut arrays = SmallVec::<[_; 1]>::new();
         for run in parts.chunk_by(|(_, a), (_, b)| alike(a, b)) {
             match self.run(run, rows, wanted, ctx, all)? {
                 Some(array) => arrays.push(array),
@@ -489,7 +491,7 @@ impl<'a, W> Arrived<'a, W> {
             return Ok(if all { arrays.pop() } else { None });
         }
         Ok(Some(
-            ChunkedArray::try_new(arrays, plan.dtype().clone())?.into_array(),
+            ChunkedArray::try_new(arrays.into_vec(), plan.dtype().clone())?.into_array(),
         ))
     }
 
@@ -570,7 +572,7 @@ impl<'a, W> Arrived<'a, W> {
         plan: &Arc<ColumnPlan>,
         base: u64,
         rows: &RowSet,
-        out: &mut Vec<(u64, Arc<ColumnPlan>)>,
+        out: &mut SmallVec<[(u64, Arc<ColumnPlan>); 1]>,
     ) -> VortexResult<bool> {
         match plan.shape() {
             Shape::Packed(cell) | Shape::Unopened(cell) => {
@@ -618,7 +620,7 @@ impl<'a, W> Arrived<'a, W> {
             Shape::Dict { codes, values } => {
                 let entries = self.value(&values.entries().erase())?;
                 let codes = if matches!(codes.shape(), Shape::Leaf(_)) {
-                    let codes: Vec<_> = run
+                    let codes: SmallVec<[_; 1]> = run
                         .iter()
                         .map(|(base, plan)| {
                             (
@@ -672,7 +674,7 @@ impl<'a, W> Arrived<'a, W> {
                 self.page(&Page::new(plan.clone()), &local(rows), &demand, ctx)?
             }
             Shape::Leaf(first) => {
-                let (mut pieces, mut anywhere, mut count) = (vec![], true, 0);
+                let (mut pieces, mut anywhere, mut count) = (SmallVec::<[_; 1]>::new(), true, 0);
                 for (base, plan) in run {
                     let Shape::Leaf(leaf) = plan.shape() else {
                         unreachable!("alike")
@@ -682,7 +684,7 @@ impl<'a, W> Arrived<'a, W> {
                     // Gather missing prerequisites together, but don't inflate
                     // pages that cannot contribute to a result this turn.
                     if !ready && whole.is_none() {
-                        self.inputs(self.scope, leaf.inputs(), &mut vec![], None)?;
+                        self.inputs(self.scope, leaf.inputs(), &mut SmallVec::new(), None)?;
                         continue;
                     }
                     let opened = match whole {
