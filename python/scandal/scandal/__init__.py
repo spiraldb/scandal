@@ -49,6 +49,10 @@ def _scan(name, paths, storage=None, constants=None, **options):
     if table is None:
         return None  # Different endpoint schemas require per-file alignment.
     data_schema = pl.Schema(table)
+    if name == "parquet" and (mode := os.getenv("SCANDAL_TRIAL")):
+        from polars._plr import PyLazyFrame
+        frame = PyLazyFrame._from_io_plugin_resolver("scandal._native", table.resolver(mode == "estimate"))
+        return ScanFrame.source(pl.LazyFrame._from_pyldf(frame), data_schema)
 
     # Polars keeps the first field alive when it needs only the height.
     # A private Null field lets the engine project zero physical columns.
