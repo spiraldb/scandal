@@ -27,6 +27,7 @@ mod local;
 #[cfg(test)]
 mod local_tests;
 mod lookup;
+mod order;
 mod rules;
 mod sources;
 mod stats;

@@ -815,6 +815,7 @@ pub(super) enum Output {
 pub(super) struct Host {
     pub output: Output,
     pub reading: Readers,
+    estimated_bytes: OnceLock<f64>,
     validated: OnceLock<VortexResult<()>>,
 }
 
@@ -869,10 +870,35 @@ impl Host {
             config.reader = Arc::new(move || more.ring_one());
         }
         Ok(Self {
+            estimated_bytes: OnceLock::new(),
             reading: Readers::new(Reading::new(open(config)?, file, bells, pool)),
             output,
             validated: OnceLock::new(),
         })
+    }
+
+    pub(super) fn progress(&self) -> f64 {
+        if matches!(self.validated.get(), Some(Ok(()))) {
+            return 100.;
+        }
+        let bytes = self.reading.completed_bytes.load(Relaxed);
+        if bytes == 0 {
+            return 0.;
+        }
+        // Table snapshots can pin their first size during execution.
+        // Freeze the estimate so discovering more files cannot lower progress.
+        let total = self.estimated_bytes.get_or_init(|| {
+            let files = &self.reading.file.files.list;
+            let count = files.locations.len();
+            let mut known = 0;
+            let mut size = 0.;
+            for snapshot in (0..count).filter_map(|i| files.version(i)) {
+                known += 1;
+                size += snapshot.len() as f64;
+            }
+            size * count as f64 / f64::from(known.max(1))
+        });
+        (100. * bytes as f64 / total.max(1.)).min(100.)
     }
 
     pub fn local(&self) -> Local {

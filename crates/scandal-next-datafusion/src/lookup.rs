@@ -24,8 +24,9 @@ use crate::files::{Directory, Files, Location, Selection, Version};
 use crate::sources::expand;
 use crate::{NextTable, to_df};
 
+#[derive(Clone)]
 pub(crate) struct Deferred {
-    table: Arc<dyn Table>,
+    pub(crate) table: Arc<dyn Table>,
     pub env: Arc<RuntimeEnv>,
     first: Option<(String, ObjectMeta)>,
 }
@@ -212,6 +213,21 @@ impl AsyncHost for Resolver<'_> {
 }
 
 impl NextTable {
+    /// Bind through the same reader list used by the SQL functions.
+    ///
+    /// ```no_run
+    /// # use scandal_next_datafusion::{NextTable, Options};
+    /// # use datafusion::prelude::SessionContext;
+    /// # async fn example() -> datafusion::common::Result<()> {
+    /// let ctx = SessionContext::new();
+    /// let options = Options::from([("table".into(), "orders".into())]);
+    /// let orders = NextTable::open_table(
+    ///     &ctx.state(), "sales.duckdb", "duckdb", &options, scandal_next_formats::defaults(),
+    /// ).await?;
+    /// ctx.register_table("orders", std::sync::Arc::new(orders))?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn open_table(
         state: &dyn Session,
         at: &str,
@@ -232,7 +248,39 @@ impl NextTable {
         store: Arc<Store>,
     ) -> Result<Self> {
         let source = formats.source(name).map_err(to_df)?;
-        Self::bind_source(state, at, &source, options, formats, store).await
+        Self::bind_source(
+            state,
+            at,
+            &source,
+            options,
+            formats,
+            store,
+            default_scandal_session(),
+        )
+        .await
+    }
+
+    /// Use the caller's registries for binding and execution. Start with
+    /// [`crate::new_scandal_session`] to include the standard scan plugins.
+    pub async fn open_table_with_session(
+        state: &dyn Session,
+        at: &str,
+        name: &str,
+        options: &Options,
+        formats: Formats,
+        session: VortexSession,
+    ) -> Result<Self> {
+        let source = formats.source(name).map_err(to_df)?;
+        Self::bind_source(
+            state,
+            at,
+            &source,
+            options,
+            formats,
+            Self::store(state),
+            session,
+        )
+        .await
     }
     pub(crate) async fn bind_source(
         state: &dyn Session,
@@ -241,6 +289,7 @@ impl NextTable {
         options: &Options,
         formats: Formats,
         store: Arc<Store>,
+        session: VortexSession,
     ) -> Result<Self> {
         source.validate_options(options).map_err(to_df)?;
         let format = match source {
@@ -251,12 +300,19 @@ impl NextTable {
                     .map_err(to_df)?
                     .unwrap_or_else(|| Arc::clone(f));
                 let selection = Some((reader, options.clone()));
-                return Self::open_all(inputs, store, selection, vec![], Some(state), formats)
-                    .await;
+                return Self::open_all(
+                    inputs,
+                    store,
+                    selection,
+                    vec![],
+                    Some(state),
+                    formats,
+                    session,
+                )
+                .await;
             }
             Source::Table(t) => t,
         };
-        let session = default_scandal_session();
         let resolver = Resolver::new(state, &formats, &session, &store);
         let link = match Location::parse(state, at)? {
             Location::Object(..) => LinkEstimate::OBJECT_STORE,
@@ -308,8 +364,12 @@ impl NextTable {
             .run_async(&resolver)
             .await
             .map_err(to_df)?;
-        Ok(resolver
+        let mut resolved = resolver
             .snapshot(plan, Some(&self.0.files))?
-            .with_projection_pushdown(self.projection_pushdown()))
+            .with_projection_pushdown(self.projection_pushdown());
+        if resolved.0.schema != self.0.schema {
+            resolved = resolved.with_arrow_schema(Arc::clone(&self.0.schema))?;
+        }
+        Ok(resolved)
     }
 }

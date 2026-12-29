@@ -22,6 +22,7 @@ use crate::{PushedPredicate, remap_physical_expr_to_table};
 use arrow_schema::SchemaRef;
 use datafusion::arrow::array::{RecordBatch, UInt64Array};
 use datafusion::common::config::ConfigOptions;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -119,7 +120,10 @@ impl NextExec {
         }
         let schema = Arc::new(table.0.schema.project(&projection)?);
         let properties = PlanProperties::new(
-            EquivalenceProperties::new(output.unwrap_or_else(|| Arc::clone(&schema))),
+            match output {
+                Some(output) => EquivalenceProperties::new(output),
+                None => table.properties(Arc::clone(&schema), &projection, &filters)?,
+            },
             Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -255,7 +259,8 @@ impl NextExec {
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())
                 .map_err(to_df)?,
             emit: self.bind_output()?,
-            ordered: limit.is_some() && self.aggregate_rows.is_some(),
+            ordered: self.properties.output_ordering().is_some()
+                || limit.is_some() && self.aggregate_rows.is_some(),
             wanted,
         })
     }
@@ -414,14 +419,9 @@ impl DisplayAs for NextExec {
             names.join(", ")
         )?;
         write!(f, ", files={}", self.table.0.files.len())?;
-        if matches!(self.emit, ScanEmit::Columns) && !self.positioned() {
-            let stats = self.table.statistics(
-                &self.projection,
-                &self.schema,
-                &self.filters,
-                !self.dynamic.is_empty(),
-                self.limit,
-            );
+        if let Ok(stats) = self.statistics_from_inputs(&[], &StatisticsArgs::new())
+            && stats.num_rows != Precision::Absent
+        {
             write!(f, ", estimated_rows={}", stats.num_rows)?;
         }
         if let ScanEmit::Project(project) = &self.emit {
@@ -669,23 +669,41 @@ impl ExecutionPlan for NextExec {
         _: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
-        // How rows fall to partitions is decided at run time.
-        let statistics = if args.partition().is_some()
+        let unknown = || Statistics::new_unknown(&self.schema());
+        if let ScanEmit::Aggregate(agg) = &self.emit
+            && !agg.streams_partials()
+        {
+            // Each partition merges its states and emits one row even on empty input.
+            let rows = args.partition().map_or(self.partitions(), |_| 1);
+            let mut stats = unknown();
+            stats.num_rows = Precision::Exact(rows);
+            stats.calculate_total_byte_size(&self.schema);
+            return Ok(Arc::new(stats));
+        }
+        // A shared scan assigns batches to partitions only at execution.
+        if (args.partition().is_some() && self.partitions() != 1)
             || self.positioned()
             || self.top_n.is_some()
-            || !matches!(self.emit, ScanEmit::Columns)
         {
-            Statistics::new_unknown(&self.schema())
-        } else {
-            self.table.statistics(
+            return Ok(Arc::new(unknown()));
+        }
+        let input = |schema: &SchemaRef| {
+            Arc::new(self.table.scan_statistics(
                 &self.projection,
-                &self.schema,
+                schema,
                 &self.filters,
                 !self.dynamic.is_empty(),
                 self.limit,
-            )
+            ))
         };
-        Ok(Arc::new(statistics))
+        match &self.emit {
+            ScanEmit::Columns => Ok(input(&self.schema)),
+            ScanEmit::Project(project) => {
+                let projection = project.df_projection();
+                projection.statistics_from_inputs(&[input(&projection.input().schema())], args)
+            }
+            _ => Ok(Arc::new(unknown())),
+        }
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

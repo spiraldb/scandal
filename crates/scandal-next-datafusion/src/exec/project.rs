@@ -9,6 +9,7 @@ use datafusion::physical_plan::projection::{ProjectionExec, all_columns};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use vortex_array::dtype::DType;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_arrow::ArrowSessionExt;
 use vortex_expr::{BoundExpression, col, pack};
 use vortex_session::VortexSession;
@@ -59,8 +60,8 @@ impl ProjectEmit {
         let mut residual = projection.expr().to_vec();
         for (i, item) in projection.expr().iter().enumerate() {
             let field = output.field(i);
-            if !field.data_type().is_nested()
-                && let Some(expr) = convert_table_expr(&item.expr, &input, session)?
+            if let Some(expr) = convert_table_expr(&item.expr, &input, session)?
+                && (!field.data_type().is_nested() || expr.is::<GetItem>())
                 && !expr_contains_opaque(&expr)
                 && let Ok(expected) = session.arrow().from_arrow_field(field)
                 && expr

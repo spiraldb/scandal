@@ -280,6 +280,10 @@ pub struct Files(
 );
 
 impl Files {
+    pub(crate) fn is_file_listing(&self) -> bool {
+        matches!(self.3, Footers::Files(..))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.0.locations.len()
     }

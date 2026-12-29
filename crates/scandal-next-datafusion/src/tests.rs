@@ -38,6 +38,7 @@ use tempfile::TempDir;
 use crate::NextTable;
 use crate::exec::NextExec;
 
+mod order;
 mod reads;
 
 pub(crate) async fn export_table(dir: &TempDir) -> NextTable {
@@ -836,7 +837,7 @@ async fn lance_snapshot_without_extent() {
     )
     .await
     .unwrap();
-    let stats = table.statistics(&[], &Schema::empty(), &[], false, None);
+    let stats = table.scan_statistics(&[], &Schema::empty(), &[], false, None);
     assert_eq!(stats.num_rows, datafusion::common::stats::Precision::Absent);
 }
 
