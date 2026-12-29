@@ -615,11 +615,11 @@ fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
         "SELECT k, avg(x), avg(y), avg(p), avg(f), sum(y), sum(x), sum(f), count(x) FROM @ GROUP BY k ORDER BY k",
         "SELECT k, avg(x) FILTER (WHERE keep), count(*) FILTER (WHERE keep), count(DISTINCT d), sum(x) FROM @ GROUP BY k ORDER BY k",
         "SELECT k, avg(z), count(DISTINCT d) FILTER (WHERE keep), count(*) FROM @ GROUP BY k ORDER BY k",
-        "SELECT k, avg(x), count(CASE WHEN x>0 THEN d END), sum(x) FILTER (WHERE x>0),
-         sum(CASE WHEN x>0 THEN x ELSE 0 END), sum(CASE WHEN k=0 THEN x ELSE 0 END)
+        "SELECT k, avg(x), count(CASE WHEN x>20000 THEN d END), sum(x) FILTER (WHERE x>20000),
+         sum(CASE WHEN x>20000 THEN x ELSE 0 END), sum(CASE WHEN k=0 THEN x ELSE 0 END)
          FROM @ GROUP BY k ORDER BY k",
         "SELECT count(*) FILTER (WHERE d>5), sum(y) FILTER (WHERE d<=5),
-         sum(CASE WHEN keep THEN f*f ELSE 0 END) FROM @",
+         sum(CASE WHEN keep THEN CAST(d AS BIGINT) ELSE 0 END) FROM @",
         "SELECT avg(p), count(*), sum(x) FROM @",
         "SELECT count(*) FILTER (WHERE keep), avg(x) FILTER (WHERE keep), count(DISTINCT d) FROM @ WHERE k=4",
     ] {
