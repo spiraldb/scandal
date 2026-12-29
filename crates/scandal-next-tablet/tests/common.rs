@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use scandal::plan::{AggRequest, Emit, FieldOrdinal};
+use scandal_next::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
 use scandal_next::scan::Config;
 use scandal_next::scan::{LinkEstimate, Progress, Query, Scan, Wanted};
@@ -97,7 +97,7 @@ fn scan(
             None => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
         },
     };
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut config = Config::new(session.clone());
     config.link = link;
     let scan = Scan::open(Arc::new(plan(0, data.len() as u64)?), query, config)?;

@@ -7,7 +7,7 @@ mod price;
 use hashbrown::HashSet;
 use std::sync::Arc;
 
-use scandal::compile::MembershipClause;
+use scandal_next::compile::MembershipClause;
 use scandal_next::condition::{InclusiveUpper, Membership, ZoneColumns, ZoneTable};
 use scandal_next::format::Format;
 use scandal_next::plan::{Cell, Children, Codec, ColumnPlan, Evidence, Plan, Span, Step};
@@ -163,7 +163,7 @@ fn table(file: File, groups: &[Group]) -> VortexResult<Plan> {
             max_exact: Some(vortex_mask::Mask::new_true(groups.len())),
             ..Default::default()
         },
-        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+        &mut ExecutionCtx::new(scandal_next::session::new_scan_session()),
     )?;
     let zones = Cell::ready(zones);
     Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
@@ -226,7 +226,7 @@ fn group(file: File, g: &Group) -> VortexResult<Plan> {
             DType::Utf8(Nullable),
             [n].into(),
             ZoneColumns::default(),
-            &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+            &mut ExecutionCtx::new(scandal_next::session::new_scan_session()),
         )?;
         let set = Vocabulary(strings(b)?.into_iter().collect());
         Ok(Step::Ready(table.with_membership(set), b.len()))

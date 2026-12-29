@@ -264,7 +264,7 @@ fn shares_match_source() {
     shares::check(
         plan,
         &shares::file(&data),
-        &scandal::session::new_scan_session(),
+        &scandal_next::session::new_scan_session(),
         "id",
         &[0, 1, 2],
         sample()
@@ -287,7 +287,7 @@ fn shares_match_source() {
 fn lists_match_source() {
     let groups = sample_of(&[13, 7]);
     let data = write(&groups, &[]);
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let plan = scandal_next_tablet::plan(0, data.len() as u64).unwrap();
     let mut offsets = vec![0u64];
     let mut elements = vec![];
