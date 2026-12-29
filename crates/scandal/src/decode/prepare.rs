@@ -1,6 +1,6 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
-use crate::destination::Packed;
+use crate::destination::{Column, Packed};
 use crate::kernel::FILTER_SLACK_BYTES;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
@@ -156,7 +156,15 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         // own buffers. Detach the slices in place when that is cheaper than
         // expanding the values. Count the resulting allocations either way.
         let encoded = logical.is_some_and(|n| field.nbytes() < n as u64);
-        let packed = detach(field.clone(), ctx, encoded)?;
+        let packed = if !encoded
+            && field.is::<Chunked>()
+            && matches!(field.dtype(), DType::Primitive(..) | DType::Decimal(..))
+            && let Some(out) = Column(field, ctx.allocator()).native(field.dtype())
+        {
+            out?
+        } else {
+            detach(field.clone(), ctx, encoded)?
+        };
         if held(&packed) < bytes {
             *field = packed;
         }

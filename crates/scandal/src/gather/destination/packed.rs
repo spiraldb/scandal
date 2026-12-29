@@ -5,12 +5,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use smallvec::smallvec;
-use vortex_array::arrays::decimal::DecimalArrayExt;
+
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::arrays::{
-    Decimal, DecimalArray, DictArray, Extension, ExtensionArray, Primitive, PrimitiveArray,
-    VarBinView, VarBinViewArray,
-};
+use vortex_array::arrays::{Decimal, DictArray, Extension, Primitive, PrimitiveArray, VarBinView};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
@@ -21,8 +18,7 @@ use vortex_array::{
     Array, ArrayEq, ArrayHash, ArrayId, ArrayParts, ArrayRef, ArrayView, EqMode, ExecutionCtx,
     ExecutionResult, IntoArray,
 };
-use vortex_array::{match_each_decimal_value_type, match_each_native_ptype};
-use vortex_buffer::Buffer;
+
 use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
@@ -33,73 +29,6 @@ pub struct PackedData {
     pages: Arc<[EncodedPage]>,
 }
 impl PackedData {
-    fn gather<T: Copy + 'static>(
-        &self,
-        values: &[T],
-        len: usize,
-        ctx: &ExecutionCtx,
-    ) -> VortexResult<Buffer<T>> {
-        let mut out = ctx.allocator().with_capacity(len);
-        self.append(&mut out, |index| values.get(index as usize).copied())?;
-        Ok(out.freeze())
-    }
-
-    fn materialize(
-        &self,
-        values: &ArrayRef,
-        dtype: &DType,
-        len: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let validity = Validity::from(dtype.nullability());
-        if let Some(ext) = values.as_opt::<Extension>()
-            && let DType::Extension(t) = dtype
-        {
-            let storage = self.materialize(ext.storage_array(), t.storage_dtype(), len, ctx)?;
-            return Ok(ExtensionArray::try_new(t.clone(), storage)?.into_array());
-        }
-        if let Some(primitive) = values.as_opt::<Primitive>() {
-            return match_each_native_ptype!(primitive.ptype(), |T| {
-                Ok(
-                    PrimitiveArray::new(
-                        self.gather(primitive.as_slice::<T>(), len, ctx)?,
-                        validity,
-                    )
-                    .into_array(),
-                )
-            });
-        }
-        if let Some(decimal) = values.as_opt::<Decimal>() {
-            let width = decimal.values_type();
-            let bytes = match_each_decimal_value_type!(width, |T| {
-                self.gather(decimal.buffer::<T>().as_slice(), len, ctx)?
-                    .into_byte_buffer()
-            });
-            // Every selected value belongs to the same validated decimal domain.
-            return Ok(DecimalArray::try_new_handle_from_trusted_values(
-                BufferHandle::new_host(bytes),
-                width,
-                decimal.decimal_dtype(),
-                validity,
-            )?
-            .into_array());
-        }
-        let views = values
-            .as_opt::<VarBinView>()
-            .ok_or_else(|| vortex_err!("unsupported dictionary entries"))?;
-        let out = self.gather(views.views(), len, ctx)?;
-        // SAFETY: every view is copied from a valid entry, with the same backing buffers.
-        Ok(unsafe {
-            VarBinViewArray::new_handle_unchecked(
-                BufferHandle::new_host(out.into_byte_buffer()),
-                views.data_buffers().clone(),
-                dtype.clone(),
-                validity,
-            )
-        }
-        .into_array())
-    }
-
     pub fn append<T: Copy + 'static>(
         &self,
         out: &mut BufferMut<T>,
@@ -301,13 +230,11 @@ impl ArrayVTable for Packed {
         "dictionary".into()
     }
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        if let [Some(values)] = array.slots() {
-            return Ok(ExecutionResult::done(array.data().materialize(
-                values,
-                array.dtype(),
-                array.len(),
-                ctx,
-            )?));
+        if !array.slots().is_empty() {
+            let result = super::Column(array.as_array(), ctx.allocator())
+                .native(array.dtype())
+                .ok_or_else(|| vortex_err!("unsupported dictionary entries"))??;
+            return Ok(ExecutionResult::done(result));
         }
         let mut out = ctx.allocator().with_capacity(array.len());
         array.data().append(&mut out, Some)?;

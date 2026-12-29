@@ -1,21 +1,16 @@
 //! Export a projected struct into the host's Arrow fields.
-use crate::destination::{Destination, Packed, PackedData};
+use crate::destination::{Column, Packed};
 use std::sync::Arc;
-use vortex_mask::Mask;
 
 use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
 use arrow_schema::{DataType, Field};
-use smallvec::{SmallVec, smallvec};
-use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::decimal::DecimalArrayExt;
-use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{Chunked, Decimal, Dict, Primitive, Struct};
+use vortex_array::arrays::{Chunked, Struct};
 use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
-use vortex_buffer::{Buffer, BufferAllocatorRef};
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure};
 
 /// Arrow hosts supply the physical schema, including the requested decimal widths.
@@ -89,27 +84,12 @@ fn direct(
         (DType::Decimal(dtype, _), DataType::Decimal128(precision, scale))
             if (dtype.precision(), dtype.scale()) == (*precision, *scale) =>
         {
-            macro_rules! widen {
-                ($t:ty) => {
-                    collect(
-                        array,
-                        alloc,
-                        |a| {
-                            let values = a.as_opt::<Decimal>()?;
-                            values
-                                .buffer_handle()
-                                .is_on_host()
-                                .then(|| values.buffer::<$t>())
-                        },
-                        i128::from,
-                    )?
-                };
-            }
+            let column = Column(array, alloc);
             let out = match dtype.canonical_values_type() {
-                DecimalType::I8 => widen!(i8),
-                DecimalType::I16 => widen!(i16),
-                DecimalType::I32 => widen!(i32),
-                DecimalType::I64 => widen!(i64),
+                DecimalType::I8 => column.decimal::<i8, _>(i128::from)?,
+                DecimalType::I16 => column.decimal::<i16, _>(i128::from)?,
+                DecimalType::I32 => column.decimal::<i32, _>(i128::from)?,
+                DecimalType::I64 => column.decimal::<i64, _>(i128::from)?,
                 _ => return None,
             };
             Some(out.and_then(|out| {
@@ -122,18 +102,7 @@ fn direct(
         (DType::Primitive(p, _), dt) if array.is::<Chunked>() || array.is::<Packed>() => {
             macro_rules! primitive {
                 ($t:ty, $array:ty) => {{
-                    let out = collect(
-                        array,
-                        alloc,
-                        |a| {
-                            let values = a.as_opt::<Primitive>()?;
-                            values
-                                .buffer_handle()
-                                .is_on_host()
-                                .then(|| values.to_buffer::<$t>())
-                        },
-                        std::convert::identity,
-                    )?;
+                    let out = Column(array, alloc).primitive::<$t>()?;
                     Some(out.map(|out| {
                         Arc::new(<$array>::new(out.into_arrow_scalar_buffer(), None)) as ArrowArray
                     }))
@@ -151,81 +120,6 @@ fn direct(
         }
         _ => None,
     }
-}
-
-enum Indices {
-    Expanded(Buffer<u32>),
-    Packed(PackedData),
-}
-
-fn collect<T: Copy, U: Copy + 'static>(
-    array: &ArrayRef,
-    alloc: &BufferAllocatorRef,
-    buffer: impl Fn(&ArrayRef) -> Option<Buffer<T>>,
-    convert: impl Fn(T) -> U + Copy,
-) -> Option<VortexResult<Buffer<U>>> {
-    let page = |part: &ArrayRef| {
-        if let Some(packed) = part.as_opt::<Packed>()
-            && let [Some(entries)] = part.slots()
-        {
-            return Some((
-                buffer(entries)?,
-                Some(Indices::Packed(packed.data().clone())),
-            ));
-        }
-        let (values, codes) = if let Some(d) = part.as_opt::<Dict>() {
-            let codes = d.codes().as_opt::<Primitive>()?;
-            if codes.ptype() != PType::U32
-                || !codes.buffer_handle().is_on_host()
-                || !all_valid(d.codes())
-            {
-                return None;
-            }
-            if !all_valid(d.values()) {
-                return None;
-            }
-            (
-                buffer(d.values())?,
-                Some(Indices::Expanded(codes.to_buffer::<u32>())),
-            )
-        } else {
-            if !all_valid(part) {
-                return None;
-            }
-            (buffer(part)?, None)
-        };
-        Some((values, codes))
-    };
-    let pages: SmallVec<[_; 1]> = if let Some(parts) = array.as_opt::<Chunked>() {
-        parts.iter_chunks().map(page).collect::<Option<_>>()?
-    } else {
-        smallvec![page(array)?]
-    };
-    let mut out = alloc.with_capacity(array.len());
-    for (entries, codes) in pages {
-        let values = entries.as_slice();
-        let lookup = |idx: u32| values.get(idx as usize).copied().map(convert);
-        let result = match codes {
-            Some(Indices::Packed(packed)) => packed.append(&mut out, lookup),
-            Some(Indices::Expanded(codes)) => {
-                Destination::new(&mut out, &Mask::AllTrue(codes.len()))
-                    .append(codes.as_slice(), lookup)
-            }
-            None => Destination::new(&mut out, &Mask::AllTrue(values.len()))
-                .append(values, |v| Some(convert(v))),
-        };
-        if let Err(error) = result {
-            return Some(Err(error));
-        }
-    }
-    Some(Ok(out.freeze()))
-}
-
-fn all_valid(array: &ArrayRef) -> bool {
-    matches!(
-        array.validity(),
-        Ok(Validity::NonNullable | Validity::AllValid)
-    )
 }
 
 #[cfg(test)]
