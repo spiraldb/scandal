@@ -125,10 +125,18 @@ pub fn array_to_record_batch(
     export_opts: &ArrowExportOptions,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<RecordBatch> {
-    let arrow_arr = match target_struct_field {
-        Some(field) => array.export_struct(field, export_opts, exec_ctx)?,
-        None => array.execute_arrow_with_options(None, export_opts, exec_ctx)?,
+    let default;
+    let field = match target_struct_field {
+        Some(field) => field,
+        None => {
+            default = exec_ctx
+                .session()
+                .arrow()
+                .default_arrow_export_field(array.dtype())?;
+            &default
+        }
     };
+    let arrow_arr = array.export_struct(field, export_opts, exec_ctx)?;
     let sa = arrow_arr
         .as_any()
         .downcast_ref::<StructArray>()
