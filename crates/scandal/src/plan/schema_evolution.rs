@@ -155,7 +155,7 @@ impl SchemaEvolution {
         vortex_ensure!(table_dtype.is_struct(), "expected table struct");
         Ok(Self {
             file_defaults: FxHashMap::default(),
-            root: Arc::new(TargetField::new("", table_dtype)),
+            root: Arc::new(TargetField::new(Arc::<str>::default(), table_dtype)),
             plain: true,
         })
     }
@@ -165,7 +165,11 @@ impl SchemaEvolution {
     pub fn from_fields(fields: Vec<TargetField>, nullability: Nullability) -> Self {
         Self {
             file_defaults: FxHashMap::default(),
-            root: Arc::new(TargetField::structure("", fields, nullability)),
+            root: Arc::new(TargetField::structure(
+                Arc::<str>::default(),
+                fields,
+                nullability,
+            )),
             plain: false,
         }
     }
