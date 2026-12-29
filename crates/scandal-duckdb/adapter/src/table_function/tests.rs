@@ -3,7 +3,7 @@
 
 use super::{Cardinality, ColumnFacts, cardinality};
 use prost::Message;
-use scandal_next::condition::membership::integer_in_list;
+use scandal::condition::membership::integer_in_list;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -128,7 +128,7 @@ fn replay_replaces_only_the_cloned_scans_null_proof() -> VortexResult<()> {
     let rejects = |state: &BindState| {
         state
             .estimate(Cardinality::Estimate(10), |_| ColumnFacts::default())
-            .rejects_null(scandal_next::plan::FieldOrdinal(0))
+            .rejects_null(scandal::plan::FieldOrdinal(0))
     };
     let filter = gt(col("k"), lit(0i32));
     bind.filters.advisory.push(filter.clone());

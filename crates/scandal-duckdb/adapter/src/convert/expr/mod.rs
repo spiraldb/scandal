@@ -13,7 +13,7 @@ pub use self::functions::try_from_projection_expression;
 use self::functions::integer_cast;
 use self::functions::try_from_bound_function;
 
-use scandal_next::condition::membership::in_list_of;
+use scandal::condition::membership::in_list_of;
 use tracing::debug;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;

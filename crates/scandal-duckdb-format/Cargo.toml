@@ -1,0 +1,35 @@
+[package]
+name = "scandal-duckdb-format"
+description = "DuckDB file reader for the scandal scan engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rustc-hash = { workspace = true }
+vortex-temporal.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+scandal = { path = "../scandal" }
+smallvec = { workspace = true }
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-session = { workspace = true }
+zstd = "0.14"
+
+[dev-dependencies]
+arrow-cast.workspace = true
+scandal = { path = "../scandal", features = ["audit", "counters"] }
+arrow-array = { workspace = true }
+arrow-row = { workspace = true }
+arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
+parquet = { workspace = true }
+tempfile = { workspace = true }
+vortex-arrow = { workspace = true }
+vortex-expr = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 // Both native providers require their own DataFusion version.
 #[allow(dead_code)]
-#[path = "../crates/scandal-next-datafusion/examples/compare/rows.rs"]
+#[path = "../crates/scandal-datafusion/examples/compare/rows.rs"]
 mod rows;
 
 use datafusion::prelude::*;

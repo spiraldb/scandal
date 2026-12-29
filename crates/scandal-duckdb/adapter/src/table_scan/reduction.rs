@@ -2,7 +2,7 @@
 //! DuckDB workers merge scalar partials and only the last successful caller emits.
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use scandal_next::kernel::group_by::PartialMerger;
+use scandal::kernel::group_by::PartialMerger;
 use vortex::array::ExecutionCtx;
 use vortex::error::{VortexError, VortexExpect, VortexResult, vortex_err};
 #[cfg(test)]
@@ -12,7 +12,7 @@ use vortex::{
 };
 
 use super::ReaderScan;
-use super::next::{Host, Local};
+use super::scan::{Host, Local};
 use crate::duckdb::DataChunkRef;
 use crate::native_io::{Polled, Waiting};
 use crate::table_function::{ColumnAggregate, write_aggregates};
@@ -187,7 +187,7 @@ fn an_abandoned_call_cannot_hold_the_last_partial() -> VortexResult<()> {
 
 #[cfg(test)]
 fn count_reduction() -> VortexResult<Reduction> {
-    let merger = PartialMerger::new(&[scandal_next::plan::AggRequest::row_count()], |_| true)?;
+    let merger = PartialMerger::new(&[scandal::plan::AggRequest::row_count()], |_| true)?;
     Ok(Reduction::new(merger, vec![]))
 }
 

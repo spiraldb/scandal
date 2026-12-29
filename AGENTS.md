@@ -1,7 +1,7 @@
 # AGENTS.md — `vortex-scandal` Engineering Standards
 
 1. **Concrete plans and plain Rust traits**:
-   - A plan is a concrete tree (`Plan`, `ColumnPlan`). Use normal Rust traits where polymorphism is needed: `FileFormat`, `TableFormat` and `Table` in `crates/scandal-next/src/format.rs`, `Codec` in `crates/scandal-next/src/plan.rs`.
+   - A plan is a concrete tree (`Plan`, `ColumnPlan`). Use normal Rust traits where polymorphism is needed: `FileFormat`, `TableFormat` and `Table` in `crates/scandal/src/format.rs`, `Codec` in `crates/scandal/src/plan.rs`.
    - **Zero manual VTables** — use standard Rust traits cleanly.
 2. **Idiomatic, Discoverable Rust**:
    - Aim for canonical, high-quality, idiomatic Rust on par with `parquet-rs` and DataFusion.
@@ -10,9 +10,9 @@
    - Use state-machine `enum`s naturally where phases benefit from exhaustive matching, not as forced ceremony.
 3. **Sans-IO execution core**:
    - Whatever needs bytes returns a value that is ready or names what is missing (`Cell`, `Lookup`). Planning, scheduling and decoding hold no futures. The only async code drives a host's own calls when it opens a table.
-   - Keep syscalls, blocking locks across waits, runtime spawns and clock reads out of the engine. Hosts pass timestamps as explicit `u64` nanoseconds. See `crates/scandal-next-datafusion/src/host.rs` for an example.
+   - Keep syscalls, blocking locks across waits, runtime spawns and clock reads out of the engine. Hosts pass timestamps as explicit `u64` nanoseconds. See `crates/scandal-datafusion/src/host.rs` for an example.
 4. **Isolated pure `kernel/` modules**:
-   - Row sets, searches, grouping, estimation and similar algorithms sit in synchronous zero-I/O code in `crates/scandal-next/src/kernel/` and `crates/scandal-next-core/src/row_set/`, for direct differential testing and benchmarking.
+   - Row sets, searches, grouping, estimation and similar algorithms sit in synchronous zero-I/O code in `crates/scandal/src/kernel/` and `crates/scandal-core/src/row_set/`, for direct differential testing and benchmarking.
 5. **High-Signal Testing Only**:
    - Ban trivial getter tests, mock tautologies, and duplicate happy-path cases.
    - Invest in differential property tests on `kernel/` against brute-force oracles across skewed selectivities (`0%`, `0.1%`, `50%`, `99.9%`, `100%`), simulated scans with injected faults, and Loom models for concurrency changes. See the Loom job in `.github/workflows/ci.yml` for target-scoped flags and log verification.
@@ -53,7 +53,7 @@
     - In prose the name is ScanDAL, the scanning data access layer. Crates, functions, commands and the repository keep the lowercase `scandal`.
     - Judge remote storage by reads, bytes and the number of waits in sequence.
 11. **Working with several agents**
-    - The orchestrator decides, checks claims against code and data, and integrates. Before accepting a design, compare it line by line with `docs/next/owner.md` where that page exists. Departing from it is a question for the owner.
+    - The orchestrator decides, checks claims against code and data, and integrates. Before accepting a design, compare it line by line with `docs/REQUIREMENTS.md`. Departing from it is a question for the owner.
     - Give each task to the agent that suits it: reading and review to one that needs no cores, small bounded changes to a cheap one, scheduling, memory and pricing to the strongest. Cores are the scarce resource, so limit how many jobs build at once.
     - A brief states the goal, what must stay right and when to stop. It asks for no measurement matrices. Agents commit the first working state early and run targeted tests plus the one generator that covers the change.
     - One independent review per risky change, at its first working commit. Full suites, clippy and the query comparison run once, on the merged branch.

@@ -23,7 +23,7 @@ fn positions() -> VortexResult<()> {
                 .is_err()
         );
         let table = format!("next_{format}('{path}', position='addr')");
-        conn.query(&format!("select * from next_take_{format}('{path}',(select 0::ubigint x),position='x',union_by_name=true)"))?;
+        conn.query(&format!("select * from scandal_take_{format}('{path}',(select 0::ubigint x),position='x',union_by_name=true)"))?;
         let input =
             "(select i::ubigint addr,s from (values(6,0),(1,1),(6,2),(null,3),(8,4)) t(i,s))";
         let other = dir.path().join(format!("other.{format}"));
@@ -43,7 +43,7 @@ fn positions() -> VortexResult<()> {
             ),
             (
                 format!(
-                    "select x from next_take_{format}({files}, (select ({}+2)::ubigint p),position='p')",
+                    "select x from scandal_take_{format}({files}, (select ({}+2)::ubigint p),position='p')",
                     stride
                 ),
                 vec![10],
@@ -54,7 +54,7 @@ fn positions() -> VortexResult<()> {
             ),
             (
                 format!(
-                    "select count(*) from next_take_{format}('{path}', (select (i%9)::ubigint addr from range(4500) t(i)),position='addr')"
+                    "select count(*) from scandal_take_{format}('{path}', (select (i%9)::ubigint addr from range(4500) t(i)),position='addr')"
                 ),
                 vec![4000],
             ),
@@ -73,18 +73,18 @@ fn positions() -> VortexResult<()> {
             ),
             (
                 format!(
-                    "select s::bigint from next_take_{format}('{path}',{input},position='addr') order by s"
+                    "select s::bigint from scandal_take_{format}('{path}',{input},position='addr') order by s"
                 ),
                 vec![0, 1, 2],
             ),
             (
                 format!(
-                    "select x*10+s from next_take_{format}('{path}',{input},position='addr') order by s"
+                    "select x*10+s from scandal_take_{format}('{path}',{input},position='addr') order by s"
                 ),
                 vec![60, 11, 62],
             ),
         ] {
-            let count = &NATIVE_IO_STATS.next_rows;
+            let count = &NATIVE_IO_STATS.scan_rows;
             let before = count.load(Ordering::Relaxed);
             let mut got = vec![];
             for chunk in conn.query(&sql)? {
@@ -113,7 +113,7 @@ fn positions() -> VortexResult<()> {
     let (a, b) = (a.display(), b.display());
     let mut token = String::new();
     for chunk in conn.query(&format!(
-        "select revision from next_revision_parquet(['{a}','{b}'],union_by_name=true)"
+        "select revision from scandal_revision_parquet(['{a}','{b}'],union_by_name=true)"
     ))? {
         let ExtractedValue::Varchar(value) = chunk
             .get_vector(0)
@@ -127,16 +127,16 @@ fn positions() -> VortexResult<()> {
     }
     assert!(!token.is_empty());
     conn.query(&format!(
-        "select p from next_parquet(['{a}','{b}'],position='p',revision='{token}')"
+        "select p from scandal_parquet(['{a}','{b}'],position='p',revision='{token}')"
     ))?;
-    let err=conn.query(&format!("select x from next_take_parquet(['{b}','{a}'],(select 1::ubigint p),position='p',revision='{token}')")).unwrap_err();
+    let err=conn.query(&format!("select x from scandal_take_parquet(['{b}','{a}'],(select 1::ubigint p),position='p',revision='{token}')")).unwrap_err();
     assert!(err.to_string().contains("Stale position revision"), "{err}");
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../scandal-next-iceberg/tests/data/address"
+        "/../scandal-iceberg/tests/data/address"
     );
     let sql = format!(
-        "select x from next_take_iceberg('{path}',(select i::ubigint addr from range(10) t(i)),position='addr')"
+        "select x from scandal_take_iceberg('{path}',(select i::ubigint addr from range(10) t(i)),position='addr')"
     );
     let mut count = 0;
     for chunk in conn.query(&sql)? {

@@ -40,8 +40,8 @@ use crate::table_scan::table_scan_bind;
 use crate::table_scan::table_scan_init_global;
 use crate::table_scan::table_scan_init_local;
 use crate::table_scan::table_scan_scan;
-use scandal_next::plan::FloatOrder;
-use scandal_next::scan::{OrderKey, TopN};
+use scandal::plan::FloatOrder;
+use scandal::scan::{OrderKey, TopN};
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
@@ -203,7 +203,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_expression(
 /// # Safety
 /// The optimizer holds a live table scan bind throughout this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_vx_next_rows(bind: *const c_void) -> bool {
+pub unsafe extern "C-unwind" fn duckdb_vx_scan_rows(bind: *const c_void) -> bool {
     let Some(bind) = (unsafe { bind.cast::<BindState>().as_ref() }) else {
         return false;
     };
@@ -641,7 +641,7 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
     };
     let rows = match ids {
         Selection::IncludeByIndex(ids) => {
-            let Ok(rows) = scandal_next::kernel::RowSet::from_indices(
+            let Ok(rows) = scandal::kernel::RowSet::from_indices(
                 ids.as_slice()
                     .iter()
                     .copied()
@@ -653,7 +653,7 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
             rows
         }
         _ => match range {
-            Some(r) => scandal_next::kernel::RowSet::from_range(r),
+            Some(r) => scandal::kernel::RowSet::from_range(r),
             None => return false,
         },
     };

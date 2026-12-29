@@ -10,11 +10,11 @@ use std::sync::{Arc, Weak};
 
 use crate::native_io::WaitQueue;
 use parking_lot::{Condvar, Mutex};
-use scandal_next::files::Reader as FileReader;
-use scandal_next::scan::{QueuedReader, Read, ReaderQueue, Scan};
+use scandal::files::Reader as FileReader;
+use scandal::scan::{QueuedReader, Read, ReaderQueue, Scan};
 use vortex::error::{VortexResult, vortex_err};
 
-use super::next::{File, now};
+use super::scan::{File, now};
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 use crate::native_io::{FsFile, NATIVE_IO_STATS, panic_message};
@@ -325,7 +325,7 @@ fn scheduling_does_not_hold_the_drain_lock() {
 fn output_passes_the_consumed_reader_wake() {
     let bells = Arc::new(Bells::new(2));
     let target = Arc::clone(&bells);
-    let ask = scandal_next_core::work::Ask::new(move || target.ring_one());
+    let ask = scandal_core::work::Ask::new(move || target.ring_one());
     let _parked: Vec<_> = bells
         .0
         .iter()

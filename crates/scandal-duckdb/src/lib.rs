@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
-use scandal_next::session::ScanSessionExt;
+use scandal::session::ScanSessionExt;
 use vortex::VortexSessionDefault;
 use vortex::cloud::Registry;
 use vortex::editions::CORE_2026_08_3;

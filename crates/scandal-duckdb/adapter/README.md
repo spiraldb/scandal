@@ -3,7 +3,7 @@
 Register ScanDAL readers in an embedded DuckDB application or a standalone extension. The host supplies its readers and the session they share.
 
 ```rust
-db.register_next_formats(session, Formats::new().file(reader).table(catalog))?;
+db.register_formats(session, Formats::new().file(reader).table(catalog))?;
 ```
 
 Each reader installs one SQL function. File functions accept a path, glob or path list. A table function takes a location, required arguments in declaration order and optional arguments by name. If a file and table share a name, the file function gains the suffix `_file`.

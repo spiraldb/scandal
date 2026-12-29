@@ -4,13 +4,13 @@
 > A decision settles rows. The last intersecting decision releases a projection page. Delivery retires the rows.
 
 Approximate code lines excluding tests, blanks, and comments. Entries overlap.
-Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crates/scandal-next-core/src/`) or a crate name. `S` = `execution/evaluation/scheduler`.
+Paths are relative to `crates/scandal/src/` unless prefixed with `K` (`crates/scandal-core/src/`) or a crate name. `S` = `execution/evaluation/scheduler`.
 
 ## Plans, formats, and files
 
 | Concept | Job and consumer | Where | Lines |
 | --- | --- | --- | ---: |
-| [Format, Formats](FORMATS.md) | Select file readers once and bind physical columns for tables. | `format.rs`, `plan/file.rs`, `scandal-next-formats` | 320 |
+| [Format, Formats](FORMATS.md) | Select file readers once and bind physical columns for tables. | `format.rs`, `plan/file.rs`, `scandal-formats` | 320 |
 | Plan, ColumnPlan, Shape, Children | Formats give the planner a typed tree. Only row nodes can delete. Concat ends locate resident or lazy children. | `plan.rs` | 1,040 |
 | Directory, Names | Bind file ordinals to sparse row addresses, align schemas, and add path constants. | `plan/directory.rs` | 290 |
 | Object, Files, Pins, Reader | Bind and host readers agree on a revision. A reader alone owns its checked handle. | `files.rs`, `plan/objects.rs` | 200 |
@@ -94,13 +94,13 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Gather, Ready, Recent | Admit announced batches in order, queue blocks and publications, retain through the last interested batch, and retire on delivery or cancellation. | `gather/mod.rs` | 725 |
 | Hit, Block, Delivery | Route physical lanes through files and deletes. Scatter by original ordinal, preserving repeats and reporting holes. | `gather/{block,output}.rs` | 1,030 |
 | Load, Bind, Landed | A parser names missing inputs. Each host pull subtracts delivered and flying bytes, joins one range, and takes credit. Only started calls can wait. | `seam/load.rs` | 340 |
-| Take, TakeBatch | Announce and cancel between calls to `next_batch`. The caller polls reads. Return Arrow rows and missing ordinals. | `scandal-next-datafusion/src/take.rs` | 180 |
-| NextExec, PositionJoin, PositionGather | A scan can emit a named position. A bare inner address equality can feed Gather from one input. | `scandal-next-datafusion/src/exec/position.rs` | 220 |
+| Take, TakeBatch | Announce and cancel between calls to `next_batch`. The caller polls reads. Return Arrow rows and missing ordinals. | `scandal-datafusion/src/take.rs` | 180 |
+| ScandalExec, PositionJoin, PositionGather | A scan can emit a named position. A bare inner address equality can feed Gather from one input. | `scandal-datafusion/src/exec/position.rs` | 220 |
 
 ## Workspace boundaries and lints
 
 - **Separate DuckDB workspace:** the main Cargo workspace (Rust 2024, `rust-version = 1.95`) excludes `crates/scandal-duckdb`, which keeps its own `Cargo.lock` because it builds and links DuckDB.
-- **Inward dependency boundary:** `.github/scripts/format-dependencies.sh` enforces that `scandal-next`, `scandal-next-core`, host adapters (`scandal-next-datafusion`, `scandal-duckdb-adapter`, `scandal-next-polars`), and table formats (`scandal-next-iceberg`, `scandal-next-delta`, `scandal-next-lance-table`) do not take normal dependencies on concrete file format readers.
+- **Inward dependency boundary:** `.github/scripts/format-dependencies.sh` enforces that `scandal`, `scandal-core`, host adapters (`scandal-datafusion`, `scandal-duckdb-adapter`, `scandal-polars`), and table formats (`scandal-iceberg`, `scandal-delta`, `scandal-lance-table`) do not take normal dependencies on concrete file format readers.
 - **Workspace lints:** `Cargo.toml` and `clippy.toml` deny `unwrap_used`, `expect_used`, `panic`, `clone_on_ref_ptr`, `redundant_clone`, `cast_possible_truncation`, `tests_outside_test_module`, `std::collections::{HashMap, HashSet}`, `std::sync::{Mutex, RwLock}`, `Result::and`, and `std::thread::available_parallelism`.
 - **Slot, seat, and read-queue ownership:** in `K/work/coverage.rs` and `S/file.rs`, registering the first waiter on a `Slot` queues its maker under the slot lock (no orphan pending slots), `Worker::drop` disarms its seat and hands off consumed wakes before reuse, and read queues hold weak references so `LIMIT` revokes waits per page, proof, or directory without fake landings.
 

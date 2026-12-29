@@ -36,7 +36,7 @@
 
     <h2 id="stretches">Stretches, slots and zero futures</h2>
     <p id="morsels">There are no Rust <code>Future</code>s inside ScanDAL’s core. Keeping state machines explicit and synchronous keeps every frontier visible, lets us model concurrency directly with Loom, and avoids hiding dependencies inside opaque async stacks.</p>
-    <p>Three small primitives in <code>scandal-next-core</code> coordinate everything:</p>
+    <p>Three small primitives in <code>scandal-core</code> coordinate everything:</p>
     <ul>
       <li><strong><a class="term" data-term="stretch" href="glossary.html#g-stretch"><code>Stretch</code></a> and <code>Partition</code>:</strong> a <code>Partition</code> divides a file or group into contiguous stretches, verifies contiguous claims and delivery, guarantees each stretch settles exactly once, and counts coverage over intersecting projection pages.</li>
       <li><strong><a class="term" data-term="slot" href="glossary.html#g-slot"><code>Slot</code></a>:</strong> every shared byte span or <code>Cell</code> value has one <code>Slot</code> with a single maker and any number of subscribing continuations.</li>

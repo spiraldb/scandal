@@ -148,10 +148,10 @@ fn counters() -> [u64; 8] {
         &IO.file_reads,
         &IO.file_bytes,
         &IO.parked,
-        &IO.next_advice,
-        &IO.next_migrations,
-        &IO.next_rows,
-        &IO.next_bytes,
+        &IO.scan_advice,
+        &IO.scan_migrations,
+        &IO.scan_rows,
+        &IO.scan_bytes,
         &IO.reads_elsewhere,
     ]
     .map(|counter| counter.load(Ordering::Relaxed))

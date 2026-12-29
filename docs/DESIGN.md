@@ -6,7 +6,7 @@ ScanDAL splits columnar scanning across three strict boundaries:
 - **ScanDAL** decides which optional work to perform, in what order, how far to refine, how much I/O to keep in flight, and when to decode.
 - **Hosts** supply workers, I/O, memory limits, and a monotonic nanosecond clock.
 
-The scan core (`scandal-next-core`, `scandal-next`, `scandal-next-list`) starts no threads, tasks, timers, or runtimes and performs no I/O.
+The scan core (`scandal-core`, `scandal`, `scandal-list`) starts no threads, tasks, timers, or runtimes and performs no I/O.
 
 ## 1. Declarative plans and cells
 
@@ -142,13 +142,13 @@ For bind-time footers and table listings, `seam::Load` uses the same `Read` toke
 
 A physical position identifies a file and physical row within the `Directory` bound at open time. Deletes leave holes without renumbering. A saved position remains valid only for the same ordered file names and revisions; overwriting files in place is unsupported.
 
-SQL exposes a position column only when requested. Literal position predicates restrict `Query::rows`. DataFusion rewrites bare inner equalities on the position column into `Gather` (`PositionJoin` / `Take`); DuckDB exposes `next_take_*` table functions.
+SQL exposes a position column only when requested. Literal position predicates restrict `Query::rows`. DataFusion rewrites bare inner equalities on the position column into `Gather` (`PositionJoin` / `Take`); DuckDB exposes `scandal_take_*` table functions.
 
 `Gather` is a separate operator from `Scan` because unioning announced batches into a full-file scan delays the first batch behind full planning and retains excess decoded memory. It shares reads and decodes across announced batches of arbitrary positions. Complete aligned resident columns share a scatter map; gaps, partial coverage, and deletes go through the plan, expanding only to codec blocks (`Codec::block_end`) wanted by announced users within available credit. Deliveries preserve duplicate input positions and report missing input ordinals.
 
 ## 9. Host bindings
 
-- **DataFusion (`scandal-next-datafusion`):** partitions poll one shared `Scan`. Local reads run on Tokio blocking workers that loop while reads remain wanted, reusing one file handle per file and re-checking its revision after each read. Remote reads use `object_store` futures with revision checks. Scans share a `Memory` bank keyed by the task memory pool. Dropping the last unfinished partition stops reads; a late partition can resume only if no batch has left the scan.
+- **DataFusion (`scandal-datafusion`):** partitions poll one shared `Scan`. Local reads run on Tokio blocking workers that loop while reads remain wanted, reusing one file handle per file and re-checking its revision after each read. Remote reads use `object_store` futures with revision checks. Scans share a `Memory` bank keyed by the task memory pool. Dropping the last unfinished partition stops reads; a late partition can resume only if no batch has left the scan.
 - **DuckDB (`scandal-duckdb`):** uses DuckDB’s `FileSystem` and a `Memory` bank keyed by its buffer manager and memory limit. Local pipeline workers pull reads inline; remote reads run on DuckDB’s `AsyncPool` (or inline if no async threads exist). Blocked pipelines resume via DuckDB’s interrupt state; global teardown drains the executor before releasing files.
 
 See [`HOSTS.md`](HOSTS.md) for host integration details and [`FORMATS.md`](FORMATS.md) for the format author guide.

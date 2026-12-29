@@ -21,7 +21,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "scan_state.hpp"
 
-extern "C" bool duckdb_vx_next_rows(const void *bind);
+extern "C" bool duckdb_vx_scan_rows(const void *bind);
 
 #include <algorithm>
 
@@ -367,7 +367,7 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         }
 
         const auto &bound_unnest = unnest.expressions[0]->Cast<BoundUnnestExpression>();
-        if (!aliases.empty() && !duckdb_vx_next_rows(table_scan_ffi_bind(get.bind_data.get()))) {
+        if (!aliases.empty() && !duckdb_vx_scan_rows(table_scan_ffi_bind(get.bind_data.get()))) {
             return op;
         }
         if (value->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {

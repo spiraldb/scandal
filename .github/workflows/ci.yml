@@ -85,7 +85,7 @@ jobs:
           python -m pip install deltalake==1.7.0 pyarrow==27.0.0 polars==2.2.0 duckdb==2.0.1
           export DELTA_PYTHON="$VIRTUAL_ENV/bin/python"
           export SCANDAL_CASE_COUNT=2000
-          cargo test --profile ci --locked -p scandal-next-delta --test snapshot -- --ignored checkpoints generated_delta
+          cargo test --profile ci --locked -p scandal-delta --test snapshot -- --ignored checkpoints generated_delta
           PYO3_BUILD_EXTENSION_MODULE=1 cargo build --profile ci --locked -p scandal-python
           cp "${CARGO_TARGET_DIR:-target}/ci/lib_native.so" python/scandal/scandal/_native.so
           PYTHONPATH=python/scandal python -m unittest discover -s python/scandal/tests
@@ -111,18 +111,18 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: loom
-      - name: Loom models of scandal-next
+      - name: Loom models of scandal
         shell: bash
         run: |
-          cargo test --profile ci --locked -p scandal-next --features loom --lib loom_ \
-            -- values::models:: --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-next.log"
-          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-next.log" scan::readers::models values::models
-      - name: Loom models of scandal-next-core
+          cargo test --profile ci --locked -p scandal --features loom --lib loom_ \
+            -- values::models:: --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-engine.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-engine.log" scan::readers::models values::models
+      - name: Loom models of scandal-core
         shell: bash
         run: |
-          cargo test --profile ci --locked -p scandal-next-core --features loom --lib loom_ \
-            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-next-core.log"
-          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-next-core.log" link work::tests::models
+          cargo test --profile ci --locked -p scandal-core --features loom --lib loom_ \
+            -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-core.log"
+          scripts/check-loom-log.sh "$RUNNER_TEMP/loom-core.log" link work::tests::models
       - name: DuckDB adapter waiter models
         # event-listener reserves cfg(loom) for its own test build.
         env:

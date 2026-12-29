@@ -44,7 +44,7 @@ jobs:
           mkdir -p "$SCANDAL_CASE_DIR"
           export START=$((GITHUB_RUN_NUMBER * 1000000 + offset)) CASES=$count
           echo "START=$START CASES=$CASES" | tee "$SCANDAL_CASE_DIR/range.log"
-          cargo test --profile ci --locked -p scandal-next --test generated mixed -- --exact --nocapture \
+          cargo test --profile ci --locked -p scandal --test generated mixed -- --exact --nocapture \
             2>&1 | tee -a "$SCANDAL_CASE_DIR/range.log"
       - name: Retain input range and failures
         if: always()
@@ -76,7 +76,7 @@ jobs:
         # The pinned toolchain is stable; libFuzzer's instrumentation needs nightly flags.
         # LeakSanitizer is near free and, unlike no sanitizer, links the package's other tests.
         run: |
-          cargo bolero test fuzzed_cases -p scandal-next --rustc-bootstrap -T 20min -s leak -l 4096 \
+          cargo bolero test fuzzed_cases -p scandal --rustc-bootstrap -T 20min -s leak -l 4096 \
             --corpus-dir "$FUZZ/corpus" --crashes-dir "$FUZZ/crashes" --engine-args=-len_control=0
           test -z "$(ls -A "$FUZZ/crashes")"
       - name: Retain corpus, crashes and records
@@ -108,8 +108,8 @@ jobs:
         run: |
           mkdir -p "$SCANDAL_CASE_DIR"
           cargo test --profile ci --locked --tests --no-fail-fast --all-features \
-            -p scandal-next -p scandal-next-vortex -p scandal-next-parquet -p scandal-next-datafusion \
-            -p scandal-next-iceberg -p scandal-next-lance -p scandal-next-lance-table \
+            -p scandal -p scandal-vortex -p scandal-parquet -p scandal-datafusion \
+            -p scandal-iceberg -p scandal-lance-file -p scandal-lance-table \
             -- --nocapture 2>&1 | tee "$SCANDAL_CASE_DIR/hosts.log"
       - name: Concurrency models
         if: ${{ !cancelled() }}
@@ -118,7 +118,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg loom"
         run: |
-          cargo test --profile ci --locked -p scandal-next --features loom --lib loom_ \
+          cargo test --profile ci --locked -p scandal --features loom --lib loom_ \
             -- values::models:: --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/execution/loom.log"
           scripts/check-loom-log.sh "$RUNNER_TEMP/execution/loom.log" scan::readers::models values::models
       - name: Retain host and concurrency results

@@ -35,29 +35,29 @@
 FROM orders_p
 WHERE country = 'US' AND quantity &gt; 10</code></pre>
     <p>Lowering binds <code>country</code>, <code>quantity</code> and <code>price</code> to the root struct. Because <code>quantity</code> appears in both <code>filter</code> and <code>emit</code>, ScanDAL decodes each surviving <code>quantity</code> page once and reuses it in the multiplication, emitting a single partial sum state (<strong>28,750</strong>) for the host’s final aggregate operator to merge and finalize.</p>
-    <pre><code>use scandal_next::scan::{Config, Query, Scan, Wanted};
+    <pre><code>use scandal::scan::{Config, Query, Scan, Wanted};
 
 let scan = Scan::open(Arc::new(plan), query, config)?;
 let mut worker = scan.worker();
 // Drive worker.step(|| clock_ns()) and scan.next_read(clock_ns())</code></pre>
 
     <h2 id="drivers">DataFusion and DuckDB today</h2>
-    <p>DataFusion and DuckDB accept an explicit <code>Formats</code> registry. The executable chooses which file and table readers to include. A table and file can share a name. With both Lance readers registered, <code>next_lance</code> opens a dataset and <code>next_lance_file</code> opens a file. DuckDB exposes <code>next_take_lance</code> and <code>next_revision_lance</code> for physical addresses within a snapshot.</p>
+    <p>DataFusion and DuckDB accept an explicit <code>Formats</code> registry. The executable chooses which file and table readers to include. A table and file can share a name. With both Lance readers registered, <code>scandal_lance</code> opens a dataset and <code>scandal_lance_file</code> opens a file. DuckDB exposes <code>scandal_take_lance</code> and <code>scandal_revision_lance</code> for physical addresses within a snapshot.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Host</th><th>SQL functions &amp; entry points</th><th>Pushed down today</th><th>Current limits (be upfront)</th></tr></thead>
         <tbody>
           <tr>
-            <td data-th="Host"><strong>Apache DataFusion 56</strong><br>(<code>scandal-next-datafusion</code>)</td>
-            <td data-th="SQL functions &amp; entry points"><code>next_parquet</code>, <code>next_vortex</code>, <code>next_arrow</code>, <code>next_lance_file</code>, <code>next_duckdb</code>, <code>next_iceberg</code>, <code>next_lance</code>, plus <code>next_&lt;format&gt;</code>; <code>NextTable</code> + <code>register_rules</code>.</td>
+            <td data-th="Host"><strong>Apache DataFusion 56</strong><br>(<code>scandal-datafusion</code>)</td>
+            <td data-th="SQL functions &amp; entry points"><code>scandal_parquet</code>, <code>scandal_vortex</code>, <code>scandal_arrow</code>, <code>scandal_lance_file</code>, <code>scandal_duckdb</code>, <code>scandal_iceberg</code>, <code>scandal_lance</code>, plus <code>next_&lt;format&gt;</code>; <code>ScandalTable</code> + <code>register_rules</code>.</td>
             <td data-th="Pushed down today">Exact &amp; fallible-guarded filters, dynamic join filters with deferred probe fan-in, computed projections, scalar/grouped/<code>COUNT(DISTINCT)</code> aggregates, Top-N (including expression keys), single-partition <code>LIMIT</code>, <code>UNNEST</code>, directories/globs/<code>object_store</code> with <code>If-Match</code> checks, union-by-name, shared <code>Store</code>, cardinality/column stats, <code>Take</code> (<code>Gather</code>) and <code>PositionJoin</code>.</td>
             <td data-th="Current limits (be upfront)">No <code>FileFormatFactory</code> / <code>CREATE EXTERNAL TABLE</code>. No nested struct subfield projection pushdown. Soft memory bank (not DataFusion’s hard <code>MemoryReservation</code>). SQL table functions need a multi-thread Tokio runtime and do not expose Hive/<code>filename</code>/<code>allow_empty</code> options (<code>open_partitioned</code> is Rust-only).</td>
           </tr>
           <tr>
             <td data-th="Host"><strong>DuckDB v2.0</strong><br>(<code>scandal-duckdb</code>)</td>
-            <td data-th="SQL functions &amp; entry points"><code>next_parquet</code>, <code>next_vortex</code>, <code>next_arrow</code>, <code>next_lance_file</code>, <code>next_duckdb</code>, <code>next_iceberg</code>, <code>next_lance</code>, plus <code>next_&lt;format&gt;</code>, <code>next_revision_*</code> and <code>next_take_*</code>.</td>
-            <td data-th="Pushed down today">Static, complex &amp; struct-extract filters, dynamic join prefix-range filters, computed projections &amp; nested struct subfield projection, scalar/grouped/<code>DISTINCT</code> aggregates + metadata fast path, Top-N (column keys), <code>LIMIT</code>, <code>UNNEST</code>, physical-position late materialization &amp; <code>next_take_*</code>, DuckDB <code>FileSystem</code> + <code>AsyncPool</code>, <code>filename</code>/<code>hive_partitioning</code>/<code>allow_empty</code>/<code>union_by_name</code>, shared <code>Store</code>, <code>EXPLAIN ANALYZE</code> counters, query interrupts.</td>
-            <td data-th="Current limits (be upfront)">No progress bar (<code>progress()</code> returns <code>-1.0</code>). <code>next_lance</code> and <code>next_iceberg</code> take a single location each. <code>next_take_*</code> runs synchronously. No Bloom table filter pushdown. Top-N skips computed keys and dynamic-filter queries.</td>
+            <td data-th="SQL functions &amp; entry points"><code>scandal_parquet</code>, <code>scandal_vortex</code>, <code>scandal_arrow</code>, <code>scandal_lance_file</code>, <code>scandal_duckdb</code>, <code>scandal_iceberg</code>, <code>scandal_lance</code>, plus <code>next_&lt;format&gt;</code>, <code>scandal_revision_*</code> and <code>scandal_take_*</code>.</td>
+            <td data-th="Pushed down today">Static, complex &amp; struct-extract filters, dynamic join prefix-range filters, computed projections &amp; nested struct subfield projection, scalar/grouped/<code>DISTINCT</code> aggregates + metadata fast path, Top-N (column keys), <code>LIMIT</code>, <code>UNNEST</code>, physical-position late materialization &amp; <code>scandal_take_*</code>, DuckDB <code>FileSystem</code> + <code>AsyncPool</code>, <code>filename</code>/<code>hive_partitioning</code>/<code>allow_empty</code>/<code>union_by_name</code>, shared <code>Store</code>, <code>EXPLAIN ANALYZE</code> counters, query interrupts.</td>
+            <td data-th="Current limits (be upfront)">No progress bar (<code>progress()</code> returns <code>-1.0</code>). <code>scandal_lance</code> and <code>scandal_iceberg</code> take a single location each. <code>scandal_take_*</code> runs synchronously. No Bloom table filter pushdown. Top-N skips computed keys and dynamic-filter queries.</td>
           </tr>
         </tbody>
       </table>
@@ -69,16 +69,16 @@ let ctx = SessionContext::new_with_state(state);
 register_table_functions(&amp;ctx, Formats::new().file(Parquet).file(DuckDb))?;
 
 let df = ctx
-    .sql("SELECT COUNT(*) FROM next_parquet('data/lineitem.parquet') WHERE l_quantity &lt; 24")
+    .sql("SELECT COUNT(*) FROM scandal_parquet('data/lineitem.parquet') WHERE l_quantity &lt; 24")
     .await?;</code></pre>
 
     <h3 id="rank">Physical positions and late materialization in SQL</h3>
-    <p>Both hosts let a narrow scan emit physical positions and pass them back into <code>Gather</code> for late materialization. In DuckDB, for instance, a query can filter first and fetch wide columns afterward with <code>next_take_parquet</code>:</p>
+    <p>Both hosts let a narrow scan emit physical positions and pass them back into <code>Gather</code> for late materialization. In DuckDB, for instance, a query can filter first and fetch wide columns afterward with <code>scandal_take_parquet</code>:</p>
     <pre><code>CREATE TABLE hits AS
-  SELECT pos FROM next_parquet('data/lineitem.parquet', position := 'pos')
+  SELECT pos FROM scandal_parquet('data/lineitem.parquet', position := 'pos')
   WHERE l_orderkey = 1;
 
-SELECT * FROM next_take_parquet(
+SELECT * FROM scandal_take_parquet(
   'data/lineitem.parquet',
   (SELECT pos FROM hits),
   position := 'pos'
@@ -87,7 +87,7 @@ SELECT * FROM next_take_parquet(
 
     <h2 id="metrics">What stays in the host plan</h2>
     <pre><code>FinalAggregate SUM(partial_0)     1 partial in, 1 row out
-└─ NextScan orders_p              8 rows in, 1 partial out
+└─ ScandalExec orders_p              8 rows in, 1 partial out
    Filter    country = 'US' AND quantity &gt; 10
    Emit      Aggregate SUM(price * quantity)</code></pre>
     <p>In the packed copy of file P, filter inputs occupy <code>[0, 17)</code> and surviving prices occupy <code>[40, 56)</code> and <code>[64, 72)</code>—41 useful bytes, or 49 bytes across two pulled reads when the live link bridges the 8-byte gap at row 4. Only the single partial sum crosses into the query engine.</p>

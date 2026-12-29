@@ -3,10 +3,8 @@
 
 //! Optional hash-join prefilter. Only DuckDB's hash table can confirm a match.
 
-use scandal_next::condition::MayContain;
-use scandal_next::plan::{
-    Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId, ScalarFnVTable,
-};
+use scandal::condition::MayContain;
+use scandal::plan::{Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId, ScalarFnVTable};
 use std::fmt;
 use std::ptr;
 use vortex::array::arrays::{BoolArray, PrimitiveArray};

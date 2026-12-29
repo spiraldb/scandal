@@ -89,7 +89,7 @@ LIMIT 10</code></pre>
 
     <h2 id="program">Binding a scan</h2>
     <p>Calling <code>Scan::open</code> binds the query once into a <code>Program</code>: resolving shared column ordinals, attaching delete visibility as a leading required condition whenever the plan has deletes, splitting conjuncts and preparing per-field proof tables and cost ledgers. The underlying <code>Arc&lt;Plan&gt;</code> stays untouched and reusable by other scans.</p>
-    <pre><code>use scandal_next::scan::{Config, Query, Scan, Wanted};
+    <pre><code>use scandal::scan::{Config, Query, Scan, Wanted};
 
 let scan = Scan::open(Arc::new(plan), query, config)?;
 let mut worker = scan.worker();</code></pre>

@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use super::reduction::{Measure, Reduction};
-use scandal_next::plan::AggRequest;
-use scandal_next::plan::IntegerSum;
-use scandal_next::plan::NullableSum;
-use scandal_next::plan::SumWidth;
+use scandal::plan::AggRequest;
+use scandal::plan::IntegerSum;
+use scandal::plan::NullableSum;
+use scandal::plan::SumWidth;
 use tracing::debug;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::NumericalAggregateOpts;

@@ -26,7 +26,7 @@
     <p>To finish the delivery head and release both the 80 MiB compressed input and the 24 MiB ordered backlog, the decoder needs 16 MiB of new output buffer. Completing every flying read does not help—each completion keeps its buffer alive. If a strict memory cap refuses the head’s 16 MiB allocation, every worker stalls forever.</p>
 
     <h3 id="reserve">Deadlock freedom by construction: the head can always borrow</h3>
-    <p>ScanDAL’s <a class="term" data-term="bank" href="glossary.html#g-bank"><code>Memory</code> bank</a> (in <code>scandal-next-core</code>) solves this with one simple invariant:</p>
+    <p>ScanDAL’s <a class="term" data-term="bank" href="glossary.html#g-bank"><code>Memory</code> bank</a> (in <code>scandal-core</code>) solves this with one simple invariant:</p>
     <ul>
       <li><strong>Shared bank per host pool:</strong> concurrent scans sharing a host pool share one <code>Memory</code> ledger (DataFusion keys by task memory pool; DuckDB keys by its buffer manager with its configured maximum memory).</li>
       <li><strong>The head path borrows:</strong> each scan continuously identifies its earliest unfinished delivery and every transitive page or byte span it depends on (<code>Path</code>). That head path is <em>always</em> permitted to call <code>Memory::borrow</code>, even if doing so pushes the bank temporarily into debt (<code>debt_bytes</code>).</li>

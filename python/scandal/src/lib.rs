@@ -7,9 +7,9 @@ use arrow::ipc::reader::StreamReader;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
-use scandal_next::format::Options;
-use scandal_next::session::ScanSessionExt;
-use scandal_next_polars::{Batches, Host, Table};
+use scandal::format::Options;
+use scandal::session::ScanSessionExt;
+use scandal_polars::{Batches, Host, Table};
 use vortex::VortexSessionDefault;
 use vortex_session::VortexSession;
 
@@ -39,13 +39,8 @@ fn host(workers: usize) -> PyResult<&'static Arc<Host>> {
     POOL.get_or_init(|| {
         let session = VortexSession::default().with_scan_plugins();
         vortex_file::register_default_encodings(&session);
-        Host::new(
-            session,
-            workers,
-            scandal_next_formats::defaults(),
-            decode_list,
-        )
-        .map_err(|e| e.to_string())
+        Host::new(session, workers, scandal_formats::defaults(), decode_list)
+            .map_err(|e| e.to_string())
     })
     .as_ref()
     .map_err(error)

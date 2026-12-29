@@ -6347,7 +6347,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next"
+name = "scandal"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
@@ -6363,8 +6363,8 @@ dependencies = [
  "once_cell",
  "parking_lot 0.12.5",
  "rustc-hash",
- "scandal-next-core",
- "scandal-next-list",
+ "scandal-core",
+ "scandal-list",
  "smallvec",
  "url",
  "vortex-array",
@@ -6383,7 +6383,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-arrow"
+name = "scandal-arrow"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
@@ -6398,7 +6398,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "lz4_flex 0.14.2",
  "rand 0.9.5",
- "scandal-next",
+ "scandal",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6409,7 +6409,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-core"
+name = "scandal-core"
 version = "0.1.0"
 dependencies = [
  "bolero",
@@ -6424,7 +6424,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-datafusion"
+name = "scandal-datafusion"
 version = "0.1.0"
 dependencies = [
  "apache-avro",
@@ -6446,10 +6446,10 @@ dependencies = [
  "roaring",
  "rustc-hash",
  "rustix",
- "scandal-next",
- "scandal-next-formats",
- "scandal-next-iceberg",
- "scandal-next-tablet",
+ "scandal",
+ "scandal-formats",
+ "scandal-iceberg",
+ "scandal-tablet",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6470,7 +6470,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-delta"
+name = "scandal-delta"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
@@ -6480,8 +6480,8 @@ dependencies = [
  "crc32fast",
  "percent-encoding",
  "roaring",
- "scandal-next",
- "scandal-next-parquet",
+ "scandal",
+ "scandal-parquet",
  "serde",
  "serde_json",
  "tempfile",
@@ -6497,7 +6497,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-duckdb"
+name = "scandal-duckdb-format"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
@@ -6509,7 +6509,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "parquet",
  "rustc-hash",
- "scandal-next",
+ "scandal",
  "smallvec",
  "tempfile",
  "vortex-array",
@@ -6523,20 +6523,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-formats"
+name = "scandal-formats"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "libc",
- "scandal-next",
- "scandal-next-arrow",
- "scandal-next-delta",
- "scandal-next-duckdb",
- "scandal-next-iceberg",
- "scandal-next-lance",
- "scandal-next-lance-table",
- "scandal-next-parquet",
- "scandal-next-vortex",
+ "scandal",
+ "scandal-arrow",
+ "scandal-delta",
+ "scandal-duckdb-format",
+ "scandal-iceberg",
+ "scandal-lance-file",
+ "scandal-lance-table",
+ "scandal-parquet",
+ "scandal-vortex",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6549,7 +6549,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-iceberg"
+name = "scandal-iceberg"
 version = "0.1.0"
 dependencies = [
  "apache-avro",
@@ -6568,12 +6568,12 @@ dependencies = [
  "parquet",
  "roaring",
  "rustc-hash",
- "scandal-next",
- "scandal-next-arrow",
- "scandal-next-lance",
- "scandal-next-parquet",
- "scandal-next-tablet",
- "scandal-next-vortex",
+ "scandal",
+ "scandal-arrow",
+ "scandal-lance-file",
+ "scandal-parquet",
+ "scandal-tablet",
+ "scandal-vortex",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -6591,7 +6591,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-lance"
+name = "scandal-lance-file"
 version = "0.1.0"
 dependencies = [
  "arrow 58.4.2",
@@ -6610,7 +6610,7 @@ dependencies = [
  "lance-io",
  "parquet",
  "prost",
- "scandal-next",
+ "scandal",
  "tokio",
  "vortex-array",
  "vortex-arrow",
@@ -6622,7 +6622,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-lance-table"
+name = "scandal-lance-table"
 version = "0.1.0"
 dependencies = [
  "arrow 58.4.2",
@@ -6638,10 +6638,10 @@ dependencies = [
  "lance-table",
  "prost",
  "roaring",
- "scandal-next",
- "scandal-next-arrow",
- "scandal-next-lance",
- "scandal-next-tablet",
+ "scandal",
+ "scandal-arrow",
+ "scandal-lance-file",
+ "scandal-tablet",
  "tempfile",
  "tokio",
  "vortex-array",
@@ -6653,16 +6653,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-list"
+name = "scandal-list"
 version = "0.1.0"
 dependencies = [
  "divan",
- "scandal-next-core",
+ "scandal-core",
  "vortex-mask",
 ]
 
 [[package]]
-name = "scandal-next-parquet"
+name = "scandal-parquet"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
@@ -6676,7 +6676,7 @@ dependencies = [
  "memchr",
  "parking_lot 0.12.5",
  "parquet",
- "scandal-next",
+ "scandal",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6691,13 +6691,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-polars"
+name = "scandal-polars"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "regex-syntax",
- "scandal-next",
+ "scandal",
  "serde_json",
  "tokio",
  "url",
@@ -6712,11 +6712,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-tablet"
+name = "scandal-python"
+version = "0.1.0"
+dependencies = [
+ "arrow 60.2.0",
+ "mimalloc",
+ "pyo3",
+ "scandal",
+ "scandal-formats",
+ "scandal-polars",
+ "vortex",
+ "vortex-file",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-tablet"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
- "scandal-next",
+ "scandal",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -6726,10 +6741,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-toy"
+name = "scandal-toy"
 version = "0.1.0"
 dependencies = [
- "scandal-next",
+ "scandal",
  "serde",
  "serde_json",
  "vortex-array",
@@ -6741,7 +6756,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-vortex"
+name = "scandal-vortex"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
@@ -6756,8 +6771,8 @@ dependencies = [
  "object_store 0.14.2",
  "prost",
  "rustix",
- "scandal-next",
- "scandal-next-parquet",
+ "scandal",
+ "scandal-parquet",
  "smallvec",
  "tokio",
  "vortex-array",
@@ -6773,21 +6788,6 @@ dependencies = [
  "vortex-pco",
  "vortex-session",
  "vortex-zstd",
-]
-
-[[package]]
-name = "scandal-python"
-version = "0.1.0"
-dependencies = [
- "arrow 60.2.0",
- "mimalloc",
- "pyo3",
- "scandal-next",
- "scandal-next-formats",
- "scandal-next-polars",
- "vortex",
- "vortex-file",
- "vortex-session",
 ]
 
 [[package]]

@@ -12,9 +12,9 @@ crate-type = ["cdylib"]
 test = false
 
 [dependencies]
-scandal-next-polars = { path = "../../crates/scandal-next-polars" }
-scandal-next = { path = "../../crates/scandal-next" }
-scandal-next-formats = { path = "../../crates/scandal-next-formats" }
+scandal-polars = { path = "../../crates/scandal-polars" }
+scandal = { path = "../../crates/scandal" }
+scandal-formats = { path = "../../crates/scandal-formats" }
 arrow.workspace = true
 vortex.workspace = true
 vortex-file.workspace = true

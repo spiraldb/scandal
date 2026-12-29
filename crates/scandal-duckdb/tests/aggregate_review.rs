@@ -6,7 +6,7 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
-#[path = "../../scandal-next/tests/support/host_aggregates.rs"]
+#[path = "../../scandal/tests/support/host_aggregates.rs"]
 mod cases;
 
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
@@ -72,7 +72,7 @@ fn check_decimals(conn: &ConnectionRef, seed: usize, files: &[PathBuf]) -> usize
         .join(",");
     for sql in cases::DECIMAL_QUERIES {
         let query = |reader| sql.replace("from t", &format!("from {reader}_parquet([{paths}])"));
-        let actual = query("next");
+        let actual = query("scandal");
         let plan = run(conn, &format!("explain (format json) {actual}")).unwrap();
         let plan = plan.1[0].join("");
         assert!(
@@ -100,7 +100,10 @@ fn decimal_totals() -> VortexResult<()> {
                 if parts == 1 && scenario == 0 {
                     // The native reader can fail on the second value. Check
                     // cancellation independently while the total is still one state.
-                    let sql = format!("select sum(d) from next_parquet('{}')", files[0].display());
+                    let sql = format!(
+                        "select sum(d) from scandal_parquet('{}')",
+                        files[0].display()
+                    );
                     let (_, rows) = run(&conn, &sql).map_err(|e| vortex_err!("{e}"))?;
                     assert_eq!(rows, [["Decimal(38, 2, 0)"]]);
                 }
@@ -154,7 +157,7 @@ fn generated_aggregates() -> VortexResult<()> {
                     )
             };
             let native = run(&conn, &query("read"));
-            let next = run(&conn, &query("next"));
+            let next = run(&conn, &query("scandal"));
             comparisons += 1;
             errors += usize::from(native.is_err() && next.is_err());
             if !compare(seed * queries.len() + j, sql, native, next) {
@@ -199,7 +202,7 @@ fn same_size_refresh_with_preserved_mtime() -> VortexResult<()> {
             .write(true)
             .open(&path)?
             .set_modified(std::time::UNIX_EPOCH)?;
-        assert_eq!(query("next")?, query("read")?, "x={x}");
+        assert_eq!(query("scandal")?, query("read")?, "x={x}");
     }
     Ok(())
 }
@@ -225,7 +228,7 @@ fn decimal_rounding() -> VortexResult<()> {
         Ok(values)
     };
     let native = run("read")?;
-    let actual = run("next")?;
+    let actual = run("scandal")?;
     assert_eq!(native, actual);
     Ok(())
 }
@@ -243,7 +246,7 @@ fn exact_averages_after_serialization() -> VortexResult<()> {
         let (_, select) = cases::averages(p, &path);
         for group in ["", " group by k order by k"] {
             let sql = format!(
-                "select {select} from next_parquet('{}'){group}",
+                "select {select} from scandal_parquet('{}'){group}",
                 path.display()
             );
             let rows = |sql: &str| -> VortexResult<Vec<String>> {
@@ -275,7 +278,7 @@ fn exact_averages_after_serialization() -> VortexResult<()> {
             assert!(plan.contains(marker), "{plan}");
             assert_eq!(
                 rows(&sql)?,
-                rows(&sql.replace("next_parquet", "read_parquet"))?,
+                rows(&sql.replace("scandal_parquet", "read_parquet"))?,
                 "{sql}"
             );
         }

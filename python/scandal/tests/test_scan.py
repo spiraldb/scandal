@@ -214,13 +214,13 @@ class Scan(unittest.TestCase):
         assert_frame_equal(expected.head(first.height), first)
 
     def test_delta_time_travel(self):
-        path = Path(__file__).resolve().parents[3] / "crates/scandal-next-delta/tests/data"
+        path = Path(__file__).resolve().parents[3] / "crates/scandal-delta/tests/data"
         self.assertEqual(scandal.scan_delta(path).collect().height, 0)
         old = scandal.scan_delta(path, version=0).filter(col("old") == 13)
         self.assertEqual(old.select("old", "part").collect().rows(), [(13, 7)])
 
     def test_lance_deletions(self):
-        path = Path(__file__).resolve().parents[3] / "crates/scandal-next-lance-table/tests/data"
+        path = Path(__file__).resolve().parents[3] / "crates/scandal-lance-table/tests/data"
         latest = scandal.scan_lance(path).select("derived", "key_id")
         self.assertEqual(latest.collect().rows(), [(3, 1), (9, 3)])
         old = scandal.scan_lance(path, version=4).filter(col("key_id") % 2 == 0)
@@ -242,7 +242,7 @@ class Scan(unittest.TestCase):
 
     def test_iceberg_manifest_pruning(self):
         path = (
-            Path(__file__).resolve().parents[3] / "crates/scandal-next-iceberg/tests/data/address"
+            Path(__file__).resolve().parents[3] / "crates/scandal-iceberg/tests/data/address"
         )
         source = scandal.scan_iceberg(path)
         self.assertEqual(source.filter(col("part") == 8).collect().height, 0)

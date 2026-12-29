@@ -5167,6 +5167,90 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crossbeam-queue",
+ "futures",
+ "hashbrown 0.17.2",
+ "num-traits",
+ "once_cell",
+ "parking_lot",
+ "rustc-hash",
+ "scandal-core",
+ "scandal-list",
+ "smallvec",
+ "url",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-row",
+ "vortex-sequence",
+ "vortex-session",
+ "vortex-temporal",
+ "vortex-uuid",
+]
+
+[[package]]
+name = "scandal-arrow"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-data 60.2.0",
+ "arrow-ipc 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "hashbrown 0.17.2",
+ "lz4_flex 0.14.2",
+ "scandal",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-error",
+ "vortex-session",
+ "zstd 0.14.5",
+]
+
+[[package]]
+name = "scandal-core"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "crossbeam-queue",
+ "roaring",
+ "smallvec",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+]
+
+[[package]]
+name = "scandal-delta"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-schema 60.2.0",
+ "chrono",
+ "percent-encoding",
+ "scandal",
+ "serde",
+ "serde_json",
+ "uuid",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-error",
+ "vortex-session",
+ "vortex-temporal",
+ "z85",
+]
+
+[[package]]
 name = "scandal-duckdb"
 version = "0.1.0"
 dependencies = [
@@ -5190,12 +5274,12 @@ dependencies = [
  "parquet",
  "rstest",
  "rustc-hash",
+ "scandal",
  "scandal-duckdb",
  "scandal-duckdb-adapter",
- "scandal-next",
- "scandal-next-duckdb",
- "scandal-next-formats",
- "scandal-next-tablet",
+ "scandal-duckdb-format",
+ "scandal-formats",
+ "scandal-tablet",
  "static_assertions",
  "tempfile",
  "tokio",
@@ -5234,8 +5318,8 @@ dependencies = [
  "prost",
  "reqwest 0.13.5",
  "rstest",
- "scandal-next",
- "scandal-next-core",
+ "scandal",
+ "scandal-core",
  "smallvec",
  "static_assertions",
  "tracing",
@@ -5251,8 +5335,8 @@ dependencies = [
 name = "scandal-duckdb-consumer"
 version = "0.1.0"
 dependencies = [
+ "scandal",
  "scandal-duckdb-adapter",
- "scandal-next",
  "tempfile",
  "vortex-array",
  "vortex-error",
@@ -5260,97 +5344,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "bytes",
- "crossbeam-queue",
- "futures",
- "hashbrown 0.17.2",
- "num-traits",
- "once_cell",
- "parking_lot",
- "rustc-hash",
- "scandal-next-core",
- "scandal-next-list",
- "smallvec",
- "url",
- "vortex-array",
- "vortex-buffer",
- "vortex-error",
- "vortex-expr",
- "vortex-functions",
- "vortex-mask",
- "vortex-row",
- "vortex-sequence",
- "vortex-session",
- "vortex-temporal",
- "vortex-uuid",
-]
-
-[[package]]
-name = "scandal-next-arrow"
-version = "0.1.0"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-data 60.2.0",
- "arrow-ipc 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
- "hashbrown 0.17.2",
- "lz4_flex 0.14.2",
- "scandal-next",
- "vortex-array",
- "vortex-arrow",
- "vortex-error",
- "vortex-session",
- "zstd 0.14.5",
-]
-
-[[package]]
-name = "scandal-next-core"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "crossbeam-queue",
- "roaring",
- "smallvec",
- "vortex-buffer",
- "vortex-error",
- "vortex-mask",
-]
-
-[[package]]
-name = "scandal-next-delta"
-version = "0.1.0"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-cast 60.2.0",
- "arrow-schema 60.2.0",
- "chrono",
- "percent-encoding",
- "scandal-next",
- "serde",
- "serde_json",
- "uuid",
- "vortex-array",
- "vortex-arrow",
- "vortex-error",
- "vortex-session",
- "vortex-temporal",
- "z85",
-]
-
-[[package]]
-name = "scandal-next-duckdb"
+name = "scandal-duckdb-format"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "parking_lot",
  "rustc-hash",
- "scandal-next",
+ "scandal",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
@@ -5361,22 +5361,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-formats"
+name = "scandal-formats"
 version = "0.1.0"
 dependencies = [
- "scandal-next",
- "scandal-next-arrow",
- "scandal-next-delta",
- "scandal-next-duckdb",
- "scandal-next-iceberg",
- "scandal-next-lance",
- "scandal-next-lance-table",
- "scandal-next-parquet",
- "scandal-next-vortex",
+ "scandal",
+ "scandal-arrow",
+ "scandal-delta",
+ "scandal-duckdb-format",
+ "scandal-iceberg",
+ "scandal-lance-file",
+ "scandal-lance-table",
+ "scandal-parquet",
+ "scandal-vortex",
 ]
 
 [[package]]
-name = "scandal-next-iceberg"
+name = "scandal-iceberg"
 version = "0.1.0"
 dependencies = [
  "apache-avro",
@@ -5389,7 +5389,7 @@ dependencies = [
  "murmur3",
  "roaring",
  "rustc-hash",
- "scandal-next",
+ "scandal",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -5401,7 +5401,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-lance"
+name = "scandal-lance-file"
 version = "0.1.0"
 dependencies = [
  "arrow 58.4.2",
@@ -5411,7 +5411,7 @@ dependencies = [
  "lance-encoding",
  "lance-file",
  "prost",
- "scandal-next",
+ "scandal",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -5421,7 +5421,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-lance-table"
+name = "scandal-lance-table"
 version = "0.1.0"
 dependencies = [
  "arrow-schema 58.4.2",
@@ -5432,7 +5432,7 @@ dependencies = [
  "lance-table",
  "prost",
  "roaring",
- "scandal-next",
+ "scandal",
  "vortex-array",
  "vortex-arrow",
  "vortex-error",
@@ -5441,15 +5441,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-list"
+name = "scandal-list"
 version = "0.1.0"
 dependencies = [
- "scandal-next-core",
+ "scandal-core",
  "vortex-mask",
 ]
 
 [[package]]
-name = "scandal-next-parquet"
+name = "scandal-parquet"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
@@ -5462,7 +5462,7 @@ dependencies = [
  "memchr",
  "parking_lot",
  "parquet",
- "scandal-next",
+ "scandal",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -5476,11 +5476,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-tablet"
+name = "scandal-tablet"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
- "scandal-next",
+ "scandal",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
@@ -5489,12 +5489,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-vortex"
+name = "scandal-vortex"
 version = "0.1.0"
 dependencies = [
  "flatbuffers",
  "prost",
- "scandal-next",
+ "scandal",
  "smallvec",
  "vortex-array",
  "vortex-buffer",

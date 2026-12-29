@@ -5,7 +5,7 @@
 use vortex::error::{VortexResult, vortex_ensure};
 use vortex::session::VortexSession;
 
-use scandal_next::format::{Formats, Source as NextSource};
+use scandal::format::{Formats, Source as FormatSource};
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
 pub struct BindInput<'a> {
@@ -17,7 +17,7 @@ pub struct BindInput<'a> {
 }
 
 pub(crate) struct Source {
-    pub(crate) format: NextSource,
+    pub(crate) format: FormatSource,
     pub(crate) formats: Formats,
 }
 
@@ -40,7 +40,7 @@ impl TableScan {
         }
     }
 
-    fn next(format: NextSource, formats: &Formats) -> Self {
+    fn of(format: FormatSource, formats: &Formats) -> Self {
         let arguments = format.options().iter().filter(|spec| spec.required).count();
         Self::new(
             arguments,
@@ -68,38 +68,36 @@ impl TableScan {
 
     pub(crate) fn extension(&self) -> Option<&str> {
         match &self.source.format {
-            NextSource::File(file) => Some(file.extensions().first().copied().unwrap_or_default()),
-            NextSource::Table(_) => None,
+            FormatSource::File(file) => {
+                Some(file.extensions().first().copied().unwrap_or_default())
+            }
+            FormatSource::Table(_) => None,
         }
     }
 }
 
 impl crate::DatabaseRef {
     /// Install all readers and their table functions in this database.
-    pub fn register_next_formats(
-        &self,
-        session: VortexSession,
-        formats: Formats,
-    ) -> VortexResult<()> {
+    pub fn register_formats(&self, session: VortexSession, formats: Formats) -> VortexResult<()> {
         let functions = formats.functions()?;
         for (stem, format) in &functions {
             vortex_ensure!(
                 !stem.starts_with("take_") && !stem.starts_with("revision_"),
-                "reserved DuckDB function next_{stem}"
+                "reserved DuckDB function scandal_{stem}"
             );
             for spec in format.options() {
                 let key = spec.name.to_ascii_lowercase();
                 let reserved = matches!(key.as_str(), "position" | "revision")
-                    || (matches!(format, NextSource::File(_))
+                    || (matches!(format, FormatSource::File(_))
                         && matches!(
                             key.as_str(),
                             "filename" | "hive_partitioning" | "allow_empty" | "union_by_name"
                         ));
-                vortex_ensure!(!reserved, "reserved next_{stem} option {key}");
+                vortex_ensure!(!reserved, "reserved scandal_{stem} option {key}");
             }
         }
         for (stem, format) in functions {
-            let scan = TableScan::next(format, &formats)
+            let scan = TableScan::of(format, &formats)
                 .with_session(session.clone())
                 .with_file_replay();
             self.register_table_scan(&stem, scan)?;
@@ -107,11 +105,11 @@ impl crate::DatabaseRef {
         Ok(())
     }
 
-    pub fn register_next_formats_with(
+    pub fn register_formats_with(
         &self,
         session: VortexSession,
         formats: Formats,
     ) -> VortexResult<()> {
-        self.register_next_formats(session, formats)
+        self.register_formats(session, formats)
     }
 }

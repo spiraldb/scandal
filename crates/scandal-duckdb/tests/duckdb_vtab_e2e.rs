@@ -156,11 +156,11 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
     )?;
     let pq_total = query_i64(
         &conn,
-        &format!("SELECT COUNT(*) FROM next_parquet('{pq_path}')"),
+        &format!("SELECT COUNT(*) FROM scandal_parquet('{pq_path}')"),
     )?;
     let vx_total = query_i64(
         &conn,
-        &format!("SELECT COUNT(*) FROM next_vortex('{vx_path}')"),
+        &format!("SELECT COUNT(*) FROM scandal_vortex('{vx_path}')"),
     )?;
     assert_eq!(pq_total, ref_total);
     assert_eq!(vx_total, ref_total);
@@ -168,7 +168,7 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
     if has_db {
         let db_total = query_i64(
             &conn,
-            &format!("SELECT COUNT(*) FROM next_duckdb('{db_path}', 'lineitem')"),
+            &format!("SELECT COUNT(*) FROM scandal_duckdb('{db_path}', 'lineitem')"),
         )?;
         assert_eq!(db_total, ref_total);
     }
@@ -190,8 +190,8 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
     };
 
     let (ref_cnt, ref_sum) = query_cnt_sum(&sql_for(&format!("read_parquet('{pq_path}')")))?;
-    let (pq_cnt, pq_sum) = query_cnt_sum(&sql_for(&format!("next_parquet('{pq_path}')")))?;
-    let (vx_cnt, vx_sum) = query_cnt_sum(&sql_for(&format!("next_vortex('{vx_path}')")))?;
+    let (pq_cnt, pq_sum) = query_cnt_sum(&sql_for(&format!("scandal_parquet('{pq_path}')")))?;
+    let (vx_cnt, vx_sum) = query_cnt_sum(&sql_for(&format!("scandal_vortex('{vx_path}')")))?;
 
     assert!(ref_cnt > 0);
     assert_eq!(pq_cnt, ref_cnt);
@@ -202,7 +202,7 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
     if has_db {
         let (db_cnt, db_sum) = query_cnt_sum(&format!(
             "SELECT COUNT(*), CAST(SUM(l_extendedprice * l_discount) AS BIGINT) \
-             FROM next_duckdb('{db_path}', 'lineitem') \
+             FROM scandal_duckdb('{db_path}', 'lineitem') \
              WHERE l_shipdate >= 8766 AND l_shipdate < 9131 AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24"
         ))?;
         assert_eq!(db_cnt, ref_cnt);
@@ -234,14 +234,16 @@ fn duckdb_scandal_parquet_vortex_and_duckdb_parity_on_tpch_lineitem() -> VortexR
             .collect()
     };
     let ref_rev = collect_rev(&rev_sql(&format!("read_parquet('{pq_path}')")))?;
-    let pq_rev = collect_rev(&rev_sql(&format!("next_parquet('{pq_path}')")))?;
-    let vx_rev = collect_rev(&rev_sql(&format!("next_vortex('{vx_path}')")))?;
+    let pq_rev = collect_rev(&rev_sql(&format!("scandal_parquet('{pq_path}')")))?;
+    let vx_rev = collect_rev(&rev_sql(&format!("scandal_vortex('{vx_path}')")))?;
     assert!(!ref_rev.is_empty());
     assert_eq!(pq_rev, ref_rev);
     assert_eq!(vx_rev, ref_rev);
 
     if has_db {
-        let db_rev = collect_rev(&rev_sql(&format!("next_duckdb('{db_path}', 'lineitem')")))?;
+        let db_rev = collect_rev(&rev_sql(&format!(
+            "scandal_duckdb('{db_path}', 'lineitem')"
+        )))?;
         assert_eq!(db_rev, ref_rev);
     }
     Ok(())
@@ -262,7 +264,7 @@ fn count_after_delete_with_empty_projection() -> VortexResult<()> {
     conn.query("CHECKPOINT")?;
     assert_eq!(query_i64(&conn, "SELECT MAX(rowid) FROM t")?, 249_999);
     let live = query_i64(&conn, "SELECT COUNT(*) FROM t")?;
-    let source = format!("next_duckdb('{}', 't')", path.display());
+    let source = format!("scandal_duckdb('{}', 't')", path.display());
     let count = format!("SELECT COUNT(*) FROM {source}");
     assert_eq!(query_i64(&conn, &count)?, live);
     // OFFSET keeps the aggregate above the zero-column scan.
@@ -312,7 +314,7 @@ fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity(
     let native_cnt = query_i64(&conn, "SELECT COUNT(*) FROM orders_audit")?;
     let scandal_cnt = query_i64(
         &conn,
-        &format!("SELECT COUNT(*) FROM next_duckdb('{db_path}', 'orders_audit')"),
+        &format!("SELECT COUNT(*) FROM scandal_duckdb('{db_path}', 'orders_audit')"),
     )?;
     assert_eq!(scandal_cnt, 260_000);
     assert_eq!(scandal_cnt, native_cnt);
@@ -359,7 +361,7 @@ fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity(
     let expected_groups = collect_groups(&conn, &agg_sql("orders_audit"))?;
     let actual_groups = collect_groups(
         &conn,
-        &agg_sql(&format!("next_duckdb('{db_path}', 'orders_audit')")),
+        &agg_sql(&format!("scandal_duckdb('{db_path}', 'orders_audit')")),
     )?;
     assert_eq!(actual_groups, expected_groups);
 
@@ -379,7 +381,7 @@ fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity(
     };
     let (exp_price_cents, exp_amt, exp_max_dt) = query_dec_agg("orders_audit")?;
     let (act_price_cents, act_amt, act_max_dt) =
-        query_dec_agg(&format!("next_duckdb('{db_path}', 'orders_audit')"))?;
+        query_dec_agg(&format!("scandal_duckdb('{db_path}', 'orders_audit')"))?;
     assert_eq!(act_price_cents, exp_price_cents);
     assert_eq!(act_amt, exp_amt);
     assert_eq!(act_max_dt, exp_max_dt);
@@ -398,7 +400,7 @@ fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity(
          ORDER BY id",
     )?;
     let act_filtered = collect_filtered(&format!(
-        "SELECT id, tier, note FROM next_duckdb('{db_path}', 'orders_audit')
+        "SELECT id, tier, note FROM scandal_duckdb('{db_path}', 'orders_audit')
          WHERE id >= 250000 AND code = 'GAMMA' AND tier <= 5
          ORDER BY id"
     ))?;
@@ -413,7 +415,7 @@ fn duckdb_scandal_duckdb_multi_row_group_codecs_filters_and_live_deletes_parity(
     let expected_after_delete = collect_groups(&conn, &agg_sql("orders_audit"))?;
     let actual_after_delete = collect_groups(
         &conn,
-        &agg_sql(&format!("next_duckdb('{db_path}', 'orders_audit')")),
+        &agg_sql(&format!("scandal_duckdb('{db_path}', 'orders_audit')")),
     )?;
     assert_ne!(expected_after_delete, expected_groups);
     assert_eq!(actual_after_delete, expected_after_delete);
@@ -542,13 +544,16 @@ fn duckdb_scandal_nulls_bool_date32_utf8_large_utf8_parity() -> VortexResult<()>
 
     let pq_cnt = query_i64(
         &conn,
-        &format!("SELECT COUNT(*) FROM next_parquet('{}')", pq_file.display()),
+        &format!(
+            "SELECT COUNT(*) FROM scandal_parquet('{}')",
+            pq_file.display()
+        ),
     )?;
     assert_eq!(pq_cnt, 4);
 
     let ref_rows = query(&format!("read_parquet('{}')", pq_file.display()))?;
-    let pq_rows = query(&format!("next_parquet('{}')", pq_file.display()))?;
-    let vx_rows = query(&format!("next_vortex('{}')", vx_file.display()))?;
+    let pq_rows = query(&format!("scandal_parquet('{}')", pq_file.display()))?;
+    let vx_rows = query(&format!("scandal_vortex('{}')", vx_file.display()))?;
     assert_eq!(pq_rows, ref_rows);
     for (vx, rf) in vx_rows.iter().zip(ref_rows.iter()) {
         assert_eq!((&vx.0, &vx.1, vx.3, vx.4), (&rf.0, &rf.1, rf.3, rf.4));
@@ -671,15 +676,15 @@ fn duckdb_scandal_float_nan_canonical_filter_parity() -> VortexResult<()> {
             "SELECT id FROM floats WHERE {sql_pred} ORDER BY id"
         ))?;
         let pq_ids = collect_ids(&format!(
-            "SELECT id FROM next_parquet('{}') WHERE {sql_pred} ORDER BY id",
+            "SELECT id FROM scandal_parquet('{}') WHERE {sql_pred} ORDER BY id",
             pq_file.display()
         ))?;
         let vx_ids = collect_ids(&format!(
-            "SELECT id FROM next_vortex('{}') WHERE {sql_pred} ORDER BY id",
+            "SELECT id FROM scandal_vortex('{}') WHERE {sql_pred} ORDER BY id",
             vx_file.display()
         ))?;
         let db_ids = collect_ids(&format!(
-            "SELECT id FROM next_duckdb('{}', 'floats') WHERE {sql_pred} ORDER BY id",
+            "SELECT id FROM scandal_duckdb('{}', 'floats') WHERE {sql_pred} ORDER BY id",
             db_file.display()
         ))?;
         assert_eq!(pq_ids, expected, "parquet mismatch on `{sql_pred}`");
@@ -768,11 +773,14 @@ fn duckdb_scandal_multi_format_limit_join_and_aggregate_parity() -> VortexResult
     )?;
 
     let sources = [
-        ("parquet", format!("next_parquet('{}')", pq_file.display())),
-        ("vortex", format!("next_vortex('{}')", vx_file.display())),
+        (
+            "parquet",
+            format!("scandal_parquet('{}')", pq_file.display()),
+        ),
+        ("vortex", format!("scandal_vortex('{}')", vx_file.display())),
         (
             "duckdb",
-            format!("next_duckdb('{}', 'parity')", db_file.display()),
+            format!("scandal_duckdb('{}', 'parity')", db_file.display()),
         ),
     ];
 
@@ -848,7 +856,7 @@ fn fallible_filters_only_see_live_rows_and_taken_branches() -> VortexResult<()> 
         FROM range(250000) r(i)",
     )?;
     conn.query("CHECKPOINT")?;
-    let source = format!("next_duckdb('{}', 't')", path.display());
+    let source = format!("scandal_duckdb('{}', 't')", path.display());
     for condition in [
         "1 / x > 0",
         "CASE WHEN x = 0 THEN true ELSE 1 / x > 0 END",

@@ -90,7 +90,7 @@ LIMIT 2</code></pre>
       <li><strong>Block-level skipping:</strong> when a <code>Codec</code> exposes <code>block_end</code> (such as Lance mini-blocks), <code>Gather</code> expands only to the touched blocks within credit rather than decoding whole pages.</li>
       <li><strong>Deletes, repeats and holes:</strong> complete aligned resident columns share a fast scatter map; gaps, partial coverage and <code>Plan::deletes</code> route through the plan. Each <code>Delivery</code> scatters rows back by original input ordinal, preserving duplicate positions and reporting deleted or out-of-range ordinals as missing.</li>
     </ul>
-    <p>Both SQL hosts expose this directly: DataFusion rewrites bare inner equalities on a physical position column into <code>PositionJoin</code> / <code>PositionGather</code> (backed by <code>Take</code>), and DuckDB exposes <code>next_take_&lt;format&gt;</code> over tables of positions.</p>
+    <p>Both SQL hosts expose this directly: DataFusion rewrites bare inner equalities on a physical position column into <code>PositionJoin</code> / <code>PositionGather</code> (backed by <code>Take</code>), and DuckDB exposes <code>scandal_take_&lt;format&gt;</code> over tables of positions.</p>
   </section>
 
   <figure class="fig" id="fig-gather-share" data-fig="8.2" data-h="220" data-h-sm="250" data-illustrative>

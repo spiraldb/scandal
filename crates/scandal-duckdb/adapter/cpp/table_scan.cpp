@@ -419,7 +419,7 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 
     vector<idx_t> column_ids(input.column_ids.begin(), input.column_ids.end());
     vector<idx_t> extracts;
-    if (duckdb_vx_next_rows(bind.ffi_bind)) {
+    if (duckdb_vx_scan_rows(bind.ffi_bind)) {
         for (const auto &column : input.column_indexes) {
             if (column.HasChildren() && !column.IsVirtualColumn()) {
                 AppendProjection(column, bind.source->types.at(column.GetPrimaryIndex()), extracts);
@@ -903,7 +903,7 @@ void *table_scan_ffi_bind(const FunctionData *bind_data) {
 extern "C" void *duckdb_vx_connection_store(duckdb_client_context context, duckdb_vx_data (*create)()) {
     try {
         auto &client = *reinterpret_cast<ClientContext *>(context);
-        auto store = client.registered_state->GetOrCreate<ScanStore>("scandal_next_store", create);
+        auto store = client.registered_state->GetOrCreate<ScanStore>("scandal_store", create);
         return store->data->DataPtr();
     } catch (...) {
         return nullptr;
@@ -923,7 +923,7 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
     DatabaseInstance &db = *wrapper.database->instance;
     try {
         shared_ptr<CData> owner(reinterpret_cast<CData *>(registration));
-        auto info = make_shared_ptr<TableScanInfo>("next_" + string(name), extension, std::move(owner), extra_args);
+        auto info = make_shared_ptr<TableScanInfo>("scandal_" + string(name), extension, std::move(owner), extra_args);
         for (size_t i = 0; i < option_count; ++i) {
             const auto &opt = options[i];
             const auto type = opt.kind == DUCKDB_TYPE_BIGINT ? LogicalType::BIGINT
@@ -945,7 +945,7 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         for (const auto &entry : info->required) {
             args.push_back(entry.second);
         }
-        Identifier rev_name("next_revision_" + string(name));
+        Identifier rev_name("scandal_revision_" + string(name));
         TableFunction rev(rev_name, args, Revision, TableScanBind);
         rev.function_info = info;
         ScanOptions(rev, info, true);
@@ -955,7 +955,7 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         CreateTableFunctionInfo rev_create(std::move(rev));
         catalog.CreateFunction(transaction, rev_create);
         args.emplace_back(LogicalType::TABLE);
-        Identifier take_name("next_take_" + string(name));
+        Identifier take_name("scandal_take_" + string(name));
         TableFunction fn(take_name, args, nullptr, TableScanBind);
         fn.function_info = info;
         fn.projection_pushdown = true;

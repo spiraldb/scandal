@@ -50,7 +50,7 @@ pub struct NativeIoStats {
     pub peak_readers: AtomicU64,
     #[cfg(feature = "_test-harness")]
     /// First registration in a single-database benchmark process.
-    pub first_store: std::sync::OnceLock<std::sync::Weak<scandal_next::values::Store>>,
+    pub first_store: std::sync::OnceLock<std::sync::Weak<scandal::values::Store>>,
     /// Requests reaching FileHandle::Read, including bind and pinned handles.
     pub file_reads: AtomicU64,
     pub file_bytes: AtomicU64,
@@ -58,13 +58,13 @@ pub struct NativeIoStats {
     #[cfg(feature = "_test-harness")]
     pub path_requests: AtomicU64,
     /// Executions that accepted advice, changes of worker thread and rows handed to the exporter.
-    pub next_advice: AtomicU64,
+    pub scan_advice: AtomicU64,
     #[cfg(feature = "_test-harness")]
-    pub next_migrations: AtomicU64,
+    pub scan_migrations: AtomicU64,
     #[cfg(feature = "_test-harness")]
-    pub next_workers: AtomicU64,
-    pub next_rows: AtomicU64,
-    pub next_bytes: AtomicU64,
+    pub scan_workers: AtomicU64,
+    pub scan_rows: AtomicU64,
+    pub scan_bytes: AtomicU64,
     /// Local reads executed synchronously inline on the calling DuckDB worker thread.
     pub inline_reads: AtomicU64,
     /// Reads performed on a thread other than the one that stepped the worker.

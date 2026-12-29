@@ -1,7 +1,7 @@
 """TPC-H LazyFrames for a mapping from table names to Polars scans.
 
 Query definitions and parameters follow the repository's
-crates/scandal-next-datafusion/examples/queries/tpch.sql.
+crates/scandal-datafusion/examples/queries/tpch.sql.
 """
 
 from datetime import date

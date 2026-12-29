@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use scandal_next::operator::scan::ColumnFacts;
-use scandal_next::plan::FieldOrdinal;
+use scandal::operator::scan::ColumnFacts;
+use scandal::plan::FieldOrdinal;
 use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
 use vortex::extension::datetime::Date;

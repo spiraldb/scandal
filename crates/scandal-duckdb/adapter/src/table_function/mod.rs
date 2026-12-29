@@ -39,8 +39,8 @@ use itertools::Itertools;
 use num_traits::AsPrimitive;
 #[cfg(feature = "_extension")]
 use parking_lot::Mutex;
-pub use scandal_next::operator::scan::Cardinality;
-use scandal_next::operator::scan::{ColumnFacts, ScanEstimate};
+pub use scandal::operator::scan::Cardinality;
+use scandal::operator::scan::{ColumnFacts, ScanEstimate};
 use static_assertions::assert_impl_all;
 #[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;
@@ -104,12 +104,12 @@ pub struct BindState {
     // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
     pub multi_file: bool,
     pub(crate) pinned_reader: bool,
-    pub(crate) positions: Option<scandal_next::kernel::RowSet>,
+    pub(crate) positions: Option<scandal::kernel::RowSet>,
     // Optional extension-owned executor choice, preserved across bind copies and replay.
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` rewrote a `LOGICAL_UNNEST` into this scan.
     pub unnest: Option<UnnestPushdown>,
-    pub(crate) top_n: Option<scandal_next::scan::TopN>,
+    pub(crate) top_n: Option<scandal::scan::TopN>,
 }
 assert_impl_all!(BindState: Send, Clone);
 
@@ -126,7 +126,7 @@ impl BindState {
     pub(crate) fn estimate(
         &self,
         input: Cardinality,
-        mut facts: impl FnMut(scandal_next::plan::FieldOrdinal) -> ColumnFacts,
+        mut facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
     ) -> Arc<ScanEstimate> {
         let mut estimate =
             || Arc::new(input.estimate(&self.dtype, &self.filters.required, &mut facts));
@@ -262,7 +262,7 @@ pub fn optimize_and_bind(expr: Expression, dtype: &DType) -> VortexResult<BoundE
 pub(crate) fn cardinality(
     bind: &BindState,
     files: u64,
-    facts: impl FnMut(scandal_next::plan::FieldOrdinal) -> ColumnFacts,
+    facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
 ) -> Cardinality {
     let input = bind.first_cardinality.extrapolate(files);
     if bind.has_reduction() {

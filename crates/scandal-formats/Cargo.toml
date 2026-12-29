@@ -1,0 +1,34 @@
+[package]
+name = "scandal-formats"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+scandal-delta = { path = "../scandal-delta" }
+scandal-iceberg = { path = "../scandal-iceberg" }
+scandal-lance-table = { path = "../scandal-lance-table" }
+scandal = { path = "../scandal" }
+scandal-arrow = { path = "../scandal-arrow" }
+scandal-duckdb-format = { path = "../scandal-duckdb-format" }
+scandal-lance-file = { path = "../scandal-lance-file" }
+scandal-parquet = { path = "../scandal-parquet" }
+scandal-vortex = { path = "../scandal-vortex" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+scandal = { path = "../scandal", features = ["arrow"] }
+chrono = "0.4"
+libc = "0.2"
+vortex-array.workspace = true
+vortex-arrow.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+vortex-expr.workspace = true
+vortex-functions.workspace = true
+vortex-temporal.workspace = true
+vortex-file.workspace = true
+vortex-layout.workspace = true

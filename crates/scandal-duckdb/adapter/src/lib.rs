@@ -4,7 +4,7 @@
 //! DuckDB table functions backed by ScanDAL.
 #![expect(clippy::missing_safety_doc)]
 
-use scandal_next::session::ScanSessionExt;
+use scandal::session::ScanSessionExt;
 use std::sync::LazyLock;
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
@@ -27,7 +27,7 @@ pub use crate::duckdb::LogicalType;
 pub use crate::duckdb::QueryResult;
 pub use allocator::DuckDbAllocator;
 pub use registration::{BindInput, TableScan};
-pub use scandal_next::format::{FileFormat, Formats, TableFormat};
+pub use scandal::format::{FileFormat, Formats, TableFormat};
 
 mod convert;
 mod exporter;

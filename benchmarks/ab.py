@@ -11,7 +11,7 @@ Each round swaps which command starts. Several instances use different cores.
 
 Medians per iteration come from `sample,wall_ns,cpu_ns,...` lines, as printed by
 duckdb_native_suites with SCANDAL_ANSWER set (repetitions are its third argument),
-or from the table of scandal-next-datafusion's `compare` example with `--reps N`.
+or from the table of scandal-datafusion's `compare` example with `--reps N`.
 """
 
 import argparse

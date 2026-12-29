@@ -56,7 +56,7 @@
 <text x="310.0" y="169.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="400" fill="#8b949e" text-anchor="start">Workers, I/O, pushdowns</text>
 <rect x="558" y="178" width="286" height="356" rx="12" fill="#13233a" stroke="#388bfd" stroke-width="1.5"/>
 <text x="574.0" y="206.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">ScanDAL Core (sans-I/O)</text>
-<text x="574.0" y="224.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#a5c4e8" text-anchor="start">scandal-next · scandal-next-core</text>
+<text x="574.0" y="224.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#a5c4e8" text-anchor="start">scandal · scandal-core</text>
 <rect x="572" y="242" width="258" height="48" rx="8" fill="#0d1929" stroke="#264b77"/>
 <text x="582.0" y="262.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc" text-anchor="start">Evidence lattice</text>
 <text x="582.0" y="279.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#a5c4e8" text-anchor="start">Zones, Bloom, dicts, sort, advice</text>
@@ -74,13 +74,13 @@
 <text x="582.0" y="503.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#a5c4e8" text-anchor="start">Streaming scans + random-access</text>
 <rect x="310" y="204" width="210" height="76" rx="9" fill="#0d1117" stroke="#30363d"/>
 <text x="322.0" y="228.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#e6edf3" text-anchor="start">Apache DataFusion</text>
-<text x="322.0" y="247.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#58a6ff" text-anchor="start">scandal-next-datafusion</text>
-<text x="322.0" y="265.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8b949e" text-anchor="start">SQL UDTFs, NextTable, rules</text>
+<text x="322.0" y="247.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#58a6ff" text-anchor="start">scandal-datafusion</text>
+<text x="322.0" y="265.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8b949e" text-anchor="start">SQL UDTFs, ScandalTable, rules</text>
 <path d="M 520 242 C 538 242, 540 356, 556 356" fill="none" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arr-accent)"/>
 <rect x="310" y="296" width="210" height="76" rx="9" fill="#0d1117" stroke="#30363d"/>
 <text x="322.0" y="320.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#e6edf3" text-anchor="start">DuckDB</text>
 <text x="322.0" y="339.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#58a6ff" text-anchor="start">scandal-duckdb</text>
-<text x="322.0" y="357.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8b949e" text-anchor="start">next_* scans &amp; take functions</text>
+<text x="322.0" y="357.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8b949e" text-anchor="start">scandal_* scans &amp; take functions</text>
 <path d="M 520 334 C 538 334, 540 356, 556 356" fill="none" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arr-accent)"/>
 <rect x="310" y="388" width="210" height="76" rx="9" fill="#0d1117" stroke="#30363d"/>
 <text x="322.0" y="412.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#e6edf3" text-anchor="start">Custom Rust host</text>

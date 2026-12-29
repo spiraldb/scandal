@@ -3,7 +3,7 @@
 
 use num_traits::AsPrimitive;
 use prost::Message;
-use scandal_next::plan::UnnestSpec;
+use scandal::plan::UnnestSpec;
 use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;

@@ -79,7 +79,7 @@ typedef struct {
 } duckdb_vx_table_option;
 
 // Takes ownership of registration, including on failure. Option names are copied.
-// Next registrations supply the stem for the scan, take and revision functions.
+// Registrations supply the stem for the scan, take and revision functions.
 duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                            const char *name,
                                            const char *extension,

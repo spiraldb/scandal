@@ -41,7 +41,7 @@ if __name__ == "__main__":
     # Apply the same release settings across the independent Cargo workspaces.
     os.environ.setdefault("CARGO_PROFILE_RELEASE_LTO", "off")
     os.environ.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")
-    build("-p", "scandal-next-datafusion", "--example", "compare")
+    build("-p", "scandal-datafusion", "--example", "compare")
     build("--manifest-path", "crates/scandal-duckdb/Cargo.toml", "--example", "duckdb_native_suites")
     for reader in sys.argv[1:]:
         if reader == "upstream":

@@ -23,7 +23,7 @@ impl DatabaseExt for DatabaseRef {
             unsafe { cpp::duckdb_vx_register_table_functions(self.as_ptr()) },
             "Failed to register table functions"
         );
-        self.register_next_formats(crate::SESSION.clone(), scandal_next_formats::defaults())
+        self.register_formats(crate::SESSION.clone(), scandal_formats::defaults())
     }
 
     fn register_version_function(&self, version: &str) -> VortexResult<()> {

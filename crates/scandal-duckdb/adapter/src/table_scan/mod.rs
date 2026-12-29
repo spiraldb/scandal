@@ -4,9 +4,9 @@
 //! One cooperative DuckDB scan over the bound table.
 
 mod files;
-mod next;
 mod readers;
 mod reduction;
+mod scan;
 mod statistics;
 
 use std::sync::Arc;
@@ -32,10 +32,7 @@ use crate::duckdb::duckdb_vector_size;
 use vortex::session::VortexSession;
 
 pub(crate) use self::readers::Reader;
-pub(crate) type TakeState = Option<(
-    Arc<scandal_next::gather::Gather>,
-    Arc<crate::native_io::Latch>,
-)>;
+pub(crate) type TakeState = Option<(Arc<scandal::gather::Gather>, Arc<crate::native_io::Latch>)>;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
@@ -54,7 +51,7 @@ use crate::table_function::BindState;
 #[derive(Clone)]
 pub(crate) struct TableBindState {
     pub bind: BindState,
-    source: Arc<next::Bound>,
+    source: Arc<scan::Bound>,
     pub(crate) file_count: u64,
 }
 
@@ -85,7 +82,7 @@ pub(crate) fn table_scan_bind(
         remote,
     };
     let Source { format, formats } = &registration.source;
-    let mut file = next::Bound::bind(
+    let mut file = scan::Bound::bind(
         format,
         formats,
         result,
@@ -125,8 +122,8 @@ pub(crate) fn table_scan_bind(
 }
 
 enum Engine {
-    Next(next::Host),
-    Metadata(next::Metadata),
+    Scan(scan::Host),
+    Metadata(scan::Metadata),
 }
 
 pub(crate) struct TableGlobalState {
@@ -141,7 +138,7 @@ impl TableGlobalState {
     pub(crate) fn cancel(&self) {
         match &self.engine {
             Engine::Metadata(_) => {}
-            Engine::Next(host) => host.reading.scan.cancel(vortex_err!("DuckDB scan failed")),
+            Engine::Scan(host) => host.reading.scan.cancel(vortex_err!("DuckDB scan failed")),
         }
     }
 
@@ -153,13 +150,13 @@ impl TableGlobalState {
     pub(crate) fn progress(&self) -> f64 {
         match &self.engine {
             Engine::Metadata(_) => 100.,
-            Engine::Next(host) => host.progress(),
+            Engine::Scan(host) => host.progress(),
         }
     }
 
-    pub(crate) fn stats(&self) -> Option<scandal_next::scan::Stats> {
+    pub(crate) fn stats(&self) -> Option<scandal::scan::Stats> {
         match &self.engine {
-            Engine::Next(host) => Some(host.reading.scan.stats()),
+            Engine::Scan(host) => Some(host.reading.scan.stats()),
             _ => None,
         }
     }
@@ -219,7 +216,7 @@ pub(crate) fn table_scan_init_global(
 }
 
 enum LocalWorker {
-    Next(next::Local),
+    Scan(scan::Local),
     Metadata,
 }
 
@@ -239,12 +236,12 @@ struct Output {
 pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalState {
     TableLocalState {
         worker: Some(match &global.engine {
-            Engine::Next(host) => {
+            Engine::Scan(host) => {
                 #[cfg(feature = "_test-harness")]
                 crate::native_io::NATIVE_IO_STATS
-                    .next_workers
+                    .scan_workers
                     .fetch_add(1, Ordering::Relaxed);
-                LocalWorker::Next(host.local())
+                LocalWorker::Scan(host.local())
             }
             Engine::Metadata(_) => LocalWorker::Metadata,
         }),
@@ -268,15 +265,15 @@ pub(crate) fn table_scan_scan(
     };
     let result = match (&global.engine, worker) {
         (Engine::Metadata(state), LocalWorker::Metadata) => state.emit(chunk),
-        (Engine::Next(host), LocalWorker::Next(worker)) => match &host.output {
-            next::Output::Scalar(state) => host.reduce(
+        (Engine::Scan(host), LocalWorker::Scan(worker)) => match &host.output {
+            scan::Output::Scalar(state) => host.reduce(
                 state,
                 worker,
                 waiting,
                 chunk,
                 local.output.ctx.as_mut().vortex_expect("aggregate context"),
             ),
-            next::Output::Rows(slot) => local.output.export(global, chunk, *slot, || {
+            scan::Output::Rows(slot) => local.output.export(global, chunk, *slot, || {
                 host.next(worker, waiting, &global.session)
             }),
         }

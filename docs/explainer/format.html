@@ -23,7 +23,7 @@
 
     <h2 id="leaf">Implementing <code>FileFormat</code> and parsing the footer</h2>
     <p>A file reader supplies its name, extensions without dots and a pure recipe for opening a file from its trailing bytes.</p>
-    <pre><code>use scandal_next::format::FileFormat;
+    <pre><code>use scandal::format::FileFormat;
 
 #[derive(Debug)]
 pub struct Tablet;
@@ -40,7 +40,7 @@ impl FileFormat for Tablet {
 
     <h2 id="columns">From whole-buffer columns to a custom <code>Codec</code></h2>
     <p>To get a working reader in an afternoon, start with <code>Plan::group</code> (or <code>Plan::concat</code> of row groups) and <code>ColumnPlan::array(rows, dtype, span, |bytes| ...)</code>, which decodes a whole leaf into a Vortex <code>ArrayRef</code>. That already gets field pruning, parallel reads, coalescing, caching and integration with DataFusion, DuckDB, Iceberg and Lance tables.</p>
-    <p>When a column supports selective decoding or shares one decompression step across batches, implement <a class="term" data-term="codec" href="glossary.html#g-codec"><code>Codec</code></a>. Here is a minimal fixed-width little-endian <code>i64</code> codec modeled on our <a href="interface.html#bytes">packed prices</a> (and <code>scandal-next-tablet</code>’s <code>Fixed&lt;T&gt;</code>):</p>
+    <p>When a column supports selective decoding or shares one decompression step across batches, implement <a class="term" data-term="codec" href="glossary.html#g-codec"><code>Codec</code></a>. Here is a minimal fixed-width little-endian <code>i64</code> codec modeled on our <a href="interface.html#bytes">packed prices</a> (and <code>scandal-tablet</code>’s <code>Fixed&lt;T&gt;</code>):</p>
     <pre><code>impl Codec for FixedI64 {
     type Inputs = Span;
     type Opened = ByteBuffer;
@@ -101,20 +101,20 @@ impl FileFormat for Tablet {
 
     <h2 id="register">Registering a format and reader sizes</h2>
     <p>The application chooses the readers for each host. A table format uses the same list to resolve data and delete files.</p>
-    <pre><code>use scandal_next::format::Formats;
-use scandal_next_parquet::Parquet;
-use scandal_next_duckdb::DuckDb;
-use scandal_next_iceberg::Iceberg;
+    <pre><code>use scandal::format::Formats;
+use scandal_parquet::Parquet;
+use scandal_duckdb_format::DuckDb;
+use scandal_iceberg::Iceberg;
 
 let formats = Formats::new().file(Parquet).file(DuckDb).table(Iceberg);
-scandal_next_datafusion::register_table_functions(&amp;ctx, formats.clone())?;
-db.register_next_formats(session, formats)?;</code></pre>
-    <p>A file reader can bind typed options. For example, <code>next_duckdb(path, table)</code> selects one catalog entry. The reader checks for pending logs through <code>check(path)</code> and sets <code>trailer()</code> to false so discovery skips the suffix.</p>
+scandal_datafusion::register_table_functions(&amp;ctx, formats.clone())?;
+db.register_formats(session, formats)?;</code></pre>
+    <p>A file reader can bind typed options. For example, <code>scandal_duckdb(path, table)</code> selects one catalog entry. The reader checks for pending logs through <code>check(path)</code> and sets <code>trailer()</code> to false so discovery skips the suffix.</p>
     <p>A <code>TableFormat</code> declares typed options and returns a <code>Lookup</code> that asks for paths, sizes or file contents. A bound <code>Table</code> supplies its schema and count before the scan. Iceberg can therefore wait for a filter before requesting the manifest list and skip entire manifests.</p>
-    <p>How much code does a format reader take? Measured in non-test, non-comment lines of Rust (delegating low-level decompression/parsers to existing format crates where available): <code>scandal-next-tablet</code> (self-contained binary format with custom codecs, dicts, lists, validity, deletes and zones) is <strong>542 lines</strong>; Arrow IPC is <strong>687</strong>; Vortex is <strong>1,093</strong>; Iceberg table layer is <strong>1,276</strong>; DuckDB files is <strong>1,310</strong>; Lance files + table is <strong>2,639</strong>; and Parquet (with V1/V2 pages, page indexes, Bloom filters, nested structs/lists/maps and Arrow fallback) is <strong>4,368 lines</strong>.</p>
+    <p>How much code does a format reader take? Measured in non-test, non-comment lines of Rust (delegating low-level decompression/parsers to existing format crates where available): <code>scandal-tablet</code> (self-contained binary format with custom codecs, dicts, lists, validity, deletes and zones) is <strong>542 lines</strong>; Arrow IPC is <strong>687</strong>; Vortex is <strong>1,093</strong>; Iceberg table layer is <strong>1,276</strong>; DuckDB files is <strong>1,310</strong>; Lance files + table is <strong>2,639</strong>; and Parquet (with V1/V2 pages, page indexes, Bloom filters, nested structs/lists/maps and Arrow fallback) is <strong>4,368 lines</strong>.</p>
 
     <h2 id="test">Auditing and testing a reader</h2>
-    <p>ScanDAL ships a built-in structural and statistical auditor behind the <code>audit</code> feature (<code>scandal_next::audit::file</code> / <code>audit</code>). It eagerly walks every node of your plan and verifies:</p>
+    <p>ScanDAL ships a built-in structural and statistical auditor behind the <code>audit</code> feature (<code>scandal::audit::file</code> / <code>audit</code>). It eagerly walks every node of your plan and verifies:</p>
     <ul>
       <li>no dependency cycles in cells or plans,</li>
       <li>disjoint byte spans among co-needed inputs,</li>

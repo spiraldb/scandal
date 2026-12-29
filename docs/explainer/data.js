@@ -56,18 +56,18 @@
 
     // Prefixes for code-reference checks.
     crateMap: [
-      { label: "scandal-next-core", paths: ["crates/scandal-next-core/"] },
-      { label: "scandal-next", paths: ["crates/scandal-next/"] },
-      { label: "scandal-next-list", paths: ["crates/scandal-next-list/"] },
-      { label: "scandal-next-formats", paths: ["crates/scandal-next-formats/"] },
-      { label: "scandal-next-parquet", paths: ["crates/scandal-next-parquet/"] },
-      { label: "scandal-next-vortex", paths: ["crates/scandal-next-vortex/"] },
-      { label: "scandal-next-lance", paths: ["crates/scandal-next-lance/", "crates/scandal-next-lance-table/"] },
-      { label: "scandal-next-iceberg", paths: ["crates/scandal-next-iceberg/"] },
-      { label: "scandal-next-duckdb", paths: ["crates/scandal-next-duckdb/"] },
-      { label: "scandal-next-arrow", paths: ["crates/scandal-next-arrow/"] },
-      { label: "scandal-next-tablet", paths: ["crates/scandal-next-tablet/", "crates/scandal-next-toy/"] },
-      { label: "scandal-next-datafusion", paths: ["crates/scandal-next-datafusion/"] },
+      { label: "scandal-core", paths: ["crates/scandal-core/"] },
+      { label: "scandal", paths: ["crates/scandal/"] },
+      { label: "scandal-list", paths: ["crates/scandal-list/"] },
+      { label: "scandal-formats", paths: ["crates/scandal-formats/"] },
+      { label: "scandal-parquet", paths: ["crates/scandal-parquet/"] },
+      { label: "scandal-vortex", paths: ["crates/scandal-vortex/"] },
+      { label: "scandal-lance-file", paths: ["crates/scandal-lance-file/", "crates/scandal-lance-table/"] },
+      { label: "scandal-iceberg", paths: ["crates/scandal-iceberg/"] },
+      { label: "scandal-duckdb-format", paths: ["crates/scandal-duckdb-format/"] },
+      { label: "scandal-arrow", paths: ["crates/scandal-arrow/"] },
+      { label: "scandal-tablet", paths: ["crates/scandal-tablet/", "crates/scandal-toy/"] },
+      { label: "scandal-datafusion", paths: ["crates/scandal-datafusion/"] },
       { label: "scandal-duckdb", paths: ["crates/scandal-duckdb/"] }
     ],
 

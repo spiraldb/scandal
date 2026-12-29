@@ -34,7 +34,7 @@ fn table_function_owns_both_overloads_and_isolates_bindings() -> VortexResult<()
     let query = |paths: &str| {
         values(
             &conn,
-            &format!("SELECT payload FROM next_sequence({paths}) WHERE id >= 2 ORDER BY 1"),
+            &format!("SELECT payload FROM scandal_sequence({paths}) WHERE id >= 2 ORDER BY 1"),
         )
     };
     assert_eq!(query(&format!("'{path}/*.seq'"))?, [12, 13, 22, 23]);
@@ -43,11 +43,14 @@ fn table_function_owns_both_overloads_and_isolates_bindings() -> VortexResult<()
         [12, 13, 22, 23]
     );
     conn.query(&format!(
-        "PREPARE q AS SELECT payload FROM next_sequence('{path}/a.seq') WHERE id < 2 ORDER BY 1"
+        "PREPARE q AS SELECT payload FROM scandal_sequence('{path}/a.seq') WHERE id < 2 ORDER BY 1"
     ))?;
     assert_eq!(values(&conn, "EXECUTE q")?, [10, 11]);
     fs::write(dir.path().join("a.seq"), [40])?;
     assert_eq!(values(&conn, "EXECUTE q")?, [40, 41]);
-    assert!(conn.query("SELECT * FROM next_parquet('unused')").is_err());
+    assert!(
+        conn.query("SELECT * FROM scandal_parquet('unused')")
+            .is_err()
+    );
     Ok(())
 }

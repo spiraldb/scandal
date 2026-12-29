@@ -87,17 +87,17 @@ fn filtered_limit_uses_parallel_workers_and_keeps_the_prefix() -> VortexResult<(
         path.display()
     ))?;
     let query = format!(
-        "SELECT i FROM next_parquet('{}') WHERE k = 2 LIMIT 40000",
+        "SELECT i FROM scandal_parquet('{}') WHERE k = 2 LIMIT 40000",
         path.display()
     );
     assert!(format!("{:?}", rows(&conn, &format!("EXPLAIN {query}"))?).contains("Scan Limit"));
     let expected = rows(&conn, "SELECT 7*i+2 FROM range(40000) t(i)")?;
     for preserve in [true, false] {
         conn.query(&format!("SET preserve_insertion_order={preserve}"))?;
-        let before = IO.next_workers.load(Ordering::Relaxed);
+        let before = IO.scan_workers.load(Ordering::Relaxed);
         let result = rows(&conn, &format!("SELECT i FROM ({query}) ORDER BY i"))?;
         assert_eq!(format!("{result:?}"), format!("{expected:?}"));
-        let workers = IO.next_workers.load(Ordering::Relaxed) - before;
+        let workers = IO.scan_workers.load(Ordering::Relaxed) - before;
         assert!(workers > 1, "{workers} workers, preserve={preserve}");
     }
     Ok(())

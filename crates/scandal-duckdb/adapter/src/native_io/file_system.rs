@@ -3,9 +3,9 @@
 
 //! Reading objects through a DuckDB client context's file system.
 
-use scandal_next::files::object_revision;
-use scandal_next::lookup::Entry;
-use scandal_next::plan::Span;
+use scandal::files::object_revision;
+use scandal::lookup::Entry;
+use scandal::plan::Span;
 use std::ffi::c_void;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -208,7 +208,7 @@ impl Snapshot {
     pub(crate) fn position_revision(&self) -> Vec<u8> {
         match (&self.0, self.1) {
             (FooterVersion::Local(id), Some((modified, sec, ns))) => {
-                scandal_next::files::local_revision(
+                scandal::files::local_revision(
                     id.len,
                     modified,
                     [id.dev, id.ino, sec, ns],

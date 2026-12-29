@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 scandal-duckdb-adapter = { path = "../adapter" }
-scandal-next = { path = "../../scandal-next" }
+scandal = { path = "../../scandal" }
 vortex-array = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-session = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-error = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }

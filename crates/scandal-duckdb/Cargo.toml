@@ -32,7 +32,7 @@ crate-type = ["rlib"]
 custom-labels = "0.4.4"
 
 [dependencies]
-scandal-next-formats = { path = "../scandal-next-formats" }
+scandal-formats = { path = "../scandal-formats" }
 scandal-duckdb-adapter = { path = "adapter", features = ["_extension"] }
 async-fs = "2.2.0"
 async-lock = "3.4"
@@ -40,7 +40,7 @@ futures = { version = "0.3.31", default-features = false }
 num-traits = "0.2.19"
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 parking_lot = "0.12.5"
-scandal-next = { path = "../scandal-next" }
+scandal = { path = "../scandal" }
 static_assertions = "1.1"
 tracing = { version = "0.1.41", default-features = false }
 tracing-subscriber = "0.3"
@@ -71,8 +71,8 @@ opendal = ["vortex/opendal"]
 static-extensions = ["scandal-duckdb-adapter/static-extensions"]
 
 [dev-dependencies]
-scandal-next-duckdb = { path = "../scandal-next-duckdb" }
-scandal-next-tablet = { path = "../scandal-next-tablet" }
+scandal-duckdb-format = { path = "../scandal-duckdb-format" }
+scandal-tablet = { path = "../scandal-tablet" }
 anyhow = "1.0.100"
 arrow-array = "60.2"
 arrow-schema = "60.2"

@@ -13,7 +13,7 @@ benchmarks/ab.py -w 1 -r 3 -- COMMAND_A -- COMMAND_B
 `ab.py` reads medians from either:
 
 - `sample,wall_ns,cpu_ns,...` lines printed by `duckdb_native_suites` when `SCANDAL_ANSWER` is set (repetitions are its third argument), or
-- the table printed by `scandal-next-datafusion`'s `compare` example with `--reps N`.
+- the table printed by `scandal-datafusion`'s `compare` example with `--reps N`.
 
 **Slice sizing and confirmation:** when a multi-worker query's duration approaches `ab.py`'s default 100 ms slice, wall ratios become noisy. Shrink `-s` (for example 5–20 ms) and increase repetitions so both arms alternate several times per iteration. Confirm regressions over 10–15% with A/A controls and rotated fresh-process runs.
 

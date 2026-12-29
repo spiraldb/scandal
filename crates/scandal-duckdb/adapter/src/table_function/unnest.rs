@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use scandal_next::plan::UnnestNullHandling;
-use scandal_next::plan::UnnestSpec;
+use scandal::plan::UnnestNullHandling;
+use scandal::plan::UnnestSpec;
 use tracing::debug;
 use vortex::dtype::Field;
 use vortex::dtype::FieldPath;

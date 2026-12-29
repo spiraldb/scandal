@@ -44,7 +44,7 @@ fn residuals(#[case] sql: &str) -> Result<(), Box<dyn std::error::Error>> {
             "{sql}: {native:?}"
         );
     }
-    for (scan, format) in [("next_parquet", "parquet"), ("read_vortex", "vortex")] {
+    for (scan, format) in [("scandal_parquet", "parquet"), ("read_vortex", "vortex")] {
         match (&native, query(scan, format)) {
             (Err(reference), Err(error)) => {
                 assert!(reference.to_string().contains("Conversion Error"));
@@ -98,7 +98,7 @@ fn directory(
         "SELECT {projection} FROM @('{}/*.parquet') WHERE {predicate} ORDER BY ALL",
         dir.path().display()
     );
-    let actual = rows(&conn, &sql.replace('@', "next_parquet"))?;
+    let actual = rows(&conn, &sql.replace('@', "scandal_parquet"))?;
     assert_eq!(
         format!("{actual:?}"),
         format!("{:?}", rows(&conn, &sql.replace('@', "read_parquet"))?)
@@ -115,7 +115,7 @@ fn replay() -> Result<(), Box<dyn std::error::Error>> {
     scandal_duckdb::initialize(&db)?;
     let conn = db.connect()?;
     conn.query("SET debug_verify_serializer=true")?;
-    conn.query(&format!("PREPARE q AS WITH t AS NOT MATERIALIZED (SELECT * FROM next_parquet('{}')) SELECT count(*) FROM t WHERE x IS NULL",path.display()))?;
+    conn.query(&format!("PREPARE q AS WITH t AS NOT MATERIALIZED (SELECT * FROM scandal_parquet('{}')) SELECT count(*) FROM t WHERE x IS NULL",path.display()))?;
     write(&path, true)?;
     let actual = rows(&conn, "EXECUTE q")?;
     assert_eq!(
@@ -151,7 +151,7 @@ fn mapped_output(
     ))?;
     let actual = rows(
         &conn,
-        &query.replace('@', &format!("next_parquet('{path}/t.parquet')")),
+        &query.replace('@', &format!("scandal_parquet('{path}/t.parquet')")),
     )?;
     assert_eq!(
         format!("{actual:?}"),
@@ -174,7 +174,7 @@ fn typed_bounds_across_join_and_nullable_constant() -> Result<(), Box<dyn std::e
         file.display()
     ))?;
     let sql = format!(
-        "SELECT k,label FROM next_parquet('{}') JOIN (VALUES (1,1),(2,1)) v(id,n) ON k=id
+        "SELECT k,label FROM scandal_parquet('{}') JOIN (VALUES (1,1),(2,1)) v(id,n) ON k=id
          WHERE (price>500 OR n=1) AND day_key>=DATE '2001-01-01' ORDER BY k",
         file.display()
     );
@@ -189,7 +189,7 @@ fn typed_bounds_across_join_and_nullable_constant() -> Result<(), Box<dyn std::e
 #[case("SUM(CASE WHEN x<=100 AND CAST(x AS TINYINT)=10 THEN v ELSE 0 END)")]
 #[case("COUNT(*) FILTER (WHERE x<=100 AND CAST(x AS TINYINT)=10)")]
 fn guarded_measure(#[case] measure: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let reader = "next_parquet";
+    let reader = "scandal_parquet";
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
     scandal_duckdb::initialize(&db)?;
@@ -226,7 +226,7 @@ fn directory_bounds_cover_all_partition_values() -> Result<(), Box<dyn std::erro
         ))?;
     }
     let source = format!(
-        "next_parquet('{}/*/*.parquet', hive_partitioning=true, filename='src')",
+        "scandal_parquet('{}/*/*.parquet', hive_partitioning=true, filename='src')",
         dir.path().display()
     );
     let explain = |suffix: &str| {
@@ -254,7 +254,7 @@ fn iceberg_summary_without_opening_the_manifest_list() -> Result<(), Box<dyn std
     let dir = tempdir()?;
     let path = dir.path().join("v2.metadata.json");
     let metadata =
-        include_str!("../../../scandal-next-iceberg/tests/data/address/metadata/v2.metadata.json");
+        include_str!("../../../scandal-iceberg/tests/data/address/metadata/v2.metadata.json");
     std::fs::write(
         &path,
         metadata.replace(
@@ -268,7 +268,10 @@ fn iceberg_summary_without_opening_the_manifest_list() -> Result<(), Box<dyn std
     // Only the metadata exists here. Planning cannot depend on opening the list.
     let plan = rows(
         &conn,
-        &format!("EXPLAIN SELECT x FROM next_iceberg('{}')", path.display()),
+        &format!(
+            "EXPLAIN SELECT x FROM scandal_iceberg('{}')",
+            path.display()
+        ),
     )?;
     assert!(format!("{plan:?}").contains("~100 rows"), "{plan:?}");
     Ok(())
@@ -291,8 +294,8 @@ fn absorbed_filter_reports_the_surviving_join_key_domain() -> Result<(), Box<dyn
         ))?;
     }
     let sql = format!(
-        "SELECT fk FROM next_parquet('{path}/fact*.parquet')
-         JOIN next_parquet('{path}/dim.parquet') ON fk=k WHERE flag=3"
+        "SELECT fk FROM scandal_parquet('{path}/fact*.parquet')
+         JOIN scandal_parquet('{path}/dim.parquet') ON fk=k WHERE flag=3"
     );
     let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
     assert!(
@@ -328,7 +331,7 @@ fn listing_estimate_uses_the_ends_without_pruning_the_middle()
             "COPY (SELECT i FROM range({count}) t(i)) TO '{path}/{part}.parquet'"
         ))?;
     }
-    let sql = format!("SELECT i FROM next_parquet('{path}/*.parquet')");
+    let sql = format!("SELECT i FROM scandal_parquet('{path}/*.parquet')");
     for readers in [0, 1] {
         conn.query(&format!("SET async_threads={readers}"))?;
         let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
@@ -353,7 +356,7 @@ fn nullable_join_keys_after_exact_and_residual_filters() -> Result<(), Box<dyn s
              TO '{path}/{i}.parquet'"
         ))?;
     }
-    let scan = format!("next_parquet('{path}/*.parquet')");
+    let scan = format!("scandal_parquet('{path}/*.parquet')");
     let compare = |sql: &str| -> Result<(), Box<dyn std::error::Error>> {
         let actual = rows(&conn, &sql.replace('@', &scan))?;
         let reference = rows(&conn, &sql.replace('@', &scan.replace("next_", "read_")))?;
@@ -369,7 +372,7 @@ fn nullable_join_keys_after_exact_and_residual_filters() -> Result<(), Box<dyn s
     };
     // The null test costs one row in the scan and nothing above it.
     let plan = explain(&format!(
-        "SELECT fk FROM next_parquet('{path}/0.parquet') WHERE fk IS NOT NULL"
+        "SELECT fk FROM scandal_parquet('{path}/0.parquet') WHERE fk IS NOT NULL"
     ))?;
     assert!(
         !plan.contains("FILTER")

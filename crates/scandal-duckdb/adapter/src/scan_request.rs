@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use scandal_next::kernel::RowSet;
+use scandal::kernel::RowSet;
 use vortex::error::VortexExpect;
 use vortex::scan::selection::Selection;
 

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd crates/scandal-duckdb
 tree=$(cargo tree --color never --locked -p scandal-duckdb-consumer -e normal --prefix none)
-if grep -E '^(scandal-(next-(formats|parquet|vortex|iceberg|lance|lance-table|duckdb|arrow|tablet|toy)|duckdb)|parquet|vortex-(file|cloud)) ' <<< "$tree"; then
+if grep -E '^(scandal-(formats|parquet|vortex|iceberg|lance-file|lance-table|duckdb-format|arrow|tablet|toy|delta|duckdb)|parquet|vortex-(file|cloud)) ' <<< "$tree"; then
     echo "The generic DuckDB adapter pulled in a bundled reader" >&2
     exit 1
 fi

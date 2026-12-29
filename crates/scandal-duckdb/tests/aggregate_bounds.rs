@@ -30,7 +30,7 @@ fn partial_merges_use_only_proven_widths() -> VortexResult<()> {
         ("sum(w)", ["9000000000000000000000"; 2], "sum(#"),
     ] {
         let sql = format!(
-            "SELECT k, ({measure})::VARCHAR FROM next_parquet('{path}') GROUP BY k ORDER BY k"
+            "SELECT k, ({measure})::VARCHAR FROM scandal_parquet('{path}') GROUP BY k ORDER BY k"
         );
         let mut result = Vec::new();
         for chunk in conn.query(&sql)? {
@@ -75,7 +75,7 @@ fn partial_merge_preserves_distinct_nulls_and_prefixes() -> VortexResult<()> {
          (i%7)::VARCHAR AS s, i+42 AS file_row_number \
          FROM range(200000) t(i)) TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
     ))?;
-    conn.query(&format!("CREATE VIEW t AS FROM next_parquet('{path}')"))?;
+    conn.query(&format!("CREATE VIEW t AS FROM scandal_parquet('{path}')"))?;
     let mut missed = vec![];
     for (sql, marker) in [
         ("SELECT k, sum(w) FROM t GROUP BY k", "Grouped Keys"),
@@ -159,10 +159,10 @@ fn directory_extent_bounds_partial_counts_and_small_sums() -> VortexResult<()> {
         ("sum(v::INTEGER)", "sum(#"),
     ] {
         let sql = format!(
-            "SELECT k, {measure} FROM next_parquet('{}') GROUP BY k",
+            "SELECT k, {measure} FROM scandal_parquet('{}') GROUP BY k",
             path.display()
         );
-        let native = sql.replace("next_parquet", "read_parquet");
+        let native = sql.replace("scandal_parquet", "read_parquet");
         let mut plan = String::new();
         for chunk in conn.query(&format!("EXPLAIN {sql}"))? {
             for row in 0..chunk.len() {

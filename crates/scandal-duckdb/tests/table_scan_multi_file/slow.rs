@@ -48,7 +48,7 @@ fn slow() -> VortexResult<Option<Slow>> {
         })
         .collect();
     let server = FileServer::start(dir.path().to_owned())?;
-    let table = format!("next_parquet('http://{}/t.parquet')", server.addr);
+    let table = format!("scandal_parquet('http://{}/t.parquet')", server.addr);
     Ok(Some(Slow {
         dir,
         db,
@@ -122,23 +122,23 @@ fn a_slow_read_holds_up_nothing_that_has_landed() -> VortexResult<()> {
     // entire payload may share the held request, even across row groups.
     let other = FileServer::start(slow.dir.path().to_owned())?;
     let sql = format!(
-        "SELECT count(id), sum(hash(id)) FROM next_parquet(['http://{}/t.parquet', 'http://{}/t.parquet'])",
+        "SELECT count(id), sum(hash(id)) FROM scandal_parquet(['http://{}/t.parquet', 'http://{}/t.parquet'])",
         slow.server.addr, other.addr
     );
     {
-        let from = IO.next_rows.load(Relaxed);
+        let from = IO.scan_rows.load(Relaxed);
         *slow.server.gate.held.lock().unwrap() = slow.groups[3].clone();
         thread::scope(|scope| {
             let query = scope.spawn(|| rows(conn, &sql).map(|rows| rows.len()));
             let start = Instant::now();
-            while (IO.next_rows.load(Relaxed) - from < ROWS
+            while (IO.scan_rows.load(Relaxed) - from < ROWS
                 || slow.server.gate.blocked.load(SeqCst) == 0)
                 && start.elapsed() < PATIENCE
             {
                 thread::sleep(Duration::from_millis(1))
             }
             let (seen, live) = (
-                IO.next_rows.load(Relaxed) - from,
+                IO.scan_rows.load(Relaxed) - from,
                 slow.server.gate.blocked.load(SeqCst),
             );
             *slow.server.gate.held.lock().unwrap() = 0..0;
@@ -148,7 +148,7 @@ fn a_slow_read_holds_up_nothing_that_has_landed() -> VortexResult<()> {
                 "{seen} rows while {live} reads were held"
             );
         });
-        assert_eq!(IO.next_rows.load(Relaxed) - from, 2 * ROWS);
+        assert_eq!(IO.scan_rows.load(Relaxed) - from, 2 * ROWS);
     }
     Ok(())
 }
@@ -260,7 +260,7 @@ fn listing_footers_overlap_on_duckdb_workers() -> VortexResult<()> {
     conn.query("SET async_threads=1")?;
     let other = FileServer::start(slow.dir.path().to_owned())?;
     let sql = format!(
-        "EXPLAIN SELECT id FROM next_parquet(['http://{}/t.parquet', 'http://{}/t.parquet'])",
+        "EXPLAIN SELECT id FROM scandal_parquet(['http://{}/t.parquet', 'http://{}/t.parquet'])",
         slow.server.addr, other.addr
     );
     let gates = [&slow.server.gate, &other.gate];

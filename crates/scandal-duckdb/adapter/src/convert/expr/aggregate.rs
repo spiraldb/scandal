@@ -6,9 +6,9 @@ use std::fmt::Formatter;
 use std::fmt::Result;
 use std::str::FromStr;
 
-use scandal_next::plan::IntegerSum;
-use scandal_next::plan::NullableSum;
-use scandal_next::plan::SumWidth;
+use scandal::plan::IntegerSum;
+use scandal::plan::NullableSum;
+use scandal::plan::SumWidth;
 use vortex::aggregate_fn::AggregateFnRef;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::EmptyOptions as AggregateEmptyOptions;

@@ -257,8 +257,8 @@ def render_architecture(t: Theme) -> str:
     p.append(txt(hx, ry + 83, "Workers, I/O, pushdowns", size=11, fill=t.muted, mono=True))
 
     hosts = [
-        ("Apache DataFusion", "scandal-next-datafusion", "SQL UDTFs, NextTable, rules", 204),
-        ("DuckDB", "scandal-duckdb", "next_* scans & take functions", 296),
+        ("Apache DataFusion", "scandal-datafusion", "SQL UDTFs, ScandalTable, rules", 204),
+        ("DuckDB", "scandal-duckdb", "scandal_* scans & take functions", 296),
         ("Custom Rust host", "Scan + Gather", "Any runtime or storage layer", 388),
     ]
 
@@ -269,7 +269,7 @@ def render_architecture(t: Theme) -> str:
         f'fill="{t.core_bg}" stroke="{t.core_border}" stroke-width="1.5"/>'
     )
     p.append(txt(cx + 16, cy + 28, "ScanDAL Core (sans-I/O)", size=14, weight=700, fill=t.core_ink, max_width=cw - 32))
-    p.append(txt(cx + 16, cy + 46, "scandal-next · scandal-next-core", size=10.5, fill=t.core_muted, mono=True, max_width=cw - 32))
+    p.append(txt(cx + 16, cy + 46, "scandal · scandal-core", size=10.5, fill=t.core_muted, mono=True, max_width=cw - 32))
 
     core_items = [
         ("Evidence lattice", "Zones, Bloom, dicts, sort, advice"),

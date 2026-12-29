@@ -6,7 +6,7 @@ use std::path::Path;
 use std::ptr;
 
 use cpp::duckdb_database;
-use scandal_next::format::Argument;
+use scandal::format::Argument;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 

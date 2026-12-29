@@ -28,7 +28,7 @@ mod vector;
 pub use cache::ConversionCache;
 #[cfg(feature = "_extension")]
 pub use decimal::precision_to_duckdb_storage_size;
-use scandal_next::destination::Packed;
+use scandal::destination::Packed;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;

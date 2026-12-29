@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use scandal::format::{FileFormat, Formats};
+use scandal::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
+use scandal::session::new_scan_session;
 use scandal_duckdb_adapter::DatabaseRef;
-use scandal_next::format::{FileFormat, Formats};
-use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
-use scandal_next::session::new_scan_session;
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability, PType, StructFields};
@@ -45,5 +45,5 @@ impl FileFormat for SequenceFormat {
 }
 
 pub fn register(db: &DatabaseRef) -> VortexResult<()> {
-    db.register_next_formats_with(new_scan_session(), Formats::new().file(SequenceFormat))
+    db.register_formats_with(new_scan_session(), Formats::new().file(SequenceFormat))
 }

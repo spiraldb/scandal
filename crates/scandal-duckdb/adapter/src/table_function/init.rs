@@ -10,11 +10,11 @@ use std::sync::atomic::Ordering;
 use num_traits::AsPrimitive;
 #[cfg(feature = "_extension")]
 use parking_lot::Mutex;
-use scandal_next::plan::AggRequest;
-use scandal_next::plan::Emit;
-use scandal_next::plan::IntegerSum;
-use scandal_next::plan::UnnestNullHandling;
-use scandal_next::plan::UnnestSpec;
+use scandal::plan::AggRequest;
+use scandal::plan::Emit;
+use scandal::plan::IntegerSum;
+use scandal::plan::UnnestNullHandling;
+use scandal::plan::UnnestSpec;
 use tracing::debug;
 #[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;

@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 
-extern "C" bool duckdb_vx_next_rows(const void *bind);
+extern "C" bool duckdb_vx_scan_rows(const void *bind);
 extern "C" bool duckdb_vx_topn_key(void *bind, size_t index, bool descending, bool nulls_first,
                                    uint64_t limit, uint64_t offset, size_t ordinal, size_t count);
 
@@ -49,7 +49,7 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
         return false;
     }
     auto bind = table_scan_ffi_bind(get.bind_data.get());
-    if (!duckdb_vx_next_rows(bind) || (!before && residual) || get.dynamic_filters ||
+    if (!duckdb_vx_scan_rows(bind) || (!before && residual) || get.dynamic_filters ||
         get.table_filters.HasMultiColumnFilters() || get.extra_info.sample_options ||
         get.row_group_order_options || has_ordinality(get)) {
         return false;
