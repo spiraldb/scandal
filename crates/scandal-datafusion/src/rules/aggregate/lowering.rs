@@ -12,7 +12,7 @@ use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::functions_aggregate::sum::Sum;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{CaseExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::{Partitioning, PhysicalExprRef, conjunction_opt};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -278,35 +278,58 @@ impl ScandalAggExpr {
                     && sum_data_type == &DataType::Float64
                     && dtype == &DataType::Float64
             }
-            Self::CountDistinct { .. } | Self::DistinctKey { .. } | Self::AvgSingle { .. } => false,
+            Self::DistinctInt64 { .. } | Self::DistinctKey { .. } | Self::AvgSingle { .. } => false,
         }
     }
 }
 
 pub(super) fn try_lower_aggs_full(
-    aggs: &[Arc<AggregateFunctionExpr>],
+    aggregate: &AggregateExec,
     output: AggOutput,
     scandal_exec: &impl AggregateSource,
     proj_exprs: Option<&[PhysicalExprRef]>,
 ) -> DFResult<Option<Vec<ScandalAggExpr>>> {
     let table_schema = scandal_exec.table_schema().as_ref();
+    let aggs = aggregate.aggr_expr();
     let mut out = Vec::with_capacity(aggs.len());
 
     let is_partial = !matches!(output, AggOutput::Final);
     let streamed = matches!(output, AggOutput::Streamed);
-    for agg in aggs {
+    for (agg, filter) in aggs.iter().zip(aggregate.filter_expr()) {
         if !agg.order_bys().is_empty() || agg.ignore_nulls() {
             return Ok(None);
         }
         let function = agg.fun().inner();
-        if agg.is_distinct() {
-            // The list state is a contract with DataFusion's own Count accumulator.
-            // A UDAF with the same SQL name need not have the same merge semantics.
+        let mut exprs = agg.expressions();
+        // DataFusion unions the cast values in its final accumulator.
+        // Grouping by their source can only split a set into more partials.
+        if agg.is_distinct()
+            && function.is::<Avg>()
+            && let [value] = exprs.as_mut_slice()
+        {
+            *value = unwrap_avg_f64_cast(Arc::clone(value), &aggregate.input_schema())?;
+        }
+        if let Some(filter) = filter {
+            // These built-ins ignore NULL. CASE keeps groups even when no
+            // row contributes, and guards evaluation of the argument.
+            let [value] = exprs.as_mut_slice() else {
+                return Ok(None);
+            };
+            *value = Arc::new(CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(filter), Arc::clone(value))],
+                None,
+            )?);
+        }
+        // Duplicate inputs never affect extrema. COUNT, SUM and AVG have
+        // a list state that DataFusion unions at the final merge.
+        if agg.is_distinct() && !(function.is::<Min>() || function.is::<Max>()) {
             let keyed = matches!(output, AggOutput::Grouped);
-            if !(streamed || keyed) || !function.is::<Count>() {
+            if !(streamed || keyed)
+                || !(function.is::<Count>() || function.is::<Sum>() || function.is::<Avg>())
+            {
                 return Ok(None);
             }
-            let exprs = agg.expressions();
             let [expr] = exprs.as_slice() else {
                 return Ok(None);
             };
@@ -315,7 +338,9 @@ pub(super) fn try_lower_aggs_full(
             };
             let dtype = input.data_type(table_schema)?;
             if !matches!(agg.state_fields()?.as_slice(), [state]
-                if matches!(state.data_type(), DataType::List(item) if item.data_type() == &dtype))
+                if matches!(state.data_type(), DataType::List(item) if item.data_type() == &dtype
+                    || (function.is::<Sum>() && is_supported_sum_types(&dtype, item.data_type()))
+                    || (function.is::<Avg>() && is_supported_avg_input(&dtype) && item.data_type().is_numeric())))
             {
                 return Ok(None);
             }
@@ -330,7 +355,7 @@ pub(super) fn try_lower_aggs_full(
                 && dtype == DataType::Int64
                 && let Some(col) = direct_table_col(&input, table_schema)
             {
-                out.push(ScandalAggExpr::CountDistinct { col });
+                out.push(ScandalAggExpr::DistinctInt64 { col });
             } else {
                 return Ok(None);
             }
@@ -341,8 +366,6 @@ pub(super) fn try_lower_aggs_full(
         } else {
             vec![agg.field()]
         };
-        let exprs = agg.expressions();
-
         if function.is::<Count>() {
             if state_or_ret.len() != 1 || state_or_ret[0].data_type() != &DataType::Int64 {
                 return Ok(None);
