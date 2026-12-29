@@ -29,7 +29,9 @@ use scandal_next::plan::{Cell, Object, Plan, Shape, Span};
 use scandal_next::scan::{Config, Progress, Query, Scan, Stats, Wanted};
 use scandal_next_duckdb::DuckDbChecksum;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
+use vortex_array::arrays::decimal::DecimalArrayExt;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{BoolArray, DecimalArray, StructArray as VortexStruct, VarBinViewArray};
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
@@ -1146,4 +1148,83 @@ fn shares_match_source() {
             }),
         );
     }
+}
+
+#[test]
+fn duckdb_v152_empty_table_all_deleted_custom_schema_hugeint_uuid_and_checksum_fault()
+-> VortexResult<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "
+        ATTACH 'edge_cases.duckdb' AS edge_cases;
+        USE edge_cases;
+        CREATE TABLE empty_tbl (id BIGINT NOT NULL, name VARCHAR, price DECIMAL(10, 2));
+        CREATE TABLE all_deleted_tbl AS SELECT i AS id, 'row_' || i AS label FROM range(5000) tbl(i);
+        DELETE FROM all_deleted_tbl;
+        CREATE SCHEMA analytics;
+        CREATE TABLE analytics.events (
+            seq BIGINT NOT NULL,
+            big_id HUGEINT,
+            uid UUID
+        );
+        INSERT INTO analytics.events VALUES
+            (1, 123456789012345678901234567890::HUGEINT, '550e8400-e29b-41d4-a716-446655440000'::UUID),
+            (2, -98765432109876543210987654321::HUGEINT, '00000000-0000-0000-0000-000000000001'::UUID),
+            (3, NULL, NULL);
+        CHECKPOINT;
+    ";
+    duckdb(dir.path(), sql);
+    let file = Bytes::from(std::fs::read(dir.path().join("edge_cases.duckdb")).unwrap());
+    let session = scandal_next::session::new_scan_session();
+    let read = |file: &Bytes, table: &str, columns: &[usize]| {
+        let (plan, _) = load(
+            &scandal_next_duckdb::open(0, table, &session),
+            file,
+            &session,
+        )?;
+        drain(&mut Rng(0), plan, file, None, columns, &session)
+    };
+    for table in ["empty_tbl", "all_deleted_tbl"] {
+        let out = read(&file, table, &[0])?;
+        assert!(out.batches.iter().all(|b| b.is_empty()));
+    }
+    let ev_batches = read(&file, "analytics.events", &[0, 1, 2])?.batches;
+    let mut ctx = session.create_execution_ctx();
+    assert_eq!(ev_batches.len(), 1);
+    let st = ev_batches[0].clone().execute::<VortexStruct>(&mut ctx)?;
+    assert_eq!(st.len(), 3);
+    let huge = st
+        .unmasked_field(1)
+        .clone()
+        .execute::<DecimalArray>(&mut ctx)?;
+    let huge_vals = huge.buffer::<i128>();
+    assert_eq!(huge_vals[0], 123_456_789_012_345_678_901_234_567_890_i128);
+    assert_eq!(huge_vals[1], -98_765_432_109_876_543_210_987_654_321_i128);
+    let huge_mask = huge.validity()?.execute_mask(3, &mut ctx)?;
+    assert!(!huge_mask.value(2));
+
+    let uid = st
+        .unmasked_field(2)
+        .clone()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    assert_eq!(
+        uid.bytes_at(0).as_slice(),
+        &[
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00
+        ]
+    );
+    assert_eq!(
+        uid.bytes_at(1).as_slice(),
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    );
+
+    let mut corrupt = file.to_vec();
+    corrupt[16] ^= 1;
+    assert!(read(&Bytes::from(corrupt), "analytics.events", &[0, 1, 2]).is_err());
+
+    // The first block follows three 4096-byte headers.
+    let mut corrupt = file.to_vec();
+    corrupt[12288 + 64] ^= 0x80;
+    assert!(read(&Bytes::from(corrupt), "analytics.events", &[0, 1, 2]).is_err());
+    Ok(())
 }
