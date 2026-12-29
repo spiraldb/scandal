@@ -3,7 +3,6 @@
 //! The output repeats the other columns of what is left.
 use super::lists::Keep;
 use super::*;
-use crate::DynamicExprUpdates;
 use crate::condition::may_fail;
 use crate::fields::apply_bound_rebound;
 use crate::plan::UnnestSpec;
@@ -39,7 +38,7 @@ impl BoundQuery {
         let element = UnnestSpec::element(&self.columns[own].dtype)?;
         let wanted = &program.masks;
         let keep = match &spec.element_filter {
-            Some(test) if !may_fail(test) && DynamicExprUpdates::new(test).is_none() => {
+            Some(test) if !may_fail(test) && !program.dynamic => {
                 let null = ConstantArray::new(Scalar::null(element.as_nullable()), 1).into_array();
                 let taken = !spec.null_handling.is_drop()
                     && apply_bound_rebound(null, test)?

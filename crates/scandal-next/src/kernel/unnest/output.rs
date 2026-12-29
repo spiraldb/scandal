@@ -79,7 +79,7 @@ impl Expansion {
         let len = usize::try_from(total)?;
         let ends_arr = build_ends_array(&ends, total);
         let surviving = RowSet::from_indices(parents)?;
-        let parent = if self.masks.parent_masks.is_empty() && !synthetic {
+        let parent = if !self.masks.project_parent && !synthetic {
             None
         } else if surviving.len() == decoded.len() as u64 {
             Some(decoded)
@@ -91,7 +91,7 @@ impl Expansion {
                 ctx,
             )?)
         };
-        let element = if input.is_none() || self.masks.elem_project_masks.is_empty() {
+        let element = if input.is_none() || !self.masks.project_element {
             None
         } else {
             let mut array = match selected {

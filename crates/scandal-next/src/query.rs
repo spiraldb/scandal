@@ -12,8 +12,6 @@ use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{col, eq, lit};
 
-use vortex_session::VortexSession;
-
 use crate::condition::Conditions;
 use crate::fields::{Field, Fields, Input};
 use crate::scan::{Query, Wanted};
@@ -71,11 +69,7 @@ impl BoundQuery {
         matches!(self.projection, Some((_, Output::Unnest(_))))
     }
 
-    pub(crate) fn bind(
-        root: &DType,
-        query: Query,
-        _session: &VortexSession,
-    ) -> VortexResult<(Self, u64)> {
+    pub(crate) fn bind(root: &DType, query: Query) -> VortexResult<(Self, u64)> {
         vortex_ensure!(
             root.is_struct() && !root.is_nullable(),
             "a scan needs a non-nullable struct root"
@@ -128,12 +122,10 @@ impl BoundQuery {
                     spec.projection.is_root_bound_to(&row),
                     "invalid UNNEST projection"
                 );
-                let masks = ScanMasks::split_unnest_masks(&spec);
+                let (masks, paths) = ScanMasks::split_unnest_masks(&spec);
                 let dependencies = fields.read(
-                    masks
-                        .parent_masks
-                        .iter()
-                        .cloned()
+                    paths
+                        .into_iter()
                         .chain([FieldMask::Exact(spec.list_path.clone())]),
                 )?;
                 let root_expr = BoundExpression::new_root(root.clone());

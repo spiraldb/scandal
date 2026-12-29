@@ -26,12 +26,10 @@ pub struct UnnestMaskSplit {
     pub virtual_input: Option<DType>,
     /// Element-scoped masks needed by `UnnestSpec::element_filter` (`root()` = element).
     pub elem_filter_masks: Vec<FieldMask>,
-    /// Element-scoped masks needed by `UnnestSpec::post_filter` + `projection` (`root()` = element).
-    pub elem_project_masks: Vec<FieldMask>,
-    /// Union of `elem_filter_masks` and `elem_project_masks` (`root()` = element).
+    /// Fields needed by the element filter, post-filter or projection.
     pub elem_total_masks: Vec<FieldMask>,
-    /// Root-scoped masks for sibling parent columns referenced by `post_filter` + `projection`.
-    pub parent_masks: Vec<FieldMask>,
+    pub project_element: bool,
+    pub project_parent: bool,
 }
 
 /// Dependencies of a projection or a list expansion.
@@ -84,177 +82,49 @@ impl ScanMasks {
         expr.children().iter().find_map(Self::find_root_in_expr)
     }
 
-    fn merge_masks(acc: &mut Vec<FieldMask>, acc_all: &mut bool, incoming: &[FieldMask]) {
-        if *acc_all {
-            return;
-        }
-        for m in incoming {
-            if m.matches_all() {
-                acc.clear();
-                acc.push(FieldMask::All);
-                *acc_all = true;
-                return;
-            }
-            if !acc.contains(m) {
-                acc.push(m.clone());
-            }
-        }
-    }
-
-    /// Separate parent fields from demand in element coordinates.
-    #[must_use]
-    pub fn split_unnest_masks(spec: &UnnestSpec) -> UnnestMaskSplit {
+    /// A list occupies one physical field. In the virtual row the same
+    /// path names its element, so step through that path for element demand.
+    pub fn split_unnest_masks(spec: &UnnestSpec) -> (UnnestMaskSplit, Vec<FieldMask>) {
         let lp = spec.list_path.parts();
-        let elem_filter_masks = match &spec.element_filter {
-            Some(ef) => Self::referenced_field_masks(ef),
-            None => Vec::new(),
-        };
-
-        let virt_root_dt = spec
-            .post_filter
-            .as_ref()
-            .and_then(Self::find_root_in_expr)
-            .or_else(|| Self::find_root_in_expr(&spec.projection));
-
-        let mut virt_masks: Vec<FieldMask> = Vec::new();
-        let mut virt_all = false;
-        if let Some(pf) = &spec.post_filter {
-            let pf_m = Self::referenced_field_masks(pf);
-            Self::merge_masks(&mut virt_masks, &mut virt_all, &pf_m);
-        }
-        let proj_m = Self::referenced_field_masks(&spec.projection);
-        Self::merge_masks(&mut virt_masks, &mut virt_all, &proj_m);
-
-        let mut elem_project_masks: Vec<FieldMask> = Vec::new();
-        let mut elem_proj_all = false;
-        let mut parent_masks: Vec<FieldMask> = Vec::new();
-        let mut parent_all = false;
-
-        if virt_all {
-            Self::merge_masks(
-                &mut elem_project_masks,
-                &mut elem_proj_all,
-                &[FieldMask::All],
-            );
-            if let Some(vdt) = virt_root_dt {
-                Self::collect_sibling_masks_excluding_list_path(
-                    vdt,
-                    lp,
-                    FieldPath::root(),
-                    &mut parent_masks,
-                    &mut parent_all,
-                );
-            }
-        } else {
-            for vm in &virt_masks {
-                let (FieldMask::Exact(fp) | FieldMask::Prefix(fp)) = vm else {
-                    continue;
-                };
-                let parts = fp.parts();
-                // At the root every virtual field belongs to the element.
-                if parts.starts_with(lp) {
-                    let suffix = &parts[lp.len()..];
-                    if suffix.is_empty() {
-                        Self::merge_masks(
-                            &mut elem_project_masks,
-                            &mut elem_proj_all,
-                            &[FieldMask::All],
-                        );
-                    } else {
-                        Self::merge_masks(
-                            &mut elem_project_masks,
-                            &mut elem_proj_all,
-                            &[FieldMask::Exact(FieldPath::from(suffix.to_vec()))],
-                        );
-                    }
-                } else if lp.starts_with(parts) {
-                    Self::merge_masks(
-                        &mut elem_project_masks,
-                        &mut elem_proj_all,
-                        &[FieldMask::All],
-                    );
-                    if let Some(vdt) = virt_root_dt
-                        && let Some(sub_dt) = Self::resolve_dtype_at_parts(vdt, parts)
-                    {
-                        Self::collect_sibling_masks_excluding_list_path(
-                            &sub_dt,
-                            &lp[parts.len()..],
-                            fp.clone(),
-                            &mut parent_masks,
-                            &mut parent_all,
-                        );
-                    }
-                } else {
-                    Self::merge_masks(&mut parent_masks, &mut parent_all, std::slice::from_ref(vm));
-                }
+        let elem_filter_masks = spec
+            .element_filter
+            .iter()
+            .flat_map(Self::referenced_field_masks)
+            .collect::<Vec<_>>();
+        let mut expressions = spec.post_filter.iter().chain([&spec.projection]);
+        let paths = expressions
+            .clone()
+            .flat_map(Self::referenced_field_masks)
+            .collect::<Vec<_>>();
+        let virtual_input = expressions
+            .find_map(Self::find_root_in_expr)
+            .map(|dt| paths.project_dtype(dt));
+        let project_parent = paths.iter().any(|mask| match mask {
+            FieldMask::All => !lp.is_empty(),
+            FieldMask::Exact(p) | FieldMask::Prefix(p) => !p.parts().starts_with(lp),
+        });
+        let mut elem_total_masks = lp
+            .iter()
+            .fold(paths.clone(), |masks, part| masks.step(part));
+        let project_element = !elem_total_masks.is_empty();
+        for m in &elem_filter_masks {
+            if !elem_total_masks.contains(m) {
+                elem_total_masks.push(m.clone());
             }
         }
-
-        let mut elem_total_masks: Vec<FieldMask> = Vec::new();
-        let mut elem_total_all = false;
-        Self::merge_masks(
-            &mut elem_total_masks,
-            &mut elem_total_all,
-            &elem_filter_masks,
-        );
-        Self::merge_masks(
-            &mut elem_total_masks,
-            &mut elem_total_all,
-            &elem_project_masks,
-        );
-
-        UnnestMaskSplit {
-            virtual_input: virt_root_dt.map(|dt| virt_masks.project_dtype(dt)),
-            elem_filter_masks,
-            elem_project_masks,
-            elem_total_masks,
-            parent_masks,
+        if elem_total_masks.iter().any(FieldMask::matches_all) {
+            elem_total_masks = vec![FieldMask::All];
         }
-    }
-
-    fn resolve_dtype_at_parts(cur: &DType, parts: &[Field]) -> Option<DType> {
-        let Some((first, rest)) = parts.split_first() else {
-            return Some(cur.clone());
-        };
-        let Field::Name(fname) = first else {
-            return None;
-        };
-        let child = cur.as_struct_fields_opt()?.field(fname)?;
-        Self::resolve_dtype_at_parts(&child, rest)
-    }
-
-    fn collect_sibling_masks_excluding_list_path(
-        cur: &DType,
-        rem_lp: &[Field],
-        prefix: FieldPath,
-        out: &mut Vec<FieldMask>,
-        out_all: &mut bool,
-    ) {
-        let Some((Field::Name(target_name), rest_lp)) = rem_lp.split_first() else {
-            return;
-        };
-        let Some(sf) = cur.as_struct_fields_opt() else {
-            return;
-        };
-        for idx in 0..sf.nfields() {
-            let Some(fname) = sf.field_name(idx) else {
-                continue;
-            };
-            let next_prefix = prefix.clone().push(fname.clone());
-            if fname != target_name {
-                Self::merge_masks(out, out_all, &[FieldMask::Exact(next_prefix)]);
-            } else if !rest_lp.is_empty()
-                && let Some(child_dt) = sf.field_by_index(idx)
-            {
-                Self::collect_sibling_masks_excluding_list_path(
-                    &child_dt,
-                    rest_lp,
-                    next_prefix,
-                    out,
-                    out_all,
-                );
-            }
-        }
+        (
+            UnnestMaskSplit {
+                virtual_input,
+                elem_filter_masks,
+                elem_total_masks,
+                project_parent,
+                project_element,
+            },
+            paths,
+        )
     }
 }
 

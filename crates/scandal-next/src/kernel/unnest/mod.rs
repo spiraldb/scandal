@@ -42,7 +42,7 @@ pub(crate) struct Expansion {
     pub column: usize,
     pub count: Input,
     post_input: Option<DType>,
-    dynamic: bool,
+    pub dynamic: bool,
 }
 
 impl Expansion {
@@ -242,7 +242,7 @@ impl Expansion {
         } else {
             self.masks.virtual_input.as_ref()
         };
-        let project = input.is_some() && !self.masks.elem_project_masks.is_empty();
+        let project = input.is_some() && self.masks.project_element;
         let (map, selected) = if map.rows().is_empty() || (!project && predicates.is_empty()) {
             (map, None)
         } else {

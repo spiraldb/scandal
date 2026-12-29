@@ -70,7 +70,7 @@ pub struct Program {
 
 impl Program {
     pub fn new(plan: Arc<Plan>, scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
-        let (query, limit) = BoundQuery::bind(plan.dtype(), scan, &session)?;
+        let (query, limit) = BoundQuery::bind(plan.dtype(), scan)?;
         let membership = evaluation::Membership::bind(&query);
         let extrema = evaluation::extrema(&query, limit);
         Ok(Self {

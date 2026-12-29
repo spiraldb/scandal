@@ -14,25 +14,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_error::vortex_err;
 
-/// What is wanted below a field, of what is wanted here. Nothing is wanted without a mask.
-fn below(wanted: &[FieldMask], field: &Field) -> Vec<FieldMask> {
-    wanted
-        .iter()
-        .filter_map(|mask| match mask {
-            FieldMask::All => Some(FieldMask::All),
-            FieldMask::Exact(path) | FieldMask::Prefix(path) => match path.parts().split_first() {
-                None => Some(FieldMask::All),
-                Some((first, rest)) => (first == field).then(|| {
-                    if rest.is_empty() {
-                        FieldMask::All
-                    } else {
-                        FieldMask::Exact(rest.to_vec().into())
-                    }
-                }),
-            },
-        })
-        .collect()
-}
+use crate::plan::FieldMaskExt;
 
 /// What a take reads below a column, and the elements that it keeps of its lists.
 #[derive(Clone, Default)]
@@ -80,7 +62,7 @@ impl Keep {
                 .iter()
                 .flat_map(|name| {
                     let field = Field::Name(name.clone());
-                    let (seen, needed) = (below(&reads, &field), below(all, &field));
+                    let (seen, needed) = (reads.step(&field), all.step(&field));
                     let covered =
                         seen.contains(&FieldMask::All) || needed.iter().all(|m| seen.contains(m));
                     needed
@@ -88,7 +70,7 @@ impl Keep {
                         .filter(move |_| !covered)
                         .map(move |mask| {
                             let mut path = vec![field.clone()];
-                            if let FieldMask::Exact(rest) = mask {
+                            if let FieldMask::Exact(rest) | FieldMask::Prefix(rest) = mask {
                                 path.extend_from_slice(rest.parts())
                             }
                             FieldMask::Exact(path.into())
@@ -126,7 +108,7 @@ impl<W> Arrived<'_, W> {
             .len();
         let mut fields = vec![];
         for (i, name) in schema.names().iter().enumerate() {
-            let wanted = below(&wanted.masks, &Field::Name(name.clone()));
+            let wanted = wanted.masks.step(&Field::Name(name.clone()));
             fields.push(if wanted.is_empty() {
                 Some(unread(&schema.field_by_index(i).unwrap(), count))
             } else {
@@ -272,7 +254,7 @@ impl<W> Arrived<'_, W> {
                 self,
                 elements,
                 &map,
-                below(&wanted.masks, &Field::ElementType),
+                wanted.masks.step(&Field::ElementType),
                 ctx,
             );
         }
@@ -300,7 +282,7 @@ impl<W> Arrived<'_, W> {
             None => self.elements(
                 elements,
                 map.rows(),
-                below(&wanted.masks, &Field::ElementType),
+                wanted.masks.step(&Field::ElementType),
                 ctx,
             )?,
             Some((_, seen, keep)) if keep.rest.is_empty() => Some(seen),
@@ -319,7 +301,7 @@ impl<W> Arrived<'_, W> {
                         .iter()
                         .enumerate()
                         .map(|(i, name)| {
-                            if below(&keep.rest, &Field::Name(name.clone())).is_empty() {
+                            if keep.rest.step(&Field::Name(name.clone())).is_empty() {
                                 &seen
                             } else {
                                 &rest
