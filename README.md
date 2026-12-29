@@ -105,10 +105,7 @@ See [`docs/next/HOSTS.md`](docs/next/HOSTS.md) for the complete pushdown breakdo
 
 ### What is missing or out of scope
 
-- **Writes and compaction.** ScanDAL is read-only. Writes, sorted-run merges, and compaction are out of scope.
 - **Sorted streaming key probes.** Point lookups by position (`Gather`) and static/dynamic `IN` predicates exist; streaming sorted-key semi/anti-joins do not.
-- **Distributed split protocol.** `Query::rows` restricts a scan to a row set, but there is no serializable split descriptor protocol yet.
-- **C ABI / FFI.** No `scandal-next` C bindings yet.
 - **Reverse physical scans.** Forward order and Top-N zone visit order only.
 - **Other format and runtime gaps:** file/footer encryption, Iceberg equality deletes, Parquet shredded Variant, Lance V2.0/V2.3/Blob and nested Lance table schemas, per-range remote `If-Match` checks in DuckDB’s `FileSystem` bridge, hard memory enforcement, and GPU/device buffer placement.
 - **Not present:** Hudi reader, Postgres connector.

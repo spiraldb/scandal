@@ -10,10 +10,10 @@ These decisions were fixed before implementation and still hold unless noted:
 
 1. **Target Repository & Branch**: Build directly on `develop` in [`spiraldb/scandal`](https://github.com/spiraldb/scandal).
 2. **Vortex Dependency & `IoScheduler` Strategy**: Depend on a pinned `vortex-data/vortex` `develop` commit (currently [`f76cabae`](https://github.com/vortex-data/vortex/commit/f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f), set in the workspace `Cargo.toml`) for array, expression, scalar, mask, layout, row, and file crates. Own our hardened `IoScheduler` directly inside `scandal::io` (borrowing the design from PR [`#12594`](https://github.com/vortex-data/vortex/pull/12594) and hardening `DemandEntryState::Held` + Pioneer priority) so `scandal` is never coupled to unmerged rebases.
-3. **Standalone Reader Benchmarks First — Defer Host Query Engines**: Host crates were to wait until `scandal` standalone (emitting Arrow `RecordBatch` / Vortex `ArrayRef`) matched or beat native Rust readers (`parquet-rs`, `vortex-file`, `iceberg-rust`) on NVMe, in-process throttled object stores, and `toxiproxy`. The standalone benches came first (`parquet_vs_native`, `standalone_vs_native` in `scandal-bench`); the DataFusion, DuckDB and C ABI hosts were added after them (§7.1). ClickHouse and PostgreSQL hosts are not built.
+3. **Standalone Reader Benchmarks First — Defer Host Query Engines**: Host crates were to wait until `scandal` standalone (emitting Arrow `RecordBatch` / Vortex `ArrayRef`) matched or beat native Rust readers (`parquet-rs`, `vortex-file`, `iceberg-rust`) on NVMe, in-process throttled object stores, and `toxiproxy`. The standalone benches came first (`parquet_vs_native`, `standalone_vs_native` in `scandal-bench`); the DataFusion and DuckDB hosts were added after them (§7.1). ClickHouse and PostgreSQL hosts are not built.
 4. **No `VTable` Pattern**: Replace all `VTable` / `PlanSlots` / downcast rule registries with a concrete `enum Plan` (matched directly in Rust) paired with **dyn-compatible traits** strictly at format/storage plug-in seams (`LeafNode`, `LazyNode`, `PartitionSource`, `ZoneSource`, `SecondaryIndex`, `FieldSource`, `AsyncLeafNode`, `DeleteSource`; `crates/scandal/src/plan/traits.rs`).
 5. **No Naked Public Functions**: Public entry points live as inherent constructors or methods on their owning struct/enum, or on extension traits. A few module-level helpers remain (`scan/group_by.rs`, `compile/mask.rs`); new code should not add more.
-6. **Explicit `enum` State Machines Only**: No loose `bool` + `Option<T>` + counter flag combinations. Every stateful phase (`MorselContinuation`, `WorkerTask`, `FlightState`, `SortedProbeState`, `RandomProbeState`, `MergeState`, `SplitterState`) is a Rust `enum` stepped via exhaustive `match`.
+6. **Explicit `enum` State Machines Only**: No loose `bool` + `Option<T>` + counter flag combinations. Every stateful phase (`MorselContinuation`, `WorkerTask`, `FlightState`, `SortedProbeState`, `RandomProbeState`) is a Rust `enum` stepped via exhaustive `match`.
 7. **Relaxed Segment-Only `SegmentBudget`**: Track **only** `active_bytes + resident_bytes` for raw segments — drop decompressed-array pool tracking, upgrade deadlocks, and host-vector FFI drop guards, while retaining Global Pioneer, Detach-on-Retain, and `Chunking::Aligned { max_rows }` output run slicing.
 8. **Iceberg v1 Scope**: Positional deletes work as either pre-loaded per-file `RowSet`s or lazy post-pruning `DeleteSource`s (data min/max pruning runs *before* reading delete bytes). **Equality deletes are explicitly out of scope for v1**: `scandal-iceberg` rejects equality-delete manifests with an error.
 9. **Zero Disk Format Changes (v1)**: Read unmodified Vortex (`core2025.05+`), Parquet v1/v2, Apache Iceberg v2/v3, and DuckDB `.duckdb` files.
@@ -23,20 +23,15 @@ These decisions were fixed before implementation and still hold unless noted:
 
 ## 1. High-Level Architecture
 
-A physical `Plan` describes data. The host chooses how to access it and wraps one concrete Rust API from `scandal::operator`. The same layout can serve a scan, point lookups, sorted key matching and a merge. Each has its own progress enum and inherent methods.
+A physical `Plan` describes data. The host chooses how to access it and wraps one concrete Rust API from `scandal::operator`. The same layout can serve a scan, point lookups, sorted key matching. Each has its own progress enum and inherent methods.
 
 | Module | Driver and input | Host responsibility |
 | --- | --- | --- |
 | `operator::scan` | `ScanRequest` with an optional filter and an `Emit`. Bind a physical root and choose `ScanOrder`. | Start a `Scan` and attach workers. Step the workers. |
 | `operator::probe` | `RandomProbe` accepts owned `RandomProbeWave`s of addresses or keys. | Associate the returned rows with the original requests. |
 | `operator::probe` | `SortedProbe<K>` accepts sorted slices against compatible sorted runs. | Supply keys in order. Choose semi-join or anti-join with `MatchMode`. |
-| `operator::merge` | `Merge<K>` consumes sorted runs under one `DuplicateKeyPolicy`. | A writer accepts decoded batches and handles physical passthrough zones. |
-
-The `probe` and `merge` features gate the two corresponding modules. DataFusion can combine a narrow Top-K scan with a random probe to hydrate the winners. Its sorted probe rule can replace an eligible semi-join or anti-join. The adapter owns SQL semantics, input, resource admission, output conversion and cancellation.
 
 A dynamic scan predicate can tighten during execution. The worker never waits for the next generation. A sorted probe has a different dependency. Until the next input arrives or the caller closes the stream, a trailing equal-key run may grow. Both probes express input dependencies with `NeedInput`.
-
-For distributed work, `Scan::splitter(plan, n)` returns a `SplitterBuilder`. Supply the host request with `with_request` and call `start()?` to validate the physical extent and bind file-relative deletes. The first `step()?` captures dynamic predicates for the entire split operation. The splitter returns `SplitterProgress::Blocked(waiter)` while waiting and produces independently executable plans in `Done(splits)`. `ExpansionDepth` determines how far to open lazy inputs. Discovery starts from one root segment. Virtual sequences can yield windows without opening each child. `SplitterStats::segments_pruned` counts physical segments eliminated in full. A split can contain many pending subtrees. A terminal morsel can produce zero or many output batches.
 
 ---
 
@@ -246,11 +241,11 @@ At every `LeafNode`, `rows.slice_to_mask(chunk_lo..chunk_hi)` skips disjoint chu
 
 ### 2.3 Driving the operators
 
-Use `scandal::operator::scan::{Scan, ScanRequest, ScanOrder, ScanWorker, ScanWorkerProgress}`. The [README](../README.md#prepare-a-scan) shows reusable preparation. `Scan::open(plan, request, order)?` and `Scan::builder(plan, request, order)?` accept the same request directly. Use `scan.scheduler()` for its workers. Both probes and merge expose their own scheduler.
+Use `scandal::operator::scan::{Scan, ScanRequest, ScanOrder, ScanWorker, ScanWorkerProgress}`. The [README](../README.md#prepare-a-scan) shows reusable preparation. `Scan::open(plan, request, order)?` and `Scan::builder(plan, request, order)?` accept the same request directly. Use `scan.scheduler()` for its workers. Both probes expose their own scheduler.
 
-Configure probes and merges before the first input or read. `RandomProbe::builder`, `SortedProbe::builder` and `Merge::builder` return configurations. Calling `start()` consumes the builder, freezes its policies and submits any initial key metadata reads. Direct open methods start with defaults. The `scandal::operator::ordered` module owns the sorted run and key-bound descriptions shared by merges and sorted probes.
+Configure probes before the first input or read. `RandomProbe::builder` and `SortedProbe::builder` return configurations. Calling `start()` consumes the builder, freezes its policies and submits any initial key metadata reads. Direct open methods start with defaults. The `scandal::operator::ordered` module owns the sorted run and key-bound descriptions used in sorted probes.
 
-Call `step()?` on the worker, probe or merge. Propagate errors independently of exhaustion. `stats()` samples the operation without advancing it.
+Call `step()?` on the worker or probe. Propagate errors independently of exhaustion. `stats()` samples the operation without advancing it.
 
 | Progress | What the host must do |
 | --- | --- |
@@ -260,13 +255,12 @@ Call `step()?` on the worker, probe or merge. Propagate errors independently of 
 | `Blocked(waiter)` | Drive I/O, then register a wake with `waiter.register_scoped(waker)`. Hold the registration while suspended. Retry immediately on an advanced epoch. Include the host’s other wake sources. |
 | `Done` | Stop stepping this worker or operation. Drain buffered output and finalize the adapter. Other workers can remain active. |
 | `NeedInput` (both probes) | Supply input, suspend on the upstream source or close submission. |
-| `PassthroughZone { source_idx, plan, source_row_range }` (merge) | Check source identity, projection and schema before copying the original physical interval. |
 
 **Where work runs**
 
-All four operators return the same movable `scandal::operator::ComputeWork` inside their own progress enums. Host wrappers decide which thread advances an operator, issues physical reads or executes a CPU task. The host must keep servicing completions while an operator is blocked. Scan can issue independent work and accept results out of order. A probe or merge waits for its dependent task before continuing. A dropped required task or result prevents successful completion.
+All operators return the same movable `scandal::operator::ComputeWork` inside their own progress enums. Host wrappers decide which thread advances an operator, issues physical reads or executes a CPU task. The host must keep servicing completions while an operator is blocked. Scan can issue independent work and accept results out of order. A probe waits for its dependent task before continuing. A dropped required task or result prevents successful completion.
 
-Execution returns an opaque completion carrying success or failure. Only the issuing operator settles it. A scan can still deliver committed output when LIMIT closed input before the failure was accepted. Probe and merge task errors are terminal and surface through `complete`.
+Execution returns an opaque completion carrying success or failure. Only the issuing operator settles it. A scan can still deliver committed output when LIMIT closed input before the failure was accepted. Probe task errors are terminal and surface through `complete`.
 
 A format stages reads through `IoContext` and submits CPU work by awaiting `io.compute(move |ctx| ...)`. The closure owns its inputs. It cannot borrow the driver, issue reads or block. The suspended format operation retains its I/O session. The issuer delivers the result after accepting completion. This preserves the format’s error and cache policy. Direct format calls and split planning run the closure inline.
 
@@ -315,11 +309,9 @@ For a blocked scan, inspect `ScanWorker::dependencies()`. The current `wait_reas
 
 Input can arrive before the first step. `finish_input()` rejects later submissions. Keep stepping through pending output until `Done`.
 
-- Probe and merge builders bind declared schemas in `start()?` before returning an operator. Invalid layouts and selections fail at binding. Deferred metadata and I/O errors still surface during execution.
+- Probe builders bind declared schemas in `start()?` before returning an operator. Invalid layouts and selections fail at binding. Deferred metadata and I/O errors still surface during execution.
 - `RandomProbe` accepts owned waves. `RowAddress::file(file_index, row_in_file)` and `RowAddress::global(row_in_table)` name different physical coordinates. Preserve `RandomProbeBatch.request_indices`, including duplicates, the `found` mask and `wave_len` even on all misses. The C adapter returns on `NeedInput` to keep the handle reusable. Top-K hydration closes input after one wave and requires its expected result before exhaustion.
 - `SortedProbe<K>` accepts `&[K]`. At `NeedInput`, read `probe.earliest_run_cursor().seek_row_hint` for the minimum physical row hint across runs. `probe.seek_key_hint()` borrows a separate key bound. Closing input releases a held equal-key run. An anti-join can still emit an unmatched tail.
-
-**Merge.** Open sorted inputs with `scandal::operator::merge::Merge::open_runs`. Match `MergeProgress` from `step`. A zone range precedes deletion or payload compaction. The Vortex writer samples scheduler and budget epochs before draining reads and services those wake sources alongside the operator waiter. Sink backpressure and late failures still matter after earlier zones were copied.
 
 ---
 
@@ -434,7 +426,7 @@ From inspecting PR [`#12594` (`ngates/io-scheduler`)](https://github.com/vortex-
 
 `IoIntent::Fetch(FetchPriority::Normal)` and pioneer fetches require a response. `IoIntent::Hint(ReadHint::Prefetch)` can initiate speculative work. An announcement can join coalescing without initiating a read. `DispatchPriority` ranks seeds as `Pioneer`, `Demand` or `Speculative`. `TransferPolicy` separately distinguishes required bytes, optional coalescing and speculation. The scope’s internal `FetchPolicy` maps a fetch to its effective priority. A speculative scope lowers the priority while preserving the subscription. An existing-only scope accepts no hints and can only subscribe to work already in flight. Promotion preserves each fetch’s response obligation.
 
-A format describes a read with `IoRequest::new(target, intent)`. Placement and retention are explicit. A direct inbox assigns a correlation ID at submission. A batch delivers its original placed keys in slot order, so the worker, both probes and Merge need no parallel vector of request IDs or keys.
+A format describes a read with `IoRequest::new(target, intent)`. Placement and retention are explicit. A direct inbox assigns a correlation ID at submission. A batch delivers its original placed keys in slot order, so the worker, both probes need no parallel vector of request IDs or keys.
 
 A format stages a wave with `IoContext::submit_batch`. The context publishes the dependencies before returning a `FormatBatch`. Its borrowed scope authorizes replacements only in the generation that staged the wave. Clearing a scope rotates the generation before withdrawing the old interests. `IoResponse` carries the logical request ID and result. A `PhysicalReadResult` supplies transport bytes and an optional object length. One `ReadBatch` owns the unfilled slots and the wave's hints. Failure closes producer access before withdrawing dependencies. A poller sees the error only after the batch has withdrawn its remaining interests. Passing it to a different worker moves the claim. A producer has a weak sink, so holding the delivery list cannot extend demand. A single settlement collects the affected consumers, closes failed batches and withdraws their siblings and hints. It drains any newly unfunded subscribers before releasing buffers and notifying waiters. Canceling an execution uses one settlement across the root and its children. A parked host or steal queue owns a `WaitRegistration` only until resumption, cancellation or handoff. Async hosts can use `waiter.wait().await`. An already advanced waiter lets the host retry after driving I/O, including a self-waking Split operation. Direct fetches belong to the session inbox, while explicit host announcements belong to the scope. The host publishes batches with `IoScope::submit_batch` and obtains raw inbox wakeups through `IoScope::inbox_waiter`, which flushes before checking readiness. Each stripe indexes dispatchable requests by priority and insertion order. An offer temporarily owns a `SeedKey` during admission. It can restore the key only while the corresponding request still names it. Withdrawal, priority changes and coalescing remove old keys immediately, so every position in the lookahead window represents live demand. The scheduler reconciles a stripe's readiness and priority while holding its demand lock. Global and session drains share a bounded round-robin traversal. Selecting a stripe leaves every other session’s work visible. Releasing an object slot triggers a recheck of current demand. Each retention interest identifies its scope and normalized target. A shared host slab carries one charge until its final alias leaves. An object registration fixes the first known length, keeping suffix resolution stable.
 
@@ -498,7 +490,6 @@ During scalar aggregation, `aggregate_zones_pruned` counts evidence rejections, 
 | **DuckDB `.duckdb`** (`scandal-duckdb-format`, experimental) | `Lazy`, `PartitionSequence`, `Struct`, `Zoned` (row-group min/max), `Leaf`, and `Deleted` for delete vectors | Pure-Rust reader of DuckDB's storage format; 1-RTT pipelined open on object storage. |
 | **PostgreSQL** *(prototyped, removed)* | `PartitionSequence` with a sparse TID row space → `Zoned(BRIN lower and upper bounds)` → Zero-pin `LeafNode` | Leaf-only `C_exists` prevents sparse TID `COUNT(*)` corruption even on `all_visible` pages; skips `LP_REDIRECT`; packs external TOAST into 18B `ToastRef` detoasted post-filter; `UnlockReleaseBuffer()` immediately under `CurrentResourceOwner`. |
 | **Lance v2** *(Stretch, not built)* | `Concat[Fragments]` → `Deleted` → `Struct(FieldSource)` → mini-block / full-zip `LeafNode`s | Competitive benchmark vs. native `lance` reader on sparse indexed `RowSet` random-access hydration, `FixedSizeList<f32, 1536>` vector skipping (`S5`), and late-materializing large blob columns via `IoIntent::Hint(ReadHint::Announce)` + `Detach-on-Retain`. |
-| **RocksDB / LSM `.sst`** *(Stretch, not built)* | `Concat[SSTs]` → `Indexed(Index + Bloom)` → sorted key-block `LeafNode` (`probe_sorted`) | Multi-driver proof outside columnar analytics: showcases `SortedProbe` (`ZoneGallop` + block `probe_sorted`) and `Merge` (LSM compaction with zero-decode `PassthroughZone`) over `IoScheduler`. |
 
 **Optional Post-v1 Vortex Layout Evolutions** (zero requirement for v1, clean plug-ins later): `VariantLayout` (typed shredded sub-layouts + per-path zone maps), optional `ElementIndex` sidecar on `Plan::List` (1-RTT large-list element pruning), column-indexed `FileStatistics` FlatBuffer table, per-chunk uncompressed size metadata.
 
@@ -508,7 +499,7 @@ During scalar aggregation, `aggregate_zones_pruned` counts evidence rejections, 
 
 | ID | Sev | Domain | Verified Failure Mode (`vortex-data/vortex` refs) | Hardened Zero-Format-Change Fix |
 |---|---|---|---|---|
-| **R1** | **FATAL** | Concurrency | Worker 2 hitting `FlightTable`, empty `Frontier`, or budget stall has 0 local reads → ClickHouse hangs; DuckDB `native_io.rs` sleeps in `10ms` `Latch` loop; bolted `KeyStream` bloats `Scan`. | Shared Core + 3 access patterns (`Scan` `ScanWorkerProgress`, `SortedProbe` `SortedProbeProgress`, `Merge` `MergeProgress`); waiter-refcounted `FlightTable` (`vortex-io/src/segments/slot.rs:88`); epoch-checked `Waiter::register_scoped(waker)`. |
+| **R1** | **FATAL** | Concurrency | Worker 2 hitting `FlightTable`, empty `Frontier`, or budget stall has 0 local reads → ClickHouse hangs; DuckDB `native_io.rs` sleeps in `10ms` `Latch` loop; bolted `KeyStream` bloats `Scan`. | Shared Core + 3 access patterns (`Scan` `ScanWorkerProgress`, `SortedProbe` `SortedProbeProgress`); waiter-refcounted `FlightTable` (`vortex-io/src/segments/slot.rs:88`); epoch-checked `Waiter::register_scoped(waker)`. |
 | **R2** | **FATAL** | Concurrency | Dense `seq: u64` breaks in `RowOrdered` under out-of-order lazy discovery, 0-row pruned morsels lacking tombstones, micro-subdivision, and premature `RowLimit` decrements. | Key `OrderBuffer` by `Range<u64>`; publish empty intervals only for proven skips, decrement `RowLimit` strictly at `next_delivery_row`. |
 | **R3** | **FATAL** | Budget | Budgeting arbitrary decompressed `ArrayRef`s (`CORE_2026_08_3` lacks uncompressed sizes — `vortex-file/src/tests.rs:1897`) creates cross-pool deadlocks; `32 × 4 MiB` per-worker floors deadlock small budgets. | **Relaxed Segment-Only `SegmentBudget`** (`active_bytes` + `resident_bytes`); Pioneer priority and speculative ceilings limit competition under pressure; `Chunking::Aligned { max_rows }` caps huge runs. |
 | **R4** | **FATAL** | Memory | Verified in `vortex-io/src/segments/read/request.rs:214`, `vortex-buffer/src/buffer.rs:490`, `vortex-cuda/src/device_buffer.rs:48`, unbounded `vortex-duckdb/src/exporter/cache.rs:19-33`, & `DemandEntryState::Held` (`#12594`): retaining a 4 KiB slice pins 16 MiB! | **Detach-on-Retain** (`slice.len() * 4 < backing.capacity()`) before retaining in `DemandEntryState::Held`, `SegmentCache`, or LRU-capped host caches; compact `VarBinView < 50%`. |
@@ -526,7 +517,7 @@ During scalar aggregation, `aggregate_zones_pruned` counts evidence rejections, 
 | **R16** | **HIGH** | Outputs | Missing uncompressed sizes in `CORE_2026_08_3` allow 100 KiB `RunEnd`/Zstd compression bombs to allocate 655 MiB during export. | Slice compressed `ArrayRef`s to `Chunking::Aligned { max_rows }` (inspecting `RunEnd`/page headers) *before* canonicalization/export. |
 | **R18** | **HIGH** | Formats | Parquet chunks switch dict→plain mid-chunk; mapping Parquet `DELTA_BINARY_PACKED` onto FastLanes `DeltaArray` is structurally wrong. | Lower Parquet to `Plan::Dict` only when `encoding_stats` proves 100% dict; eagerly decode `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `INT96`, BE-Decimal, nullable `PLAIN`. |
 | **R19** | **MEDIUM** | I/O | `StripeDemand` FIFO lets prefetches starve Pioneer; `Instant::now()` inside core breaks deterministic tests. | Key `SeedQueue` by `(DispatchPriority::{Pioneer, Demand, Speculative}, seq)`; keep clocks out of the core (explicit host timestamps, declarative `ObjectLatencyProfile`s; `ScanWorker::step` takes no time argument); reuse `CoalesceConfig` + `IoLimits`. |
-| **R20** | **MEDIUM** | State/RAII | Loose `bool`+`Option` flags hide illegal coroutine transitions; dropping `ScanWorker` mid-morsel leaks permits & hangs `RowOrdered`. | Enforce explicit `enum` state machines (`MorselContinuation`, `WorkerTask`, `SortedProbeState`, `MergeState`); `ScanWorker::Drop` frees permits, `FlightTable` waiters, `IoScope`, and `Morsel`s. |
+| **R20** | **MEDIUM** | State/RAII | Loose `bool`+`Option` flags hide illegal coroutine transitions; dropping `ScanWorker` mid-morsel leaks permits & hangs `RowOrdered`. | Enforce explicit `enum` state machines (`MorselContinuation`, `WorkerTask`, `SortedProbeState`); `ScanWorker::Drop` frees permits, `FlightTable` waiters, `IoScope`, and `Morsel`s. |
 
 ---
 
@@ -546,7 +537,6 @@ To follow a scan, start at the [operator API](../crates/scandal/src/operator/sca
 | When should a scan keep a dictionary? | The format establishes whether codes and values can be read separately. The [request policy](../crates/scandal/src/format/request/dictionary.rs) weighs those facts against the projection and access pattern. |
 | How are sorted keys matched? | [Key decoding](../crates/scandal/src/kernel/sorted_array/parsed.rs) and [search](../crates/scandal/src/kernel/sorted_array/gallop.rs) operate on resident data. Formats expose encoded values. The [segment decision](../crates/scandal/src/kernel/sorted_array/segment.rs) checks bounds before requesting a validity proof. |
 | How do probes avoid expanding compressed rows? | The [Vortex leaf](../crates/scandal-vortex/src/leaf/probe.rs) exposes physical buffers and visible runs. The [indexed kernels](../crates/scandal/src/kernel/sorted_array/indexed.rs) follow dictionary codes at search positions and map matching runs to rows. The [compressed probe module](../crates/scandal/src/kernel/probe/mod.rs) also covers numeric encodings and FSST strings. |
-| How are winning rows assembled? | The [merge recipe](../crates/scandal/src/merge/combine/recipe.rs) tracks stream positions. [Column assembly](../crates/scandal/src/merge/combine/mod.rs) dispatches by physical representation. |
 | How do I check a change? | [Correctness gates](SCAN_TESTING.md) and [paired worker measurements](WORKER_PERFORMANCE.md). Check physical work alongside elapsed time. |
 
 ```text
@@ -555,23 +545,21 @@ scandal/
 ├── Cargo.toml                      # Workspace members, pinned vortex rev, shared lints & profiles (incl. samply & bench_assert)
 ├── rustfmt.toml / clippy.toml      # Edition 2024 formatting; disallowed std HashMap/HashSet, Mutex/RwLock, Result::and, available_parallelism
 ├── crates/
-│   ├── scandal/                    # Core. features: default = [vortex-io, probe, merge], tokio, loom
+│   ├── scandal/                    # Core. features: default = [vortex-io, probe], tokio, loom
 │   │   └── src/
 │   │       ├── format/             # DirectorySnapshot, ExpansionRequest, ExpandedFile and file metadata
 │   │       ├── plan/               # enum Plan, the format traits, Dict, List, SubtreeDemand
 │   │       ├── compile/            # ScanProgram: conjunct split (falsify/satisfy/eval), masks, dict pushdown
-│   │       ├── kernel/             # Pure sync zero-I/O kernels: row_set, gallop, probe, key_runs, loser_tree,
+│   │       ├── kernel/             # Pure sync zero-I/O kernels: row_set, gallop, probe, key_runs,
 │   │       │                       #   evidence, cursor, coalesce, late_mat, row_key
 │   │       ├── io/                 # Owned IoScheduler, IoSession, IoScope, ObjectSpec, ReadBatch
-│   │       ├── budget/             # SegmentBudget (Pioneer, Detach-on-Retain), SegmentCache, S3FifoCache
+│   │       ├── budget/             # SegmentBudget (Pioneer, Detach-on-Retain), SegmentCache
 │   │       ├── cache/              # Reusable scan results, fingerprints and write policy
 │   │       ├── sync/               # FlightTable, Waiter, OrderBuffer, OrderedSpanCompletion
 │   │       ├── morsel/             # CanonicalSlots, ColumnCache, ConjunctEwmaTable
-│   │       ├── operator/           # Public scan, probe and merge APIs
+│   │       ├── operator/           # Public scan and probe APIs
 │   │       ├── scan/               # Scan, Frontier, ScanWorker, steal, agg / group_by / unnest emits
 │   │       ├── probe/              # sorted/ (SortedProbe, sorted keys) and random/ (RandomProbe, row addresses)
-│   │       ├── merge/              # Merge (K-way LoserTree + disjoint pass-through, Combine)
-│   │       ├── split/              # Splitter (explicit SplitterState -> Vec<Split>)
 │   │       └── host/               # Host adapters: HostIoDriver, SyncPullScanner, telemetry
 │   ├── scandal-vortex/             # Format lowerers
 │   ├── scandal-parquet/
@@ -584,7 +572,6 @@ scandal/
 │   ├── scandal-datafusion-adapter/ # DataFusion execution and optimizer rules
 │   ├── scandal-datafusion/         # Bundled readers and SQL table functions
 │   ├── scandal-datafusion-consumer/ # Example using independent readers
-│   ├── scandal-ffi/                # C ABI (cdylib/staticlib, include/scandal.h)
 │   ├── scandal-duckdb/             # excluded from the workspace (links DuckDB)
 │   └── scandal-bench/              # Benchmarks and simulators
 │       ├── src/                    # sim_s3.rs (virtual-clock GET/byte assertions), throttled_store.rs, http_proxy.rs, gen.rs, tpch_gen.rs
@@ -648,5 +635,3 @@ Keep host query engines **completely out of the loop** until `scandal` standalon
 1. **Phase 0 (Foundation & Kernel Chaos)** — *done*: workspace, `AGENTS.md`, `enum Plan` + plug-in traits, `kernel/`, `IoScheduler` + `SegmentBudget`, morsel execution, `Scan`, Loom `S0`, `SimObjectStore`, and `ThrottledObjectStore`.
 2. **Phase 1 (Beat `parquet-rs` & `vortex-file` Standalone)** — *done*: `scandal-vortex` and `scandal-parquet` (`ParquetColumnChunk`, `ShreddedPack`, `Plan::Dict`, float/string stats), `Chunking::Aligned`, standalone head-to-head benches.
 3. **Phase 2 (`SortedProbe` + Iceberg Pos-Deletes)** — *done*: `SortedProbe`, Iceberg v2/v3 positional deletes and Puffin deletion vectors, Tier-2 full-scale validation. `RandomProbe` was added alongside.
-4. **Phase 3 (Host Engine Drivers, PostgreSQL & `Merge`)** — *partly done*: DataFusion (`scandal-datafusion`), DuckDB (`scandal-duckdb`) and a C ABI (`scandal-ffi`) exist; `Merge` supports composite keys and `Combine` and feeds the Vortex passthrough writer; the `.duckdb` format reader was added. ClickHouse and CUDA hosts are not built; an early PostgreSQL heap-page prototype was removed.
-5. **Stretch Goals (Competitive & Multi-Driver Showcase)** — *not started*: **Lance v2** (head-to-head vs. native `lance` on sparse indexed `RowSet` vector/blob hydration and late materialization) and **RocksDB / LSM `.sst`** (showcasing `SortedProbe` + `Merge` zero-decode `PassthroughZone` on a non-columnar sorted key-value format).

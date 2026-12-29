@@ -17,7 +17,7 @@ mod sequence;
 pub unsafe extern "C" fn register_sequences(database: *mut c_void) -> bool {
     std::panic::catch_unwind(|| {
         let db = unsafe { Database::borrow(database.cast()) };
-        sequence::register(&db).is_ok()
+        sequence::register(db).is_ok()
     })
     .unwrap_or(false)
 }

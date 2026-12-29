@@ -1,5 +1,10 @@
 //! Hybrid 6-variant adaptive row selection set (`0..N`) with $O(\log R)$ chunk masking.
 
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "Bitmap offsets and ranks are bounded by the backing array length, bit shifts by the word width."
+)]
+
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;

@@ -616,6 +616,12 @@ void TableScanPushdownComplexFilter(ClientContext &,
         if (error) {
             throw BinderException(IntoErrString(error));
         }
+        // A residual blocks ScanDAL's limit and Top N. Once both filter
+        // conversion paths decline it, let DuckDB fetch payloads by row ID.
+        if (!pushed && bind.source->positioned && !get.function.late_materialization &&
+            !duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
+            get.function.late_materialization = true;
+        }
         iter = pushed ? filters.erase(iter) : std::next(iter);
     }
 }

@@ -46,7 +46,7 @@ vortex = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb
 vortex-spatial = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false }
 vortex-utils = { git = "https://github.com/vortex-data/vortex", rev = "f76cabae2ba99fb8d7291ffa7b9dd59b1b2e712f", default-features = false, features = ["dashmap"] }
 
-[target.'cfg(loom)'.dependencies]
+[target.'cfg(scandal_loom)'.dependencies]
 loom = { version = "0.7.3", optional = true }
 
 [features]
@@ -83,7 +83,7 @@ unused_lifetimes = "deny"
 unused_qualifications = "deny"
 unexpected_cfgs = { level = "deny", check-cfg = [
     "cfg(codspeed)",
-    "cfg(loom)",
+    "cfg(scandal_loom)",
     'cfg(target_os, values("unknown"))',
 ] }
 warnings = "warn"

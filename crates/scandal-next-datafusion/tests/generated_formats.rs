@@ -98,7 +98,10 @@ fn eligible(c: &Case) -> Vec<Output> {
         .zip(&c.payload)
         .enumerate()
         .filter_map(|(i, (&score, &value))| {
-            ((score? >= 4) == c.upper).then(|| Output {
+            if (score? >= 4) != c.upper {
+                return None;
+            }
+            Some(Output {
                 ordinal: c.ordinal.then(|| u32::try_from(i).expect("small")),
                 value,
             })

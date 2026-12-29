@@ -18,8 +18,6 @@ Formats describe physical data with `scandal::plan::Plan`. The first 6 traits be
 
 A host builds a `ScanRequest` in `scandal::operator::scan`. It passes that request to `Scan::open` for a direct scan or to `DirectorySnapshot::prepare` for a reusable `PreparedScan`. Each `PreparedScan::start` creates a fresh `Scan`. The host calls `Scan::worker` and drives each `ScanWorker` with `step` or `drive`.
 
-The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomProbe}` and `scandal::operator::merge::Merge`. Hosts step those operators directly. Both probes take `push_input` and drain after `finish_input`. A merge writer can copy a verified source range on `MergeProgress::PassthroughZone`.
-
 - **Custom Vortex Layouts**: A `VortexLayoutLowerer` registry allows host engines and custom Vortex encodings to plug in without modifying core drivers.
 - **Fn-Property-Driven Rules**: Rather than matching hardcoded built-in function IDs, `scandal`'s dictionary pushdown, stat pruning, and 0-I/O aggregate summaries dispatch on semantic function properties (strictness, fallibility, float ordering, overflow, NaN and empty-input semantics), so host-defined functions can participate when they supply the required guarantees.
 
@@ -206,17 +204,6 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **0.1% Utf8 (`vortex.fsst` 65B URLs, 8,192 rows, 8 zones)**: **`75.0%` zones skipped (6/8)**, **`2.57×` fewer GETs (7 vs 18)**, **`4.17×` fewer bytes (193.0 KB vs 804.1 KB)**.
 - **Float64 (`vortex.alp`, 8,192 rows, `±0.0` + patches)**: **`50.0%` zones skipped (4/8)**, **`1.64×` fewer GETs**, **`1.94×` fewer bytes**, matching all `-0.0` (patched) and `+0.0` (int `0`) rows.
 
-### Phase 3 `Merge` (LSM Compaction / MoR) E2E (`#246`, Real Sorted Vortex Files)
-
-- **Zero-Decode `PassthroughZone`**: `6/10` non-overlapping zones (`3,072` rows) emitted via `MergeProgress::PassthroughZone` with **0 key I/O and 0 payload I/O**.
-- **`LastWriteWins` Late Payload Materialization**: Reads only `key_col` on overlapping windows and decodes payload columns strictly for winning `RowSet`s, skipping `100%` of payload GETs on superseded runs/chunks — **`2.75×` fewer GETs (`12` vs `33`)** and **`6.56×` fewer bytes (`111.6 KB` vs `731.9 KB`)**.
-- **`KeepAll` & `Combine(SumNumeric / LatestNonNull)`**: **`1.83×` fewer GETs (`18` vs `33`)** and **`2.72×` fewer bytes (`269.0 KB` vs `731.9 KB`)**, with `NullsOrder::{First, Last}` `R10` soundness and descending UTF-8 `String` key support.
-
-### Distributed `Splitter` (`Scan::splitter(plan, target_splits)`) E2E (`#250`, 6/6 Passing)
-
-- **Skewed Mixed Vortex + Parquet Balancing**: Splits `600 / 2,400 / 1,500 / 3,500` (`5.8×` skew) into exact `2,000`-row splits bit-identical to unsplit `Scan`.
-- **`R7` Delete-After-Prune & `ExpansionDepth::MinimalHierarchy`**: Pushes `Plan::Deleted` inward past `Plan::Lazy` and `Plan::Zoned` (`0` `fetch_deleted` calls on pruned files) and stops expanding `Plan::Lazy` once unfiltered segments balance (`0` child shard expansions).
-
 ### Dremel `ShreddedPack` and historical `scandal-parquet` measurements (`#254`)
 
 - `ShreddedPack` declares reads for projected physical columns in parent row coordinates. Its `LeafNode` decoder uses `ParquetRecordBatchReader` and imports Arrow arrays into Vortex. Sibling list fields share offsets and validity via `ColumnCache` (one miss and 49 hits in the 50-field test).
@@ -254,7 +241,6 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
   - The NVMe full projection took `6.19 ms` against `13.76 ms` with `parquet-rs`.
 - **Phase 2 Drivers (`drivers_bench.rs`, 6M-row `lineitem_sf1`)**:
   - **`SortedProbe`**: Vortex **`19.0×` 8T NVMe (`39.4×` 1T) (`99.2%` zones skipped)**; Parquet **`8.12×` 8T NVMe (`99.2%` pages skipped)**; sparse point-probe drivers benefit from a `64 KiB` coalesce gap vs full-scan `1 MiB` gap to avoid bridging dead zones.
-  - **`Merge` (8-run LSM compaction)**: **`68.0%` (`87/128`) 0-decode `PassthroughZone`s**, `LastWriteWins` **`3.02×` NVMe**.
   - **Iceberg v3 Puffin DV (`S6`/`R7`)**: `+0.03 ms` (`1.02×`) overhead at `1%` deletes across 6M rows.
 - **Differential Oracle Payoff (`crates/scandal-parquet/src/tests/prop_parquet_dremel.rs`)**:
   - 49-case randomized flat + nested Dremel differential suite vs `parquet-rs` immediately caught and fixed a real nullable `List<Int64?>` partial-page `ShreddedPack` bug (`#279`/`#281`), plus `S0`–`S9` 10/10 verified + Loom `3/3` green.
@@ -264,8 +250,6 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **`O(runs)` `RowSet::from_roaring` Iceberg Puffin DV (`crates/scandal/src/kernel/row_set/`)**:
   - `50%` deletes (`3M` rows): **`9.66 ms -> 0.98 ms` (`9.86×` faster — faster than `0%` undeleted scan at `1.18 ms`)**.
   - `99%` deletes (`5.94M` rows): **`6.25 ms -> 0.37 ms` (`16.9×` faster)**.
-- **Vectorized LSM `Merge` (`crates/scandal/src/merge/`)**:
-  - Zero-copy `VarBinViewArray::new_handle` shared-buffer-table + 4B `u32` L2-resident `MergeRecipe` + `SliceMerger` runner-up draining: single-core `scandal_lww` **`3.26 ms` (`5.33×` faster than 20-thread `naive_kmerge_lww`, `14.3×` fewer bytes)**, `scandal_combine_sum` **`11.47 ms` (`1.65×`)**, `scandal_keepall` **`14.50 ms` (`1.31×` faster than 20T naive on NVMe)**.
 - **100% Arrow-Schema Completeness in Zero-Arrow Parquet**:
   - Native `Map<K, V>` Dremel (`MapArray` + `ListViewArray`) + zero-copy offset-backed `FixedSizeBinary(N)` across V1/V2 + all encodings (`PLAIN`, `RLE_DICTIONARY`, `BYTE_STREAM_SPLIT`, `DELTA_BYTE_ARRAY`), verified bit-exact vs `parquet-rs` across 49 flat + nested cases (`0.22s`–`0.24s`), and `RUSTDOCFLAGS="-D warnings" cargo doc` clean across the workspace.
 
@@ -275,7 +259,7 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **Shared runtime vs dedicated thread (`SharedIoPump`) Host CPU-Contention Finding**: On NVMe, a dedicated thread (`scandal-io-pump`) beats the shared runtime by **`1.08×–1.23×`** (`Q1` `1.22×`, `CB-Q23` `1.23×`, `Q9` PQ `1.09×`, `Q5` PQ `1.08×`, and `1.34×–3.20×` under external CPU oversubscription) when all 16 Tokio threads saturate joins/shuffles.
 - **War Story & Interactive Explainer**: `scandal`'s `R6` `nan_count` pruning guard avoided a real `-NaN` RowGroup pruning bug in DataFusion 56's own `ParquetExec`, and real 6-way SQL joins (`Q3`/`Q5`) uncovered and hardened 3 subtle multi-stage dynamic-filter / compacted-window interactions. See the [interactive explainer](explainer/index.html) for examples and local measurements.
 
-## Wave 7: 17-Query SQL Sweep, `10M`-Row ClickBench, `RandomProbe` + `S3FifoCache`, and Crate-Split Readiness
+## Wave 7: 17-Query SQL Sweep, `10M`-Row ClickBench, `RandomProbe`, and Crate-Split Readiness
 
 - **NVMe results for TPC-H SF=1 and ClickBench**
   - `Q4` (`EXISTS` correlated semi-join): NVMe `#1` at `3.58 ms`.
@@ -284,20 +268,17 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
   - `Q14` (`CASE WHEN p_type LIKE 'PROMO%'`): **`2.22×`** PQ NVMe.
   - `Q18` (1.5M-agg + semi-join): NVMe `#1` at `41.09 ms`.
   - **`10M`-Row ClickBench**: `CB-Q1` **`1.78×`** NVMe, `CB-Q29` `#1` NVMe `16.92 ms`, and the dedicated I/O thread achieved **`1.19×–1.23×`** NVMe wins on CPU-saturated `CB-Q20`/`CB-Q23`.
-- **Unified 3-Pattern Storage Taxonomy (`Scan` / `SortedProbe` and `RandomProbe` / `Merge`)**:
+- **Unified 3-Pattern Storage Taxonomy (`Scan` / `SortedProbe` and `RandomProbe`)**:
   - Added **`RandomProbe`** for unsorted streaming Iceberg `_row_id` & composite keys with zero read-ahead (`CoalesceConfig::point_probe()`).
-  - **`S3FifoCache`**: protects `CacheTier::Pinned(Footer | ZoneMap | Bloom | DictValues)` from scan pollution under Zipf(1.1), achieving `>= 90%` warm cache hit rate with `0` physical GETs.
   - **Bounded-load routing**: Jump Consistent Hash + bounded-load spillover as the way to keep related lookups on the same node.
-- **Modularity & Crate-Split Readiness**: slim `--no-default-features` `Scan`-only `scandal` core (`48/48` tests), optional `merge` and `probe` Cargo features, and zero `pub(crate)` backdoors across all 36 files (`25,250` LOC) of all 5 formats. The split produced the Vortex, Parquet and Iceberg crates and the synthetic stripe fixture.
 
-## Wave 8: Clean Acyclic 8-Crate Workspace Split & Unified Scan, Probe, and Merge Taxonomy
+## Wave 8: Clean Acyclic 8-Crate Workspace Split & Unified Scan, and Probe Taxonomy
 
 - **Constructive Engineering Economics ($M \times N$ Problem)**: Getting I/O scheduling and coalescing, memory-bounded prefetch, predicate and dictionary pushdown, dynamic join filters, nested/unnest decoding, and work-stealing truly right takes huge engineering effort — repeating that work $M \times N$ times across every engine and format isn't worth doing.
 - **4 Workspace Adapters & Hosts**: `scandal-vortex`, `scandal-parquet`, `scandal-iceberg`, and the synthetic stripe fixture sit cleanly above the slim sans-IO `scandal` core, serving hosts such as `scandal-datafusion`, DuckDB, and Postgres host extensions (e.g., `pg_mooncake`-style Vortex segments stored inside Postgres block storage/SMGR as a future direction; the PostgreSQL prototype demonstrated sparse row positions).
 - **Clean 8-Crate Workspace Split**:
   - `scandal` (slim sans-IO core, `cargo check -p scandal --no-default-features` in `0.94s` with zero format or Arrow dependencies).
-  - `scandal-datafusion` depended strictly on `scandal[no-default, arrow]` + `scandal-vortex[no-default]` + `scandal-parquet[no-default]` (compiling zero `probe`, `merge`, Iceberg, or fixture code).
-  - Unified **`Scan` / `SortedProbe` for semi-joins and anti-joins or `RandomProbe` for point lookups / `Merge`** taxonomy.
+  - `scandal-datafusion` depended strictly on `scandal[no-default, arrow]` + `scandal-vortex[no-default]` + `scandal-parquet[no-default]` (compiling zero `probe`, Iceberg, or fixture code).
 
 ## Wave 10: TPC-H on NVMe, `probe_bench.rs`, and Multi-Format `scandal-datafusion`
 
@@ -305,7 +286,7 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - Seven concurrent queries using a shared `ScanRuntime` had a `3.0×` lower NVMe RSS delta (`127.8` vs `384.6 MiB`).
 - **Pure-Rust `.duckdb` v1.5.2 Format + 5-Way DuckDB Host**: `scandal-vx` (`18.04 ms`), `scandal-db` (`21.97 ms`, `1.55×`), and `scandal-pq` (`26.03 ms`, `1.31×`) all clean-sweep native `duckdb-pq` (`34.09 ms`, `5/5`).
 - **`NestedFieldProjectionRule` + Opt-In DataFusion Rules (5/5 NVMe Clean Sweep)**: `Q5_NestedProj` (`SELECT user['address']['zip']` `0`-byte sibling overlap) `6.54×` PQ / `2.76×` VX NVMe; `TopKZoneOrderRule` `12.62×` VX NVMe; `AggregatePushdownRule` `4.50×` PQ / `3.30×` VX NVMe; `Q3_SortedSemi` `9.87×` PQ (`1.19 ms`) & `8.34×` VX (`0.88 ms`); `Q4_SortedAnti` `5.52×` PQ (`8.25 ms`, `1.41×` vs default) & `3.19×` VX (`1.59 ms`, `2.40×` vs default).
-- **6M-Row `RandomProbe` + `S3FifoCache` + `SortedProbe` with `MatchMode::Exclude` (`probe_bench.rs`)**:
+- **6M-Row `RandomProbe` + `SortedProbe` with `MatchMode::Exclude` (`probe_bench.rs`)**:
   - `SortedProbe` with `MatchMode::Exclude` skipping `99.2%` of key blocks (`0` disjoint-zone key I/O).
 - **Multi-Format `scandal-datafusion`**: Real DataFusion 56 SQL over Iceberg v3 Puffin DVs (`0` delete GETs on pruned files, exact post-delete `COUNT(*)`) + 1-RTT synthetic stripe reads + 4-source heterogeneous tables (`Vortex + Parquet + Iceberg + synthetic stripe`) through ONE `ScandalExec`.
 
@@ -315,15 +296,12 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
   - `scandal-df-vx(dedic)`: **`323.63 ms` total / `11.72 ms` geomean** beats upstream `vortex-datafusion` (`331.87 ms` / `12.05 ms`, `12/22` wins).
   - `scandal-df-pq(dedic)`: **`482.36 ms` total / `17.96 ms` geomean** beats steelmanned `df-parquet` (`545.86 ms` / `21.20 ms`, **`1.13×` sum / `1.18×` geomean, `17/22` wins**).
   - **War Story**: Missing `[min, max]` column bounds + compressed byte sizes caused DataFusion's `JoinSelection` to invert build/probe sides & collapse `Q7`/`Q8`/`Q9`/`Q21` into single-threaded `CollectLeft` (`491.9 MB` on `Q21`); fixing `build_schema_statistics` flipped a `+54.8 ms` deficit into a `-8.92 ms` lead (`Q21` `50.6 -> 18.46 ms`, `Q7` `29.4 -> 10.90 ms`, `Q8` `23.6 -> 11.43 ms`, `Q9` `30.5 -> 17.74 ms`).
-- **Zero-Memset POSIX `pread` + `S3FifoCache` Shard-Batching**: `RandomProbe` cached NVMe now beats uncached on both Vortex (`11.61 -> 8.37 ms`) and Parquet (`50.78 -> 48.04 ms`).
 
-## Wave 12–13A: `SF=10` Tight-Budget & Peak RSS, Zero-Recompression `VortexPassthroughWriter`, `scandal-duckdb`, and Core Combinators
+## Wave 12–13A: `SF=10` Tight-Budget & Peak RSS, `scandal-duckdb`, and Core Combinators
 
 - **`SF=10` (`60M` rows, `86.6M` total) Tight-Budget & OS Peak RSS (`sf10_memory_bench.rs`)**:
   - Direct `Q6-filter` Parquet **`1.10B rows/s`** (`15.0 GiB/s`, `135 MiB` total OS RSS) and `Q1-full` Vortex `73.29 ms` (`10.7 GiB/s`), capping `SegmentBudget` at exact `64.00 / 127.99 MiB` (`0` deadlocks, `0 B` leaked).
   - DataFusion `SF=10` (`60/60` exact parity): `scandal-vx(64M)` `#1` on `Q1` (`189.15 ms` @ `FairSpillPool` with **`+0.1 MiB` RSS delta** vs `+485.7 MiB` on `vortex-datafusion`), `Q3` (`30.36 ms`, `3,764` dyn zones), `Q5` (`52.7 ms`, `1.79×`/`5.10×`, `6,202` dyn zones), `Q18` (`922.3 ms`).
-- **Zero-Recompression `VortexPassthroughWriter` + `lsm_compaction_bench.rs`**:
-  - `6/6` sweep on 4-way Vortex LSM compaction (`524K` rows, `FoR+BitPacked`/`ALP`/`FSST`): up to **`3.21×`** (`484.2 MiB/s`) on `KeepAll` and **`4.08×`** (`17.35 ms` vs `70.72 ms`, `746.3 MiB/s`) on `LastWriteWins` at `80%` disjoint (`10.39 MiB` spliced verbatim, `< 0.1%` size delta, L1→L2 multi-level zero-decode compaction verified, 100% bit-exact parity via upstream `vortex-file`).
 - **Standalone `crates/scandal-duckdb`**: Multi-threaded DuckDB `v1.5.2` `VTab` (`scandal_parquet`, `scandal_vortex`, projection + `filter := '...'` pushdown); real 7-col TPC-H `Q1` (`scandal-vx` **`19.34 ms`** beats native `duckdb-pq` `20.69 ms`) and `Wide 2-col proj` (`scandal-vx` **`2.88 ms`** beats `duckdb-pq` `3.14 ms`).
 - **Zero-Variant Core Combinators (`scandal::plan::combinators`)**: `ConstantLeaf` + `ConstantEvidenceSource` (`0`-I/O Hive pruning & filter elision from proven predicates), `RowIdLeaf`, `CastLeaf`, `RemapFieldSource` (`O(K)` batched).
 
@@ -340,13 +318,11 @@ The same physical plan supports `scandal::operator::probe::{SortedProbe, RandomP
 - **Evidence ROI Gate & 3 Audit Soundness Fixes**: `evidence_roi_bench.rs` verified `EvidenceEvaluator` ROI; fixed all 3 audit soundness issues including `float_signed_zero_nan_inf_null_bit_exact_differential_parity` (94 SQL queries bit-for-bit across Vortex, plain Parquet, and dict + Bloom Parquet).
 - **Post-Slice-4 22/22 TPC-H `SF=1.0` NVMe (`16` partitions, `#554`/`#555`)**: `scandal-df-vx(dedic)` **`11.64 ms` geomean** (`331.97 ms` sum, `297.26 vs 307.76 ms` ex-`Q19` vs `vortex-datafusion`); `scandal-df-pq(dedic)` **`18.18 ms` geomean** (`508.17 vs 524.11 ms` `df-parquet`, `13/22` wins).
 
-## Waves 15–19: Full 22/22 `SF=10` NVMe Victory, Native `ScanRuntime` `S3FifoCache`, `.duckdb` v1.5.2 (`Scan`, `SortedProbe`, `RandomProbe`, and `Merge`), and 5-source SQL
+## Waves 15–19: Full 22/22 `SF=10` NVMe Victory, Native `ScanRuntime`, `.duckdb` v1.5.2 (`Scan`, `SortedProbe`, `RandomProbe`), and 5-source SQL
 
 - **Full 22/22 `SF=10.0` (`86.6M` rows) NVMe Victory**:
   - **22/22 NVMe**: `scandal-df-vx(dedic)` beats `vortex-datafusion` on both sum (`1,547.97 vs 1,924.66 ms`) and geomean (`37.15 vs 46.17 ms` = **`1.243×`**); `scandal-df-pq(dedic)` beats `df-parquet` (`2,713.11 vs 3,373.64 ms` sum, `76.92 vs 107.24 ms` geomean = **`1.394×`**).
 - **5/5 Opt-In DataFusion Rules NVMe Sweep**: Parallel multi-partition `ScandalSortedProbeExec` + lazy decoding of 1 chunk of matches per `step()` cut `Q4_SortedAnti` **`5.52×`** on Parquet (`45.56 -> 8.25 ms`, `1.41×` vs default) and **`3.19×`** on Vortex (`5.07 -> 1.59 ms`, `2.40×` vs default), alongside `NestedFieldProjectionRule` (`0`-byte sibling leaf I/O).
-- **Native `S3FifoCache` in `ScanRuntime` (`FairSpillPool`)**: `RuntimeIoRouter` served S3/async reads directly through a block-aligned `S3FifoCache` accounted under `HostMemoryAccountant` (`SegmentBudget` pressure evicted cache blocks, `0 B` leaked on teardown).
-- **8-Crate Workspace `.duckdb` v1.5.2 (`Scan`, `SortedProbe`, `RandomProbe`, and `Merge`), 5-source SQL, and Crate Dependency Discipline**:
-  - Pure-Rust `#![forbid(unsafe_code)]` `scandal-duckdb-format` now implements all 3 storage patterns: `Scan`, `SortedProbe`, `RandomProbe`, and `Merge` (`DuckDbMergeExt` / `DuckDbDatabase::merge_builder` across `KeepAll`, `LastWriteWins`, and `Combine`, verified on 3-way `.duckdb` compaction emitting `3/6` disjoint RowGroups / `248,760` rows via `0`-decode `PassthroughZone` and 4-way heterogeneous `.duckdb` + `.vortex` compaction through one `Merge<i64>`).
+- **8-Crate Workspace `.duckdb` v1.5.2 (`Scan`, `SortedProbe`, `RandomProbe`), 5-source SQL, and Crate Dependency Discipline**:
   - Optional `duckdb` feature on `scandal-datafusion` enabled ONE mixed `ScandalExec` to scan **`Vortex + Parquet + Iceberg(Puffin DV) + synthetic stripe + DuckDB(.duckdb)`** simultaneously in one SQL query with 100% parity (alongside 5-way DuckDB host `5/5` sweep).
   - Dependency & safety hygiene: `scandal`, `scandal-vortex`, `scandal-iceberg`, the synthetic stripe fixture, and `scandal-duckdb-format` have **zero Arrow or C/C++ dependencies**, while `scandal-parquet` uses Arrow arrays for shredded columns. 100% of non-test `unsafe` blocks across the workspace carry explicit `// SAFETY:` invariants.

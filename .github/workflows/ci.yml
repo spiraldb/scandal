@@ -113,6 +113,9 @@ jobs:
             -- --format=pretty --color never 2>&1 | tee "$RUNNER_TEMP/loom-next-core.log"
           scripts/check-loom-log.sh "$RUNNER_TEMP/loom-next-core.log" link work::tests::models
       - name: DuckDB adapter waiter models
+        # event-listener reserves cfg(loom) for its own test build.
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg scandal_loom"
         shell: bash
         run: |
           cargo test --manifest-path crates/scandal-duckdb/Cargo.toml --profile ci --locked -p scandal-duckdb-adapter --features loom --lib loom_ \
