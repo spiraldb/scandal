@@ -23,7 +23,7 @@ This guide walks through the smallest complete reader in the workspace, [`crates
 
 ## Walkthrough: `scandal-next-tablet`
 
-`scandal-next-tablet` (542 lines of Rust excluding tests, blanks, and comments across four files in [`crates/scandal-next-tablet/src/`](../../crates/scandal-next-tablet/src)) reads a four-column binary format (`id: i64`, `city: utf8?`, `price: f64`, `tags: list<i32>`) with row groups, page indexes, a custom codec, dictionary encoding, separate validity bitmaps, row-group deletes, and statistics.
+`scandal-next-tablet` (555 lines of Rust excluding tests, blanks, and comments across four files in [`crates/scandal-next-tablet/src/`](../../crates/scandal-next-tablet/src)) reads a four-column binary format (`id: i64`, `city: utf8?`, `price: f64`, `tags: list<i32>`) with row groups, page indexes, a custom codec, dictionary encoding, separate validity bitmaps, row-group deletes, and statistics.
 
 ### 1. Implement `FileFormat`
 
@@ -404,10 +404,10 @@ Lines of Rust excluding tests, blank lines, and comments (measured over each cra
 | [`scandal-next-toy`](../../crates/scandal-next-toy) | 602 | JSON footer, page indexes and sidecar deletes |
 | [`scandal-next-tablet`](../../crates/scandal-next-tablet) | 555 | Binary footer, dictionary, membership, lists, validity and zones |
 | [`scandal-next-arrow`](../../crates/scandal-next-arrow) | 702 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
-| [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,665 | `vortex-file`, `vortex-layout`, `vortex-array` |
-| [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 3,257 | Manifest records in `apache-avro`, delete vectors in `roaring` |
+| [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,727 | `vortex-file`, `vortex-layout`, `vortex-array` |
+| [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 3,109 | Manifest records in `apache-avro`, delete vectors in `roaring` |
 | [`scandal-next-duckdb`](../../crates/scandal-next-duckdb) | 7,387 | Catalog and segment decoders in the reader, compression in `zstd` |
-| [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 610 | Manifests and deletions in `lance-table`, `arrow-ipc` and `roaring` |
-| [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,148 | Protobuf and decompression in `lance-file` and `lance-encoding` |
-| [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 14,526 | Page decompression and Arrow fallback in `parquet` |
-| [`scandal-next-delta`](../../crates/scandal-next-delta) | 2,117 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
+| [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 582 | Manifests in `lance-table`, deletions via `roaring` and the registered Arrow reader |
+| [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,253 | Protobuf and decompression in `lance-file` and `lance-encoding` |
+| [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 14,619 | Page decompression and Arrow fallback in `parquet` |
+| [`scandal-next-delta`](../../crates/scandal-next-delta) | 2,068 | Log and checkpoint replay with `serde_json`, Arrow scalar parsing, shared Roaring64 decoding and the registered Parquet reader |
