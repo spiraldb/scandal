@@ -32,19 +32,17 @@ fn partial_merges_use_only_proven_widths() -> VortexResult<()> {
         let sql = format!(
             "SELECT k, ({measure})::VARCHAR FROM next_parquet('{path}') GROUP BY k ORDER BY k"
         );
-        for query in [&sql, &sql.replace("next_parquet", "scandal_parquet")] {
-            let mut result = Vec::new();
-            for chunk in conn.query(query)? {
-                for row in 0..chunk.len() {
-                    let cell = chunk.get_vector(1).get_value(row, chunk.len()).unwrap();
-                    let ExtractedValue::Varchar(text) = cell.extract() else {
-                        panic!("expected value")
-                    };
-                    result.push(text.as_str().to_owned());
-                }
+        let mut result = Vec::new();
+        for chunk in conn.query(&sql)? {
+            for row in 0..chunk.len() {
+                let cell = chunk.get_vector(1).get_value(row, chunk.len()).unwrap();
+                let ExtractedValue::Varchar(text) = cell.extract() else {
+                    panic!("expected value")
+                };
+                result.push(text.as_str().to_owned());
             }
-            assert_eq!(result, expected, "{query}");
         }
+        assert_eq!(result, expected, "{sql}");
         let mut plan = String::new();
         for chunk in conn.query(&format!("EXPLAIN {sql}"))? {
             for i in 0..chunk.len() {

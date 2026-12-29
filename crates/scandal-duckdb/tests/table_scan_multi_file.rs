@@ -5,11 +5,9 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
-//! `scandal_vortex`, `scandal_parquet` and `scandal_duckdb` over several files: each scan is one
-//! `Plan::Concat` of lazily opened files, so these compare every format against the same rows
-//! in a native DuckDB table, through globs and path lists, with filters and projections.
-
 #![allow(clippy::tests_outside_test_module)]
+
+//! Compare ScanDAL scans of globs and path lists with native DuckDB.
 
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -22,17 +20,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
-use scandal::format::FileFormat;
-use scandal::io::ObjectSpec;
-use scandal::plan::IoContext;
-use scandal::plan::{ConstantLeaf, Plan};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
-use scandal_duckdb_adapter::PlanBinding;
 use tempfile::tempdir;
-use vortex::dtype::{DType, Nullability, PType, StructFields};
-use vortex::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
 #[path = "table_scan_multi_file/estimates.rs"]
@@ -114,122 +104,6 @@ fn assert_same(conn: &ConnectionRef, source: &str, query: &str) -> VortexResult<
     Ok(())
 }
 
-#[derive(Debug)]
-struct ReplaceAfterBindRead {
-    reader: Arc<dyn FileFormat>,
-    replace: AtomicBool,
-    first: PathBuf,
-    replacement: PathBuf,
-}
-
-impl FileFormat for ReplaceAfterBindRead {
-    fn open<'a>(
-        &'a self,
-        object: &'a ObjectSpec,
-        io: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<scandal::format::OpenedFile>> {
-        let open = self.reader.open(object, io);
-        Box::pin(async move {
-            let metadata = open.await?;
-            if self.replace.swap(false, Ordering::Relaxed) {
-                // The binder has read the old footer. Replace the path before
-                // DuckDB can initialize the execution reader.
-                std::fs::rename(&self.replacement, &self.first)?;
-            }
-            Ok(metadata)
-        })
-    }
-}
-
-#[test]
-fn replacement_after_bind() -> VortexResult<()> {
-    check_replacement(true)?;
-    check_replacement(false)
-}
-
-fn check_replacement(directory: bool) -> VortexResult<()> {
-    let dir = tempdir()?;
-    let db = Database::open_in_memory()?;
-    let conn = db.connect()?;
-    scandal_duckdb::initialize(&db)?;
-    let path = dir.path().display();
-    for (name, n) in [("a", 1), ("b", 2), ("replacement", 9)] {
-        conn.query(&format!(
-            "COPY (SELECT {n}::BIGINT AS n) TO '{path}/{name}.parquet' (FORMAT parquet)"
-        ))?;
-    }
-    let first = dir.path().join("a.parquet");
-    let replacement = dir.path().join("replacement.parquet");
-    assert_eq!(first.metadata()?.len(), replacement.metadata()?.len());
-    let reader = Arc::new(ReplaceAfterBindRead {
-        reader: scandal_duckdb::ScandalFormat::Parquet.file_format(&[])?,
-        replace: AtomicBool::new(true),
-        first,
-        replacement,
-    });
-    db.register_table_scan(
-        "changing_directory",
-        scandal_duckdb::TableScan::reader("parquet", reader),
-    )?;
-    let (sql, expected) = if directory {
-        // The directory discovers members at execution. An old footer
-        // would prune the replacement's only row.
-        (
-            format!(
-                "SELECT n FROM changing_directory(['{path}/a.parquet','{path}/b.parquet']) WHERE n > 5"
-            ),
-            9,
-        )
-    } else {
-        // A single file supplies optimizer proofs at bind. Its values
-        // must come from the handle that supplied those proofs.
-        (
-            format!("SELECT n FROM changing_directory('{path}/a.parquet')"),
-            1,
-        )
-    };
-    let output = rows(&conn, &sql)?;
-    assert_eq!(output.len(), 1);
-    assert!(matches!(output[0].as_slice(), [ExtractedValue::BigInt(n)] if *n == expected));
-    Ok(())
-}
-
-#[test]
-fn grouped_distinct_uses_parallel_scans_with_insertion_order_enabled() -> VortexResult<()> {
-    static FINISHED: AtomicUsize = AtomicUsize::new(0);
-    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
-    let db = Database::open_in_memory()?;
-    let conn = db.connect()?;
-    scandal_duckdb::initialize(&db)?;
-    write_files(&conn, dir.path())?;
-    let reader = scandal_duckdb::ScandalFormat::Vortex.file_format(&[])?;
-    db.register_table_scan(
-        "counted_scan",
-        scandal_duckdb::TableScan::reader("vortex", reader).with_worker_cleanup(|| {
-            FINISHED.fetch_add(1, Ordering::Relaxed);
-        }),
-    )?;
-    let source = format!("counted_scan('{}/*.vortex')", dir.path().display());
-    conn.query("SET preserve_insertion_order=true")?;
-    for threads in [1, 4] {
-        conn.query(&format!("SET threads={threads}"))?;
-        FINISHED.store(0, Ordering::Relaxed);
-        assert_same(
-            &conn,
-            &source,
-            "SELECT cat, count(DISTINCT id % 10000) AS n, sum(id) FROM {t} \
-             GROUP BY cat ORDER BY n DESC, cat LIMIT 5",
-        )?;
-        let finished = FINISHED.load(Ordering::Relaxed);
-        if threads == 1 {
-            assert_eq!(finished, 1);
-        } else {
-            assert!(finished > 1, "grouped scan ran serially");
-        }
-    }
-    Ok(())
-}
-
 #[test]
 fn first_and_any_value_differ_on_leading_null() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
@@ -243,7 +117,7 @@ fn first_and_any_value_differ_on_leading_null() -> VortexResult<()> {
     conn.query(&format!("COPY native TO '{path}' (FORMAT vortex)"))?;
 
     // The optimizer pushes all aggregates together, so exercise each one independently.
-    for reader in ["scandal_vortex", "read_vortex"] {
+    for reader in ["next_vortex", "read_vortex"] {
         let source = format!("{reader}('{path}')");
         for function in ["first", "any_value", "last"] {
             assert_same(&conn, &source, &format!("SELECT {function}(x) FROM {{t}}"))?;
@@ -296,51 +170,10 @@ fn aggregate_falls_back_for_nested_values_without_scalar_export() -> VortexResul
     conn.query(&format!("COPY native TO '{path}' (FORMAT vortex)"))?;
     check_reduction(
         &conn,
-        &format!("scandal_vortex('{path}')"),
+        &format!("next_vortex('{path}')"),
         "ANY_VALUE(ids)::VARCHAR",
         false,
     )
-}
-
-#[test]
-fn aggregate_pushdown_on_empty_and_nonempty_plan_roots() -> VortexResult<()> {
-    let db = Database::open_in_memory()?;
-    scandal_duckdb::initialize(&db)?;
-    let conn = db.connect()?;
-    let dtype = DType::Struct(
-        StructFields::new(
-            ["id"].into(),
-            vec![DType::Primitive(PType::I64, Nullability::NonNullable)],
-        ),
-        Nullability::NonNullable,
-    );
-    let row = Scalar::struct_(dtype, [Scalar::from(7_i64)]);
-    for n in [0, 17] {
-        let row = row.clone();
-        let name = format!("constant_rows_{n}");
-        db.register_table_scan(
-            &name,
-            scandal_duckdb::TableScan::plan(0, move |_| {
-                if n == 0 {
-                    return Ok(Plan::try_from_partitions(row.dtype().clone(), vec![])?.into());
-                }
-                let row = row.clone();
-                Ok(PlanBinding::for_execution(row.dtype().clone(), move |_| {
-                    Ok(ConstantLeaf::new(row.clone(), n).into_plan())
-                }))
-            }),
-        )?;
-        conn.query(&format!(
-            "CREATE OR REPLACE TABLE native AS SELECT 7::BIGINT AS id FROM range({n})"
-        ))?;
-        check_reduction(
-            &conn,
-            &format!("{name}()"),
-            "COUNT(*), SUM(id), MIN(id)",
-            true,
-        )?;
-    }
-    Ok(())
 }
 
 #[test]
@@ -354,9 +187,9 @@ fn aggregate_pushdown_resolves_table_columns_and_preserves_fallbacks() -> Vortex
     write_files(&conn, dir.path())?;
     let d = dir.path().display();
     for source in [
-        format!("scandal_vortex('{d}/*.vortex')"),
-        format!("scandal_parquet('{d}/*.parquet')"),
-        format!("scandal_duckdb('{d}/*.duckdb', 't')"),
+        format!("next_vortex('{d}/*.vortex')"),
+        format!("next_parquet('{d}/*.parquet')"),
+        format!("next_duckdb('{d}/*.duckdb', 't')"),
     ] {
         check_reduction(
             &conn,
@@ -488,7 +321,7 @@ fn integer_reductions_do_not_require_a_whole_scan_bound() -> VortexResult<()> {
         ))?;
     }
 
-    for reader in ["read_vortex", "vortex_scan", "scandal_vortex"] {
+    for reader in ["read_vortex", "vortex_scan", "next_vortex"] {
         for (paths, single) in [
             (format!("'{d}/0.vortex'"), true),
             (format!("'{d}/*.vortex'"), false),
@@ -559,35 +392,9 @@ fn local_metadata_eviction() -> Result<(), Box<dyn std::error::Error>> {
         conn.query(&format!("SET threads={threads}"))?;
         let actual = rows(
             &conn,
-            &format!(
-                "SELECT count(*) FROM scandal_parquet('{d}/{threads}-*.parquet') WHERE id = 42"
-            ),
+            &format!("SELECT count(*) FROM next_parquet('{d}/{threads}-*.parquet') WHERE id = 42"),
         )?;
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn custom_readers_of_one_database_have_separate_metadata() -> VortexResult<()> {
-    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
-    let db = Database::open_in_memory()?;
-    let conn = db.connect()?;
-    scandal_duckdb::initialize(&db)?;
-    let path = dir.path().join("tables.duckdb");
-    let path = path.display();
-    conn.query(&format!("ATTACH '{path}' AS fixture"))?;
-    conn.query("CREATE TABLE fixture.a AS SELECT 1 AS id")?;
-    conn.query("CREATE TABLE fixture.b AS SELECT 2 AS id FROM range(2)")?;
-    conn.query("DETACH fixture")?;
-    for name in ["a", "b"] {
-        let format = scandal_duckdb_format::DuckDbFormat::table(name);
-        db.register_table_scan(
-            &format!("scan_{name}"),
-            scandal_duckdb::TableScan::reader("duckdb", Arc::new(format)),
-        )?;
-        let actual = rows(&conn, &format!("SELECT id FROM scan_{name}('{path}')"))?;
-        assert_eq!(actual.len(), if name == "a" { 1 } else { 2 });
     }
     Ok(())
 }
@@ -629,7 +436,7 @@ fn projected_dictionary_strings_follow_each_row_groups_codes()
     conn.query(&format!(
         "CREATE VIEW native AS SELECT * FROM read_parquet('{path}')"
     ))?;
-    let source = format!("scandal_parquet('{path}')");
+    let source = format!("next_parquet('{path}')");
     assert_same(
         &conn,
         &source,
@@ -660,12 +467,12 @@ fn table_scans_match_native_across_files() -> VortexResult<()> {
         format!("[{}]", paths.join(", "))
     };
     let sources = [
-        format!("scandal_vortex('{d}/*.vortex')"),
-        format!("scandal_vortex({})", list("vortex")),
-        format!("scandal_parquet('{d}/*.parquet')"),
-        format!("scandal_parquet({})", list("parquet")),
-        format!("scandal_duckdb('{d}/*.duckdb', 't')"),
-        format!("scandal_duckdb({}, 't')", list("duckdb")),
+        format!("next_vortex('{d}/*.vortex')"),
+        format!("next_vortex({})", list("vortex")),
+        format!("next_parquet('{d}/*.parquet')"),
+        format!("next_parquet({})", list("parquet")),
+        format!("next_duckdb('{d}/*.duckdb', 't')"),
+        format!("next_duckdb({}, 't')", list("duckdb")),
     ];
     let queries = [
         "SELECT COUNT(*) FROM {t}",
@@ -703,11 +510,10 @@ fn table_scans_reject_a_later_file_with_another_schema() -> VortexResult<()> {
         conn.query(&format!("DETACH db_{name}"))?;
     }
 
-    // Bind reads only the first file, so the second file's schema surfaces when it is opened.
     for source in [
-        format!("scandal_parquet('{d}/*.parquet')"),
-        format!("scandal_vortex('{d}/*.vortex')"),
-        format!("scandal_duckdb('{d}/*.duckdb', 't')"),
+        format!("next_parquet('{d}/*.parquet')"),
+        format!("next_vortex('{d}/*.vortex')"),
+        format!("next_duckdb('{d}/*.duckdb', 't')"),
     ] {
         for query in ["SELECT COUNT(*) FROM {t}", "SELECT SUM(id) FROM {t}"] {
             let sql = query.replace("{t}", &source);
@@ -736,12 +542,12 @@ fn explain_names_the_table_scan() -> VortexResult<()> {
             rows(
                 &conn,
                 &format!(
-                    "{explain} SELECT SUM(val) FROM scandal_parquet('{d}/*.parquet') WHERE cat = 3"
+                    "{explain} SELECT SUM(val) FROM next_parquet('{d}/*.parquet') WHERE cat = 3"
                 ),
             )?
         );
         assert!(
-            plan.contains("scandal_parquet"),
+            plan.contains("next_parquet"),
             "{explain} lacks the function: {plan}"
         );
     }
@@ -791,7 +597,6 @@ struct FileServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     gets: Arc<AtomicUsize>,
-    heads: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -806,8 +611,6 @@ impl FileServer {
         let server_stop = Arc::clone(&stop);
         let gets = Arc::new(AtomicUsize::new(0));
         let server_gets = Arc::clone(&gets);
-        let heads = Arc::new(AtomicUsize::new(0));
-        let server_heads = Arc::clone(&heads);
         let gate = Arc::new(Gate::default());
         let server_gate = Arc::clone(&gate);
         let thread = std::thread::spawn(move || {
@@ -816,11 +619,8 @@ impl FileServer {
                     Ok((stream, _)) => {
                         let dir = dir.clone();
                         let count = Arc::clone(&server_gets);
-                        let heads = Arc::clone(&server_heads);
                         let gate = Arc::clone(&server_gate);
-                        std::thread::spawn(move || {
-                            drop(serve(stream, &dir, &count, &heads, &gate))
-                        });
+                        std::thread::spawn(move || drop(serve(stream, &dir, &count, &gate)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(1));
@@ -834,7 +634,6 @@ impl FileServer {
             addr,
             stop,
             gets,
-            heads,
             thread: Some(thread),
         })
     }
@@ -853,7 +652,6 @@ fn serve(
     mut stream: TcpStream,
     dir: &Path,
     gets: &AtomicUsize,
-    heads: &AtomicUsize,
     gate: &Gate,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
@@ -879,15 +677,9 @@ fn serve(
         let len = body.len();
         let mut hasher = DefaultHasher::new();
         body.hash(&mut hasher);
-        let etag = match path {
-            "/weak.parquet" => "ETag: W/\"weak\"\r\n".to_owned(),
-            "/untagged.parquet" => String::new(),
-            _ => format!("ETag: \"fixture-{:x}\"\r\n", hasher.finish()),
-        };
+        let etag = format!("ETag: \"fixture-{:x}\"\r\n", hasher.finish());
         if method == "GET" {
             gets.fetch_add(1, Ordering::Relaxed);
-        } else if method == "HEAD" {
-            heads.fetch_add(1, Ordering::Relaxed);
         }
         let range = request.lines().find_map(|line| {
             let (start, end) = line
@@ -946,8 +738,8 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
         format!("[{}]", urls.join(", "))
     };
     for source in [
-        format!("scandal_parquet({})", urls("parquet")),
-        format!("scandal_vortex({})", urls("vortex")),
+        format!("next_parquet({})", urls("parquet")),
+        format!("next_vortex({})", urls("vortex")),
     ] {
         for query in [
             "SELECT COUNT(*) FROM {t}",
@@ -972,7 +764,7 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
         assert_eq!(*size.get_or_insert(bytes), bytes);
         if value == 17 {
             conn.query(&format!(
-                "PREPARE replaced AS SELECT x FROM scandal_parquet('{url}') WHERE x >= 20 LIMIT 1"
+                "PREPARE replaced AS SELECT x FROM next_parquet('{url}') WHERE x >= 20 LIMIT 1"
             ))?;
         }
         let actual = rows(&conn, "EXECUTE replaced")?;
@@ -983,7 +775,7 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         let actual = rows(
             &conn,
-            &format!("SELECT x FROM scandal_parquet('{url}') LIMIT 1"),
+            &format!("SELECT x FROM next_parquet('{url}') LIMIT 1"),
         )?;
         let expected = rows(&conn, &format!("SELECT {value}::INTEGER"))?;
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
@@ -991,7 +783,7 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
 
     // All files have stable validators. A repeated query should hit DuckDB's
     // cache across scan lifetimes. Disabling it must restore payload traffic.
-    let source = format!("scandal_parquet({})", urls("parquet"));
+    let source = format!("next_parquet({})", urls("parquet"));
     let query = "SELECT SUM(val) FROM {t} WHERE id % 3 = 0";
     assert_same(&conn, &source, query)?;
     server.gets.store(0, Ordering::Relaxed);
@@ -1017,7 +809,7 @@ fn integer_equality_estimates_and_filters_projected_away_keys() -> VortexResult<
     let path = path.display();
     conn.query("CREATE TABLE native AS SELECT i::INTEGER k, (i%100)::INTEGER bucket, i+7 payload FROM range(100000) t(i)")?;
     conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
-    let source = format!("scandal_parquet('{path}')");
+    let source = format!("next_parquet('{path}')");
     for (predicate, estimate) in [
         ("k = 100", "~1 row "),
         ("33 = bucket", "~1,000 rows"),
@@ -1059,7 +851,7 @@ fn join_filter_rows(
     };
     let (scan, output) = json
         .as_str()
-        .split_once(&format!("\"scandal_{format}\""))
+        .split_once(&format!("\"next_{format}\""))
         .and_then(|(_, scan)| scan.split_once("\"intermediate_rows\":"))
         .ok_or_else(|| vortex_err!("missing scan metrics: {plan:?}"))?;
     assert!(scan.contains(&format!(" IN {marker}(")), "{plan:?}");
@@ -1067,60 +859,6 @@ fn join_filter_rows(
         .split_once(',')
         .and_then(|(count, _)| count.trim().parse().ok())
         .ok_or_else(|| vortex_err!("missing scan row count: {plan:?}"))
-}
-
-#[test]
-fn bloom_filters_sparse_join_keys_across_wide_batches() -> VortexResult<()> {
-    let dir = tempdir()?;
-    let db = Database::open_in_memory()?;
-    let conn = db.connect()?;
-    scandal_duckdb::initialize(&db)?;
-    conn.query("SET threads=2")?;
-    // Sparse keys across the signed integer domain. A min/max filter alone
-    // retains almost every row, and a prefix bitmap would span billions of keys.
-    conn.query(
-        "CREATE TABLE native AS SELECT i AS payload, CASE WHEN i % 127 <> 0
-                THEN (i - 500000) * 4000 END AS k FROM range(1000000) t(i)",
-    )?;
-    let path = dir.path().join("bloom.parquet");
-    let path = path.display();
-    conn.query(&format!(
-        "COPY native TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 65536)"
-    ))?;
-    conn.query(
-        "CREATE TABLE build AS SELECT ((i*37-500000)*4000)::INTEGER AS k FROM range(27027) t(i)",
-    )?;
-    let source = format!("scandal_parquet('{path}')");
-    let sql =
-        "SELECT count(*), sum(payload) FROM {t} p JOIN build b ON TRY_CAST(p.k AS INTEGER) = b.k";
-    assert_same(&conn, &source, sql)?;
-    let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), "BF")?;
-    assert!(
-        (26000..500000).contains(&scanned),
-        "Bloom emitted {scanned} probe rows"
-    );
-
-    conn.query("INSERT INTO build VALUES (NULL)")?;
-    // Out-of-domain casts are NULL, and must still reach a null-safe join.
-    conn.query("INSERT INTO native VALUES (-1, 3000000000), (-2, -3000000000)")?;
-    let wide = dir.path().join("out_of_range.parquet");
-    let wide = wide.display();
-    conn.query(&format!(
-        "COPY native TO '{wide}' (FORMAT parquet, ROW_GROUP_SIZE 65536)"
-    ))?;
-    let source = format!("scandal_parquet('{wide}')");
-    let null_safe = "SELECT count(*), sum(payload) FROM {t} p JOIN build b
-            ON TRY_CAST(p.k AS INTEGER) IS NOT DISTINCT FROM b.k";
-    assert_same(&conn, &source, null_safe)?;
-    // DuckDB does not offer a Bloom filter for every null-safe plan.
-    // The ordinary join still offers it with the out-of-domain rows present.
-    assert_same(&conn, &source, sql)?;
-    let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), "BF")?;
-    assert!(
-        (26000..500000).contains(&scanned),
-        "Bloom emitted {scanned} probe rows"
-    );
-    Ok(())
 }
 
 #[test]
@@ -1146,7 +884,7 @@ fn prefix_range_filter_reaches_nullable_bigint_across_many_row_groups() -> Vorte
          (CASE WHEN i < 128 THEN i-294912 ELSE i+294656 END)::INTEGER AS k
          FROM range(256) t(i)",
     )?;
-    let source = format!("scandal_parquet('{path}')");
+    let source = format!("next_parquet('{path}')");
     // The optimizer needs every group to prove a disjoint range.
     let explain = format!("EXPLAIN SELECT payload FROM {source} WHERE k = 400000");
     let plan = rows(&conn, &explain)?;
@@ -1174,7 +912,7 @@ fn prefix_range_filter_reaches_nullable_bigint_across_many_row_groups() -> Vorte
     conn.query(&format!(
         "COPY native TO '{mixed}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
     ))?;
-    let mixed = format!("scandal_parquet('{mixed}')");
+    let mixed = format!("next_parquet('{mixed}')");
     assert_same(&conn, &mixed, sql)?;
     assert_same(&conn, &mixed, null_safe)?;
     Ok(())
@@ -1200,7 +938,7 @@ fn prefix_range_filter_reduces_rows_before_the_join() -> VortexResult<()> {
         conn.query(&format!(
             "COPY (SELECT * FROM native ORDER BY k) TO '{path}' (FORMAT {format}{options})"
         ))?;
-        let source = format!("scandal_{format}('{path}')");
+        let source = format!("next_{format}('{path}')");
         let sql = "SELECT payload FROM {t} JOIN build USING (k) ORDER BY payload";
         assert_same(&conn, &source, sql)?;
         // Both clusters contain matches on either side of the required cutoffs.
@@ -1259,7 +997,7 @@ fn join_bounds_apply_only_to_the_whole_input() -> VortexResult<()> {
     }
     let join = |left: &str| {
         format!(
-            "SELECT l.k FROM scandal_parquet({left}) l JOIN scandal_parquet('{d}/100.parquet') r USING (k) ORDER BY l.k"
+            "SELECT l.k FROM next_parquet({left}) l JOIN next_parquet('{d}/100.parquet') r USING (k) ORDER BY l.k"
         )
     };
     let disjoint = join(&format!("'{d}/0.parquet'"));
@@ -1281,10 +1019,9 @@ fn join_bounds_apply_only_to_the_whole_input() -> VortexResult<()> {
     Ok(())
 }
 
-#[rstest::rstest]
-fn prepared_statistics_follow_replaced_files(
-    #[values("scandal_parquet", "next_parquet")] scan: &str,
-) -> VortexResult<()> {
+#[test]
+fn prepared_statistics_follow_replaced_files() -> VortexResult<()> {
+    let scan = "next_parquet";
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
@@ -1348,7 +1085,7 @@ fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()
                 "CREATE OR REPLACE TABLE native AS {}",
                 files.join(" UNION ALL ")
             ))?;
-            let source = format!("scandal_{format}('{}/*.{format}')", dir.path().display());
+            let source = format!("next_{format}('{}/*.{format}')", dir.path().display());
             check_reduction(&conn, &source, "COUNT(*)", true)?;
             check_aggregate_plan(
                 &conn,
@@ -1401,10 +1138,10 @@ fn prepared_count_reopens_empty_and_nonempty_files() -> VortexResult<()> {
         ))?;
         if iteration == 0 {
             conn.query(&format!(
-                "PREPARE q AS SELECT COUNT(*) FROM scandal_parquet('{path}')"
+                "PREPARE q AS SELECT COUNT(*) FROM next_parquet('{path}')"
             ))?;
             conn.query(&format!(
-                "PREPARE totals AS SELECT COUNT(*), SUM(range) FROM scandal_parquet('{path}')"
+                "PREPARE totals AS SELECT COUNT(*), SUM(range) FROM next_parquet('{path}')"
             ))?;
         }
         let expected = rows(
@@ -1437,21 +1174,19 @@ fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
     File::open(path.to_string())?.set_modified(SystemTime::now() - Duration::from_secs(5))?;
     // Reduced TPC-H Q22. DuckDB can share the two aggregates if the scan's serialized
     // identity omits the pushed comparison, returning 25.5 twice instead of 0 and 25.5.
-    for function in ["scandal_parquet", "next_parquet"] {
-        assert_same(
-            &conn,
-            &format!("{function}('{path}')"),
-            "SELECT avg(balance) FROM {t} WHERE balance > 0.00
-             UNION ALL SELECT avg(balance) FROM {t} ORDER BY 1",
-        )?;
-    }
+    assert_same(
+        &conn,
+        &format!("next_parquet('{path}')"),
+        "SELECT avg(balance) FROM {t} WHERE balance > 0.00
+         UNION ALL SELECT avg(balance) FROM {t} ORDER BY 1",
+    )?;
 
     // Equal cardinalities hide accidental reuse unless the branch and its values stay paired.
     let query = "SELECT 1 AS tag, balance FROM {t} WHERE balance BETWEEN -30.00 AND -21.00
                  UNION ALL
                  SELECT 2 AS tag, balance FROM {t} WHERE balance BETWEEN 11.00 AND 20.00
                  ORDER BY tag, balance";
-    let sql = query.replace("{t}", &format!("scandal_parquet('{path}')"));
+    let sql = query.replace("{t}", &format!("next_parquet('{path}')"));
     let tagged = |sql: &str| -> VortexResult<Vec<(i32, i128)>> {
         rows(&conn, sql)?
             .into_iter()
@@ -1488,66 +1223,6 @@ fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
 }
 
 #[test]
-fn remote_footer_reuse_respects_connection_query_and_validator() -> VortexResult<()> {
-    let dir = tempdir()?;
-    let db = Database::open_in_memory()?;
-    scandal_duckdb::initialize(&db)?;
-    let conn = db.connect()?;
-    if let Err(e) = conn.query("LOAD httpfs") {
-        eprintln!("skipping HTTP table scans: httpfs is not installed ({e})");
-        return Ok(());
-    }
-    conn.query("SET GLOBAL enable_external_file_cache = false")?;
-    let server = FileServer::start(dir.path().to_owned())?;
-    let replace = |file: &str, n: i64| -> VortexResult<()> {
-        let path = dir.path().join(file);
-        conn.query(&format!(
-            "COPY (SELECT i FROM range({n}) t(i)) TO '{}' (FORMAT parquet)",
-            path.display()
-        ))?;
-        Ok(())
-    };
-    let check = |client: &ConnectionRef, sql: &str, count: i64, gets: usize| -> VortexResult<()> {
-        server.gets.store(0, Ordering::Relaxed);
-        server.heads.store(0, Ordering::Relaxed);
-        let actual = rows(client, sql)?;
-        let expected = rows(client, &format!("SELECT {count}::BIGINT"))?;
-        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-        assert_eq!(server.heads.load(Ordering::Relaxed), 1, "{sql}");
-        assert_eq!(server.gets.load(Ordering::Relaxed), gets, "{sql}");
-        Ok(())
-    };
-    let sql = |file: &str| {
-        format!(
-            "SELECT COUNT(*) FROM scandal_parquet('http://{}/{file}')",
-            server.addr
-        )
-    };
-    replace("strong.parquet", 27)?;
-    let strong = sql("strong.parquet");
-    check(&conn, &strong, 27, 1)?;
-    check(&conn, &strong, 27, 0)?;
-    let other = db.connect()?;
-    check(&other, &strong, 27, 1)?;
-    conn.query("BEGIN")?;
-    conn.query(&format!("PREPARE bound AS {strong}"))?;
-    replace("strong.parquet", 41)?;
-    check(&conn, "EXECUTE bound", 41, 1)?;
-    conn.query("COMMIT")?;
-    // EXECUTE rebound and cached the new footer. Revalidate it with HEAD.
-    check(&conn, &strong, 41, 0)?;
-    replace("strong.parquet", 53)?;
-    check(&conn, &strong, 53, 1)?;
-    check(&conn, &strong, 53, 0)?;
-    for file in ["weak.parquet", "untagged.parquet"] {
-        replace(file, 5)?;
-        check(&conn, &sql(file), 5, 1)?;
-        check(&conn, &sql(file), 5, 1)?;
-    }
-    Ok(())
-}
-
-#[test]
 fn scan_selectivity_respects_nulls_dates_and_decimal_units() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
@@ -1558,547 +1233,20 @@ fn scan_selectivity_respects_nulls_dates_and_decimal_units() -> VortexResult<()>
     conn.query("CREATE TABLE native AS SELECT i AS k, DATE '1999-12-01' + i::INT d, (i-500)::DECIMAL(12,2) / 100 AS price_raw, (CASE WHEN i%4 <> 0 THEN i END) AS nullable_key, 'x' || i::VARCHAR AS label FROM range(1000) t(i)")?;
     conn.query("ALTER TABLE native ALTER price_raw TYPE DECIMAL(12,2)")?;
     conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
-    for function in ["scandal_parquet", "next_parquet"] {
-        let source = format!("{function}('{path}')");
-        for (predicate, estimate) in [
-            ("d < DATE '1999-12-11'", "~10 rows"),
-            ("price_raw >= -0.05 AND price_raw < 0.05", "~10 rows"),
-            ("nullable_key IS NOT NULL", "~750 rows"),
-            ("label NOT LIKE '%4%5%'", "~800 rows"),
-            ("k < 10 OR k >= 990", "~20 rows"),
-        ] {
-            let sql = format!("SELECT k FROM {{t}} WHERE {predicate} ORDER BY k");
-            let explain = format!("EXPLAIN {}", sql.replace("{t}", &source));
-            let plan = format!("{:?}", rows(&conn, &explain)?);
-            assert!(plan.contains(estimate), "{predicate}: {plan}");
-            assert_same(&conn, &source, &sql)?;
-        }
+    let source = format!("next_parquet('{path}')");
+    for (predicate, estimate) in [
+        ("d < DATE '1999-12-11'", "~10 rows"),
+        ("price_raw >= -0.05 AND price_raw < 0.05", "~10 rows"),
+        ("nullable_key IS NOT NULL", "~750 rows"),
+        ("label NOT LIKE '%4%5%'", "~800 rows"),
+        ("k < 10 OR k >= 990", "~20 rows"),
+    ] {
+        let sql = format!("SELECT k FROM {{t}} WHERE {predicate} ORDER BY k");
+        let explain = format!("EXPLAIN {}", sql.replace("{t}", &source));
+        let plan = format!("{:?}", rows(&conn, &explain)?);
+        assert!(plan.contains(estimate), "{predicate}: {plan}");
+        assert_same(&conn, &source, &sql)?;
     }
-    Ok(())
-}
-
-mod table_scan_unit_tests {
-    use std::io::Read as _;
-    use std::io::Seek as _;
-    use std::io::SeekFrom;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    use scandal::format::Directory;
-    use scandal::format::ScanHints;
-    use scandal::io::IoLimits;
-    use scandal::io::ObjectSpec;
-    use scandal::operator::scan::Scan;
-    use scandal::operator::scan::ScanOrder;
-    use scandal::operator::scan::ScanRequest;
-    use scandal::operator::scan::ScanWorkerProgress;
-    use scandal::plan::Emit;
-    use scandal::plan::Plan;
-    use scandal::plan::RowIdLeaf;
-    use scandal_duckdb::ScandalFormat;
-    use scandal_duckdb_adapter::extension::native_io::DuckDbIo;
-    use scandal_duckdb_adapter::extension::native_io::IoWait;
-    use scandal_duckdb_adapter::extension::native_io::ParkableTask;
-    use scandal_duckdb_adapter::extension::native_io::Polled;
-    use scandal_duckdb_adapter::extension::native_io::RegisteredObject;
-    use scandal_duckdb_adapter::extension::native_io::Rescheduler;
-    use scandal_duckdb_adapter::extension::native_io::Waiting;
-    use scandal_duckdb_adapter::extension::scan_v3::ScandalTableScan;
-    use scandal_duckdb_adapter::extension::scan_v3::default_io_limits;
-    use scandal_duckdb_adapter::extension::scan_v3::default_segment_budget;
-    use scandal_duckdb_adapter::extension::scan_v3::is_remote_path;
-    use tempfile::NamedTempFile;
-    use vortex::VortexSessionDefault;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::PrimitiveArray;
-    use vortex::array::arrays::StructArray;
-    use vortex::array::buffer::BufferHandle;
-    use vortex::buffer::ByteBuffer;
-    use vortex::error::VortexResult;
-    use vortex::expr::BoundExpression;
-    use vortex::expr::Expression;
-    use vortex::expr::root;
-    use vortex::file::VortexWriteOptions;
-    use vortex::io::runtime::BlockingRuntime as _;
-    use vortex::io::runtime::current::CurrentThreadRuntime;
-    use vortex::io::session::RuntimeSessionExt as _;
-    use vortex::session::VortexSession;
-
-    fn test_session() -> VortexSession {
-        VortexSession::default()
-    }
-
-    fn test_duckdb_io(workers: usize) -> DuckDbIo {
-        struct LocalReader;
-        impl scandal_duckdb_adapter::ObjectReader for LocalReader {
-            fn read(
-                &self,
-                _id: scandal::io::ObjectId,
-                identity: &scandal::io::ObjectIdentity,
-                read: scandal::io::ByteRead,
-            ) -> VortexResult<scandal::io::PhysicalReadResult> {
-                let mut file = std::fs::File::open(identity.location.as_ref())?;
-                let file_len = file.metadata()?.len();
-                let (offset, len) = match read {
-                    scandal::io::ByteRead::Range {
-                        byte_offset,
-                        len_bytes,
-                        ..
-                    } => (
-                        byte_offset,
-                        usize::try_from(len_bytes)
-                            .map_err(|e| vortex::error::vortex_err!("{e}"))?,
-                    ),
-                    scandal::io::ByteRead::Suffix { len_bytes } => {
-                        let len = u64::from(len_bytes).min(file_len);
-                        (
-                            file_len - len,
-                            usize::try_from(len).map_err(|e| vortex::error::vortex_err!("{e}"))?,
-                        )
-                    }
-                };
-                file.seek(SeekFrom::Start(offset))?;
-                let mut buf = vec![0u8; len];
-                file.read_exact(&mut buf)?;
-                Ok(scandal::io::PhysicalReadResult {
-                    bytes: BufferHandle::new_host(ByteBuffer::from(buf)),
-                    object_len_bytes: Some(file_len),
-                })
-            }
-        }
-        DuckDbIo::new(
-            Arc::new(scandal::io::IoScheduler::new(
-                IoLimits::nvme(),
-                Some(default_segment_budget(workers)),
-            )),
-            Arc::new(LocalReader),
-        )
-    }
-
-    fn write_test_file(rows: usize) -> (NamedTempFile, vortex::file::VortexFile) {
-        let tmp = NamedTempFile::new().unwrap();
-        let a: Vec<i64> = (0..rows as i64).collect();
-        let b: Vec<i64> = (0..rows as i64).map(|i| i % 1000).collect();
-        let array = StructArray::from_fields(&[
-            ("a", PrimitiveArray::from_iter(a).into_array()),
-            ("b", PrimitiveArray::from_iter(b).into_array()),
-        ])
-        .unwrap()
-        .into_array();
-        use vortex::io::session::RuntimeSessionExt as _;
-        let rt = CurrentThreadRuntime::new();
-        let session = test_session().with_handle(rt.handle());
-        rt.block_on(async {
-            let mut buf = Vec::new();
-            VortexWriteOptions::new(session.clone())
-                .write(&mut buf, array.to_array_stream())
-                .await
-                .unwrap();
-            std::fs::write(tmp.path(), &buf).unwrap();
-        });
-        let file = rt
-            .block_on(
-                vortex::file::OpenOptionsSessionExt::open_options(&session).open_path(tmp.path()),
-            )
-            .unwrap();
-        (tmp, file)
-    }
-
-    fn optimize_and_bind(
-        expr: Expression,
-        dtype: &vortex::dtype::DType,
-        _session: &VortexSession,
-    ) -> VortexResult<BoundExpression> {
-        expr.bind(dtype)
-    }
-
-    struct ParkCounter(Arc<AtomicUsize>);
-
-    impl ParkableTask for ParkCounter {
-        fn rescheduler(&self) -> Rescheduler {
-            let calls = Arc::clone(&self.0);
-            Box::new(move || {
-                calls.fetch_add(1, Ordering::SeqCst);
-            })
-        }
-    }
-
-    #[test]
-    fn retiring_a_parked_worker_withdraws_the_duckdb_task_before_waking_peers() -> VortexResult<()>
-    {
-        let io = test_duckdb_io(2);
-        let root = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 1))));
-        let request = ScanRequest::new(None, Emit::project_all(root.dtype()));
-        let scan = Scan::open_with_scheduler(
-            root,
-            request,
-            Arc::clone(io.scheduler()),
-            ScanOrder::RowOrdered,
-        )?;
-        let table = ScandalTableScan::new(scan, Vec::new(), io);
-        let mut owner = table.worker();
-        let ScanWorkerProgress::Compute(held) = owner.worker_mut().step()? else {
-            panic!("expected first morsel")
-        };
-        assert!(table.progress() < 100.0);
-        let counter = ParkCounter(Arc::default());
-        let mut peer = table.worker();
-        assert!(matches!(
-            table.next_array(&mut peer, Waiting::Park(&counter)),
-            Polled::Blocked(IoWait::Parked)
-        ));
-        drop(peer);
-        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
-
-        let mut replacement = table.worker();
-        assert!(matches!(
-            table.next_array(&mut replacement, Waiting::Park(&counter)),
-            Polled::Blocked(IoWait::Parked)
-        ));
-        owner.worker_mut().complete(held.execute())?;
-        let ScanWorkerProgress::Batch(batch) = owner.worker_mut().step()? else {
-            panic!("completed work must publish its private batch")
-        };
-        assert_eq!(batch.len(), 1);
-        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            table.next_array(&mut replacement, Waiting::Block),
-            Polled::Ready(None)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn unordered_local_eof_does_not_finish_another_workers_private_batch() -> VortexResult<()> {
-        let io = test_duckdb_io(2);
-        let root = Arc::new(Plan::Leaf(Arc::new(RowIdLeaf::new(0, 1))));
-        let request = ScanRequest::new(None, Emit::project_all(root.dtype()));
-        let scan = Scan::open_with_scheduler(
-            root,
-            request,
-            Arc::clone(io.scheduler()),
-            ScanOrder::Unordered,
-        )?;
-        let table = ScandalTableScan::new(scan, Vec::new(), io);
-        let mut owner = table.worker();
-        let ScanWorkerProgress::Compute(held) = owner.worker_mut().step()? else {
-            panic!("first morsel")
-        };
-        let mut peer = table.worker();
-        assert!(matches!(
-            table.next_array(&mut peer, Waiting::Block),
-            Polled::Ready(None)
-        ));
-        drop(peer);
-        assert!(!table.is_drained()?);
-        assert!(table.progress() < 100.0);
-        owner.worker_mut().complete(held.execute())?;
-        let ScanWorkerProgress::Batch(batch) = owner.worker_mut().step()? else {
-            panic!("completed work must publish its private batch")
-        };
-        assert_eq!(batch.len(), 1);
-        drop(owner);
-        assert!(table.is_drained()?);
-        assert!((table.progress() - 100.0).abs() < f64::EPSILON);
-        Ok(())
-    }
-
-    #[test]
-    fn test_table_scan_progress_monotonic_across_lazy_expansion() {
-        let rt = CurrentThreadRuntime::new();
-        let session = test_session().with_handle(rt.handle());
-        let (f0_tmp, f0) = write_test_file(500_000);
-        let (f1_tmp, _f1) = write_test_file(500_000);
-        let paths: Vec<Arc<str>> = vec![
-            Arc::from(f0_tmp.path().to_string_lossy().as_ref()),
-            Arc::from(f1_tmp.path().to_string_lossy().as_ref()),
-        ];
-        let dtype = f0.dtype().clone();
-        let projection = optimize_and_bind(root(), &dtype, &session).unwrap();
-        let request = ScanRequest::new_with_session(None, Emit::Project(projection), &session)
-            .with_hints(ScanHints {
-                expected_workers: 4,
-                ..ScanHints::default()
-            });
-        let io = test_duckdb_io(4);
-        let format = ScandalFormat::Vortex.file_format(&[]).unwrap();
-
-        let registered: Vec<RegisteredObject> = paths
-            .iter()
-            .map(|path| io.register_object(ObjectSpec::nvme(path.as_ref(), None)))
-            .collect();
-        let snapshot = paths
-            .iter()
-            .fold(Directory::new(dtype.clone()), |directory, path| {
-                directory.unopened(ObjectSpec::nvme(path.as_ref(), None), Arc::clone(&format))
-            })
-            .into_snapshot()
-            .unwrap();
-        assert_eq!(snapshot.dtype(), &dtype);
-        assert!(snapshot.root().row_domain().exact_rows().is_none());
-        let table_scan = ScandalTableScan::new(
-            snapshot
-                .prepare(request, ScanOrder::Unordered)
-                .unwrap()
-                .builder(Arc::clone(io.scheduler()))
-                .with_session(session)
-                .start(),
-            registered,
-            io,
-        );
-
-        let mut worker = table_scan.worker();
-        let mut prev_progress = table_scan.progress();
-        let mut batches = 0usize;
-        let mut saw_positive_mid_scan = false;
-        loop {
-            match table_scan.next_array(&mut worker, Waiting::Block) {
-                Polled::Ready(Some(batch)) => {
-                    assert!(!batch.unwrap().is_empty());
-                    batches += 1;
-                    let p = table_scan.progress();
-                    assert!(
-                        p >= prev_progress,
-                        "progress regressed from {prev_progress} to {p} at batch {batches}"
-                    );
-                    if p > 0.0 && p < 100.0 {
-                        saw_positive_mid_scan = true;
-                    }
-                    prev_progress = p;
-                }
-                Polled::Ready(None) => break,
-                Polled::Blocked(IoWait::Reads(mut tasks)) => {
-                    for task in &mut tasks {
-                        task.execute();
-                    }
-                }
-                Polled::Blocked(IoWait::Parked) => unreachable!("Waiting::Block never parks"),
-            }
-        }
-        assert!(
-            batches >= 6,
-            "expected multi-morsel expansion across lazy files"
-        );
-        assert!(
-            saw_positive_mid_scan,
-            "progress must advance above 0% after lazy files expand into Plan::Concat"
-        );
-        drop(worker);
-        assert!((table_scan.progress() - 100.0).abs() < f64::EPSILON);
-        assert!(snapshot.root().row_domain().exact_rows().is_none());
-    }
-
-    #[test]
-    fn test_remote_io_limits_and_thread_scaled_budget() {
-        for remote in [
-            "s3://bucket/part-0.vortex",
-            "gs://bucket/part-0.vortex",
-            "http://example.com/a.vortex",
-            "https://example.com/a.vortex",
-            "az://container/a.vortex",
-            "abfs://container/a.vortex",
-        ] {
-            assert!(is_remote_path(remote), "{remote} should be remote");
-            assert_eq!(
-                default_io_limits(is_remote_path(remote)).concurrency,
-                IoLimits::object_storage().concurrency
-            );
-        }
-        for local in [
-            "/tmp/part-0.vortex",
-            "relative/part-0.vortex",
-            "file:///tmp/part-0.vortex",
-        ] {
-            assert!(!is_remote_path(local), "{local} should be local");
-            assert_eq!(
-                default_io_limits(is_remote_path(local)).concurrency,
-                IoLimits::nvme().concurrency
-            );
-        }
-
-        assert_eq!(
-            default_segment_budget(1).capacity_bytes(),
-            128 * 1024 * 1024
-        );
-        assert_eq!(
-            default_segment_budget(1).prefetch_headroom_bytes(),
-            64 * 1024 * 1024
-        );
-        assert_eq!(
-            default_segment_budget(4).capacity_bytes(),
-            128 * 1024 * 1024
-        );
-        assert_eq!(
-            default_segment_budget(8).capacity_bytes(),
-            256 * 1024 * 1024
-        );
-        assert_eq!(
-            default_segment_budget(8).prefetch_headroom_bytes(),
-            128 * 1024 * 1024
-        );
-        assert_eq!(
-            default_segment_budget(16).capacity_bytes(),
-            512 * 1024 * 1024
-        );
-    }
-}
-
-#[derive(Debug)]
-struct CountingFormat {
-    inner: Arc<dyn FileFormat>,
-    opens: Arc<AtomicUsize>,
-}
-
-impl FileFormat for CountingFormat {
-    fn open<'a>(
-        &'a self,
-        spec: &'a ObjectSpec,
-        cx: &'a mut IoContext<'_>,
-    ) -> BoxFuture<'a, VortexResult<scandal::format::OpenedFile>> {
-        self.opens.fetch_add(1, Ordering::Relaxed);
-        self.inner.open(spec, cx)
-    }
-}
-
-#[test]
-fn local_footer_cache_reuses_aged_files_and_invalidates_on_replace() -> VortexResult<()> {
-    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
-    let db = Database::open_in_memory()?;
-    scandal_duckdb::initialize(&db)?;
-    let opens = Arc::new(AtomicUsize::new(0));
-    let format = Arc::new(CountingFormat {
-        inner: Arc::new(scandal_parquet::ParquetFormat::new(
-            <vortex::session::VortexSession as vortex::VortexSessionDefault>::default(),
-        )),
-        opens: Arc::clone(&opens),
-    });
-    db.register_table_scan(
-        "counting_parquet",
-        scandal_duckdb::TableScan::reader("parquet", format).with_remote_footer_reuse(),
-    )?;
-    let conn = db.connect()?;
-    let path = dir.path().join("cached.parquet");
-    let path_str = path.display();
-    let sql = format!("SELECT COUNT(*) FROM counting_parquet('{path_str}')");
-
-    conn.query(&format!(
-        "COPY (SELECT i FROM range(25) t(i)) TO '{path_str}' (FORMAT parquet)"
-    ))?;
-    // Backdate mtime past LOCAL_FOOTER_MIN_AGE so the local validator is cacheable.
-    let past = SystemTime::now() - Duration::from_secs(5);
-    File::options()
-        .write(true)
-        .open(&path)
-        .map_err(|e| vortex_err!("open: {e}"))?
-        .set_modified(past)
-        .map_err(|e| vortex_err!("set_modified: {e}"))?;
-
-    assert_eq!(
-        format!("{:?}", rows(&conn, &sql)?),
-        format!("{:?}", rows(&conn, "SELECT 25::BIGINT")?)
-    );
-    assert_eq!(opens.load(Ordering::Relaxed), 1, "cold bind opens once");
-
-    // Second query hits the stat-validated local footer cache without calling open().
-    assert_eq!(
-        format!("{:?}", rows(&conn, &sql)?),
-        format!("{:?}", rows(&conn, "SELECT 25::BIGINT")?)
-    );
-    assert_eq!(opens.load(Ordering::Relaxed), 1, "warm bind reuses footer");
-
-    // Overwrite with fresh data: cache invalidates immediately and returns the new rows.
-    conn.query(&format!(
-        "COPY (SELECT i FROM range(42) t(i)) TO '{path_str}' (FORMAT parquet)"
-    ))?;
-    assert_eq!(
-        format!("{:?}", rows(&conn, &sql)?),
-        format!("{:?}", rows(&conn, "SELECT 42::BIGINT")?)
-    );
-    assert_eq!(
-        opens.load(Ordering::Relaxed),
-        2,
-        "replaced file must reopen footer"
-    );
-    Ok(())
-}
-
-#[test]
-fn multi_file_footer_cache_reuses_aged_files_and_invalidates_on_replace() -> VortexResult<()> {
-    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
-    let db = Database::open_in_memory()?;
-    scandal_duckdb::initialize(&db)?;
-    let opens = Arc::new(AtomicUsize::new(0));
-    let format = Arc::new(CountingFormat {
-        inner: Arc::new(scandal_parquet::ParquetFormat::new(
-            <vortex::session::VortexSession as vortex::VortexSessionDefault>::default(),
-        )),
-        opens: Arc::clone(&opens),
-    });
-    db.register_table_scan(
-        "counting_parquet_multi",
-        scandal_duckdb::TableScan::reader("parquet", format).with_remote_footer_reuse(),
-    )?;
-    let conn = db.connect()?;
-    let past = SystemTime::now() - Duration::from_secs(5);
-    let paths: Vec<_> = (0..3)
-        .map(|i| {
-            let p = dir.path().join(format!("part_{i}.parquet"));
-            conn.query(&format!(
-                "COPY (SELECT i FROM range(20) t(i)) TO '{}' (FORMAT parquet)",
-                p.display()
-            ))?;
-            File::options()
-                .write(true)
-                .open(&p)
-                .map_err(|e| vortex_err!("open: {e}"))?
-                .set_modified(past)
-                .map_err(|e| vortex_err!("set_modified: {e}"))?;
-            Ok(p)
-        })
-        .collect::<VortexResult<_>>()?;
-    let sql = format!(
-        "SELECT COUNT(*) FROM counting_parquet_multi(['{}', '{}', '{}'])",
-        paths[0].display(),
-        paths[1].display(),
-        paths[2].display()
-    );
-
-    assert_eq!(
-        format!("{:?}", rows(&conn, &sql)?),
-        format!("{:?}", rows(&conn, "SELECT 60::BIGINT")?)
-    );
-    assert_eq!(
-        opens.load(Ordering::Relaxed),
-        3,
-        "cold multi-file bind+scan opens each file once"
-    );
-
-    // Second query hits the stat-validated local footer cache for all 3 files without calling open().
-    assert_eq!(
-        format!("{:?}", rows(&conn, &sql)?),
-        format!("{:?}", rows(&conn, "SELECT 60::BIGINT")?)
-    );
-    assert_eq!(
-        opens.load(Ordering::Relaxed),
-        3,
-        "warm multi-file query reuses all cached footers"
-    );
-
-    // Overwrite the second file: only that file invalidates and reopens.
-    conn.query(&format!(
-        "COPY (SELECT i FROM range(35) t(i)) TO '{}' (FORMAT parquet)",
-        paths[1].display()
-    ))?;
-    assert_eq!(
-        format!("{:?}", rows(&conn, &sql)?),
-        format!("{:?}", rows(&conn, "SELECT 75::BIGINT")?)
-    );
-    assert_eq!(
-        opens.load(Ordering::Relaxed),
-        4,
-        "only the replaced file must reopen its footer"
-    );
     Ok(())
 }
 
@@ -2116,7 +1264,7 @@ fn multi_file_count_star_through_view_pushes_aggregate() -> VortexResult<()> {
         ))?;
     }
     conn.query(&format!(
-        "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
+        "CREATE VIEW hits AS SELECT * FROM next_vortex('{}/part_*.vortex')",
         dir.path().display()
     ))?;
     let explain = format!("{:?}", rows(&conn, "EXPLAIN SELECT COUNT(*) FROM hits")?);
@@ -2149,7 +1297,7 @@ fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
         ))?;
     }
     conn.query(&format!(
-        "CREATE VIEW hits AS SELECT * FROM scandal_vortex('{}/part_*.vortex')",
+        "CREATE VIEW hits AS SELECT * FROM next_vortex('{}/part_*.vortex')",
         dir.path().display()
     ))?;
     let sql = "SELECT cid, AVG(strlen(url)) AS l, COUNT(*) AS c FROM hits WHERE url <> '' GROUP BY cid ORDER BY cid";
@@ -2174,10 +1322,9 @@ fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
     Ok(())
 }
 
-#[rstest::rstest]
-fn distinct_estimates_unlock_partial_aggregate_below_join(
-    #[values("scandal_parquet", "next_parquet")] scan: &str,
-) -> VortexResult<()> {
+#[test]
+fn distinct_estimates_unlock_partial_aggregate_below_join() -> VortexResult<()> {
+    let scan = "next_parquet";
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
     scandal_duckdb::initialize(&db)?;
@@ -2223,8 +1370,8 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
     let conn = db.connect()?;
     write_files(&conn, dir.path())?;
 
-    let vx = format!("scandal_vortex('{}/*.vortex')", dir.path().display());
-    let pq = format!("scandal_parquet('{}/*.parquet')", dir.path().display());
+    let vx = format!("next_vortex('{}/*.vortex')", dir.path().display());
+    let pq = format!("next_parquet('{}/*.parquet')", dir.path().display());
 
     // All-NULL and empty edge cases (kept in a separate directory from the `*.vortex` glob).
     let edge_dir = dir.path().join("edges");
@@ -2303,7 +1450,7 @@ fn grouped_and_distinct_aggregate_pushdown_matches_native() -> VortexResult<()> 
 
     // All-NULL and empty table parity.
     for (native_t, path) in [("all_null", &all_null_vx), ("empty_t", &empty_vx)] {
-        let src = format!("scandal_vortex('{}')", path.display());
+        let src = format!("next_vortex('{}')", path.display());
         for q in [
             "SELECT COUNT(DISTINCT s) FROM {t}",
             "SELECT COUNT(DISTINCT v) FROM {t}",
@@ -2374,7 +1521,7 @@ fn grouped_avg_bigint_and_q27_shape_matches_native() -> VortexResult<()> {
                  FROM {t} GROUP BY counter_id ORDER BY counter_id NULLS LAST";
 
     for (native_t, path) in [("q27_data", &q27_vx), ("q27_empty", &empty_vx)] {
-        let src = format!("scandal_vortex('{}')", path.display());
+        let src = format!("next_vortex('{}')", path.display());
         for q in [q27, q_big] {
             let expected = rows(&conn, &q.replace("{t}", native_t))?;
             let actual = rows(&conn, &q.replace("{t}", &src))?;
@@ -2386,7 +1533,7 @@ fn grouped_avg_bigint_and_q27_shape_matches_native() -> VortexResult<()> {
         }
     }
 
-    let src = format!("scandal_vortex('{}')", q27_vx.display());
+    let src = format!("next_vortex('{}')", q27_vx.display());
     for q in [q27, q_big] {
         let explain = format!(
             "{:?}",
@@ -2421,7 +1568,7 @@ fn distinct_pushdown_preserves_column_order_and_bindings() -> VortexResult<()> {
         vx_path.display()
     ))?;
 
-    let src = format!("scandal_vortex('{}')", vx_path.display());
+    let src = format!("next_vortex('{}')", vx_path.display());
     for q in [
         "SELECT DISTINCT a FROM {t} WHERE b = 5 ORDER BY a",
         "SELECT DISTINCT b, a FROM {t} ORDER BY b, a",
@@ -2462,7 +1609,7 @@ fn grouped_avg_all_null_under_ieee_floating_point_ops_returns_null() -> VortexRe
         vx_path.display()
     ))?;
 
-    let src = format!("scandal_vortex('{}')", vx_path.display());
+    let src = format!("next_vortex('{}')", vx_path.display());
     for q in [
         "SELECT g, AVG(f64_v) AS av FROM {t} GROUP BY g ORDER BY g",
         "SELECT g, AVG(i32_v) AS av FROM {t} GROUP BY g ORDER BY g",
@@ -2505,7 +1652,7 @@ fn grouped_topn_dynamic_filter_does_not_misindex_physical_columns() -> VortexRes
         vx_path.display()
     ))?;
 
-    let src = format!("scandal_vortex('{}')", vx_path.display());
+    let src = format!("next_vortex('{}')", vx_path.display());
     let sql = "SELECT ship_day, flag, COUNT(*) AS c \
                FROM {t} WHERE order_key <= 4000 \
                GROUP BY ship_day, flag \

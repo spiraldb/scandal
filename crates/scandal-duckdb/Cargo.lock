@@ -5149,15 +5149,12 @@ dependencies = [
  "roaring",
  "rustc-hash",
  "smallvec",
- "tokio",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
- "vortex-io",
  "vortex-mask",
- "vortex-row",
  "vortex-session",
  "vortex-temporal",
  "vortex-utils",
@@ -5187,13 +5184,10 @@ dependencies = [
  "parquet",
  "rstest",
  "rustc-hash",
- "scandal",
  "scandal-duckdb",
  "scandal-duckdb-adapter",
- "scandal-duckdb-format",
+ "scandal-next",
  "scandal-next-tablet",
- "scandal-parquet",
- "scandal-vortex",
  "static_assertions",
  "tempfile",
  "tokio",
@@ -5249,85 +5243,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-duckdb-consumer"
-version = "0.1.0"
-dependencies = [
- "futures",
- "scandal",
- "scandal-duckdb-adapter",
- "tempfile",
- "vortex-array",
- "vortex-error",
-]
-
-[[package]]
-name = "scandal-duckdb-format"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures",
- "parking_lot",
- "rustc-hash",
- "scandal",
- "vortex-array",
- "vortex-buffer",
- "vortex-error",
- "vortex-expr",
- "vortex-functions",
- "vortex-mask",
- "vortex-session",
- "vortex-temporal",
-]
-
-[[package]]
-name = "scandal-iceberg"
-version = "0.1.0"
-dependencies = [
- "apache-avro",
- "arrow-array 60.2.0",
- "arrow-cast 60.2.0",
- "arrow-schema 60.2.0",
- "bytes",
- "crc32fast",
- "flate2",
- "futures",
- "roaring",
- "rustc-hash",
- "scandal",
- "serde",
- "serde_bytes",
- "serde_json",
- "tokio",
- "url",
- "vortex-array",
- "vortex-arrow",
- "vortex-buffer",
- "vortex-error",
- "vortex-session",
-]
-
-[[package]]
-name = "scandal-lance-file"
-version = "0.1.0"
-dependencies = [
- "arrow 58.4.2",
- "arrow 60.2.0",
- "bytes",
- "futures",
- "lance-core",
- "lance-encoding",
- "lance-file",
- "parking_lot",
- "prost",
- "scandal",
- "tokio",
- "vortex-array",
- "vortex-arrow",
- "vortex-error",
- "vortex-session",
-]
-
-[[package]]
 name = "scandal-next"
 version = "0.1.0"
 dependencies = [
@@ -5335,10 +5250,10 @@ dependencies = [
  "bytes",
  "crossbeam-queue",
  "futures",
+ "hashbrown 0.17.2",
  "once_cell",
  "parking_lot",
  "rustc-hash",
- "scandal",
  "scandal-next-core",
  "scandal-next-list",
  "smallvec",
@@ -5351,6 +5266,7 @@ dependencies = [
  "vortex-row",
  "vortex-sequence",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -5378,21 +5294,27 @@ name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
  "crossbeam-queue",
+ "roaring",
+ "smallvec",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
 ]
 
 [[package]]
 name = "scandal-next-duckdb"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "parking_lot",
  "rustc-hash",
- "scandal",
- "scandal-duckdb-format",
  "scandal-next",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
  "vortex-session",
+ "vortex-temporal",
  "zstd 0.14.5",
 ]
 
@@ -5414,14 +5336,24 @@ name = "scandal-next-iceberg"
 version = "0.1.0"
 dependencies = [
  "apache-avro",
+ "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-schema 60.2.0",
  "chrono",
+ "crc32fast",
+ "flate2",
  "murmur3",
  "roaring",
- "scandal",
- "scandal-iceberg",
+ "rustc-hash",
  "scandal-next",
  "scandal-next-parquet",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "url",
  "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
  "vortex-error",
  "vortex-session",
 ]
@@ -5430,13 +5362,13 @@ dependencies = [
 name = "scandal-next-lance"
 version = "0.1.0"
 dependencies = [
+ "arrow 58.4.2",
  "arrow 60.2.0",
  "bytes",
  "lance-core",
  "lance-encoding",
  "lance-file",
  "prost",
- "scandal-lance-file",
  "scandal-next",
  "vortex-array",
  "vortex-arrow",
@@ -5457,8 +5389,6 @@ dependencies = [
  "lance-table",
  "prost",
  "roaring",
- "scandal",
- "scandal-lance-file",
  "scandal-next",
  "scandal-next-lance",
  "vortex-array",
@@ -5471,7 +5401,7 @@ dependencies = [
 name = "scandal-next-list"
 version = "0.1.0"
 dependencies = [
- "scandal",
+ "scandal-next-core",
  "vortex-mask",
 ]
 
@@ -5480,21 +5410,26 @@ name = "scandal-next-parquet"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
  "arrow-cast 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "bytes",
+ "crc32fast",
  "parking_lot",
  "parquet",
- "scandal",
+ "rustc-hash",
  "scandal-next",
- "scandal-parquet",
  "smallvec",
  "vortex-array",
+ "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
+ "vortex-functions",
  "vortex-mask",
+ "vortex-parquet-variant",
  "vortex-session",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -5502,7 +5437,6 @@ name = "scandal-next-tablet"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
- "scandal",
  "scandal-next",
  "vortex-array",
  "vortex-buffer",
@@ -5516,9 +5450,7 @@ version = "0.1.0"
 dependencies = [
  "flatbuffers",
  "prost",
- "scandal",
  "scandal-next",
- "scandal-vortex",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
@@ -5526,89 +5458,6 @@ dependencies = [
  "vortex-file",
  "vortex-layout",
  "vortex-session",
-]
-
-[[package]]
-name = "scandal-parquet"
-version = "0.1.0"
-dependencies = [
- "arrow-array 60.2.0",
- "arrow-buffer 60.2.0",
- "arrow-cast 60.2.0",
- "arrow-data 60.2.0",
- "arrow-ord 60.2.0",
- "arrow-row 60.2.0",
- "arrow-schema 60.2.0",
- "arrow-select 60.2.0",
- "blake3",
- "bytes",
- "crc32fast",
- "futures",
- "object_store",
- "parking_lot",
- "parquet",
- "rustc-hash",
- "scandal",
- "vortex-array",
- "vortex-arrow",
- "vortex-buffer",
- "vortex-error",
- "vortex-expr",
- "vortex-functions",
- "vortex-mask",
- "vortex-parquet-variant",
- "vortex-session",
- "vortex-temporal",
- "vortex-uuid",
-]
-
-[[package]]
-name = "scandal-tokio"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "bytes",
- "futures",
- "object_store",
- "parking_lot",
- "rustc-hash",
- "scandal",
- "tokio",
- "uuid",
- "vortex-array",
- "vortex-buffer",
- "vortex-error",
-]
-
-[[package]]
-name = "scandal-vortex"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "flatbuffers",
- "futures",
- "object_store",
- "parking_lot",
- "roaring",
- "rustc-hash",
- "scandal",
- "scandal-tokio",
- "tokio",
- "vortex-alp",
- "vortex-array",
- "vortex-btrblocks",
- "vortex-buffer",
- "vortex-error",
- "vortex-expr",
- "vortex-file",
- "vortex-io",
- "vortex-layout",
- "vortex-mask",
- "vortex-row",
- "vortex-scan",
- "vortex-session",
- "vortex-utils",
 ]
 
 [[package]]

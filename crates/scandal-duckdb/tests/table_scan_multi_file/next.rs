@@ -47,8 +47,7 @@ fn counters() -> [u64; 7] {
     reason = "The comparison harness uses the exact debug representation as an answer key."
 )]
 fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResult<()> {
-    let old = format!("scandal_{format}({args})");
-    let new = format!("next_{format}({args})");
+    let source = &format!("next_{format}({args})");
     for (case, sql) in [
         (
             "project",
@@ -78,26 +77,22 @@ fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResul
         ),
         ("full", "SELECT sum(id), count(s), sum(cat) FROM @"),
     ] {
-        // The old adapter keys its footer cache by connection. Give each
-        // query a fresh one so both sides pay bind I/O.
         let conn = db.connect()?;
         let expected = rows(&conn, &sql.replace('@', native))?;
-        for source in [&old, &new] {
-            let before = counters();
-            let actual = rows(&conn, &sql.replace('@', source))?;
-            let mut delta = counters();
-            for (count, start) in delta.iter_mut().zip(before) {
-                *count -= start;
-            }
-            eprintln!("{case} {source} {} {delta:?}", actual.len());
-            if source == &new && case == "top" && format == "parquet" {
-                assert_eq!((delta[4], delta[6]), (0, 11));
-            }
-            if source == &new && matches!(case, "join" | "wide join") && format == "parquet" {
-                assert!(delta[4] > 0, "missing {case} advice for {source}");
-            }
-            check_rows(&expected, &actual, &sql.replace('@', source));
+        let before = counters();
+        let actual = rows(&conn, &sql.replace('@', source))?;
+        let mut delta = counters();
+        for (count, start) in delta.iter_mut().zip(before) {
+            *count -= start;
         }
+        eprintln!("{case} {source} {} {delta:?}", actual.len());
+        if case == "top" && format == "parquet" {
+            assert_eq!((delta[4], delta[6]), (0, 11));
+        }
+        if matches!(case, "join" | "wide join") && format == "parquet" {
+            assert!(delta[4] > 0, "missing {case} advice for {source}");
+        }
+        check_rows(&expected, &actual, &sql.replace('@', source));
     }
     Ok(())
 }
@@ -179,10 +174,8 @@ fn next_returns_blocked_for_http() -> VortexResult<()> {
         after[3] - before[3],
         after[5] - before[5]
     );
-    for name in ["scandal_parquet", "read_parquet"] {
-        let query = sql.replace('@', &format!("{name}({url})"));
-        check_rows(&rows(&conn, &query)?, &result, &query);
-    }
+    let query = sql.replace('@', &format!("read_parquet({url})"));
+    check_rows(&rows(&conn, &query)?, &result, &query);
     Ok(())
 }
 
@@ -195,7 +188,7 @@ fn interrupt(conn: &ConnectionRef, sql: &str) {
     let start = IO.file_reads.load(Ordering::Relaxed);
     thread::scope(|scope| {
         scope.spawn(|| {
-            // Wait for physical work in both adapters. The native Parquet
+            // Wait for physical work in the adapter. The native Parquet
             // reader does not pass through this counter.
             while !sql.contains("read_parquet") && IO.file_reads.load(Ordering::Relaxed) < start + 2
             {
@@ -230,8 +223,8 @@ fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
         "COPY (SELECT i AS id FROM range(500000) t(i)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 20000)",
         file.display()
     ))?;
-    let sources = ["read_parquet", "scandal_parquet", "next_parquet"]
-        .map(|name| format!("{name}('{}')", file.display()));
+    let sources =
+        ["read_parquet", "next_parquet"].map(|name| format!("{name}('{}')", file.display()));
     let handles = IO.open_files.load(Ordering::Relaxed);
     for source in &sources {
         interrupt(
@@ -925,7 +918,7 @@ fn explicit_tablet_reader() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
     let formats = scandal_duckdb_adapter::defaults().with(scandal_next_tablet::FORMAT)?;
-    db.register_next_formats_with(scandal::session::new_scan_session(), formats)?;
+    db.register_next_formats_with(scandal_next::session::new_scan_session(), formats)?;
     let conn = db.connect()?;
     for id in [1, 4] {
         let rows = (id..id + 3)

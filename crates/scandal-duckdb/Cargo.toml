@@ -1,6 +1,6 @@
 [workspace]
-members = ["adapter", "consumer"]
-default-members = [".", "adapter", "consumer"]
+members = ["adapter"]
+default-members = [".", "adapter"]
 resolver = "3"
 
 [package]
@@ -39,10 +39,7 @@ futures = { version = "0.3.31", default-features = false }
 num-traits = "0.2.19"
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 parking_lot = "0.12.5"
-scandal = { path = "../scandal", default-features = false, features = ["probe", "merge", "vortex-io"] }
-scandal-duckdb-format = { path = "../scandal-duckdb-format" }
-scandal-parquet = { path = "../scandal-parquet", default-features = false }
-scandal-vortex = { path = "../scandal-vortex", default-features = false, features = ["probe", "merge"] }
+scandal-next = { path = "../scandal-next" }
 static_assertions = "1.1"
 tracing = { version = "0.1.41", default-features = false }
 tracing-subscriber = "0.3"

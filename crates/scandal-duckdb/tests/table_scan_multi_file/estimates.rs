@@ -81,7 +81,6 @@ fn write(path: &Path, nullable: bool) -> Result<(), Box<dyn std::error::Error>> 
 
 #[rstest::rstest]
 fn directory(
-    #[values("scandal_parquet", "next_parquet")] scan: &str,
     #[values("x IS NULL", "s IS NULL", "true")] predicate: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
@@ -99,19 +98,7 @@ fn directory(
         "SELECT {projection} FROM @('{}/*.parquet') WHERE {predicate} ORDER BY ALL",
         dir.path().display()
     );
-    let result = rows(&conn, &sql.replace('@', scan));
-    // The original scanner requires matching schemas. It must open and
-    // reject the second file even if the first has no qualifying rows.
-    if scan == "scandal_parquet"
-        && let Err(error) = &result
-    {
-        assert!(
-            error.to_string().contains("does not match the directory"),
-            "{error}"
-        );
-        return Ok(());
-    }
-    let actual = result?;
+    let actual = rows(&conn, &sql.replace('@', "next_parquet"))?;
     assert_eq!(
         format!("{actual:?}"),
         format!("{:?}", rows(&conn, &sql.replace('@', "read_parquet"))?)
@@ -201,10 +188,8 @@ fn typed_bounds_across_join_and_nullable_constant() -> Result<(), Box<dyn std::e
 #[rstest::rstest]
 #[case("SUM(CASE WHEN x<=100 AND CAST(x AS TINYINT)=10 THEN v ELSE 0 END)")]
 #[case("COUNT(*) FILTER (WHERE x<=100 AND CAST(x AS TINYINT)=10)")]
-fn guarded_measure(
-    #[case] measure: &str,
-    #[values("scandal_parquet", "next_parquet")] reader: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn guarded_measure(#[case] measure: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let reader = "next_parquet";
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
     scandal_duckdb::initialize(&db)?;

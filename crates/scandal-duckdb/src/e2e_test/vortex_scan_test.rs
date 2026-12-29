@@ -658,7 +658,7 @@ fn test_scandal_vortex_matches_v1(#[case] query: &str) -> Result<()> {
     let _scan_v2 = ScanV2Guard::acquire();
     crate::set_scan_v2(false);
     let v1 = query_i64_column(&path, query)?;
-    let scandal_query = query.replace('?', &format!("scandal_vortex('{path}')"));
+    let scandal_query = query.replace('?', &format!("next_vortex('{path}')"));
     let scandal = query_i64_column(&path, &scandal_query)?;
 
     assert_eq!(scandal, v1);
@@ -722,7 +722,7 @@ fn check_native_io() -> Result<()> {
     let conn = database_connection();
     let counts = query_i64_on(
         &conn,
-        &format!("SELECT count(*) FROM scandal_vortex('{path}') WHERE b < 50"),
+        &format!("SELECT count(*) FROM next_vortex('{path}') WHERE b < 50"),
     )?;
     assert_eq!(counts, vec![10_000]);
     assert_local_native_io();
@@ -793,13 +793,13 @@ fn check_multi_file_native_io() -> Result<()> {
 
     // 1. Glob multi-file table scan + aggregation
     let total = run_single_i64(&format!(
-        "SELECT count(*)::BIGINT FROM scandal_vortex('{glob_str}')"
+        "SELECT count(*)::BIGINT FROM next_vortex('{glob_str}')"
     ))?;
     assert_eq!(total, rows_per_file * file_count);
 
     // 2. Explicit file-list table scan + filter + projection pushdown
     let filtered_sum = run_single_i64(&format!(
-        "SELECT sum(id)::BIGINT FROM scandal_vortex([{list_sql}]) WHERE grp < 5 AND id >= 25000"
+        "SELECT sum(id)::BIGINT FROM next_vortex([{list_sql}]) WHERE grp < 5 AND id >= 25000"
     ))?;
     let expected_sum = run_single_i64(&format!(
         "SELECT sum(id)::BIGINT FROM read_vortex([{list_sql}]) WHERE grp < 5 AND id >= 25000"
@@ -808,7 +808,7 @@ fn check_multi_file_native_io() -> Result<()> {
 
     // 3. Empty result (filter prunes every row across all files)
     let empty_count = run_single_i64(&format!(
-        "SELECT count(*)::BIGINT FROM scandal_vortex('{glob_str}') WHERE grp = 999"
+        "SELECT count(*)::BIGINT FROM next_vortex('{glob_str}') WHERE grp = 999"
     ))?;
     assert_eq!(empty_count, 0);
 
@@ -823,17 +823,17 @@ fn assert_local_native_io() {
         "all pooled DuckDB file handles must close when the query ends"
     );
     assert!(
-        NATIVE_IO_STATS.reads.load(Ordering::Relaxed) > 0,
-        "scandal_vortex must read segments through DuckDB's FileSystem"
+        NATIVE_IO_STATS.file_reads.load(Ordering::Relaxed) > 0,
+        "next_vortex must read segments through DuckDB's FileSystem"
     );
     assert!(
         NATIVE_IO_STATS.inline_reads.load(Ordering::Relaxed) > 0,
-        "local scandal_vortex must execute preads inline on the calling DuckDB worker thread"
+        "local next_vortex must execute preads inline on the calling DuckDB worker thread"
     );
     assert_eq!(
         NATIVE_IO_STATS.blocked_on_reads.load(Ordering::Relaxed),
         0,
-        "local scandal_vortex must not bounce local reads onto DuckDB TASK_EXECUTOR"
+        "local next_vortex must not bounce local reads onto DuckDB TASK_EXECUTOR"
     );
 }
 
@@ -864,7 +864,7 @@ fn test_scandal_vortex_filtered_single_file_parallel_threads() -> Result<()> {
     let run_with_threads = |threads: usize, sql: &str| -> Result<Vec<i64>> {
         let conn = database_connection();
         conn.query(&format!("SET threads = {threads}"))?;
-        let result = conn.query(&sql.replace('?', &format!("scandal_vortex('{path}')")))?;
+        let result = conn.query(&sql.replace('?', &format!("next_vortex('{path}')")))?;
         let mut out = Vec::new();
         for chunk in result {
             let vec = chunk.get_vector(0);
@@ -929,7 +929,7 @@ fn nullable_list_file() -> Result<NamedTempFile> {
 #[test]
 fn test_scandal_vortex_list_lengths() -> Result<()> {
     let file = nullable_list_file()?;
-    let source = format!("scandal_vortex('{}')", file.path().display());
+    let source = format!("next_vortex('{}')", file.path().display());
     let conn = database_connection();
     conn.query("SET debug_verify_serializer=true")?;
     for name in ["len", "length", "array_length"] {
@@ -988,7 +988,7 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
 
     let v1_rows = run_query(crate::ScanEngineMode::V1)?;
     let scandal_sql = format!(
-        "SELECT id, UNNEST(items) AS elem FROM scandal_vortex('{path_str}') ORDER BY id, elem NULLS FIRST"
+        "SELECT id, UNNEST(items) AS elem FROM next_vortex('{path_str}') ORDER BY id, elem NULLS FIRST"
     );
     let scandal_rows = {
         let conn = database_connection();
@@ -1025,11 +1025,11 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
     );
     assert!(
         !explain_scandal.contains("╭─ Unnest"),
-        "scandal_vortex should eliminate DuckDB Unnest operator: {explain_scandal}"
+        "next_vortex should eliminate DuckDB Unnest operator: {explain_scandal}"
     );
     assert!(
         explain_scandal.contains("Unnest: items"),
-        "scandal_vortex EXPLAIN should display pushed Unnest metadata: {explain_scandal}"
+        "next_vortex EXPLAIN should display pushed Unnest metadata: {explain_scandal}"
     );
 
     let expected = vec![
@@ -1058,7 +1058,7 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
     };
     crate::set_scan_mode(crate::ScanEngineMode::V1);
     assert_eq!(run_count(&format!("'{path_str}'"))?, 5);
-    assert_eq!(run_count(&format!("scandal_vortex('{path_str}')"))?, 5);
+    assert_eq!(run_count(&format!("next_vortex('{path_str}')"))?, 5);
 
     // Single-parent-row 5-element list + LIMIT regression check: `cardinality()` must never report
     // `Cardinality::Exact(1)` (`max_cardinality = 1`) on an unnest scan.
@@ -1076,7 +1076,7 @@ fn test_scandal_vortex_unnest_matches_v1() -> Result<()> {
         let conn = database_connection();
         let lim = limit.map_or_else(String::new, |n| format!(" LIMIT {n}"));
         let source = if use_scandal {
-            format!("scandal_vortex('{one_row_path}')")
+            format!("next_vortex('{one_row_path}')")
         } else {
             format!("'{one_row_path}'")
         };
@@ -1175,7 +1175,7 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
         Ok(out)
     };
 
-    let scandal_src = format!("scandal_vortex('{path_str}')");
+    let scandal_src = format!("next_vortex('{path_str}')");
     let v1_src = format!("'{path_str}'");
 
     // 1. Struct subfield pruning + filter-only parent column (`projection_ids` non-empty, like tpch-nested Q1/Q6).
@@ -1200,7 +1200,7 @@ fn test_scandal_vortex_unnest_struct_subfields_and_filters() -> Result<()> {
         explain_in_mode(crate::ScanEngineMode::V1, &subfield_sql(&scandal_src))?;
     assert!(
         !explain_subfields.contains("╭─ Unnest") && explain_subfields.contains("Unnest: items"),
-        "expected pushed struct unnest in scandal_vortex EXPLAIN: {explain_subfields}"
+        "expected pushed struct unnest in next_vortex EXPLAIN: {explain_subfields}"
     );
 
     // 2. Pure element filter pushed into `UnnestSpec::element_filter` (eliminating DuckDB Filter too).

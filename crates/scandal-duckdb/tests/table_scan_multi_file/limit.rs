@@ -23,13 +23,13 @@ fn limit_counts_matches_across_files_and_leaves_offset_to_duckdb() -> VortexResu
                  TO '{path}/{n}.{format}' (FORMAT {format})"
             ))?;
         }
-        let source = format!("scandal_{format}('{path}/*.{format}')");
+        let source = format!("next_{format}('{path}/*.{format}')");
         // Equal-valued matches make the answer independent of parallel delivery order.
         let filtered = "SELECT COUNT(*), SUM(tip) FROM \
                         (SELECT tip FROM {t} WHERE tip = 2 LIMIT 1024)";
         // Only a single bound snapshot exposes row IDs. DuckDB must not
         // turn this prefix into a second scan with a row-ID semi-join.
-        let single = format!("scandal_{format}('{path}/0.{format}')");
+        let single = format!("next_{format}('{path}/0.{format}')");
         for input in [&single, &source] {
             let explain = format!("EXPLAIN (FORMAT JSON) {}", filtered.replace("{t}", input));
             let plan = format!("{:?}", rows(&conn, &explain)?);

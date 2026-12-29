@@ -3,16 +3,9 @@
 
 //! DuckDB extension powered by the ScanDAL scan engine.
 //!
-//! Three families of table functions share one DuckDB bridge (bindings, C++ glue, exporter,
-//! allocator, and `DuckDbVfs`):
-//!
-//! - `read_vortex` / `vortex_scan` (+ `COPY ... (FORMAT vortex)`): the native Vortex extension
-//!   baseline with C++ filter and aggregate pushdown. [`ScanEngineMode`] selects `v1` or `v2`.
-//! - `scandal_vortex` / `scandal_parquet` / `scandal_duckdb(path, table)`: one ScanDAL `Plan::Concat`
-//!   of lazily opened files per scan, across Vortex, Parquet and `.duckdb` storage, read through
-//!   DuckDB's `FileSystem` with native filter, projection, and unnest pushdown. [`initialize`]
-//!   registers every function.
-//! - `next_parquet`, `next_vortex` and `next_duckdb` drive a single-file `scandal-next` scan.
+//! `read_vortex` and `vortex_scan` use the Vortex reader selected by [`ScanEngineMode`].
+//! `COPY ... (FORMAT vortex)` uses the Vortex writer. [`initialize`] also installs
+//! ScanDAL table functions for the formats registered by the DuckDB adapter.
 
 #![expect(clippy::missing_safety_doc)]
 
@@ -23,6 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
+use scandal_next::session::ScanSessionExt;
 use vortex::VortexSessionDefault;
 use vortex::cloud::Registry;
 use vortex::editions::CORE_2026_08_3;
@@ -40,12 +34,10 @@ pub use scandal_duckdb_adapter::{
     DuckDbIo, ExtractedValue, LogicalType, QueryResult, TableScan, duckdb,
 };
 
-pub use crate::formats::ScandalFormat;
 pub use crate::registration::DatabaseExt;
 mod column_statistics;
 mod ffi;
 mod file_reader;
-mod formats;
 mod registration;
 mod scan_v2;
 mod table_function;
@@ -72,7 +64,6 @@ static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRunt
 /// Process-wide registry, so repeated scans against the same bucket share one client.
 static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    use scandal::session::ScanSessionExt;
     use vortex::array::memory::MemorySessionExt;
 
     let mut session = VortexSession::default()
