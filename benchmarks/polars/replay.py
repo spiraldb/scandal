@@ -27,6 +27,8 @@ def timed(fn):
 
 def experiment(args, q):
     requests = {}
+    bindings = []
+    scans = []
     replay = False
     actual = []
     original = scandal._native.bind
@@ -44,11 +46,21 @@ def experiment(args, q):
             return df
 
     imports = Imports()
+    filter_time = 0
+    original_filter = pl.DataFrame.filter
+
+    def residual(frame, *args, **kwargs):
+        nonlocal filter_time
+        start = time.perf_counter_ns()
+        result = original_filter(frame, *args, **kwargs)
+        filter_time += time.perf_counter_ns() - start
+        return result
 
     class Observe:
         def __init__(self, *params):
             self.table = original(*params)
             self.name = Path(params[1][0]).stem
+            bindings.append(self.name)
 
         def __arrow_c_schema__(self):
             return self.table.__arrow_c_schema__()
@@ -57,6 +69,8 @@ def experiment(args, q):
             stream = self.table.scan(*params)
             metrics = {
                 "table": self.name,
+                "columns": params[0],
+                "prefix": params[2],
                 "pushed": stream.pushed,
                 "filtered": params[1] is not None,
             }
@@ -76,12 +90,14 @@ def experiment(args, q):
                 self.metrics["stats"] = self.stream.stats()
 
     def record(fn, **kwargs):
+        name = bindings[-1]
 
         def source(columns, predicate, n, b):
             key = (fn, tuple(columns or ()), str(predicate), n, b)
             if replay:
                 yield from requests[key]
             else:
+                scans.append((name, columns, predicate, n, b))
                 frames = []
                 for frame in fn(columns, predicate, n, b):
                     frames.append(frame)
@@ -97,20 +113,47 @@ def experiment(args, q):
         patch.object(scandal._native, "bind", Observe),
     ):
         lf = QUERIES[q](Tables(args.root, args.reader))
-        expected = lf.collect(engine=args.engine)
+        with patch.object(pl.DataFrame, "filter", residual):
+            expected, recording = timed(lambda: lf.collect(engine=args.engine))
         replay = True
         check_cores(args)
         result, consumer = timed(lambda: lf.collect(engine=args.engine))
         equal(q, expected, result)
+    # Repeat only the source requests on native Parquet, including predicate
+    # input columns. The sum of process CPU is comparable across overlapping
+    # scans. The sum of serial wall times is not a query latency.
+    del result, expected
+    rows = sum(f.height for frames in requests.values() for f in frames)
+    batches = sum(map(len, requests.values()))
+    requests.clear()
+    native_cpu = 0
+    for name, columns, predicate, n, _ in scans:
+        if args.reader != "parquet":
+            native_cpu = None
+            break
+        check_cores(args)
+        query = Tables(args.root, "native")[name]
+        if n is not None:
+            query = query.head(n)
+        if predicate is not None:
+            query = query.filter(predicate)
+        if columns is not None:
+            query = query.select(columns)
+        frame, runtime = timed(lambda query=query: query.collect(engine=args.engine))
+        native_cpu += runtime["cpu"]
+        del frame
     return {
         "q": q,
         "reader": args.reader,
         "engine": args.engine,
+        "recording": recording,
         "consumer": consumer,
         "import_cpu": imports.elapsed / 1e6,
+        "residual_wall": filter_time / 1e6,
         "inputs": actual,
-        "rows": sum(f.height for frames in requests.values() for f in frames),
-        "batches": sum(map(len, requests.values())),
+        "rows": rows,
+        "batches": batches,
+        "native_scan_cpu": native_cpu,
     }
 
 
