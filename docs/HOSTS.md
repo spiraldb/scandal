@@ -181,6 +181,12 @@ Workers can scan and export concurrently, with one pending batch per seat.
 The iterator restores sequence order and cancels the scan on drop. Binding,
 starting a scan and waiting for batches release the GIL.
 
+The Polars adapter opens local files. Each worker performs one synchronous
+range read at a time. On high-latency storage this caps concurrent requests
+at the number of workers. A remote host needs asynchronous range reads with
+independent I/O capacity. ScanDAL prices coalescing from observed transfer
+times and sizes when the host pulls a read.
+
 Polars' `register_io_source` supplies projected names (including predicate inputs),
 a predicate, a prefix length and a batch size hint. The package splits top-level
 row-local conjunctions and retains the original Polars expressions for residuals.
