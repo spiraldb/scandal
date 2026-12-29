@@ -131,6 +131,11 @@ pub(super) fn runs(
     if single_integer && !keys[0].is::<Chunked>() {
         return stream::integer(batch, &keys[0], aggs, scratch, ctx);
     }
+    // Equal keys can occur in separated runs. Merging their totals can
+    // conceal checked overflow even when we preserve encounter order.
+    if !aggs.iter().all(AggRequest::permits_concatenated_partials) {
+        return Ok(None);
+    }
     // A change in the leading key alone ends a tuple run. Check a
     // short prefix before allocating flags or decoding the other keys.
     if keys.len() > 1
@@ -289,18 +294,18 @@ pub(super) fn string_slots(
     codes.resize(n, 0);
     for key in keys {
         if let Some(dict) = key.as_opt::<Dict>() {
-            // Aliases can interleave rows of the same logical group.
-            if aggs.iter().any(|a| !a.permits_reordered_partials())
-                && !dictionary::unique_non_null(dict.values(), ctx)?
-            {
-                return Ok(None);
-            }
             let digits = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
             let mask = digits.validity()?.execute_mask(n, ctx)?;
             let width = dict.values().len();
             let radix = width + usize::from(!mask.all_true());
             size = size.saturating_mul(radix);
             if size > n / 2 {
+                return Ok(None);
+            }
+            // Aliases can interleave rows of the same logical group.
+            if aggs.iter().any(|a| !a.permits_reordered_partials())
+                && !dictionary::unique_non_null(dict.values(), ctx)?
+            {
                 return Ok(None);
             }
             match_each_integer_ptype!(digits.ptype(), |T| {
@@ -324,22 +329,24 @@ pub(super) fn string_slots(
             if !array.all_valid(ctx)? {
                 return Ok(None);
             }
-            let (mut lo, mut hi) = (u8::MAX, 0u8);
-            for view in array.views() {
+            // Assign each observed byte one stride of the existing table.
+            // This reads the views once and leaves no gaps between digits.
+            let stride = size;
+            let mut offsets = [usize::MAX; 256];
+            size = 0;
+            for (code, view) in codes.iter_mut().zip(array.views()) {
                 if view.len() != 1 {
                     return Ok(None);
                 }
-                let value = view.prefix()[0];
-                lo = lo.min(value);
-                hi = hi.max(value);
-            }
-            let radix = usize::from(hi - lo) + 1;
-            size = size.saturating_mul(radix);
-            if size > n / 2 {
-                return Ok(None);
-            }
-            for (code, view) in codes.iter_mut().zip(array.views()) {
-                *code = *code * radix + usize::from(view.prefix()[0] - lo);
+                let offset = &mut offsets[usize::from(view.prefix()[0])];
+                if *offset == usize::MAX {
+                    *offset = size;
+                    size += stride;
+                    if size > n / 2 {
+                        return Ok(None);
+                    }
+                }
+                *code += *offset;
             }
         }
     }

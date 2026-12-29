@@ -105,6 +105,13 @@ pub(super) fn integer(
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
             }
             Shape::RepeatedRuns | Shape::Runs => {
+                // A sample cannot prove that a key occupies only one run.
+                // Sorted codes can still be aliases of the same value.
+                if !aggs.iter().all(AggRequest::permits_concatenated_partials)
+                    && (dict.is_some() || !(values.is_sorted() || values.iter().rev().is_sorted()))
+                {
+                    return Ok(None);
+                }
                 let mut first = Vec::with_capacity(values.len() / 4);
                 first.push(0);
                 for (i, pair) in values.windows(2).enumerate() {

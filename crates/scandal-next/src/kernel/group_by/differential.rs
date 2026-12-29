@@ -759,38 +759,53 @@ fn aliases_preserve_checked_prefix_in_tuples_and_chunks() -> VortexResult<()> {
     )?
     .into_array();
     let other = VarBinViewArray::from_iter_str(["b"; 6]).into_array();
-    for mut columns in [vec![dict, other], vec![chunks]] {
-        // Grouping codes separately would add MAX and 1 before seeing -1.
-        let input = PrimitiveArray::from_iter([i64::MAX, -1, 1, 0, 0, 0]).into_array();
-        let n = columns.len();
-        columns.push(input);
-        let batch = StructArray::try_new(
-            group_by_field_names(n, 1),
-            columns,
-            6,
-            Validity::NonNullable,
-        )?
-        .into_array();
-        let keys = (0..n)
-            .map(|i| get_item(format!("k{i}"), root()).bind(batch.dtype()))
-            .collect::<VortexResult<Vec<_>>>()?;
-        let req = AggRequest::expr(
-            get_item("a0", root()).bind(batch.dtype())?,
-            crate::plan::NullableSum.bind(Default::default()),
-        );
-        let out = eval_grouped_partials(
-            &batch,
-            &keys,
-            std::slice::from_ref(&req),
-            &mut GroupScratch::default(),
-            &mut ctx,
-        )?
-        .execute::<StructArray>(&mut ctx)?;
-        let mut acc = req.func().accumulator(&req.input_dtype())?;
-        for row in 0..out.len() {
-            acc.combine_partials(&out.unmasked_field(n).execute_scalar(row, &mut ctx)?)?;
+    for keys in [vec![dict, other], vec![chunks]] {
+        // Aliases must neither invent overflow by moving the -1 nor
+        // hide overflow by reducing a later run of [1, -1] to zero.
+        for (values, overflow) in [
+            ([i64::MAX, -1, 1, 0, 0, 0], false),
+            ([i64::MAX, 0, 1, -1, 0, 0], true),
+        ] {
+            let mut columns = keys.clone();
+            let input = PrimitiveArray::from_iter(values).into_array();
+            let n = columns.len();
+            columns.push(input);
+            let batch = StructArray::try_new(
+                group_by_field_names(n, 1),
+                columns,
+                6,
+                Validity::NonNullable,
+            )?
+            .into_array();
+            let keys = (0..n)
+                .map(|i| get_item(format!("k{i}"), root()).bind(batch.dtype()))
+                .collect::<VortexResult<Vec<_>>>()?;
+            let req = AggRequest::expr(
+                get_item("a0", root()).bind(batch.dtype())?,
+                crate::plan::NullableSum.bind(Default::default()),
+            );
+            let result = eval_grouped_partials(
+                &batch,
+                &keys,
+                std::slice::from_ref(&req),
+                &mut GroupScratch::default(),
+                &mut ctx,
+            );
+            // A singleton export can defer overflow to the merge.
+            let result = result.and_then(|out| {
+                let out = out.execute::<StructArray>(&mut ctx)?;
+                let mut acc = req.func().accumulator(&req.input_dtype())?;
+                for row in 0..out.len() {
+                    acc.combine_partials(&out.unmasked_field(n).execute_scalar(row, &mut ctx)?)?;
+                }
+                acc.finish()
+            });
+            if overflow {
+                assert!(result.unwrap_err().to_string().contains("overflow"));
+            } else {
+                assert_eq!(result?.as_primitive().as_::<i64>(), Some(i64::MAX));
+            }
         }
-        assert_eq!(acc.finish()?.as_primitive().as_::<i64>(), Some(i64::MAX));
     }
     Ok(())
 }
