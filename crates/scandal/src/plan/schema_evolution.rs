@@ -4,7 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{FieldIds, FieldOrdinal, Names, Plan};
 
@@ -37,7 +37,8 @@ impl TargetField {
     /// Creates a [`TargetField`] with no field ID or initial default.
     #[must_use]
     pub fn new(name: impl Into<FieldName>, dtype: DType) -> Self {
-        Self::node(name, dtype.clone(), Self::children_of(&dtype))
+        let children = Self::children_of(&dtype);
+        Self::node(name, dtype, children)
     }
 
     fn node(name: impl Into<FieldName>, dtype: DType, children: Vec<Self>) -> Self {
@@ -76,19 +77,33 @@ impl TargetField {
     }
 
     pub fn children_of(dtype: &DType) -> Vec<Self> {
-        match dtype {
-            DType::Struct(fields, _) => fields
-                .names()
-                .iter()
-                .cloned()
-                .zip(fields.fields())
-                .map(|(name, ty)| Self::new(name, ty))
-                .collect(),
-            DType::List(item, _) | DType::FixedSizeList(item, ..) => {
-                vec![Self::new("element", item.as_ref().clone())]
+        let Some(fields) = Self::members(dtype, dtype) else {
+            return vec![];
+        };
+        fields
+            .names()
+            .iter()
+            .cloned()
+            .zip(fields.fields())
+            .map(|(name, ty)| Self::new(name, ty))
+            .collect()
+    }
+
+    /// Structs bind by name or ID. Repeated containers expose fixed roles.
+    pub(super) fn members(dtype: &DType, shape: &DType) -> Option<StructFields> {
+        match (dtype, shape) {
+            (DType::Struct(fields, _), DType::Struct(..)) => Some(fields.clone()),
+            (DType::List(item, _), DType::List(..)) => Some(StructFields::new(
+                ["element"].into(),
+                vec![item.as_ref().clone()],
+            )),
+            (DType::FixedSizeList(item, a, _), DType::FixedSizeList(_, b, _)) if a == b => Some(
+                StructFields::new(["element"].into(), vec![item.as_ref().clone()]),
+            ),
+            (DType::Map(map, _), DType::Map(..)) => {
+                Some(map.entries_dtype().as_struct_fields().clone())
             }
-            DType::Map(map, _) => Self::children_of(&map.entries_dtype()),
-            _ => vec![],
+            _ => None,
         }
     }
 
@@ -355,19 +370,8 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
             !from.is_nullable() || to.is_nullable(),
             "cannot promote {from} to {to}"
         );
-        let fields = match (from, to) {
-            (DType::Struct(fields, _), DType::Struct(..)) => fields.clone(),
-            (DType::List(item, _), DType::List(..)) => {
-                StructFields::new(["element"].into(), vec![item.as_ref().clone()])
-            }
-            (DType::FixedSizeList(item, a, _), DType::FixedSizeList(_, b, _)) if a == b => {
-                StructFields::new(["element"].into(), vec![item.as_ref().clone()])
-            }
-            (DType::Map(a, _), DType::Map(b, _)) if !b.keys_sorted() || a.keys_sorted() => {
-                a.entries_dtype().as_struct_fields().clone()
-            }
-            _ => vortex_bail!("cannot promote {from} to {to}"),
-        };
+        let fields = TargetField::members(from, to)
+            .ok_or_else(|| vortex_err!("cannot promote {from} to {to}"))?;
         vortex_ensure!(
             ids.is_empty() || ids.len() == fields.nfields(),
             "physical field ID count does not match schema"
@@ -392,7 +396,7 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                 by_id.insert(id, i);
             }
             vortex_ensure!(
-                !use_names || by_name.insert(names.key(name.as_ref()), i).is_none(),
+                !use_names || by_name.insert(names.key(name), i).is_none(),
                 "ambiguous physical field {name}"
             );
         }
@@ -410,7 +414,7 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                     by_id.get(&id).copied()
                 }
                 None => {
-                    let key = names.key(target.storage_name().as_ref());
+                    let key = names.key(target.storage_name());
                     let index = by_name.get(&key).copied();
                     vortex_ensure!(
                         target_names.insert(key),
@@ -444,7 +448,8 @@ impl<F: Fn(Option<i32>, &str, Option<i32>) -> VortexResult<Option<i32>>> Binding
                         && map.keys_sorted()
                     {
                         vortex_ensure!(
-                            matches!(&nested[0], FieldMapping::Physical(_)),
+                            matches!(&nested[0], FieldMapping::Physical(_))
+                                && matches!(&source,DType::Map(a,_) if a.keys_sorted()),
                             "mapping changes sorted map keys"
                         );
                     }

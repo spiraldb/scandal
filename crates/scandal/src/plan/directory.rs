@@ -1,14 +1,13 @@
 //! Bind file constants twice from the same values: as directory zones before
 //! opening a file, and as fields of each row group when it is visited.
-use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::plan::SchemaEvolution;
+use crate::plan::{SchemaEvolution, TargetField};
 use rustc_hash::FxHashMap;
 use vortex_array::ExecutionCtx;
-use vortex_array::dtype::{DType, MapDType, Nullability, StructFields};
+use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{Cell, Directory, Evidence, Plan, Step};
 use crate::condition::{Zone, ZoneTable};
@@ -20,10 +19,10 @@ pub enum Names {
 }
 
 impl Names {
-    pub(super) fn key(self, name: &str) -> Cow<'_, str> {
+    pub(super) fn key(self, name: &FieldName) -> FieldName {
         match self {
-            Self::Exact => name.into(),
-            Self::AsciiInsensitive => name.to_ascii_lowercase().into(),
+            Self::Exact => name.clone(),
+            Self::AsciiInsensitive => name.as_ref().to_ascii_lowercase().into(),
         }
     }
 
@@ -31,94 +30,73 @@ impl Names {
     // always present, and map keys must remain required.
     fn merge(self, types: &[DType], sampled: bool) -> VortexResult<DType> {
         let first = &types[0];
+        if !sampled && self == Names::Exact && types.iter().all(|ty| ty == first) {
+            return Ok(first.clone());
+        }
         let nulls = types.iter().any(DType::is_nullable).into();
-        let mut items = Vec::new();
+        if !matches!(
+            first,
+            DType::Struct(..) | DType::List(..) | DType::Map(..) | DType::FixedSizeList(..)
+        ) {
+            let mut result = first.with_nullability(nulls);
+            for ty in &types[1..] {
+                let ty = ty.with_nullability(nulls);
+                if SchemaEvolution::is_safe_promotion(&result, &ty) {
+                    result = ty
+                } else {
+                    vortex_ensure!(
+                        SchemaEvolution::is_safe_promotion(&ty, &result),
+                        "incompatible types {ty} and {result}"
+                    );
+                }
+            }
+            return Ok(result);
+        }
+        let mut names = vec![];
+        let mut fields: Vec<Vec<DType>> = vec![];
+        let mut indices = FxHashMap::default();
+        for (file, ty) in types.iter().enumerate() {
+            let schema = TargetField::members(ty, first)
+                .ok_or_else(|| vortex_err!("incompatible types {ty} and {first}"))?;
+            for (name, child) in schema.names().iter().zip(schema.fields()) {
+                let (index, last) = indices.entry(self.key(name)).or_insert((names.len(), None));
+                vortex_ensure!(last.replace(file) != Some(file), "ambiguous field {name}");
+                if *index == names.len() {
+                    names.push(name.clone());
+                    fields.push(vec![]);
+                }
+                fields[*index].push(child);
+            }
+        }
+        let children = fields
+            .iter()
+            .map(|ts| {
+                let child = self.merge(ts, sampled)?;
+                Ok(
+                    if first.is_struct() && (sampled || ts.len() < types.len()) {
+                        child.as_nullable()
+                    } else {
+                        child
+                    },
+                )
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
         Ok(match first {
             DType::Struct(..) => {
-                let mut names = Vec::new();
-                let mut fields: Vec<Vec<DType>> = Vec::new();
-                let mut indices = FxHashMap::default();
-                for (file, ty) in types.iter().enumerate() {
-                    let DType::Struct(schema, _) = ty else {
-                        vortex_bail!("expected struct, found {ty}")
-                    };
-                    for (name, ty) in schema.names().iter().zip(schema.fields()) {
-                        let (index, last) = indices
-                            .entry(self.key(name.as_ref()))
-                            .or_insert((names.len(), None));
-                        vortex_ensure!(last.replace(file) != Some(file), "ambiguous field {name}");
-                        let i = *index;
-                        if i == names.len() {
-                            names.push(name.clone());
-                            fields.push(Vec::new());
-                        }
-                        fields[i].push(ty);
-                    }
-                }
-                let children = fields
-                    .iter()
-                    .map(|ts| {
-                        let ty = self.merge(ts, sampled)?;
-                        Ok(if sampled || ts.len() < types.len() {
-                            ty.as_nullable()
-                        } else {
-                            ty
-                        })
-                    })
-                    .collect::<VortexResult<_>>()?;
                 DType::Struct(StructFields::try_new(names.into(), children)?, nulls)
             }
-            DType::List(..) | DType::FixedSizeList(..) => {
-                for ty in types {
-                    items.push(match (first, ty) {
-                        (DType::List(..), DType::List(t, _)) => t.as_ref().clone(),
-                        (DType::FixedSizeList(_, a, _), DType::FixedSizeList(t, b, _))
-                            if a == b =>
-                        {
-                            t.as_ref().clone()
-                        }
-                        _ => vortex_bail!("incompatible types {first} and {ty}"),
-                    });
-                }
-                let item = Arc::new(self.merge(&items, sampled)?);
-                match first {
-                    DType::FixedSizeList(_, n, _) => DType::FixedSizeList(item, *n, nulls),
-                    _ => DType::List(item, nulls),
-                }
+            DType::List(..) => DType::list(children[0].clone(), nulls),
+            DType::FixedSizeList(_, n, _) => {
+                DType::FixedSizeList(Arc::new(children[0].clone()), *n, nulls)
             }
             DType::Map(..) => {
-                let mut keys = Vec::new();
-                let mut sorted = true;
-                for ty in types {
-                    let DType::Map(map, _) = ty else {
-                        vortex_bail!("expected map, found {ty}")
-                    };
-                    keys.push(map.key_dtype());
-                    items.push(map.value_dtype());
-                    sorted &= map.keys_sorted();
-                }
-                let key = self.merge(&keys, sampled)?;
-                sorted &= keys.iter().all(|k| k == &key);
-                DType::Map(
-                    MapDType::try_new(key, self.merge(&items, sampled)?, sorted)?,
-                    nulls,
-                )
+                let key = children[0].clone();
+                let sorted = types
+                    .iter()
+                    .all(|t| matches!(t,DType::Map(m,_) if m.keys_sorted() && m.key_dtype()==key));
+                DType::map(key, children[1].clone(), sorted, nulls)?
             }
-            _ => {
-                let mut result = first.with_nullability(nulls);
-                for ty in &types[1..] {
-                    let ty = ty.with_nullability(nulls);
-                    if SchemaEvolution::is_safe_promotion(&result, &ty) {
-                        result = ty;
-                    } else {
-                        vortex_ensure!(
-                            SchemaEvolution::is_safe_promotion(&ty, &result),
-                            "incompatible types {ty} and {result}"
-                        );
-                    }
-                }
-                result
-            }
+            _ => unreachable!(),
         })
     }
 }
@@ -223,9 +201,10 @@ impl Directory {
                 column.iter().all(|s| s.dtype() == &ty),
                 "inconsistent type for {name}"
             );
+            let key = rule.key(&name.as_str().into());
             let index = names
                 .iter()
-                .position(|n| rule.key(n.as_ref()) == rule.key(&name))
+                .position(|n| rule.key(n) == key)
                 .unwrap_or(names.len());
             if index == names.len() {
                 names.push(name.into());

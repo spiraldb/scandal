@@ -364,18 +364,18 @@ Iceberg looks up each data file by the manifest's `file_format` name (case-insen
 
 A file reader that stores logical field IDs for Iceberg or Delta Lake attaches them with `Plan::with_field_ids(Vec<FieldIds>)`. Each `FieldIds` has an optional `id` and recursive `children` in file order. A list has one element child and a map has a key and a value. Physical wrappers around repeated values carry no logical identity.
 
-Build each logical root with `TargetField::new`. Its `children` follow the type, so the table can assign `physical_name`, `field_id` and `initial_default` at the relevant node. Call `SchemaEvolution::bind_file` with root partition constants in ordinal order, or `bind_with` to resolve aliases scoped by parent ID. The plan can bind an unopened file whose schema is already known.
+Build a target bottom up with `TargetField::structure`, `list` and `map`, or derive a tree from a known type with `TargetField::new`. Assign `physical_name`, `field_id` and `initial_default` at the relevant node. Call `SchemaEvolution::bind_file` with root partition constants in ordinal order, or `bind_with` to resolve aliases scoped by parent ID. The plan can bind an unopened file whose schema is already known.
 
 - Positive Iceberg field IDs in the file take precedence.
 - A field without an embedded ID uses the table property `schema.name-mapping.default` if present.
 - Without that mapping, matching by current field name is allowed only when retained schemas have consecutive IDs from zero, every ID through `last-column-id` is accounted for, and names and IDs stayed paired. Otherwise supply `schema.name-mapping.default` so renames or reused IDs cannot bind old data to an unrelated column.
-- Each struct binds its children independently. List elements, map keys and map values keep their IDs and roles. Missing fields use their initial default or null when nullable. Required fields without a default must exist in a present parent.
+- Each struct binds its children independently. List elements, map keys and map values keep their IDs and roles. Missing fields use their initial default or null when nullable. A non-null identity partition value supplies any omitted enclosing structs. Required fields without a default must exist in a present parent.
 
 ### Lance tables
 
 Lance tables select each fragment file by extension and use the registered Lance reader for extensionless paths. Array deletion files require the Arrow IPC reader. The table decodes Roaring bitmaps. The manifest supplies field identities, physical column indexes, and row alignment.
 
-Physical column indexes default to top-level field ordinals. A reader with different indexes attaches `Plan::with_physical_columns`, using `None` for a field spanning several columns. For each scalar or repeated path, `Plan::with_physical_fields` binds the target type, enclosing struct depth and the physical columns in target order. Its `PhysicalPath` supplies values and ancestor flags from the same stream. Native Lance IDs stay in the manifest binding. A missing nullable field contributes nulls. Struct children in sibling files share fragment row coordinates. Repeated fields bind all contributing files together so their leaf pages can be aligned on the same parent rows. Deletes in any file hide those positions across the fragment, including for count-only queries.
+Physical column indexes default to top-level field ordinals. A reader with different indexes attaches `Plan::with_physical_columns`, using `None` for a field spanning several columns. `PhysicalPath::bind` visits each stored scalar, packed struct or repeated value. `Plan::with_physical_fields` binds the target type, enclosing ordinals and nullability, and physical columns in target order. Its `PhysicalPath` supplies values and ancestor flags from the same stream. Native Lance IDs stay in the manifest binding. A missing nullable field contributes nulls. Struct children in sibling files share fragment row coordinates. Repeated fields bind all contributing files together so their leaf pages can be aligned on the same parent rows. Deletes in any file hide those positions across the fragment, including for count-only queries.
 
 ### Lance structural files
 
