@@ -137,7 +137,7 @@ sequenceDiagram
 1. Create at most `Config.workers` live `Worker` handles (one seat each). Latch notifications before stepping or pulling reads.
 2. Call `Scan::next_read(now)` only when a read can actually start. Pending requests carry no read-buffer charge until pulled; at pull time ScanDAL drops obsolete needs, coalesces adjacent spans of one object revision, charges `Memory`, and issues a `Read` token. `Config.reads` caps concurrency; `Link` and queued work decide how much of it to use.
 3. Complete each `Read` once with bytes or an error. Dropping an uncompleted token returns still-wanted ranges and releases its charge. Read slices retain their charge; decoded output stays charged through handoff.
-4. `Scan::more_reads()` estimates how many reader calls are worth scheduling; `ReaderQueue::fill` tracks queued calls until they start. Only `next_read` returning `None` arms the reader wake; recheck after steps and landings.
+4. `Scan::more_reads()` estimates how many reader calls are worth scheduling; `ReaderQueue::fill` tracks queued calls until they start. A miss in `next_read` and any call to `more_reads` arm the reader wake; recheck after steps and landings.
 5. Wake callbacks (`notify`, `ring`, `reader`) must not re-enter the scan. Cancellation, failure, and completion are shared across seats. An unwinding host callback closes the live scan before resuming unwinding; dropping `Scan` cancels unfinished work, and late reader completions finish safely.
 
 For bind-time footers and table listings, `seam::Load` uses the same `Read` token and charges physical bytes from pull through the last surviving slice. Pass `Load::with_bank` to share the host pool; only required inputs can borrow and only when no other read of that load is in flight.
