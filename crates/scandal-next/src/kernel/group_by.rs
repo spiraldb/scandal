@@ -17,8 +17,7 @@ mod dictionary;
 mod fast;
 mod groups;
 mod hashed;
-mod partials;
-pub use partials::PartialMerger;
+pub use super::agg::AccumulatorSet as PartialMerger;
 mod fused;
 mod narrow;
 mod scratch;
@@ -62,8 +61,8 @@ use vortex_temporal::datetime::AnyTemporal;
 
 use crate::compile::apply_bound_rebound;
 use crate::kernel::minute::{Minute, MinuteOp};
-use crate::plan::BoundFieldExt;
 use crate::plan::AggRequest;
+use crate::plan::BoundFieldExt;
 #[cfg(test)]
 use crate::plan::TotalOrderFloatExtremum;
 
@@ -282,7 +281,7 @@ fn eval_group_by_chunk_inner(
     // Peel constant keys when multiple keys are present so remaining key(s) still hit the
     // single-key `Dict` / `Boolean` / `Constant` / `Primitive` fast paths (e.g. ClickBench Q34:
     // `GROUP BY 1, "URL"`).
-    if key_arrays.len() > 1 && key_arrays.iter().any(|k| k.is::<Constant>()) {
+    if key_arrays.iter().any(|k| k.is::<Constant>()) {
         return eval_group_by_with_constant_keys(batch, key_arrays, aggs, policy, opts, ctx);
     }
 
@@ -317,11 +316,7 @@ fn eval_group_by_with_constant_keys(
         }
         let mut state = crate::kernel::AccumulatorSet::try_new(aggs)?;
         state.accumulate_batch(batch, ctx)?;
-        for partial in state.export_partials()? {
-            let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;
-            cols.push(ConstantArray::new(result, 1).into_array());
-        }
-        return Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array());
+        return state.flush_group(names, cols);
     }
 
     let inner = eval_group_by_key_arrays(batch, remaining_keys, aggs, policy, opts, ctx)?;
@@ -367,9 +362,6 @@ fn eval_group_by_key_arrays(
     // Fast paths for single-key GROUP BY / DISTINCT (covers ClickBench Q4/Q5/Q7/Q12/Q13/Q15/Q19/Q32-34).
     if key_arrays.len() == 1 {
         let key_arr = &key_arrays[0];
-        if let Some(const_key) = key_arr.as_opt::<Constant>() {
-            return eval_constant_key_group_by(batch, const_key, aggs, ctx);
-        }
         let temporal = matches!(key_arr.dtype(), DType::Extension(ext)
             if ext.metadata_opt::<AnyTemporal>().is_some());
         let extension = key_arr.as_opt::<Extension>();
@@ -521,25 +513,6 @@ fn eval_expr_preserving_encoding(
         }
     }
     align(apply_bound_rebound(batch.clone(), expr)?)
-}
-
-fn eval_constant_key_group_by(
-    batch: &ArrayRef,
-    const_key: ArrayView<'_, Constant>,
-    aggs: &[AggRequest],
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let names = group_by_field_names(1, aggs.len());
-    let mut cols = Vec::with_capacity(1 + aggs.len());
-    cols.push(ConstantArray::new(const_key.scalar().clone(), 1).into_array());
-
-    let mut state = crate::kernel::AccumulatorSet::try_new(aggs)?;
-    state.accumulate_batch(batch, ctx)?;
-    for partial in state.export_partials()? {
-        let result = partial.ok_or_else(|| vortex_err!("missing grouped aggregate state"))?;
-        cols.push(ConstantArray::new(result, 1).into_array());
-    }
-    Ok(StructArray::try_new(names, cols, 1, Validity::NonNullable)?.into_array())
 }
 
 /// Hash temporal keys by their integer storage, retaining the logical type

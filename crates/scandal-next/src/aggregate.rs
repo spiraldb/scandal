@@ -17,7 +17,7 @@ pub(crate) fn uses_stats(req: &AggRequest) -> bool {
     req.pure_field_path()
         .is_some_and(|path| path.parts().len() == 1)
         && match req.reduction() {
-            Reduction::Sum(SumKind::Mean { .. }) | Reduction::Other => false,
+            Reduction::Sum(SumKind::Mean { .. }) => false,
             Reduction::Sum(_) => !req.input_dtype().is_float(),
             _ => true,
         }
@@ -72,7 +72,7 @@ impl Plan {
             if req.is_row_count() {
                 continue;
             }
-            if !req.permits_reordered_partials()
+            if !req.permits_concatenated_partials()
                 || !(count_or_extremum(req) || uses_stats(req))
                 || !req.input()?.is_root_bound_to(self.dtype())
             {
@@ -104,7 +104,7 @@ impl Plan {
                 let value = table
                     .claim(zone, ctx)
                     .ok()?
-                    .partial(req, rows, self.rows())?;
+                    .partial(req, rows, self.rows(), ctx)?;
                 state.merge_partial(slot, &value).ok()?;
             }
         }

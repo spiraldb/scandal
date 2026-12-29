@@ -145,14 +145,14 @@ impl Program {
             return;
         };
         for ((slot, req), partial) in self.extrema.iter().zip(requests).zip(partials) {
-            let Some(value) = partial.filter(|v| exact_rank(v.dtype()) && !v.is_null()) else {
+            if !exact_rank(partial.dtype()) || partial.is_null() {
                 continue;
             };
             let max = req.func().is::<Max>();
             if !max && !req.func().is::<Min>() {
                 continue;
             }
-            let value = Arc::new(value);
+            let value = Arc::new(partial);
             slot.rcu(|old| match old {
                 Some(v) if if max { v >= &value } else { v <= &value } => old.clone(),
                 _ => Some(value.clone()),

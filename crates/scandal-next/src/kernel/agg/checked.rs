@@ -134,7 +134,7 @@ mod tests {
             a.accumulate_batch(&prefix, &mut ctx)?;
             b.accumulate_batch(&suffix, &mut ctx)?;
             let before = (a.export_partials()?, b.export_partials()?);
-            assert!(a.merge_partial(1, before.1[1].as_ref().unwrap()).is_err());
+            assert!(a.merge_partial(1, &before.1[1]).is_err());
             assert_eq!((a.export_partials()?, b.export_partials()?), before);
             a.accumulate_batch(&suffix, &mut ctx)?;
             if requests[1].func().is::<Sum>() || requests[1].func().is::<SumV2>() {

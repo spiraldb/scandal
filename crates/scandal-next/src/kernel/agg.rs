@@ -1,14 +1,13 @@
 //! Scalar partials and shared expression evaluation for grouped and scalar aggregates.
 mod checked;
-mod zone;
 mod widen;
+mod zone;
 pub(crate) use widen::unwrap_int_to_f64_cast;
 
+use crate::plan::{Reduction, SumKind};
 use std::fmt;
 
 use rustc_hash::FxHashMap;
-use vortex_array::aggregate_fn::fns::sum::Sum;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{Constant, ConstantArray, Dict, ScalarFnArray, Struct, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
@@ -19,17 +18,9 @@ use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::plan::{AccumulatorRef, AggRequest, AggregateFnRef, BoundFieldExt, Field};
-
-/// Overflow checking policy applied before `AccumulatorRef::finish`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum SumOverflowCheck {
-    None,
-    LegacySum,
-    SqlSumV2,
-}
 
 /// Per-aggregate accumulator slot for a scan worker.
 enum AccumulatorSlot {
@@ -40,41 +31,28 @@ enum AccumulatorSlot {
         input: BoundExpression,
         func: AggregateFnRef,
         partial_dtype: Option<DType>,
-        overflow_check: SumOverflowCheck,
+        reduction: Reduction,
         acc: AccumulatorRef,
 
         unrestricted: bool,
     },
-    /// Deferred initialization error surfaced cleanly on first step/finish (keeps `Scan::worker` infallible).
-    Invalid(String),
 }
 
 impl AccumulatorSlot {
-    fn new(req: &AggRequest) -> Self {
+    fn new(req: &AggRequest) -> VortexResult<Self> {
         let Some(input) = req.input() else {
-            return AccumulatorSlot::CountStar(0);
+            return Ok(Self::CountStar(0));
         };
-        let partial_dtype = req.partial_dtype();
-        let overflow_check = if req.func().is::<SumV2>() {
-            SumOverflowCheck::SqlSumV2
-        } else if req.func().is::<Sum>() {
-            SumOverflowCheck::LegacySum
-        } else {
-            SumOverflowCheck::None
-        };
-        match Self::accumulator(req.func(), input.dtype()) {
-            Ok(acc) => AccumulatorSlot::Accumulator {
-                input: input.clone(),
-                func: req.func().clone(),
-                partial_dtype,
-                overflow_check,
-                acc,
-
-                unrestricted: req.permits_concatenated_partials(),
-            },
-            Err(e) => AccumulatorSlot::Invalid(e.to_string()),
-        }
+        Ok(Self::Accumulator {
+            input: input.clone(),
+            func: req.func().clone(),
+            partial_dtype: req.partial_dtype(),
+            reduction: req.reduction(),
+            acc: Self::accumulator(req.func(), input.dtype())?,
+            unrestricted: req.permits_concatenated_partials(),
+        })
     }
+
     fn accumulate_array(
         &mut self,
         batch: &ArrayRef,
@@ -110,7 +88,6 @@ impl AccumulatorSlot {
                 };
                 AccumulatorSlot::accumulate(func, acc, typed_batch, ctx)?;
             }
-            AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
         }
         Ok(())
     }
@@ -125,13 +102,12 @@ impl fmt::Debug for AccumulatorSlot {
                 .field("func", func)
                 .field("input", input)
                 .finish(),
-            Self::Invalid(msg) => f.debug_tuple("Invalid").field(msg).finish(),
         }
     }
 }
 
 /// Worker-local aggregate state across all [`AggRequest`]s in `Emit::Aggregate`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AccumulatorSet {
     slots: Vec<AccumulatorSlot>,
     use_counts: ExprUseCounts,
@@ -142,10 +118,42 @@ impl AccumulatorSet {
         a.checked_add(b)
             .ok_or_else(|| vortex_err!("COUNT(*) overflow"))
     }
-    /// Initializes empty accumulators for `requests` (deferring any unsupported-dtype errors into `AccumulatorSlot::Invalid`).
-    #[must_use]
-    pub fn new(requests: &[AggRequest]) -> Self {
-        let slots = requests.iter().map(AccumulatorSlot::new).collect();
+    /// A host may accept additional functions for unordered merging.
+    pub fn new(
+        requests: &[AggRequest],
+        accepts: impl Fn(&AggRequest) -> bool,
+    ) -> VortexResult<Self> {
+        for req in requests {
+            vortex_ensure!(
+                req.permits_reordered_partials() || accepts(req),
+                "aggregate does not permit parallel merge: {:?}",
+                req.func()
+            );
+        }
+        Self::try_new(requests)
+    }
+
+    pub fn merge(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        vortex_ensure!(batch.len() == 1, "expected a single scalar partial");
+        let row = batch.execute_scalar(0, ctx)?;
+        let states = row
+            .as_struct_opt()
+            .ok_or_else(|| vortex_err!("expected a state row"))?;
+        let fields = states
+            .fields_iter()
+            .ok_or_else(|| vortex_err!("expected a row of partials"))?;
+        vortex_ensure!(fields.len() == self.slots.len(), "invalid state row");
+        for (slot, partial) in fields.enumerate() {
+            self.merge_planned_partial(slot, &partial)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_new(requests: &[AggRequest]) -> VortexResult<Self> {
+        let slots = requests
+            .iter()
+            .map(AccumulatorSlot::new)
+            .collect::<VortexResult<_>>()?;
         let use_counts = ExprUseCounts::from_requests(requests, |req| {
             if widen::supports_widened_cast(req.func()) {
                 req.input().and_then(widen::unwrap_int_to_f64_cast)
@@ -153,45 +161,21 @@ impl AccumulatorSet {
                 None
             }
         });
-        Self { slots, use_counts }
-    }
-
-    /// Fallible constructor returning `Err` immediately if any `AggRequest` cannot build an accumulator.
-    pub fn try_new(requests: &[AggRequest]) -> VortexResult<Self> {
-        let state = Self::new(requests);
-        state.check_valid()?;
-        Ok(state)
-    }
-
-    /// Checks whether any slot failed accumulator construction.
-    pub fn check_valid(&self) -> VortexResult<()> {
-        for slot in &self.slots {
-            if let AccumulatorSlot::Invalid(msg) = slot {
-                vortex_bail!("{msg}");
-            }
-        }
-        Ok(())
-    }
-
-    /// Number of aggregate slots currently owned by this set.
-    #[inline]
-    pub(crate) fn slot_count(&self) -> usize {
-        self.slots.len()
+        Ok(Self { slots, use_counts })
     }
 
     /// Adds an exact row count directly into all `CountStar` slots (`0` leaf reads/decodes).
-    pub fn add_row_count(&mut self, rows: u64) -> VortexResult<()> {
+    pub(crate) fn add_row_count(&mut self, rows: u64) -> VortexResult<()> {
         for slot in &mut self.slots {
             match slot {
                 AccumulatorSlot::CountStar(total) => *total = Self::checked_count(*total, rows)?,
                 AccumulatorSlot::Accumulator { .. } => {}
-                AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
             }
         }
         Ok(())
     }
 
-    pub fn merge_partial(&mut self, idx: usize, partial: &Scalar) -> VortexResult<()> {
+    pub(crate) fn merge_partial(&mut self, idx: usize, partial: &Scalar) -> VortexResult<()> {
         if let Some(AccumulatorSlot::Accumulator {
             unrestricted: false,
             ..
@@ -240,14 +224,13 @@ impl AccumulatorSet {
                 }
                 Ok(())
             }
-            AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
         }
     }
 
     /// Evaluate the inputs bound at construction against this batch, deduplicating
     /// shared input expressions and subexpressions across slots (e.g. `COUNT(expr)` + `SUM(expr)`
     /// or TPC-H Q1 `ext * (1 - disc)` reused inside `ext * (1 - disc) * (1 + tax)`).
-    pub fn accumulate_batch(
+    pub(crate) fn accumulate_batch(
         &mut self,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
@@ -259,18 +242,26 @@ impl AccumulatorSet {
         Ok(())
     }
 
-    pub fn expected_partial_dtypes(requests: &[AggRequest]) -> Option<Vec<DType>> {
+    pub(crate) fn expected_partial_dtypes(requests: &[AggRequest]) -> Option<Vec<DType>> {
         requests.iter().map(AggRequest::partial_dtype).collect()
     }
 
     /// Export and reset one partial row, including identities for empty inputs.
-    pub fn flush_partials(&mut self, names: FieldNames) -> VortexResult<ArrayRef> {
-        let mut columns = Vec::with_capacity(self.slots.len());
+    pub(crate) fn flush_partials(&mut self, names: FieldNames) -> VortexResult<ArrayRef> {
+        self.flush_group(names, Vec::with_capacity(self.slots.len()))
+    }
+
+    /// One group, including the global group with no keys.
+    pub(crate) fn flush_group(
+        &mut self,
+        names: FieldNames,
+        mut columns: Vec<ArrayRef>,
+    ) -> VortexResult<ArrayRef> {
+        columns.reserve(self.slots.len());
         for slot in &mut self.slots {
             let value = match slot {
                 AccumulatorSlot::CountStar(n) => Scalar::from(std::mem::take(n)),
                 AccumulatorSlot::Accumulator { acc, .. } => acc.flush()?,
-                AccumulatorSlot::Invalid(msg) => return Err(vortex_err!("{msg}")),
             };
             columns.push(ConstantArray::new(value, 1).into_array());
         }
@@ -278,23 +269,24 @@ impl AccumulatorSet {
         Ok(row)
     }
 
-    /// Exports the current partial scalar vector (`Vec<Option<Scalar>>`) across all slots without
-    /// consuming or resetting `self`.
-    pub fn export_partials(&self) -> VortexResult<Vec<Option<Scalar>>> {
-        let mut out = Vec::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            match slot {
-                AccumulatorSlot::CountStar(n) => out.push(Some(Scalar::from(*n))),
-                AccumulatorSlot::Accumulator { acc, .. } => out.push(Some(acc.partial_scalar()?)),
-                AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
-            }
-        }
-        Ok(out)
+    /// Snapshot attained extrema without resetting any state.
+    pub(crate) fn export_partials(&self) -> VortexResult<Vec<Scalar>> {
+        self.slots
+            .iter()
+            .map(|slot| match slot {
+                AccumulatorSlot::CountStar(n) => Ok(Scalar::from(*n)),
+                AccumulatorSlot::Accumulator { acc, .. } => acc.partial_scalar(),
+            })
+            .collect()
     }
 
     /// Finalizes all accumulators into output `Scalar`s, surfacing checked integer/decimal `SUM`
     /// overflow as `Err` rather than silent `NULL`.
-    pub fn finish(&mut self) -> VortexResult<Vec<Scalar>> {
+    pub fn finish(mut self) -> VortexResult<Vec<Scalar>> {
+        self.finish_reset()
+    }
+
+    pub(crate) fn finish_reset(&mut self) -> VortexResult<Vec<Scalar>> {
         let mut out = Vec::with_capacity(self.slots.len());
         for slot in &mut self.slots {
             match slot {
@@ -303,13 +295,9 @@ impl AccumulatorSet {
                     *n = 0;
                     out.push(Scalar::from(count));
                 }
-                AccumulatorSlot::Accumulator {
-                    overflow_check,
-                    acc,
-                    ..
-                } => {
-                    match overflow_check {
-                        SumOverflowCheck::SqlSumV2 => {
+                AccumulatorSlot::Accumulator { reduction, acc, .. } => {
+                    match reduction {
+                        Reduction::Sum(SumKind::SumV2 { .. }) => {
                             let ps = acc.partial_scalar()?;
                             let overflowed = ps
                                 .as_struct_opt()
@@ -320,16 +308,15 @@ impl AccumulatorSet {
                                 vortex_bail!("Arithmetic overflow in SUM aggregate");
                             }
                         }
-                        SumOverflowCheck::LegacySum => {
+                        Reduction::Sum(SumKind::Legacy) => {
                             if acc.partial_scalar()?.is_null() {
                                 vortex_bail!("Arithmetic overflow in SUM aggregate");
                             }
                         }
-                        SumOverflowCheck::None => {}
+                        _ => {}
                     }
                     out.push(acc.finish()?);
                 }
-                AccumulatorSlot::Invalid(msg) => vortex_bail!("{msg}"),
             }
         }
         Ok(out)
@@ -542,6 +529,7 @@ mod cse_tests {
     use crate::plan::{NumericOperator, col, lit, numeric};
     use vortex_array::aggregate_fn::combined::PairOptions;
     use vortex_array::aggregate_fn::fns::mean::Mean;
+    use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
     use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
     use vortex_array::arrays::{PrimitiveArray, StructArray};
     use vortex_array::dtype::FieldNames;

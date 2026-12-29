@@ -345,7 +345,6 @@ impl Program {
         }
         let mut state = AccumulatorSet::try_new(requests)?;
         state.add_row_count(rows)?;
-        let mut direct = vec![];
         for (slot, req) in requests
             .iter()
             .enumerate()
@@ -356,7 +355,7 @@ impl Program {
             };
             if !req.input_dtype().is_nullable()
                 && let Some(value) =
-                    crate::condition::Zone::default().partial(req, rows, self.plan.rows())
+                    crate::condition::Zone::default().partial(req, rows, self.plan.rows(), &mut ctx)
             {
                 state.merge_partial(slot, &value)?;
                 continue;
@@ -385,6 +384,7 @@ impl Program {
                             req,
                             table.zone_len(i),
                             self.plan.rows(),
+                            &mut ctx,
                         )
                     })
                     .collect();
@@ -397,7 +397,7 @@ impl Program {
                     if range.end != rows || through != 0 || values.len() != 1 {
                         continue;
                     }
-                    direct.push((slot, values[0].clone()));
+                    state.merge_planned_partial(slot, &values[0])?;
                 } else {
                     for value in known.iter().flatten() {
                         state.merge_partial(slot, value)?;
@@ -411,21 +411,7 @@ impl Program {
                 return Ok(None);
             }
         }
-        if keys.is_empty() && direct.is_empty() {
-            return state.flush_partials(names).map(Some);
-        }
-        let mut values = state.export_partials()?;
-        for (slot, value) in direct {
-            values[slot] = Some(value)
-        }
-        columns.extend(
-            values
-                .into_iter()
-                .map(|v| ConstantArray::new(v.unwrap(), 1).into_array()),
-        );
-        Ok(Some(
-            StructArray::try_new(names, columns, 1, Validity::NonNullable)?.into_array(),
-        ))
+        state.flush_group(names, columns).map(Some)
     }
 
     pub(super) fn cause(&self, c: &crate::condition::Condition, kind: Kind) -> Event {

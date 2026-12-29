@@ -6,6 +6,7 @@ use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
 use vortex_array::dtype::{DType, Nullability::Nullable, PType};
 use vortex_array::scalar::Scalar;
+use vortex_array::{ExecutionCtx, IntoArray, arrays::ConstantArray};
 
 impl Zone {
     /// Even two directional bounds pinpoint a value when they coincide.
@@ -39,8 +40,13 @@ impl Zone {
         Some(value)
     }
 
-    #[doc(hidden)]
-    pub fn partial(&self, req: &AggRequest, rows: u64, row_bound: u64) -> Option<Scalar> {
+    pub(crate) fn partial(
+        &self,
+        req: &AggRequest,
+        rows: u64,
+        row_bound: u64,
+        ctx: &mut ExecutionCtx,
+    ) -> Option<Scalar> {
         let Some(expr) = req.input() else {
             return Some(rows.into());
         };
@@ -89,7 +95,8 @@ impl Zone {
                                 _ => None,
                             };
                         }
-                        NanPolicy::Total(width) if !matches!(dt,DType::Primitive(p,_) if *p==width) => {
+                        NanPolicy::Total(width) if !matches!(dt, DType::Primitive(p, _) if *p == width) =>
+                        {
                             return None;
                         }
                         _ if self.nan_count != Some(0) => return None,
@@ -108,27 +115,19 @@ impl Zone {
             }
             Reduction::Wrapping => self.integer_sum(req, SumWidth::Wrapping, rows, nulls),
             Reduction::Sum(SumKind::Wide) => self.integer_sum(req, SumWidth::Wide, rows, nulls),
-            Reduction::Sum(SumKind::Mean { .. }) | Reduction::Other => None,
+            Reduction::Sum(SumKind::Mean { .. }) => None,
+            Reduction::Other => self.constant_partial(req, dt, rows, ctx),
             Reduction::Sum(kind) => {
                 let out = req.return_dtype()?;
                 if !req.permits_reordered_partials() && !self.fits(dt, &out, rows, row_bound)? {
                     return None;
                 }
                 if nulls == Some(rows) {
-                    return match kind {
-                        SumKind::Legacy => {
-                            Some(Scalar::zero_value(&out.as_nonnullable()).into_nullable())
-                        }
-                        SumKind::SumV2 { .. } => {
-                            SumV2::partial_from_sum(Scalar::zero_value(&out.as_nonnullable()), true)
-                                .ok()
-                        }
-                        _ => Some(Scalar::null(out)),
-                    };
+                    return req.func().accumulator(dt).ok()?.flush().ok();
                 }
                 if let Some(sum) = &self.sum
                     && !sum.is_null()
-                    && (matches!(kind, SumKind::Legacy) || self.witness(rows, sum))
+                    && (matches!(kind, SumKind::Legacy) || self.witness(rows, nulls, sum))
                 {
                     if matches!(kind, SumKind::SumV2 { .. })
                         && dt.is_decimal()
@@ -151,35 +150,25 @@ impl Zone {
                         };
                     }
                 }
-                if nulls != Some(0) || self.nan_count != Some(0) {
-                    return None;
-                }
-                let value = self.constant_for(rows, dt.is_nullable())?;
-                let total = if let Some(b) = value.as_bool_opt() {
-                    Scalar::primitive(if b.value()? { rows } else { 0 }, Nullable)
-                } else if dt.is_signed_int() {
-                    let v = value.as_primitive_opt()?.as_::<i64>()?;
-                    Scalar::primitive(
-                        i64::try_from(i128::from(v) * i128::from(rows)).ok()?,
-                        Nullable,
-                    )
-                } else if dt.is_unsigned_int() {
-                    let v = value.as_primitive_opt()?.as_::<u64>()?;
-                    match v.checked_mul(rows) {
-                        Some(total) => Scalar::primitive(total, Nullable),
-                        None if matches!(kind, SumKind::Nullable { .. }) => return None,
-                        None => Scalar::null(out.as_nullable()),
-                    }
-                } else {
-                    return None;
-                };
-                if matches!(kind, SumKind::SumV2 { .. }) {
-                    SumV2::partial_from_sum(total, false).ok()
-                } else {
-                    Some(total)
-                }
+                self.constant_partial(req, dt, rows, ctx)
             }
         }
+    }
+
+    // An exact constant describes the complete input, even when the state
+    // is opaque to the planner. Use the function's own constant kernel.
+    fn constant_partial(
+        &self,
+        req: &AggRequest,
+        dt: &DType,
+        rows: u64,
+        ctx: &mut ExecutionCtx,
+    ) -> Option<Scalar> {
+        let value = self.key(dt, rows)?;
+        let input = ConstantArray::new(value, usize::try_from(rows).ok()?).into_array();
+        let mut acc = req.func().accumulator(dt).ok()?;
+        acc.accumulate(&input, ctx).ok()?;
+        acc.flush().ok()
     }
 
     fn attained(&self, max: bool, rows: u64) -> Option<&Scalar> {
@@ -191,8 +180,8 @@ impl Zone {
     }
 
     // A stored zero alone cannot distinguish all-null input from cancellation.
-    fn witness(&self, rows: u64, sum: &Scalar) -> bool {
-        self.null_count.is_some_and(|n| n < rows)
+    fn witness(&self, rows: u64, nulls: Option<u64>, sum: &Scalar) -> bool {
+        nulls.is_some_and(|n| n < rows)
             || self.attained(false, rows).is_some()
             || self.attained(true, rows).is_some()
             || sum.is_zero() == Some(false)
@@ -209,7 +198,7 @@ impl Zone {
             return Some(Scalar::null(req.partial_dtype()?));
         }
         if let Some(sum) = &self.sum
-            && self.witness(rows, sum)
+            && self.witness(rows, nulls, sum)
         {
             if sum.dtype().eq_ignore_nullability(&req.partial_dtype()?) {
                 return Some(sum.clone().into_nullable());
@@ -248,5 +237,49 @@ impl Zone {
             (DType::Bool(_), _) => true,
             _ => false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::condition::InclusiveUpper;
+    use crate::plan::{AggregateFnVTableExt, NullableSum};
+    use vortex_array::arrays::{DecimalArray, PrimitiveArray};
+    use vortex_array::dtype::DecimalDType;
+    use vortex_error::VortexResult;
+
+    #[test]
+    fn exact_totals_match_rows_without_optional_counts() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        for batch in [
+            DecimalArray::from_iter([-17i64; 4], DecimalDType::new(15, 2)).into_array(),
+            PrimitiveArray::from_iter([-17i32; 4]).into_array(),
+            PrimitiveArray::from_iter([1i32, -1, 2, -2]).into_array(),
+        ] {
+            let value = batch.execute_scalar(0, &mut ctx)?;
+            let zone = if value == Scalar::from(1i32) {
+                Zone {
+                    sum: Some(0i64.into()),
+                    ..Default::default()
+                }
+            } else {
+                Zone {
+                    min: Some(value.clone()),
+                    upper: Some(InclusiveUpper(value)),
+                    ..Default::default()
+                }
+            };
+            for func in [
+                SumV2.bind(Default::default()),
+                NullableSum.bind(Default::default()),
+            ] {
+                let req = AggRequest::root(batch.dtype().clone(), func);
+                let mut acc = req.func().accumulator(batch.dtype())?;
+                acc.accumulate(&batch, &mut ctx)?;
+                assert_eq!(zone.partial(&req, 4, 4, &mut ctx), Some(acc.flush()?));
+            }
+        }
+        Ok(())
     }
 }
