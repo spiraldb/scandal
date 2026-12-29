@@ -485,21 +485,23 @@ impl Program {
                         }
                     };
                     // A projected descendant may already carry these exact flags.
-                    let part = if field.dtype.is_struct() {
-                        part.map(|flags| {
-                            let descendants = |predicate| {
-                                fields[..data]
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(move |(j, other)| {
-                                        if other.dtype.is_struct() || tested(j) != predicate {
-                                            return None;
-                                        }
-                                        other.path.strip_prefix(&field.path[..])
-                                    })
-                            };
-                            flags.flags_for(descendants(true).chain(descendants(false)))
-                        })
+                    let part = if field.dtype.is_struct()
+                        && let Some(flags) = &part
+                    {
+                        let descendants = |predicate| {
+                            fields[..data]
+                                .iter()
+                                .enumerate()
+                                .filter_map(move |(j, other)| {
+                                    if other.dtype.is_struct() || tested(j) != predicate {
+                                        return None;
+                                    }
+                                    other.path.strip_prefix(&field.path[..])
+                                })
+                        };
+                        let flags = flags.flags_for(descendants(true).chain(descendants(false)));
+                        // The chosen source can have its own page directory.
+                        at.reach(&flags, &[], field.column_dtype(), None)?
                     } else {
                         part
                     };

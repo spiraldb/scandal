@@ -240,7 +240,7 @@ impl Path {
                 values.rows() == leaf.valid.len() as u64,
                 "Lance leaf length mismatch"
             );
-            if pages.dtype.is_nullable() {
+            if pages.dtype.is_nullable() && pages.dtype != vortex_array::dtype::DType::Null {
                 values = Arc::new(Plan::nullable(values, leaf.flags())?);
             }
             if let Some(table) = &first.dictionary {

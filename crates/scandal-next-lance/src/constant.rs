@@ -281,6 +281,7 @@ pub(crate) fn nested(
                     Ok(ConstantArray::new(scalar, usize::try_from(items)?).into_array())
                 })
             }
+            None if ty == DType::Null => Plan::constant(items, Scalar::null(ty)),
             None => {
                 let empty = ConstantArray::new(Scalar::default_value(&ty), usize::try_from(items)?)
                     .into_array();

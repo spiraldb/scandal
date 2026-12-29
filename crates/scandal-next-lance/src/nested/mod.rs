@@ -26,6 +26,9 @@ use crate::page::Pages;
 
 impl Pages {
     pub fn required(&self) -> Self {
+        if self.dtype == DType::Null {
+            return self.clone();
+        }
         Self {
             dtype: self.dtype.as_nonnullable(),
             field: self.field.clone().with_nullable(false),
@@ -89,7 +92,7 @@ impl Binding<'_> {
                         });
                         (
                             path.clone(),
-                            Arc::new(Plan::packed(rows, DType::Bool(NonNullable), get)),
+                            Arc::new(Plan::unopened(rows, DType::Bool(NonNullable), get)),
                         )
                     })
                     .collect();

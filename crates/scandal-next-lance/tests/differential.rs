@@ -659,3 +659,35 @@ fn all_null_items_and_empty_lists() {
         }
     }
 }
+
+#[test]
+fn nested_null_type() {
+    let nulls: ArrayRef = Arc::new(NullArray::new(3));
+    let field = Arc::new(Field::new("item", DataType::Null, true));
+    let list = ListArray::new(
+        field.clone(),
+        arrow::buffer::OffsetBuffer::from_lengths([2, 1, 0]),
+        nulls.clone(),
+        None,
+    );
+    let object = arrow_array::StructArray::new(vec![field].into(), vec![nulls], None);
+    let absent = arrow_array::new_null_array(
+        &DataType::List(Arc::new(Field::new("item", DataType::Int32, false))),
+        3,
+    );
+    for column in [absent, Arc::new(list) as ArrayRef, Arc::new(object)] {
+        let batch = RecordBatch::try_from_iter([("l", column)]).unwrap();
+        for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
+            let file = write(
+                &batch,
+                &Options {
+                    version,
+                    rows: 10,
+                    page: 1000,
+                    settings: vec![],
+                },
+            );
+            nested::check(open, &file, &batch, &session(), 0, &[0], 0);
+        }
+    }
+}
