@@ -38,11 +38,13 @@ use parquet::variant::{VariantArrayBuilder, VariantBuilderExt};
 use scandal::fields::Path;
 use scandal::plan::AggRequest;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{Directory, Evidence, Need, Object, Plan, Shape};
+use scandal::plan::{
+    ColumnPlan, Directory, Evidence, Inputs, Need, Object, Piece, Plan, Shape, Step,
+};
 use scandal::scan::{Config, Query, Scan, Wanted};
 use scandal::values::Store;
-use scandal_parquet::open;
 use scandal_parquet::open_with;
+use scandal_parquet::{FastPageDecompressor, open};
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::{
     AggregateFnVTableExt,
@@ -50,6 +52,7 @@ use vortex_array::aggregate_fn::{
 };
 use vortex_arrow::ExecuteArrowExt;
 use vortex_expr::{col, gt, lit};
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::common::{
@@ -631,11 +634,88 @@ fn coarse_mixed_headers_do_not_need_a_decompressed_dictionary() {
     let Shape::Concat { row_ends, .. } = pages.shape() else {
         panic!()
     };
+    assert_eq!(row_ends.len(), 2);
     assert!(matches!(pages.get(0).unwrap().shape(), Shape::Dict { .. }));
     assert!(matches!(
         pages.get(row_ends.len() - 1).unwrap().shape(),
         Shape::Leaf(..)
     ));
+}
+
+#[test]
+fn resident_selection_skips_a_damaged_body_and_preserves_page_addresses() {
+    let session = scandal::session::new_scan_session();
+    let batch = RecordBatch::try_from_iter([(
+        "x",
+        Arc::new(Int32Array::from_iter_values(0..384)) as ArrayRef,
+    )])
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(128)
+        .set_write_batch_size(128)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let mut bytes = writer.into_inner().unwrap();
+    let mut rng = Rng(1);
+    let plan = common::load(&mut rng, open, &Bytes::copy_from_slice(&bytes), &session).unwrap();
+    let chunk = plan.get(0).unwrap().field(0).unwrap();
+    let Shape::Packed(parts) = chunk.shape() else {
+        panic!()
+    };
+    let input = parts.erase();
+    let [Need::Bytes(span)] = input.inputs() else {
+        panic!()
+    };
+    let first = span.offset as usize;
+    let middle = first
+        + FastPageDecompressor::page_head(&bytes[first..])
+            .unwrap()
+            .len;
+    let last = middle
+        + FastPageDecompressor::page_head(&bytes[middle..])
+            .unwrap()
+            .len;
+    // Leave the header intact. Overwrite the Zstd magic in the second body.
+    let magic = bytes[middle..last]
+        .windows(4)
+        .position(|w| w == [0x28, 0xb5, 0x2f, 0xfd])
+        .unwrap();
+    bytes[middle + magic] ^= 255;
+    let file = Bytes::from(bytes);
+    let coarse = common::resolve(parts, &file, &mut rng, &session).unwrap();
+    let fine = common::resolve(coarse.refinement().unwrap(), &file, &mut rng, &session).unwrap();
+    let decode = |plan: &ColumnPlan, mask: Mask| {
+        let Shape::Leaf(leaf) = plan.shape() else {
+            panic!()
+        };
+        let Step::Ready(opened, _) = leaf.open(&Inputs(&[])).unwrap() else {
+            panic!()
+        };
+        let pieces = [Piece {
+            opened,
+            rows: 0..plan.rows(),
+            mask,
+        }];
+        let mut ctx = session.create_execution_ctx();
+        leaf.codec()
+            .decode_erased(&pieces, &mut ctx)?
+            .execute_arrow(None, &mut ctx)
+    };
+    assert!(decode(&coarse, Mask::new_true(384)).is_err());
+    let rows = (0..384).map(|i| matches!(i, 0 | 127 | 256 | 383)).collect();
+    let got = decode(&coarse, rows).unwrap();
+    assert_eq!(
+        got.as_primitive::<Int32Type>().values().as_ref(),
+        [0, 127, 256, 383]
+    );
+    let tail = decode(&fine.get(2).unwrap(), Mask::new_true(128)).unwrap();
+    assert_eq!(
+        tail.as_primitive::<Int32Type>().values().as_ref(),
+        (256..384).collect::<Vec<_>>()
+    );
 }
 
 #[test]

@@ -774,7 +774,6 @@ pub fn try_decode_flat_column_via_array_reader(
         descr.type_length(),
         descr.max_def_level(),
         rows,
-        runs.as_deref(),
         base_row_offset,
         total_selected,
     )? {

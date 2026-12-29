@@ -908,6 +908,7 @@ impl ParsedPageHeader {
 
 /// What a page header says before the page is decompressed.
 pub struct PageHead {
+    header: ParsedPageHeader,
     /// Header included.
     pub len: usize,
     /// Without the header.
@@ -915,6 +916,18 @@ pub struct PageHead {
     /// None for a dictionary page.
     pub values: Option<u32>,
     pub encoding: Encoding,
+}
+
+impl PageHead {
+    pub(crate) fn decode(
+        &self,
+        raw: &Bytes,
+        offset: u64,
+        compression: Compression,
+    ) -> VortexResult<Page> {
+        FastPageDecompressor::decode_parsed_page(raw, offset, compression, self.header)?
+            .ok_or_else(|| vortex_err!("malformed Parquet page at {offset}"))
+    }
 }
 
 /// Decompresses pages into pooled buffers with a reusable codec per worker thread.
@@ -1447,6 +1460,7 @@ impl FastPageDecompressor {
             ParsedSubHeader::Dict { .. } => None,
         };
         Some(PageHead {
+            header,
             len: header.page_len()?,
             uncompressed_len: header.uncomp_len,
             values,

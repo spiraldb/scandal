@@ -542,6 +542,44 @@ pub struct Piece<T = Opened> {
     pub mask: Mask,
 }
 
+impl<T> Piece<T> {
+    /// Intersect a leaf selection with its ordered blocks. Lengths start
+    /// at row zero of the leaf. The consumer only visits contributing blocks.
+    pub fn blocks<B>(
+        self,
+        blocks: impl IntoIterator<Item = (u64, B)>,
+    ) -> impl Iterator<Item = Piece<B>> {
+        let mut base = 0;
+        let rows = self.rows;
+        let end = rows.end;
+        blocks
+            .into_iter()
+            .scan((), move |_, (len, block)| {
+                if base >= end {
+                    return None;
+                }
+                let start = base;
+                base += len;
+                Some((start, base, block))
+            })
+            .filter_map(move |(base, limit, opened)| {
+                let lo = base.max(rows.start);
+                let hi = limit.min(rows.end);
+                if lo >= hi {
+                    return None;
+                }
+                let mask = self
+                    .mask
+                    .slice((lo - rows.start) as usize..(hi - rows.start) as usize);
+                (!mask.all_false()).then_some(Piece {
+                    opened,
+                    rows: lo - base..hi - base,
+                    mask,
+                })
+            })
+    }
+}
+
 /// Leaves built with the same Arc are decoded together. Requests and opened
 /// values are erased only after the compiler has checked both ends.
 pub trait Codec: Send + Sync + 'static {
@@ -609,6 +647,10 @@ impl<'a, T: 'static> Run<'a, T> {
     /// The consumer accepts deferred output until it supplies a destination.
     pub fn projected(&self) -> bool {
         matches!(self.2, Decode::Projected | Decode::Values)
+    }
+
+    pub fn selected(&self) -> usize {
+        self.0.iter().map(|piece| piece.mask.true_count()).sum()
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Piece<&'a T>> {
@@ -856,6 +898,33 @@ impl<const R: bool> Plan<R> {
     #[track_caller]
     pub fn leaf(rows: u64, leaf: Leaf) -> Self {
         Self::new(rows, leaf.codec.output_type(), Shape::Leaf(leaf))
+    }
+
+    /// One resident input with independently addressable blocks. A leaf
+    /// takes its first block ordinal and its row count. Only a consumer
+    /// asking for finer boundaries constructs individual plans.
+    pub fn blocks(
+        lengths: impl IntoIterator<Item = u64>,
+        leaf: impl Fn(usize, u64) -> VortexResult<Self> + Send + Sync + 'static,
+    ) -> VortexResult<Self> {
+        let mut rows = 0u64;
+        let mut ends = Vec::new();
+        for len in lengths {
+            rows = rows
+                .checked_add(len)
+                .ok_or_else(|| vortex_err!("block row count overflow"))?;
+            ends.push(rows);
+        }
+        let whole = leaf(0, rows)?;
+        if ends.len() <= 1 {
+            return Ok(whole);
+        }
+        let ends: Arc<[u64]> = ends.into();
+        let fine = Self::lazy(whole.dtype().clone(), ends.clone(), move |i| {
+            let base = if i == 0 { 0 } else { ends[i - 1] };
+            leaf(i, ends[i] - base).map(Arc::new)
+        })?;
+        whole.with_refine(Cell::ready(Arc::new(fine)))
     }
 
     /// Only lazy children need explicit exclusive ends.
