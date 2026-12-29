@@ -330,7 +330,14 @@ impl Bound {
         }
         let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
         let context = input.client_context();
-        let (files, plan) = self.directory(context, filter.filter.as_ref())?;
+        // DuckDB may fetch payloads with a second GET that has different
+        // predicates. Both must number files in the same complete snapshot.
+        let predicate = if row_number.is_some() {
+            None
+        } else {
+            filter.filter.as_ref()
+        };
+        let (files, plan) = self.directory(context, predicate)?;
         let rows = if let Some(range) = bind.aggregate_rows() {
             if !plan.is_dense() || filter.filter.is_some() {
                 vortex_bail!("aggregate slice needs a dense snapshot, replan the query");

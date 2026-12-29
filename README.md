@@ -129,7 +129,7 @@ Elapsed time speedup over each engine’s existing reader (geometric mean per su
 
 ### Code size
 
-The engine contains **38,374** production Rust lines in `scandal-next` and `scandal-next-core`. The DataFusion host contains **10,377** lines and the DuckDB adapter **13,496**. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/next/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
+The engine contains **38,378** production Rust lines in `scandal-next` and `scandal-next-core`. The DataFusion host contains **10,377** lines and the DuckDB adapter **13,493**. These counts exclude tests, generated bindings, blank lines and comments. See the [reader breakdown](docs/next/FORMATS.md#size-of-existing-readers) for the individual file and table formats.
 
 ## How to try it
 
