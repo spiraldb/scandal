@@ -16,19 +16,24 @@ arc-swap.workspace = true
 hashbrown.workspace = true
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
-datafusion = { workspace = true }
+datafusion = { workspace = true, features = ["sql", "string_expressions"] }
+datafusion-functions.workspace = true
+datafusion-physical-expr-common.workspace = true
+arrow-array.workspace = true
+arrow-cast.workspace = true
+rustc-hash.workspace = true
+vortex = { workspace = true, features = ["tokio", "files", "object_store", "zstd"] }
+vortex-datafusion.workspace = true
+vortex-expr.workspace = true
+vortex-parquet-variant.workspace = true
+vortex-uuid.workspace = true
 futures = { workspace = true }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
-scandal = { workspace = true }
-# Only its conversion of expressions.
-scandal-datafusion = { workspace = true }
 scandal-next = { path = "../scandal-next", features = ["gather"] }
 scandal-next-iceberg = { path = "../scandal-next-iceberg" }
 scandal-next-lance-table = { path = "../scandal-next-lance-table" }
-# Only its conversion of batches.
-scandal-tokio = { workspace = true, features = ["arrow"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -40,16 +45,15 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+bytes.workspace = true
+vortex-file.workspace = true
+vortex-layout.workspace = true
 scandal-next-tablet = { path = "../scandal-next-tablet" }
-datafusion-physical-expr-common = { workspace = true }
 libc = "0.2"
 object_store = { workspace = true, features = ["fs"] }
 rustix = { version = "1", features = ["time"] }
-vortex-datafusion = { workspace = true }
 vortex-io = { workspace = true }
-vortex-expr = { workspace = true }
 vortex-mask = { workspace = true }
-arrow-array = { workspace = true }
 datafusion = { workspace = true, features = ["parquet", "sql", "string_expressions"] }
 parquet = { workspace = true }
 tempfile = { workspace = true }

@@ -1,6 +1,7 @@
 //! Restrict a global sort's input. Keep both the sort and its fetch.
 use std::sync::Arc;
 
+use crate::expr::convert_table_expr;
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -11,7 +12,6 @@ use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceC
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use scandal_datafusion::expr::convert_table_expr;
 use scandal_next::plan::FloatOrder;
 use scandal_next::scan::OrderKey;
 

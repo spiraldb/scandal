@@ -18,9 +18,25 @@
 use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
-use scandal_datafusion::PreaggregateJoinCounts;
-use scandal_datafusion::rules::fetch::RestoreFetch;
-use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
+mod arrow_export;
+mod convert;
+mod expr;
+mod join_counts;
+mod local;
+mod rules;
+use datafusion::common::{Result as DFResult, ScalarValue, plan_err};
+use datafusion::logical_expr::Expr;
+use expr::{
+    PushedPredicate, TranslatedFilter, remap_physical_expr_to_table, translate_logical_expr,
+    translate_physical_expr,
+};
+pub use join_counts::PreaggregateJoinCounts;
+use std::sync::LazyLock;
+use vortex::VortexSessionDefault;
+use vortex_session::VortexSession;
+
+use crate::rules::fetch::RestoreFetch;
+use crate::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
 mod exec;
 use exec::position::PositionJoin;
@@ -138,4 +154,38 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
     builder
         .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
         .with_physical_optimizer_rule(Arc::new(exec::probe::DeferProbe))
+}
+
+/// Builds a fresh default `VortexSession` with ScanDAL's standard registries.
+/// Callers that register additional encodings or custom expression converters
+/// should start from this instead of mutating [`default_scandal_session()`].
+#[must_use]
+pub fn new_scandal_session() -> VortexSession {
+    let session = VortexSession::default();
+    scandal_next::session::register_scan_plugins(&session);
+    vortex_parquet_variant::initialize(&session);
+    vortex_uuid::initialize(&session);
+    crate::expr::register_hash_lookup(&session);
+
+    session
+}
+
+/// Default array, expression, extension and statistics registries.
+/// Clones a process-wide cached session; applications that supply custom
+/// encodings or converters should use [`new_scandal_session()`].
+#[must_use]
+pub fn default_scandal_session() -> VortexSession {
+    static DEFAULT_SESSION: LazyLock<VortexSession> = LazyLock::new(new_scandal_session);
+    DEFAULT_SESSION.clone()
+}
+fn string_literal(function: &str, expr: &Expr) -> DFResult<String> {
+    match expr {
+        Expr::Literal(
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::LargeUtf8(Some(s))
+            | ScalarValue::Utf8View(Some(s)),
+            _,
+        ) => Ok(s.clone()),
+        other => plan_err!("{function} arguments must be string literals, got {other}"),
+    }
 }

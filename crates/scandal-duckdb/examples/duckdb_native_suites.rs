@@ -260,15 +260,15 @@ fn main() -> VortexResult<()> {
     let phase = std::env::var("SCANDAL_PAIRS").ok();
     let modes = std::env::var("MODES").ok();
     let engines = if phase.is_some() {
-        ["native", "scandal", "cursor"]
+        &["native", "cursor"][..]
     } else if emit {
-        ["read", "off", "cursor"]
+        &["read", "off", "cursor"]
     } else {
-        ["read", "scandal", "cursor"]
+        &["read", "cursor"]
     };
-    for (arm, engine) in engines.into_iter().enumerate() {
+    for (arm, engine) in engines.iter().copied().enumerate() {
         let function = if phase.is_some() {
-            pairs::reader(arm, "read", "scandal", "next")
+            pairs::reader(arm, "read", "next")
         } else {
             match engine {
                 "off" | "cursor" => "next",
@@ -320,7 +320,7 @@ fn main() -> VortexResult<()> {
             } else {
                 path.clone()
             };
-            let source = match (format, engine) {
+            let source = match (format, function) {
                 ("duckdb", "read") => {
                     conn.query(&format!("ATTACH '{base}.duckdb' AS original (READ_ONLY)"))?;
                     format!("original.{table}")
@@ -331,6 +331,9 @@ fn main() -> VortexResult<()> {
             conn.query(&format!("CREATE VIEW {table} AS SELECT * FROM {source}"))?;
         }
         connections.push((engine, db, conn));
+    }
+    if phase.is_some() && connections.len() != 2 {
+        vortex_bail!("SCANDAL_PAIRS requires both a native reader and ScanDAL")
     }
     if connections.is_empty() {
         vortex_bail!("MODES selected no engines")
@@ -372,7 +375,7 @@ fn main() -> VortexResult<()> {
                 pairs::Pairs::new(timed)
             };
             loop {
-                let mut samples = [pairs::Sample::default(); 3];
+                let mut samples = [pairs::Sample::default(); 2];
                 for arm in pass.order() {
                     let (engine, _, conn) = &connections[arm];
                     let files = open_files();

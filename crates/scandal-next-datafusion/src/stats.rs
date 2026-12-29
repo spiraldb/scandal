@@ -1,12 +1,12 @@
 //! Planner statistics from evidence already present at open.
 
+use crate::PushedPredicate;
 use arrow_schema::{Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
-use scandal::operator::scan::Cardinality;
-use scandal::plan::FieldOrdinal;
-use scandal_datafusion::PushedPredicate;
 use scandal_next::condition::ZoneTable;
+use scandal_next::operator::scan::Cardinality;
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Plan, Shape};
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
@@ -241,8 +241,8 @@ mod tests {
 
     #[tokio::test]
     async fn resident_delete_counts_supply_exact_unfiltered_table_rows() {
-        use scandal::kernel::RowSet;
         use scandal_next::condition::{InclusiveUpper, Zone};
+        use scandal_next::kernel::RowSet;
         use scandal_next::plan::{Cell, ColumnPlan, Evidence};
         use vortex_array::dtype::{DType, Nullability};
 

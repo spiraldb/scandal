@@ -2,6 +2,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::string_literal;
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::datasource::listing::ListingTableUrl;
@@ -9,7 +10,6 @@ use datafusion::logical_expr::Expr;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStoreExt};
-use scandal_datafusion::table_function::string_literal;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::files::Location;

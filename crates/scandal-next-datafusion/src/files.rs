@@ -9,10 +9,13 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use {std::os::fd::AsRawFd, std::os::unix::fs::FileExt, vortex_buffer::ByteBufferMut};
 
+#[cfg(test)]
+use crate as scandal_datafusion;
+use crate::local::LocalFileDriver;
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
-use scandal::host::LocalFileDriver;
+use scandal_next as scandal;
 use scandal_next::files::{FileOps, Reader, object_name};
 use scandal_next::link::Link;
 use scandal_next::plan::{Cell, Plan, Span};

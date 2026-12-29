@@ -555,7 +555,7 @@ fn test_host(table: crate::NextTable, workers: usize) -> Arc<Host> {
         filter: None,
         emit: scandal_next::fields::Path::project(
             table.plan.dtype(),
-            vec![scandal::FieldOrdinal(0).into()],
+            vec![scandal_next::FieldOrdinal(0).into()],
         )
         .unwrap(),
         ordered: false,

@@ -12,7 +12,6 @@ use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use parquet::arrow::ArrowWriter;
-use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
 use scandal_next_datafusion::{NextTable, register_rules};
 use tempfile::tempdir;
 
@@ -39,17 +38,6 @@ async fn fallible_filters_match_datafusion() -> Result<(), Box<dyn std::error::E
         register_rules(SessionStateBuilder::new().with_default_features()).build(),
     );
     ctx.register_batch("native", batch)?;
-    ctx.register_table(
-        "present",
-        Arc::new(
-            ScandalTableProvider::try_from_local_paths(
-                ScandalFormat::Parquet,
-                [path.clone()],
-                ScandalTableConfig::default(),
-            )
-            .await?,
-        ),
-    )?;
     ctx.register_table("next_scan", Arc::new(NextTable::open([path]).await?))?;
     for (condition, fails) in [
         ("1 / x > 0", true),
@@ -61,7 +49,7 @@ async fn fallible_filters_match_datafusion() -> Result<(), Box<dyn std::error::E
         ),
     ] {
         let mut reference = None;
-        for table in ["native", "present", "next_scan"] {
+        for table in ["native", "next_scan"] {
             let sql = format!("SELECT count(*) AS n FROM {table} WHERE {condition}");
             let result = ctx.sql(&sql).await?.collect().await;
             assert_eq!(result.is_err(), fails, "{sql} {result:?}");

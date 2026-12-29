@@ -5,9 +5,9 @@
     clippy::unwrap_used,
     reason = "Fail fast on invalid inputs to this standalone measurement tool."
 )]
-//! Runs queries with DataFusion's own reader, `scandal-datafusion` and this crate, and compares the rows.
+//! Runs queries with DataFusion's own reader and ScanDAL, and compares the rows.
 //!
-//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,v2,old,new,cursor,off] [--plan] [--reps n]`
+//! `compare <file.sql> <name=path[,path]>... [--partitions n] [--only query] [--engines df,v2,cursor,off] [--plan] [--reps n]`
 //!
 //! With --scan-only, collect each arm once without timing, formatting or comparing rows.
 //! Reads and bytes are those of the process, from `/proc/self/io`, footers included.
@@ -38,8 +38,6 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use rustix::time::{ClockId, clock_gettime};
-use scandal_datafusion::{ScandalExec, SessionStateBuilderExt};
-use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
 use scandal_next_datafusion::{NextExec, NextTable};
 use vortex_datafusion::{VortexFormat, VortexTableOptions};
 use vortex_io::session::RuntimeSessionExt;
@@ -64,7 +62,7 @@ fn args() -> Args {
         tables: BTreeMap::new(),
         partitions: 8,
         only: None,
-        engines: ["df", "old", "cursor"].map(String::from).to_vec(),
+        engines: ["df", "cursor"].map(String::from).to_vec(),
         plan: false,
         reps: 1,
         scan_only: false,
@@ -112,7 +110,7 @@ fn output_bytes(plan: &dyn ExecutionPlan) -> u64 {
 }
 
 fn handed(plan: &dyn ExecutionPlan) -> Option<usize> {
-    if plan.is::<NextExec>() || plan.is::<ScandalExec>() || plan.name() == "DataSourceExec" {
+    if plan.is::<NextExec>() || plan.name() == "DataSourceExec" {
         return plan.metrics()?.output_rows();
     }
     let children = plan.children();
@@ -164,7 +162,6 @@ async fn context(
         .with_config(config)
         .with_default_features();
     let state = match engine {
-        "old" => builder.with_scandal_optimizer_rules(),
         "df" | "v2" => builder,
         "cursor" | "off" => {
             scandal_next_datafusion::register_rules_with_aggregates(builder, engine != "off")
@@ -193,7 +190,7 @@ async fn context(
                 let mut options = VortexTableOptions::default();
                 options.scan_v2 = engine == "v2";
                 let format = VortexFormat::new_with_options(
-                    scandal_datafusion::new_scandal_session().with_tokio(),
+                    scandal_next_datafusion::new_scandal_session().with_tokio(),
                     options,
                 );
                 let urls = paths
@@ -221,34 +218,6 @@ async fn context(
                     .read_parquet(paths, ParquetReadOptions::default())
                     .await?;
                 ctx.register_table(name.as_str(), table.into_view())?;
-            }
-            "old" => {
-                let format = if vortex {
-                    ScandalFormat::Vortex
-                } else {
-                    ScandalFormat::Parquet
-                };
-                let table = if let Some(server) = &remote {
-                    let key = object_store::path::Path::from(
-                        paths[0].file_name().unwrap().to_str().unwrap(),
-                    );
-                    let object = server.head(&key).await?;
-                    ScandalTableProvider::try_from_object_store(
-                        format,
-                        Arc::clone(server),
-                        [object],
-                        Default::default(),
-                    )
-                    .await?
-                } else {
-                    ScandalTableProvider::try_from_local_paths(
-                        format,
-                        paths.clone(),
-                        ScandalTableConfig::default(),
-                    )
-                    .await?
-                };
-                ctx.register_table(name.as_str(), Arc::new(table))?;
             }
             _ => {
                 ctx.register_table(
@@ -396,9 +365,9 @@ async fn main() -> Result<()> {
             };
             let mut reference = None;
             loop {
-                let mut samples = [pairs::Sample::default(); 3];
+                let mut samples = [pairs::Sample::default(); 2];
                 for arm in pass.order() {
-                    let engine = pairs::reader(arm, "df", "old", "cursor");
+                    let engine = pairs::reader(arm, "df", "cursor");
                     let sql = sql.trim().trim_end_matches(';');
                     let (output, [reads, bytes, wall, cpu, _]) =
                         run(engine, sql, &args, false, timed).await?;

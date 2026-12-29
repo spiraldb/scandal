@@ -8,6 +8,7 @@ pub(crate) mod topk;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use crate::exec::aggregate::{extract_row_scalars, output_agg_batch};
 use arrow_schema::SchemaRef;
 use datafusion::arrow::array::{RecordBatch, UInt64Array};
 use datafusion::common::config::ConfigOptions;
@@ -32,22 +33,41 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
-use scandal::kernel::RowSet;
-use scandal::kernel::group_by::PartialMerger;
-use scandal::plan::{Emit, FieldOrdinal};
-use scandal_datafusion::exec::aggregate::{extract_row_scalars, output_agg_batch};
-use scandal_datafusion::exec::{
-    AggregateEmit, ProjectEmit, ScanEmit, UnnestEmit, convert_raw_group_by_record_batch,
-};
-use scandal_datafusion::expr::{
-    convert_dynamic_filter_to_vortex, dynamic_conjuncts, rebind_columns,
-};
-use scandal_datafusion::rules::aggregate::AggregateSource;
-use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
-use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
+use scandal_next::kernel::RowSet;
+use scandal_next::kernel::group_by::PartialMerger;
+use scandal_next::plan::{Emit, FieldOrdinal};
+pub(crate) mod aggregate;
+mod group_by;
+mod project;
+mod stream;
+mod unnest;
+pub(crate) use aggregate::{AggregateEmit, ScandalAggExpr};
+pub(crate) use group_by::{GroupByEmit, convert_raw_group_by_record_batch};
+pub(crate) use project::ProjectEmit;
+pub(crate) use stream::{build_plan_properties, reconcile_column_array};
+pub(crate) use unnest::UnnestEmit;
+/// Output mode executed by a leaf [`NextExec`].
+#[derive(Clone, Debug)]
+pub enum ScanEmit {
+    /// Ordinary projected table columns.
+    Columns,
+    /// Fused computed expressions evaluated inside the scan (`Emit::Project`).
+    Project(Box<ProjectEmit>),
+    /// Fused list unnesting (`Emit::Unnest`).
+    Unnest(Box<UnnestEmit>),
+    /// Compressed streaming partial `GROUP BY` / `DISTINCT` (`Emit::grouped_aggregate`).
+    GroupBy(Box<GroupByEmit>),
+    /// Scalar ungrouped aggregates (`Emit::scalar_aggregate`, including streaming `COUNT(DISTINCT)`).
+    Aggregate(Box<AggregateEmit>),
+}
+
+use crate::arrow_export::ArrowBatchExport;
+use crate::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts, rebind_columns};
+use crate::rules::aggregate::AggregateSource;
+use crate::rules::unnest::{UnnestInput, UnnestSource};
+use crate::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
 use scandal_next::scan::{Query, Scan, Stats, TopN, Wanted};
-use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_session::VortexSession;
@@ -537,11 +557,7 @@ impl ExecutionPlan for NextExec {
                 let mut next = self.fresh();
                 next.schema = project.schema();
                 next.properties = Arc::clone(project.properties());
-                next.emit = ScanEmit::Project(Box::new(ProjectEmit::new(
-                    project,
-                    expr,
-                    &self.table.0.session,
-                )));
+                next.emit = ScanEmit::Project(Box::new(ProjectEmit::new(project, expr)));
                 Ok(Arc::new(next))
             },
         )

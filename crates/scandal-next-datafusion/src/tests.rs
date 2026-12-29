@@ -1,3 +1,6 @@
+use crate::rules::AggregatePushdownRule;
+use crate::rules::aggregate::AggregateSource;
+use crate::{TranslatedFilter, translate_physical_expr};
 use datafusion::common::{ScalarValue, config::ConfigOptions};
 use datafusion::functions_aggregate::min_max::max_udaf;
 use datafusion::logical_expr::Operator;
@@ -11,10 +14,7 @@ use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::filter::FilterExecBuilder;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use scandal::kernel::RowSet;
-use scandal_datafusion::rules::AggregatePushdownRule;
-use scandal_datafusion::rules::aggregate::AggregateSource;
-use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
+use scandal_next::kernel::RowSet;
 use scandal_next::plan::{Cell, Directory, Plan};
 
 use std::sync::Arc;

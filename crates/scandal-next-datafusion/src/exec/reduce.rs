@@ -1,8 +1,8 @@
 //! Preserve input coordinates while removing row operators below a reduction.
 use super::NextExec;
+use crate::rules::aggregate::AggregateSource;
+use crate::{TranslatedFilter, translate_physical_expr};
 use datafusion::physical_expr::PhysicalExpr;
-use scandal_datafusion::rules::aggregate::AggregateSource;
-use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
 use std::sync::Arc;
 impl NextExec {
     pub(super) fn exact_input(

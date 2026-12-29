@@ -775,7 +775,7 @@ async fn null_group_with_raw_state_names_matches_native_readers() {
     let sql = "SELECT k0, avg(a0) AS a0, sum(a1) AS a1 FROM t GROUP BY k0 ORDER BY k0";
     for format in ["parquet", "vortex"] {
         let path = dir.path().join(format!("groups.{format}"));
-        let session = scandal_datafusion::new_scandal_session().with_tokio();
+        let session = scandal_next_datafusion::new_scandal_session().with_tokio();
         let mut builder = SessionStateBuilder::new().with_default_features();
         builder.file_formats().as_mut().unwrap().push(Arc::new(
             VortexFormatFactory::new_with_session(session.clone()),
@@ -913,7 +913,7 @@ async fn sources_union_by_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sources_sql_formats() {
     let dir = TempDir::new().unwrap();
-    let session = scandal_datafusion::new_scandal_session().with_tokio();
+    let session = scandal_next_datafusion::new_scandal_session().with_tokio();
     let mut builder = SessionStateBuilder::new().with_default_features();
     builder
         .file_formats()

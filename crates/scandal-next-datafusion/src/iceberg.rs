@@ -1,14 +1,12 @@
 //! Bind just the selected schema. Physical planning has the scan predicates.
 use std::sync::Arc;
 
+use crate::{PushedPredicate, default_scandal_session, string_literal};
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::{Result, ScalarValue, plan_datafusion_err, plan_err};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::logical_expr::Expr;
 use futures::TryStreamExt;
-use scandal_datafusion::{
-    PushedPredicate, default_scandal_session, table_function::string_literal,
-};
 use scandal_next::plan::Plan;
 use scandal_next::seam::Load;
 use scandal_next::values::Store;

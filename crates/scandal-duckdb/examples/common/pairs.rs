@@ -6,9 +6,9 @@ use std::io::Read;
 #[path = "pair_tests.rs"]
 mod tests;
 
-/// What reads in each arm: the host's own reader, current Scandal, the cursor.
-pub fn reader<'a>(arm: usize, native: &'a str, scandal: &'a str, cursor: &'a str) -> &'a str {
-    [native, scandal, cursor][arm]
+/// Select the host's own reader or ScanDAL.
+pub fn reader<'a>(arm: usize, native: &'a str, cursor: &'a str) -> &'a str {
+    [native, cursor][arm]
 }
 
 #[derive(Default, Clone, Copy)]
@@ -41,7 +41,7 @@ pub struct Pairs {
     confirm: bool,
     round: usize,
     block: usize,
-    samples: Vec<[Sample; 3]>,
+    samples: Vec<[Sample; 2]>,
 }
 
 impl Pairs {
@@ -62,21 +62,17 @@ impl Pairs {
         }
     }
 
-    pub fn order(&self) -> [usize; 3] {
-        match self.round {
-            0 => [0, 1, 2],
-            1 => [2, 1, 0],
-            _ => [[1, 2, 0], [2, 1, 0]][self.round % 2],
-        }
+    pub fn order(&self) -> [usize; 2] {
+        [[0, 1], [1, 0]][self.round % 2]
     }
 
-    pub fn record(&mut self, samples: [Sample; 3]) -> bool {
+    pub fn record(&mut self, samples: [Sample; 2]) -> bool {
         self.round += 1;
         if self.timed && self.round == 1 {
             return true;
         }
         if self.timed && self.round == 2 {
-            let [_, a, b] = samples;
+            let [a, b] = samples;
             let outside = |x: u64, y: u64| x.abs_diff(y) * 20 > x;
             if self.confirm || outside(a.cpu, b.cpu) || outside(a.wall, b.wall) {
                 // The screening observation decides only whether to repeat.
@@ -101,7 +97,7 @@ impl Pairs {
             rows.to_string(),
             self.samples.len().to_string(),
         ];
-        for arm in 0..3 {
+        for arm in 0..2 {
             let median = |metric: fn(Sample) -> u64| {
                 let mut values: Vec<_> = self
                     .samples

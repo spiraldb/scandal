@@ -1,12 +1,12 @@
 //! Only the manifest is read at bind. Data objects are immutable within the dataset.
 use std::sync::Arc;
 
+use crate::default_scandal_session;
 use datafusion::catalog::Session;
 use datafusion::common::Result;
 use datafusion::datasource::listing::ListingTableUrl;
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
-use scandal_datafusion::default_scandal_session;
 use scandal_next::values::Store;
 use scandal_next_lance_table::open;
 

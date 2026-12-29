@@ -2,6 +2,7 @@
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::arrow_export::ArrowBatchExport;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::common::Result;
@@ -11,7 +12,6 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use futures::task::AtomicWaker;
 use scandal_next::gather::{Delivery, Gather};
 use scandal_next::scan::Stats;
-use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
 use vortex_error::vortex_err;
