@@ -186,6 +186,15 @@ class Scan(unittest.TestCase):
             self.ours.filter(terms).collect(), self.native.filter(terms).collect()
         )
 
+        # A callback with a strict parser must see invalid input even on
+        # rows another term rejects. The optimizer may keep it above the scan.
+        strict = col("s").str.to_integer(strict=True) > 0
+        terms = [terms[0], strict]
+        stream = table.scan(
+            ["s"], [term.meta.serialize(format="json") for term in terms], None, 10
+        )
+        self.assertEqual(stream.residual, [0, 1])
+
     def test_cancel_and_reuse(self):
         table = scandal._native.bind(
             "parquet",

@@ -32,8 +32,8 @@ pub fn bind(
         if let Some(expr) = filter.filter(|x| x.dtype().is_boolean()) {
             filters.push(expr);
         } else {
-            // Filtering first can suppress an error in a strict cast.
-            if root.as_ref().is_none_or(has_strict_cast) {
+            // Filtering first can suppress an error in a strict operation.
+            if root.as_ref().is_none_or(may_fail) {
                 return (None, (0..terms.len()).collect());
             }
             residual.push(i);
@@ -42,12 +42,22 @@ pub fn bind(
     (bound::and_collect(filters), residual)
 }
 
-fn has_strict_cast(v: &Value) -> bool {
+fn may_fail(v: &Value) -> bool {
     match v {
-        Value::Array(a) => a.iter().any(has_strict_cast),
+        Value::Array(a) => a.iter().any(may_fail),
         Value::Object(o) => {
+            if let Some(fun) = v.get("Function")
+                && fun.pointer("/function/StringExpr/Contains").is_some()
+                && let Some(pattern) = fun
+                    .pointer("/input/1/Literal/Scalar/String")
+                    .and_then(Value::as_str)
+                && regex_syntax::parse(pattern).is_ok()
+            {
+                return may_fail(&fun["input"]);
+            }
             v.pointer("/Cast/options").and_then(Value::as_str) == Some("Strict")
-                || o.values().any(has_strict_cast)
+                || v.get("strict").and_then(Value::as_bool) == Some(true)
+                || o.values().any(may_fail)
         }
         _ => false,
     }
