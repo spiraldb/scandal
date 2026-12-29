@@ -500,10 +500,7 @@ impl Files {
         futures::future::try_join_all(self.0.locations.iter().enumerate().map(
             |(i, loc)| async move {
                 if let Location::Object(store, url) = loc {
-                    let meta = store
-                        .head(url.prefix())
-                        .await
-                        .map_err(|e| url.error(e))?;
+                    let meta = store.head(url.prefix()).await.map_err(|e| url.error(e))?;
                     self.pin_object(i, meta)?;
                 } else if self.0.version(i).is_none() {
                     self.read(Span {
@@ -547,10 +544,7 @@ impl Files {
         // pins the version. Only a discovery request needs a HEAD.
         if span.len == 0 {
             if self.0.version(i).is_none() {
-                let meta = store
-                    .head(url.prefix())
-                    .await
-                    .map_err(|e| url.error(e))?;
+                let meta = store.head(url.prefix()).await.map_err(|e| url.error(e))?;
                 self.pin_object(i, meta)?;
             }
             return Ok(ByteBuffer::empty());
@@ -571,10 +565,7 @@ impl Files {
         if result.range != range {
             vortex_bail!("{url}: {:?} came for {range:?}", result.range)
         }
-        let bytes = result
-            .bytes()
-            .await
-            .map_err(|e| url.error(e))?;
+        let bytes = result.bytes().await.map_err(|e| url.error(e))?;
         let version = self.pin_object(i, observed)?;
         if self.0.pinned[i].get().is_none() {
             self.0.publish(i, version.revision());
@@ -620,10 +611,7 @@ impl Files {
             }
             files.pin_object(i, result.meta.clone())?;
             files.0.issue(span);
-            let bytes = result
-                .bytes()
-                .await
-                .map_err(|e| url.error(e))?;
+            let bytes = result.bytes().await.map_err(|e| url.error(e))?;
             files.2.land(span.len.into(), started, now());
             let bytes = ByteBuffer::from(bytes);
             Ok((
