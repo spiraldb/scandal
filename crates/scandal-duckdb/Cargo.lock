@@ -5268,6 +5268,7 @@ dependencies = [
  "crossbeam-queue",
  "futures",
  "hashbrown 0.17.2",
+ "num-traits",
  "once_cell",
  "parking_lot",
  "rustc-hash",

@@ -22,7 +22,7 @@ use vortex_array::aggregate_fn::{
     NumericalAggregateOpts,
 };
 use vortex_array::arrays::ConstantArray;
-use vortex_array::dtype::{DType, DecimalDType, PType};
+use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::{
@@ -271,8 +271,8 @@ impl ScandalAggExpr {
 /// when the SQL precision is capped at 38. Keep them until SUM exports its state.
 fn i128_sum_input(expr: &Expression) -> Expression {
     match expr.as_opt::<DecimalMath>() {
-        Some(Output(op, d)) if d.precision() == 38 => DecimalMath.new_expr(
-            Output(*op, DecimalDType::new(39, d.scale())),
+        Some(out) if out.dtype.precision() == 38 => DecimalMath.new_expr(
+            Output::checked_i128(out.op, out.dtype.scale()),
             expr.children()
                 .iter()
                 .map(i128_sum_input)

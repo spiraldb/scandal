@@ -1,10 +1,12 @@
 //! Compare aggregate partials in delivery order with the physical row sequence.
 use super::*;
+use scandal_next::kernel::decimal::{DecimalMath, Output};
 use scandal_next::plan::NullableSum;
 use vortex_array::aggregate_fn::{EmptyOptions, NumericalAggregateOpts, fns::first::First};
 use vortex_array::arrays::DecimalArray;
 use vortex_array::dtype::{DecimalDType, i256};
 use vortex_array::validity::Validity;
+use vortex_expr::ScalarFnExprExt;
 
 fn run(p: Arc<Plan>, emit: Emit, rng: &mut Random) -> Vec<StructArray> {
     let q = Query {
@@ -159,44 +161,123 @@ fn zero(rng: &mut Random) {
 }
 
 fn decimal(rng: &mut Random) {
-    let dt = DecimalDType::try_new(39, 0).unwrap();
+    let wide = DecimalDType::try_new(39, 0).unwrap();
+    let small = DecimalDType::try_new(1, 0).unwrap();
     let mut ctx = ExecutionCtx::new(SESSION.clone());
-    let a = DecimalArray::try_new(
-        vortex_buffer::buffer![
-            i256::from_parts(0, 1),
-            i256::from_parts(rng.draw(10) as u128, 0)
+    let sign = if rng.yes() { 1i128 } else { -1 };
+    let mul = rng.yes();
+    let lhs = if mul {
+        i256::from_i128(sign * (9 * 10i128.pow(37) + rng.draw(100) as i128))
+    } else {
+        i256::from_parts(rng.draw(100) as u128, sign)
+    };
+    let dt = if mul {
+        DecimalDType::try_new(38, 0).unwrap()
+    } else {
+        wide
+    };
+    let valid = Validity::Array(BoolArray::from_iter([false, true]).into_array());
+    let a = if mul {
+        DecimalArray::try_new(
+            vortex_buffer::buffer![i128::MAX, lhs.maybe_i128().unwrap()],
+            dt,
+            valid,
+            &mut ctx,
+        )
+    } else {
+        DecimalArray::try_new(vortex_buffer::buffer![i256::MAX, lhs], dt, valid, &mut ctx)
+    }
+    .unwrap();
+    let b = DecimalArray::from_iter([2i8, 2i8], small);
+    let p = group(
+        &["a", "b"],
+        vec![
+            ColumnPlan::resident(a.into_array()),
+            ColumnPlan::resident(b.into_array()),
         ],
-        dt,
-        Validity::Array(BoolArray::from_iter([false, true]).into_array()),
-        &mut ctx,
-    )
-    .unwrap();
-    let p = group(&["a"], vec![ColumnPlan::resident(a.into_array())]);
-    let expr = scandal_next::kernel::decimal::arithmetic(
-        NumericOperator::Add,
-        dt,
-        dt,
-        dt,
-        [col("a"), col("a")],
-    )
-    .unwrap();
+    );
+    let (op, expected) = if mul {
+        (NumericOperator::Mul, lhs + lhs)
+    } else {
+        (NumericOperator::Add, lhs + i256::from_i128(2))
+    };
+    let expr = scandal_next::kernel::decimal::arithmetic(op, dt, small, wide, [col("a"), col("b")])
+        .unwrap();
     let emit = Emit::Project(
         vortex_expr::pack([("v", expr)], Nullability::NonNullable)
             .bind(p.dtype())
             .unwrap(),
     );
-    let batches = run(p, emit, rng);
-    assert!(
-        batches[0]
-            .unmasked_field(0)
-            .execute_scalar(0, &mut ctx)
-            .unwrap()
-            .is_null()
-    );
+    let mut actual = vec![];
+    for batch in run(p, emit, rng) {
+        let values = batch.unmasked_field(0);
+        for i in 0..values.len() {
+            actual.push(
+                values
+                    .execute_scalar(i, &mut ctx)
+                    .unwrap()
+                    .as_decimal()
+                    .decimal_value()
+                    .map(|v| v.cast::<i256>().unwrap()),
+            );
+        }
+    }
+    assert_eq!(actual, [None, Some(expected)]);
 }
 
 pub(super) fn case(seed: u64) -> vortex_error::VortexResult<()> {
     let cases = [prefix, parent, ordered, zero, decimal];
     cases[seed as usize % cases.len()](&mut Random(seed));
     Ok(())
+}
+
+#[test]
+fn projected_add() {
+    case(4).unwrap()
+}
+#[test]
+fn projected_mul() {
+    for seed in (4..1000).step_by(5) {
+        let mut rng = Random(seed);
+        let _ = rng.yes();
+        if rng.yes() {
+            case(seed).unwrap();
+            return;
+        }
+    }
+    panic!("no multiplication");
+}
+
+#[test]
+fn widened_sum_must_check_each_addition() {
+    let coeff = 9 * 10i128.pow(37);
+    let t = DecimalDType::new(38, 2);
+    let x = DecimalArray::from_iter([coeff, -coeff], t);
+    let p = group(&["d"], vec![ColumnPlan::resident(x.into_array())]);
+    let expr = DecimalMath.new_expr(
+        Output::checked_i128(NumericOperator::Add, 2),
+        [col("d"), col("d")],
+    );
+    let req = AggRequest::expr(
+        expr.bind(p.dtype()).unwrap(),
+        vortex_array::aggregate_fn::fns::sum_v2::SumV2.bind(Default::default()),
+    );
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: true,
+        wanted: Wanted::All,
+        emit: Emit::scalar_aggregate(vec![req]),
+    };
+    let got = image::scan(
+        p,
+        query,
+        &SESSION,
+        Default::default(),
+        |_, _| unreachable!(),
+    );
+    assert!(
+        got.is_err(),
+        "overflowing i128 intermediate hidden by cancellation"
+    );
 }
