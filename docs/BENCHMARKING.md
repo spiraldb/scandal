@@ -68,7 +68,8 @@ without repeating successful samples.
 
 Each JSON line includes reader, query, repetition, configuration and timing
 in milliseconds. The examples also report process read calls and bytes where
-available. These include page-cache hits. The summary takes wall and CPU
+available. These include page-cache hits. Simulated S3 adds GET and HEAD
+counts and the requested payload bytes (`transferred_bytes`). The summary takes wall and CPU
 medians independently, then the geometric mean of per-query baseline time
 divided by ScanDAL time. Best and worst refer to wall speedup. A value above
 one favors ScanDAL. Report simulated storage explicitly and inspect request

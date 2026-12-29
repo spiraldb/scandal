@@ -55,10 +55,14 @@ def queries(a, work):
 @contextmanager
 def storage(a):
     if not a.simulated:
-        yield {}
+        yield {}, []
         return
 
+    requests = []
+
     class Object(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, *args):
             pass
 
@@ -77,6 +81,7 @@ def storage(a):
                     end = min(size, int(hi) + 1)
                 if start >= end:
                     return self.send_error(416)
+            requests.append(end - start if self.command == "GET" else None)
             self.send_response(206 if span else 200)
             if span:
                 self.send_header("Content-Range", f"bytes {start}-{end-1}/{size}")
@@ -97,15 +102,19 @@ def storage(a):
 
         do_HEAD = do_GET
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Object) as server:
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 128
+
+    with Server(("127.0.0.1", 0), Object) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
-            yield {"SCANDAL_S3": f"http://127.0.0.1:{server.server_port}"}
+            yield {"SCANDAL_S3": f"http://127.0.0.1:{server.server_port}"}, requests
         finally:
             server.shutdown()
 
 
-def tables(a, fmt, sql):
+def tables(a, sql):
+    fmt = a.format
     if a.suite == "iceberg":
         backend = "s3" if a.simulated else "local"
         manifest = json.loads((a.data / f"{a.dataset}-{backend}.json").read_text())
@@ -134,7 +143,7 @@ def sample(a, work, endpoint, q, sql, reader):
                RAYON_NUM_THREADS=workers, MALLOC_MMAP_THRESHOLD_="1000000000",
                MALLOC_TRIM_THRESHOLD_="100000000000")
     fmt = a.format
-    stem, inputs = tables(a, fmt, sql)
+    stem, inputs = tables(a, sql)
     if not inputs:
         raise ValueError(f"no {fmt} inputs for {q} under {a.data}")
     if a.host == "duckdb":
@@ -158,6 +167,8 @@ def sample(a, work, endpoint, q, sql, reader):
     if p.returncode or len(lines) != 1 or not answer.exists():
         raise ValueError(f"exit {p.returncode}, expected one sample and answer: {(p.stdout+p.stderr)[-1200:]}")
     _, wall, cpu, *counts = lines[0].split(",")
+    if min(int(wall), int(cpu)) <= 0:
+        raise ValueError("nonpositive sample time")
     data = answer.read_bytes()
     if a.suite == "tpcds":
         # Tied rows may be returned in any order. Preserve multiplicities and framing.
@@ -183,7 +194,7 @@ def measure(a, work, sql, readers):
                   dataset=a.dataset, simulated=a.simulated)
     done = {}
     answers = {}
-    with a.output.open("a+b") as log, storage(a) as endpoint:
+    with a.output.open("a+b") as log, storage(a) as (endpoint, requests):
         log.seek(0)
         while line := log.readline():
             if not line.endswith(b"\n"):
@@ -201,8 +212,15 @@ def measure(a, work, sql, readers):
                     key = q, rep, reader
                     if key not in done:
                         row = dict(config, query=q, reader=reader, rep=rep)
+                        requests.clear()
                         try:
                             row.update(sample(a, work, endpoint, q, text, reader))
+                            if a.simulated:
+                                heads = requests.count(None)
+                                row.update(heads=heads, gets=len(requests)-heads,
+                                           transferred_bytes=sum(n for n in requests if n))
+                                if not requests:
+                                    raise ValueError("no requests to simulated S3")
                         except (OSError, ValueError) as e:
                             row["error"] = str(e)
                         log.write(json.dumps(row).encode() + b"\n")
@@ -272,13 +290,15 @@ def main():
         for span in a.cores.split(","):
             ends = list(map(int, span.split("-")))
             cores.update(range(ends[0], ends[-1]+1))
+        if not cores or not cores <= os.sched_getaffinity(0):
+            p.error("requested cores must be available to the process")
         os.sched_setaffinity(0, cores)
     if not 1 <= a.workers <= len(os.sched_getaffinity(0)) or a.reps < 1:
         p.error("use positive repetitions and at most one worker per available CPU")
     a.data, a.bin = a.data.resolve(), a.bin.resolve()
     if a.records and a.records.resolve() == a.output.resolve():
         p.error("records and samples need different files")
-    readers = ["scandal", "parquet"]
+    readers = ["scandal", a.format]
     if a.suite == "iceberg":
         if (a.host, a.format) != ("datafusion", "parquet"):
             p.error("Iceberg requires DataFusion and Parquet")
@@ -287,14 +307,12 @@ def main():
         p.error("--simulated requires Iceberg")
     elif a.format == "vortex":
         readers = ["scandal", "v1", "v2"]
-    elif a.format == "lance":
-        readers = ["scandal", "lance"]
     with TemporaryDirectory() as temp:
         work = Path(temp)
         sql = queries(a, work)
         if a.queries:
             prefix = next(iter(sql))[0]
-            keys = [prefix + str(int(q.upper().lstrip("QTDC"))) for q in a.queries.split(",")]
+            keys = [prefix + str(int(q.strip().upper().removeprefix(prefix))) for q in a.queries.split(",")]
             sql = {k: sql[k] for k in keys}
         done = measure(a, work, sql, readers)
         report(a, sql, readers, done)
