@@ -56,9 +56,9 @@ def _scan(name, paths, **options):
             else:
                 terms = [predicate]
         encoded = [_encode(term) for term in terms]
-        if physical == []:
-            batch_size = None
-        stream = table.scan(physical, encoded, n_rows, batch_size)
+        # Polars supplies a size hint. A hard cut here can split a page
+        # across exports and force its values into intermediate storage.
+        stream = table.scan(physical, encoded, n_rows, None)
         frames = (pl.DataFrame(batch) for batch in stream)
         if include_height:
             index = 0 if columns is None else columns.index(height)
