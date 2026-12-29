@@ -70,6 +70,12 @@ extern bool duckdb_table_function_pushdown_expression(duckdb_vx_expr expr);
 extern bool duckdb_vx_scan_rows(const void *bind);
 
 extern
+bool duckdb_vx_project(void *bind,
+                       const duckdb_vx_expr *expressions,
+                       size_t count,
+                       size_t first);
+
+extern
 bool duckdb_vx_topn_key(void *bind,
                         duckdb_vx_expr expression,
                         bool descending,

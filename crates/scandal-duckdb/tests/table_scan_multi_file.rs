@@ -1934,3 +1934,33 @@ fn canonical_extrema_ignore_nan_sign_and_keep_all_nan_groups() -> VortexResult<(
         "SELECT k, min(x), max(x), min(y), max(y) FROM {t} GROUP BY k ORDER BY k",
     )
 }
+
+#[test]
+fn computed_outputs_respect_nulls_guards_and_storage_filters() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("project.parquet");
+    let path = file.display();
+    conn.query("CREATE TABLE native AS SELECT i, i::DOUBLE AS a, CASE WHEN i%5>0 THEN i::DOUBLE/2 END AS b FROM range(3000) t(i)")?;
+    conn.query(&format!("COPY native TO '{path}' (FORMAT parquet)"))?;
+    let source = format!("scandal_parquet('{path}')");
+    let sql = "SELECT a*b+b AS x, a>b AS flag FROM {t} WHERE a>3";
+    let plan = rows(
+        &conn,
+        &format!("EXPLAIN (FORMAT JSON) {}", sql.replace("{t}", &source)),
+    )?;
+    assert!(format!("{plan:?}").contains("expr_3"), "{plan:?}");
+    assert_same(&conn, &source, &format!("{sql} ORDER BY x,flag"))?;
+    assert_same(
+        &conn,
+        &source,
+        "SELECT CASE WHEN i<128 THEN i::TINYINT END, TRY_CAST(i AS TINYINT) FROM {t} ORDER BY i",
+    )?;
+    assert!(
+        conn.query(&format!("SELECT i::TINYINT FROM {source}"))
+            .is_err()
+    );
+    Ok(())
+}

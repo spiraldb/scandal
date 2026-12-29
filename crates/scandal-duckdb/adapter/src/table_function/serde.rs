@@ -123,7 +123,11 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
         state.filters.push(expr.serialize_proto()?);
     }
     // Synthetic scalar inputs are rebuilt from their measures.
-    let physical = bind_data.dtype.as_struct_fields().nfields();
+    let physical = if bind_data.has_reduction() {
+        bind_data.dtype.as_struct_fields().nfields()
+    } else {
+        bind_data.columns.len()
+    };
     for (column, field) in bind_data.columns.iter().take(physical).enumerate() {
         if let Some(expr) = &field.projection_expr {
             state.projection_columns.push(column.as_());
@@ -175,6 +179,15 @@ pub fn deserialize(
         let column: usize = column.as_();
         let expr = Expression::from_proto(expr, &bind_data.session)?;
         let dtype = expr.return_dtype(&bind_data.dtype)?;
+        if column == bind_data.columns.len() && state.reduction.is_none() {
+            bind_data.columns.push(crate::projection::DuckdbField {
+                name: format!("expr_{column}"),
+                logical_type: LogicalType::try_from(&dtype)?,
+                dtype,
+                projection_expr: Some(expr),
+            });
+            continue;
+        }
         let Some(field) = bind_data.columns.get_mut(column) else {
             vortex_bail!("pushed projection {column} is out of range");
         };

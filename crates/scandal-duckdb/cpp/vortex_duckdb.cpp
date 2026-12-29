@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #include "rules/aggregate_pushdown.hpp"
+#include "rules/binding_remap.hpp"
 #include "rules/limit.hpp"
 #include "rules/grouped_aggregate.hpp"
 #include "rules/topk.hpp"
@@ -85,6 +86,7 @@ static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Lo
     }
     plan = TryPushdownUnnest(input.context, std::move(plan));
     plan_topn(*plan, false);
+    plan_projections(*plan);
 }
 
 static void VortexPreOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {

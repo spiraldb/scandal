@@ -9,6 +9,8 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 
 namespace duckdb {
+void plan_projections(LogicalOperator &plan);
+bool BuiltinsOnly(const Expression &expr);
 
 using LogicalOperatorPtr = unique_ptr<LogicalOperator>;
 

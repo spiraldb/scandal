@@ -211,6 +211,47 @@ pub unsafe extern "C-unwind" fn duckdb_vx_scan_rows(bind: *const c_void) -> bool
     bind.pinned_reader && bind.unnest.is_none() && !bind.has_reduction()
 }
 
+/// # Safety
+/// The optimizer owns the GET and borrows all expressions for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_project(
+    bind: *mut c_void,
+    expressions: *const cpp::duckdb_vx_expr,
+    count: usize,
+    first: usize,
+) -> bool {
+    if !unsafe { duckdb_vx_scan_rows(bind) } {
+        return false;
+    }
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    if first != bind.columns.len() {
+        return false;
+    }
+    let mut outputs = Vec::with_capacity(count);
+    for &expr in unsafe { std::slice::from_raw_parts(expressions, count) } {
+        let expr = unsafe { Expression::borrow(expr) };
+        let Ok(Some(value)) = crate::convert::try_from_bound_expression(expr, &bind.columns) else {
+            return false;
+        };
+        let Ok(dtype) = value.return_dtype(&bind.dtype) else {
+            return false;
+        };
+        if !crate::table_function::duckdb_type_matches(expr.return_type(), &dtype)
+            || value.serialize_proto().is_err()
+        {
+            return false;
+        }
+        outputs.push(crate::projection::DuckdbField {
+            name: format!("expr_{}", first + outputs.len()),
+            logical_type: expr.return_type().to_owned(),
+            dtype,
+            projection_expr: Some(value),
+        });
+    }
+    bind.columns.extend(outputs);
+    true
+}
+
 /// Append a leading key. A short prefix retains the whole boundary bucket.
 ///
 /// # Safety
@@ -238,6 +279,9 @@ pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
     let (Ok(bound), Ok(expr)) = (expr.bind(&bind.dtype), expr.serialize_proto()) else {
         return false;
     };
+    if !crate::table_function::duckdb_type_matches(expression.return_type(), bound.dtype()) {
+        return false;
+    }
     if !(OrderKey {
         expr: bound,
         descending,

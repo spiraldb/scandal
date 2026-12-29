@@ -17,6 +17,7 @@ pub use self::filter::pushdown_complex_filter;
 pub use self::filter::pushdown_projection_expression;
 pub use self::grouped::GroupedAggregatePushdown;
 pub use self::grouped::GroupedMeasure;
+pub(crate) use self::grouped::duckdb_type_matches;
 pub use self::grouped::pushdown_grouped_aggregates;
 pub(crate) use self::init::{accepts_parallel, bind_output, write_aggregates};
 #[cfg(feature = "_extension")]

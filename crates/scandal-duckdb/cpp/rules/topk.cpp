@@ -57,7 +57,7 @@ bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, id
     idx_t n = 0;
     for (auto &key : keys) {
         auto expr = key.expression->Copy();
-        if (!InlineProjectionRefs(expr, projections.empty() ? nullptr : projections.front(), get, true)) {
+        if (!InlineProjectionRefs(expr, projections.empty() ? nullptr : projections.front(), get, true) || !BuiltinsOnly(*expr)) {
             break;
         }
         if (before) {

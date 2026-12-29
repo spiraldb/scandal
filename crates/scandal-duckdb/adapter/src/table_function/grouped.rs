@@ -167,7 +167,7 @@ impl GroupedMeasure {
 /// Returns true when DuckDB's logical type matches the physical type ScanDAL emits for `vortex_ty`.
 /// Guards against DuckDB's `compressed_materialization` narrowing integer/string columns before
 /// our optimizer extension runs (e.g. `INTEGER` -> `TINYINT` or `VARCHAR` -> `UBIGINT`).
-fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType) -> bool {
+pub(crate) fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType) -> bool {
     let Ok(expected) = LogicalType::try_from(vortex_ty) else {
         return false;
     };
