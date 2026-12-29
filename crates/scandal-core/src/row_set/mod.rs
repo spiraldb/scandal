@@ -214,34 +214,38 @@ impl RowSet {
     /// Constructs a `RowSet` from arbitrary intervals, sorting and coalescing overlaps/adjacencies.
     #[must_use]
     pub fn from_ranges<I: IntoIterator<Item = Range<u64>>>(iter: I) -> Self {
-        let mut raw: Vec<Range<u64>> = iter.into_iter().filter(|r| r.start < r.end).collect();
-        walked!(raw.len());
-        if raw.is_empty() {
-            return Self(RowSetRepr::Empty);
-        }
-        // Fast path: already sorted and non-adjacent (zero extra Vec allocation!).
-        if raw.windows(2).all(|w| w[0].end < w[1].start) {
-            return Self::from_normalized_runs(raw);
-        }
-        // Probes append a null run first even when nulls sort last.
-        if raw[0].start > raw[1].start {
-            raw.rotate_left(1);
-        }
-        if !raw.is_sorted_by_key(|r| r.start) {
-            raw.sort_unstable_by_key(|r| r.start);
-        }
-        walked!(raw.len() - 1);
-        let mut write = 0usize;
-        for read in 1..raw.len() {
-            if raw[read].start <= raw[write].end {
-                raw[write].end = raw[write].end.max(raw[read].end);
-            } else {
-                write += 1;
-                raw[write] = raw[read].clone();
+        // Offsets of consecutive parents frequently describe one interval.
+        // Coalesce on arrival so storage tracks the number of runs.
+        let mut runs = Vec::new();
+        for range in iter {
+            if !range.is_empty() {
+                walked!(1);
+                Self::append(&mut runs, range);
             }
         }
-        raw.truncate(write + 1);
-        Self::from_normalized_runs(raw)
+        if !runs.windows(2).all(|w| w[0].end < w[1].start) {
+            runs.sort_unstable_by_key(|r| r.start);
+            runs.dedup_by(|next, prev| {
+                let touches = next.start <= prev.end;
+                if touches {
+                    prev.end = prev.end.max(next.end)
+                }
+                touches
+            });
+        }
+        Self::from_normalized_runs(runs)
+    }
+
+    fn append(runs: &mut Vec<Range<u64>>, range: Range<u64>) {
+        if let Some(last) = runs.last_mut()
+            && range.start <= last.end
+            && last.start <= range.end
+        {
+            last.start = last.start.min(range.start);
+            last.end = last.end.max(range.end);
+        } else {
+            runs.push(range);
+        }
     }
 
     /// Build a selection from a mask at `base`. Only selected rows need to fit
@@ -1087,29 +1091,20 @@ impl RowSet {
         let mut out: Vec<Range<u64>> = Vec::with_capacity(a.len() + b.len());
         let (mut i, mut j) = (0, 0);
         walked!(a.len() + b.len());
-        let push_merge = |out: &mut Vec<Range<u64>>, r: Range<u64>| {
-            if let Some(last) = out.last_mut()
-                && r.start <= last.end
-            {
-                last.end = last.end.max(r.end);
-            } else {
-                out.push(r);
-            }
-        };
         while i < a.len() && j < b.len() {
             if a[i].start <= b[j].start {
-                push_merge(&mut out, a[i].clone());
+                Self::append(&mut out, a[i].clone());
                 i += 1;
             } else {
-                push_merge(&mut out, b[j].clone());
+                Self::append(&mut out, b[j].clone());
                 j += 1;
             }
         }
         for r in &a[i..] {
-            push_merge(&mut out, r.clone());
+            Self::append(&mut out, r.clone());
         }
         for r in &b[j..] {
-            push_merge(&mut out, r.clone());
+            Self::append(&mut out, r.clone());
         }
         out
     }
