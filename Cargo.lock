@@ -6229,6 +6229,8 @@ dependencies = [
 name = "scandal-next-formats"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "libc",
  "scandal-next",
  "scandal-next-arrow",
  "scandal-next-duckdb",
@@ -6237,6 +6239,15 @@ dependencies = [
  "scandal-next-lance-table",
  "scandal-next-parquet",
  "scandal-next-vortex",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-file",
+ "vortex-functions",
+ "vortex-layout",
+ "vortex-temporal",
 ]
 
 [[package]]

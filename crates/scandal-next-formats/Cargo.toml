@@ -17,3 +17,16 @@ scandal-next-vortex = { path = "../scandal-next-vortex" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+chrono = "0.4"
+libc = "0.2"
+vortex-array.workspace = true
+vortex-arrow.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+vortex-expr.workspace = true
+vortex-functions.workspace = true
+vortex-temporal.workspace = true
+vortex-file.workspace = true
+vortex-layout.workspace = true
