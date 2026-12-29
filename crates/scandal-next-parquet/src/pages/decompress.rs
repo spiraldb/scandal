@@ -21,8 +21,7 @@ use scandal_next::plan::RowSet;
 
 use super::buffer_pool::PageBufferPool;
 
-/// Validates footer/offset-index byte ranges and plans minimal `Alignment::none()` byte ranges
-/// for a Parquet column chunk given an optional `OffsetIndex` and morsel-local `RowSet`.
+/// Validates column chunk and offset index bounds and maps a selection to row group coordinates.
 #[derive(Debug, Default)]
 pub struct PageRangePlanner;
 
@@ -266,9 +265,7 @@ impl PageRangePlanner {
                 let b_len = u64::try_from(loc.compressed_page_size).unwrap_or(0);
                 let b_end = b_start.saturating_add(b_len);
                 if b_start < b_end {
-                    // A sparse lookup may reuse the first page after the
-                    // dictionary is decoded. Keep its cache key independent
-                    // and let the scheduler combine adjacent physical reads.
+                    // Sparse fixtures keep the dictionary separate from the first data page.
                     if (added_data_page || full_window)
                         && let Some(last) = raw_ranges.last_mut()
                         && last.end == b_start
@@ -920,9 +917,7 @@ pub struct PageHead {
     pub encoding: Encoding,
 }
 
-/// Zero-page-fault Parquet page decompressor writing directly into [`PageBufferPool`] (`Bytes::from_owner`)
-/// via [`ThreadCodecPool`], bypassing `SerializedPageReader`'s per-page `Vec::with_capacity` Darwin
-/// `mach_vm_map` / `vm_map_lock` churn and per-morsel `ZSTD_DCtx` allocation!
+/// Decompresses pages into pooled buffers with a reusable codec per worker thread.
 pub struct FastPageDecompressor;
 
 /// Sequential Parquet page reader for **flat** (`is_flat == true`) columns backed by

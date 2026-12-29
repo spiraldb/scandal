@@ -662,9 +662,8 @@ pub(crate) fn fixed_size_binary_to_varbin(
     Ok(unsafe { VarBinArray::new_unchecked(offsets_arr, bytes, bin_dt, validity) }.into_array())
 }
 
-/// Decodes `rows` of a flat Parquet column chunk via native single-pass decoders (
-/// `PageAccumulator` / zero-copy `PLAIN`) with fallback to
-/// `parquet::arrow::array_reader` over [`SingleColumnRowGroup`].
+/// Decodes selected rows with the native page decoders, falling back to the
+/// Arrow array reader over [`SingleColumnRowGroup`].
 #[expect(clippy::too_many_arguments)]
 pub fn try_decode_flat_column_via_array_reader(
     allocator: &BufferAllocatorRef,
