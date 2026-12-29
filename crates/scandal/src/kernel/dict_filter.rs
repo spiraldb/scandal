@@ -60,43 +60,56 @@ pub fn compare_columns(rows: &ArrayRef, expr: &BoundExpression) -> Option<Mask> 
     let (b, y) = column(1)?;
     let a = a.as_ref().map(|a| a.as_slice::<u32>());
     let b = b.as_ref().map(|b| b.as_slice::<u32>());
-    let mut valid = true;
-    let bits = match_each_integer_ptype!(x.ptype(), |T| {
+    match_each_integer_ptype!(x.ptype(), |T| {
         let (x, y) = (x.as_slice::<T>(), y.as_slice::<T>());
-        let compare = |u: T, v: T| match op {
-            CompareOperator::Eq => u == v,
-            CompareOperator::NotEq => u != v,
-            CompareOperator::Lt => u < v,
-            CompareOperator::Lte => u <= v,
-            CompareOperator::Gt => u > v,
-            CompareOperator::Gte => u >= v,
-        };
-        if a.is_none() && b.is_none() {
-            let mut words = BufferMut::with_capacity(rows.len().div_ceil(64));
-            let (left, a_tail) = x.as_chunks::<64>();
-            let (right, b_tail) = y.as_chunks::<64>();
-            for (u, v) in left.iter().zip(right) {
-                words.push(collect_bool_word(64, |i| compare(u[i], v[i])));
-            }
-            if !a_tail.is_empty() {
-                words.push(collect_bool_word(a_tail.len(), |i| {
-                    compare(a_tail[i], b_tail[i])
-                }));
-            }
-            BitBuffer::new(words.freeze().into_byte_buffer(), rows.len())
-        } else {
-            BitBuffer::collect_bool(rows.len(), |i| {
-                let left = a.map_or(i, |a| a[i] as usize);
-                let right = b.map_or(i, |b| b[i] as usize);
-                let (Some(&u), Some(&v)) = (x.get(left), y.get(right)) else {
-                    valid = false;
-                    return false;
-                };
-                compare(u, v)
+        let compare = |u: T, v: T| {
+            Some(match op {
+                CompareOperator::Eq => u == v,
+                CompareOperator::NotEq => u != v,
+                CompareOperator::Lt => u < v,
+                CompareOperator::Lte => u <= v,
+                CompareOperator::Gt => u > v,
+                CompareOperator::Gte => u >= v,
             })
+        };
+        let left = |i: u32| x.get(i as usize).copied();
+        let right = |i: u32| y.get(i as usize).copied();
+        match (a, b) {
+            (None, None) => compare_pairs(x, y, compare),
+            (Some(a), None) => compare_pairs(a, y, |i, v| compare(left(i)?, v)),
+            (None, Some(b)) => compare_pairs(x, b, |u, j| compare(u, right(j)?)),
+            (Some(a), Some(b)) => compare_pairs(a, b, |i, j| compare(left(i)?, right(j)?)),
         }
-    });
-    valid.then(|| Mask::from(bits))
+    })
+}
+
+/// Both inputs advance by a word of the output mask, whether each
+/// input holds values or indices. Resolve dictionary lookups on the store.
+fn compare_pairs<L: Copy, R: Copy>(
+    left: &[L],
+    right: &[R],
+    compare: impl Fn(L, R) -> Option<bool>,
+) -> Option<Mask> {
+    let mut valid = true;
+    let mut test = |u, v| {
+        compare(u, v).unwrap_or_else(|| {
+            valid = false;
+            false
+        })
+    };
+    let len = left.len();
+    let mut words = BufferMut::with_capacity(len.div_ceil(64));
+    let (left, a_tail) = left.as_chunks::<64>();
+    let (right, b_tail) = right.as_chunks::<64>();
+    for (u, v) in left.iter().zip(right) {
+        words.push(collect_bool_word(64, |i| test(u[i], v[i])));
+    }
+    if !a_tail.is_empty() {
+        words.push(collect_bool_word(a_tail.len(), |i| {
+            test(a_tail[i], b_tail[i])
+        }));
+    }
+    valid.then(|| Mask::from_buffer(BitBuffer::new(words.freeze().into_byte_buffer(), len)))
 }
 
 /// Evaluates a dictionary `val_mask` against `codes`, returning a `Mask` of length `codes.len()`
@@ -264,21 +277,25 @@ mod tests {
         };
         let x = [7, -3, 7];
         let y = [-3, 7, 10];
-        let rows = StructArray::from_fields(&[
-            ("x", dict(x, 1)?.into_array()),
-            ("y", dict(y, 3)?.into_array()),
-        ])?
-        .into_array();
+        let columns = |values: [i32; 3], stride| -> VortexResult<_> {
+            let flat = PrimitiveArray::from_iter((0..133).map(|i| values[i / stride % 3]));
+            Ok([dict(values, stride)?.into_array(), flat.into_array()])
+        };
         let expr = compare_with_mode(
             CompareOperator::Lt,
             CompareMode::TOTAL_ORDER,
             col("x"),
             col("y"),
-        )
-        .bind(rows.dtype())?;
-        let got = super::compare_columns(&rows, &expr).unwrap();
+        );
         let want: Mask = (0..133).map(|i| x[i % 3] < y[i / 3 % 3]).collect();
-        assert_eq!(got, want);
+        for left in columns(x, 1)? {
+            for right in columns(y, 3)? {
+                let rows =
+                    StructArray::from_fields(&[("x", left.clone()), ("y", right)])?.into_array();
+                let bound = expr.clone().bind(rows.dtype())?;
+                assert_eq!(super::compare_columns(&rows, &bound).unwrap(), want);
+            }
+        }
         Ok(())
     }
 
