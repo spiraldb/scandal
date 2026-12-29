@@ -388,7 +388,11 @@ pub(crate) struct Best {
 impl Best {
     // Any k distinct rows prove an inclusive cutoff. Each seat visits
     // disjoint stretches, so a busy seat can simply be omitted.
-    pub fn tighten(order: &Order, seats: &[Mutex<Self>], ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    pub fn tighten(
+        order: &Order,
+        seats: &[Mutex<Self>],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         if !order.prune {
             return Ok(());
         }

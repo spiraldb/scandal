@@ -213,7 +213,11 @@ impl Link {
             t.reads.ns,
             rate.max(drain),
             delivery.max(rate).min(ceiling),
-            if t.reads.n == 1. { f64::INFINITY } else { service },
+            if t.reads.n == 1. {
+                f64::INFINITY
+            } else {
+                service
+            },
         ]) {
             told.store(now.to_bits(), Relaxed);
         }
@@ -310,14 +314,17 @@ mod tests {
                     let mut end = 0;
                     let mut work = 0u128;
                     for (i, r) in spans.iter().enumerate() {
-                        if i == 0 || mask.map_or_else(
-                            || r.start.saturating_sub(end) > gap,
-                            |m| m & (1 << (i - 1)) != 0,
-                        ) {
+                        if i == 0
+                            || mask.map_or_else(
+                                || r.start.saturating_sub(end) > gap,
+                                |m| m & (1 << (i - 1)) != 0,
+                            )
+                        {
                             work += u128::from(STORE.latency_ns) * u128::from(STORE.bytes_per_s);
                             end = r.start;
                         }
-                        work += u128::from(r.end.saturating_sub(end)) * 1_000_000_000 * depth as u128;
+                        work +=
+                            u128::from(r.end.saturating_sub(end)) * 1_000_000_000 * depth as u128;
                         end = end.max(r.end);
                     }
                     work
@@ -387,6 +394,21 @@ mod tests {
             link.settle();
             assert!(link.capacity().round_trip_bytes().abs_diff(initial * n) < n + 1);
         }
+    }
+
+    #[test]
+    fn a_serial_queue_cannot_multiply_the_available_slots() {
+        let link = Link::new(STORE);
+        let bytes = STORE.round_trip_bytes();
+        for n in 1..=64 {
+            link.land(bytes, 0, (n + 1) * STORE.latency_ns);
+        }
+        // One wait and one transfer fit in the first service interval.
+        // The other reads queue behind a single wire.
+        assert!(link.depth(0) > 16);
+        assert_eq!(link.parallel(), 2);
+        assert!(link.capacity().latency_ns <= 2 * STORE.latency_ns);
+        assert_eq!(link.capacity().bytes_per_s, STORE.bytes_per_s);
     }
 
     #[test]

@@ -122,7 +122,10 @@ impl Driver for Scheduler {
         // Keep an extent together while its transfer fits behind the work
         // of a turn or the observed duration of a wave of independent requests.
         let mut link = self.io.link.capacity();
-        link.latency_ns = self.io.link.mean_ns()
+        link.latency_ns = self
+            .io
+            .link
+            .mean_ns()
             .saturating_mul(self.workers as u64)
             .max(self.cover().0);
         // Capacity belongs to the whole flight, not to each reader.
@@ -159,7 +162,11 @@ impl Driver for Scheduler {
         // An open scan has no gap reservation until a transfer lands.
         // Scattered inputs reserve their share up front.
         if !self.scattered() {
-            return if self.io.link.drain() == 0 { 0 } else { self.io.pull_gap() };
+            return if self.io.link.drain() == 0 {
+                0
+            } else {
+                self.io.pull_gap()
+            };
         }
         let growth = self.grown.iter().fold((0, 0), |(read, made), c| {
             (read + c[0].load(Relaxed), made + c[1].load(Relaxed))

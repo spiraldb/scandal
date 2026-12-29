@@ -77,7 +77,8 @@ pub(in super::super) fn sort<T>(program: &Program, runs: &mut [(Option<Bounds>, 
         let Some(best_end) = known.iter().map(|r| &r.0.as_ref().unwrap().1).min() else {
             continue;
         };
-        if known.len() as u64 > places || known.iter().any(|r| &r.0.as_ref().unwrap().0 > best_end) {
+        if known.len() as u64 > places || known.iter().any(|r| &r.0.as_ref().unwrap().0 > best_end)
+        {
             known.sort_by(|a, b| a.0.as_ref().unwrap().0.cmp(&b.0.as_ref().unwrap().0));
         }
     }

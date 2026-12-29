@@ -56,7 +56,11 @@ impl Price {
         let workers = spans.min(workers as f64);
         Self {
             spans,
-            depth: if io.link.drain() == 0 { f64::INFINITY } else { depth.max(1) as f64 },
+            depth: if io.link.drain() == 0 {
+                f64::INFINITY
+            } else {
+                depth.max(1) as f64
+            },
             link: io.link.capacity(),
             queued: io.outstanding(),
             piece: io.traffic.piece_ns() / workers,
