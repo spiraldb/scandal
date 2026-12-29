@@ -174,6 +174,8 @@ def _aggregate(v, node, schema):
             value = partial("len", None).sum().cast(dtype)
         elif isinstance(e, ex.Agg) and len(e.arguments) == 1 and e.options is False:
             name = _expr(v, e.arguments[0])
+            if not _has_column(name):
+                raise Unsupported
             part = partial(e.name, name)
             if e.name == "count":
                 value = part.sum().cast(dtype)
@@ -264,9 +266,9 @@ def _project(v, node, schema):
 
 
 def _has_column(expr):
-    return isinstance(expr, dict) and ("Column" in expr or any(map(_has_column, expr.values()))) or (
-        isinstance(expr, list) and any(map(_has_column, expr))
-    )
+    if isinstance(expr, dict):
+        return "Column" in expr or any(map(_has_column, expr.values()))
+    return isinstance(expr, list) and any(map(_has_column, expr))
 
 
 def _rewrite(v):
@@ -324,9 +326,46 @@ def _rewrite(v):
     return frame if node.slice is None else frame.slice(offset, limit)
 
 
+def _replace(v, *args):
+    """Only the in-memory planner supports replacing arbitrary IR subtrees."""
+    if v.version() != (16, 2):
+        return
+    seen = set()
+
+    def visit(index):
+        if index in seen:
+            return
+        seen.add(index)
+        v.set_node(index)
+        inputs = v.get_inputs()
+        if not inputs:
+            return
+        try:
+            result = _rewrite(v)
+        except (Unsupported, NotImplementedError):
+            for child in inputs:
+                visit(child)
+            return
+
+        def execute(columns, predicate, limit):
+            # The replacement comes after pushdowns. It owns the full node.
+            if any(arg is not None for arg in (columns, predicate, limit)):
+                raise RuntimeError("unexpected pushdown into optimized node")
+            return result.collect(engine="in-memory")
+
+        v.set_node(index)
+        v.set_udf(execute)
+
+    root = v.get_node()
+    visit(root)
+    v.set_node(root)
+
+
 def collect(lf: pl.LazyFrame, *, engine="auto") -> pl.DataFrame:
     """Collect with ScanDAL pushdowns on Polars' local engines."""
-    if ir is not None and engine in ("auto", "streaming", "in-memory"):
+    if ir is not None and engine == "in-memory":
+        return lf.collect(engine=engine, post_opt_callback=_replace)
+    if ir is not None and engine in ("auto", "streaming"):
         try:
             v = lf._ldf.visit()
             if v.version() == (16, 2):

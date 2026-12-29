@@ -129,3 +129,18 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.select(col("s").gather([5, 0, 5]).alias("picked")))
         self.compare(lambda q: q.gather([1, 999], null_on_oob=True), pushed=False)
         self.compare(lambda q: q.filter(col("id") > 100).gather([1, 0]), pushed=False)
+
+    def test_nested_and_scalar_fallback(self):
+        self.compare(lambda q: q.select(pl.lit(2).sum(), pl.len()), pushed=False)
+        self.compare(lambda q: q.group_by("k").agg(
+            pl.lit(1).sum().alias("one"), pl.len()
+        ).sort("k"), pushed=False)
+        # An unsupported parent must see the exact schema and order of its child.
+        self.compare(lambda q: q.sort("id").head(5).select(col("s").str.to_uppercase()),
+                     pushed=False)
+        self.compare(lambda q: q.group_by("k").agg(col("id").sum()).filter(
+            col("id") > 20
+        ).sort("k"), pushed=False)
+        duplicate = self.ours.join(pl.LazyFrame({"k": [1]}), on="k", validate="1:m")
+        with self.assertRaises(pl.exceptions.ComputeError):
+            scandal.collect(duplicate, engine="in-memory")
