@@ -887,6 +887,41 @@ fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
 }
 
 #[test]
+fn promoted_child_probes_in_the_stored_type() -> VortexResult<()> {
+    #[derive(Debug)]
+    struct ContainsSeven;
+    impl Membership for ContainsSeven {
+        fn excludes(&self, clause: &MembershipClause) -> bool {
+            clause
+                .literals
+                .iter()
+                .all(|v| v.as_primitive().typed_value::<i32>() != Some(7))
+        }
+    }
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let wide = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let table = ZoneTable::from_zones(
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+        [4].into(),
+        &[Zone::default()],
+        &mut ctx,
+    )?
+    .with_membership(ContainsSeven)
+    .widen(&wide, &mut ctx)?;
+    let inner = DType::struct_([("value", wide)], Nullability::Nullable);
+    let root = DType::struct_([("parent", inner)], Nullability::NonNullable);
+    let path = Path::from(&[FieldOrdinal(0), FieldOrdinal(0)][..]);
+    for key in [7i64, 8] {
+        let expr =
+            vortex_expr::eq(vortex_expr::get_item("value", col("parent")), lit(key)).bind(&root)?;
+        let cs = Conditions::compile(&root, Some(&expr), &[])?;
+        let proof = cs.get(ConditionId(0)).zones(&[(&path, &table)], &mut ctx)?;
+        assert_eq!(proof.proven_false.len(), if key == 7 { 0 } else { 4 });
+    }
+    Ok(())
+}
+
+#[test]
 fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
     #[derive(Debug)]
     struct Absent(Arc<AtomicI32>);

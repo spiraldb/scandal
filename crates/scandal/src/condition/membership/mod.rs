@@ -1,14 +1,13 @@
 //! Membership clauses: the `col = lit`, `col IN (...)` and same-column `OR` shapes a membership
 //! index (a Bloom filter, say) can refute.
 
-use vortex_array::dtype::{DType, FieldName, NativePType, Nullability::NonNullable};
+use vortex_array::dtype::{DType, NativePType, Nullability::NonNullable};
 use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::{PValue, ScalarValue};
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::{VortexExpect, VortexResult};
 use vortex_expr::traversal::{NodeExt, Transformed};
@@ -18,7 +17,8 @@ use vortex_functions::expr::{between, in_list_of_with_mode, in_list_with_mode};
 use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
 use crate::plan::{
-    BooleanOperator, BoundExpression, CompareOperator, FieldOrdinal, FloatOrder, ScalarCompareMode,
+    BooleanOperator, BoundExpression, BoundFieldExt, CompareOperator, FieldOrdinal, FloatOrder,
+    ScalarCompareMode,
 };
 
 /// Build a constant set directly from host integers. Sort and deduplicate
@@ -148,15 +148,13 @@ impl<'a> LiteralSet<'a> {
     }
 }
 
-type NamedField = (FieldName, DType);
-
-/// A conjunct requiring top-level column `column` to equal one of `literals`, which are never
+/// A conjunct requiring a field under `column` to equal one of `literals`, which are never
 /// null and never empty.
 #[derive(Clone, Debug)]
 pub struct MembershipClause {
     /// The ordinal in the predicate binding, which may differ from file order.
     pub column: FieldOrdinal,
-    named_field: Option<NamedField>,
+    named_field: Option<BoundExpression>,
     /// How float literals compare to stored values.
     pub float_order: FloatOrder,
     /// The values the column must take one of.
@@ -269,21 +267,12 @@ impl MembershipClause {
     }
 }
 
-/// The top-level column `expr` reads, when it is a plain reference to one.
-fn top_column(expr: &BoundExpression) -> Option<(FieldOrdinal, Option<NamedField>)> {
+/// Retain the entire reference so OR cannot join two siblings.
+fn top_column(expr: &BoundExpression) -> Option<(FieldOrdinal, Option<BoundExpression>)> {
     if expr.is_root() {
         return Some((FieldOrdinal(0), None));
     }
-    let name = expr.as_opt::<GetItem>()?;
-    let root = expr.children().first()?;
-    if !root.is_root() {
-        return None;
-    }
-    let index = root.dtype().as_struct_fields_opt()?.find(name)?;
-    Some((
-        FieldOrdinal(index),
-        Some((name.clone(), expr.dtype().clone())),
-    ))
+    Some((expr.top_field_ordinal()?, Some(expr.clone())))
 }
 
 #[cfg(test)]

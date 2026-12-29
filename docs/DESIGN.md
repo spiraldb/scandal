@@ -37,7 +37,15 @@ Metadata parsing and shared inputs are expressed as `Cell<T>` values:
 
 A strip takes one reading of the live sources shared by its tests and output. It binds the resulting expressions to their uses, including element and post-filters, aggregate keys and measures. An independent projection batch may take its own reading. Retries reuse the same reading. An exact expression reports a failure only if rows reach it. Independent hints can tighten between planning turns and after delivery of a page. Top-N requires stable order keys.
 
-An expression's field masks describe what it needs, including fields below list elements. `Fields` binds each requested struct path to its ordinals, nullable ancestors and column slot. Its `Input` assembles columns in schema order. The expression determines output order. Schema evolution resolves a different question for each file, choosing a physical field by ID or name, checking promotion, or supplying a constant for a missing field.
+An expression's field masks describe what it needs, including fields below list elements. `Fields` binds each requested struct path to its ordinals, nullable ancestors and column slot. Its `Input` assembles columns in schema order. The expression determines output order.
+
+### Schema evolution
+
+Each file binds when its schema becomes available. At every struct, including the root, the table selects siblings by ID or by storage name. An authoritative ID never falls back to a reused name. List elements, fixed-size list elements and map keys and values have fixed roles. Their children bind in turn. A missing field supplies a constant in its parent's coordinates. Parent validity still masks it, so a default cannot make a null struct present.
+
+The mapping reuses unchanged subtrees. Struct children, concatenations, packed pages and refinements apply it on demand. Lists keep their offsets and sizes, dictionaries keep their codes and promotions act on values. An indivisible array uses the same child ordinals and constants at decode. Row counts, addresses, deletes and input lifetimes are independent of field order.
+
+Evidence follows the same path from logical to physical ordinals. A constant has no physical path. Bounds widen into the target type and membership probes use physical literals. A validity stream stored with each leaf follows the projected descendant. Formats with leaves in several files declare how the streams align before the engine applies value conversions.
 
 `Conditions` splits the exact filter and each hint separately. It combines compatible interval bounds within each expression and preserves the evaluation order required by fallible conjuncts. The condition that evaluates rows also interprets evidence. Strips track the evidence ranges they intersect. Each range owns its tables and pending input handles until its last strip retires or a limit cuts off the remaining strips. The predicate walk reports possible outcomes for proofs and restrictions for estimates.
 

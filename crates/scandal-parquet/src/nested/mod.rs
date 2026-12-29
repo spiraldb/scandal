@@ -22,12 +22,14 @@ use parquet::column::page::PageIterator;
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
+use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Step};
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
+use crate::ParquetBloom;
+use crate::dictionary::Dictionary;
 use crate::footer::Footer;
 use crate::levels::Node;
 
@@ -41,152 +43,91 @@ fn descend(batch: &RecordBatch, depth: usize) -> &ArrowArray {
     array
 }
 
-/// Expose offsets and independent element fields whenever their levels are supported.
+// A window supplies all enclosing validity streams with its values. They
+// have the same page boundaries and depend on the same level decoder.
+type Columns = (Plan, Vec<Plan>);
+
+/// Walk Arrow and Parquet in file order. The plan owns the struct assembly.
 pub(super) fn plan(
     footer: &Arc<Footer>,
     group: usize,
-    field: FieldRef,
+    root: FieldRef,
     dtype: DType,
     leaves: &[usize],
-) -> VortexResult<Plan> {
-    let rows = u64::try_from(footer.metadata.row_group(group).num_rows())?;
-    let root = Nested {
-        footer,
-        group,
-        rows,
-    };
-    Ok(root.lower(field, dtype, leaves, &[], false)?.0)
-}
-
-struct Nested<'a> {
-    footer: &'a Arc<Footer>,
-    group: usize,
-    rows: u64,
-}
-
-/// The exact same cell must be held above the struct and used by both
-/// the projected value and every nullable ancestor on this path.
-enum Anchor {
-    Batch(Cell<RecordBatch>),
-    Levels(Cell<streams::Column>),
-}
-
-impl Anchor {
-    fn validity(&self, rows: u64, depth: usize) -> Plan {
-        let dtype = DType::Bool(Nullability::NonNullable);
-        match self {
-            Self::Batch(cell) => Plan::array(rows, dtype, cell.clone(), move |batch| {
-                let array = descend(&batch, depth);
-                Ok(BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i))).into_array())
-            }),
-            Self::Levels(cell) => streams::Column::flags(cell.clone(), depth, rows),
+) -> VortexResult<Arc<Plan>> {
+    vortex_ensure!(
+        !leaves.is_empty() && count_arrow_leaves(root.data_type()) == leaves.len(),
+        "inconsistent Parquet leaves for {}",
+        root.name()
+    );
+    let metadata = footer.metadata.row_group(group);
+    let rows = u64::try_from(metadata.num_rows())?;
+    let mut start = 0;
+    let mut parents: Vec<(usize, bool)> = vec![];
+    let mut valid = None;
+    PhysicalPath::bind(&dtype, rows, |path, dtype| {
+        if dtype.is_struct() {
+            return Ok(None);
         }
-    }
-
-    fn hold(&self, plan: Plan) -> Plan {
-        match self {
-            Self::Batch(cell) => plan.holding(cell),
-            Self::Levels(cell) => plan.holding(cell),
+        let mut field = &root;
+        let mut ancestors = vec![];
+        // Each struct occupies a contiguous interval of leaves. One
+        // non-repeated child with no nulls proves all its ancestors present.
+        parents.retain(|&(end, _)| end > start);
+        for (depth, (i, _)) in path.iter().enumerate() {
+            let DataType::Struct(fields) = field.data_type() else {
+                return Err(vortex_err!("expected Parquet struct"));
+            };
+            if depth == parents.len() {
+                let end = start + count_arrow_leaves(field.data_type());
+                let needs_flags = field.is_nullable()
+                    && !leaves[start..end].iter().any(|&i| {
+                        let c = metadata.column(i);
+                        c.column_descr().max_rep_level() == 0
+                            && c.statistics().and_then(|s| s.null_count_opt()) == Some(0)
+                    });
+                parents.push((end, needs_flags));
+            }
+            ancestors.push(Node::Struct(field.is_nullable()));
+            field = fields
+                .get(i.0)
+                .ok_or_else(|| vortex_err!("missing struct child"))?;
         }
-    }
-}
-
-impl Nested<'_> {
-    /// Prefer the smallest compressed path for the ancestor definition levels.
-    /// Pass the same decoded cell up through any chain of nullable ancestors.
-    fn lower(
-        &self,
-        field: FieldRef,
-        dtype: DType,
-        leaves: &[usize],
-        ancestors: &[Node],
-        share: bool,
-    ) -> VortexResult<(Plan, Option<Anchor>)> {
-        vortex_ensure!(
-            !leaves.is_empty() && count_arrow_leaves(field.data_type()) == leaves.len(),
-            "inconsistent Parquet leaves for {}",
-            field.name()
-        );
-        let group = self.footer.metadata.row_group(self.group);
+        let end = start + count_arrow_leaves(field.data_type());
+        let leaves = &leaves[start..end];
+        start = end;
         let cheapest = leaves
             .iter()
             .enumerate()
-            .min_by_key(|(_, leaf)| group.column(**leaf).compressed_size())
-            .unwrap_or_else(|| unreachable!("nonempty leaves checked above"))
+            .min_by_key(|(_, i)| metadata.column(**i).compressed_size())
+            .ok_or_else(|| vortex_err!("empty Parquet path"))?
             .0;
-        if let (DataType::Struct(children), DType::Struct(fields, nullability)) =
-            (field.data_type(), &dtype)
-        {
-            let mut plans = Vec::with_capacity(children.len());
-            // A complete non-repeated path witnesses every ancestor.
-            let complete = nullability.is_nullable()
-                && leaves.iter().any(|&i| {
-                    let c = group.column(i);
-                    c.column_descr().max_rep_level() == 0
-                        && c.statistics().and_then(|s| s.null_count_opt()) == Some(0)
-                });
-            let mut source = None;
-            let mut path = ancestors.to_vec();
-            path.push(Node::Struct(field.is_nullable()));
-            let mut start = 0;
-            for (i, child) in children.iter().enumerate() {
-                let child_type = fields
-                    .field_by_index(i)
-                    .ok_or_else(|| vortex_err!("missing struct child"))?;
-                let end = start + count_arrow_leaves(child.data_type());
-                let anchor = (start..end).contains(&cheapest)
-                    && (share || nullability.is_nullable() && !complete);
-                let (plan, cell) = self.lower(
-                    Arc::clone(child),
-                    child_type,
-                    &leaves[start..end],
-                    &path,
-                    anchor,
-                )?;
-                if anchor {
-                    source = cell;
-                }
-                plans.push(Arc::new(plan));
-                start = end;
-            }
-            let validity = if complete {
-                Some(Arc::new(Plan::constant(self.rows, true.into())))
-            } else if nullability.is_nullable() {
-                let cell = source
-                    .as_ref()
-                    .ok_or_else(|| vortex_err!("no definition levels for {}", field.name()))?;
-                Some(Arc::new(cell.validity(self.rows, ancestors.len())))
-            } else {
-                None
-            };
-            let mut plan = Plan::structure(self.rows, dtype, Children::resident(plans), validity)?;
-            if !share && let Some(cell) = &source {
-                plan = cell.hold(plan);
-            }
-            return Ok((plan, if share { source } else { None }));
-        }
-
-        let schema = self.footer.metadata.file_metadata().schema_descr();
+        let schema = footer.metadata.file_metadata().schema_descr();
         let mask = ProjectionMask::leaves(schema, leaves.iter().copied());
         let levels = parquet_to_arrow_field_levels(
             schema,
             mask,
-            Some(self.footer.schema.arrow_schema().fields()),
+            Some(footer.schema.arrow_schema().fields()),
         )
         .map_err(|e| vortex_err!("{e}"))?;
         let chunks = leaves
             .iter()
-            .map(|&i| PageRangePlanner::validate_chunk_bounds(group.column(i), self.footer.len))
+            .map(|&i| PageRangePlanner::validate_chunk_bounds(metadata.column(i), footer.len))
             .collect::<VortexResult<Vec<_>>>()?;
         let mut pack = Pack {
-            footer: Arc::clone(self.footer),
-            group: self.group,
-            rows: self.rows,
+            footer: Arc::clone(footer),
+            group,
+            rows,
             leaves: leaves.into(),
-            field,
+            field: Arc::clone(field),
             dtype: dtype.clone(),
             anchor: cheapest,
-            ancestors: ancestors.to_vec(),
+            ancestors,
+            flags: if parents.iter().any(|(_, needed)| *needed) {
+                path.len()
+            } else {
+                0
+            },
             levels,
             chunks,
             apart: false,
@@ -195,58 +136,46 @@ impl Nested<'_> {
         let pack = Arc::new(pack);
         let whole = Window {
             pack: Arc::clone(&pack),
-            rows: 0..self.rows,
+            rows: 0..rows,
             indexes: Arc::from([]),
         };
         let inputs = pack
             .chunks
             .iter()
-            .map(|range| self.footer.need(range))
+            .map(|range| footer.need(range))
             .collect::<VortexResult<Vec<_>>>();
-        if share && pack.apart {
-            let (plan, path) = whole.apart(
-                inputs?.into_iter().map(Buffer::Read).collect(),
-                pack.chunks.clone(),
-                &[],
-            );
-            return Ok((plan, Some(Anchor::Levels(path))));
-        }
-        if share {
-            let cell = Cell::read(inputs?, move |inputs| {
-                let batch = whole.decode(
-                    whole
-                        .pack
-                        .chunks
-                        .iter()
-                        .cloned()
-                        .zip(inputs.map(|bytes| bytes.clone().into_bytes())),
-                )?;
-                let weight = batch.get_array_memory_size();
-                Ok(Step::Ready(batch, weight))
-            });
-            // One physical leaf determines its ancestor path. A list of
-            // structs can instead have a different projection at each bind.
-            let cell = match leaves {
-                &[leaf] => cell.keyed::<RecordBatch>(
-                    self.footer.object,
-                    self.footer.len,
-                    self.footer.ordinal(self.group, leaf),
-                ),
-                _ => cell,
-            };
-            let plan = Plan::array(self.rows, dtype, cell.clone(), move |batch| {
-                pack.import(&batch)
-            });
-            return Ok((plan, Some(Anchor::Batch(cell))));
-        }
         let coarse = inputs.map(|inputs| {
             whole.plan(
                 inputs.into_iter().map(Buffer::Read).collect(),
                 pack.chunks.clone(),
+                &[],
             )
         });
-        Ok((pack.refine(coarse)?, None))
-    }
+        let (mut values, flags) = pack.refine(coarse)?;
+        if let &[leaf] = leaves
+            && !field.data_type().is_nested()
+            && ParquetBloom::supports(&footer.schema, field, leaf)
+            && let Some(bloom) = crate::file::bloom(footer, group, leaf, rows, dtype, dtype)
+        {
+            values = values.with_evidence(bloom);
+        }
+        let mut streams = flags.into_iter();
+        let flags = parents
+            .iter()
+            .map(|&(_, needed)| {
+                let stream = streams.next();
+                if needed {
+                    Arc::new(stream.unwrap_or_else(|| unreachable!("declared ancestor flags")))
+                } else {
+                    Arc::clone(valid.get_or_insert_with(|| scandal::fields::all_valid(rows)))
+                }
+            })
+            .collect();
+        Ok(Some(PhysicalPath {
+            values: Arc::new(values),
+            flags,
+        }))
+    })
 }
 
 struct Pack {
@@ -259,6 +188,7 @@ struct Pack {
     dtype: DType,
     anchor: usize,
     ancestors: Vec<Node>,
+    flags: usize,
     levels: FieldLevels,
     /// Whether the lists are planned as offsets and elements.
     apart: bool,
@@ -283,20 +213,59 @@ struct Window {
 }
 
 impl Window {
-    fn plan(self, inputs: Vec<Buffer<Cell<Bytes>>>, ranges: Vec<Range<u64>>) -> Plan {
-        if self.pack.apart {
-            return self.apart(inputs, ranges, &[]).0;
-        }
+    fn plan(
+        self,
+        inputs: Vec<Buffer<Cell<Bytes>>>,
+        ranges: Vec<Range<u64>>,
+        dicts: &[Option<Dictionary>],
+    ) -> Columns {
         let rows = self.rows.end - self.rows.start;
-        let dtype = self.pack.dtype.clone();
-        Plan::array(rows, dtype, inputs, move |inputs| {
+        let pack = Arc::clone(&self.pack);
+        if pack.apart {
+            let (plan, levels) = self.apart(inputs, ranges, dicts);
+            let flags = (0..pack.flags)
+                .map(|depth| streams::Column::flags(levels.clone(), depth, rows))
+                .collect();
+            return (plan, flags);
+        }
+        let whole = self.indexes.is_empty();
+        let batch = Cell::read(inputs, move |inputs| {
             let bytes = inputs.map(|input| match input {
                 Buffer::Read(bytes) => bytes.clone().into_bytes(),
                 Buffer::Shared(bytes) => Bytes::clone(&bytes),
             });
             let batch = self.decode(ranges.iter().cloned().zip(bytes))?;
-            self.pack.import(&batch)
-        })
+            let weight = batch.get_array_memory_size();
+            Ok(Step::Ready(batch, weight))
+        });
+        let batch = match pack.leaves.as_slice() {
+            &[leaf] if whole => batch.keyed::<RecordBatch>(
+                pack.footer.object,
+                pack.footer.len,
+                pack.footer.ordinal(pack.group, leaf),
+            ),
+            _ => batch,
+        };
+        let flags = (0..pack.flags)
+            .map(|depth| {
+                Plan::array(
+                    rows,
+                    DType::Bool(Nullability::NonNullable),
+                    batch.clone(),
+                    move |batch| {
+                        let array = descend(&batch, depth);
+                        Ok(
+                            BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i)))
+                                .into_array(),
+                        )
+                    },
+                )
+            })
+            .collect();
+        let plan = Plan::array(rows, pack.dtype.clone(), batch, move |batch| {
+            pack.import(&batch)
+        });
+        (plan, flags)
     }
 
     fn decode(

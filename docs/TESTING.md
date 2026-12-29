@@ -14,7 +14,7 @@ ScanDAL pairs deterministic unit and contract suites with generated differential
 
 ### Mixed differential generator (`generated`)
 
-Checks scans across mixed layouts, filters, projections, aggregates, limits, and encodings against a scalar row oracle. Set `START` to the first seed, `CASES` to override `SCANDAL_CASE_COUNT` (default `100`), and `PAGES` to toggle page-level checks. A single seed with `CASES=1` reproduces a failure.
+Checks scans across mixed layouts, filters, projections, aggregates, limits, and encodings against a scalar row oracle. Nested evolution cases compare a mapped file with an independent rewrite in table order. Set `START` to the first seed, `CASES` to override `SCANDAL_CASE_COUNT` (default `100`), and `PAGES` to toggle page-level checks. A single seed with `CASES=1` reproduces a failure.
 
 ```sh
 SCANDAL_CASE_COUNT=2000 cargo test --profile ci --locked -p scandal --test generated mixed -- --exact
@@ -80,7 +80,7 @@ Format readers carry an ignored `damaged_files_are_errors` differential test (`C
 - **DuckDB:** `cargo test --manifest-path crates/scandal-duckdb/Cargo.toml` (separate Cargo workspace; also includes `aggregate_review` against native DuckDB). Run `scripts/check-duckdb-adapter.sh` on Linux to verify `scandal-duckdb-consumer` dependency isolation and the `sequence_plugin` C API smoke test.
 - **Delta Lake checkpoint interop:** requires a Python venv with `deltalake`, `pyarrow`, and `duckdb`, with `DELTA_PYTHON` set:
   ```sh
-  SCANDAL_CASE_COUNT=2000 cargo test --profile ci --locked -p scandal-delta --test snapshot -- --ignored checkpoints generated_delta
+  SCANDAL_CASE_COUNT=2000 cargo test --profile ci --locked -p scandal-delta --test snapshot -- --ignored checkpoints generated_delta nested_mapping_against_delta_rs
   ```
 - **Python Polars:** build `scandal-python` with `PYO3_BUILD_EXTENSION_MODULE=1` (or `maturin develop`) and run `python -m unittest discover -s python/scandal/tests`.
 

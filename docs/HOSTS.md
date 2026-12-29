@@ -128,6 +128,8 @@ Convert SQL arguments into typed `Literal` values and call `Source::parse_option
 
 Drive `TableFormat::open` and path checks with `Lookup::run` on a blocking `lookup::Host` or `run_async` on an `AsyncHost`. For `Lookup::List`, pass direct children and the metadata the store returned. For `Sizes`, preserve order and distinguish a missing object from an empty one. For `Whole`, supply any bytes fetched during discovery to the cell's `Load`. For `Read`, use one `Load` over all named objects so independent reads can overlap. Publish observed revisions before consulting the scan’s store. For immutable reads, call `Files::publish_immutable`. Keep stores within one access policy. DuckDB scopes each store to its client connection.
 
+For file listings, `Directory::union` matches names within every struct, including those inside lists, fixed-size lists and maps. `Names` controls case matching at each level. The first spelling wins. Missing struct fields become nullable and compatible numbers widen. Fixed-size lists require equal widths.
+
 Bind the schema from `Table::dtype`. A ready result from `plan(None)` gives a complete plan. Leave pending lookups untouched until the host has lowered the predicate, then drive `plan(filter)`. Build the directory with `Files::from_plan` and keep the manifest identity when saving positions. Resolve the unfiltered snapshot before issuing physical addresses. See the [DataFusion driver](../crates/scandal-datafusion/src/lookup.rs) and the [DuckDB driver](../crates/scandal-duckdb/adapter/src/table_scan/scan/lookup.rs).
 
 ## Shipped hosts

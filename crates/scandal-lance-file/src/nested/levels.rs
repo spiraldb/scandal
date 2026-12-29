@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use lance_encoding::format::EncodingUtils;
 use lance_encoding::repdef::DefinitionInterpretation as Meaning;
-use scandal::plan::ColumnPlan as Plan;
+use scandal::plan::{Children, ColumnPlan as Plan};
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::page::Pages;
@@ -111,6 +112,30 @@ impl Parts {
             range.end as u64 <= self.values.rows(),
             "Lance levels exceed values"
         );
+        // A packed struct has one value decoder but the plan must expose
+        // independent children. All requested children share that decode.
+        if let Some(fields) = self.values.dtype().as_struct_fields_opt() {
+            let values = self.values.array_value()?;
+            let n = range.len() as u64;
+            let columns = fields
+                .names()
+                .iter()
+                .cloned()
+                .zip(fields.fields())
+                .map(|(name, ty)| {
+                    let range = range.clone();
+                    Arc::new(Plan::array(n, ty, values.clone(), move |a| {
+                        a.get_item(name.clone())?.slice(range.clone())
+                    }))
+                })
+                .collect();
+            return Ok(Arc::new(Plan::structure(
+                n,
+                self.values.dtype().clone(),
+                Children::resident(columns),
+                None,
+            )?));
+        }
         if range.start == 0 && range.end as u64 == self.values.rows() {
             return Ok(Arc::clone(&self.values));
         }
@@ -129,7 +154,7 @@ impl Path {
     pub fn decode(
         blocks: &[Arc<Parts>],
         rows: Range<usize>,
-        sizes: &[Option<usize>],
+        sizes: &[(Option<usize>, bool)],
         pages: &Pages,
     ) -> VortexResult<Self> {
         let first = blocks
@@ -177,7 +202,16 @@ impl Path {
         // Collapse one repeated domain at a time. Retain outer null/empty
         // markers until their own layer consumes them. Fixed lists group
         // only visible slots, so an empty parent never shifts the next row.
-        for (i, (&meaning, &size)) in meanings.iter().zip(sizes.iter().rev()).enumerate() {
+        for (i, (&meaning, &(size, nullable))) in
+            meanings.iter().zip(sizes.iter().rev()).enumerate()
+        {
+            // Only this layer's null marker is illegal. Null ancestors still mask it.
+            if !nullable && !meaning.is_all_valid() {
+                vortex_ensure!(
+                    !levels.iter().any(|&(_, def)| def == base + 1),
+                    "null in a required Lance field"
+                );
+            }
             let end = base + meaning.num_def_levels();
             let limit = end + lance_encoding::repdef::max_visible_level(&meanings[i + 1..]);
             let mut valid = Vec::new();
