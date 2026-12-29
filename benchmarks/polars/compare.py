@@ -71,7 +71,8 @@ class Tables(dict):
 def check_cores(args):
     if args.cores_file:
         line = next(
-            line for line in args.cores_file.read_text().splitlines() if line.startswith("polars ")
+            line for line in args.cores_file.read_text().splitlines()
+            if line.startswith(("polarscan ", "polars "))
         )
         allowed = set()
         for span in line.split()[1].split(","):

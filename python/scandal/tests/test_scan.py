@@ -8,6 +8,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from importlib.util import find_spec
 from pathlib import Path
+from unittest.mock import patch
 
 import polars as pl
 import scandal
@@ -110,6 +111,29 @@ class Scan(unittest.TestCase):
                     assert_frame_equal(
                         plan(source).collect(engine=engine), expected, check_exact=True
                     )
+
+    def test_count_projects_no_data(self):
+        bind = scandal._native.bind
+        projections = []
+
+        class Observe:
+            def __init__(self, *params):
+                self.table = bind(*params)
+
+            def __arrow_c_schema__(self):
+                return self.table.__arrow_c_schema__()
+
+            def scan(self, columns, *params):
+                projections.append(columns)
+                return self.table.scan(columns, *params)
+
+        with patch.object(scandal._native, "bind", Observe):
+            source = scandal.scan_parquet(self.path)
+        for engine in ("streaming", "in-memory"):
+            self.assertEqual(source.select(pl.len()).collect(engine=engine).item(), 333)
+            self.assertEqual(projections.pop(), [])
+            self.assertEqual(source.select("id").collect(engine=engine)["id"].to_list(), list(range(333)))
+            self.assertEqual(projections.pop(), ["id"])
 
     def test_cancel_and_reuse(self):
         table = scandal._native.bind(

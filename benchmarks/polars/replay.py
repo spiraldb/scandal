@@ -92,13 +92,15 @@ def experiment(args, q):
 
     def record(fn, **kwargs):
         name = bindings[-1]
+        height = next(iter(kwargs["schema"]))
 
         def source(columns, predicate, n, b):
             key = (fn, tuple(columns or ()), str(predicate), n, b)
             if replay:
                 yield from requests[key].pop()
             else:
-                scans.append((name, columns, predicate, n, b))
+                physical = None if columns is None else [c for c in columns if c != height]
+                scans.append((name, physical, predicate, n, b))
                 frames = []
                 for frame in fn(columns, predicate, n, b):
                     frames.append(frame)
@@ -140,7 +142,7 @@ def experiment(args, q):
         if predicate is not None:
             query = query.filter(predicate)
         if columns is not None:
-            query = query.select(columns)
+            query = query.select(columns or pl.len())
         frame, runtime = timed(lambda query=query: query.collect(engine=args.engine))
         native_cpu += runtime["cpu"]
         del frame

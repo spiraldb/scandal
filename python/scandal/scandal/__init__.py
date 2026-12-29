@@ -15,7 +15,22 @@ def _scan(name, paths, **options):
     table = _native.bind(name, paths, options, pl.thread_pool_size())
     schema = pl.Schema(table)
 
+    # Polars keeps the first field alive when it needs only the height.
+    # A private Null field lets the engine project zero physical columns.
+    height = "__scandal_height"
+    while height in schema:
+        height += "_"
+    placeholder = pl.Series(height, [None], dtype=pl.Null)
+
+    schema = pl.Schema({height: pl.Null, **schema})
+
     def source(columns, predicate, n_rows, batch_size):
+        include_height = columns is None or height in columns
+        if columns is not None:
+            physical = [c for c in columns if c != height]
+        else:
+            physical = None
+
         encoded = None
         if predicate is not None:
             try:
@@ -23,8 +38,16 @@ def _scan(name, paths, **options):
             except Exception:  # noqa: BLE001
                 # An Expr can be executable without a JSON representation.
                 encoded = None
-        stream = table.scan(columns, encoded, n_rows, batch_size)
+        if physical == []:
+            batch_size = None
+        stream = table.scan(physical, encoded, n_rows, batch_size)
         frames = (pl.DataFrame(batch) for batch in stream)
+        if include_height:
+            index = 0 if columns is None else columns.index(height)
+            frames = (
+                frame.insert_column(index, placeholder.new_from_index(0, frame.height))
+                for frame in frames
+            )
         if predicate is None or stream.pushed:
             yield from frames
             return
@@ -45,7 +68,7 @@ def _scan(name, paths, **options):
         is_pure=True,
         explain_name="ScanDAL",
         explain_detail=name,
-    )
+    ).drop(height)
 
 
 def _files(name, path):
