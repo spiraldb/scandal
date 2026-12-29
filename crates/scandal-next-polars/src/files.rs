@@ -1,18 +1,18 @@
 //! Bind a listing at its endpoints. Middle files are opened on discovery reads.
 use std::fs::{File, Metadata};
-use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use scandal::host::LocalFileDriver;
 use scandal_next::files::{FileOps, Files, Reader, local_revision, object_name};
 use scandal_next::plan::{Cell, Directory, Names, Plan, Span};
 use scandal_next::scan::LinkEstimate;
 use scandal_next::seam::Load;
 use vortex_array::ExecutionCtx;
-use vortex_buffer::{Alignment, ByteBuffer, ByteBufferMut};
+use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::{Host, now};
@@ -54,10 +54,12 @@ impl FileOps for Local {
         span: Span,
         _: bool,
     ) -> VortexResult<Option<ByteBuffer>> {
-        let mut bytes = ByteBufferMut::zeroed_aligned(span.len as usize, *alignment);
-        self.0.seek(SeekFrom::Start(span.offset))?;
-        self.0.read_exact(bytes.as_mut_slice())?;
-        Ok(Some(bytes.freeze()))
+        Ok(Some(LocalFileDriver::read_at(
+            &self.0,
+            span.offset,
+            span.len as usize,
+            *alignment,
+        )?))
     }
 }
 

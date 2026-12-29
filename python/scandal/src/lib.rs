@@ -12,6 +12,9 @@ use scandal_next_polars::{Batches, Host, Table};
 use vortex::VortexSessionDefault;
 use vortex_session::VortexSession;
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn error(e: impl std::fmt::Display) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
