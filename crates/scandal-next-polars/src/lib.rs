@@ -20,6 +20,8 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 mod files;
+#[path = "../../local.rs"]
+mod local;
 mod predicate;
 mod source;
 use files::Input;
