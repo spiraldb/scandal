@@ -1,22 +1,22 @@
 # AGENTS.md — `vortex-scandal` Engineering Standards
 
-1. **Concrete `enum Plan` + Clean Rust Traits**:
-   - Use concrete `enum Plan` with normal Rust traits (`LeafNode`, `LazyNode`, `PartitionSource`, `ZoneSource`, `SecondaryIndex`, `FieldSource`, `AsyncLeafNode`, `DeleteSource`, in `crates/scandal/src/plan/traits.rs`) where polymorphism is needed.
+1. **Concrete plans and plain Rust traits**:
+   - A plan is a concrete tree (`Plan`, `ColumnPlan`). Use normal Rust traits where polymorphism is needed: `FileFormat`, `TableFormat` and `Table` in `crates/scandal-next/src/format.rs`, `Codec` in `crates/scandal-next/src/plan.rs`.
    - **Zero manual VTables** — use standard Rust traits cleanly.
 2. **Idiomatic, Discoverable Rust**:
    - Aim for canonical, high-quality, idiomatic Rust on par with `parquet-rs` and DataFusion.
    - Prefer methods on types or extension traits with blanket impls over naked free functions so APIs are easy to discover and navigate.
    - Don't shy away from borrowed lifetimes where zero-copy or avoiding `Arc` refcount churn matters on hot paths; everywhere else, prioritize clarity, readability, and easy navigation over cleverness.
    - Use state-machine `enum`s naturally where phases benefit from exhaustive matching, not as forced ceremony.
-3. **Sans-IO Execution Core**:
-   - Async `BoxFuture`s inside `LazyNode`, `ZoneSource`, `SecondaryIndex`, `AsyncLeafNode`, and `DeleteSource` are state-machine sugar only.
-   - Keep syscalls, blocking locks across waits, runtime spawns and clock reads out of the core. Hosts supply explicit `u64` nanosecond timestamps to APIs such as `IoScheduler::observe_transfer_sample_ns`. See `crates/scandal-tokio/src/object_store_driver.rs` for an example.
-4. **Isolated Pure `kernel/` Modules**:
-   - Every bitset, binary-search, compression-probe, loser-tree, coalescing, row-key, and late-materialization cost algorithm sits in synchronous zero-I/O code in `crates/scandal-next/src/kernel/` for direct differential testing and Divan benchmarking.
+3. **Sans-IO execution core**:
+   - Whatever needs bytes returns a value that is ready or names what is missing (`Cell`, `Lookup`). Planning, scheduling and decoding hold no futures. The only async code drives a host's own calls when it opens a table.
+   - Keep syscalls, blocking locks across waits, runtime spawns and clock reads out of the engine. Hosts pass timestamps as explicit `u64` nanoseconds. See `crates/scandal-next-datafusion/src/host.rs` for an example.
+4. **Isolated pure `kernel/` modules**:
+   - Row sets, searches, grouping, estimation and similar algorithms sit in synchronous zero-I/O code in `crates/scandal-next/src/kernel/` and `crates/scandal-next-core/src/row_set/`, for direct differential testing and benchmarking.
 5. **High-Signal Testing Only**:
    - Ban trivial getter tests, mock tautologies, and duplicate happy-path cases.
-   - Invest in differential property tests on `kernel/` against brute-force oracles across skewed selectivities (`0%`, `0.1%`, `50%`, `99.9%`, `100%`), explicit state-machine + `S0`–`S9` edge-case fault tests, and Loom models for concurrency changes. See the Loom job in `.github/workflows/ci.yml` for target-scoped flags and log verification.
-   - Before reporting a change to scan/split/io/probe/merge as clean, run `SCANDAL_CASE_COUNT=2000` of `generated_cases` (about 20–30 s; see `docs/TESTING.md`) and add any failure as a regression JSON.
+   - Invest in differential property tests on `kernel/` against brute-force oracles across skewed selectivities (`0%`, `0.1%`, `50%`, `99.9%`, `100%`), simulated scans with injected faults, and Loom models for concurrency changes. See the Loom job in `.github/workflows/ci.yml` for target-scoped flags and log verification.
+   - Before reporting a change to planning, scheduling, reading or decoding as clean, run the `generated` and `generated_cases` tests with `SCANDAL_CASE_COUNT=2000` (see `docs/TESTING.md`) and add any failure as a regression test.
 6. **File Hygiene**:
    - Keep files focused (~150–400 LOC), module-level `use` imports only, and promote `foo.rs` to `foo/mod.rs` + `foo/tests.rs` as tests grow.
 7. **Declarative format lowering**
