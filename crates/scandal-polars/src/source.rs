@@ -11,9 +11,10 @@ use scandal::scan::{Config, LinkEstimate};
 use scandal::values::Store;
 use scandal_store::{Files, lookup::Resolver};
 use std::sync::Arc;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ExecutionCtx, dtype::DType, expr::BoundExpression};
 use vortex_arrow::ArrowSessionExt;
-use vortex_error::{VortexError,VortexResult, vortex_ensure};
+use vortex_error::{VortexError, VortexResult, vortex_ensure};
 
 use crate::{Host, Storage, Table};
 
@@ -70,7 +71,8 @@ impl Bound {
                 let resolver = host.resolver(&input.storage, &input.store);
                 resolver.resume(&input.listed);
                 let (plan, metadata) = host
-                    .pools.for_input(input.storage.remote())
+                    .pools
+                    .for_input(input.storage.remote())
                     .block_on(table.plan(filter)?.run_async(&resolver))?;
                 let files =
                     resolver.snapshot(&plan, metadata.as_ref().or(input.metadata.as_ref()))?;
@@ -99,7 +101,8 @@ impl Host {
         get: Option<crate::Credentials>,
         glob: bool,
     ) -> VortexResult<(Storage, Vec<String>)> {
-        self.pools.remote
+        self.pools
+            .remote
             .block_on(Storage::expand(paths, options, get, glob))
     }
 
@@ -127,19 +130,19 @@ impl Host {
                     .map(|p| storage.location(p))
                     .collect::<VortexResult<_>>()?;
                 for path in &paths {
-                    pool
-                        .block_on(reader.check(path)?.run_async(&resolver))?;
+                    pool.block_on(reader.check(path)?.run_async(&resolver))?;
                 }
                 let files = Files::new(
                     places,
                     Arc::clone(&store),
                     Some((reader, options)),
                     formats.clone(),
+                    self.session.allocator(),
                 )?;
                 files.pin_listing(paths.iter().map(|p| storage.meta(p)))?;
                 let load = |i| files.load(i, &self.session, Arc::clone(&self.bank));
-                let sample = pool
-                    .block_on(try_join_all(Directory::sample(files.len()).map(load)))?;
+                let sample =
+                    pool.block_on(try_join_all(Directory::sample(files.len()).map(load)))?;
                 let session = self.session.clone();
                 let directory = Arc::clone(&files);
                 let mut ctx = ExecutionCtx::new(session.clone());
@@ -178,14 +181,20 @@ impl Host {
                             let target = expected.as_struct_fields();
                             for name in fields.names().iter() {
                                 if target.find(name).is_none() {
-                                    return Err(VortexError::external(SchemaIssue::Extra(name.to_string())));
+                                    return Err(VortexError::external(SchemaIssue::Extra(
+                                        name.to_string(),
+                                    )));
                                 }
                             }
                             for name in &required {
                                 if let Some(ty) = target.field(name) {
-                                    let actual = fields.field(name).ok_or_else(|| VortexError::external(SchemaIssue::Missing(name.clone())))?;
+                                    let actual = fields.field(name).ok_or_else(|| {
+                                        VortexError::external(SchemaIssue::Missing(name.clone()))
+                                    })?;
                                     if !actual.eq_ignore_nullability(&ty) {
-                                        return Err(VortexError::external(SchemaIssue::Type(name.clone())));
+                                        return Err(VortexError::external(SchemaIssue::Type(
+                                            name.clone(),
+                                        )));
                                     }
                                 }
                             }
@@ -223,7 +232,7 @@ impl Host {
                 };
                 let open = reader.open(&paths[0], &options, formats, &self.session, link)?;
                 let (table, metadata) = pool.block_on(open.run_async(&resolver))?;
-                let listed = resolver.pending(&table.plan(None)?) ;
+                let listed = resolver.pending(&table.plan(None)?);
                 Bound::Table(
                     table,
                     Box::new(SnapshotInput {

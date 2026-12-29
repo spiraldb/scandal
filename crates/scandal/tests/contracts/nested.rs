@@ -237,11 +237,22 @@ fn incompatible_field_fails_only_when_requested() -> VortexResult<()> {
     assert_eq!(rows, vec![vec![Scalar::from(1i64)]]);
     assert!(reads.is_empty());
     assert!(plan.field(1).is_err());
-    let other = group(vec![ints([3]), ColumnPlan::resident(BoolArray::from_iter([true]).into_array())]);
-    let union = Directory::union(vec![file, other], vec![], &mut ExecutionCtx::new(SESSION.clone()), Names::Exact)?;
+    let other = group(vec![
+        ints([3]),
+        ColumnPlan::resident(BoolArray::from_iter([true]).into_array()),
+    ]);
+    let union = Directory::union(
+        vec![file, other],
+        vec![],
+        &mut ExecutionCtx::new(SESSION.clone()),
+        Names::Exact,
+    )?;
     let emit = Path::project(union.dtype(), vec![FieldOrdinal(0).into()])?;
     let (rows, _) = run(union, emit, None, Wanted::All);
-    assert_eq!(rows, vec![vec![Scalar::from(1i64)],vec![Scalar::from(3i64)]]);
+    assert_eq!(
+        rows,
+        vec![vec![Scalar::from(1i64)], vec![Scalar::from(3i64)]]
+    );
     Ok(())
 }
 

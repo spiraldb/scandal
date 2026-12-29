@@ -25,7 +25,6 @@ use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::{PrimitiveArray, StructArray};
-use vortex::array::memory::MemorySessionExt;
 use vortex::array::scalar::Scalar;
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::buffer::{BufferAllocatorRef, ByteBuffer};
@@ -61,7 +60,10 @@ fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
     // SAFETY: bind and global init hold a live DuckDB context.
     let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
     let bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-    (bytes, Memory::shared(manager, bytes))
+    (
+        bytes,
+        Memory::shared_accounted(manager, bytes, crate::allocator::Account::new(context)),
+    )
 }
 
 fn connection_store(context: cpp::duckdb_client_context, limit: usize) -> VortexResult<Arc<Store>> {
@@ -323,6 +325,7 @@ impl Bound {
         input: &TableInitInput,
         output: &[u64],
         limit: Option<u64>,
+        ordered: bool,
     ) -> VortexResult<Engine> {
         let bind = input.bind_data();
         #[cfg(feature = "_test-harness")]
@@ -366,7 +369,7 @@ impl Bound {
         let wanted = if let Some(top) = &bind.top_n
             && limit.is_none()
         {
-            Wanted::TopN(top.clone())
+            Wanted::TopN(top.bind(bind)?)
         } else if let Some(expr) = advisory {
             Advice::new(expr).map_or(Wanted::All, |advice| {
                 if cfg!(any(test, feature = "_test-harness")) {
@@ -386,9 +389,7 @@ impl Bound {
             rows,
             emit,
             filter: filter.filter,
-            // MakeTableScan declares NO_ORDER. Wanted::First still selects
-            // the prefix of matching rows before workers deliver it.
-            ordered: false,
+            ordered: ordered && !bind.has_reduction() && !matches!(wanted, Wanted::TopN(_)),
             wanted,
         };
         let output = if query.emit.is_scalar_aggregate() {
@@ -509,7 +510,7 @@ impl Drop for Drain {
 impl File {
     fn new(files: Arc<Files>, context: cpp::duckdb_client_context) -> Self {
         Self {
-            allocator: DuckDbAllocator::for_read(files.session.allocator()),
+            allocator: DuckDbAllocator::session_read(&files.session),
             handles: Vec::new(),
             context: ClientContextPtr(context),
             files,
@@ -633,7 +634,16 @@ impl File {
         mut reader: Reader<FsFile>,
     ) -> VortexResult<Arc<T>> {
         let link = self.files.link();
-        let mut load = Load::new(cell, &self.files.session, &[]).with_store(
+        let latch = Arc::new(Latch::default());
+        let wake = Arc::clone(&latch);
+        let mut load = Load::with_bank(
+            cell,
+            &self.files.session,
+            &[],
+            memory(self.context.0).1,
+            move || wake.wake_by_ref(),
+        )
+        .with_store(
             Some(Arc::clone(&self.files.store)),
             link,
             now,
@@ -682,7 +692,7 @@ impl File {
                 }
                 self.fetch(span, &mut reader)
             },
-            || Ok(()),
+            || latch.wait_interruptible(|| self.interrupted()),
         )
     }
 
@@ -823,6 +833,8 @@ pub(super) struct Local {
     // Withdraw a parked task before dropping the worker can notify its peers.
     wait: WorkerWaitState,
     worker: Worker,
+    pub(super) sequence: u64,
+    pub(super) file: usize,
     #[cfg(feature = "_test-harness")]
     thread: ThreadId,
 }
@@ -904,6 +916,8 @@ impl Host {
     pub fn local(&self) -> Local {
         Local {
             worker: self.reading.scan.worker(),
+            sequence: 0,
+            file: 0,
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
             thread: thread::current().id(),
@@ -985,12 +999,14 @@ impl Host {
             });
             return Polled::Ready(result.as_ref().err().cloned().map(Err));
         };
+        local.sequence = batch.sequence;
         // A LIMIT can stop the pipeline without asking for Done.
         let index = if file.files.list.locations.len() == 1 {
             0
         } else {
             (batch.start / Directory::STRIDE) as usize
         };
+        local.file = index;
         // Scalar partials stay inside the reduction until final validation.
         if matches!(self.output, Output::Rows(_))
             && let Err(e) = file.files.check(index, &file.context)
@@ -1050,84 +1066,7 @@ impl super::TableBindState {
         }
         Ok(token)
     }
-
-    // The pipeline lends one input at a time. Keep its most recent
-    // announcement pending so Gather sees subscribers across the boundary.
-    pub(crate) fn take(
-        &self,
-        context: cpp::duckdb_client_context,
-        state: &mut super::TakeState,
-        fields: &[usize],
-        (id, ids): (u64, &[u64]),
-        chunk: Option<&mut DataChunkRef>,
-        keep: &mut [u32],
-    ) -> VortexResult<usize> {
-        let bound = self.source.as_ref();
-        let files = &bound.files;
-        let file = File::new(Arc::clone(files), context);
-        if state.is_none() {
-            if let Some(query) = bound.query {
-                query.validate(context)?;
-            }
-            files.validate_positions(&file.context)?;
-            let latch = Arc::new(Latch::default());
-            let wake = Arc::clone(&latch);
-            let mut config = bound.config(files, context, 1);
-            config.batch_rows = super::duckdb_vector_size();
-            config.notify = Arc::new(move || wake.wake_by_ref());
-            if files.remote {
-                config.link = LinkEstimate::OBJECT_STORE;
-            }
-            let gather =
-                scandal::gather::Gather::open(Arc::clone(&bound.plan), fields.to_vec(), config)?;
-            *state = Some((gather, latch));
-        }
-        let Some((gather, latch)) = state else {
-            unreachable!()
-        };
-        if ids.is_empty() {
-            gather.end();
-        } else {
-            gather.announce(id, Arc::from(ids))?;
-        }
-        if keep.is_empty() {
-            return Ok(0);
-        }
-        let mut reader = Reader::default();
-        loop {
-            if file.interrupted() {
-                vortex_bail!("DuckDB query interrupted")
-            }
-            if let std::task::Poll::Ready(delivery) = gather.pop()? {
-                let batch = delivery.ok_or_else(|| vortex_err!("missing position batch"))?;
-                if ids.is_empty() {
-                    files.validate(&file.context)?;
-                }
-                let mut missing = batch.missing().iter().copied().peekable();
-                let count = u32::try_from(keep.len())
-                    .map_err(|_| vortex_err!("position batch too large"))?;
-                let live = (0..count).filter(|i| missing.next_if_eq(i).is_none());
-                for (out, i) in keep.iter_mut().zip(live) {
-                    *out = i;
-                }
-                let count = batch.array.len();
-                if let Some(chunk) = chunk {
-                    let mut exporter = super::ArrayExporter::try_new_from_array(
-                        batch.array,
-                        &super::ConversionCache::default(),
-                        files.session.create_execution_ctx(),
-                    )?;
-                    exporter.export(chunk, None)?;
-                }
-                return Ok(count);
-            }
-            let advanced = gather.turn()?;
-            if let Some(read) = gather.next_read(now()) {
-                let bytes = file.fetch_read(&read, &mut reader);
-                read.complete(now(), bytes);
-            } else if !advanced {
-                latch.wait_interruptible(|| file.interrupted())?;
-            }
-        }
-    }
 }
+
+mod take;
+pub(crate) use take::TakeState;

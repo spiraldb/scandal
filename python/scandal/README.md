@@ -27,7 +27,8 @@ unordered, unvalidated inner join before matching the two scans.
 
 File scans accept a path or a sequence in input order. Directories and globs
 expand in lexical order. Use a trailing slash for a remote directory and
-`glob=False` for literal paths. Python glob expansion can skip unreadable
+`glob=False` for literal paths. Remote URLs reject queries and fragments, including
+`?` wildcards. Python glob expansion can skip unreadable
 directories. Keep inputs unchanged while using the frame.
 
 Local paths, `file://`, `s3://`, `gs://`, `az://` and HTTP(S) use the same
@@ -50,7 +51,7 @@ Embedded authentication, URL queries and fragments are rejected.
 | Delta Lake table | `scan_delta(path)` with an optional `version` or `timestamp` (Unix milliseconds) |
 | Checkpointed DuckDB file | `scan_duckdb(path, table)` |
 
-Set `POLARS_MAX_THREADS` before importing Polars. A shared scan pool follows the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
+Set `POLARS_MAX_THREADS` before importing Polars. Separate local and network pools each follow the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Retained reads and output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
 
 `scan_parquet` accepts `hive_partitioning`, `hive_schema`, `include_file_paths`,
 `row_index_name`, `row_index_offset`, `n_rows`, `schema`, `missing_columns`
@@ -81,7 +82,7 @@ with pl.Config(engine_affinity=scandal.StreamingEngine()):
 ```
 
 Both local engines use the optimized plan exposed by Polars 2.2. Streaming and
-`scandal.collect(lf)` recognize whole plans. Explicit `engine="in-memory"`
+`scandal.collect(lf)` recognize whole plans. `scandal.collect(lf, engine="in-memory")`
 or `lf.collect(engine=scandal.InMemoryEngine())` can also replace a subtree
 under other Polars operations. Each such replacement materializes a DataFrame.
 The engines support synchronous collection. A plan built by a Polars function

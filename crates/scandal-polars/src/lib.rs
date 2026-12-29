@@ -11,7 +11,7 @@ use scandal::kernel::wrapping_math::WrappingIntMath;
 use scandal::plan::{Emit, FieldOrdinal, RowSet};
 use scandal::scan::{Config, Memory, Query, Sources, Stats, Wanted};
 use scandal::values::Store;
-use scandal_store::{lookup::LocalCheck,now};
+use scandal_store::{lookup::LocalCheck, now};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -31,9 +31,9 @@ mod predicate;
 mod pushdown;
 pub use pushdown::Prepared;
 mod source;
-pub use source::SchemaIssue;
 use driver::{Job, Running};
 pub use files::{Credentials, Settings, Storage};
+pub use source::SchemaIssue;
 
 /// Decode one Polars list literal into its constituent Arrow arrays.
 pub type DecodeList = fn(&[u8]) -> Option<Vec<ArrayRef>>;
@@ -47,8 +47,17 @@ struct Pools {
 
 impl Pools {
     fn new(workers: usize) -> VortexResult<Self> {
-        let build = |name| Builder::new_multi_thread().enable_all().worker_threads(workers).thread_name(name).build();
-        Ok(Self { local: build("scandal-local")?, remote: build("scandal-remote")? })
+        let build = |name| {
+            Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(workers)
+                .thread_name(name)
+                .build()
+        };
+        Ok(Self {
+            local: build("scandal-local")?,
+            remote: build("scandal-remote")?,
+        })
     }
 
     fn for_input(&self, remote: bool) -> &Runtime {
@@ -199,7 +208,9 @@ impl Table {
             Job::Take(..) => None,
         };
         let mut checks = self.checks.clone();
-        let (input, plan) = self.bound.resolve(&self.host, filter, columns, &mut checks)?;
+        let (input, plan) = self
+            .bound
+            .resolve(&self.host, filter, columns, &mut checks)?;
         checks.push(LocalCheck::Files(Arc::clone(&input)));
         for check in &checks {
             check.validate()?;
@@ -352,7 +363,7 @@ mod tests {
     #[test]
     fn local_read_does_not_block_network_progress() {
         let pools = Pools::new(1).unwrap();
-        let (release, wait) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
         let (started, busy) = mpsc::channel();
         let local = pools.for_input(false).spawn(async move {
             started.send(()).unwrap();
@@ -360,7 +371,9 @@ mod tests {
         });
         busy.recv().unwrap();
         let (reply, ready) = mpsc::channel();
-        pools.for_input(true).spawn(async move { let _ = reply.send(()); });
+        pools.for_input(true).spawn(async move {
+            let _ = reply.send(());
+        });
         let progress = ready.recv_timeout(Duration::from_secs(5));
         drop(release);
         pools.local.block_on(local).unwrap();

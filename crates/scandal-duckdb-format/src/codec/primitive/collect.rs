@@ -8,7 +8,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::{DecimalArray, ExtensionArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, DecimalDType, DecimalType};
-use vortex_buffer::Buffer;
+use vortex_buffer::{Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use super::super::BlockPayloadMap;
@@ -28,9 +28,9 @@ impl PrimitiveDecoder {
         blocks: &BlockPayloadMap,
         rows: &RowSet,
         is_bool: bool,
-    ) -> VortexResult<Vec<u8>> {
+    ) -> VortexResult<Buffer<u8>> {
         let cap = usize::try_from(rows.len()).unwrap_or(0);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = blocks.allocator.with_capacity(cap);
         for (seg, local) in overlapping_segments(data_segs, rows) {
             let n = usize::try_from(local.len()).unwrap_or(0);
             let seg_count = usize::try_from(seg.tuple_count)
@@ -42,7 +42,7 @@ impl PrimitiveDecoder {
                         Some(DuckDbStatValue::I8(v)) => v.to_ne_bytes()[0],
                         _ => 0,
                     };
-                    out.resize(out.len() + n, c);
+                    out.push_n(c, n);
                 }
                 DuckDbCompression::Uncompressed => {
                     let b = blocks.segment_slice(seg)?;
@@ -63,16 +63,16 @@ impl PrimitiveDecoder {
                 other => vortex_bail!("Unsupported 1-byte compression {other:?}"),
             }
         }
-        Ok(out)
+        Ok(out.freeze())
     }
 
     pub(super) fn collect_u16(
         data_segs: &[DuckDbSegmentDesc],
         blocks: &BlockPayloadMap,
         rows: &RowSet,
-    ) -> VortexResult<Vec<u16>> {
+    ) -> VortexResult<Buffer<u16>> {
         let cap = usize::try_from(rows.len()).unwrap_or(0);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = blocks.allocator.with_capacity(cap);
         for (seg, local) in overlapping_segments(data_segs, rows) {
             let n = usize::try_from(local.len()).unwrap_or(0);
             let seg_count = usize::try_from(seg.tuple_count)
@@ -84,7 +84,7 @@ impl PrimitiveDecoder {
                         Some(DuckDbStatValue::I16(v)) => u16::from_ne_bytes(v.to_ne_bytes()),
                         _ => 0,
                     };
-                    out.resize(out.len() + n, c);
+                    out.push_n(c, n);
                 }
                 DuckDbCompression::Uncompressed => {
                     let b = blocks.segment_slice(seg)?;
@@ -114,16 +114,16 @@ impl PrimitiveDecoder {
                 other => vortex_bail!("Unsupported 2-byte compression {other:?}"),
             }
         }
-        Ok(out)
+        Ok(out.freeze())
     }
 
     pub(super) fn collect_u32(
         data_segs: &[DuckDbSegmentDesc],
         blocks: &BlockPayloadMap,
         rows: &RowSet,
-    ) -> VortexResult<Vec<u32>> {
+    ) -> VortexResult<Buffer<u32>> {
         let cap = usize::try_from(rows.len()).unwrap_or(0);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = blocks.allocator.with_capacity(cap);
         for (seg, local) in overlapping_segments(data_segs, rows) {
             let n = usize::try_from(local.len()).unwrap_or(0);
             let seg_count = usize::try_from(seg.tuple_count)
@@ -135,7 +135,7 @@ impl PrimitiveDecoder {
                         Some(DuckDbStatValue::I32(v)) => u32::from_ne_bytes(v.to_ne_bytes()),
                         _ => 0,
                     };
-                    out.resize(out.len() + n, c);
+                    out.push_n(c, n);
                 }
                 DuckDbCompression::Uncompressed => {
                     let b = blocks.segment_slice(seg)?;
@@ -165,16 +165,16 @@ impl PrimitiveDecoder {
                 other => vortex_bail!("Unsupported 4-byte integer compression {other:?}"),
             }
         }
-        Ok(out)
+        Ok(out.freeze())
     }
 
     pub(super) fn collect_u64(
         data_segs: &[DuckDbSegmentDesc],
         blocks: &BlockPayloadMap,
         rows: &RowSet,
-    ) -> VortexResult<Vec<u64>> {
+    ) -> VortexResult<Buffer<u64>> {
         let cap = usize::try_from(rows.len()).unwrap_or(0);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = blocks.allocator.with_capacity(cap);
         for (seg, local) in overlapping_segments(data_segs, rows) {
             let n = usize::try_from(local.len()).unwrap_or(0);
             let seg_count = usize::try_from(seg.tuple_count)
@@ -186,7 +186,7 @@ impl PrimitiveDecoder {
                         Some(DuckDbStatValue::I64(v)) => u64::from_ne_bytes(v.to_ne_bytes()),
                         _ => 0,
                     };
-                    out.resize(out.len() + n, c);
+                    out.push_n(c, n);
                 }
                 DuckDbCompression::Uncompressed => {
                     let b = blocks.segment_slice(seg)?;
@@ -216,16 +216,16 @@ impl PrimitiveDecoder {
                 other => vortex_bail!("Unsupported 8-byte integer compression {other:?}"),
             }
         }
-        Ok(out)
+        Ok(out.freeze())
     }
 
     pub(crate) fn collect_u128(
         data_segs: &[DuckDbSegmentDesc],
         blocks: &BlockPayloadMap,
         rows: &RowSet,
-    ) -> VortexResult<Vec<u128>> {
+    ) -> VortexResult<Buffer<u128>> {
         let cap = usize::try_from(rows.len()).unwrap_or(0);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = blocks.allocator.with_capacity(cap);
         for (seg, local) in overlapping_segments(data_segs, rows) {
             let n = usize::try_from(local.len()).unwrap_or(0);
             let seg_count = usize::try_from(seg.tuple_count)
@@ -237,7 +237,7 @@ impl PrimitiveDecoder {
                         Some(DuckDbStatValue::I128(v)) => u128::from_ne_bytes(v.to_ne_bytes()),
                         _ => 0,
                     };
-                    out.resize(out.len() + n, c);
+                    out.push_n(c, n);
                 }
                 DuckDbCompression::Uncompressed => {
                     let b = blocks.segment_slice(seg)?;
@@ -267,16 +267,16 @@ impl PrimitiveDecoder {
                 other => vortex_bail!("Unsupported 16-byte integer compression {other:?}"),
             }
         }
-        Ok(out)
+        Ok(out.freeze())
     }
 
     pub(super) fn collect_f32(
         data_segs: &[DuckDbSegmentDesc],
         blocks: &BlockPayloadMap,
         rows: &RowSet,
-    ) -> VortexResult<Vec<f32>> {
+    ) -> VortexResult<Buffer<f32>> {
         let cap = usize::try_from(rows.len()).unwrap_or(0);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = blocks.allocator.with_capacity(cap);
         for (seg, local) in overlapping_segments(data_segs, rows) {
             let n = usize::try_from(local.len()).unwrap_or(0);
             let seg_count = usize::try_from(seg.tuple_count)
@@ -287,7 +287,7 @@ impl PrimitiveDecoder {
                         Some(DuckDbStatValue::F32(v)) => v,
                         _ => 0.0,
                     };
-                    out.resize(out.len() + n, c);
+                    out.push_n(c, n);
                 }
                 DuckDbCompression::Uncompressed => {
                     let b = blocks.segment_slice(seg)?;
@@ -321,16 +321,16 @@ impl PrimitiveDecoder {
                 other => vortex_bail!("Unsupported FLOAT compression {other:?}"),
             }
         }
-        Ok(out)
+        Ok(out.freeze())
     }
 
     pub(super) fn collect_f64(
         data_segs: &[DuckDbSegmentDesc],
         blocks: &BlockPayloadMap,
         rows: &RowSet,
-    ) -> VortexResult<Vec<f64>> {
+    ) -> VortexResult<Buffer<f64>> {
         let cap = usize::try_from(rows.len()).unwrap_or(0);
-        let mut out = Vec::with_capacity(cap);
+        let mut out = blocks.allocator.with_capacity(cap);
         for (seg, local) in overlapping_segments(data_segs, rows) {
             let n = usize::try_from(local.len()).unwrap_or(0);
             let seg_count = usize::try_from(seg.tuple_count)
@@ -341,7 +341,7 @@ impl PrimitiveDecoder {
                         Some(DuckDbStatValue::F64(v)) => v,
                         _ => 0.0,
                     };
-                    out.resize(out.len() + n, c);
+                    out.push_n(c, n);
                 }
                 DuckDbCompression::Uncompressed => {
                     let b = blocks.segment_slice(seg)?;
@@ -375,7 +375,7 @@ impl PrimitiveDecoder {
                 other => vortex_bail!("Unsupported DOUBLE compression {other:?}"),
             }
         }
-        Ok(out)
+        Ok(out.freeze())
     }
 
     pub(super) fn decode_decimal_column(
@@ -398,10 +398,10 @@ impl PrimitiveDecoder {
         let (values_type, byte_buf) = match (phys_bytes, dec_dt.canonical_values_type()) {
             (2, DecimalType::I8) => {
                 let raw = Self::collect_u16(data_segs, blocks, rows)?;
-                let mut narrowed = Vec::with_capacity(raw.len());
+                let mut narrowed = blocks.allocator.with_capacity(raw.len());
                 match validity {
                     DecodedValidity::NonNullable | DecodedValidity::AllValid => {
-                        for v in raw {
+                        for &v in raw.iter() {
                             let s = i16::from_ne_bytes(v.to_ne_bytes());
                             narrowed.push(
                                 i8::try_from(s)
@@ -410,10 +410,10 @@ impl PrimitiveDecoder {
                         }
                     }
                     DecodedValidity::AllInvalid => {
-                        narrowed.resize(raw.len(), 0i8);
+                        narrowed.push_n(0i8, raw.len());
                     }
                     DecodedValidity::Bitmap(bits) => {
-                        for (i, v) in raw.into_iter().enumerate() {
+                        for (i, v) in raw.iter().enumerate() {
                             if bits.value(i) {
                                 let s = i16::from_ne_bytes(v.to_ne_bytes());
                                 narrowed.push(
@@ -427,23 +427,23 @@ impl PrimitiveDecoder {
                         }
                     }
                 }
-                (DecimalType::I8, Buffer::from(narrowed).into_byte_buffer())
+                (DecimalType::I8, narrowed.freeze().into_byte_buffer())
             }
             (2, DecimalType::I16) => {
                 let raw = Self::collect_u16(data_segs, blocks, rows)?;
-                (DecimalType::I16, Buffer::from(raw).into_byte_buffer())
+                (DecimalType::I16, raw.into_byte_buffer())
             }
             (4, DecimalType::I32) => {
                 let raw = Self::collect_u32(data_segs, blocks, rows)?;
-                (DecimalType::I32, Buffer::from(raw).into_byte_buffer())
+                (DecimalType::I32, raw.into_byte_buffer())
             }
             (8, DecimalType::I64) => {
                 let raw = Self::collect_u64(data_segs, blocks, rows)?;
-                (DecimalType::I64, Buffer::from(raw).into_byte_buffer())
+                (DecimalType::I64, raw.into_byte_buffer())
             }
             (16, DecimalType::I128) => {
                 let raw = Self::collect_u128(data_segs, blocks, rows)?;
-                (DecimalType::I128, Buffer::from(raw).into_byte_buffer())
+                (DecimalType::I128, raw.into_byte_buffer())
             }
             (_, DecimalType::I256) => {
                 vortex_bail!("DuckDB DECIMAL precision > 38 is not supported")
@@ -468,7 +468,7 @@ fn extend_le_run<T, const N: usize>(
     seg_bytes: &[u8],
     run: Range<u64>,
     from_le: impl Fn([u8; N]) -> T,
-    out: &mut Vec<T>,
+    out: &mut BufferMut<T>,
 ) {
     #[expect(clippy::cast_possible_truncation)]
     let start = (run.start as usize) * N;
@@ -511,7 +511,7 @@ pub(super) fn decode_rle<T: Copy>(
     local_rows: &RowSet,
     elem_bytes: usize,
     read_elem: impl Fn(&[u8]) -> T,
-    out: &mut Vec<T>,
+    out: &mut BufferMut<T>,
 ) -> VortexResult<()> {
     vortex_ensure!(seg_bytes.len() >= 8, "Truncated RLE segment header");
     let count_offset = usize::try_from(read_u64_le_infallible(seg_bytes, 0))
@@ -544,7 +544,7 @@ pub(super) fn decode_rle<T: Copy>(
             if ov_s < ov_e {
                 #[expect(clippy::cast_possible_truncation)]
                 let repeat = (ov_e - ov_s) as usize;
-                out.resize(out.len() + repeat, val);
+                out.push_n(val, repeat);
             }
             if target_runs[t_idx].end <= run_end {
                 t_idx += 1;

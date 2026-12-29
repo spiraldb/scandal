@@ -775,8 +775,10 @@ impl Driver for Gather {
     fn scattered(&self) -> bool {
         true
     }
-    fn pack_ranges(&self) -> bool {
-        self.ended.load(Acquire)
+    fn pack_ranges(&self) -> Option<vortex_buffer::BufferAllocatorRef> {
+        self.ended
+            .load(Acquire)
+            .then(|| self.ctx.allocator().clone())
     }
     fn decode_room(&self) -> usize {
         self.headroom()

@@ -23,6 +23,51 @@
 
 using namespace duckdb;
 
+// The C discriminants cross the FFI as a Rust enum. DuckDB leaves 11 unused.
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_CONSTANT_COMPARISON ==
+              static_cast<unsigned>(TableFilterType::LEGACY_CONSTANT_COMPARISON));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_IS_NULL ==
+              static_cast<unsigned>(TableFilterType::LEGACY_IS_NULL));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_IS_NOT_NULL ==
+              static_cast<unsigned>(TableFilterType::LEGACY_IS_NOT_NULL));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_CONJUNCTION_OR ==
+              static_cast<unsigned>(TableFilterType::LEGACY_CONJUNCTION_OR));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_CONJUNCTION_AND ==
+              static_cast<unsigned>(TableFilterType::LEGACY_CONJUNCTION_AND));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_STRUCT_EXTRACT ==
+              static_cast<unsigned>(TableFilterType::LEGACY_STRUCT_EXTRACT));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_OPTIONAL_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_OPTIONAL_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_IN_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_IN_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_DYNAMIC_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_DYNAMIC_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_EXPRESSION_FILTER ==
+              static_cast<unsigned>(TableFilterType::EXPRESSION_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_BLOOM_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_BLOOM_FILTER));
+static_assert(DUCKDB_VX_TABLE_FILTER_TYPE_PREFIX_RANGE_FILTER ==
+              static_cast<unsigned>(TableFilterType::LEGACY_PREFIX_RANGE_FILTER));
+
+extern "C" duckdb_vx_expr duckdb_vx_multi_filter(duckdb_vx_table_filter_set filters, size_t i, size_t *count) {
+    auto &multi = reinterpret_cast<TableFilterSet *>(filters)->GetMultiColumnFilters();
+    if (i >= multi.size()) {
+        return nullptr;
+    }
+    auto &filter = multi[i]->Cast<ExpressionFilter>();
+    *count = filter.column_indexes.size();
+    return reinterpret_cast<duckdb_vx_expr>(filter.expr.get());
+}
+
+extern "C" idx_t duckdb_vx_multi_column(duckdb_vx_table_filter_set filters, size_t i, size_t ref) {
+    auto &multi = reinterpret_cast<TableFilterSet *>(filters)->GetMultiColumnFilters();
+    return multi[i]->Cast<ExpressionFilter>().column_indexes[ref];
+}
+
+extern "C" idx_t duckdb_vx_ref_index(duckdb_vx_expr expr) {
+    return reinterpret_cast<Expression *>(expr)->Cast<BoundReferenceExpression>().Index();
+}
+
 extern "C" idx_t duckdb_vx_table_filter_set_get(duckdb_vx_table_filter_set ffi_filter_set,
                                                 size_t index,
                                                 duckdb_vx_table_filter *table_filter_out) {
@@ -268,7 +313,7 @@ extern "C" uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_n
             }
         } else if (fn.Function().GetName() == BloomFilterScalarFun::NAME) {
             auto &data = fn.BindInfo()->Cast<BloomFilterFunctionData>();
-            if (data.filter && data.filter->IsSealed() && source.IsIntegral() && !source.HasAlias() &&
+            if (data.filter && data.filter->IsSealed() && !source.HasAlias() &&
                 !data.key_type.HasAlias() && supports_key(data.key_type)) {
                 return bind(data, nullptr, data.filter);
             }
@@ -287,7 +332,7 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
     }
     try {
         for (const auto &filter : scope->filters) {
-            if (filter.id != id || GetTypeIdSize(filter.source.InternalType()) != width) {
+            if (filter.id != id || (width && GetTypeIdSize(filter.source.InternalType()) != width)) {
                 continue;
             }
             if (upper && filter.bloom) {
@@ -307,7 +352,15 @@ extern "C" bool duckdb_vx_join_lookup(uint64_t id, const uint8_t *keys, const ui
                 input.ReferenceAndSetType(converted);
                 return true;
             };
-            Vector input(filter.source, const_cast<data_ptr_t>(keys), count);
+            // Width zero passes the exported DuckDB vector, including validity.
+            auto vector = width ? nullptr : reinterpret_cast<const Vector *>(keys);
+            if (vector && (vector->GetType() != filter.source || upper)) {
+                return false;
+            }
+            Vector input(filter.source, vector ? nullptr : const_cast<data_ptr_t>(keys), count);
+            if (vector) {
+                input.Reference(*vector);
+            }
             if (!prepare(input)) {
                 return false;
             }

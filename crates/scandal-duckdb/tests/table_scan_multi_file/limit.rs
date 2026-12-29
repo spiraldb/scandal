@@ -1,4 +1,4 @@
-//! DuckDB still owns LIMIT and OFFSET. Only the bounded scan underneath is optional.
+//! The scan counts exact survivors. DuckDB applies OFFSET and rechecks candidates.
 
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
 use std::sync::atomic::Ordering;

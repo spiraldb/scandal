@@ -1,5 +1,5 @@
 use crate::plan::{AggregateFnVTableExt, ScalarFnVTableExt};
-use crate::plan::{BoundFieldExt, FieldOrdinal, TotalOrderFloatExtremum};
+use crate::plan::{BoundFieldExt, CanonicalFloatExtremum, FieldOrdinal, TotalOrderFloatExtremum};
 use vortex_array::aggregate_fn::combined::Combined;
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
@@ -128,10 +128,16 @@ impl AggRequest {
                     NanPolicy::Propagate
                 },
             }
-        } else if let Some(opts) = f.as_opt::<TotalOrderFloatExtremum>() {
+        } else if let Some(opts) = f
+            .as_opt::<TotalOrderFloatExtremum>()
+            .or_else(|| f.as_opt::<CanonicalFloatExtremum>())
+        {
             Reduction::Extremum {
                 max: opts.is_max,
-                order: NanPolicy::Total(if opts.is_f32 { PType::F32 } else { PType::F64 }),
+                order: NanPolicy::Ordered {
+                    width: if opts.is_f32 { PType::F32 } else { PType::F64 },
+                    canonical: f.is::<CanonicalFloatExtremum>(),
+                },
             }
         } else if let Some(width) = f.as_opt::<super::IntegerSum>() {
             match width {
@@ -299,7 +305,7 @@ pub(crate) enum Reduction {
 pub(crate) enum NanPolicy {
     Skip,
     Propagate,
-    Total(PType),
+    Ordered { width: PType, canonical: bool },
 }
 
 #[derive(Clone, Copy, Debug)]

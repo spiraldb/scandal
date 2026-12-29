@@ -1,4 +1,5 @@
 use super::*;
+use crate::destination::Packed;
 use crate::kernel::project::Evaluated;
 use smallvec::SmallVec;
 use vortex_buffer::ByteBuffer;
@@ -16,6 +17,38 @@ fn extent(b: &ByteBuffer) -> Range<usize> {
     start..start + b.len()
 }
 
+/// Walk buffers in Vortex order, borrowing the page and selection
+/// buffers of a packed stream. No array handles escape the visit.
+pub(crate) fn visit(array: &ArrayRef, owned: bool, f: &mut impl FnMut(&ByteBuffer)) {
+    // Boolean constants serialize an inline scalar on each buffer access.
+    if owned && array.dtype().is_boolean() && array.is::<vortex_array::arrays::Constant>() {
+        return;
+    }
+    if let Some(p) = array.as_opt::<Packed>() {
+        for buf in p.data().buffers() {
+            f(buf)
+        }
+    } else {
+        for buf in array.buffers() {
+            f(&buf)
+        }
+    }
+    for child in array.children_iter() {
+        visit(child, owned, f)
+    }
+}
+
+/// Visible bytes and backing capacities, including the same slices as nbytes.
+pub(crate) fn sizes(array: &ArrayRef) -> (u64, usize) {
+    let mut visible = 0;
+    let mut held = 0;
+    visit(array, false, &mut |b| {
+        visible += b.len() as u64;
+        held += b.backing_capacity()
+    });
+    (visible, held)
+}
+
 /// A codec or projection can return a view of one of its arguments.
 /// Vortex exposes the visible slice, not the allocation's owner. Check
 /// only direct inputs, while the maker still owns them. No bank index.
@@ -29,38 +62,31 @@ pub(crate) fn retain<W>(
     let mut fresh = SmallVec::<[(_, _); 2]>::new();
     let mut made = 0;
     let mut held: Vec<Backing> = vec![];
-    for part in array.depth_first_traversal() {
-        // Boolean validity constants store their scalar inline. Their buffer
-        // is freshly serialized on every access and has no owner to charge.
-        if part.dtype().is_boolean() && part.is::<vortex_array::arrays::Constant>() {
-            continue;
+    visit(array, true, &mut |b| {
+        let capacity = b.backing_capacity();
+        if capacity == 0 {
+            return;
         }
-        for b in part.buffers() {
-            let capacity = b.backing_capacity();
-            if capacity == 0 {
-                continue;
-            }
-            let view = extent(&b);
-            let covers = |r: &Range<usize>| r.start <= view.start && view.end <= r.end;
-            if held.iter().any(|h| covers(&h.view)) {
-                continue;
-            }
-            let credit = if let Some(parent) = inputs.iter().find(|h| covers(&h.view)) {
-                parent.credit.clone()
-            } else if reads.iter().any(|(_, s)| {
-                s.get()
-                    .and_then(|b| b.as_ref().ok())
-                    .is_some_and(|bytes| covers(&extent(&bytes.0)))
-            }) {
-                None
-            } else {
-                made += capacity;
-                fresh.push((held.len(), capacity));
-                None
-            };
-            held.push(Backing { view, credit });
+        let view = extent(b);
+        let covers = |r: &Range<usize>| r.start <= view.start && view.end <= r.end;
+        if held.iter().any(|h| covers(&h.view)) {
+            return;
         }
-    }
+        let credit = if let Some(parent) = inputs.iter().find(|h| covers(&h.view)) {
+            parent.credit.clone()
+        } else if reads.iter().any(|(_, s)| {
+            s.get()
+                .and_then(|b| b.as_ref().ok())
+                .is_some_and(|bytes| covers(&extent(&bytes.0)))
+        }) {
+            None
+        } else {
+            made += capacity;
+            fresh.push((held.len(), capacity));
+            None
+        };
+        held.push(Backing { view, credit });
+    });
     // Admit the whole result before sharing any part. Return the guess
     // before parking so its own refund cannot wake this operation.
     if !estimate.cover(made) {

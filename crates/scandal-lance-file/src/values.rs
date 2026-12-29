@@ -9,6 +9,7 @@ use lance_encoding::compression::BlockDecompressor;
 #[cfg(test)]
 use lance_encoding::data::VariableWidthBlock;
 use lance_encoding::data::{DataBlock, FixedWidthDataBlock};
+use scandal::session::import_array;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::dtype::DType;
 #[cfg(test)]
@@ -172,7 +173,8 @@ fn data(
     Ok(array.build()?)
 }
 
-/// `len` values of the type of `field`.
+/// Import the result of the Lance decompressor, including any buffers
+/// allocated by Arrow while aligning its output.
 pub(crate) fn array(
     block: DataBlock,
     field: &Field,
@@ -186,6 +188,7 @@ pub(crate) fn array(
             .is_none_or(|nulls| field.is_nullable() && nulls.len() == len),
         "{len} Lance values without that many levels"
     );
+    let mut ctx = session.create_execution_ctx();
     let array = match block {
         DataBlock::AllNull(_) => new_null_array(field.data_type(), len),
         // Let the destination validate the offsets and UTF-8 together on the
@@ -215,9 +218,9 @@ pub(crate) fn array(
                 ByteBuffer::from(Bytes::from_owner(values.data)),
                 DType::Utf8(validity.nullability()),
                 validity,
-                &mut session.create_execution_ctx(),
+                &mut ctx,
             )?;
-            return Ok(strings.into_array());
+            return import_array(strings.into_array(), &ctx);
         }
         block => {
             vortex_ensure!(
@@ -232,7 +235,7 @@ pub(crate) fn array(
         field.is_nullable() || array.null_count() == 0,
         "null in a required Lance column"
     );
-    session.arrow().from_arrow_array(array, field)
+    import_array(session.arrow().from_arrow_array(array, field)?, &ctx)
 }
 
 /// Preserve the decoded width of page indices.

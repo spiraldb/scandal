@@ -71,6 +71,11 @@ pub(super) fn convert_table_filters(
     column_id_at: impl Fn(u64) -> usize,
 ) -> Option<Vec<Expression>> {
     let mut filters = FilterConjuncts::default();
+    filters
+        .collect_multi(table_filters, |slot| {
+            bind_data.columns.get(column_id_at(slot))
+        })
+        .ok()?;
     for (scan_index, filter) in table_filters {
         let column_id = column_id_at(scan_index);
         let field = bind_data.columns.get(column_id)?;

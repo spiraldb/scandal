@@ -386,6 +386,7 @@ fn positions_do_not_cross_tables_in_one_file() {
                 Options::from([(key.into(), name.into())]),
             )),
             defaults(),
+            BufferAllocatorRef::static_ref().clone(),
         )
         .unwrap();
         files

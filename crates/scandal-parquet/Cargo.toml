@@ -30,8 +30,9 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+allocator-api2 = "0.2.21"
 vortex-uuid.workspace = true
-scandal = { path = "../scandal", features = ["audit","counters"] }
+scandal = { path = "../scandal", features = ["audit","counters","arrow"] }
 arrow-row = { workspace = true }
 vortex-expr = { workspace = true }
 

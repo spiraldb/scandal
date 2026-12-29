@@ -49,18 +49,20 @@ use vortex_array::arrays::{
     Chunked, ChunkedArray, Constant, ConstantArray, Dict, PrimitiveArray, Struct, StructArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::{DType, FieldName, FieldNames, PType};
+use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{
     ArrayRef, ArrayView, Canonical, ExecutionCtx, IntoArray, match_each_integer_ptype,
 };
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::AnyTemporal;
 
 use crate::fields::apply_bound_rebound;
 use crate::kernel::minute::{Minute, MinuteOp};
+use crate::kernel::output;
 use crate::plan::AggRequest;
 use crate::plan::BoundFieldExt;
 #[cfg(test)]

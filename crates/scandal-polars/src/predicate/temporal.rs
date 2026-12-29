@@ -57,7 +57,8 @@ pub(super) fn lower(x: Expression, ty: &DType, function: &Value) -> Option<Expre
     let ext = ty.as_extension_opt()?;
     if let Some(ts) = ext.metadata_opt::<Timestamp>() {
         if function.as_str() == Some("Date") {
-            return (ts.unit.units_per_day() > TimeUnit::Milliseconds.units_per_day()).then(|| timestamp_to_date(x));
+            return (ts.unit.units_per_day() > TimeUnit::Milliseconds.units_per_day())
+                .then(|| timestamp_to_date(x));
         }
         if let Some(zone) = function.pointer("/ConvertTimeZone/inner") {
             return Some(convert_time_zone(x, zone.as_str()?.to_owned()));

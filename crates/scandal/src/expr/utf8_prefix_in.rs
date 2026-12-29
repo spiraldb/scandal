@@ -263,7 +263,7 @@ fn execute_utf8_prefix_in(
     let vbv = input.execute::<VarBinViewArray>(ctx)?;
     let validity = vbv.validity()?;
     let resolved = vbv.resolved_views();
-    let mut bits = BitBufferMut::with_capacity(len);
+    let mut bits = BitBufferMut::with_capacity_in(len, ctx.allocator().clone());
 
     if opts.all_ascii && opts.prefix_len <= 4 {
         let views = resolved.views();

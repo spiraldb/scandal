@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 
 use crate::default_scandal_session;
 
-use scandal::lookup::{Lookup, AsyncHost};
+use scandal::lookup::{AsyncHost, Lookup};
 use scandal::scan::LinkEstimate;
 use scandal::values::Store;
 
@@ -113,7 +113,10 @@ impl ObjectStore for Gate {
             tokio::task::yield_now().await;
         }
         if options.head && self.fails.load(SeqCst) {
-            return Err(object_store::Error::Generic {store: "gate",source:"head unavailable".into()});
+            return Err(object_store::Error::Generic {
+                store: "gate",
+                source: "head unavailable".into(),
+            });
         }
         if options.head {
             self.heads.fetch_add(1, SeqCst);
@@ -144,7 +147,8 @@ impl ObjectStore for Gate {
         self.waits.fetch_add(1, SeqCst);
         if self.fails.load(SeqCst) {
             return Box::pin(futures::stream::iter([Err(object_store::Error::Generic {
-                store: "gate", source: "list unavailable".into(),
+                store: "gate",
+                source: "list unavailable".into(),
             })]));
         }
         self.inner.list(prefix)
@@ -708,17 +712,42 @@ async fn lookup_link_follows_the_resolved_object() -> Result<()> {
         }
     }
     gate.put(&"folder/a b".into(), vec![1; 32].into()).await?;
-    let entries = host.list("gate://disk/folder").await.map_err(crate::to_df)?;
+    let entries = host
+        .list("gate://disk/folder")
+        .await
+        .map_err(crate::to_df)?;
     assert_eq!(entries[0].path, "gate://disk/folder/a%20b");
-    let lookup = Lookup::whole(entries[0].path.clone(), |_| Ok(Cell::ready(())), |_| Ok(Lookup::Ready(())));
+    let lookup = Lookup::whole(
+        entries[0].path.clone(),
+        |_| Ok(Cell::ready(())),
+        |_| Ok(Lookup::Ready(())),
+    );
     let pending = host.pending(&lookup);
     host.resume(&pending);
-    let files = host.files(vec![entries[0].path.clone()]).map_err(crate::to_df)?;
-    assert_eq!(files.0.pinned[0].get().unwrap().revision, entries[0].revision.clone().unwrap());
+    let files = host
+        .files(vec![entries[0].path.clone()])
+        .map_err(crate::to_df)?;
+    assert_eq!(
+        files.0.pinned[0].get().unwrap().revision,
+        entries[0].revision.clone().unwrap()
+    );
     gate.fails.store(true, SeqCst);
     let path = "gate://disk/list";
-    assert!(host.list(path).await.err().unwrap().to_string().contains("list unavailable"));
-    assert!(host.sizes(&[path.into()]).await.unwrap_err().to_string().contains("head unavailable"));
+    assert!(
+        host.list(path)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("list unavailable")
+    );
+    assert!(
+        host.sizes(&[path.into()])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("head unavailable")
+    );
     Ok(())
 }
 

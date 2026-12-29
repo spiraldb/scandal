@@ -8,7 +8,7 @@ pub mod validity;
 
 use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use scandal::kernel::RowSet;
@@ -20,12 +20,27 @@ use crate::catalog::{DuckDbColumnDef, DuckDbColumnSegments, DuckDbSegmentDesc};
 use crate::types::DuckDbType;
 
 /// Zero-copy checksum-verified map of physical DuckDB data block payloads (`block_id -> 262,136B ByteBuffer`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BlockPayloadMap {
+    allocator: BufferAllocatorRef,
     blocks: FxHashMap<i64, ByteBuffer>,
 }
 
+#[cfg(test)]
+impl Default for BlockPayloadMap {
+    fn default() -> Self {
+        Self::new(BufferAllocatorRef::statically_allocated())
+    }
+}
+
 impl BlockPayloadMap {
+    pub(crate) fn new(allocator: BufferAllocatorRef) -> Self {
+        Self {
+            allocator,
+            blocks: FxHashMap::default(),
+        }
+    }
+
     /// Inserts a zero-copy checksum-verified block payload (`header_size` already stripped).
     pub fn insert(&mut self, block_id: i64, payload: ByteBuffer) {
         self.blocks.insert(block_id, payload);

@@ -12,6 +12,9 @@ use scandal::plan::{Cell, ColumnPlan as Plan, Step};
 use vortex_array::IntoArray;
 use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable};
+use vortex_array::memory::MemorySessionExt;
+use vortex_array::validity::Validity;
+use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
 use super::{Window, values::Payload};
@@ -60,6 +63,7 @@ impl Window {
                         meta,
                         &values.dtype,
                         &values.dtype,
+                        pack.footer.session.allocator(),
                     ));
                 }
             }
@@ -181,6 +185,7 @@ impl Window {
                     meta,
                     &values.dtype,
                     &values.dtype,
+                    pack.footer.session.allocator(),
                 ));
                 continue;
             }
@@ -242,7 +247,8 @@ impl Window {
             "inconsistent Parquet levels"
         );
         weight += lists.offsets.len() * 8 + lists.valid.len() + flags.as_ref().map_or(0, Vec::len);
-        let valid = |bits: Vec<bool>| Plan::resident(validity(&bits));
+        let valid =
+            |bits: Vec<bool>| Plan::resident(validity(&bits, pack.footer.session.allocator()));
         weight += parents.iter().map(Vec::len).sum::<usize>();
         let column = Column {
             parents: parents.into_iter().map(valid).collect(),
@@ -272,16 +278,20 @@ impl Column {
         )
     }
 
-    pub(super) fn valid(&self) -> vortex_array::ArrayRef {
-        validity(&self.lists.valid)
+    pub(super) fn valid(&self, allocator: BufferAllocatorRef) -> vortex_array::ArrayRef {
+        validity(&self.lists.valid, allocator)
     }
 }
 
-fn validity(bits: &[bool]) -> vortex_array::ArrayRef {
+fn validity(bits: &[bool], allocator: BufferAllocatorRef) -> vortex_array::ArrayRef {
     // A reduction allows vectorization even when the entire mask is true.
     if bits.iter().fold(true, |all, &v| all & v) {
         ConstantArray::new(true, bits.len()).into_array()
     } else {
-        BoolArray::from_iter(bits.iter().copied()).into_array()
+        BoolArray::new(
+            BitBuffer::collect_bool_in(bits.len(), |i| bits[i], allocator),
+            Validity::NonNullable,
+        )
+        .into_array()
     }
 }

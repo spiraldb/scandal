@@ -241,6 +241,8 @@ impl Read {
     }
 
     /// From any thread. The time is on the clock that is given to [`Worker::step`].
+    /// Supply bytes backed by the session allocator. A zero-copy result
+    /// retains the read and its memory credit until the host releases it.
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
         match self.completion.take() {
             Some(Completion::Bind(bind)) => bind.finish(self.span, Some(result)),

@@ -7,7 +7,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-use super::{AggRequest, GroupScratch, Slots};
+use super::{AggRequest, GroupScratch, Slots, output};
 
 pub(super) fn eval_group_by(
     batch: &ArrayRef,
@@ -48,12 +48,13 @@ pub(super) fn eval_group_by(
     let active: Vec<_> = (0..counts.len())
         .filter(|&slot| counts[slot] != 0)
         .collect();
-    let keys = if key.dtype().is_nullable() {
-        BoolArray::from_iter(active.iter().map(|&slot| (slot != 2).then_some(slot == 1)))
-    } else {
-        BoolArray::from_iter(active.iter().map(|&slot| slot == 1))
-    };
+    let keys = output::booleans(
+        ctx.allocator(),
+        active.iter().map(|&slot| (slot != 2).then_some(slot == 1)),
+        key.dtype().nullability(),
+    );
     Slots {
+        alloc: ctx.allocator().clone(),
         rows,
         counts: &counts,
         active: &active,

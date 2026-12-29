@@ -107,7 +107,7 @@ impl LongStrings {
 
     fn leaf(self: &Arc<Self>, at: usize, row_ends: &[u64]) -> VortexResult<Arc<Plan>> {
         let run = &self.runs[at];
-        self.contents(at, row_ends[at] - run.start, Payloads::default())
+        self.contents(at, row_ends[at] - run.start, Payloads::new(&self.column))
     }
 
     /// Each pointer reveals another shared dependency. The prefix is an immutable input

@@ -30,18 +30,28 @@ impl fmt::Display for TotalOrderFloatOpts {
     }
 }
 
-/// Host `AggregateFnVTable` implementing Arrow / DataFusion / DuckDB IEEE-754 `totalOrder`
-/// `MIN` and `MAX` (`-Inf < finite < -0.0 < +0.0 < +Inf < +NaN`).
+/// Floating-point extrema for hosts using canonical or bitwise order.
 #[derive(Clone, Debug)]
-pub struct TotalOrderFloatExtremum;
+pub struct FloatExtremum<const CANONICAL: bool>;
 
-impl AggregateFnVTable for TotalOrderFloatExtremum {
+/// IEEE total order on bit patterns, including NaN signs and payloads.
+pub type TotalOrderFloatExtremum = FloatExtremum<false>;
+#[allow(non_upper_case_globals)]
+pub const TotalOrderFloatExtremum: TotalOrderFloatExtremum = FloatExtremum;
+
+/// All NaNs compare equal above infinity. Both signs of zero compare equal.
+pub type CanonicalFloatExtremum = FloatExtremum<true>;
+#[allow(non_upper_case_globals)]
+pub const CanonicalFloatExtremum: CanonicalFloatExtremum = FloatExtremum;
+
+impl<const CANONICAL: bool> AggregateFnVTable for FloatExtremum<CANONICAL> {
     type Options = TotalOrderFloatOpts;
     type Partial = TotalOrderFloatPartial;
 
     fn id(&self) -> AggregateFnId {
         static ID: CachedId = CachedId::new("scandal.total_order_float_extremum");
-        *ID
+        static CANONICAL_ID: CachedId = CachedId::new("scandal.canonical_float_extremum");
+        if CANONICAL { *CANONICAL_ID } else { *ID }
     }
 
     fn serialize(&self, options: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
@@ -132,10 +142,10 @@ impl AggregateFnVTable for TotalOrderFloatExtremum {
         match second {
             TotalOrderFloatPartial::Empty => {}
             TotalOrderFloatPartial::F32(v) => {
-                TotalOrderFloatPartial::update_f32(&mut first, v, args.options.is_max)
+                TotalOrderFloatPartial::update_f32(&mut first, v, args.options.is_max, CANONICAL)
             }
             TotalOrderFloatPartial::F64(v) => {
-                TotalOrderFloatPartial::update_f64(&mut first, v, args.options.is_max)
+                TotalOrderFloatPartial::update_f64(&mut first, v, args.options.is_max, CANONICAL)
             }
         }
         Ok(first)
@@ -201,9 +211,14 @@ impl AggregateFnVTable for TotalOrderFloatExtremum {
                 for (idx, &v) in prim.as_slice::<f32>().iter().enumerate() {
                     if all_valid || valid_mask.value(idx) {
                         if args.options.is_f32 {
-                            TotalOrderFloatPartial::update_f32(partial, v, is_max);
+                            TotalOrderFloatPartial::update_f32(partial, v, is_max, CANONICAL);
                         } else {
-                            TotalOrderFloatPartial::update_f64(partial, f64::from(v), is_max);
+                            TotalOrderFloatPartial::update_f64(
+                                partial,
+                                f64::from(v),
+                                is_max,
+                                CANONICAL,
+                            );
                         }
                     }
                 }
@@ -213,9 +228,11 @@ impl AggregateFnVTable for TotalOrderFloatExtremum {
                 for (idx, &v) in prim.as_slice::<f64>().iter().enumerate() {
                     if all_valid || valid_mask.value(idx) {
                         if args.options.is_f32 {
-                            TotalOrderFloatPartial::update_f32(partial, v as f32, is_max);
+                            TotalOrderFloatPartial::update_f32(
+                                partial, v as f32, is_max, CANONICAL,
+                            );
                         } else {
-                            TotalOrderFloatPartial::update_f64(partial, v, is_max);
+                            TotalOrderFloatPartial::update_f64(partial, v, is_max, CANONICAL);
                         }
                     }
                 }

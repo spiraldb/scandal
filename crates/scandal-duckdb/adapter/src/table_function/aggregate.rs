@@ -43,13 +43,6 @@ pub(super) fn can_push_projection_aggregate(
         return false;
     };
 
-    // duckdb's min() returns nan only when every value is nan.
-    // vortex's min() either ignores or counts nans.
-    // See slt/duckdb/nan_aggregates.slt.
-    if *aggregate == PushedAggregate::Min && dtype.is_float() {
-        return false;
-    }
-
     // Match the bound DuckDB overload. Leave unsigned casts, decimal
     // overflow and temporal averages to DuckDB.
     if matches!(aggregate, PushedAggregate::Sum | PushedAggregate::Mean) {

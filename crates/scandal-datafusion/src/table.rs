@@ -20,6 +20,7 @@ use scandal::plan::{Directory, Plan};
 use scandal::scan::Memory;
 use scandal::values::Store;
 use vortex_array::ExecutionCtx;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
@@ -232,7 +233,8 @@ impl ScandalTable {
         let (places, metadata): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
         let concurrency = state.map_or(1, |s| s.config().target_partitions());
         crate::lookup::check(state, &places, &formats, table.as_ref(), &session, &store).await?;
-        let files = Files::new(places, store, table, formats).map_err(to_df)?;
+        let files =
+            Files::new(places, store, table, formats, session.allocator()).map_err(to_df)?;
         files.pin_listing(metadata).map_err(to_df)?;
         let mut ctx = ExecutionCtx::new(session.clone());
         let load = |i| files.load(i, &session, Arc::clone(&bank));

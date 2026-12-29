@@ -284,12 +284,32 @@ pub(crate) fn bind_output(
     };
 
     // Aggregate GETs already absorbed their filters and reindexed their slots.
+    let mut predicates = Cow::Borrowed(&bind_data.filters);
+    if use_scandal
+        && bind_data.grouped_agg().is_some()
+        && let Some(reduction) = &bind_data.reduction
+        && let Some(filters) = init_input.table_filter_set()
+    {
+        // Only optional hints arrive after reduction pushdown. ScanDAL
+        // checks their dependencies against the group keys.
+        for (slot, filter) in filters {
+            let Some(&id) = reduction.input_slots.get(usize::try_from(slot)?) else {
+                continue;
+            };
+            let Some(field) = bind_data.columns.get(usize::try_from(id)?) else {
+                continue;
+            };
+            let mut terms = crate::convert::FilterConjuncts::default();
+            terms.collect_table_filter(filter, &field.name, &bind_data.dtype)?;
+            predicates.to_mut().advisory.extend(terms.advisory);
+        }
+    }
     let (filter, dynamic_elem_filters, advisory) = Filter::new_with_unnest(
         rows.then(|| init_input.table_filter_set()).flatten(),
         init_input.column_ids(),
         &bind_data.columns,
-        &bind_data.filters,
-        use_scandal && expansion.is_none(),
+        &predicates,
+        use_scandal,
         &bind_data.dtype,
         expansion.as_ref().map(|(u, _, elem)| (u.storage_idx, elem)),
     )?;
@@ -347,12 +367,7 @@ pub(crate) fn bind_output(
     } else {
         Emit::Project(optimize_and_bind(projection, &bind_data.dtype)?)
     };
-    Ok((
-        filter,
-        if rows { advisory } else { None },
-        emit,
-        file_row_number_column_pos,
-    ))
+    Ok((filter, advisory, emit, file_row_number_column_pos))
 }
 
 #[cfg(feature = "_extension")]

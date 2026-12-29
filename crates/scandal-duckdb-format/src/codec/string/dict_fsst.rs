@@ -1,9 +1,7 @@
 //! `DictFsst` header parsing, overflow-chain string reads, and selection helpers.
 
 use scandal::kernel::RowSet;
-use vortex_array::builders::VarBinViewBuilder;
-use vortex_array::dtype::DType;
-use vortex_buffer::BufferAllocatorRef;
+use vortex_buffer::{BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use super::super::BlockPayloadMap;
@@ -100,18 +98,16 @@ pub(super) fn unpack_selected_u32_codes(
     seg_count: usize,
     width: u8,
     local_rows: &RowSet,
-    sel_len: usize,
-) -> VortexResult<Vec<u32>> {
-    if sel_len == 0 {
-        return Ok(Vec::new());
-    }
+    allocator: &BufferAllocatorRef,
+) -> VortexResult<BufferMut<u32>> {
+    let sel_len = usize::try_from(local_rows.len())?;
     if width == 0 {
-        return Ok(vec![0u32; sel_len]);
+        return Ok(allocator.zeroed(sel_len));
     }
     let bytes_per_group = 4 * usize::from(width);
     let mut group_vals = [0u32; 32];
     let mut cached_group = usize::MAX;
-    let mut out = Vec::with_capacity(sel_len);
+    let mut out = allocator.with_capacity(sel_len);
 
     for r in local_rows.to_runs_vec() {
         #[expect(clippy::cast_possible_truncation)]
@@ -221,11 +217,6 @@ pub(super) fn overflow_missing_block(
         block = i64::from_ne_bytes(read_u64_le_infallible(payload, space).to_ne_bytes());
     }
     vortex_bail!("Overflow string block chain cycle")
-}
-
-#[inline]
-pub(super) fn new_vbv_builder(dtype: DType, capacity: usize) -> VarBinViewBuilder {
-    VarBinViewBuilder::with_capacity_in(dtype, capacity, BufferAllocatorRef::statically_allocated())
 }
 
 pub(super) fn apply_validity_to_zero_code(codes: &mut [u32], validity: &DecodedValidity) {

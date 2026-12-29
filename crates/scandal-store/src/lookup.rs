@@ -1,17 +1,18 @@
 //! Resolve table lookups using the host's storage namespace.
 use crate::{Directory, Files, Location, ObjectUrl, Version};
-use scandal::lookup::Lookup;
 use futures::{TryStreamExt, future::try_join_all};
 use object_store::{ObjectMeta, ObjectStoreExt};
 use parking_lot::Mutex;
 use scandal::format::Formats;
+use scandal::lookup::Lookup;
 use scandal::lookup::{AsyncHost, Entry, Parser, Value};
 use scandal::plan::{Cell, Plan};
 use scandal::scan::Memory;
 use scandal::values::Store;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::path::PathBuf;
+use std::sync::Arc;
+use vortex_array::memory::MemorySessionExt;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -33,8 +34,9 @@ impl LocalCheck {
     pub fn validate(&self) -> VortexResult<()> {
         match self {
             Self::Files(files) => files.check_local(),
-            Self::Size(path, version) if &Self::version(path)? != version =>
-                Err(vortex_err!("file changed since bind: {}", path.display())),
+            Self::Size(path, version) if &Self::version(path)? != version => {
+                Err(vortex_err!("file changed since bind: {}", path.display()))
+            }
             Self::Size(..) => Ok(()),
         }
     }
@@ -95,6 +97,7 @@ impl<'a> Resolver<'a> {
             list,
             Arc::clone(&self.store),
             self.formats.clone(),
+            self.session.allocator(),
         ))
     }
     async fn listing(&self, path: &str) -> VortexResult<Vec<Entry>> {
@@ -134,11 +137,7 @@ impl<'a> Resolver<'a> {
         };
         let mut stream = store.list(Some(dir.prefix()));
         let mut paths = Vec::new();
-        while let Some(entry) = stream
-            .try_next()
-            .await
-            .map_err(|e| dir.error(e))?
-        {
+        while let Some(entry) = stream.try_next().await.map_err(|e| dir.error(e))? {
             if entry.location.parent().as_ref() == Some(dir.prefix()) {
                 let url = ObjectUrl::listed_url(dir.get_url(), &entry)?;
                 let size = entry.size;
@@ -160,12 +159,14 @@ impl<'a> Resolver<'a> {
         match (self.locate)(path)? {
             Location::Path(p) => {
                 let (path, version) = tokio::task::spawn_blocking(move || {
-                    LocalCheck::version(&p).map(|version| (p,version))
-                }).await.map_err(|e| vortex_err!("{e}"))??;
+                    LocalCheck::version(&p).map(|version| (p, version))
+                })
+                .await
+                .map_err(|e| vortex_err!("{e}"))??;
                 let size = version.as_ref().map(|v| v.len());
-                self.local.lock().push(LocalCheck::Size(path,version));
+                self.local.lock().push(LocalCheck::Size(path, version));
                 Ok(size)
-            },
+            }
             Location::Object(store, url) => match store.head(url.prefix()).await {
                 Ok(meta) => Ok(Some(meta.size)),
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -180,11 +181,18 @@ impl<'a> Resolver<'a> {
             .map(|p| (self.locate)(p))
             .collect::<VortexResult<_>>()?;
         let list = Files::directory(locations, &[]);
-        let files = Files::snapshot(list, Arc::clone(&self.store), self.formats.clone());
+        let files = Files::snapshot(
+            list,
+            Arc::clone(&self.store),
+            self.formats.clone(),
+            self.session.allocator(),
+        );
         let listed = self.listed.lock();
         files.pin_listing(paths.iter().map(|p| listed.get(p).cloned()))?;
         if files.4 {
-            self.local.lock().push(LocalCheck::Files(Arc::clone(&files)));
+            self.local
+                .lock()
+                .push(LocalCheck::Files(Arc::clone(&files)));
         }
         Ok(files)
     }

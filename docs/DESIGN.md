@@ -150,7 +150,7 @@ For bind-time footers and table listings, `seam::Load` uses the same `Read` toke
 
 A physical position identifies a file and physical row within the `Directory` bound at open time. Deletes leave holes without renumbering. A saved position remains valid only for the same ordered file names and revisions; overwriting files in place is unsupported.
 
-SQL exposes a position column only when requested. Literal position predicates restrict `Query::rows`. DataFusion rewrites bare inner equalities on the position column into `Gather` (`PositionJoin` / `Take`); DuckDB exposes `scandal_take_*` table functions.
+SQL exposes a position column only when requested. Literal position predicates restrict `Query::rows`. Both DataFusion (`PositionJoin` / `Take`) and DuckDB (take operator and `scandal_take_*` table functions) rewrite bare inner equalities on a bound position column into `Gather`.
 
 `Gather` is a separate operator from `Scan` because unioning announced batches into a full-file scan delays the first batch behind full planning and retains excess decoded memory. It shares reads and decodes across announced batches of arbitrary positions. Complete aligned resident columns share a scatter map; gaps, partial coverage, and deletes go through the plan, expanding only to codec blocks (`Codec::block_end`) wanted by announced users within available credit. Deliveries preserve duplicate input positions and report missing input ordinals.
 

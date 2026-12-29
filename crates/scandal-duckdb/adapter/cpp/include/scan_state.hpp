@@ -21,6 +21,7 @@ struct VortexBindResult {
     bool union_by_name = false;
 };
 
+void plan_position_joins(Binder &binder, unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &node);
 bool has_ordinality(const LogicalGet &get);
 bool is_table_scan(const BoundTableFunction &function);
 void set_table_scan_limit(FunctionData *bind_data, idx_t output_limit);

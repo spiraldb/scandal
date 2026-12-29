@@ -53,7 +53,9 @@ impl Names {
         let mut fields: Vec<Vec<DType>> = vec![];
         let mut indices = FxHashMap::default();
         for (file, ty) in types.iter().enumerate() {
-            let Some(schema) = TargetField::members(ty, first) else { continue };
+            let Some(schema) = TargetField::members(ty, first) else {
+                continue;
+            };
             for (name, child) in schema.names().iter().zip(schema.fields()) {
                 let (index, last) = indices.entry(self.key(name)).or_insert((names.len(), None));
                 vortex_ensure!(last.replace(file) != Some(file), "ambiguous field {name}");

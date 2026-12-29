@@ -54,7 +54,7 @@ impl Codec for Half {
     }
 
     fn open(&self, part: u32, inputs: Bound<'_, Blocks>) -> VortexResult<Opening<Self>> {
-        let mut blocks = Payloads::default();
+        let mut blocks = Payloads::new(&self.column);
         for (id, block) in self
             .column
             .half(part as usize, self.valid)
@@ -72,8 +72,8 @@ impl Codec for Half {
         ))
     }
 
-    fn decode(&self, run: Run<'_, Segment>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let (rows, blocks) = Column::selected(run)?;
+    fn decode(&self, run: Run<'_, Segment>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let (rows, blocks) = Column::selected(run, ctx)?;
         let segments = &self.column.segments;
         if self.valid {
             let valid = ValidityDecoder::decode_column_validity(

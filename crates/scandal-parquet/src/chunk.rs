@@ -23,8 +23,9 @@ use scandal::plan::{
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
+use vortex_array::memory::MemorySessionExt;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
 use crate::dictionary::{Codes, Dictionary};
@@ -158,6 +159,7 @@ impl Chunk {
                 self.meta(),
                 &self.dtype,
                 &self.output,
+                self.footer.session.allocator(),
             );
             Self {
                 dictionary: Some(dictionary),
@@ -247,6 +249,7 @@ impl Chunk {
                     self.meta(),
                     &self.dtype,
                     &self.output,
+                    self.footer.session.allocator(),
                 ));
                 continue;
             };
@@ -359,7 +362,7 @@ impl Chunk {
     /// Encodings that the page decoder does not know.
     pub(crate) fn decode_whole(&self, raw: &Bytes) -> VortexResult<ArrayRef> {
         let array = try_decode_flat_column_via_array_reader(
-            BufferAllocatorRef::static_ref(),
+            &self.footer.session.allocator(),
             &Arc::new(self.meta().clone()),
             &self.column,
             &self.dtype,
@@ -371,7 +374,10 @@ impl Chunk {
             &[(self.bytes.clone(), raw.clone())],
         )?
         .ok_or_else(|| vortex_err!("Parquet column {} cannot be decoded", self.column.path()))?;
-        self.promote(array)
+        scandal::session::import_array(
+            self.promote(array)?,
+            &self.footer.session.create_execution_ctx(),
+        )
     }
 
     fn promote(&self, array: ArrayRef) -> VortexResult<ArrayRef> {
@@ -516,6 +522,7 @@ impl Codec for Pages {
             if selected == mask.true_count()
                 && encoding == Encoding::PLAIN
                 && let Some(a) = try_decode_single_plain_zero_copy(
+                    ctx.allocator(),
                     layout,
                     &values,
                     n,
