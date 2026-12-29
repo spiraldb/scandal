@@ -35,6 +35,11 @@ impl TableBindState {
         }
         // File replacement invalidates even proofs that can remove the GET.
         self.source.query?;
+        // A pushed projection can replace a physical field with a different type.
+        let root = usize::try_from(*path.first()?).ok()?;
+        if self.bind.columns.get(root)?.projection_expr.is_some() {
+            return None;
+        }
         let mut dtype = self.bind.dtype.clone();
         let mut nullable_parent = false;
         let path = path
