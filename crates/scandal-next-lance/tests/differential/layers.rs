@@ -112,6 +112,14 @@ fn array(
             let child = if shape == Shape::FixedStructs {
                 let values = array(rng, version, items, depth - 2, false);
                 pair(rng, values)
+            } else if depth >= 2 && rng.below(2) == 0 {
+                let values = numbers(rng, 2 * items);
+                Arc::new(FixedSizeListArray::new(
+                    field("item", &values),
+                    2,
+                    values,
+                    Some(validity(rng, items)),
+                )) as ArrayRef
             } else {
                 numbers(rng, items)
             };
@@ -167,6 +175,26 @@ fn array(
             }
         }
     }
+}
+
+// The writer can expand fixed-size struct items under populated lists.
+fn repeated_structs(rng: &mut Rng, rows: usize) -> ArrayRef {
+    let lengths = (0..rows).map(|_| 1 + rng.below(4)).collect::<Vec<_>>();
+    let items = lengths.iter().sum::<usize>();
+    let values = numbers(rng, items * 2);
+    let child = pair(rng, values);
+    let fixed = Arc::new(FixedSizeListArray::new(
+        field("item", &child),
+        2,
+        child,
+        Some(validity(rng, items)),
+    )) as ArrayRef;
+    Arc::new(ListArray::new(
+        field("item", &fixed),
+        OffsetBuffer::from_lengths(lengths),
+        fixed,
+        None,
+    ))
 }
 
 // Each long row exceeds the page target and spans many mini-blocks. Lance splits
@@ -225,6 +253,8 @@ fn nested_schemas() {
         let depth = 1 + rng.below(4);
         let values = if long {
             long_lists(&mut rng, rows)
+        } else if version == ConcreteFileVersion::V2_2 && seed % 32 == 1 {
+            repeated_structs(&mut rng, rows)
         } else {
             array(&mut rng, version, rows, depth, false)
         };
