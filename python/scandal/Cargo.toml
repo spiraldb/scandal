@@ -20,6 +20,7 @@ vortex.workspace = true
 vortex-file.workspace = true
 vortex-session.workspace = true
 pyo3 = "0.30"
+mimalloc = { version = "0.1", features = ["local_dynamic_tls"] }
 
 [lints]
 workspace = true
