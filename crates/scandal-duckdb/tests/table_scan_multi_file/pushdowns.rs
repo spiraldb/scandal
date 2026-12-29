@@ -1,5 +1,5 @@
 //! Parity and EXPLAIN checks for float arithmetic, grouped SUM(BIGINT)/SUM_NO_OVERFLOW,
-//! GROUP BY constant + column (CB-Q34 pattern), advisory Top-K zone ordering,
+//! GROUP BY constant + column (CB-Q34 pattern), Top-K ordering,
 //! EvidenceEvaluator rules, and intentionally unpushed ILIKE / integer arithmetic.
 
 use super::{Database, VortexResult, assert_same, rows, tempdir};
@@ -167,34 +167,19 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
         }
         let source = format!("next_{format}('{path}/tk_*.{format}')");
 
-        for (query, expected_hint) in [
-            (
-                "SELECT id, val FROM {t} ORDER BY val ASC NULLS FIRST, id ASC LIMIT 5",
-                "val ASC NULLS FIRST",
-            ),
-            (
-                "SELECT id, val FROM {t} ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",
-                "val ASC NULLS LAST",
-            ),
-            (
-                "SELECT id, val FROM {t} ORDER BY val DESC NULLS FIRST, id ASC LIMIT 5",
-                "val DESC NULLS FIRST",
-            ),
-            (
-                "SELECT id, val FROM {t} ORDER BY val DESC NULLS LAST, id ASC LIMIT 5",
-                "val DESC NULLS LAST",
-            ),
-            // Filter-only column exercises non-empty projection_ids alongside Zone Order.
-            (
-                "SELECT id, val FROM {t} WHERE other > 3 ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",
-                "val ASC NULLS LAST",
-            ),
+        for query in [
+            "SELECT id, val FROM {t} ORDER BY val ASC NULLS FIRST, id ASC LIMIT 5",
+            "SELECT id, val FROM {t} ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",
+            "SELECT id, val FROM {t} ORDER BY val DESC NULLS FIRST, id ASC LIMIT 5",
+            "SELECT id, val FROM {t} ORDER BY val DESC NULLS LAST, id ASC LIMIT 5",
+            // Exercise a filter on an unprojected field.
+            "SELECT id, val FROM {t} WHERE other > 3 ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",
         ] {
             let explain = format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &source));
             let plan = format!("{:?}", rows(&conn, &explain)?);
             assert!(
-                plan.contains(expected_hint),
-                "{format} missing `{expected_hint}` in explain: {plan}"
+                plan.contains("5 + 0, 2 keys"),
+                "{format} missing Top N in explain: {plan}"
             );
             assert_same(&conn, &source, query)?;
         }

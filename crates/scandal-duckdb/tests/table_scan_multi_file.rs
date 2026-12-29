@@ -105,6 +105,48 @@ fn assert_same(conn: &ConnectionRef, source: &str, query: &str) -> VortexResult<
 }
 
 #[test]
+fn grouped_distinct_uses_parallel_scans_with_insertion_order_enabled() -> VortexResult<()> {
+    // Count the workers of only this scan, isolated from other test threads.
+    const CHILD: &str = "SCANDAL_DISTINCT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "grouped_distinct_uses_parallel_scans_with_insertion_order_enabled",
+            ])
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let workers = &scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS.next_workers;
+    let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    write_files(&conn, dir.path())?;
+    let source = format!("next_vortex('{}/*.vortex')", dir.path().display());
+    conn.query("SET preserve_insertion_order=true")?;
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads={threads}"))?;
+        let before = workers.load(Ordering::Relaxed);
+        assert_same(
+            &conn,
+            &source,
+            "SELECT cat, count(DISTINCT id % 10000) AS n, sum(id) FROM {t} \
+             GROUP BY cat ORDER BY n DESC, cat LIMIT 5",
+        )?;
+        let finished = workers.load(Ordering::Relaxed) - before;
+        if threads == 1 {
+            assert_eq!(finished, 1);
+        } else {
+            assert!(finished > 1, "grouped scan ran serially");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn first_and_any_value_differ_on_leading_null() -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
     let db = Database::open_in_memory()?;
@@ -597,6 +639,7 @@ struct FileServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     gets: Arc<AtomicUsize>,
+    heads: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -611,6 +654,8 @@ impl FileServer {
         let server_stop = Arc::clone(&stop);
         let gets = Arc::new(AtomicUsize::new(0));
         let server_gets = Arc::clone(&gets);
+        let heads = Arc::new(AtomicUsize::new(0));
+        let server_heads = Arc::clone(&heads);
         let gate = Arc::new(Gate::default());
         let server_gate = Arc::clone(&gate);
         let thread = std::thread::spawn(move || {
@@ -619,8 +664,11 @@ impl FileServer {
                     Ok((stream, _)) => {
                         let dir = dir.clone();
                         let count = Arc::clone(&server_gets);
+                        let heads = Arc::clone(&server_heads);
                         let gate = Arc::clone(&server_gate);
-                        std::thread::spawn(move || drop(serve(stream, &dir, &count, &gate)));
+                        std::thread::spawn(move || {
+                            drop(serve(stream, &dir, &count, &heads, &gate))
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(1));
@@ -634,6 +682,7 @@ impl FileServer {
             addr,
             stop,
             gets,
+            heads,
             thread: Some(thread),
         })
     }
@@ -652,6 +701,7 @@ fn serve(
     mut stream: TcpStream,
     dir: &Path,
     gets: &AtomicUsize,
+    heads: &AtomicUsize,
     gate: &Gate,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
@@ -677,9 +727,15 @@ fn serve(
         let len = body.len();
         let mut hasher = DefaultHasher::new();
         body.hash(&mut hasher);
-        let etag = format!("ETag: \"fixture-{:x}\"\r\n", hasher.finish());
+        let etag = match path {
+            "/weak.parquet" => "ETag: W/\"weak\"\r\n".to_owned(),
+            "/untagged.parquet" => String::new(),
+            _ => format!("ETag: \"fixture-{:x}\"\r\n", hasher.finish()),
+        };
         if method == "GET" {
             gets.fetch_add(1, Ordering::Relaxed);
+        } else if method == "HEAD" {
+            heads.fetch_add(1, Ordering::Relaxed);
         }
         let range = request.lines().find_map(|line| {
             let (start, end) = line
@@ -862,13 +918,67 @@ fn join_filter_rows(
 }
 
 #[test]
+fn bloom_filters_sparse_join_keys_across_wide_batches() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query("SET threads=2")?;
+    // Sparse keys across the signed integer domain. A min/max filter alone
+    // retains almost every row, and a prefix bitmap would span billions of keys.
+    conn.query(
+        "CREATE TABLE native AS SELECT i AS payload, CASE WHEN i % 127 <> 0
+                THEN (i - 500000) * 4000 END AS k FROM range(1000000) t(i)",
+    )?;
+    let path = dir.path().join("bloom.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY native TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 65536)"
+    ))?;
+    conn.query(
+        "CREATE TABLE build AS SELECT ((i*37-500000)*4000)::INTEGER AS k FROM range(27027) t(i)",
+    )?;
+    let source = format!("next_parquet('{path}')");
+    let sql =
+        "SELECT count(*), sum(payload) FROM {t} p JOIN build b ON TRY_CAST(p.k AS INTEGER) = b.k";
+    assert_same(&conn, &source, sql)?;
+    let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), "BF")?;
+    assert!(
+        (26000..500000).contains(&scanned),
+        "Bloom emitted {scanned} probe rows"
+    );
+
+    conn.query("INSERT INTO build VALUES (NULL)")?;
+    // Out-of-domain casts are NULL, and must still reach a null-safe join.
+    conn.query("INSERT INTO native VALUES (-1, 3000000000), (-2, -3000000000)")?;
+    let wide = dir.path().join("out_of_range.parquet");
+    let wide = wide.display();
+    conn.query(&format!(
+        "COPY native TO '{wide}' (FORMAT parquet, ROW_GROUP_SIZE 65536)"
+    ))?;
+    let source = format!("next_parquet('{wide}')");
+    let null_safe = "SELECT count(*), sum(payload) FROM {t} p JOIN build b
+            ON TRY_CAST(p.k AS INTEGER) IS NOT DISTINCT FROM b.k";
+    assert_same(&conn, &source, null_safe)?;
+    // DuckDB does not offer a Bloom filter for every null-safe plan.
+    // The ordinary join still offers it with the out-of-domain rows present.
+    assert_same(&conn, &source, sql)?;
+    let scanned = join_filter_rows(&conn, "parquet", &sql.replace("{t}", &source), "BF")?;
+    assert!(
+        (26000..500000).contains(&scanned),
+        "Bloom emitted {scanned} probe rows"
+    );
+    Ok(())
+}
+
+#[test]
 fn prefix_range_filter_reaches_nullable_bigint_across_many_row_groups() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
     scandal_duckdb::initialize(&db)?;
     conn.query("SET threads=1")?;
-    // 288 groups exceed the old 256-summary limit. All non-null keys fit INTEGER.
+    // All non-null keys across 288 row groups fit INTEGER.
     conn.query(
         "CREATE TABLE native AS SELECT i AS payload,
          CASE WHEN i >= 4096 OR i%256 != 0 THEN i-294912 END AS k FROM range(589824) t(i)",
@@ -1219,6 +1329,72 @@ fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
     assert_eq!(tagged(&sql)?, expected, "optimizer enabled");
     conn.query("PRAGMA disable_optimizer")?;
     assert_eq!(tagged(&sql)?, expected, "optimizer disabled");
+    Ok(())
+}
+
+#[test]
+fn remote_footer_reuse_respects_connection_query_and_validator() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    if let Err(e) = conn.query("LOAD httpfs") {
+        eprintln!("skipping HTTP table scans: httpfs is not installed ({e})");
+        return Ok(());
+    }
+    conn.query("SET GLOBAL enable_external_file_cache = false")?;
+    let server = FileServer::start(dir.path().to_owned())?;
+    let replace = |file: &str, n: i64| -> VortexResult<()> {
+        let path = dir.path().join(file);
+        conn.query(&format!(
+            "COPY (SELECT i FROM range({n}) t(i)) TO '{}' (FORMAT parquet)",
+            path.display()
+        ))?;
+        Ok(())
+    };
+    let check = |client: &ConnectionRef, sql: &str, count: i64, gets: usize| -> VortexResult<()> {
+        server.gets.store(0, Ordering::Relaxed);
+        server.heads.store(0, Ordering::Relaxed);
+        let actual = rows(client, sql)?;
+        let expected = rows(client, &format!("SELECT {count}::BIGINT"))?;
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        assert_eq!(server.heads.load(Ordering::Relaxed), 1, "{sql}");
+        assert_eq!(server.gets.load(Ordering::Relaxed), gets, "{sql}");
+        Ok(())
+    };
+    let sql = |file: &str| {
+        format!(
+            "SELECT COUNT(*) FROM next_parquet('http://{}/{file}')",
+            server.addr
+        )
+    };
+    replace("strong.parquet", 27)?;
+    let strong = sql("strong.parquet");
+    check(&conn, &strong, 27, 1)?;
+    check(&conn, &strong, 27, 0)?;
+    let other = db.connect()?;
+    check(&other, &strong, 27, 1)?;
+    conn.query("BEGIN")?;
+    conn.query(&format!("PREPARE bound AS {strong}"))?;
+    replace("strong.parquet", 41)?;
+    check(&conn, "EXECUTE bound", 41, 1)?;
+    conn.query("COMMIT")?;
+    // EXECUTE rebound and cached the new footer. Revalidate it with HEAD.
+    check(&conn, &strong, 41, 0)?;
+    replace("strong.parquet", 53)?;
+    check(&conn, &strong, 53, 1)?;
+    check(&conn, &strong, 53, 0)?;
+    for file in ["weak.parquet", "untagged.parquet"] {
+        replace(file, 5)?;
+        // The read needs a stable remote version even when cache reuse is disabled.
+        let result = conn.query(&sql(file));
+        assert!(
+            result
+                .expect_err("missing strong validator")
+                .to_string()
+                .contains("stable version")
+        );
+    }
     Ok(())
 }
 

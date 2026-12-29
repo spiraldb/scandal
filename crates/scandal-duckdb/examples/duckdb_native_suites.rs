@@ -259,8 +259,8 @@ fn main() -> VortexResult<()> {
     let emit = std::env::var_os("COMPARE_EMIT").is_some();
     let phase = std::env::var("SCANDAL_PAIRS").ok();
     let modes = std::env::var("MODES").ok();
-    let engines = if phase.is_some() {
-        &["native", "cursor"][..]
+    let engines: &[&str] = if phase.is_some() {
+        &["native", "cursor"]
     } else if emit {
         &["read", "off", "cursor"]
     } else {
