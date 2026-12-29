@@ -1909,3 +1909,28 @@ fn filter_slots_survive_projection_and_grouping() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn canonical_extrema_ignore_nan_sign_and_keep_all_nan_groups() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("extrema.parquet");
+    let path = file.display();
+    conn.query(
+        "CREATE TABLE native AS SELECT i%3 AS k,
+        CASE WHEN k=0 THEN NULL WHEN k=1 OR i%2=1 THEN -'NaN'::DOUBLE ELSE i::DOUBLE END AS x,
+        x::FLOAT AS y FROM range(30000) t(i)",
+    )?;
+    conn.query(&format!(
+        "COPY native TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
+    ))?;
+    let source = format!("scandal_parquet('{path}')");
+    check_reduction(&conn, &source, "min(x), max(x), min(y), max(y)", true)?;
+    assert_same(
+        &conn,
+        &source,
+        "SELECT k, min(x), max(x), min(y), max(y) FROM {t} GROUP BY k ORDER BY k",
+    )
+}

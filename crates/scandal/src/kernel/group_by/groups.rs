@@ -414,8 +414,7 @@ pub(super) fn singleton_groups(
                 | FastAggKind::Integer(_)
                 | FastAggKind::Boolean(_)
                 | FastAggKind::Decimal(_)
-                | FastAggKind::TotalMin
-                | FastAggKind::TotalMax,
+                | FastAggKind::FloatExtremum { .. },
             ) => input.cast(output_dtype(req)?)?,
             _ => {
                 let input = if widen_to_f64 {

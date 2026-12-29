@@ -11,28 +11,46 @@ pub enum TotalOrderFloatPartial {
 
 impl TotalOrderFloatPartial {
     #[inline]
-    pub(crate) fn choose_f32(a: f32, b: f32, max: bool) -> f32 {
-        if b.total_cmp(&a).is_gt() == max { b } else { a }
+    pub(crate) fn choose_f32(a: f32, b: f32, max: bool, canonical: bool) -> f32 {
+        let take = if canonical {
+            if max {
+                b > a || b.is_nan()
+            } else {
+                b < a || a.is_nan()
+            }
+        } else {
+            b.total_cmp(&a).is_gt() == max
+        };
+        if take { b } else { a }
     }
 
     #[inline]
-    pub(crate) fn choose_f64(a: f64, b: f64, max: bool) -> f64 {
-        if b.total_cmp(&a).is_gt() == max { b } else { a }
+    pub(crate) fn choose_f64(a: f64, b: f64, max: bool, canonical: bool) -> f64 {
+        let take = if canonical {
+            if max {
+                b > a || b.is_nan()
+            } else {
+                b < a || a.is_nan()
+            }
+        } else {
+            b.total_cmp(&a).is_gt() == max
+        };
+        if take { b } else { a }
     }
 
-    pub(crate) fn update_f32(&mut self, v: f32, max: bool) {
+    pub(crate) fn update_f32(&mut self, v: f32, max: bool, canonical: bool) {
         *self = match *self {
             Self::Empty => Self::F32(v),
-            Self::F32(a) => Self::F32(Self::choose_f32(a, v, max)),
-            Self::F64(a) => Self::F64(Self::choose_f64(a, f64::from(v), max)),
+            Self::F32(a) => Self::F32(Self::choose_f32(a, v, max, canonical)),
+            Self::F64(a) => Self::F64(Self::choose_f64(a, f64::from(v), max, canonical)),
         };
     }
 
-    pub(crate) fn update_f64(&mut self, v: f64, max: bool) {
+    pub(crate) fn update_f64(&mut self, v: f64, max: bool, canonical: bool) {
         *self = Self::F64(match *self {
             Self::Empty => v,
-            Self::F32(a) => Self::choose_f64(f64::from(a), v, max),
-            Self::F64(a) => Self::choose_f64(a, v, max),
+            Self::F32(a) => Self::choose_f64(f64::from(a), v, max, canonical),
+            Self::F64(a) => Self::choose_f64(a, v, max, canonical),
         });
     }
 }

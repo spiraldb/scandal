@@ -27,7 +27,7 @@ pub use emit::Emit;
 pub(crate) use fields::FieldMaskExt;
 pub(crate) use fields::field_step;
 pub use fields::{BoundFieldExt, FieldOrdinal};
-pub use float_extremum::{TotalOrderFloatExtremum, TotalOrderFloatOpts};
+pub use float_extremum::{CanonicalFloatExtremum, TotalOrderFloatExtremum, TotalOrderFloatOpts};
 pub use integer_sum::{IntegerSum, SumWidth};
 pub use nullable_sum::NullableSum;
 pub use schema_evolution::{FieldMapping, SchemaEvolution, TargetField};

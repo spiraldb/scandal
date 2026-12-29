@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use super::reduction::{Measure, Reduction};
+use crate::convert::PushedAggregate;
 use scandal::plan::AggRequest;
 use scandal::plan::IntegerSum;
 use scandal::plan::NullableSum;
@@ -11,9 +12,7 @@ use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::NumericalAggregateOpts;
 use vortex::aggregate_fn::combined::PairOptions;
 use vortex::aggregate_fn::fns::count::Count;
-use vortex::aggregate_fn::fns::max::Max;
 use vortex::aggregate_fn::fns::mean::Mean;
-use vortex::aggregate_fn::fns::min::Min;
 use vortex::dtype::DType;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
@@ -66,8 +65,7 @@ impl GroupedMeasure {
             "decimal_sum" if dtype.is_decimal() => GroupedMeasure::DecimalSum(vx_expr),
             "count" => GroupedMeasure::Count(vx_expr),
             "min" => {
-                if dtype.is_float()
-                    || matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
+                if matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
                     || !crate::convert::supports_scalar_export(&dtype)
                 {
                     return Ok(None);
@@ -156,8 +154,8 @@ impl GroupedMeasure {
         let func = match self {
             Self::CountStar => unreachable!(),
             Self::Count(_) => Count.bind(opts),
-            Self::Min(_) => Min.bind(opts),
-            Self::Max(_) => Max.bind(opts),
+            Self::Min(_) => PushedAggregate::Min.to_vortex_fn(bound.dtype()),
+            Self::Max(_) => PushedAggregate::Max.to_vortex_fn(bound.dtype()),
             Self::Sum(_) | Self::DecimalSum(_) => NullableSum.bind(opts),
             Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
             Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
