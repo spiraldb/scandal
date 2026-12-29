@@ -11,8 +11,8 @@ use vortex_buffer::BitBufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
+use super::UnnestFinalPlan;
 use super::filter::{filter_virtual_row_preserving_run_end, materialize_gather_take};
-use super::{Evaluation, UnnestFinalPlan};
 use crate::compile::{ScanProgram, apply_bound_rebound, rebind_bound_expr};
 use crate::kernel::project::{
     apply_bound_with_row_idx, execute_projected_array, expr_contains_row_idx,
@@ -51,17 +51,11 @@ impl UnnestFinalPlan {
         parent_struct_opt: Option<ArrayRef>,
         elem_col_opt: Option<ArrayRef>,
         parent_start: u64,
-        snapshot: &impl Evaluation,
+        snapshot: &ScanProgram,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let spec = snapshot
-            .program()
-            .unnest_spec()
-            .ok_or_else(|| vortex_err!("Missing UNNEST spec"))?;
-        let cu = snapshot
-            .program()
-            .compiled_unnest()
-            .ok_or_else(|| vortex_err!("Missing compiled UNNEST"))?;
+        let spec = snapshot.unnest_spec();
+        let cu = snapshot.compiled_unnest();
         let virtual_row = VirtualRows {
             ends: &self.ends_arr,
             len: self.total_unnested_rows,
@@ -217,7 +211,7 @@ fn finish_unnest_virtual_row(
     surviving_parent_rows: &RowSet,
     parent_start: u64,
     spec: &UnnestSpec,
-    snapshot: &impl Evaluation,
+    snapshot: &ScanProgram,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     // Evaluate both expressions against the same physical parents. The

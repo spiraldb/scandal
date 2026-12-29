@@ -28,7 +28,6 @@ mod rank;
 pub use rank::RowRanks;
 mod shift;
 
-
 /// Adaptive subset of ordinal row space `[0..N)`.
 ///
 /// Chooses the representation best suited to local density and clustering without

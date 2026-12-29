@@ -455,25 +455,7 @@ impl GroupScratch {
     }
 }
 
-impl AggRequest {
-    /// Can the group kernel consume the original columns of this measure?
-    /// Nulls and bounds are checked on the selected batch, before adding.
-    pub fn supports_fused_sum(&self) -> bool {
-        fn supported(expr: &BoundExpression) -> bool {
-            expr.children()
-                .first()
-                .is_some_and(BoundExpression::is_root)
-                && expr.top_field_ordinal().is_some()
-                || expr.is::<Literal>() && expr.dtype().is_decimal()
-                || decimal::operator(expr).is_some() && expr.children().iter().all(supported)
-        }
-        self.input().is_some_and(|expr| {
-            (expr.dtype().is_decimal() || expr.dtype().is_signed_int())
-                && SlotSum::classify(self, expr.dtype()).is_some()
-                && supported(expr)
-        })
-    }
-}
+impl AggRequest {}
 
 impl Slots<'_> {
     pub(super) fn fused(

@@ -1,6 +1,5 @@
 mod binding;
 use crate::plan::ScalarFnVTableExt;
-pub(crate) use binding::BoundProjection;
 use std::sync::Arc;
 use vortex_array::dtype::{
     DType, Field, FieldMask, FieldNames, FieldPath, FieldPathSet, StructFields,
@@ -235,27 +234,12 @@ impl ColumnSelection {
         Self::from_masks(masks)
     }
 
-    /// Returns `true` if all columns are selected.
-    #[must_use]
-    pub fn is_all(&self) -> bool {
-        matches!(self.0, ColumnSelectionKind::All)
-    }
-
     /// Returns the sorted, deduplicated field indices if represented as top-level `Indices`.
     #[must_use]
     pub fn indices(&self) -> Option<&[FieldOrdinal]> {
         match &self.0 {
             ColumnSelectionKind::Indices(ids) => Some(ids),
             ColumnSelectionKind::All | ColumnSelectionKind::Masks(_) => None,
-        }
-    }
-
-    /// Returns the explicit [`FieldMask`] slice if constructed from `FieldMask`s / `FieldPath`s.
-    #[must_use]
-    pub fn field_masks(&self) -> Option<&[FieldMask]> {
-        match &self.0 {
-            ColumnSelectionKind::Masks(masks) => Some(masks),
-            ColumnSelectionKind::All | ColumnSelectionKind::Indices(_) => None,
         }
     }
 
@@ -282,50 +266,6 @@ impl ColumnSelection {
             },
         }
     }
-
-    /// Returns `true` if the given top-level field may be referenced by this mask.
-    #[must_use]
-    pub fn may_contain(&self, id: FieldOrdinal) -> bool {
-        match &self.0 {
-            ColumnSelectionKind::All => true,
-            ColumnSelectionKind::Indices(ids) => ids.binary_search(&id).is_ok(),
-            ColumnSelectionKind::Masks(masks) => !masks.is_empty(),
-        }
-    }
-
-    /// Checks whether top-level `id` is referenced under `dtype` (exact even for `ColumnSelectionKind::Masks`!).
-    #[must_use]
-    pub fn contains_field(&self, id: FieldOrdinal, dtype: &DType) -> bool {
-        match &self.0 {
-            ColumnSelectionKind::All => true,
-            ColumnSelectionKind::Indices(ids) => ids.binary_search(&id).is_ok(),
-            ColumnSelectionKind::Masks(masks) => match dtype {
-                DType::Struct(sf, _) => {
-                    let Some(name) = sf.field_name(id.0) else {
-                        return false;
-                    };
-                    masks.iter().any(|m| match m {
-                        FieldMask::All => true,
-                        FieldMask::Exact(fp) | FieldMask::Prefix(fp) => {
-                            fp.parts().is_empty()
-                                || matches!(fp.parts().first(), Some(Field::Name(n)) if n == name)
-                        }
-                    })
-                }
-                _ => id == FieldOrdinal(0) && !masks.is_empty(),
-            },
-        }
-    }
-
-    /// Returns `true` if no columns/paths are selected.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        match &self.0 {
-            ColumnSelectionKind::All => false,
-            ColumnSelectionKind::Indices(ids) => ids.is_empty(),
-            ColumnSelectionKind::Masks(masks) => masks.is_empty(),
-        }
-    }
 }
 
 impl From<Vec<FieldMask>> for ColumnSelection {
@@ -347,7 +287,6 @@ impl From<FieldPathSet> for ColumnSelection {
 }
 
 impl FieldOrdinal {
-
     pub(crate) fn bind_input(self, root_dtype: &DType) -> VortexResult<BoundExpression> {
         check_names(root_dtype)?;
         match root_dtype {

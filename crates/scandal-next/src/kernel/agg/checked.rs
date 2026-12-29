@@ -111,8 +111,8 @@ mod tests {
     use vortex_array::stats::Precision;
 
     use super::*;
-    use crate::plan::AggRequest;
     use crate::kernel::AccumulatorSet;
+    use crate::plan::AggRequest;
 
     #[test]
     fn independent_states_cannot_hide_an_overflow_or_drain_a_sibling() -> VortexResult<()> {

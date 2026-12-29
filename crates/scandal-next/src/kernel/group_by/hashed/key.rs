@@ -137,25 +137,24 @@ impl HashedKey {
                     codes.push(checked_slot(code, dict_len)?);
                 }
             });
-            let value_hashes =
-                if dict_len <= n {
-                    DictValueHashes::Full((0..dict_len).map(|i| values.hash_row(i)).collect())
-                } else {
-                    // Sparse dictionary (`dict_len > n`): hash ONLY codes referenced in this morsel.
-                    let mut seen: FxHashMap<u32, u64> = FxHashMap::default();
-                    let mut row_hashes = Vec::with_capacity(n);
-                    for (row, &code) in codes.iter().enumerate() {
-                        if !all_valid && !codes_valid.value(row) {
-                            row_hashes.push(NULL_HASH);
-                        } else {
-                            let h = *seen
-                                .entry(code)
-                                .or_insert_with(|| values.hash_row(code as usize));
-                            row_hashes.push(h);
-                        }
+            let value_hashes = if dict_len <= n {
+                DictValueHashes::Full((0..dict_len).map(|i| values.hash_row(i)).collect())
+            } else {
+                // Sparse dictionary (`dict_len > n`): hash ONLY codes referenced in this morsel.
+                let mut seen: FxHashMap<u32, u64> = FxHashMap::default();
+                let mut row_hashes = Vec::with_capacity(n);
+                for (row, &code) in codes.iter().enumerate() {
+                    if !all_valid && !codes_valid.value(row) {
+                        row_hashes.push(NULL_HASH);
+                    } else {
+                        let h = *seen
+                            .entry(code)
+                            .or_insert_with(|| values.hash_row(code as usize));
+                        row_hashes.push(h);
                     }
-                    DictValueHashes::PerRow(row_hashes)
-                };
+                }
+                DictValueHashes::PerRow(row_hashes)
+            };
             return Ok(Some(Self::Dict {
                 codes,
                 codes_valid,

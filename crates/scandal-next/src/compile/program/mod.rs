@@ -4,10 +4,10 @@ mod dynamic;
 mod intervals;
 
 use vortex_array::expr::BoundExpression;
-use vortex_session::VortexSession;
-use crate::plan::{DynamicExprUpdates, Emit, UnnestSpec};
+
 use super::mask::{ScanMasks, UnnestMaskSplit};
 use super::membership::prepare_membership;
+use crate::plan::{DynamicExprUpdates, UnnestSpec};
 
 pub(crate) struct CompiledUnnest {
     pub masks: UnnestMaskSplit,
@@ -28,17 +28,28 @@ pub struct ScanProgram {
 }
 
 impl ScanProgram {
-    pub(crate) fn compile_emit_with_session(_: Option<BoundExpression>, emit: Emit, _: &VortexSession) -> Self {
-        let Emit::Unnest(spec) = emit else { unreachable!() };
+    pub(crate) fn compile_emit_with_session(spec: UnnestSpec) -> Self {
         let unnest = CompiledUnnest {
             masks: ScanMasks::split_unnest_masks(&spec),
-            elem_conjuncts: Self::split_conjuncts(spec.element_filter.as_ref(), None).0
-                .into_iter().map(prepare_membership).collect(),
-            updates: spec.element_filter.iter().chain(&spec.post_filter).chain([&spec.projection])
-                .filter_map(DynamicExprUpdates::new).collect(),
+            elem_conjuncts: Self::split_conjuncts(spec.element_filter.as_ref(), None)
+                .0
+                .into_iter()
+                .map(prepare_membership)
+                .collect(),
+            updates: spec
+                .element_filter
+                .iter()
+                .chain(&spec.post_filter)
+                .chain([&spec.projection])
+                .filter_map(DynamicExprUpdates::new)
+                .collect(),
         };
-        Self { spec: *spec, unnest }
+        Self { spec, unnest }
     }
-    pub(crate) fn compiled_unnest(&self) -> Option<&CompiledUnnest> {Some(&self.unnest)}
-    pub(crate) fn unnest_spec(&self) -> Option<&UnnestSpec> {Some(&self.spec)}
+    pub(crate) fn compiled_unnest(&self) -> &CompiledUnnest {
+        &self.unnest
+    }
+    pub(crate) fn unnest_spec(&self) -> &UnnestSpec {
+        &self.spec
+    }
 }

@@ -2,8 +2,8 @@
 //! opening a file, and as fields of each row group when it is visited.
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
 use crate::plan::{FieldMapping, SchemaEvolution};
+use rustc_hash::FxHashMap;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
@@ -301,7 +301,6 @@ fn project(
                     source.field_as(field.0, target)
                 }
                 FieldMapping::Constant(s) => Ok(Arc::new(ColumnPlan::constant(rows, s.clone()))),
-                _ => vortex_bail!("unsupported directory field"),
             }),
         )?,
         Shape::Unopened(cell) => {

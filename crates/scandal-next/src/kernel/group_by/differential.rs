@@ -675,15 +675,9 @@ fn sparse_big_dictionary_group_by_and_shared_hash_cache_match_oracle() -> Vortex
     assert_eq!(single_distinct.len(), 6);
 
     // 2. Multi-key with big-dict (`dict_len > n`) exercises lazy hashing in `hashed/key.rs`.
-    let multi = eval_group_by_chunk_with_scan_state(
-        &batch,
-        &[k0_e, k1_e],
-        &aggs,
-        &policy,
-        true,
-        &mut ctx,
-    )?
-    .execute::<StructArray>(&mut ctx)?;
+    let multi =
+        eval_group_by_chunk_with_scan_state(&batch, &[k0_e, k1_e], &aggs, &policy, true, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
     assert!(multi.len() <= 12);
     Ok(())
 }

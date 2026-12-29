@@ -10,7 +10,6 @@ use vortex_array::arrays::{BoolArray, DictArray, VarBinViewArray};
 use vortex_expr::{get_item, root};
 use vortex_session::VortexSession;
 
-
 use super::*;
 
 mod boolean;

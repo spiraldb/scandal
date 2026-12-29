@@ -3,13 +3,13 @@
 //! The output repeats the other columns of what is left.
 use super::lists::Keep;
 use super::*;
-use crate::condition::may_fail;
-use crate::query::BoundQuery;
 use crate::DynamicExprUpdates;
 use crate::compile::{
     ScanMasks, ScanProgram, apply_bound_rebound, mask::rebind_bound_expr_to_dtype,
 };
-use crate::plan::{Emit, UnnestSpec};
+use crate::condition::may_fail;
+use crate::plan::UnnestSpec;
+use crate::query::BoundQuery;
 use vortex_array::arrays::{
     BoolArray, ConstantArray, PrimitiveArray, StructArray, bool::BoolArrayExt,
     struct_::StructArrayExt,
@@ -80,7 +80,7 @@ impl BoundQuery {
         let Some((input, Output::Unnest(program))) = &self.projection else {
             return Ok(());
         };
-        let spec = program.unnest_spec().unwrap();
+        let spec = program.unnest_spec();
         let path = spec.list_path.parts();
         let shares = |i: usize, parts: &[Field]| {
             parts
@@ -171,8 +171,7 @@ impl BoundQuery {
                 )
             })
             .collect();
-        let program =
-            ScanProgram::compile_emit_with_session(None, Emit::unnest(count), ctx.session());
+        let program = ScanProgram::compile_emit_with_session(count);
 
         // Tests see the whole list, in a column of its own.
         if self
@@ -215,7 +214,7 @@ impl BoundQuery {
 
     pub(super) fn spec(&self) -> Option<&UnnestSpec> {
         match &self.projection {
-            Some((_, Output::Unnest(program))) => program.unnest_spec(),
+            Some((_, Output::Unnest(program))) => Some(program.unnest_spec()),
             _ => None,
         }
     }

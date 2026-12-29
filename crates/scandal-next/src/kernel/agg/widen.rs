@@ -169,8 +169,8 @@ mod tests {
     use vortex_expr::{get_item, root};
     use vortex_session::VortexSession;
 
-    use crate::plan::AggRequest;
     use crate::kernel::AccumulatorSet;
+    use crate::plan::AggRequest;
 
     fn check_widened_oracle(col: ArrayRef) -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());

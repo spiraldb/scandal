@@ -44,10 +44,7 @@ pub(crate) struct UnnestOffsetsPlan {
     pub(crate) has_any_synth_null: bool,
 }
 impl UnnestOffsetsPlan {
-    pub(crate) fn from_entries(
-        parent_ordinals: Vec<u64>,
-        entries: Vec<ParentListEntry>,
-    ) -> Self {
+    pub(crate) fn from_entries(parent_ordinals: Vec<u64>, entries: Vec<ParentListEntry>) -> Self {
         let mut raw_runs: Vec<Range<u64>> = Vec::new();
         let mut is_monotonic_disjoint = true;
         let mut has_any_synth_null = false;
@@ -75,7 +72,6 @@ impl UnnestOffsetsPlan {
             has_any_synth_null,
         }
     }
-
 }
 #[derive(Clone, Debug)]
 pub(crate) struct UnnestFinalPlan {

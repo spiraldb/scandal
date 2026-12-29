@@ -142,19 +142,6 @@ pub struct MembershipClause {
 }
 
 impl MembershipClause {
-    /// Resolve a named field in a physical schema. A scalar root has no file identity,
-    /// and a cast may change the representation hashed by a membership index.
-    #[must_use]
-    pub fn resolve_column(&self, file: &DType) -> Option<FieldOrdinal> {
-        let (name, expected) = self.named_field.as_ref()?;
-        let fields = file.as_struct_fields_opt()?;
-        let index = fields.find(name)?;
-        let dtype = fields.field_by_index(index)?;
-        dtype
-            .eq_ignore_nullability(expected)
-            .then_some(FieldOrdinal(index))
-    }
-
     /// Every membership clause `predicate` implies, taken from its top-level `AND`s.
     #[must_use]
     pub fn extract_all(predicate: &BoundExpression) -> Vec<Self> {

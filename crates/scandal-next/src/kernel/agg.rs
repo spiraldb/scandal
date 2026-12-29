@@ -172,13 +172,6 @@ impl AccumulatorSet {
         Ok(())
     }
 
-    /// Returns `true` if `self` has no aggregate slots.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
     /// Number of aggregate slots currently owned by this set.
     #[inline]
     pub(crate) fn slot_count(&self) -> usize {
@@ -267,20 +260,6 @@ impl AccumulatorSet {
 
     pub fn expected_partial_dtypes(requests: &[AggRequest]) -> Option<Vec<DType>> {
         requests.iter().map(AggRequest::partial_dtype).collect()
-    }
-
-    /// Accumulate one measure on its own selected rows after exact zone answers.
-    pub fn accumulate_slot(
-        &mut self,
-        index: usize,
-        batch: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
-        let slot = self
-            .slots
-            .get_mut(index)
-            .ok_or_else(|| vortex_err!("unknown aggregate slot {index}"))?;
-        slot.accumulate_array(batch, &mut AggregateExprCse::new(&self.use_counts), ctx)
     }
 
     /// Export and reset one partial row, including identities for empty inputs.

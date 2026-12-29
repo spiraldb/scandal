@@ -1,14 +1,14 @@
-use vortex_functions::list_contains::{InList, ListContains};
-use std::sync::Arc;
-use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
-use vortex_array::scalar::Scalar;
-use vortex_error::VortexResult;
 use super::MembershipClause;
 use crate::plan::{
     BoundExpression, Expression, FieldOrdinal, FloatOrder, ScalarCompareMode, ScalarFnExprExt, and,
     col, compare_with_mode, eq, get_item, gt, lit, or,
 };
+use std::sync::Arc;
+use vortex_array::dtype::{DType, FieldNames, Nullability, PType, StructFields};
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_error::VortexResult;
+use vortex_functions::list_contains::{InList, ListContains};
 
 fn i64_type() -> DType {
     DType::Primitive(PType::I64, Nullability::Nullable)

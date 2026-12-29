@@ -5,16 +5,9 @@ use super::{ColumnSelection, FieldOrdinal};
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
-/// A projection whose paths and ordinals have been resolved in one schema.
-#[derive(Debug)]
-pub(crate) struct BoundProjection<'a> {
-    schema: &'a DType,
-    masks: Vec<FieldMask>,
-}
-
 impl ColumnSelection {
     /// Check all explicit paths, including paths hidden by a wider selection.
-    pub(crate) fn bind<'a>(&self, schema: &'a DType) -> VortexResult<BoundProjection<'a>> {
+    pub(crate) fn bind(&self, schema: &DType) -> VortexResult<()> {
         super::check_names(schema)?;
         if let Some(&FieldOrdinal(last)) = self.indices().and_then(|ids| ids.last()) {
             let count = schema
@@ -24,15 +17,10 @@ impl ColumnSelection {
                 vortex_bail!("projection ordinal {last} out of bounds for {count} fields");
             }
         }
-        let mut masks = self.to_field_masks(schema);
-        // An empty mask projects the root of a scalar, or zero struct fields.
-        let mut all = masks.is_empty() && !schema.is_struct();
-        for mask in &masks {
+        for mask in &self.to_field_masks(schema) {
             let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else {
-                all = true;
                 continue;
             };
-            all |= path.is_root();
             let mut dtype = schema.clone();
             for (depth, field) in path.parts().iter().enumerate() {
                 if depth != 0 {
@@ -56,22 +44,8 @@ impl ColumnSelection {
                 };
             }
         }
-        if all {
-            masks = vec![FieldMask::All];
-        }
-        Ok(BoundProjection { schema, masks })
+        Ok(())
     }
-}
-
-impl BoundProjection<'_> {
-    pub(crate) fn schema(&self) -> &DType {
-        self.schema
-    }
-    #[must_use]
-    pub fn masks(&self) -> &[FieldMask] {
-        &self.masks
-    }
-
 }
 
 #[cfg(test)]

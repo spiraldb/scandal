@@ -1,10 +1,10 @@
 //! Synchronous operations on decoded values and physical row sets.
 mod agg;
-pub use agg::AccumulatorSet;
+pub(crate) use agg::AccumulatorSet;
 pub(crate) mod cardinality;
 pub mod decimal;
-mod dict_projection;
 pub(crate) mod dict_filter;
+mod dict_projection;
 pub(crate) mod float_extremum;
 mod float_sum;
 pub(crate) mod gallop;
@@ -13,8 +13,8 @@ pub mod group_by;
 pub(crate) mod integer;
 pub mod minute;
 pub(crate) mod project;
-pub use scandal_next_core::row_set;
 pub use row_set::RowSet;
+pub use scandal_next_core::row_set;
 mod unnest;
 
 /// Physical sort direction of a column.

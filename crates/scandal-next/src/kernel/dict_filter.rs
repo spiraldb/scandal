@@ -140,7 +140,6 @@ pub fn eval_codes_mask(
     }
 }
 
-
 #[inline(always)]
 fn eval_unsigned_codes<T: Copy>(
     codes: &[T],

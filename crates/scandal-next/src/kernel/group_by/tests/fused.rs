@@ -1,8 +1,8 @@
 use super::*;
+use crate::kernel::agg::ExprUseCounts;
 use crate::kernel::decimal::{WIDE_CALLS, arithmetic};
 use crate::kernel::minute::{CALLS, Minute, MinuteOp};
 use crate::plan::{lit, numeric};
-use crate::kernel::agg::ExprUseCounts;
 use vortex_array::aggregate_fn::combined::PairOptions;
 use vortex_array::aggregate_fn::fns::mean::Mean;
 use vortex_array::arrays::DecimalArray;

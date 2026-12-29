@@ -43,7 +43,6 @@ pub fn eval_grouped_partials(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let opts = GroupByExecOpts {
-
         reorderable_floats: false,
         scratch,
     };

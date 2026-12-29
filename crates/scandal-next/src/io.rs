@@ -29,7 +29,6 @@ impl ObjectValidators {
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
-
 }
 
 impl ObjectRevision {
@@ -59,5 +58,4 @@ impl ObjectRevision {
             Self::Unversioned => None,
         }
     }
-
 }

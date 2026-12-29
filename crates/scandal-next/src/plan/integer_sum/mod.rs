@@ -12,6 +12,7 @@ use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
 use vortex_array::arrays::Constant;
 
+use super::AggRequest;
 use crate::kernel::integer::reduce;
 use vortex_array::aggregate_fn::{AggregateArgs, AggregateFnId, AggregateFnVTable};
 use vortex_array::dtype::{DType, DecimalDType, Nullability::Nullable, PType};
@@ -21,55 +22,6 @@ use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx, match_each_integ
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
-
-use vortex_array::scalar_fn::builtin::cast::Cast;
-use vortex_functions::list_length::ListLength;
-
-use super::{AggRequest, BoundFieldExt, FieldOrdinal};
-
-impl AggRequest {
-    /// Physical list field for a scalar integer sum of list lengths.
-    #[must_use]
-    pub(super) fn list_length_sum_field(&self, physical: &DType) -> Option<FieldOrdinal> {
-        if !self.func().is::<IntegerSum>() {
-            return None;
-        }
-        let input = self.input()?;
-        let length = match input.dtype() {
-            DType::Primitive(PType::I64, _) if input.is::<Cast>() => input.child(0),
-            DType::Primitive(PType::U64, _) => input,
-            _ => return None,
-        };
-        length.as_opt::<ListLength>()?;
-        let list = length.child(0);
-        if list.dtype().is_nullable() && !input.dtype().is_nullable() {
-            return None;
-        }
-        list.physical_field(physical)
-    }
-
-    /// Answer an integer sum of list lengths given exact counts of non-null
-    /// lists and element positions (including null elements) for a field.
-    /// A total fitting i64 also proves every individual length cast is safe.
-    pub fn try_list_length_sum(
-        &self,
-        physical: &DType,
-        counts: impl FnOnce(FieldOrdinal) -> Option<(u64, u64)>,
-    ) -> Option<Scalar> {
-        let field = self.list_length_sum_field(physical)?;
-        let input = self.input()?;
-        let (lists, elements) = counts(field)?;
-        if lists == 0 {
-            return Some(Scalar::null(self.partial_dtype()?));
-        }
-        let sum = if input.dtype().is_signed_int() {
-            Scalar::primitive(i64::try_from(elements).ok()?, Nullable)
-        } else {
-            Scalar::primitive(elements, Nullable)
-        };
-        self.partial_from_stored_sum(&sum, true)
-    }
-}
 
 /// SQL SUM whose result also represents its mergeable partial. NULL indicates
 /// no non-null inputs. A zero sum always has a value, even after wrapping.

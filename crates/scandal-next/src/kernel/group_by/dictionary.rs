@@ -95,14 +95,14 @@ fn dict_all_valid_and_distinct_cached(
     values: &ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
-        if !values
-            .validity()?
-            .execute_mask(values.len(), ctx)?
-            .all_true()
-        {
-            return Ok(false);
-        }
-        distinct_keys(values, ctx)
+    if !values
+        .validity()?
+        .execute_mask(values.len(), ctx)?
+        .all_true()
+    {
+        return Ok(false);
+    }
+    distinct_keys(values, ctx)
 }
 
 // Referencing every value says nothing about surplus out-of-bounds codes.

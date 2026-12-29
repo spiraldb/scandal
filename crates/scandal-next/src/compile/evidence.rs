@@ -225,12 +225,6 @@ impl StatsRewriteRule for LikePrefixSatisfyRule {
 pub struct EvidenceEvaluator;
 
 impl EvidenceEvaluator {
-    /// Returns the shared initialized `VortexSession` with all built-in + Scandal stats rewrite rules.
-    #[must_use]
-    pub fn default_session() -> &'static VortexSession {
-        &PRUNE_SESSION
-    }
-
     /// Install float, prefix LIKE and integer membership proofs once per session.
     /// Vortex provides equality and inequality satisfaction, including null and NaN guards.
     pub fn register_rules(session: &VortexSession) {

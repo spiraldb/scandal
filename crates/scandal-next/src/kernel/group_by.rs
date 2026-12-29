@@ -4,19 +4,13 @@
 //! Streaming partial `GROUP BY` and `DISTINCT` execution (`Emit::grouped_aggregate`).
 //!
 //! Emits `[k0, ..., a0, ...]` with one mergeable Vortex state per measure.
-//! A host must merge those states before finalizing. The execution paths are:
-//! 1. **0-I/O satisfied constant zones** ([`build_zone_group_batch`]),
-//! 2. **`ConstantArray` single-group folding**,
-//! 3. **`DictArray` code-indexed accumulation** when code order is safe,
-//! 4. **Boolean keys** with one slot each for false, true, and null,
-//! 5. **Dense integer or columnar hash grouping** (with automatic high-cardinality
-//!    bailout), and
-//! 6. **Exact 1-row streaming-partial fallback** for arbitrary keys/aggregates.
+//! A host must merge those states before finalizing.
 
 mod adaptive;
 mod chunks;
 mod stream;
-pub use adaptive::eval_grouped_partials;
+#[cfg(test)]
+use adaptive::eval_grouped_partials;
 mod boolean;
 mod dense;
 mod dictionary;
@@ -29,7 +23,7 @@ mod fused;
 mod narrow;
 mod scratch;
 mod sums;
-pub use scratch::GroupScratch;
+pub(crate) use scratch::GroupScratch;
 
 use dense::try_integer_groups;
 use dictionary::try_eval_dict_key_group_by;
@@ -89,81 +83,6 @@ pub fn group_by_field_names(num_keys: usize, num_aggs: usize) -> FieldNames {
         names.push(FieldName::from(format!("a{i}")));
     }
     FieldNames::from(names)
-}
-
-/// Builds a compact partial `StructArray` batch directly from satisfied constant-zone statistics
-/// (`rows`: list of `(key_scalar, agg_partial_scalars)` with 0 leaf I/O).
-pub fn build_zone_group_batch(
-    key_dtype: &DType,
-    aggs: &[AggRequest],
-    rows: &[(Scalar, Vec<Scalar>)],
-) -> VortexResult<ArrayRef> {
-    if rows.iter().any(|(_, values)| values.len() != aggs.len()) {
-        vortex_bail!("grouped zone partials do not match aggregate count");
-    }
-    let n = rows.len();
-    let names = group_by_field_names(1, aggs.len());
-    if n == 0 {
-        let mut cols = Vec::with_capacity(1 + aggs.len());
-        cols.push(Canonical::try_empty(key_dtype)?.into_array());
-        for req in aggs {
-            let dt = output_dtype(req)?;
-            cols.push(Canonical::try_empty(&dt)?.into_array());
-        }
-        return Ok(StructArray::try_new(names, cols, 0, Validity::NonNullable)?.into_array());
-    }
-
-    let mut cols = Vec::with_capacity(1 + aggs.len());
-    let mut key_chunks: Vec<ArrayRef> = rows
-        .iter()
-        .map(|(k, _)| {
-            let sc = if k.dtype() == key_dtype {
-                k.clone()
-            } else {
-                k.cast(key_dtype)?
-            };
-            Ok(ConstantArray::new(sc, 1).into_array())
-        })
-        .collect::<VortexResult<_>>()?;
-    let key_col = if key_chunks.len() == 1 {
-        key_chunks
-            .pop()
-            .ok_or_else(|| vortex_err!("expected single key chunk"))?
-    } else {
-        ChunkedArray::try_new(key_chunks, key_dtype.clone())?.into_array()
-    };
-    cols.push(key_col);
-
-    for (a_idx, req) in aggs.iter().enumerate() {
-        let dt = output_dtype(req)?;
-        let mut chunks: Vec<ArrayRef> = rows
-            .iter()
-            .map(|(_, a_vals)| {
-                let sc = &a_vals[a_idx];
-                let aligned = if sc.dtype() == &dt {
-                    sc.clone()
-                } else if sc.dtype().eq_ignore_nullability(&dt) {
-                    sc.cast(&dt)?
-                } else {
-                    vortex_bail!(
-                        "invalid grouped partial for slot {a_idx}: expected {dt}, got {}",
-                        sc.dtype()
-                    );
-                };
-                Ok(ConstantArray::new(aligned, 1).into_array())
-            })
-            .collect::<VortexResult<_>>()?;
-        let col = if chunks.len() == 1 {
-            chunks
-                .pop()
-                .ok_or_else(|| vortex_err!("expected single aggregate chunk"))?
-        } else {
-            ChunkedArray::try_new(chunks, dt)?.into_array()
-        };
-        cols.push(col);
-    }
-
-    Ok(StructArray::try_new(names, cols, n, Validity::NonNullable)?.into_array())
 }
 
 pub(super) struct GroupByExecOpts<'a> {

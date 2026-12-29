@@ -24,33 +24,19 @@ use vortex_expr::ArrayExprExt;
 use crate::compile::{CompiledUnnest, ScanProgram, apply_bound_rebound};
 use crate::kernel::project::apply_bound_with_row_idx;
 mod spans;
-use spans::ListSelection;
 use crate::kernel::RowSet;
 pub(crate) use filter::materialize_filter_preserving_encodings;
 pub(crate) use offsets::{
     ParentListEntry, UnnestFinalPlan, UnnestOffsetsPlan, build_unnest_final_plan,
 };
+use spans::ListSelection;
 
-
-pub(crate) trait Evaluation {
-    fn program(&self) -> &ScanProgram;
-    fn row_indices(&self, start: u64, rows: &RowSet) -> VortexResult<ArrayRef>;
-    fn project(
-        &self,
-        expr: &BoundExpression,
-        input: &ArrayRef,
-        ids: Option<&ArrayRef>,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef>;
-}
-
-impl Evaluation for ScanProgram {
-    fn program(&self) -> &ScanProgram {
-        self
-    }
+impl ScanProgram {
     fn row_indices(&self, start: u64, rows: &RowSet) -> VortexResult<ArrayRef> {
         if let Some(bounds) = rows.bounds() {
-            start.checked_add(bounds.end - 1).ok_or_else(|| vortex_err!("row index overflow"))?;
+            start
+                .checked_add(bounds.end - 1)
+                .ok_or_else(|| vortex_err!("row index overflow"))?;
         }
         let mut ids = BufferMut::<u64>::with_capacity(usize::try_from(rows.len())?);
         rows.visit_runs(|run| ids.extend(run.map(|row| start + row)));
@@ -172,18 +158,11 @@ pub(crate) fn execute_unnest_on_decoded_batch(
     decoded: ArrayRef,
     parent_rows: &RowSet,
     parent_start: u64,
-    snapshot: &impl Evaluation,
+    snapshot: &ScanProgram,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let (Some(spec), Some(cu)) = (
-        snapshot.program().unnest_spec(),
-        snapshot.program().compiled_unnest(),
-    ) else {
-        vortex_bail!(
-            "Internal error: execute_unnest_on_decoded_batch called on non-Unnest ScanProgram"
-        );
-    };
-
+    let spec = snapshot.unnest_spec();
+    let cu = snapshot.compiled_unnest();
     let m = decoded.len();
     if m == 0 {
         return Ok(None);

@@ -2,11 +2,8 @@
 
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use vortex_array::arrays::{BoolArray, ConstantArray};
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
-use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::FieldOrdinal;
@@ -15,9 +12,7 @@ use crate::plan::FieldOrdinal;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldMapping {
     Physical(FieldOrdinal),
-    FileDefault { source: Option<FieldOrdinal>, default: FileDefault },
     Constant(Scalar),
-    RowId { base_row_id: u64 },
 }
 
 /// Target column specification for [`SchemaEvolution`].
@@ -60,15 +55,8 @@ impl TargetField {
     }
 }
 
-/// Aligns a physical file schema (`StructFields` + optional field IDs) to a target logical
-/// table schema:
-/// - When the file carries IDs, requested IDs are authoritative, including missing fields.
-///   Name resolution is used for ID-less files or targets without IDs.
-/// - Validates safe type promotions (`I32 -> I64`, `U32 -> U64`, `F32 -> F64`, `Decimal`
-///   widening, `NonNullable -> Nullable`), delegating casts to [`super::CastLeaf`] via
-///   [`super::RemapFieldSource`].
-/// - Synthesizes missing columns using [`super::ConstantLeaf`] + [`super::ConstantEvidenceSource`]
-///   with caller-supplied `initial-default` (or `Scalar::null`).
+/// Aligns physical columns by field ID where available, then by name for ID-less fields.
+/// Missing columns use initial defaults or nulls. The directory applies safe promotions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaEvolution {
     file_defaults: FxHashMap<i32, FieldOverride>,
@@ -76,19 +64,9 @@ pub struct SchemaEvolution {
     fields: Arc<[TargetField]>,
 }
 
-/// File-specific replacement for missing or null signed 64-bit values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileDefault {
-    /// Add the original file row position to this base.
-    RowId(u64),
-    /// Use the same value throughout the file.
-    Constant(i64),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FieldOverride {
     Suppress,
-    FillNulls(FileDefault),
     Missing(Scalar),
 }
 
@@ -106,12 +84,6 @@ impl SchemaEvolution {
             Some(FieldOverride::Missing(value)) => Some(value),
             _ => None,
         }
-    }
-
-    /// Apply a file-specific default after field identity resolution.
-    pub fn set_file_default(&mut self, field_id: i32, default: FileDefault) {
-        self.file_defaults
-            .insert(field_id, FieldOverride::FillNulls(default));
     }
 
     /// Suppress a stored column and expose nulls for this file.
@@ -276,12 +248,7 @@ impl SchemaEvolution {
                     );
                 }
             }
-            if let Some(FieldOverride::FillNulls(default)) = default {
-                mappings.push(FieldMapping::FileDefault {
-                    source: matched,
-                    default: *default,
-                });
-            } else if let Some(phys_ord) = matched {
+            if let Some(phys_ord) = matched {
                 mappings.push(FieldMapping::Physical(phys_ord));
             } else if let Some(default) = match default {
                 Some(FieldOverride::Missing(value)) => Some(value),
@@ -304,26 +271,6 @@ impl SchemaEvolution {
         }
 
         Ok(mappings)
-    }
-
-    /// Materializes `initial_default` masked by `parent_validity` (`S3` nullable parent masking),
-    /// ensuring `NULL` parent rows never emit non-null `initial-default` values.
-    pub fn mask_default_for_parent(
-        initial_default: &Scalar,
-        parent_validity: &[bool],
-    ) -> VortexResult<ArrayRef> {
-        let len = parent_validity.len();
-        let base = ConstantArray::new(initial_default.clone(), len).into_array();
-        let target_dtype = initial_default.dtype().as_nullable();
-        let nullable_base = if base.dtype() == &target_dtype {
-            base
-        } else {
-            vortex_array::builtins::ArrayBuiltins::cast(&base, target_dtype)?
-        };
-        if parent_validity.iter().all(|&v| v) {
-            return Ok(nullable_base);
-        }
-        nullable_base.mask(BoolArray::from_iter(parent_validity.iter().copied()).into_array())
     }
 }
 

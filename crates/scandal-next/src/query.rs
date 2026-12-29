@@ -75,7 +75,7 @@ impl BoundQuery {
     pub(crate) fn bind(
         root: &DType,
         query: Query,
-        session: &VortexSession,
+        _session: &VortexSession,
     ) -> VortexResult<(Self, u64)> {
         vortex_ensure!(
             root.is_struct() && !root.is_nullable(),
@@ -110,9 +110,8 @@ impl BoundQuery {
                     expr.is_root_bound_to(root),
                     "projection is bound to a different root dtype"
                 );
-                let masks = ScanMasks::compute_for_emit(&[], &Emit::Project(expr.clone()));
-                let dependencies =
-                    fields_read(&mut fields, masks.output_cols.to_field_masks(root))?;
+                let masks = ScanMasks::compute_for_emit(&expr);
+                let dependencies = fields_read(&mut fields, masks.to_field_masks(root))?;
                 (fields.input(&dependencies, &expr)?, Output::Project(expr))
             }
             Emit::Unnest(spec) => {
@@ -135,8 +134,7 @@ impl BoundQuery {
                 let dependencies = fields_read(&mut fields, masks.physical_root_masks)?;
                 let input =
                     fields.input(&dependencies, &BoundExpression::new_root(root.clone()))?;
-                let program =
-                    ScanProgram::compile_emit_with_session(None, Emit::Unnest(spec), session);
+                let program = ScanProgram::compile_emit_with_session(*spec);
                 (input, Output::Unnest(Box::new(program)))
             }
             Emit::Aggregate {

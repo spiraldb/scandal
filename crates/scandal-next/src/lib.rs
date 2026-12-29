@@ -26,13 +26,12 @@ pub mod seam;
 #[cfg(test)]
 mod tests;
 
-
 pub mod compile;
 pub mod expr;
 pub mod io;
 pub mod kernel;
 pub mod session;
-pub use plan::{FieldOrdinal, DynamicExprUpdates, ArrayExprExt};
+pub use plan::{ArrayExprExt, DynamicExprUpdates, FieldOrdinal};
 
 pub mod operator {
     pub mod scan {

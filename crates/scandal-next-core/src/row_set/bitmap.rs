@@ -147,7 +147,10 @@ impl RowSet {
 }
 
 #[inline]
-#[allow(unsafe_code, reason = "BMI2 is checked at runtime before calling the intrinsic.")]
+#[allow(
+    unsafe_code,
+    reason = "BMI2 is checked at runtime before calling the intrinsic."
+)]
 fn compress_word(data: u64, mut mask: u64) -> (u64, u32) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("bmi2") {

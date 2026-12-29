@@ -6,9 +6,9 @@
 use super::fast::IntegerOp;
 use super::sums::{SlotSum, singleton_sum};
 use super::*;
-use crate::plan::SumWidth;
 use crate::kernel::agg::{AggregateExprCse, ExprUseCounts, unwrap_int_to_f64_cast};
 use crate::kernel::dict_projection::try_eval_dict_pushdown_canonical;
+use crate::plan::SumWidth;
 use vortex_array::arrays::{FixedSizeListArray, ListViewArray, Primitive};
 use vortex_buffer::Buffer;
 

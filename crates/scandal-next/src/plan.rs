@@ -23,11 +23,11 @@ pub(crate) use crate::kernel::float_extremum::TotalOrderFloatPartial;
 pub use aggregate::AggRequest;
 pub use emit::Emit;
 pub use fields::{BoundFieldExt, FieldOrdinal};
-pub(crate) use fields::{BoundProjection, ColumnSelection, FieldMaskExt};
+pub(crate) use fields::{ColumnSelection, FieldMaskExt};
 pub use float_extremum::{TotalOrderFloatExtremum, TotalOrderFloatOpts};
 pub use integer_sum::{IntegerSum, SumWidth};
 pub use nullable_sum::NullableSum;
-pub use schema_evolution::{FieldMapping, FileDefault, SchemaEvolution, TargetField};
+pub use schema_evolution::{FieldMapping, SchemaEvolution, TargetField};
 use smallvec::SmallVec;
 pub use unnest::{UnnestNullHandling, UnnestSpec};
 pub use vortex_array::aggregate_fn::{
