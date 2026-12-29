@@ -287,6 +287,9 @@ impl Bound {
         let file = File::new(Arc::clone(&self.files), context);
         for i in 0..self.files.list.locations.len() {
             if self.files.list.version(i).is_none() {
+                if let Source::File(reader) = &self.files.format {
+                    reader.check(&self.files.list.locations[i])?.run(&file)?;
+                }
                 file.fetch(
                     Span {
                         object: u32::try_from(i)?,

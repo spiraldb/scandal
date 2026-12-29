@@ -336,6 +336,9 @@ fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
         let error = conn.query(&list("u", union)).unwrap_err();
         assert!(error.to_string().contains("CHECKPOINT"), "{error}");
     }
+    let revision = format!("SELECT * FROM next_revision_duckdb('{base}/p-*.duckdb', 't')");
+    let error = conn.query(&revision).unwrap_err();
+    assert!(error.to_string().contains("CHECKPOINT"), "{error}");
     // A log appearing after PREPARE invalidates the file-only answer.
     std::fs::write(file.with_extension("duckdb.wal"), [1_u8])?;
     let error = conn.query("EXECUTE snapshot").unwrap_err().to_string();
