@@ -7,7 +7,7 @@ from pathlib import Path
 import polars as pl
 from polars.io.plugins import register_io_source
 
-from . import _native
+from . import _native, _options
 from ._frame import ScanFrame
 from ._engine import InMemoryEngine as InMemoryEngine
 from ._engine import StreamingEngine as StreamingEngine
@@ -32,10 +32,14 @@ def _encode(expr):
         return None
 
 
-def _scan(name, paths, storage=None, **options):
+def _scan(name, paths, storage=None, constants=None, **options):
     options = {k: str(v) for k, v in options.items() if v is not None}
     args = () if storage is None else (storage,)
+    if constants is not None:
+        args = (storage, constants)
     table = _native.bind(name, paths, options, pl.thread_pool_size(), *args)
+    if table is None:
+        return None  # Different endpoint schemas require per-file alignment.
     data_schema = pl.Schema(table)
 
     # Polars keeps the first field alive when it needs only the height.
@@ -161,9 +165,24 @@ def _files(name, source, *, storage_options=None, credential_provider="auto", gl
     return _scan(name, _absolute(paths), storage, **options)
 
 
-def scan_parquet(source, *, storage_options=None, credential_provider="auto", glob=True):
-    return _files("parquet", source, storage_options=storage_options,
-                  credential_provider=credential_provider, glob=glob)
+def scan_parquet(
+    source, *, n_rows=None, row_index_name=None, row_index_offset=0,
+    hive_partitioning=None, glob=True, schema=None, hive_schema=None,
+    storage_options=None, credential_provider="auto", include_file_paths=None,
+    missing_columns="raise", extra_columns="raise", allow_missing_columns=_options.REMOVED,
+):
+    paths, directory, storage = _sources(source, storage_options, credential_provider, glob=glob)
+
+    def bind(paths, constants=None):
+        return _scan("parquet", _absolute(paths), storage, constants)
+
+    return _options.scan_files(
+        paths, bind, directory=directory, hive_partitioning=hive_partitioning,
+        hive_schema=hive_schema, include_file_paths=include_file_paths,
+        row_index_name=row_index_name, row_index_offset=row_index_offset,
+        schema=schema, missing_columns=missing_columns, extra_columns=extra_columns,
+        allow_missing_columns=allow_missing_columns, n_rows=n_rows,
+    )
 
 
 def scan_vortex(path, **options):

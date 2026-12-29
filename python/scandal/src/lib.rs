@@ -195,7 +195,7 @@ fn expand(
 }
 
 #[pyfunction]
-#[pyo3(signature=(name,paths,options,workers,storage=None))]
+#[pyo3(signature=(name,paths,options,workers,storage=None,constants=None))]
 fn bind(
     py: Python<'_>,
     name: String,
@@ -203,14 +203,23 @@ fn bind(
     options: Options,
     workers: usize,
     storage: Option<&Namespace>,
-) -> PyResult<Binding> {
+    constants: Option<&[u8]>,
+) -> PyResult<Option<Binding>> {
     let buffers = allocator::polars(py)?;
     let storage = storage.map(|s| Arc::clone(&s.0)).unwrap_or_default();
     py.detach(move || {
         let host = host(workers, buffers)?;
-        host.open(&name, paths, options, storage)
-            .map(Arc::new)
-            .map(Binding)
+        let constants = constants
+            .map(|bytes| {
+                let reader = StreamReader::try_new(bytes, None)?;
+                let schema = reader.schema();
+                let batches = reader.collect::<Result<Vec<_>, _>>()?;
+                arrow::compute::concat_batches(&schema, &batches)
+            })
+            .transpose()
+            .map_err(error)?;
+        host.open(&name, paths, options, storage, constants)
+            .map(|table| table.map(|t| Binding(Arc::new(t))))
             .map_err(error)
     })
 }

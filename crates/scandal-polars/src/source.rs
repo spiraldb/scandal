@@ -1,9 +1,11 @@
 //! Bind a file listing or defer a snapshot plan until its filter is known.
+use arrow_array::RecordBatch;
 use futures::future::try_join_all;
 use object_store::ObjectMeta;
 use scandal::format::{Options, Source, Table as Snapshot};
 use scandal::plan::{
-    Directory, Evidence, FieldOrdinal, FloatOrder, Names, NullsOrder, Plan, SortDirection,
+    Cell, Directory, Evidence, FieldOrdinal, FloatOrder, Names, NullsOrder, Plan, SortDirection,
+    Step,
 };
 use scandal::scan::{Config, LinkEstimate};
 use scandal::values::Store;
@@ -84,7 +86,8 @@ impl Host {
         paths: Vec<String>,
         options: Options,
         storage: Arc<Storage>,
-    ) -> VortexResult<Table> {
+        constants: Option<RecordBatch>,
+    ) -> VortexResult<Option<Table>> {
         // Credentials and custom endpoints define an independent cache namespace.
         let store = if storage.remote() {
             Store::with_workers(Config::DEFAULT_MEMORY, self.workers)
@@ -121,12 +124,43 @@ impl Host {
                     .block_on(try_join_all(Directory::sample(files.len()).map(load)))?;
                 let session = self.session.clone();
                 let directory = Arc::clone(&files);
+                let mut ctx = ExecutionCtx::new(session.clone());
+                let mut columns = vec![];
+                if let Some(batch) = constants {
+                    for (field, values) in batch.schema().fields().iter().zip(batch.columns()) {
+                        let array = session.arrow().from_arrow_array(Arc::clone(values), true)?;
+                        let scalars = (0..batch.num_rows())
+                            .map(|i| array.execute_scalar(i, &mut ctx))
+                            .collect::<VortexResult<_>>()?;
+                        columns.push((field.name().clone(), scalars));
+                    }
+                }
+                // The directory can fill absent fields. Polars defaults to strict
+                // alignment, so let it check differing endpoints per projection.
+                let expected = sample[0].dtype().clone();
+                let strict = name == "parquet";
+                if strict && sample.iter().any(|plan| plan.dtype() != &expected) {
+                    return Ok(None);
+                }
                 let plan = Directory::with_columns(
                     sample,
                     files.len(),
-                    move |i| directory.footer(i, &session),
-                    vec![],
-                    &mut ExecutionCtx::new(self.session.clone()),
+                    move |i| {
+                        let cell = directory.footer(i, &session)?;
+                        if !strict {
+                            return Some(cell);
+                        }
+                        let expected = expected.clone();
+                        Some(Cell::read(cell, move |plan| {
+                            vortex_ensure!(
+                                plan.dtype() == &expected,
+                                "Parquet schema mismatch. Set schema, missing_columns or extra_columns for per-file alignment"
+                            );
+                            Ok(Step::Ready(Arc::clone(&*plan), 0))
+                        }))
+                    },
+                    columns,
+                    &mut ctx,
                     Names::Exact,
                 )?;
                 Bound::Files(files, plan)
@@ -153,11 +187,11 @@ impl Host {
             }
         };
         let schema = self.session.arrow().to_arrow_schema(bound.dtype())?;
-        Ok(Table {
+        Ok(Some(Table {
             host: Arc::clone(self),
             bound,
             schema,
-        })
+        }))
     }
 }
 

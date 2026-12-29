@@ -52,6 +52,15 @@ Embedded authentication, URL queries and fragments are rejected.
 
 Set `POLARS_MAX_THREADS` before importing Polars. A shared scan pool follows the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
 
+`scan_parquet` accepts `hive_partitioning`, `hive_schema`, `include_file_paths`,
+`row_index_name`, `row_index_offset`, `n_rows`, `schema`, `missing_columns`
+and `extra_columns`. A single directory enables Hive parsing by default.
+Polars parses partition values and numbers rows across the listing.
+ScanDAL binds path and partition constants as file statistics. Explicit schema
+alignment and stored partition overrides scan one file at a time. For changing
+schemas use `missing_columns="insert"` or `extra_columns="ignore"`.
+Polars 2.2 rejects the removed `allow_missing_columns` argument.
+
 Polars passes column names, a filter, a source prefix and a batch size hint. ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. ScanDAL sets a sorted hint only when the bound input proves a compatible order.
 
 ## Push operations into the scan
