@@ -147,8 +147,7 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         // expanding the values. Count the resulting allocations either way.
         let encoded = logical.is_some_and(|n| visible < n as u64);
         let packed = if !encoded
-            && field.is::<Chunked>()
-            && matches!(field.dtype(), DType::Primitive(..) | DType::Decimal(..))
+            && (field.is::<Chunked>() || field.is::<Dict>())
             && let Some(out) = Column(field, ctx.allocator()).native()
         {
             out?

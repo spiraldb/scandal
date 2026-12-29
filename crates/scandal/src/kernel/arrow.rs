@@ -5,13 +5,14 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
 use arrow_schema::{DataType, Field};
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{Chunked, Struct};
+use vortex_array::arrays::{Chunked, Dict, Struct};
 use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure};
+use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit};
 
 /// Arrow hosts supply the physical schema, including the requested decimal widths.
 pub trait ScanArrowExt {
@@ -99,7 +100,7 @@ fn direct(
                     .map_err(Into::into)
             }))
         }
-        (DType::Primitive(p, _), dt) if array.is::<Chunked>() || array.is::<Packed>() => {
+        (ty, dt) if array.is::<Chunked>() || array.is::<Packed>() || array.is::<Dict>() => {
             macro_rules! primitive {
                 ($t:ty, $array:ty) => {{
                     let out = Column(array, alloc).primitive::<$t>()?;
@@ -108,6 +109,18 @@ fn direct(
                     }))
                 }};
             }
+            let p = match (ty, dt) {
+                (DType::Extension(t), DataType::Date32)
+                    if matches!(
+                        t.metadata_opt::<AnyTemporal>(),
+                        Some(TemporalMetadata::Date(TimeUnit::Days))
+                    ) =>
+                {
+                    return primitive!(i32, arrow_array::Date32Array);
+                }
+                (DType::Primitive(p, _), _) => p,
+                _ => return None,
+            };
             match (p, dt) {
                 (PType::I64, DataType::Int64) => primitive!(i64, arrow_array::Int64Array),
                 (PType::I32, DataType::Int32) => primitive!(i32, arrow_array::Int32Array),
@@ -128,10 +141,40 @@ mod tests {
     use crate::session::new_scan_session;
     use vortex_array::IntoArray;
     use vortex_array::arrays::{
-        ChunkedArray, DecimalArray, DictArray, PrimitiveArray, StructArray as Rows,
+        ChunkedArray, DecimalArray, DictArray, ExtensionArray, PrimitiveArray, StructArray as Rows,
     };
-    use vortex_array::dtype::DecimalDType;
+    use vortex_array::dtype::{DecimalDType, Nullability};
     use vortex_arrow::ArrowSessionExt;
+    use vortex_mask::Mask;
+    use vortex_temporal::datetime::Date;
+
+    #[test]
+    fn filtered_date_codes_gather_at_the_requested_width() -> VortexResult<()> {
+        let session = new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let opts = ArrowExportOptions::default();
+        let date = Date::new(TimeUnit::Days, Nullability::NonNullable).erased();
+        let entries =
+            ExtensionArray::try_new(date, PrimitiveArray::from_iter([-3i32, 87, 5]).into_array())?;
+        let codes = PrimitiveArray::from_iter((0..131u32).map(|i| i % 3)).into_array();
+        let selected = codes.filter(Mask::from_indices(131, [0, 2, 63, 65, 130]))?;
+        let column = DictArray::try_new(selected, entries.into_array())?.into_array();
+        let rows = Rows::from_fields(&[("day", column.clone())])?.into_array();
+        let field = session.arrow().default_arrow_export_field(rows.dtype())?;
+        let expected = rows
+            .clone()
+            .execute_arrow_with_options(Some(&field), &opts, &mut ctx)?;
+        let actual = rows.export_struct(&field, &opts, &mut ctx)?;
+        assert_eq!(actual.to_data(), expected.to_data());
+        assert_eq!(
+            Column(&column, ctx.allocator())
+                .primitive::<i32>()
+                .unwrap()?
+                .as_slice(),
+            &[-3, 5, -3, 5, 87]
+        );
+        Ok(())
+    }
 
     #[test]
     fn mixed_decimal_pages_match_arrow_including_null_fallback() -> VortexResult<()> {

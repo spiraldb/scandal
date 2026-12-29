@@ -6,8 +6,8 @@ use vortex_array::arrays::decimal::DecimalArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{
-    Chunked, Decimal, DecimalArray, Dict, Extension, ExtensionArray, Primitive, PrimitiveArray,
-    VarBinView, VarBinViewArray,
+    Chunked, Decimal, DecimalArray, Dict, Extension, ExtensionArray, Filter, Primitive,
+    PrimitiveArray, VarBinView, VarBinViewArray,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, NativeDecimalType, NativePType, PType};
@@ -17,8 +17,9 @@ use vortex_buffer::{Buffer, BufferAllocatorRef};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-enum Indices<'a> {
-    Expanded(Buffer<u32>),
+enum Source<'a> {
+    Plain,
+    Expanded(Buffer<u32>, Mask),
     Packed(&'a PackedData),
 }
 
@@ -29,7 +30,11 @@ impl<'a> Column<'a> {
     pub fn primitive<T: NativePType>(&self) -> Option<VortexResult<Buffer<T>>> {
         self.collect(
             |a| {
-                let p = a.as_opt::<Primitive>()?;
+                let ext = a.as_opt::<Extension>();
+                let p = ext
+                    .as_ref()
+                    .map_or(a, |e| e.storage_array())
+                    .as_opt::<Primitive>()?;
                 (p.ptype() == T::PTYPE && p.buffer_handle().is_on_host())
                     .then(|| p.to_buffer::<T>())
             },
@@ -60,32 +65,32 @@ impl<'a> Column<'a> {
         fn page<'a, T>(
             part: &'a ArrayRef,
             buffer: &impl Fn(&ArrayRef) -> Option<Buffer<T>>,
-        ) -> Option<(Buffer<T>, Option<Indices<'a>>)> {
+        ) -> Option<(Buffer<T>, Source<'a>)> {
             if let Some(packed) = part.as_opt::<Packed>()
                 && let [Some(entries)] = part.slots()
             {
-                let values = if let Some(ext) = entries.as_opt::<Extension>() {
-                    buffer(ext.storage_array())?
-                } else {
-                    buffer(entries)?
-                };
-                return Some((values, Some(Indices::Packed(packed.data()))));
+                return Some((buffer(entries)?, Source::Packed(packed.data())));
             }
             if let Some(d) = part.as_opt::<Dict>() {
-                let codes = d.codes().as_opt::<Primitive>()?;
+                let codes = d.codes();
+                let (source, selection) = match (codes.as_opt::<Filter>(), codes.slots()) {
+                    (Some(filter), [Some(child)]) => (child, filter.data().filter_mask().clone()),
+                    _ => (codes, Mask::AllTrue(codes.len())),
+                };
+                let codes = source.as_opt::<Primitive>()?;
                 if codes.ptype() != PType::U32
                     || !codes.buffer_handle().is_on_host()
-                    || !all_valid(d.codes())
+                    || !all_valid(source)
                     || !all_valid(d.values())
                 {
                     return None;
                 }
                 return Some((
                     buffer(d.values())?,
-                    Some(Indices::Expanded(codes.to_buffer::<u32>())),
+                    Source::Expanded(codes.to_buffer::<u32>(), selection),
                 ));
             }
-            all_valid(part).then_some((buffer(part)?, None))
+            all_valid(part).then_some((buffer(part)?, Source::Plain))
         }
         let parts = array.as_opt::<Chunked>();
         // Finish checking before executing any index stream. A late cast or
@@ -102,11 +107,11 @@ impl<'a> Column<'a> {
         for (values, source) in pages {
             let lookup = |idx: u32| values.get(idx as usize).copied().map(convert);
             let written = match source {
-                Some(Indices::Packed(data)) => data.append(&mut out, lookup),
-                Some(Indices::Expanded(codes)) => {
-                    Destination::new(&mut out, &Mask::AllTrue(codes.len())).append(&codes, lookup)
+                Source::Packed(data) => data.append(&mut out, lookup),
+                Source::Expanded(codes, selection) => {
+                    Destination::new(&mut out, &selection).append(&codes, lookup)
                 }
-                None => Destination::new(&mut out, &Mask::AllTrue(values.len()))
+                Source::Plain => Destination::new(&mut out, &Mask::AllTrue(values.len()))
                     .append(&values, |v| Some(convert(v))),
             };
             if let Err(e) = written {
@@ -158,23 +163,19 @@ impl<'a> Column<'a> {
                 let views = values.as_opt::<VarBinView>()?;
                 let mut out = self.1.with_capacity(self.0.len());
                 let entries = views.views();
-                Some(
-                    packed
-                        .data()
-                        .append(&mut out, |i| entries.get(i as usize).copied())
-                        .map(|_| {
-                            // SAFETY: every selected view points into the retained entry buffers.
-                            unsafe {
-                                VarBinViewArray::new_handle_unchecked(
-                                    BufferHandle::new_host(out.freeze().into_byte_buffer()),
-                                    views.data_buffers().clone(),
-                                    dtype.clone(),
-                                    validity,
-                                )
-                                .into_array()
-                            }
-                        }),
-                )
+                let written = packed
+                    .data()
+                    .append(&mut out, |i| entries.get(i as usize).copied());
+                // SAFETY: every selected view points into the retained entry buffers.
+                Some(written.map(|_| unsafe {
+                    VarBinViewArray::new_handle_unchecked(
+                        BufferHandle::new_host(out.freeze().into_byte_buffer()),
+                        views.data_buffers().clone(),
+                        dtype.clone(),
+                        validity,
+                    )
+                    .into_array()
+                }))
             }
         }
     }
