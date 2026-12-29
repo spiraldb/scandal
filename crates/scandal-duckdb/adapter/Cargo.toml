@@ -30,7 +30,6 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-scandal-next-formats = { path = "../../scandal-next-formats" }
 allocator-api2 = "0.2.21"
 arc-swap = "1.9"
 bitvec = "1.0.1"
@@ -41,8 +40,6 @@ paste = "1.0.15"
 prost = "0.14"
 scandal = { path = "../../scandal", default-features = false }
 scandal-next = { path = "../../scandal-next", features = ["gather"] }
-scandal-next-iceberg = { path = "../../scandal-next-iceberg" }
-scandal-next-lance-table = { path = "../../scandal-next-lance-table" }
 scandal-next-core = { path = "../../scandal-next-core" }
 static_assertions = "1.1"
 tracing = { version = "0.1.41", default-features = false }

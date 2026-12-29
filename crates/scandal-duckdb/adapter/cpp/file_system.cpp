@@ -6,6 +6,7 @@
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/virtual_file_system.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_file_opener.hpp"
@@ -172,12 +173,41 @@ extern "C" uint64_t duckdb_vx_memory_limit(duckdb_client_context context, uintpt
     return pool.GetMaxMemory();
 }
 
-extern "C" duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
-                                              idx_t *size, duckdb_vx_error *error_out) {
+extern "C" duckdb_state duckdb_vx_list(duckdb_client_context context, const char *path, size_t len,
+                                       void *output, void (*append)(void *, const duckdb_vx_entry *),
+                                       duckdb_vx_error *error_out) {
+    return TryWrap(error_out, [&] {
+        auto &fs = FileSystem::GetFileSystem(*reinterpret_cast<ClientContext *>(context));
+        for (const auto &file : fs.Glob(string(path, len) + "/*")) {
+            duckdb_vx_entry entry = {};
+            entry.path = file.path.data();
+            entry.len = file.path.size();
+            string revision;
+            if (file.extended_info) {
+                auto &info = *file.extended_info;
+                entry.has_size = info.TryGetOption("file_size", entry.size) || info.TryGetOption("size", entry.size);
+                timestamp_t modified;
+                if (info.TryGetOption("last_modified", modified)) {
+                    entry.has_time = true;
+                    entry.modified_ms = Timestamp::GetEpochMs(modified);
+                }
+                if (info.TryGetOption("etag", revision) && !revision.empty()) {
+                    entry.revision = revision.data();
+                    entry.revision_len = revision.size();
+                }
+            }
+            append(output, &entry);
+        }
+    });
+}
+
+extern "C" duckdb_state duckdb_vx_path_size(duckdb_client_context context, const char *path, size_t len,
+                                              idx_t *size, bool *exists, duckdb_vx_error *error_out) {
     return TryWrap(error_out, [&] {
         auto &fs = FileSystem::GetFileSystem(*reinterpret_cast<ClientContext *>(context));
         const string name(path, len);
-        *size = fs.FileExists(name) ? fs.OpenFile(name, FileFlags::FILE_FLAGS_READ)->GetFileSize() : 0;
+        *exists = fs.FileExists(name);
+        *size = *exists ? fs.OpenFile(name, FileFlags::FILE_FLAGS_READ)->GetFileSize() : 0;
     });
 }
 

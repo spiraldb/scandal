@@ -924,8 +924,8 @@ mod tablet;
 fn explicit_tablet_reader() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
-    let formats = scandal_duckdb_adapter::defaults().with(scandal_next_tablet::FORMAT)?;
-    db.register_next_formats_with(scandal::session::new_scan_session(), formats)?;
+    let formats = scandal_next_formats::defaults().file(scandal_next_tablet::Tablet);
+    db.register_next_formats(scandal::session::new_scan_session(), formats)?;
     let conn = db.connect()?;
     for id in [1, 4] {
         let rows = (id..id + 3)

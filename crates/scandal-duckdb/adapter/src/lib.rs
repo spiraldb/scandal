@@ -27,7 +27,7 @@ pub use crate::duckdb::QueryResult;
 pub use allocator::DuckDbAllocator;
 pub use native_io::{DuckDbIo, ObjectReader};
 pub use registration::{BindInput, PlanBinding, TableScan};
-pub use scandal_next_formats::{Format, Formats, defaults};
+pub use scandal_next::format::{FileFormat, Formats, TableFormat};
 
 mod convert;
 mod exporter;

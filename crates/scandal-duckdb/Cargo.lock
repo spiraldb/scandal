@@ -5191,6 +5191,9 @@ dependencies = [
  "scandal-duckdb",
  "scandal-duckdb-adapter",
  "scandal-duckdb-format",
+ "scandal-next",
+ "scandal-next-duckdb",
+ "scandal-next-formats",
  "scandal-next-tablet",
  "scandal-parquet",
  "scandal-vortex",
@@ -5235,9 +5238,6 @@ dependencies = [
  "scandal",
  "scandal-next",
  "scandal-next-core",
- "scandal-next-formats",
- "scandal-next-iceberg",
- "scandal-next-lance-table",
  "static_assertions",
  "tracing",
  "vortex",
@@ -5403,10 +5403,11 @@ dependencies = [
  "scandal-next",
  "scandal-next-arrow",
  "scandal-next-duckdb",
+ "scandal-next-iceberg",
  "scandal-next-lance",
+ "scandal-next-lance-table",
  "scandal-next-parquet",
  "scandal-next-vortex",
- "vortex-error",
 ]
 
 [[package]]
@@ -5420,7 +5421,6 @@ dependencies = [
  "scandal",
  "scandal-iceberg",
  "scandal-next",
- "scandal-next-parquet",
  "vortex-array",
  "vortex-error",
  "vortex-session",
@@ -5450,18 +5450,17 @@ dependencies = [
 name = "scandal-next-lance-table"
 version = "0.1.0"
 dependencies = [
- "arrow-array 60.2.0",
- "arrow-ipc 60.2.0",
+ "arrow-schema 58.4.2",
+ "arrow-schema 60.2.0",
  "bytes",
  "hashbrown 0.17.2",
  "lance-table",
  "prost",
  "roaring",
  "scandal",
- "scandal-lance-file",
  "scandal-next",
- "scandal-next-lance",
  "vortex-array",
+ "vortex-arrow",
  "vortex-error",
  "vortex-expr",
  "vortex-session",
@@ -5508,6 +5507,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-mask",
+ "vortex-session",
 ]
 
 [[package]]

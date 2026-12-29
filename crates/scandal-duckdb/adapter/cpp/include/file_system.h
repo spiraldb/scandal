@@ -27,8 +27,22 @@ duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
 bool duckdb_vx_interrupted(duckdb_client_context context);
 // The `memory_limit` of the database, in bytes.
 uint64_t duckdb_vx_memory_limit(duckdb_client_context context, uintptr_t *manager);
-duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
-                                     idx_t *size, duckdb_vx_error *error_out);
+typedef struct {
+    const char *path;
+    size_t len;
+    bool has_size;
+    idx_t size;
+    bool has_time;
+    int64_t modified_ms;
+    const char *revision;
+    size_t revision_len;
+} duckdb_vx_entry;
+
+duckdb_state duckdb_vx_list(duckdb_client_context context, const char *path, size_t len,
+                             void *output, void (*append)(void *, const duckdb_vx_entry *),
+                             duckdb_vx_error *error_out);
+duckdb_state duckdb_vx_path_size(duckdb_client_context context, const char *path, size_t len,
+                                     idx_t *size, bool *exists, duckdb_vx_error *error_out);
 
 // Optional validation of a previously parsed footer, using an already-open handle.
 // The returned bytes are owned by the handle until the next call or close.
