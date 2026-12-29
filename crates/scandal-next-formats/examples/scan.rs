@@ -118,9 +118,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reps: usize = args.next().ok_or("missing repetitions")?.parse()?;
     let paths: Vec<_> = args.map(PathBuf::from).collect();
     let formats = scandal_next_formats::defaults();
+    if paths.is_empty() {
+        return Err("missing files".into());
+    }
     let reader = formats
-        .of(paths.first().ok_or("missing files")?)
+        .all()
+        .find(|f| f.matches(&paths[0]))
         .ok_or("unknown format")?;
+    let reader = if reader.name() == "duckdb" {
+        let table = if name == "q11" {
+            "partsupp"
+        } else {
+            "lineitem"
+        };
+        reader
+            .bind(&[("table".into(), table.into())].into())?
+            .unwrap_or(reader)
+    } else {
+        reader
+    };
     let verify = env::var_os("VERIFY").is_some();
     let hold = env::var_os("HOLD").is_some();
     let session = new_scan_session();
