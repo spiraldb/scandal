@@ -42,6 +42,7 @@ Paths are relative to `crates/scandal-next/src/` unless prefixed with `K` (`crat
 | Sources, Address, Scope | Resolve names, intern byte and value slots, retain declared inputs, and lend tails to descendants. | `decode/scope.rs` | 490 |
 | Recipe, Store | Reuse completed pinned values across executions. Shards rank remake time saved per byte with frequency and aging. | `values.rs` | 185 |
 | Arrived, Shared | Scan, Gather, and Load resolve cells, detect cycles, and collect missing addresses. Scan and Gather share the decoder. | `decode/mod.rs` | 705 |
+| [Typed output](FORMATS.md#writing-selected-values) | Ordinary arrays work by default. A codec can stream indices to a destination that selects, looks up and widens as it writes. | `gather/destination/{mod,packed}.rs`, `kernel/arrow.rs` | 730 |
 | RowSet, RowRanks, Mask | Kernel sets use ranges, runs, bitmaps, Roaring, or indices. Rank maps physical selections onto compact arrays. A mask indexes the array it accompanies. | `execution/evaluation/planning.rs`, `K/row_set/` | 110 |
 | Wanted, Keep, Resolved | Apply element evidence and predicates in element coordinates. Map the selected positions back to lists, including overlaps. | `decode/lists.rs` | 360 |
 | Membership, Unnest | Stop on a membership witness or bind the parent test that counts surviving occurrences for LIMIT. | `execution/evaluation/{elements,unnest}.rs` | 450 |

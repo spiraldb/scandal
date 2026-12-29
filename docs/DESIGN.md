@@ -96,6 +96,14 @@ flowchart LR
 - **Ranking, `LIMIT`, and Top-N:** prefix ranking joins decisions in address order and withdraws later demand once the limit is met (a dense unfiltered prefix avoids constructing later groups). Ordered handoff is a separate join; batches carry addresses and sequence numbers. Top-N visits promising zones first, tightens local winner cutoffs as dynamic advice, and merges final ties.
 - **Aggregates** emit partial states per seat for the host to combine. The bound aggregate function defines arithmetic and partial types. `AggRequest::reduction` identifies the operations ScanDAL can specialize, including the host's NaN policy and sum width. Other functions use their bound accumulator. Counts, extrema, wrapping sums and sums whose every prefix fits can use reordered partials. Checked overflow and floating-point rounding can make even adjacent partials unsafe to combine. Complete statistics can answer eligible measures without decoding data pages. A stored sum must preserve the requested arithmetic, and floating-point sums require the values.
 
+### From pages to typed columns
+
+A codec can always return an ordinary Vortex array. ScanDAL binds the use of each column once. A projection can keep a dictionary page encoded until export. A comparison of two integer fields or a checked sum without a dictionary kernel can share decoded values before a page is split among consumers. The sum uses the same accumulator as a plain array. Grouping by code and evaluating a predicate once per dictionary entry need the codes and the shared entry table.
+
+The engine owns the typed output buffer. Each column appends its page fragments in batch order, so page boundaries can differ across columns. A [destination](FORMATS.md#writing-selected-values) advances through source rows under a page-local mask and appends one value per set bit. Its output position is the length already written. The format decodes runs or blocks. The engine checks selected indices, looks up entries and converts to the destination type as it writes. For example, an Arrow Decimal128 column can receive narrow dictionary values directly, without a batch of codes or a second pass to widen them.
+
+Validity travels with the array or its enclosing plan. Packed indices represent present rows. Missing codes or null entries use the ordinary dictionary path, which preserves both sources of nulls. Arrow hosts give `ScanArrowExt::export_struct` the target fields. Columns needing unsupported conversions or validity handling use the session's Vortex exporter.
+
 ## 6. Pull-read protocol and `seam::Load`
 
 ```mermaid

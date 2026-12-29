@@ -156,6 +156,14 @@ Two additional `Codec` hooks exist for more complex formats:
 
 Separating one-time `Codec::open` (returning refcounted `Opened`) from pure synchronous `Codec::decode` over a `Run` ensures compressed pages straddling stretches decompress once without hidden per-format caches or N-array concats, and keeps all I/O visible to the scheduler for coalescing and memory accounting.
 
+#### Writing selected values
+
+A direct writer is optional. Return the selected rows as an ordinary `ArrayRef` from `Codec::decode` and the engine can execute the array and export it. A codec can ignore `Run::projected()`. Use a direct writer when expanding an intermediate array would mean another allocation and a pass to select, gather or convert the values.
+
+* For blocks of values, borrow a typed output buffer with `Destination::new(&mut out, &mask)`. Call `append` with each block in source order and a conversion returning `Some(value)` or `None` for an invalid value. The mask covers the source rows in the piece. Only selected rows invoke the conversion. The destination appends at the end of the buffer, so successive pieces can fill one column. Carry validity separately. A failed conversion is an error, never a null.
+* For dictionary indices, expose the entries with `ColumnPlan::dict`. When `run.projected()` and the pieces contain only present indices, the codes codec can return `destination::Packed::encode(decoder, pages, dtype)` with a u32 codes dtype. Each `EncodedPage` holds bytes and a selection mask. Implement `IndexStream::write` to emit exactly the requested source count through `IndexSink::repeat` and `IndexSink::indices`, excluding any padding. The engine can bind a supported all-valid entry table to this array and write selected values at the requested width. A consumer that asks for codes can still get them.
+* Keep the ordinary decode for pieces your writer cannot represent. [Parquet](../crates/scandal-next-parquet/src/chunk.rs) defers all-present page prefixes and handles other slices and missing codes in the codec. Its [hybrid reader](../crates/scandal-next-parquet/src/pages/hybrid_codes.rs) supplies runs and blocks. The [destination](../crates/scandal-next/src/gather/destination/mod.rs) owns selection and bounds checks.
+
 ### 5. Attach evidence
 
 Attach evidence at the node that holds it via `.with_evidence(...)`. `FieldPath` (`&[FieldOrdinal]`) is relative to that node; `&[]` means the node itself. Evidence describes the assembled logical field (not raw dictionary codes and not values beneath a separate `Validity` node). Formats supply evidence data (`ZoneTable`, `Membership`, `Sorted`, `Index`) rather than evaluating predicates directly so SQL three-valued null/NaN, fallibility, dynamic advice, and nullable-ancestor rules stay enforced in one place in the engine.
@@ -230,6 +238,7 @@ Every reader must provide:
 | Cross-scan cache keys | `Cell::keyed`, `Cell::keyed_range`, `Cell::derived` | Lets `values::Store` reuse parsed footers, column metadata, dictionaries, and derived zone tables across scans of the same object revision. |
 | Dense row promise | `FileFormat::dense()`, `Plan::groups` | Lets tables and `COUNT(*)` answer from metadata without opening data pages or files. |
 | Buffer alignment | `FileFormat::alignment()` | Requests aligned read buffers from hosts to avoid copies when zero-copy decoding requires alignment. |
+| Direct output | `Destination`, `Run::projected`, `IndexStream` | Appends selected values or defers dictionary expansion until the output width is known. |
 | Custom `Codec` + cuts | `Codec`, `Cuts::Anywhere`, `Codec::block_end` | Opens/decompresses a leaf once across batches, fuses adjacent leaves into one `Run`, lets workers split leaves without decoding whole pages, and lets `Gather` decode only touched blocks. |
 | Coarse/fine refinement | `ColumnPlan::packed`, `Plan::with_refine` | Exposes a coarse chunk and an optional finer page grid; ScanDAL fetches the index only when its price beats reading the coarse chunk (for example skipping the index on high-latency links when the whole chunk is cheap). |
 | First-class dictionaries | `ColumnPlan::dict`, `ColumnPlan::read_entries` | Evaluates predicates on the entry table first, pushes filters into codes, and skips reading codes or values when entries rule out all rows. |
