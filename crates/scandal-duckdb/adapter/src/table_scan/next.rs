@@ -8,6 +8,7 @@ use std::task::Wake;
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
+use crate::convert::join_filter;
 use crate::duckdb::{BindResultRef, Value};
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use scandal_next::condition::Advice;
@@ -371,7 +372,7 @@ impl Bound {
                 if cfg!(any(test, feature = "_test-harness")) {
                     NATIVE_IO_STATS.next_advice.fetch_add(1, Relaxed);
                 }
-                Wanted::Candidates(vec![advice])
+                Wanted::Candidates(vec![advice.with_integer_lookup(join_filter::bitmap)])
             })
         } else {
             limit.map_or(Wanted::All, Wanted::First)

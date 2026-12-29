@@ -7,13 +7,19 @@ use vortex_temporal::datetime::{Date, TimeUnit, Timestamp, TimestampOptions};
 
 use super::Cardinality::{Estimate, Exact};
 use super::ColumnFacts;
+use crate::condition::{InclusiveUpper, Zone};
 use crate::plan::FieldOrdinal;
 
 pub(super) fn bounds(lo: i128, hi: i128) -> ColumnFacts {
-    ColumnFacts {
-        bounds: Some((lo, hi)),
-        ..Default::default()
-    }
+    let ty = DType::Primitive(PType::I64, Nullability::Nullable);
+    ColumnFacts::from_zones(
+        &ty,
+        None,
+        [Some((
+            Scalar::from(i64::try_from(lo).unwrap()),
+            Scalar::from(i64::try_from(hi).unwrap()),
+        ))],
+    )
 }
 
 pub(super) fn schema() -> DType {
@@ -56,7 +62,7 @@ fn intersections_match_dense_rows_independent_of_predicate_grouping() {
                     bounds(-10, 10)
                 });
                 assert_eq!(calls, 1);
-                assert_eq!(rows, Estimate(expected.max(1)));
+                assert_eq!(rows, Estimate(expected));
             }
         }
     }
@@ -95,12 +101,12 @@ fn repeated_and_correlated_filters_do_not_multiply_discounts() {
 }
 
 #[test]
-fn strict_endpoints_and_wide_domains_never_wrap_or_prove_emptiness() {
+fn strict_endpoints_and_wide_domains_never_wrap() {
     let schema = schema();
     let extremes = |_| bounds(i64::MIN.into(), i64::MAX.into());
     for (filter, n) in [
-        (lt(col("y"), lit(i64::MIN)), 1),
-        (gt(col("x"), lit(i64::MAX)), 1),
+        (lt(col("y"), lit(i64::MIN)), 0),
+        (gt(col("x"), lit(i64::MAX)), 0),
         (lt(col("x"), lit(0_i64)), 1_u64 << 63),
         (gt_eq(col("x"), lit(i64::MIN)), u64::MAX),
     ] {
@@ -142,7 +148,7 @@ fn disjunction_and_negation_match_three_valued_dense_rows() {
             ] {
                 assert_eq!(
                     Exact(25).filtered(&dtype, [&pred], |_| facts.clone()),
-                    Estimate(count.max(1))
+                    Estimate(count)
                 );
             }
         }
@@ -176,7 +182,7 @@ fn nulls_and_truth_are_independent_of_endpoints() {
         ] {
             assert_eq!(
                 Exact(100).filtered(&nullable, [&expr], |_| facts.clone()),
-                Estimate(count.max(1))
+                Estimate(count)
             );
         }
     }
@@ -193,7 +199,11 @@ fn typed_coordinates_and_wide_decimal_products() {
     let date = one_field(day(0).dtype().clone());
     let pred = gt(lit(day(-5)), col("x"));
     assert_eq!(
-        Exact(20).filtered(&date, [&pred], |_| bounds(-10, 9)),
+        Exact(20).filtered(&date, [&pred], |_| ColumnFacts::from_zones(
+            day(0).dtype(),
+            None,
+            [Some((day(-10), day(9)))]
+        )),
         Estimate(5)
     );
     let ms = Scalar::extension::<Date>(TimeUnit::Milliseconds, Scalar::from(0_i64));
@@ -209,7 +219,11 @@ fn typed_coordinates_and_wide_decimal_products() {
     let pred = lt(col("x"), lit(decimal(0, 2)));
     let width = 10_i128.pow(37);
     assert_eq!(
-        Exact(u64::MAX).filtered(&amount, [&pred], |_| bounds(-width, width - 1)),
+        Exact(u64::MAX).filtered(&amount, [&pred], |_| ColumnFacts::from_zones(
+            decimal(0, 2).dtype(),
+            None,
+            [Some((decimal(-width, 2), decimal(width - 1, 2)))]
+        )),
         Estimate(1_u64 << 63)
     );
     assert_eq!(
@@ -228,7 +242,7 @@ fn nullable_disjunctions_cost_the_null_and_non_null_branches_once() {
     let excluded = not_like(col("x"), lit("%part%"));
     for (expr, n) in [
         (or(is_null(col("x")), excluded.clone()), 840),
-        (and(is_null(col("x")), excluded), 1),
+        (and(is_null(col("x")), excluded), 0),
         (not(eq(col("x"), lit("part"))), 640),
     ] {
         assert_eq!(
@@ -268,22 +282,20 @@ fn disjoint_ranges_abandon_the_whole_set_at_the_planning_limit() {
 fn disjoint_files_require_complete_coverage_for_each_fact() {
     let first = ColumnFacts {
         nulls: Some(0),
-        bounds: Some((1, 10)),
         exact_extrema: true,
-        ..Default::default()
+        ..bounds(1, 10)
     };
     let other = ColumnFacts {
         nulls: Some(0),
-        bounds: Some((11, 20)),
         exact_extrema: true,
-        ..Default::default()
+        ..bounds(11, 20)
     };
     assert_eq!(
         first.clone().concat(other.clone()).non_null_extrema(),
         Some((1, 20))
     );
     let incomplete = first.clone().concat(ColumnFacts {
-        bounds: None,
+        domain: Default::default(),
         ..other.clone()
     });
     assert_eq!(incomplete.null_count(), Some(0));
@@ -318,10 +330,6 @@ fn timestamp_coordinates_require_matching_unit_and_timezone() {
         )
         .erased(),
     );
-    assert!(ColumnFacts::supports(&us_naive));
-    assert!(ColumnFacts::supports(&ms_naive));
-    assert!(ColumnFacts::supports(&us_utc));
-
     let v = Scalar::extension::<Timestamp>(
         TimestampOptions {
             unit: TimeUnit::Microseconds,
@@ -407,7 +415,7 @@ fn membership_intersects_the_other_constraints_once() -> vortex_error::VortexRes
                 &[predicate, lt(col("x"), lit(limit + 1))],
                 |_| bounds(1, 18000),
             );
-            assert_eq!(actual, Estimate(expected.max(1)));
+            assert_eq!(actual, Estimate(expected));
         }
     }
     Ok(())
@@ -421,15 +429,34 @@ fn constant_string_domain_excludes_nulls_even_in_a_disjunction() {
         Some(2),
         [Some((Scalar::from("same"), Scalar::from("same")))],
     );
+    let member = in_list_of(col("x"), ty.clone(), vec!["same".into()]).unwrap();
+    let with_null = in_list_of(
+        col("x"),
+        ty.clone(),
+        vec!["same".into(), Scalar::null(ty.clone())],
+    )
+    .unwrap();
+    let inside = between(
+        col("x"),
+        lit("a"),
+        lit("z"),
+        BetweenOptions {
+            lower_strict: StrictComparison::NonStrict,
+            upper_strict: StrictComparison::NonStrict,
+        },
+    );
     let table = one_field(ty);
     let other = eq(col("x"), lit("other"));
     let same = eq(col("x"), lit("same"));
     for (expr, rows) in [
-        (other.clone(), 1),
-        (lt(col("x"), lit("same")), 1),
+        (other.clone(), 0),
+        (lt(col("x"), lit("same")), 0),
         (gt_eq(col("x"), lit("same")), 8),
         (or(other, same.clone()), 8),
         (or(is_null(col("x")), same), 10),
+        (or(is_null(col("x")), member), 10),
+        (or(is_null(col("x")), with_null), 10),
+        (or(is_null(col("x")), inside), 10),
     ] {
         assert_eq!(
             Exact(10).filtered(&table, &[expr], |_| facts.clone()),
@@ -468,10 +495,15 @@ fn hinted_dictionary_intersections_match_a_cartesian_product() -> vortex_error::
         } else {
             (3, "e", "g")
         };
-        ColumnFacts::from_counted_zones(
-            &ty,
-            Some(0),
-            [(None, Some(n), Some((lo.into(), hi.into())))],
+        ColumnFacts::zone(
+            Zone {
+                min: Some(lo.into()),
+                upper: Some(InclusiveUpper(hi.into())),
+                null_count: Some(0),
+                estimated_distinct: Some(n),
+                ..Zone::default()
+            },
+            12,
         )
     };
     for mask in 1..16 {

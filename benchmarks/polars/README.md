@@ -94,8 +94,8 @@ use a process CPU timer (`SIGPROF`, 1 ms) and ELF symbols. Columns after
 calls can merge ticks. Q1 spends 7.32 s in the kernel through ScanDAL
 in Polars and 3.60 s native. Fault counts alone miss the cost of touching
 large pages. Q1 and Q18 use in-memory Polars, the others streaming.
-The DataFusion comparison uses the existing j42 build and includes
-process startup. Use it to identify shared costs.
+The DataFusion comparison includes process startup. Use it to identify
+shared costs.
 
 ## Method
 

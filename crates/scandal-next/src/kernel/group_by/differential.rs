@@ -652,32 +652,20 @@ fn sparse_big_dictionary_group_by_and_shared_hash_cache_match_oracle() -> Vortex
     let policy = AtomicGroupByCardinalityPolicy::new();
 
     // 1. Single-key sparse big-dict GROUP BY (6 groups: 5 codes + 1 null) & DISTINCT.
-    let single = eval_group_by_chunk_with_scan_state(
-        &batch,
-        std::slice::from_ref(&k0_e),
-        &aggs,
-        &policy,
-        true,
-        &mut ctx,
-    )?
-    .execute::<StructArray>(&mut ctx)?;
+    let single = policy
+        .group(&batch, std::slice::from_ref(&k0_e), &aggs, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
     assert_eq!(single.len(), 6);
 
-    let single_distinct = eval_group_by_chunk_with_scan_state(
-        &batch,
-        std::slice::from_ref(&k0_e),
-        &[],
-        &policy,
-        true,
-        &mut ctx,
-    )?
-    .execute::<StructArray>(&mut ctx)?;
+    let single_distinct = policy
+        .group(&batch, std::slice::from_ref(&k0_e), &[], &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
     assert_eq!(single_distinct.len(), 6);
 
     // 2. Multi-key with big-dict (`dict_len > n`) exercises lazy hashing in `hashed/key.rs`.
-    let multi =
-        eval_group_by_chunk_with_scan_state(&batch, &[k0_e, k1_e], &aggs, &policy, true, &mut ctx)?
-            .execute::<StructArray>(&mut ctx)?;
+    let multi = policy
+        .group(&batch, &[k0_e, k1_e], &aggs, &mut ctx)?
+        .execute::<StructArray>(&mut ctx)?;
     assert!(multi.len() <= 12);
     Ok(())
 }
@@ -757,4 +745,67 @@ fn packed_words_keep_lengths_and_check_overflowing_tuples() -> VortexResult<()> 
     let a = PrimitiveArray::from_iter([i64::MIN, 0, i64::MIN, 0]).into_array();
     let b = PrimitiveArray::from_iter([16i64, 0, 16, 0]).into_array();
     check_keys(&[a, b], values, &[&[0, 2], &[1, 3]])
+}
+
+#[test]
+fn aliases_preserve_checked_prefix_in_tuples_and_chunks() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let codes = PrimitiveArray::from_iter([0u8, 1, 0, 0, 0, 0]).into_array();
+    let values = VarBinViewArray::from_iter_str(["a", "a"]).into_array();
+    let dict = DictArray::try_new(codes, values)?.into_array();
+    let chunks = ChunkedArray::try_new(
+        vec![dict.slice(0..4)?, dict.slice(4..6)?],
+        dict.dtype().clone(),
+    )?
+    .into_array();
+    let other = VarBinViewArray::from_iter_str(["b"; 6]).into_array();
+    for keys in [vec![dict, other], vec![chunks]] {
+        // Aliases must neither invent overflow by moving the -1 nor
+        // hide overflow by reducing a later run of [1, -1] to zero.
+        for (values, overflow) in [
+            ([i64::MAX, -1, 1, 0, 0, 0], false),
+            ([i64::MAX, 0, 1, -1, 0, 0], true),
+        ] {
+            let mut columns = keys.clone();
+            let input = PrimitiveArray::from_iter(values).into_array();
+            let n = columns.len();
+            columns.push(input);
+            let batch = StructArray::try_new(
+                group_by_field_names(n, 1),
+                columns,
+                6,
+                Validity::NonNullable,
+            )?
+            .into_array();
+            let keys = (0..n)
+                .map(|i| get_item(format!("k{i}"), root()).bind(batch.dtype()))
+                .collect::<VortexResult<Vec<_>>>()?;
+            let req = AggRequest::expr(
+                get_item("a0", root()).bind(batch.dtype())?,
+                crate::plan::NullableSum.bind(Default::default()),
+            );
+            let result = eval_grouped_partials(
+                &batch,
+                &keys,
+                std::slice::from_ref(&req),
+                &mut GroupScratch::default(),
+                &mut ctx,
+            );
+            // A singleton export can defer overflow to the merge.
+            let result = result.and_then(|out| {
+                let out = out.execute::<StructArray>(&mut ctx)?;
+                let mut acc = req.func().accumulator(&req.input_dtype())?;
+                for row in 0..out.len() {
+                    acc.combine_partials(&out.unmasked_field(n).execute_scalar(row, &mut ctx)?)?;
+                }
+                acc.finish()
+            });
+            if overflow {
+                assert!(result.unwrap_err().to_string().contains("overflow"));
+            } else {
+                assert_eq!(result?.as_primitive().as_::<i64>(), Some(i64::MAX));
+            }
+        }
+    }
+    Ok(())
 }

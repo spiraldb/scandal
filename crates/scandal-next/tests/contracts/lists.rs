@@ -485,3 +485,121 @@ fn post_filter_can_reject_the_entire_first_element_page() {
     let (rows, _) = run(p, emit, None, Wanted::First(2));
     assert_eq!(rows, vec![vec![5i64.into()], vec![6i64.into()]]);
 }
+
+#[test]
+fn unnest_limit_counts_repeated_views_after_post_filter() {
+    let values = ints([1, 2, 3, 4]);
+    let dtype = DType::List(Arc::new(values.dtype().clone()), Nullability::NonNullable);
+    let views = ColumnPlan::list(
+        dtype.clone(),
+        ints([1, 0, 1]),
+        values,
+        Some(ints([3, 2, 2])),
+    )
+    .unwrap();
+    let ids = ints([10, 20, 30]);
+    let schema = DType::struct_(
+        [("items", dtype), ("#row", ids.dtype().clone())],
+        Nullability::NonNullable,
+    );
+    let plan =
+        Arc::new(Plan::group(3, schema, Children::resident(vec![Arc::new(views), ids])).unwrap());
+    let path = FieldPath::from_name("items");
+    let row = UnnestSpec::virtual_row_dtype(plan.dtype(), &path, UnnestNullHandling::Drop).unwrap();
+    let project = pack(
+        [("id", col("#row")), ("item", col("items"))],
+        Nullability::NonNullable,
+    )
+    .bind(&row)
+    .unwrap();
+    let spec = UnnestSpec::new(path, project)
+        .with_post_filter(gt(col("items"), lit(1i64)).bind(&row).unwrap());
+    let (out, _) = run(plan, Emit::unnest(spec), None, Wanted::First(5));
+    let pair = |id: i64, item: i64| vec![Scalar::from(id), Scalar::from(item)];
+    assert_eq!(
+        out,
+        [
+            pair(10, 2),
+            pair(10, 3),
+            pair(10, 4),
+            pair(20, 2),
+            pair(30, 2)
+        ]
+    );
+}
+
+#[test]
+fn unnest_limit_skips_elements_hidden_by_a_null_struct() {
+    let items = ints([10, 20]);
+    let ty = DType::List(Arc::new(items.dtype().clone()), Nullability::NonNullable);
+    let lists = ColumnPlan::list(ty.clone(), ints([0, 1, 2]), items, None).unwrap();
+    let outer = ColumnPlan::structure(
+        2,
+        DType::struct_([("items", ty)], Nullability::Nullable),
+        Children::resident(vec![Arc::new(lists)]),
+        Some(ColumnPlan::resident(
+            BoolArray::from_iter([false, true]).into_array(),
+        )),
+    )
+    .unwrap();
+    let p = group(vec![Arc::new(outer)]);
+    let path = FieldPath::from_name("a").push("items");
+    let row = UnnestSpec::virtual_row_dtype(p.dtype(), &path, UnnestNullHandling::Drop).unwrap();
+    let output = pack(
+        [("v", get_item("items", col("a")))],
+        Nullability::NonNullable,
+    )
+    .bind(&row)
+    .unwrap();
+    let (rows, _) = run(
+        p,
+        Emit::unnest(UnnestSpec::new(path, output)),
+        None,
+        Wanted::First(1),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_primitive().as_::<i64>(), Some(20));
+}
+
+#[test]
+fn unnest_later_conjunct_can_exclude_element_pages() {
+    let dt = ints([0]).dtype().clone();
+    let stats = ZoneTable::from_zones(
+        dt.clone(),
+        vec![4].into(),
+        &[Zone {
+            min: Some(1i64.into()),
+            upper: Some(InclusiveUpper(4i64.into())),
+            max_exact: true,
+            null_count: Some(0),
+            ..Default::default()
+        }],
+        &mut ExecutionCtx::new(SESSION.clone()),
+    )
+    .unwrap();
+    let y = Arc::try_unwrap(page(0, 1))
+        .ok()
+        .unwrap()
+        .with_evidence(Evidence::zones(Cell::ready(stats)));
+    let pair = DType::struct_([("x", dt.clone()), ("y", dt)], Nullability::NonNullable);
+    let elements = ColumnPlan::structure(
+        4,
+        pair.clone(),
+        Children::resident(vec![ints(1..5), Arc::new(y)]),
+        None,
+    )
+    .unwrap();
+    let p = lists(Arc::new(elements), &[0, 1, 4]);
+    let path = FieldPath::from_name("a");
+    let row = UnnestSpec::virtual_row_dtype(p.dtype(), &path, UnnestNullHandling::Drop).unwrap();
+    let output = pack([("v", get_item("x", col("a")))], Nullability::NonNullable)
+        .bind(&row)
+        .unwrap();
+    let filter = vortex_expr::and(gt(col("x"), lit(1i64)), gt(col("y"), lit(4i64)))
+        .bind(&pair)
+        .unwrap();
+    let emit = Emit::unnest(UnnestSpec::new(path, output).with_element_filter(filter));
+    let (rows, reads) = run(p, emit, None, Wanted::All);
+    assert!(rows.is_empty());
+    assert!(reads.is_empty(), "{reads:?}");
+}

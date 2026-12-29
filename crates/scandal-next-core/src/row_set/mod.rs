@@ -275,11 +275,6 @@ impl RowSet {
 
     /// Validate an owned deletion vector without copying its containers.
     pub fn from_roaring(treemap: RoaringTreemap) -> VortexResult<Self> {
-        Self::from_shared_roaring(Arc::new(treemap))
-    }
-
-    /// Validate a shared deletion vector in place.
-    pub fn from_shared_roaring(treemap: Arc<RoaringTreemap>) -> VortexResult<Self> {
         if treemap.max() == Some(u64::MAX) {
             vortex_bail!("row u64::MAX has no representable exclusive end");
         }

@@ -3,12 +3,12 @@
 use super::*;
 use crate::decode::needs;
 use crate::ledger::Kind;
-use crate::plan::{AggRequest, BoundFieldExt};
+use crate::plan::{AggRequest, BoundFieldExt, Reduction, SumKind};
 use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
-use vortex_array::arrays::{ConstantArray, Dict, MaskedArray};
+use vortex_array::arrays::{ConstantArray, Dict, MaskedArray, dict::DictArraySlotsExt};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::compare::Compare;
@@ -151,14 +151,14 @@ impl Program {
             return;
         };
         for ((slot, req), partial) in self.extrema.iter().zip(requests).zip(partials) {
-            let Some(value) = partial.filter(|v| exact_rank(v.dtype()) && !v.is_null()) else {
+            if !exact_rank(partial.dtype()) || partial.is_null() {
                 continue;
             };
             let max = req.func().is::<Max>();
             if !max && !req.func().is::<Min>() {
                 continue;
             }
-            let value = Arc::new(value);
+            let value = Arc::new(partial);
             slot.rcu(|old| match old {
                 Some(v) if if max { v >= &value } else { v <= &value } => old.clone(),
                 _ => Some(value.clone()),
@@ -653,7 +653,7 @@ impl Program {
                             let rows = RowSet::from_range(page.rows.clone());
                             let array =
                                 ConstantArray::new(value.clone(), rows.len() as usize).into_array();
-                            page.land(decoded(rows, array), |_| unreachable!());
+                            page.land(decoded(rows, array, None), |_| unreachable!());
                         }
                     }
                 }
@@ -794,8 +794,12 @@ impl Program {
                     .iter()
                     .all(|r| r.is_row_count() || r.pure_field_path().is_some())
                     && uses.next().is_some_and(|req| {
-                        req.is_checked_sum()
-                            && uses.next().is_none()
+                        matches!(
+                            req.reduction(),
+                            Reduction::Sum(
+                                SumKind::Legacy | SumKind::SumV2 { .. } | SumKind::Nullable { .. }
+                            )
+                        ) && uses.next().is_none()
                             && ctx
                                 .session()
                                 .aggregate_fns()
@@ -868,6 +872,17 @@ impl Program {
                 .map(|a| test.whole(&self.query, a, &mut ctx))
                 .transpose()?;
         }
-        Ok(array.map(|array| decoded(selected, array)))
+        Ok(array.map(|array| {
+            let dictionary = at.dictionary.take().filter(|entries| {
+                array.as_opt::<Dict>().is_some_and(|dict| {
+                    ArrayRef::ptr_eq(dict.values(), &entries.array)
+                        || entries
+                            .strings
+                            .get()
+                            .is_some_and(|a| ArrayRef::ptr_eq(a, dict.values()))
+                })
+            });
+            decoded(selected, array, dictionary)
+        }))
     }
 }

@@ -21,16 +21,13 @@ fn make_float_seg(has_null: bool, has_no_null: bool, min: f64, max: f64) -> Duck
 fn duckdb_float_zone_stats_derives_zero_nan_count_and_suppresses_nan_bounds() -> VortexResult<()> {
     let f64_dt = DType::Primitive(PType::F64, Nullability::Nullable);
 
-    // 1. Finite float segments -> `nan_count == Some(0)` and `is_exact_constant()` works!
     let const_seg = make_float_seg(false, true, 12.5, 12.5);
     let const_zs = DuckDbStats::merge_row_group_zone_stats(&[const_seg], &[], 1024, &f64_dt, false)
         .ok_or_else(|| vortex_err!("constant float zone stats"))?;
     assert_eq!(const_zs.nan_count, Some(0));
     assert_eq!(const_zs.null_count, Some(0));
-    assert!(
-        const_zs.is_exact_constant(),
-        "non-NaN constant float RowGroup must satisfy is_exact_constant()"
-    );
+    assert!(const_zs.min_exact && const_zs.max_exact);
+    assert_eq!(const_zs.min, const_zs.upper.map(|u| u.0));
 
     // 2. Segment containing `NaN` in `max_val` (DuckDB orders `NaN > +Inf`) -> bounds
     //    suppressed and `nan_count == None` so `NaN` rows are never dropped!
@@ -38,16 +35,28 @@ fn duckdb_float_zone_stats_derives_zero_nan_count_and_suppresses_nan_bounds() ->
     let nan_zs = DuckDbStats::merge_row_group_zone_stats(&[nan_seg], &[], 1024, &f64_dt, false)
         .ok_or_else(|| vortex_err!("NaN float zone stats"))?;
     assert_eq!(nan_zs.min, None);
-    assert_eq!(nan_zs.max, None);
+    assert_eq!(nan_zs.upper.map(|u| u.0), None);
     assert_eq!(nan_zs.nan_count, None);
-    assert!(!nan_zs.is_exact);
+    assert!(!(nan_zs.min_exact && nan_zs.max_exact));
 
-    // 3. `+0.0` min widened to `-0.0` marks `is_exact = false` while keeping `nan_count = Some(0)`.
+    // ZoneTable normalizes zero bounds and clears attainment.
     let zero_seg = make_float_seg(false, true, 0.0, 0.0);
     let zero_zs = DuckDbStats::merge_row_group_zone_stats(&[zero_seg], &[], 1024, &f64_dt, false)
         .ok_or_else(|| vortex_err!("zero float zone stats"))?;
     assert_eq!(zero_zs.nan_count, Some(0));
-    assert!(!zero_zs.is_exact);
+    let mut ctx = vortex_array::ExecutionCtx::new(scandal_next::session::new_scan_session());
+    let table = scandal_next::condition::ZoneTable::from_zones(
+        f64_dt,
+        [1024].into(),
+        &[zero_zs],
+        &mut ctx,
+    )?;
+    let zone = table.claim(0, &mut ctx)?;
+    assert!(!zone.min_exact && !zone.max_exact);
+    assert_eq!(
+        f64::try_from(&zone.min.ok_or_else(|| vortex_err!("missing zero bound"))?)?.to_bits(),
+        (-0.0_f64).to_bits()
+    );
     Ok(())
 }
 
@@ -76,7 +85,7 @@ fn duckdb_uuid_zone_stats_preserve_rfc4122_ordering_across_sign_bit() -> VortexR
         .ok_or_else(|| vortex_err!("uuid zone stats"))?;
     assert_eq!(zs.null_count, Some(0));
     assert_eq!(zs.nan_count, Some(0));
-    assert!(zs.is_exact);
+    assert!(zs.min_exact && zs.max_exact);
     assert_eq!(
         zs.min
             .as_ref()
@@ -85,7 +94,8 @@ fn duckdb_uuid_zone_stats_preserve_rfc4122_ordering_across_sign_bit() -> VortexR
         Some(lo_uuid.to_be_bytes().as_slice())
     );
     assert_eq!(
-        zs.max
+        zs.upper
+            .map(|u| u.0)
             .as_ref()
             .and_then(|s| s.as_binary().value())
             .map(ByteBuffer::as_slice),
@@ -106,8 +116,8 @@ fn duckdb_uuid_zone_stats_preserve_rfc4122_ordering_across_sign_bit() -> VortexR
     let u128_zs = DuckDbStats::merge_row_group_zone_stats(&[u128_seg], &[], 1, &bin_dt, false)
         .ok_or_else(|| vortex_err!("uhugeint zone stats"))?;
     assert_eq!(u128_zs.min, None);
-    assert_eq!(u128_zs.max, None);
-    assert!(!u128_zs.is_exact);
+    assert_eq!(u128_zs.upper.map(|u| u.0), None);
+    assert!(!(u128_zs.min_exact && u128_zs.max_exact));
     Ok(())
 }
 
@@ -148,17 +158,18 @@ fn duckdb_zone_stats_soundness_regressions_619() -> VortexResult<()> {
     };
     let zs_str =
         DuckDbStats::merge_row_group_zone_stats(&[seg0, seg1, seg2], &[], 3_000, &utf8_dt, false)
-            .ok_or_else(|| vortex_err!("Expected Some(ZoneStats) for multi-segment UTF-8"))?;
+            .ok_or_else(|| vortex_err!("Expected Some(Zone) for multi-segment UTF-8"))?;
     assert_eq!(
         zs_str.min,
         Some(Scalar::utf8("000", Nullability::Nullable)),
         "min MUST fold across all segments even after an unincrementable truncated max!"
     );
     assert_eq!(
-        zs_str.max, None,
+        zs_str.upper.map(|u| u.0),
+        None,
         "max MUST be None (unbounded) when any segment max cannot be incremented"
     );
-    assert!(!zs_str.is_exact);
+    assert!(!(zs_str.min_exact && zs_str.max_exact));
 
     // Little-endian integer bytes do not preserve order.
     let bin_dt = DType::Binary(Nullability::Nullable);
@@ -173,9 +184,9 @@ fn duckdb_zone_stats_soundness_regressions_619() -> VortexResult<()> {
         max_string_length: None,
     };
     let zs_u128 = DuckDbStats::merge_row_group_zone_stats(&[u128_seg], &[], 2, &bin_dt, false)
-        .ok_or_else(|| vortex_err!("Expected Some(ZoneStats) for UHugeInt"))?;
+        .ok_or_else(|| vortex_err!("Expected Some(Zone) for UHugeInt"))?;
     assert_eq!(zs_u128.min, None);
-    assert_eq!(zs_u128.max, None);
+    assert_eq!(zs_u128.upper.map(|u| u.0), None);
     assert_eq!(zs_u128.null_count, Some(0));
 
     Ok(())

@@ -51,11 +51,13 @@ fn compatible(op: NumericOperator, l: DecimalDType, r: DecimalDType, out: Decima
         }
 }
 
+/// Arithmetic with a result type chosen by the host.
 #[derive(Clone, Debug)]
-pub(crate) struct DecimalMath;
+pub struct DecimalMath;
 
+/// Scale-preserving operation and its result precision and scale.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct Output(NumericOperator, DecimalDType);
+pub struct Output(pub NumericOperator, pub DecimalDType);
 
 impl fmt::Display for Output {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -201,21 +203,6 @@ impl Operand {
             Self::Narrow(values) => values[i] as i128,
             Self::Wide(values) => values[i],
         }
-    }
-}
-
-/// Arrow checks arithmetic against i128, which can produce 39 digits even
-/// when the SQL precision is capped at 38. Keep them until SUM exports its state.
-pub fn i128_sum_input(expr: &Expression) -> Expression {
-    match expr.as_opt::<DecimalMath>() {
-        Some(Output(op, d)) if d.precision() == 38 => DecimalMath.new_expr(
-            Output(*op, DecimalDType::new(39, d.scale())),
-            expr.children()
-                .iter()
-                .map(i128_sum_input)
-                .collect::<Vec<_>>(),
-        ),
-        _ => expr.clone(),
     }
 }
 

@@ -364,8 +364,7 @@ pub(super) fn try_translate_substr_prefix(
 
     // For <= 2 disjoint ranges/equalities, keep exact UTF-8 range/equality disjuncts so both
     // zone pruning and compressed evaluation stay minimal. For >= 3 literals (e.g. TPC-H Q22's
-    // 7 phone prefixes), emit a single-pass native `Utf8PrefixIn` kernel directly (its native
-    // `EvidenceEvaluator` rule handles 0-I/O zone pruning without a redundant envelope wrapper).
+    // 7 phone prefixes), emit a single-pass native `Utf8PrefixIn` kernel.
     let vx_expr = if merged.len() + exact_eqs.len() <= 2 {
         let mut disjuncts: Vec<Expression> = Vec::with_capacity(merged.len() + exact_eqs.len());
         for (lo, hi) in &merged {

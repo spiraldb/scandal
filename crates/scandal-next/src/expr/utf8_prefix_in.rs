@@ -1,6 +1,5 @@
 //! Single-pass native Vortex `ScalarFnVTable` for `SUBSTRING(col, 1, k) IN (...)` prefix matching,
-//! with inline `BinaryView::prefix()` fast path for `k <= 4` ASCII prefixes and native
-//! `EvidenceEvaluator` zone-pruning support.
+//! with inline `BinaryView::prefix()` fast path for `k <= 4` ASCII prefixes.
 
 use std::fmt;
 use std::sync::Arc;
@@ -41,15 +40,6 @@ pub fn next_utf8_prefix(prefix: &str) -> Option<String> {
     None
 }
 
-/// Upper bound of the UTF-8 prefix envelope for zone falsification.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PrefixUpperBound {
-    /// Every matching string satisfies `x < hi` (falsified when `min(col) >= hi`).
-    Exclusive(String),
-    /// Every matching string satisfies `x <= hi` (falsified when `min(col) > hi`).
-    Inclusive(String),
-}
-
 /// Options for [`Utf8PrefixIn`]: matches strings whose first `prefix_len` Unicode scalar values
 /// equal any entry in `prefixes`, or (when shorter than `prefix_len` chars) equal any entry in
 /// `exact_eqs`.
@@ -62,6 +52,8 @@ pub struct Utf8PrefixInOptions {
     /// Pre-packed inline `u32` prefixes for `all_ascii && prefix_len <= 4` (`BinaryView::prefix()`).
     inline_prefixes: Arc<[u32]>,
     inline_mask: u32,
+    // Inclusive lower bound and greatest needle, with its suffix rule.
+    envelope: Option<(Box<str>, Box<str>, bool)>,
 }
 
 impl Utf8PrefixInOptions {
@@ -93,6 +85,21 @@ impl Utf8PrefixInOptions {
             all_ascii,
             inline_prefixes,
             inline_mask,
+            envelope: if prefixes.iter().all(|p| p.chars().count() == prefix_len)
+                && exact_eqs.iter().all(|s| s.chars().count() < prefix_len)
+            {
+                let needles = prefixes
+                    .iter()
+                    .map(|p| (*p, true))
+                    .chain(exact_eqs.iter().map(|s| (*s, false)));
+                needles
+                    .clone()
+                    .min()
+                    .zip(needles.max())
+                    .map(|((lo, _), (hi, open))| (lo.into(), hi.into(), open))
+            } else {
+                None
+            },
         }
     }
 
@@ -102,49 +109,12 @@ impl Utf8PrefixInOptions {
         self.prefixes.is_empty() && self.exact_eqs.is_empty()
     }
 
-    /// Computes the exact lexicographical bounding envelope `(min_inclusive, upper_bound)` covering
-    /// every UTF-8 string matched by this predicate, or `None` when the set is empty.
-    pub(crate) fn bounding_envelope(&self) -> Option<(&str, Option<PrefixUpperBound>)> {
-        let lo = self
-            .prefixes
-            .iter()
-            .chain(self.exact_eqs.iter())
-            .map(AsRef::as_ref)
-            .min()?;
-
-        let mut max_prefix_hi: Option<String> = None;
-        let mut unbounded_above = false;
-        for p in self.prefixes.iter() {
-            match next_utf8_prefix(p.as_ref()) {
-                None => {
-                    unbounded_above = true;
-                    break;
-                }
-                Some(hi) => {
-                    if max_prefix_hi.as_deref().is_none_or(|cur| hi.as_str() > cur) {
-                        max_prefix_hi = Some(hi);
-                    }
-                }
-            }
-        }
-        if unbounded_above {
-            return Some((lo, None));
-        }
-
-        let max_exact = self.exact_eqs.iter().map(AsRef::as_ref).max();
-        let upper = match (max_prefix_hi, max_exact) {
-            (Some(p_hi), Some(e_hi)) => {
-                if e_hi >= p_hi.as_str() {
-                    Some(PrefixUpperBound::Inclusive(e_hi.to_owned()))
-                } else {
-                    Some(PrefixUpperBound::Exclusive(p_hi))
-                }
-            }
-            (Some(p_hi), None) => Some(PrefixUpperBound::Exclusive(p_hi)),
-            (None, Some(e_hi)) => Some(PrefixUpperBound::Inclusive(e_hi.to_owned())),
-            (None, None) => None,
-        };
-        Some((lo, upper))
+    /// A prefix includes all its extensions. Missing or malformed needles
+    /// provide no bounds for a proof.
+    pub(crate) fn bounding_envelope(&self) -> Option<(&str, &str, bool)> {
+        self.envelope
+            .as_ref()
+            .map(|(lo, hi, open)| (lo.as_ref(), hi.as_ref(), *open))
     }
 
     #[inline]

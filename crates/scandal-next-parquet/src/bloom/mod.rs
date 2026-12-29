@@ -5,7 +5,7 @@ use parquet::DecodeResult;
 use parquet::basic::Type as PhysicalType;
 use parquet::bloom_filter::{Sbbf, SbbfPushDecoder};
 use parquet::file::metadata::ColumnChunkMetaData;
-use scandal_next::compile::MembershipClause;
+use scandal_next::condition::MembershipClause;
 use scandal_next::plan::FieldOrdinal;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;

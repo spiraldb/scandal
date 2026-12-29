@@ -136,104 +136,11 @@ impl Membership {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let test = self.test.iter().next().unwrap();
-        let path = test.decided_by().unwrap();
-        let rest = &path[1..];
-        let mut cells: Vec<_> = elements.zone_cells(rest, false).collect();
-        if let [field] = rest
-            && matches!(elements.shape(), Shape::Struct { .. })
-        {
-            let child = elements.field(field.0)?;
-            cells.extend(child.zone_cells(&[], false));
-        }
-        let mut cold = vec![];
-        let mut pending = at.probe.take();
-        let mut hits = RowSet::empty();
-        let mut unknown = map.rows().clone();
-        let needed = |hits: &RowSet| {
-            RowSet::from_ranges(
-                map.spans()
-                    .map(|l| l.elements())
-                    .filter(|r| !hits.overlaps_range(r.clone())),
-            )
+        let Some((mut hits, unknown)) =
+            at.element_proofs(elements, map, &self.test, Some(self.positive), ctx)?
+        else {
+            return Ok(None);
         };
-        for (i, (_, cell)) in cells.into_iter().enumerate() {
-            if unknown.is_empty() {
-                break;
-            }
-            let start = at.missing.borrow().len();
-            let clock = at.scope.clock;
-            let bought = pending.as_ref().is_some_and(|p| p.index == i);
-            let began = if bought { clock() } else { 0 };
-            let value = at.value(&cell);
-            let spans = at.missing.borrow_mut().split_off(start);
-            if matches!(value, Ok(None)) {
-                if bought {
-                    at.probe.set(pending);
-                    at.missing.borrow_mut().extend(spans);
-                    return Ok(None);
-                }
-                cold.push((i, spans));
-                continue;
-            }
-            let before = unknown.len();
-            if let Ok(Some(value)) = value
-                && let Some(table) = value.downcast_ref::<ZoneTable>()
-                && table.covers(elements.rows())
-                && let Ok(proof) = test.prove(0..elements.rows(), &[(path, table)], ctx)
-            {
-                let (yes, no) = if self.positive {
-                    (proof.accept, proof.reject)
-                } else {
-                    (proof.reject, proof.accept)
-                };
-                hits = hits.union(&unknown.intersect(&yes));
-                unknown = unknown.difference(&no).intersect(&needed(&hits));
-            }
-            if bought {
-                let saved = (before - unknown.len()) as f64 / before as f64;
-                pending
-                    .take()
-                    .unwrap()
-                    .finish(saved, 0., clock().saturating_sub(began), None);
-            }
-        }
-        // All resident witnesses have spoken. A cold map competes only
-        // with the pages that can still change an unanswered list.
-        if !unknown.is_empty()
-            && !cold.is_empty()
-            && let Some((io, (workers, spans), maps)) = at.offers
-        {
-            let mut data = vec![];
-            let mut shared = vec![];
-            let child = match rest {
-                [field] if matches!(elements.shape(), Shape::Struct { .. }) => {
-                    elements.field(field.0)?
-                }
-                _ => elements.clone(),
-            };
-            if crate::decode::page_inputs(
-                &child,
-                &unknown,
-                at.scope,
-                &mut data,
-                &mut shared,
-                &mut vec![],
-            )
-            .is_ok()
-            {
-                data.extend(shared);
-                let quote = scheduler::Price::of(io, workers, spans);
-                if let Some((buy, args)) =
-                    quote.alternatives(at.scope, &at.scope.keyed(data).0, cold.into_iter(), maps)
-                {
-                    at.probe.set(Some(buy));
-                    at.missing
-                        .borrow_mut()
-                        .extend(args.into_iter().map(|(a, _)| a));
-                    return Ok(None);
-                }
-            }
-        }
         let mut live = unknown.clone();
         for page in element_pages(elements, &unknown, true) {
             if live.is_empty() {
@@ -262,12 +169,140 @@ impl Membership {
             live = live.difference(&rows);
             if !found.is_empty() {
                 hits = hits.union(&found);
-                live = live.intersect(&needed(&hits));
+                live = live.intersect(&unwitnessed(map, &hits));
             }
         }
         Ok(Some(
             BoolArray::from_iter(map.spans().map(|l| hits.overlaps_range(l.elements())))
                 .into_array(),
         ))
+    }
+}
+
+fn unwitnessed(map: &Resolved<'_, u64>, hits: &RowSet) -> RowSet {
+    RowSet::from_ranges(
+        map.spans()
+            .map(|l| l.elements())
+            .filter(|r| !hits.overlaps_range(r.clone())),
+    )
+}
+
+impl<W> crate::decode::Arrived<'_, W> {
+    /// A membership witness settles a parent. UNNEST needs every occurrence,
+    /// so only a rejection removes element demand there.
+    pub(crate) fn element_proofs(
+        &self,
+        elements: &Arc<ColumnPlan>,
+        map: &Resolved<'_, u64>,
+        tests: &Conditions,
+        positive: Option<bool>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<(RowSet, RowSet)>> {
+        let at = self;
+        // A membership lambda has one argument enclosing the element.
+        // A single enumeration keeps a purchased map's index stable on resume.
+        let mut cells = vec![];
+        let mut inputs = vec![];
+        for test in tests.iter() {
+            let Some(path) = test.decided_by() else {
+                continue;
+            };
+            let rest = &path[usize::from(positive.is_some())..];
+            let bind = |(_, cell)| (test, path, cell);
+            cells.extend(elements.zone_cells(rest, false).map(bind));
+            let child = if let [field, ..] = rest
+                && matches!(elements.shape(), Shape::Struct { .. })
+            {
+                let child = elements.field(field.0)?;
+                cells.extend(child.zone_cells(&rest[1..], false).map(bind));
+                child
+            } else {
+                elements.clone()
+            };
+            if !inputs.iter().any(|c| Arc::ptr_eq(c, &child)) {
+                inputs.push(child);
+            }
+        }
+        let mut cold = vec![];
+        let mut pending = at.probe.take();
+        let mut hits = RowSet::empty();
+        let mut unknown = map.rows().clone();
+        for (i, (test, path, cell)) in cells.into_iter().enumerate() {
+            if unknown.is_empty() {
+                break;
+            }
+            let start = at.missing.borrow().len();
+            let clock = at.scope.clock;
+            let bought = pending.as_ref().is_some_and(|p| p.index == i);
+            let began = if bought { clock() } else { 0 };
+            let value = at.value(&cell);
+            let spans = at.missing.borrow_mut().split_off(start);
+            if matches!(value, Ok(None)) {
+                if bought {
+                    at.probe.set(pending);
+                    at.missing.borrow_mut().extend(spans);
+                    return Ok(None);
+                }
+                cold.push((i, spans));
+                continue;
+            }
+            let before = unknown.len();
+            if let Ok(Some(value)) = value
+                && let Some(table) = value.downcast_ref::<ZoneTable>()
+                && table.covers(elements.rows())
+                && let Ok(proof) = test.prove(0..elements.rows(), &[(path, table)], ctx)
+            {
+                let (yes, no) = if positive.unwrap_or(true) {
+                    (proof.accept, proof.reject)
+                } else {
+                    (proof.reject, proof.accept)
+                };
+                unknown = unknown.difference(&no);
+                if positive.is_some() {
+                    hits = hits.union(&unknown.intersect(&yes));
+                    unknown = unknown.intersect(&unwitnessed(map, &hits));
+                }
+            }
+            if bought {
+                let saved = (before - unknown.len()) as f64 / before as f64;
+                pending
+                    .take()
+                    .unwrap()
+                    .finish(saved, 0., clock().saturating_sub(began), None);
+            }
+        }
+        // All resident witnesses have spoken. A cold map competes only
+        // with the pages that can still change an unanswered list.
+        if !unknown.is_empty()
+            && !cold.is_empty()
+            && let Some((io, (workers, spans), maps)) = at.offers
+        {
+            let mut data = vec![];
+            let mut shared = vec![];
+            if inputs.iter().all(|child| {
+                crate::decode::page_inputs(
+                    child,
+                    &unknown,
+                    at.scope,
+                    &mut data,
+                    &mut shared,
+                    &mut vec![],
+                )
+                .is_ok()
+            }) {
+                data.extend(shared);
+                let quote = scheduler::Price::of(io, workers, spans);
+                if let Some((buy, args)) =
+                    quote.alternatives(at.scope, &at.scope.keyed(data).0, cold.into_iter(), maps)
+                {
+                    at.probe.set(Some(buy));
+                    at.missing
+                        .borrow_mut()
+                        .extend(args.into_iter().map(|(a, _)| a));
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some((hits, unknown)))
     }
 }

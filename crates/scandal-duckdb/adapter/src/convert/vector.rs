@@ -959,8 +959,7 @@ mod tests {
         let validity_slice = unsafe { vector.ensure_validity_bitslice(len) };
         validity_slice.set(1, false);
 
-        // Test conversion - the old bug would compute child length as 0+0=0 instead of
-        // max(4,0)=4.
+        // Child length must be max(4, 0) = 4, not the null entry's 0 + 0 = 0.
         let result = flat_vector_to_vortex(&vector, len).unwrap();
         let vortex_array = result.execute::<ListViewArray>(&mut ctx).unwrap();
 
@@ -1011,8 +1010,7 @@ mod tests {
             slice.copy_from_slice(&child_values);
         }
 
-        // Test conversion - the old bug would compute child length as 0+2=2 instead of
-        // max(4,2)=4.
+        // Child length must be max(4, 2) = 4, not the trailing entry's 0 + 2 = 2.
         let result = flat_vector_to_vortex(&vector, len).unwrap();
         let vortex_array = result.execute::<ListViewArray>(&mut ctx).unwrap();
 
@@ -1069,8 +1067,8 @@ mod tests {
         let validity_slice = unsafe { vector.ensure_validity_bitslice(len) };
         validity_slice.set(1, false);
 
-        // Test conversion. The old code would compute child_min_length as 9999+9999=19998, which
-        // would panic when trying to read that much data from the child vector.
+        // Null entries must be skipped so their garbage offset/length (9999 + 9999) do not size
+        // the child vector.
         let result = flat_vector_to_vortex(&vector, len).unwrap();
         let vortex_array = result.execute::<ListViewArray>(&mut ctx).unwrap();
 

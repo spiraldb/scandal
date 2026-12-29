@@ -147,7 +147,7 @@ impl Search {
             return None;
         }
         let mut end = rows.end;
-        let [d] = &facts.inputs(c, rows.start, &mut end, false)[..] else {
+        let [d] = &facts.inputs(c, rows.start, false)(rows.start, &mut end)[..] else {
             return None;
         };
         if end != rows.end {
@@ -161,7 +161,7 @@ impl Search {
     }
 
     fn decision(&self, d: &Domain, hit: bool) -> Option<bool> {
-        let t = self.keys().outcome(d, hit);
+        let (t, _) = self.keys().outcome(d, hit);
         if self.negated { t.not() } else { t }.decision()
     }
 

@@ -1,7 +1,7 @@
 //! Lists in a page. Pages count rows. The offsets are a column like any other, and the elements are
 //! rows of their own, known once the offsets of the selected rows are.
 use super::*;
-use crate::compile::apply_bound_rebound;
+use crate::condition::Conditions;
 use crate::execution::evaluation::Membership;
 use scandal_next_list::{Mapping, boundaries};
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -9,31 +9,12 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, ListArray, PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Field, FieldMask, Nullability::NonNullable, PType};
-use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_error::vortex_err;
 
-/// What is wanted below a field, of what is wanted here. Nothing is wanted without a mask.
-fn below(wanted: &[FieldMask], field: &Field) -> Vec<FieldMask> {
-    wanted
-        .iter()
-        .filter_map(|mask| match mask {
-            FieldMask::All => Some(FieldMask::All),
-            FieldMask::Exact(path) | FieldMask::Prefix(path) => match path.parts().split_first() {
-                None => Some(FieldMask::All),
-                Some((first, rest)) => (first == field).then(|| {
-                    if rest.is_empty() {
-                        FieldMask::All
-                    } else {
-                        FieldMask::Exact(rest.to_vec().into())
-                    }
-                }),
-            },
-        })
-        .collect()
-}
+use crate::plan::FieldMaskExt;
 
 /// What a take reads below a column, and the elements that it keeps of its lists.
 #[derive(Clone, Default)]
@@ -55,14 +36,14 @@ impl From<Vec<FieldMask>> for Wanted<'_> {
 }
 /// A filter of elements, the fields it reads and those that only elements it keeps need.
 pub(crate) struct Keep {
-    test: BoundExpression,
+    test: Arc<Conditions>,
     reads: Vec<FieldMask>,
     rest: Vec<FieldMask>,
 }
 
 impl Keep {
     pub fn new(
-        test: BoundExpression,
+        test: Arc<Conditions>,
         reads: Vec<FieldMask>,
         all: &[FieldMask],
         element: &DType,
@@ -81,7 +62,7 @@ impl Keep {
                 .iter()
                 .flat_map(|name| {
                     let field = Field::Name(name.clone());
-                    let (seen, needed) = (below(&reads, &field), below(all, &field));
+                    let (seen, needed) = (reads.step(&field), all.step(&field));
                     let covered =
                         seen.contains(&FieldMask::All) || needed.iter().all(|m| seen.contains(m));
                     needed
@@ -89,7 +70,7 @@ impl Keep {
                         .filter(move |_| !covered)
                         .map(move |mask| {
                             let mut path = vec![field.clone()];
-                            if let FieldMask::Exact(rest) = mask {
+                            if let FieldMask::Exact(rest) | FieldMask::Prefix(rest) = mask {
                                 path.extend_from_slice(rest.parts())
                             }
                             FieldMask::Exact(path.into())
@@ -127,7 +108,7 @@ impl<W> Arrived<'_, W> {
             .len();
         let mut fields = vec![];
         for (i, name) in schema.names().iter().enumerate() {
-            let wanted = below(&wanted.masks, &Field::Name(name.clone()));
+            let wanted = wanted.masks.step(&Field::Name(name.clone()));
             fields.push(if wanted.is_empty() {
                 Some(unread(&schema.field_by_index(i).unwrap(), count))
             } else {
@@ -167,7 +148,7 @@ impl<W> Arrived<'_, W> {
     fn passing(
         &self,
         plan: &Arc<ColumnPlan>,
-        rows: &RowSet,
+        map: &scandal_next_list::Resolved<'_, u64>,
         keep: &Keep,
         limit: Option<u64>,
         ctx: &mut ExecutionCtx,
@@ -175,24 +156,23 @@ impl<W> Arrived<'_, W> {
         let mut kept = vec![];
         let mut arrays = vec![];
         let mut remaining = limit.unwrap_or(u64::MAX);
-        for page in element_pages(plan, rows, limit.is_some()) {
+        let Some((_, candidates)) = self.element_proofs(plan, map, &keep.test, None, ctx)? else {
+            return Ok(None);
+        };
+        for page in element_pages(plan, &candidates, limit.is_some()) {
             if remaining == 0 {
                 break;
             }
             let Some(seen) = self.elements(plan, &page, keep.reads.clone(), ctx)? else {
                 return Ok(None);
             };
-            let hits = apply_bound_rebound(seen.clone(), &keep.test)?
-                .execute::<BoolArray>(ctx)?
-                .to_mask_fill_null_false(ctx)?;
-            let passing = page
-                .try_intersect_by_rank(&hits)?
-                .delivery_prefix(remaining, false);
+            let (passing, seen) = keep.test.select_elements(page, seen, ctx)?;
+            let passing = passing.delivery_prefix(remaining, false);
             if passing.is_empty() {
                 continue;
             }
             remaining -= passing.len();
-            arrays.push(seen.filter(hits)?.slice(0..passing.len() as usize)?);
+            arrays.push(seen.slice(0..passing.len() as usize)?);
             kept.push(passing);
         }
         let values = match arrays.len() {
@@ -274,15 +254,14 @@ impl<W> Arrived<'_, W> {
                 self,
                 elements,
                 &map,
-                below(&wanted.masks, &Field::ElementType),
+                wanted.masks.step(&Field::ElementType),
                 ctx,
             );
         }
         let limit = wanted.limit.filter(|_| sizes.is_none());
         let kept = match wanted.keep {
             Some(keep) => {
-                let Some((hits, seen)) = self.passing(elements, map.rows(), keep, limit, ctx)?
-                else {
+                let Some((hits, seen)) = self.passing(elements, &map, keep, limit, ctx)? else {
                     return Ok(None);
                 };
                 Some((hits, seen, keep))
@@ -303,7 +282,7 @@ impl<W> Arrived<'_, W> {
             None => self.elements(
                 elements,
                 map.rows(),
-                below(&wanted.masks, &Field::ElementType),
+                wanted.masks.step(&Field::ElementType),
                 ctx,
             )?,
             Some((_, seen, keep)) if keep.rest.is_empty() => Some(seen),
@@ -322,7 +301,7 @@ impl<W> Arrived<'_, W> {
                         .iter()
                         .enumerate()
                         .map(|(i, name)| {
-                            if below(&keep.rest, &Field::Name(name.clone())).is_empty() {
+                            if keep.rest.step(&Field::Name(name.clone())).is_empty() {
                                 &seen
                             } else {
                                 &rest

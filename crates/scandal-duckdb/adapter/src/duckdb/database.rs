@@ -11,7 +11,6 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 
 use crate::TableScan;
-use crate::convert::join_filter;
 use crate::cpp;
 use crate::duckdb::Data;
 use crate::duckdb::connection::Connection;
@@ -132,7 +131,6 @@ impl Database {
 impl DatabaseRef {
     /// Register a table function. The DuckDB catalog owns the supplied factory.
     pub fn register_table_scan(&self, name: &str, scan: TableScan) -> VortexResult<()> {
-        join_filter::register(&scan.session);
         let c_name =
             CString::new(name).map_err(|_| vortex_err!("Invalid table function name: {name}"))?;
         let extension = scan

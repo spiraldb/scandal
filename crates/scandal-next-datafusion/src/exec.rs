@@ -224,7 +224,11 @@ impl NextExec {
                     .map_err(to_df)?
             {
                 // Whoever owns it does without the help if the scan cannot use it safely.
-                advice.extend(Advice::new(bound).ok());
+                advice.extend(
+                    Advice::new(bound)
+                        .ok()
+                        .map(|a| a.with_integer_lookup(crate::expr::bitmap)),
+                );
             }
         }
         // Directory addresses have gaps. Count the input rows across those

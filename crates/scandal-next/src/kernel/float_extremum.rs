@@ -10,42 +10,29 @@ pub enum TotalOrderFloatPartial {
 }
 
 impl TotalOrderFloatPartial {
-    pub(crate) fn update_f32(slot: &mut TotalOrderFloatPartial, v: f32, is_max: bool) {
-        match slot {
-            TotalOrderFloatPartial::Empty => *slot = TotalOrderFloatPartial::F32(v),
-            TotalOrderFloatPartial::F32(cur) => {
-                if (is_max && v.total_cmp(cur).is_gt()) || (!is_max && v.total_cmp(cur).is_lt()) {
-                    *cur = v;
-                }
-            }
-            TotalOrderFloatPartial::F64(cur) => {
-                let vf = f64::from(v);
-                if (is_max && vf.total_cmp(cur).is_gt()) || (!is_max && vf.total_cmp(cur).is_lt()) {
-                    *cur = vf;
-                }
-            }
-        }
+    #[inline]
+    pub(crate) fn choose_f32(a: f32, b: f32, max: bool) -> f32 {
+        if b.total_cmp(&a).is_gt() == max { b } else { a }
     }
 
-    pub(crate) fn update_f64(slot: &mut TotalOrderFloatPartial, v: f64, is_max: bool) {
-        match slot {
-            TotalOrderFloatPartial::Empty => *slot = TotalOrderFloatPartial::F64(v),
-            TotalOrderFloatPartial::F64(cur) => {
-                if (is_max && v.total_cmp(cur).is_gt()) || (!is_max && v.total_cmp(cur).is_lt()) {
-                    *cur = v;
-                }
-            }
-            TotalOrderFloatPartial::F32(cur) => {
-                let cur64 = f64::from(*cur);
-                let next = if (is_max && v.total_cmp(&cur64).is_gt())
-                    || (!is_max && v.total_cmp(&cur64).is_lt())
-                {
-                    v
-                } else {
-                    cur64
-                };
-                *slot = TotalOrderFloatPartial::F64(next);
-            }
-        }
+    #[inline]
+    pub(crate) fn choose_f64(a: f64, b: f64, max: bool) -> f64 {
+        if b.total_cmp(&a).is_gt() == max { b } else { a }
+    }
+
+    pub(crate) fn update_f32(&mut self, v: f32, max: bool) {
+        *self = match *self {
+            Self::Empty => Self::F32(v),
+            Self::F32(a) => Self::F32(Self::choose_f32(a, v, max)),
+            Self::F64(a) => Self::F64(Self::choose_f64(a, f64::from(v), max)),
+        };
+    }
+
+    pub(crate) fn update_f64(&mut self, v: f64, max: bool) {
+        *self = Self::F64(match *self {
+            Self::Empty => v,
+            Self::F32(a) => Self::choose_f64(f64::from(a), v, max),
+            Self::F64(a) => Self::choose_f64(a, v, max),
+        });
     }
 }

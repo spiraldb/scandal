@@ -1,6 +1,6 @@
 //! Parity and EXPLAIN checks for float arithmetic, grouped SUM(BIGINT)/SUM_NO_OVERFLOW,
 //! GROUP BY constant + column (CB-Q34 pattern), Top-K ordering,
-//! EvidenceEvaluator rules, and intentionally unpushed ILIKE / integer arithmetic.
+//! zone proofs, and intentionally unpushed ILIKE / integer arithmetic.
 
 use super::{Database, VortexResult, assert_same, rows, tempdir};
 
@@ -71,7 +71,7 @@ fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> 
             assert_same(&conn, &source, query)?;
         }
 
-        // Exercise EvidenceEvaluator rules (float + LIKE prefix predicates).
+        // Exercise zone proofs (float + LIKE prefix predicates).
         for query in [
             "SELECT COUNT(*) FROM {t} WHERE x > 4500.0 AND s LIKE 'Alpha_%'",
             "SELECT COUNT(*) FROM {t} WHERE s LIKE 'beta_%' AND y >= 3.0",

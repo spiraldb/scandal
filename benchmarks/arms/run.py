@@ -1,4 +1,4 @@
-"""D103 orchestration for compare and duckdb_native_suites. No SQL execution here."""
+"""Paired orchestration for compare and duckdb_native_suites. No SQL execution here."""
 import argparse
 import csv
 import fcntl

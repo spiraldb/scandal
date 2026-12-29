@@ -1,8 +1,6 @@
 //! One decimal SUM in output order. No permutation, active IDs or scatter.
 //! A singleton evaluates the same bounded expression, but never adds.
 use super::*;
-use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DecimalDType, i256};
 
 pub(in crate::kernel::group_by) fn ordered_sum(
     batch: &ArrayRef,
@@ -16,8 +14,8 @@ pub(in crate::kernel::group_by) fn ordered_sum(
     };
     if !expr.dtype().is_decimal()
         || !matches!(
-            SlotSum::classify(req, expr.dtype()),
-            Some(SlotSum::SumV2 { .. } | SlotSum::Nullable { .. })
+            SumKind::classify(req, expr.dtype()),
+            Some(SumKind::SumV2 { .. } | SumKind::Nullable { .. })
         )
     {
         return Ok(None);
@@ -92,27 +90,13 @@ pub(in crate::kernel::group_by) fn ordered_sum(
     Ok(Some(sum))
 }
 
-/// The input consists entirely of i64 values and precision is at least
-/// 19. Widen once into the declared storage, with no per-row precision test.
-fn populated(values: &[i64], dt: DecimalDType, plain: bool) -> VortexResult<ArrayRef> {
-    let width = dt.canonical_values_type();
-    let bytes = match width {
-        DecimalType::I128 => values
-            .iter()
-            .copied()
-            .map(i128::from)
-            .collect::<Buffer<_>>()
-            .into_byte_buffer(),
-        DecimalType::I256 => values
-            .iter()
-            .map(|&v| i256::from_i128(i128::from(v)))
-            .collect::<Buffer<_>>()
-            .into_byte_buffer(),
-        _ => vortex_bail!("expected wide decimal partial"),
-    };
-    let sum = DecimalArray::try_new_handle_from_trusted_values(
-        BufferHandle::new_host(bytes),
-        width,
+fn populated(
+    values: &[i64],
+    dt: vortex_array::dtype::DecimalDType,
+    plain: bool,
+) -> VortexResult<ArrayRef> {
+    let sum = narrow::wide_decimal(
+        values.iter().copied(),
         dt,
         if plain {
             Validity::AllValid
@@ -121,14 +105,8 @@ fn populated(values: &[i64], dt: DecimalDType, plain: bool) -> VortexResult<Arra
         },
     )?;
     if plain {
-        return Ok(sum.into_array());
+        Ok(sum)
+    } else {
+        SumKind::nonempty_v2(sum)
     }
-    let no = ConstantArray::new(Scalar::from(false), values.len()).into_array();
-    Ok(StructArray::try_new(
-        FieldNames::from(["sum", "is_overflow", "is_empty"]),
-        vec![sum.into_array(), no.clone(), no],
-        values.len(),
-        Validity::AllValid,
-    )?
-    .into_array())
 }

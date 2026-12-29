@@ -1,7 +1,7 @@
 //! One disjoint run list per referenced path. A cut shares the lists.
 //! On the next intersection, seek directly to the changed slice.
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use vortex_array::arrays::{VarBinView, VarBinViewArray};
 use vortex_array::{IntoArray, dtype::DType};
 
@@ -16,7 +16,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use super::truth::Truth;
-use super::{Condition, ConditionId, Generation, Path, Proofs, ZoneTable};
+use super::{Condition, Path, Proofs, Zone, ZoneTable};
 
 pub(super) const VALUE: u8 = 1;
 pub(super) const NAN: u8 = 2;
@@ -30,31 +30,27 @@ pub(crate) struct Domain {
     dictionaries: Vec<Arc<Dictionary>>,
 }
 
+/// The entries cell is local to a scan. Its condition ids, masks and
+/// projection credits live as long as the pages that share it.
 pub(crate) struct Dictionary {
+    pub(crate) projected: Mutex<crate::decode::backing::Projections>,
     pub array: Arc<ArrayRef>,
-    pub(crate) strings: Arc<OnceLock<ArrayRef>>,
-    masks: Mutex<Vec<(ConditionId, Generation, Mask, Truth)>>,
+    pub(crate) strings: OnceLock<ArrayRef>,
+    // A snapshot identifies both the bound condition and the generation.
+    masks: Mutex<Vec<(Weak<Proofs>, Mask, Truth)>>,
     /// Valid entries with their positions, for looking up the bounds of a zone.
-    sorted: Arc<OnceLock<Vec<(Scalar, usize)>>>,
+    sorted: OnceLock<Vec<(Scalar, usize)>>,
 }
 
 impl Dictionary {
     pub fn new(array: Arc<ArrayRef>) -> Self {
         Self {
             array,
-            strings: Arc::default(),
-            sorted: Arc::default(),
+            strings: OnceLock::new(),
+            projected: Mutex::default(),
+            sorted: OnceLock::new(),
             masks: Mutex::default(),
         }
-    }
-
-    // Entries may be stored across scans. Test ids belong to this query.
-    pub(crate) fn local(&self) -> Arc<Self> {
-        Arc::new(Self {
-            strings: self.strings.clone(),
-            sorted: self.sorted.clone(),
-            ..Self::new(self.array.clone())
-        })
     }
 
     pub fn from_array(array: &ArrayRef) -> Arc<Self> {
@@ -132,16 +128,16 @@ impl Dictionary {
 
     // Preserve entry positions for code lookup. Null entries participate in
     // that lookup, but only valid entries constrain the non-null domain.
-    fn mask(
+    pub(super) fn mask(
         &self,
         c: &Condition,
-        p: &Proofs,
+        p: &Arc<Proofs>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(Mask, Truth)>> {
         let mut masks = self.masks.lock();
-        if let Some((_, _, hits, truth)) = masks
+        if let Some((_, hits, truth)) = masks
             .iter()
-            .find(|(id, g, ..)| *id == c.id && *g == p.generation)
+            .find(|(key, ..)| key.as_ptr() == Arc::as_ptr(p))
         {
             return Ok(Some((hits.clone(), *truth)));
         }
@@ -205,13 +201,89 @@ impl Dictionary {
             p.filter(&input, ctx)?
         };
         let truth = Self::summary(&self.array, &hits, ctx)?;
-        masks.retain(|(id, ..)| *id != c.id);
-        masks.push((c.id, p.generation, hits.clone(), truth));
+        masks.retain(|(key, ..)| key.strong_count() != 0);
+        masks.push((Arc::downgrade(p), hits.clone(), truth));
         Ok(Some((hits, truth)))
     }
 }
 
+impl Default for Domain {
+    fn default() -> Self {
+        Self::any()
+    }
+}
+
+impl std::fmt::Debug for Domain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Domain")
+            .field("lo", &self.lo)
+            .field("hi", &self.hi)
+            .field("kinds", &self.kinds)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Domain {
+    pub(crate) fn zone(z: Zone, rows: u64) -> Self {
+        let mut d = Self::any();
+        d.restrict_counts(z.null_count, z.nan_count, Some(rows));
+        d.lo = z.min;
+        d.hi = z.upper.map(|u| u.0);
+        d
+    }
+
+    pub(super) fn restrict_counts(
+        &mut self,
+        nulls: Option<u64>,
+        nans: Option<u64>,
+        rows: Option<u64>,
+    ) {
+        if nulls == Some(0) {
+            self.kinds &= !NULL;
+        }
+        if nans == Some(0) {
+            self.kinds &= !NAN;
+        }
+        if let Some(n) = rows {
+            if nulls == Some(n) {
+                self.kinds &= NULL;
+            }
+            if nans == Some(n) {
+                self.kinds &= NAN;
+            }
+            if nulls.unwrap_or(0).checked_add(nans.unwrap_or(0)) == Some(n) {
+                self.kinds &= !VALUE;
+            }
+        }
+    }
+
+    /// The envelope of disjoint regions needs each bound from every region with values.
+    pub(crate) fn union(mut self, other: Self) -> Self {
+        if self.kinds & VALUE == 0 {
+            self.lo = other.lo;
+            self.hi = other.hi;
+        } else if other.kinds & VALUE != 0 {
+            self.lo = self
+                .lo
+                .zip(other.lo)
+                .and_then(|(a, b)| Some(if a.partial_cmp(&b)?.is_le() { a } else { b }));
+            self.hi = self
+                .hi
+                .zip(other.hi)
+                .and_then(|(a, b)| Some(if a.partial_cmp(&b)?.is_ge() { a } else { b }));
+        }
+        self.kinds |= other.kinds;
+        self.dictionaries.clear();
+        self
+    }
+
+    pub(crate) fn string_bounds(&self) -> Option<(&str, &str)> {
+        Some((
+            self.lo.as_ref()?.as_utf8_opt()?.value()?.as_str(),
+            self.hi.as_ref()?.as_utf8_opt()?.value()?.as_str(),
+        ))
+    }
+
     pub(super) fn any() -> Self {
         Self {
             lo: None,
@@ -219,6 +291,12 @@ impl Domain {
             kinds: VALUE | NULL | NAN,
             dictionaries: vec![],
         }
+    }
+
+    pub(super) fn integer_bounds(&self) -> Option<(i128, i128)> {
+        let key = |bound: &Option<Scalar>| bound.as_ref()?.as_primitive_opt()?.pvalue()?.as_i128();
+        let (lo, hi) = (key(&self.lo)?, key(&self.hi)?);
+        (lo <= hi).then_some((lo, hi))
     }
 
     pub fn point(s: Scalar) -> Self {
@@ -269,7 +347,7 @@ impl Domain {
     pub(super) fn dictionary(
         &self,
         c: &Condition,
-        p: &Proofs,
+        p: &Arc<Proofs>,
         rows: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Truth> {
@@ -355,32 +433,14 @@ impl Runs {
         let last = ends.partition_point(|&end| end < rows.end.saturating_sub(base));
         let indices = first..ends.len().min(last + 1);
         let mut runs = Vec::with_capacity(indices.len());
-        for i in indices {
+        for (i, z) in indices.clone().zip(table.regions(indices, ctx)) {
             // Null and NaN counts refer to the original zone, even
             // when the region begins or ends inside that zone.
             let n = table.zone_len(i);
             if n == 0 {
                 continue;
             }
-            let z = table.claim(i, ctx)?;
-            let mut d = Domain::any();
-            if z.null_count == Some(0) {
-                d.kinds &= !NULL
-            }
-            if z.nan_count == Some(0) {
-                d.kinds &= !NAN
-            }
-            if z.null_count == Some(n) {
-                d.kinds &= NULL
-            }
-            if z.nan_count == Some(n) {
-                d.kinds &= NAN
-            }
-            if z.null_count.unwrap_or(0) + z.nan_count.unwrap_or(0) == n {
-                d.kinds &= !VALUE
-            }
-            d.lo = z.min;
-            d.hi = z.upper.map(|u| u.0);
+            let d = Domain::zone(z?, n);
             runs.push((base.saturating_add(table.row_ends()[i]), d));
         }
         Ok(runs)
@@ -490,38 +550,60 @@ impl Facts {
         Some(result)
     }
 
-    pub(super) fn inputs(
-        &self,
-        c: &Condition,
-        row: u64,
-        end: &mut u64,
+    /// Seek each premise once, then advance in row order. Each path has
+    /// one run list, since meet intersects repeated evidence on arrival.
+    pub(super) fn inputs<'a>(
+        &'a self,
+        c: &'a Condition,
+        first: u64,
         valid: bool,
-    ) -> SmallVec<[Domain; 2]> {
-        c.fields
-            .iter()
+    ) -> impl FnMut(u64, &mut u64) -> SmallVec<[Domain; 2]> + 'a {
+        let mut columns: SmallVec<[_; 2]> = c
+            .premises()
             .map(|field| {
-                let mut d = self.get(&field.path, row, end).unwrap_or_else(Domain::any);
-                if !field.dtype.is_float() {
-                    d.kinds &= !NAN
-                }
-                if !field.dtype.is_nullable() {
-                    d.kinds &= !NULL
-                }
-                for parent in field.nullable_parents() {
-                    let kinds = self
-                        .get(&parent.path, row, end)
-                        .map_or(NULL | VALUE, |p| p.kinds);
-                    if kinds & VALUE == 0 {
-                        d.kinds &= NULL
-                    }
-                    d.kinds |= kinds & NULL;
-                }
-                if valid {
-                    d.kinds &= !NULL
-                }
-                d
+                let runs = self
+                    .fields
+                    .iter()
+                    .find(|r| r.path == field.path)
+                    .map_or(&[][..], |r| r.data.as_slice());
+                &runs[runs.partition_point(|(end, _)| *end <= first)..]
             })
-            .collect()
+            .collect();
+        move |row, end| {
+            let mut columns = columns.iter_mut();
+            let mut next = || {
+                let runs = columns.next().expect("one cursor per premise");
+                while runs.first().is_some_and(|(to, _)| *to <= row) {
+                    *runs = &runs[1..];
+                }
+                let (to, domain) = runs.first()?;
+                *end = (*end).min(*to);
+                Some(domain)
+            };
+            c.fields
+                .iter()
+                .map(|field| {
+                    let mut d = next().cloned().unwrap_or_else(Domain::any);
+                    if !field.dtype.is_float() {
+                        d.kinds &= !NAN
+                    }
+                    if !field.dtype.is_nullable() {
+                        d.kinds &= !NULL
+                    }
+                    for _ in field.nullable_parents() {
+                        let kinds = next().map_or(NULL | VALUE, |p| p.kinds);
+                        if kinds & VALUE == 0 {
+                            d.kinds &= NULL
+                        }
+                        d.kinds |= kinds & NULL;
+                    }
+                    if valid {
+                        d.kinds &= !NULL
+                    }
+                    d
+                })
+                .collect()
+        }
     }
 }
 

@@ -254,7 +254,7 @@ pub(super) fn try_hash_groups(
     batch: &ArrayRef,
     keys: &[ArrayRef],
     aggs: &[AggRequest],
-    opts: GroupByExecOpts<'_>,
+    scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
@@ -269,13 +269,12 @@ pub(super) fn try_hash_groups(
         columns.push(column);
     }
     let track = aggs.iter().any(|a| !a.is_row_count());
-    let scratch = opts.scratch;
     let groups = &mut scratch.groups;
     if groups
         .tuple(&mut scratch.codes, keys, &columns, n, (batch, aggs))
         .is_some()
     {
-        return groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx);
+        return groups.aggregate(batch, keys, aggs, ctx);
     }
     if let [
         HashedKey::Bytes {
@@ -286,6 +285,7 @@ pub(super) fn try_hash_groups(
     ] = columns.as_slice()
     {
         let v = views.views();
+        let resolved = views.resolved_views();
         // Seven bytes plus length are lossless. Reserve a disjoint tag
         // for longer strings before applying the bijective mixer. No
         // separate length scan or representative load for short keys.
@@ -299,10 +299,13 @@ pub(super) fn try_hash_groups(
                 if len <= 7 {
                     (scramble(((bits >> 32) as u64) << 8 | u64::from(len)), true)
                 } else {
-                    (scramble(hash_bytes(key::vbv_bytes(views, i)) | 128), false)
+                    (scramble(hash_bytes(resolved.bytes(i)) | 128), false)
                 }
             },
-            |a, b| same_bytes(v, views, a, b),
+            |a, b| {
+                v[a] == v[b]
+                    || (v[a].head() == v[b].head() && resolved.bytes(a) == resolved.bytes(b))
+            },
         )
     } else {
         groups.hashed(
@@ -318,7 +321,7 @@ pub(super) fn try_hash_groups(
             |a, b| columns.iter().all(|c| c.eq_rows(a, b)),
         )
     };
-    groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
+    groups.aggregate(batch, keys, aggs, ctx)
 }
 
 /// Assign a common digit to equal representatives from different dictionaries.

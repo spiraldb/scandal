@@ -1,0 +1,87 @@
+//! Snapshot live comparisons at their current values.
+use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
+use vortex_array::expr::BoundExpression;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_expr::bound::{compare_with_mode as bound_cmp_mode, lit as bound_lit};
+use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder};
+use vortex_functions::dynamic::DynamicComparison;
+use vortex_functions::dynamic_expression::{DynamicExpression, input_field_name};
+
+use crate::plan::DynamicExprUpdates;
+
+/// Snapshots any live `DynamicComparison` or `DynamicExpression` nodes inside `expr` into
+/// their current concrete `BoundExpression`s at the time of the call.
+#[must_use]
+pub fn snapshot_dynamic_expr(expr: &BoundExpression) -> BoundExpression {
+    if DynamicExprUpdates::new(expr).is_none() {
+        return expr.clone();
+    }
+    snapshot_dynamic_node(expr)
+}
+
+fn snapshot_dynamic_node(node: &BoundExpression) -> BoundExpression {
+    if let Some(dyn_cmp) = node.as_opt::<DynamicComparison>()
+        && node.children().len() == 1
+    {
+        let lhs = snapshot_dynamic_node(node.child(0));
+        return match dyn_cmp.scalar() {
+            Some(scalar) => bound_cmp_mode(
+                dyn_cmp.operator(),
+                dyn_cmp.compare_mode(),
+                lhs,
+                bound_lit(scalar),
+            ),
+            None => bound_lit(Scalar::bool(dyn_cmp.default(), node.dtype().nullability())),
+        };
+    }
+    if let Some(dyn_expr) = node.as_opt::<DynamicExpression>() {
+        let snapped_children: Vec<BoundExpression> =
+            node.children().iter().map(snapshot_dynamic_node).collect();
+        let child_dtypes: Vec<DType> = snapped_children.iter().map(|c| c.dtype().clone()).collect();
+        let names: FieldNames = (0..child_dtypes.len()).map(input_field_name).collect();
+        let input_scope = DType::Struct(
+            StructFields::new(names, child_dtypes),
+            Nullability::NonNullable,
+        );
+        if let Ok(cur_pred) = dyn_expr
+            .current(&input_scope)
+            .and_then(|e| e.optimize_recursive())
+            && let Ok(rebound) = cur_pred.transform_down(|sub| {
+                if let Some(fname) = sub.as_opt::<GetItem>()
+                    && sub.children().len() == 1
+                    && sub.child(0).is_root()
+                    && let Ok(idx) = fname.as_ref().parse::<usize>()
+                    && let Some(arg) = snapped_children.get(idx)
+                {
+                    // Numeric fields inside the input belong to the table.
+                    return Ok(Transformed {
+                        order: TraversalOrder::Skip,
+                        ..Transformed::yes(arg.clone())
+                    });
+                }
+                Ok(Transformed::no(sub))
+            })
+        {
+            return rebound.into_inner();
+        }
+    }
+    if node.children().is_empty() {
+        return node.clone();
+    }
+    let mut changed = false;
+    let mut new_children = Vec::with_capacity(node.children().len());
+    for child in node.children() {
+        let next = snapshot_dynamic_node(child);
+        if next != *child {
+            changed = true;
+        }
+        new_children.push(next);
+    }
+    if !changed {
+        return node.clone();
+    }
+    node.clone()
+        .with_children(new_children)
+        .unwrap_or_else(|_| node.clone())
+}

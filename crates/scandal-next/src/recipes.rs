@@ -1,5 +1,5 @@
 //! Evaluate guarded expressions in demand order when a vector kernel raises an error.
-use crate::compile::apply_bound_rebound;
+use crate::fields::apply_bound_rebound;
 use crate::kernel::project::{Evaluated, execute_with};
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builders::builder_with_capacity_in;

@@ -246,7 +246,7 @@ fn equal_prefix_does_not_settle_a_struct_key() -> VortexResult<()> {
     let expected = tests.iter().next().unwrap().filter(&rows, &mut ctx)?;
     for (i, x) in points.into_iter().enumerate() {
         assert_eq!(
-            keys.truth(&Domain::point(x)).decision(),
+            keys.truth(&Domain::point(x)).0.decision(),
             Some(expected.value(i))
         );
     }

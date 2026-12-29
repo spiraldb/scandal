@@ -1,4 +1,4 @@
-//! Scan engine where formats describe and the scan decides. See docs/next/DESIGN.md.
+//! Scan engine where formats describe and the scan decides. See docs/DESIGN.md.
 
 pub mod aggregate;
 #[cfg(feature = "audit")]
@@ -30,9 +30,7 @@ pub mod seam;
 #[cfg(test)]
 mod tests;
 
-pub mod compile;
 pub mod expr;
-pub mod io;
 pub mod kernel;
 pub mod session;
 pub use plan::{ArrayExprExt, DynamicExprUpdates, FieldOrdinal};

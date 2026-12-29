@@ -59,7 +59,6 @@ pub(super) struct File {
     selected: Option<RowSet>,
     conditions: usize,
     ranked: bool,
-    domains: Vec<OnceLock<bool>>,
     pub(super) scope: Scope,
 }
 struct Projection {
@@ -575,12 +574,6 @@ impl Scheduler {
             strips,
             proofs,
             selected: selected_rows,
-            domains: program
-                .query
-                .conditions
-                .iter()
-                .map(|_| OnceLock::new())
-                .collect(),
             conditions: program.query.conditions.iter().count(),
             ranked: self.top.is_some(),
             scope,

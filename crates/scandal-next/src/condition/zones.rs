@@ -1,5 +1,5 @@
 //! Validated per-zone claims and optional exact aggregate answers.
-use crate::compile::MembershipClause;
+use crate::condition::MembershipClause;
 use std::sync::Arc;
 
 /// A negative answer rules out the entire domain. A possible hit proves nothing.
@@ -142,6 +142,37 @@ impl ZoneTable {
                 .filter(|m| !m.all_true() && !m.all_false())
                 .map(|m| m.len().div_ceil(8))
                 .sum::<usize>()
+    }
+
+    /// Resolve each column's encoding once for a walk over consecutive regions.
+    /// A predicate needs neither sums nor evidence that a bound was attained.
+    pub(super) fn regions<'a>(
+        &'a self,
+        indices: std::ops::Range<usize>,
+        ctx: &'a mut ExecutionCtx,
+    ) -> impl Iterator<Item = VortexResult<Zone>> + 'a {
+        let mut min = self.min.as_ref().map(|a| a.repeated_probe());
+        let mut max = self.max.as_ref().map(|a| a.repeated_probe());
+        indices.map(move |i| {
+            #[cfg(test)]
+            crate::tests::work::ZONES.set(crate::tests::work::ZONES.get() + 1);
+            Ok(Zone {
+                min: min
+                    .as_mut()
+                    .map(|p| p.execute_scalar(i, ctx))
+                    .transpose()?
+                    .filter(|s| !s.is_null()),
+                upper: max
+                    .as_mut()
+                    .map(|p| p.execute_scalar(i, ctx))
+                    .transpose()?
+                    .filter(|s| !s.is_null())
+                    .map(InclusiveUpper),
+                null_count: self.null_count.as_ref().and_then(|c| c[i]),
+                nan_count: self.nan_count.as_ref().and_then(|c| c[i]),
+                ..Zone::default()
+            })
+        })
     }
 
     /// Read the facts for one zone. Unknown facts never certify an answer.
@@ -413,54 +444,28 @@ impl ZoneTable {
         if !self.dtype.eq_ignore_nullability(dtype) {
             return ColumnFacts::default();
         }
-        let nulls = self
-            .null_counts()
-            .and_then(|counts| counts.iter().try_fold(0_u64, |sum, &n| sum.checked_add(n?)));
-        let zones = self.endpoints(ctx);
-        if [&self.distinct_count, &self.estimated_distinct]
-            .into_iter()
-            .flatten()
-            .any(|counts| counts.iter().any(Option::is_some))
-        {
-            return ColumnFacts::from_counted_zones(
-                dtype,
-                nulls,
-                zones.map(|(i, rows, pair)| {
-                    let measured = self.distinct_count.as_ref().and_then(|counts| counts[i]);
-                    let hint = self
-                        .estimated_distinct
-                        .as_ref()
-                        .and_then(|counts| counts[i])
-                        .map(|n| n.min(rows));
-                    (measured, hint, pair)
-                }),
-            );
-        }
-        ColumnFacts::from_zones(dtype, nulls, zones.map(|(_, _, pair)| pair))
-    }
-
-    fn endpoints(
-        &self,
-        ctx: &mut ExecutionCtx,
-    ) -> impl Iterator<Item = (usize, u64, Option<(Scalar, Scalar)>)> {
-        (0..self.row_ends.len()).filter_map(move |i| {
-            let rows =
-                self.zone_len(i) - self.null_counts().and_then(|counts| counts[i]).unwrap_or(0);
+        let mut total = None;
+        for (i, zone) in self.regions(0..self.row_ends.len(), ctx).enumerate() {
+            let rows = self.zone_len(i);
             if rows == 0 {
-                return None;
+                continue;
             }
-            let bounds = self
-                .min
-                .as_ref()
-                .zip(self.max.as_ref())
-                .and_then(|(min, max)| {
-                    Some((
-                        min.execute_scalar(i, ctx).ok()?,
-                        max.execute_scalar(i, ctx).ok()?,
-                    ))
-                });
-            Some((i, rows, bounds))
-        })
+            let mut zone = zone.unwrap_or_default();
+            if !dtype.is_nullable() {
+                zone.null_count = Some(0);
+            }
+            if !dtype.is_float() {
+                zone.nan_count = Some(0);
+            }
+            zone.distinct_count = self.distinct_count.as_ref().and_then(|c| c[i]);
+            zone.estimated_distinct = self.estimated_distinct.as_ref().and_then(|c| c[i]);
+            let part = ColumnFacts::zone(zone, rows);
+            total = Some(match total {
+                None => part,
+                Some(facts) => ColumnFacts::concat(facts, part),
+            });
+        }
+        total.unwrap_or_default()
     }
 
     /// Bounds certified by the format, with missing entries for unknown values.

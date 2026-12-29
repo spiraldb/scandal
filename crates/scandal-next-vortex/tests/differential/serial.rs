@@ -288,6 +288,7 @@ fn unnest_excludes_out_of_range_elements() {
         .bind(&row)
         .unwrap();
     let run = |limit: i32| {
+        let plan = common::load(&mut Rng(0), open, &file, &session).unwrap();
         let spec = UnnestSpec::new(path.clone(), project.clone())
             .with_element_filter(gt(root(), lit(limit)).bind(&elem).unwrap());
         let query = Query {
@@ -299,12 +300,25 @@ fn unnest_excludes_out_of_range_elements() {
         };
         list_queries::scan(&plan, &file, &session, query, 0)
     };
-    for limit in [-1, 98, 100] {
+    let [all, partial, none] = [-1, 98, 100].map(|limit| {
         let (rows, work) = run(limit);
         let values = rows.iter().map(|v| v.as_primitive().as_::<i32>().unwrap());
         assert!(
             values.eq(expected.iter().copied().filter(|&x| x > limit)),
             "limit {limit}, work {work:?}"
         );
-    }
+        work
+    });
+    assert!(
+        partial[1] < all[1],
+        "all {all:?}, partial {partial:?}, none {none:?}"
+    );
+    assert_eq!(
+        none[0], 0,
+        "all {all:?}, partial {partial:?}, none {none:?}"
+    );
+    assert!(
+        none[2] < all[2],
+        "all {all:?}, partial {partial:?}, none {none:?}"
+    );
 }

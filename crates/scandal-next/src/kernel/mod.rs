@@ -17,7 +17,7 @@ pub mod minute;
 pub(crate) mod project;
 pub use row_set::RowSet;
 pub use scandal_next_core::row_set;
-mod unnest;
+pub(crate) mod unnest;
 
 /// One trailing vector reserved by vortex_buffer::filter::append_filtered.
 pub const FILTER_SLACK_BYTES: usize = 64;

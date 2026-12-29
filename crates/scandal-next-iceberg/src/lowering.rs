@@ -11,7 +11,7 @@ use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field as ArrowField, TimeUnit};
 #[cfg(test)]
 use rustc_hash::FxHashMap;
-use scandal_next::compile::ZoneStats;
+use scandal_next::condition::{InclusiveUpper, Zone};
 use scandal_next::plan::{FieldOrdinal, SchemaEvolution, TargetField};
 use serde_json::Value;
 use vortex_array::ExecutionCtx;
@@ -286,7 +286,7 @@ impl DataFile {
     /// binary column is an Iceberg v3 `geometry`/`geography` type (whose manifest bounds are
     /// bounding-box coordinates rather than lexicographic WKB bounds). Use
     /// [`Self::column_bounds_for_schema`] when the Iceberg [`Schema`] is available.
-    pub fn column_bounds(&self, schema: &SchemaEvolution) -> FxHashMap<FieldOrdinal, ZoneStats> {
+    pub fn column_bounds(&self, schema: &SchemaEvolution) -> FxHashMap<FieldOrdinal, Zone> {
         self.column_bounds_impl(schema, None)
     }
 
@@ -296,7 +296,7 @@ impl DataFile {
         &self,
         schema: &SchemaEvolution,
         iceberg: &Schema,
-    ) -> FxHashMap<FieldOrdinal, ZoneStats> {
+    ) -> FxHashMap<FieldOrdinal, Zone> {
         self.column_bounds_impl(schema, Some(iceberg))
     }
 
@@ -304,7 +304,7 @@ impl DataFile {
         &self,
         schema: &SchemaEvolution,
         iceberg: Option<&Schema>,
-    ) -> FxHashMap<FieldOrdinal, ZoneStats> {
+    ) -> FxHashMap<FieldOrdinal, Zone> {
         (0..schema.fields().len())
             .filter_map(|i| {
                 let ordinal = FieldOrdinal(i);
@@ -322,7 +322,7 @@ impl DataFile {
         schema: &SchemaEvolution,
         iceberg: Option<&Schema>,
         FieldOrdinal(i): FieldOrdinal,
-    ) -> Option<ZoneStats> {
+    ) -> Option<Zone> {
         let field = schema.fields().get(i)?;
         if field.dtype == DType::Null {
             return None;
@@ -366,14 +366,17 @@ impl DataFile {
         if min.is_none() && max.is_none() && nulls.is_none() && nans.is_none() {
             return None;
         }
-        Some(ZoneStats::from_raw_bounds(
+        Some(Zone {
             min,
-            max,
-            nulls,
-            nans,
-            false,
-            &field.dtype,
-        ))
+            upper: max.map(InclusiveUpper),
+            null_count: nulls,
+            nan_count: if field.dtype.is_float() {
+                nans
+            } else {
+                Some(0)
+            },
+            ..Zone::default()
+        })
     }
 }
 
