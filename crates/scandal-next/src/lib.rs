@@ -6,9 +6,9 @@ pub mod aggregate;
 pub mod audit;
 pub mod condition;
 mod decode;
-mod execution;
 #[path = "gather/destination/mod.rs"]
 pub mod destination;
+mod execution;
 pub mod fields;
 pub mod files;
 pub mod format;

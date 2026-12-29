@@ -608,9 +608,9 @@ fn topk_rule_is_registered_at_most_once() {
     }
 }
 
-#[path = "pushdown/payload.rs"]
-mod payload;
 #[path = "pushdown/nested.rs"]
 mod nested;
+#[path = "pushdown/payload.rs"]
+mod payload;
 #[path = "pushdown/stats.rs"]
 mod stats;
