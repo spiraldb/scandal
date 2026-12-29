@@ -1,14 +1,19 @@
 use super::*;
 use smallvec::smallvec;
+use std::alloc::System;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, ExtensionArray, PrimitiveArray};
-use vortex_array::arrays::{Struct, StructArray, VarBinViewArray};
+use vortex_array::arrays::{
+    ChunkedArray, DictArray, FilterArray, Struct, StructArray, VarBinViewArray,
+};
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::{Array, ArrayParts, Canonical, ExecutionCtx, IntoArray};
+use vortex_buffer::BufferAllocatorRef;
 use vortex_temporal::datetime::{Date, TimeUnit};
 
 #[derive(Debug)]
@@ -52,6 +57,37 @@ fn releasing_a_packed_page_reads_the_selected_values_once() -> VortexResult<()> 
                 field.execute_scalar(i, &mut ctx)?,
                 entries.execute_scalar(1, &mut ctx)?
             );
+        }
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_survivors_decode_once_even_with_a_late_null() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let codes = Packed::encode(
+        Bytes(calls.clone()),
+        vec![EncodedPage {
+            bytes: ByteBuffer::from(vec![1; 4096]),
+            selection: Mask::from_indices(4096, [0, 4095]),
+        }],
+        DType::Primitive(PType::U32, Nullability::Nullable),
+    )?;
+    let entries = PrimitiveArray::from_iter([3i64, 7]).into_array();
+    for last in [Some(11i64), None] {
+        let prefix = Packed::bind(&codes, &entries)?.unwrap();
+        let tail = PrimitiveArray::from_option_iter([Some(9), last]).into_array();
+        let ty = tail.dtype().clone();
+        let column = ChunkedArray::try_new([prefix, tail], ty)?.into_array();
+        let rows = StructArray::from_fields(&[("k", column)])?.into_array();
+        let result = crate::decode::prepare::survivors(rows, &mut ctx)?;
+        let fields = result.as_::<Struct>();
+        let field = fields.unmasked_field(0);
+        assert!(field.nbytes() < 4096);
+        for (i, value) in [Some(7), Some(7), Some(9), last].into_iter().enumerate() {
+            assert_eq!(field.execute_scalar(i, &mut ctx)?, Scalar::from(value));
         }
         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
     }
@@ -148,6 +184,17 @@ fn nullable_dates_preserve_packed_storage_only_for_all_valid_rows() -> VortexRes
 }
 
 #[test]
+fn dictionary_selection_requires_the_whole_code_stream() -> VortexResult<()> {
+    let ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let codes = PrimitiveArray::from_iter([0u32, 1]).into_array();
+    let filter = FilterArray::new(codes, Mask::from_indices(3, [0, 2]));
+    let entries = PrimitiveArray::from_iter([3i64, 5]).into_array();
+    let array = DictArray::try_new(filter.into_array(), entries)?.into_array();
+    assert!(Column(&array, ctx.allocator()).native().unwrap().is_err());
+    Ok(())
+}
+
+#[test]
 fn ignored_sink_failure_cannot_publish_a_short_output() {
     let mut out = BufferMut::<u32>::empty();
     let result = Destination::new(&mut out, &Mask::new_true(2)).indexed(
@@ -164,7 +211,7 @@ fn ignored_sink_failure_cannot_publish_a_short_output() {
 mod decimal {
     use super::*;
     use crate::kernel::arrow::ScanArrowExt;
-    use vortex_array::arrays::{ChunkedArray, DecimalArray, StructArray};
+    use vortex_array::arrays::{DecimalArray, StructArray};
     use vortex_array::dtype::DecimalDType;
     use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, ExecuteArrowExt};
 
@@ -210,4 +257,30 @@ mod decimal {
         }
         Ok(())
     }
+}
+
+#[test]
+fn encoded_column_owns_its_stream_until_materialization() -> VortexResult<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let session =
+        crate::session::new_scan_session().with_allocator(BufferAllocatorRef::new(System));
+    let mut ctx = ExecutionCtx::new(session);
+    let codes = Packed::encode(
+        Bytes(calls.clone()),
+        vec![EncodedPage {
+            bytes: ByteBuffer::from(vec![1, 0, 1]),
+            selection: Mask::from_indices(3, [0, 2]),
+        }],
+        DType::Primitive(PType::U32, Nullability::NonNullable),
+    )?;
+    let entries = crate::kernel::output::primitive(ctx.allocator(), [3i64, 7]).into_array();
+    let part = Packed::bind(&codes, &entries)?.unwrap();
+    let input = ChunkedArray::try_new([part], entries.dtype().clone())?.into_array();
+    drop(codes);
+    drop(entries);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let values = input.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(values.as_slice::<i64>(), &[7, 7]);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
 }

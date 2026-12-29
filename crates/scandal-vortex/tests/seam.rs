@@ -17,6 +17,8 @@
 mod common;
 #[path = "../../scandal-parquet/tests/common/seam.rs"]
 mod on_seam;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use std::sync::Arc;
 
@@ -86,21 +88,17 @@ fn write(rng: &mut Rng, batch: &RecordBatch, session: &VortexSession) -> VortexR
     })
 }
 
-#[test]
-fn a_filter_and_a_projection_match_the_source_batch() {
-    let env = |name: &str, or: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(or)
-    };
+shards::tests!(a_filter_and_a_projection_match_the_source_batch, 40);
+
+fn a_filter_and_a_projection_match_the_source_batch(seeds: std::ops::Range<u64>) {
     let session = session();
     let (mut total, mut queries, mut selected) = (Counts::default(), 0, 0);
     let types: Vec<_> = types()
         .into_iter()
         .filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_)))
         .collect();
-    for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 40) {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 300, 3000, 6000]);
         let (mut fields, mut columns) = (vec![], vec![]);

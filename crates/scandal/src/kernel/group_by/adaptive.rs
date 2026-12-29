@@ -257,7 +257,8 @@ pub(super) fn emit_runs(
         return compact(out.into_array(), keys.len(), ctx);
     }
     let counts = (!aggs.is_empty()).then(|| {
-        PrimitiveArray::from_iter(
+        output::primitive(
+            ctx.allocator(),
             first
                 .iter()
                 .enumerate()
@@ -388,7 +389,7 @@ fn shared_views(
         }
         counts[*slot] += 1;
     }
-    let counts = Some(PrimitiveArray::from_iter(counts));
+    let counts = Some(output::primitive(ctx.allocator(), counts));
     emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
 }
 
@@ -398,7 +399,7 @@ fn representatives(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<ArrayRef>> {
     let len = first.len();
-    let take = PrimitiveArray::from_iter(first);
+    let take = output::primitive(ctx.allocator(), first);
     keys.iter()
         .map(|k| {
             if matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
@@ -442,6 +443,7 @@ fn emit_groups(
             groups.active.clear();
             groups.active.extend(0..len);
             let slots = Slots {
+                alloc: ctx.allocator().clone(),
                 rows: &[],
                 counts,
                 active: &groups.active,

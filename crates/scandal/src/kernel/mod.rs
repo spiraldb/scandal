@@ -14,6 +14,7 @@ pub(crate) use gallop::ZoneGallop;
 pub mod group_by;
 pub(crate) mod integer;
 pub mod minute;
+pub(crate) mod output;
 pub(crate) mod project;
 pub mod wrapping_math;
 pub use row_set::RowSet;

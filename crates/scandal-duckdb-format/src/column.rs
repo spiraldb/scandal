@@ -16,6 +16,7 @@ use scandal::kernel::RowSet;
 use scandal::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Opening, Run, Step};
 use smallvec::{SmallVec, smallvec};
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -41,13 +42,20 @@ pub(crate) struct Segment {
 }
 
 /// The blocks that an opened leaf needs. Some of them are values that it was given.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Payloads {
     pub map: BlockPayloadMap,
     values: Vec<Arc<ByteBuffer>>,
 }
 
 impl Payloads {
+    pub fn new(column: &Column) -> Self {
+        Self {
+            map: BlockPayloadMap::new(column.table.session.allocator()),
+            values: vec![],
+        }
+    }
+
     pub fn insert(&mut self, id: i64, block: Arc<ByteBuffer>) {
         self.map.insert(id, block.as_ref().clone());
         self.values.push(block);
@@ -248,9 +256,12 @@ impl Column {
     }
 
     /// The rows of the row group that a run selects, and the blocks of its segments.
-    pub(crate) fn selected(run: Run<'_, Segment>) -> VortexResult<(RowSet, BlockPayloadMap)> {
+    pub(crate) fn selected(
+        run: Run<'_, Segment>,
+        ctx: &ExecutionCtx,
+    ) -> VortexResult<(RowSet, BlockPayloadMap)> {
         let mut rows = RowSet::empty();
-        let mut blocks = BlockPayloadMap::default();
+        let mut blocks = BlockPayloadMap::new(ctx.allocator().clone());
         for piece in run.iter().filter(|piece| !piece.mask.all_false()) {
             let segment = piece.opened;
             rows = rows.union(&RowSet::from_mask(
@@ -263,7 +274,7 @@ impl Column {
     }
 
     pub fn payloads(&self, part: usize, inputs: Bound<'_, Blocks>) -> Payloads {
-        let mut blocks = Payloads::default();
+        let mut blocks = Payloads::new(self);
         for (id, block) in self.blocks(part).into_iter().zip(inputs) {
             blocks.insert(id, block);
         }
@@ -290,8 +301,8 @@ impl Codec for Column {
         ))
     }
 
-    fn decode(&self, run: Run<'_, Segment>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let (rows, blocks) = Self::selected(run)?;
+    fn decode(&self, run: Run<'_, Segment>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let (rows, blocks) = Self::selected(run, ctx)?;
         DuckDbColumnDecoder::decode_column(self.def(), &self.segments, &blocks, &rows)
     }
 }

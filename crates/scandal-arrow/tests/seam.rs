@@ -15,6 +15,8 @@
 mod common;
 #[path = "../../scandal-parquet/tests/common/readers.rs"]
 mod readers;
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
 
 use std::sync::Arc;
 
@@ -69,13 +71,13 @@ fn write(rng: &mut Rng) -> (Bytes, RecordBatch) {
     (writer.into_inner().unwrap().into(), batch)
 }
 
-#[test]
-fn random_ipc() {
+shards::tests!(random_ipc, 100);
+
+fn random_ipc(seeds: std::ops::Range<u64>) {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();
-    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
-    let count = std::env::var("SCANDAL_CASE_COUNT").map_or(100, |s| s.parse().unwrap());
-    for seed in first..first + count {
+    for seed in seeds {
+        eprintln!("SCANDAL_SEED={seed}");
         let mut rng = Rng(seed);
         let (file, batch) = write(&mut rng);
         let filter = match rng.below(4) {

@@ -150,6 +150,7 @@ pub fn finalize_validity(validity: Option<BitBufferMut>, dtype: &DType) -> Vorte
 /// (including `max_def_level == 1` single-present-run pages after `buf.slice(8..)`).
 #[expect(clippy::too_many_arguments)]
 pub fn try_decode_single_plain_zero_copy(
+    allocator: &BufferAllocatorRef,
     layout: PageLayout,
     payload: &Bytes,
     page_rows: usize,
@@ -159,7 +160,10 @@ pub fn try_decode_single_plain_zero_copy(
     slice_len: usize,
     mask: Option<&Mask>,
 ) -> VortexResult<Option<ArrayRef>> {
-    if mask.is_some() || !page_valid.is_all_present() {
+    if !allocator.ptr_eq(BufferAllocatorRef::static_ref())
+        || mask.is_some()
+        || !page_valid.is_all_present()
+    {
         return Ok(None);
     }
     if layout == PageLayout::Bool {
@@ -171,7 +175,7 @@ pub fn try_decode_single_plain_zero_copy(
         );
         let bits = BitBuffer::new(ByteBuffer::from(payload.slice(..expected)), page_rows)
             .slice(slice_offset..slice_offset + slice_len);
-        let validity = page_valid.to_vortex_validity(dtype.is_nullable());
+        let validity = Validity::from(dtype.nullability());
         let storage = BoolArray::new(bits, validity).into_array();
         return Ok(Some(rewrap_extension(dtype, storage)?));
     }
@@ -200,7 +204,7 @@ pub fn try_decode_single_plain_zero_copy(
     if !byte_buf.is_aligned(align) {
         return Ok(None);
     }
-    let validity = page_valid.to_vortex_validity(dtype.is_nullable());
+    let validity = Validity::from(dtype.nullability());
     let storage = wrap_fixed_buffer(byte_buf, unwrap_extension_dtype(dtype), validity, true)?;
     Ok(Some(rewrap_extension(dtype, storage)?))
 }
@@ -208,6 +212,7 @@ pub fn try_decode_single_plain_zero_copy(
 /// Single-pass multi-page accumulator eliminating `ChunkedArray::execute::<Canonical>()`
 /// double-copies, duplicate dictionary backing handles, and multi-page `PageBuffer` pinning.
 pub struct PageAccumulator {
+    allocator: BufferAllocatorRef,
     layout: PageLayout,
     inner: AccumulatorInner,
     validity: Option<BitBufferMut>,
@@ -232,6 +237,17 @@ enum AccumulatorInner {
         buffers: Vec<ByteBuffer>,
         dict_buf_idx: Option<u32>,
     },
+}
+
+/// Compressed and uncompressed page storage is scratch. Keep a reference
+/// to it only when the host uses the same allocator.
+fn output_bytes(bytes: impl Into<ByteBuffer>, allocator: &BufferAllocatorRef) -> ByteBuffer {
+    let bytes = bytes.into();
+    if allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
+        bytes
+    } else {
+        ByteBuffer::copy_from_in(bytes.as_slice(), allocator.clone())
+    }
 }
 
 impl PageAccumulator {
@@ -286,6 +302,7 @@ impl PageAccumulator {
             }
         };
         Self {
+            allocator: allocator.clone(),
             layout,
             inner,
             validity: None,
@@ -357,7 +374,8 @@ impl PageAccumulator {
                 present_count,
             } => {
                 let vbits = self.validity.get_or_insert_with(|| {
-                    let mut b = BitBufferMut::with_capacity(expected_cap);
+                    let mut b =
+                        BitBufferMut::with_capacity_in(expected_cap, self.allocator.clone());
                     b.append_n(true, prior_rows);
                     b
                 });
@@ -370,6 +388,7 @@ impl PageAccumulator {
                             vortex_err!("Missing dictionary for dictionary-encoded ParquetPage")
                         })?;
                         Self::append_dict_nullable(
+                            &self.allocator,
                             &mut self.inner,
                             self.layout,
                             self.expected_count,
@@ -387,6 +406,7 @@ impl PageAccumulator {
                 } else {
                     self.needs_decimal_check = true;
                     Self::append_plain_nullable(
+                        &self.allocator,
                         &mut self.inner,
                         self.layout,
                         payload,
@@ -609,7 +629,7 @@ impl PageAccumulator {
                     )?,
                 };
                 if any_non_inlined {
-                    buffers.push(ByteBuffer::from(payload.clone()));
+                    buffers.push(output_bytes(payload.clone(), &self.allocator));
                 }
                 Ok(())
             }
@@ -710,7 +730,7 @@ impl PageAccumulator {
                     None => {
                         let idx = u32::try_from(buffers.len())
                             .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
-                        buffers.push(backing.clone());
+                        buffers.push(output_bytes(backing.clone(), &self.allocator));
                         *dict_buf_idx = Some(idx);
                         idx
                     }
@@ -737,6 +757,7 @@ impl PageAccumulator {
 
     #[expect(clippy::too_many_arguments)]
     fn append_plain_nullable(
+        allocator: &BufferAllocatorRef,
         inner: &mut AccumulatorInner,
         layout: PageLayout,
         payload: &Bytes,
@@ -1052,7 +1073,7 @@ impl PageAccumulator {
                     }
                 };
                 if any_non_inlined {
-                    buffers.push(ByteBuffer::from(payload.clone()));
+                    buffers.push(output_bytes(payload.clone(), allocator));
                 }
                 Ok(())
             }
@@ -1062,6 +1083,7 @@ impl PageAccumulator {
 
     #[expect(clippy::too_many_arguments)]
     fn append_dict_nullable(
+        allocator: &BufferAllocatorRef,
         inner: &mut AccumulatorInner,
         layout: PageLayout,
         expected_count: usize,
@@ -1169,7 +1191,7 @@ impl PageAccumulator {
                     None => {
                         let idx = u32::try_from(buffers.len())
                             .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
-                        buffers.push(backing.clone());
+                        buffers.push(output_bytes(backing.clone(), allocator));
                         *dict_buf_idx = Some(idx);
                         idx
                     }
@@ -1304,6 +1326,7 @@ pub(super) fn decode_page(
     let page_valid = PageValidity::NonNullable(data.page_rows);
     if data.encoding == Encoding::PLAIN
         && let Some(zero_copy) = try_decode_single_plain_zero_copy(
+            allocator,
             layout,
             &data.payload,
             data.page_rows,

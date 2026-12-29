@@ -5,7 +5,7 @@ use vortex_array::arrays::{BoolArray, DecimalArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, DecimalType};
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{BitBufferMut, Buffer};
+use vortex_buffer::{BitBufferMut, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::kernel::RowSet;
@@ -39,7 +39,7 @@ impl PrimitiveDecoder {
 
         match &col.duckdb_type {
             DuckDbType::Boolean => {
-                let mut bits = BitBufferMut::with_capacity(sel_len);
+                let mut bits = BitBufferMut::with_capacity_in(sel_len, blocks.allocator.clone());
                 for (seg, local) in overlapping_segments(data_segs, rows) {
                     Self::append_bool_segment(seg, blocks, &local, &mut bits)?;
                 }
@@ -47,31 +47,31 @@ impl PrimitiveDecoder {
             }
             DuckDbType::TinyInt => {
                 let raw = Self::collect_u8(data_segs, blocks, rows, false)?;
-                let signed = Buffer::<i8>::from_byte_buffer(Buffer::from(raw).into_byte_buffer());
+                let signed = Buffer::<i8>::from_byte_buffer(raw.into_byte_buffer());
                 Ok(PrimitiveArray::new(signed, vx_val).into_array())
             }
             DuckDbType::UTinyInt => {
                 let raw = Self::collect_u8(data_segs, blocks, rows, false)?;
-                Ok(PrimitiveArray::new(Buffer::from(raw), vx_val).into_array())
+                Ok(PrimitiveArray::new(raw, vx_val).into_array())
             }
             DuckDbType::SmallInt => {
                 let raw = Self::collect_u16(data_segs, blocks, rows)?;
-                let signed = Buffer::<i16>::from_byte_buffer(Buffer::from(raw).into_byte_buffer());
+                let signed = Buffer::<i16>::from_byte_buffer(raw.into_byte_buffer());
                 Ok(PrimitiveArray::new(signed, vx_val).into_array())
             }
             DuckDbType::USmallInt => {
                 let raw = Self::collect_u16(data_segs, blocks, rows)?;
-                Ok(PrimitiveArray::new(Buffer::from(raw), vx_val).into_array())
+                Ok(PrimitiveArray::new(raw, vx_val).into_array())
             }
             DuckDbType::Integer | DuckDbType::Date => {
                 let raw = Self::collect_u32(data_segs, blocks, rows)?;
-                let signed = Buffer::<i32>::from_byte_buffer(Buffer::from(raw).into_byte_buffer());
+                let signed = Buffer::<i32>::from_byte_buffer(raw.into_byte_buffer());
                 let prim = PrimitiveArray::new(signed, vx_val).into_array();
                 wrap_extension_if_needed(&col.vortex_dtype, prim)
             }
             DuckDbType::UInteger => {
                 let raw = Self::collect_u32(data_segs, blocks, rows)?;
-                Ok(PrimitiveArray::new(Buffer::from(raw), vx_val).into_array())
+                Ok(PrimitiveArray::new(raw, vx_val).into_array())
             }
             DuckDbType::BigInt
             | DuckDbType::Time
@@ -82,21 +82,21 @@ impl PrimitiveDecoder {
             | DuckDbType::TimestampNs
             | DuckDbType::TimestampTz => {
                 let raw = Self::collect_u64(data_segs, blocks, rows)?;
-                let signed = Buffer::<i64>::from_byte_buffer(Buffer::from(raw).into_byte_buffer());
+                let signed = Buffer::<i64>::from_byte_buffer(raw.into_byte_buffer());
                 let prim = PrimitiveArray::new(signed, vx_val).into_array();
                 wrap_extension_if_needed(&col.vortex_dtype, prim)
             }
             DuckDbType::UBigInt => {
                 let raw = Self::collect_u64(data_segs, blocks, rows)?;
-                Ok(PrimitiveArray::new(Buffer::from(raw), vx_val).into_array())
+                Ok(PrimitiveArray::new(raw, vx_val).into_array())
             }
             DuckDbType::Float => {
                 let vals = Self::collect_f32(data_segs, blocks, rows)?;
-                Ok(PrimitiveArray::new(Buffer::from(vals), vx_val).into_array())
+                Ok(PrimitiveArray::new(vals, vx_val).into_array())
             }
             DuckDbType::Double => {
                 let vals = Self::collect_f64(data_segs, blocks, rows)?;
-                Ok(PrimitiveArray::new(Buffer::from(vals), vx_val).into_array())
+                Ok(PrimitiveArray::new(vals, vx_val).into_array())
             }
             DuckDbType::Decimal { width, .. } => {
                 let DType::Decimal(dec_dt, nullability) = col.vortex_dtype else {
@@ -128,7 +128,7 @@ impl PrimitiveDecoder {
                     vx_val.nullability()
                 );
                 let raw = Self::collect_u128(data_segs, blocks, rows)?;
-                let handle = BufferHandle::new_host(Buffer::from(raw).into_byte_buffer());
+                let handle = BufferHandle::new_host(raw.into_byte_buffer());
                 Ok(DecimalArray::try_new_handle_from_trusted_values(
                     handle,
                     DecimalType::I128,
@@ -183,17 +183,17 @@ impl PrimitiveDecoder {
             }
             DuckDbCompression::BitPacking => {
                 let seg_bytes = blocks.segment_slice(seg)?;
-                let mut tmp = Vec::with_capacity(sel_len);
+                let mut tmp = BufferMut::with_capacity(sel_len);
                 BitPackingDecoder::decode_u8(seg_bytes, seg_count, local_rows, true, &mut tmp)?;
-                for b in tmp {
+                for &b in tmp.iter() {
                     out.append(b != 0);
                 }
             }
             DuckDbCompression::Rle => {
                 let seg_bytes = blocks.segment_slice(seg)?;
-                let mut tmp = Vec::with_capacity(sel_len);
+                let mut tmp = BufferMut::with_capacity(sel_len);
                 decode_rle(seg_bytes, seg_count, local_rows, 1, |b| b[0], &mut tmp)?;
-                for b in tmp {
+                for &b in tmp.iter() {
                     out.append(b != 0);
                 }
             }

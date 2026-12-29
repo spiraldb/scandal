@@ -1,5 +1,6 @@
 //! ScanDAL scalar functions for Vortex sessions.
 
+pub use crate::decode::prepare::import_array;
 use crate::destination::Packed;
 use crate::expr::Utf8PrefixIn;
 use std::any::Any;

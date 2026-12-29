@@ -102,13 +102,6 @@ impl Scheduler {
     pub(super) fn outstanding(&self) -> u64 {
         self.io.outstanding()
     }
-
-    pub(super) fn gap(&self) -> u64 {
-        self.io
-            .link
-            .gap()
-            .max((self.movement.load(Relaxed) as f64 * self.io.link.drain() as f64 / 1e9) as u64)
-    }
 }
 
 impl Driver for Scheduler {
@@ -123,7 +116,7 @@ impl Driver for Scheduler {
         self.program.query.rows.is_some()
     }
     fn transfer_limit(&self) -> u64 {
-        if self.scattered() || self.workers == 1 || self.scan.stock() >= self.workers {
+        if self.scattered() || self.workers == 1 {
             return u64::MAX;
         }
         // Keep an extent together while its transfer fits behind the work
@@ -135,7 +128,8 @@ impl Driver for Scheduler {
             .mean_ns()
             .saturating_mul(self.workers as u64)
             .max(self.cover().0);
-        link.round_trip_bytes()
+        // Capacity belongs to the whole flight, not to each reader.
+        link.round_trip_bytes() / self.io.link.depth(1) as u64
     }
     fn demand(&self) -> usize {
         if self.scan.ended() {
@@ -164,26 +158,20 @@ impl Driver for Scheduler {
         }
         self.need()
     }
-    fn gap_limit(&self) -> impl Fn(&scope::Address) -> u64 {
-        let scatter = self.scattered();
-        let gap = if scatter {
-            let growth = self.grown.iter().fold((0, 0), |(read, made), c| {
-                (read + c[0].load(Relaxed), made + c[1].load(Relaxed))
-            });
-            self.io.scatter_gap(growth)
-        } else {
-            self.gap()
-        };
-        let record = self.io.pull_gap();
-        move |a| {
-            if a.record {
-                record
-            } else if scatter {
-                gap
+    fn gap_limit(&self) -> u64 {
+        // An open scan has no gap reservation until a transfer lands.
+        // Scattered inputs reserve their share up front.
+        if !self.scattered() {
+            return if self.io.link.drain() == 0 {
+                0
             } else {
-                gap.min(a.span.len.into())
-            }
+                self.io.pull_gap()
+            };
         }
+        let growth = self.grown.iter().fold((0, 0), |(read, made), c| {
+            (read + c[0].load(Relaxed), made + c[1].load(Relaxed))
+        });
+        self.io.pull_gap().min(self.io.spare_per_input(growth))
     }
     fn priority(&self) -> impl Fn(&Self::User) -> bool {
         let path = self.history.lock();

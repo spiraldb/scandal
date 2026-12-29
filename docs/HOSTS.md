@@ -221,17 +221,52 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/scan.rs
 
 ### Python Polars (2.2) — `crates/scandal-polars`, `python/scandal`
 
-The [Python package](../python/scandal) combines the registered formats with [`scandal-polars`](../crates/scandal-polars). Each `scan_*` function binds a local file listing or table snapshot and returns a `pl.LazyFrame` subclass (`ScanFrame`).
+The [Python package](../python/scandal) combines the registered formats with
+[`scandal-polars`](../crates/scandal-polars). Each source binds a file
+listing or a table snapshot and returns a `pl.LazyFrame`. Polars receives the schema
+and the batch arrays through the Arrow C Data Interface. Buffer ownership passes to
+Polars without copying where the physical types agree.
 
-#### Architecture
+Separate local and network pools each follow `pl.thread_pool_size()` up to
+available parallelism. Scans share a soft memory bank and metadata store.
+Retained reads and output buffers use the session allocator supplied by Polars. Each worker pulls
+a read only when ready to perform it. Polars calls one generator serially per scan.
+Workers can scan and export concurrently, with one pending batch per seat.
+The iterator restores sequence order and cancels the scan on drop. Binding,
+starting a scan and waiting for batches release the GIL.
 
-- **Workers and ordering:** One process-wide scan pool sized from `pl.thread_pool_size()` (capped at available CPUs), one soft `Memory` bank, and one metadata `Store`. Workers scan and export concurrently with one pending batch per seat while Polars pulls serially from one generator; the iterator restores sequence order and cancels the scan on drop. Binding, starting a scan, and waiting for batches release the GIL.
-- **Zero-copy handoff and memory:** Schemas and batches cross via the Arrow C Data Interface without copying when physical types agree. Output buffers allocate through Polars’ own allocator capsule, so dropping a frame returns memory to Polars.
-- **Local I/O:** Opens local files only. Each worker runs one synchronous range read at a time, capping concurrent requests at the worker count on high-latency storage. ScanDAL still prices coalescing from observed transfer times and sizes when reads are pulled.
-- **IO plugin pushdowns:** `register_io_source` passes projected columns, a filter, a prefix length, and a batch size hint (ScanDAL ignores the batch size hint so pages are not split across exports).
-  - Top-level row-local conjunctions split into ScanDAL terms and original Polars residuals. ScanDAL evaluates typed comparisons, Boolean combinations, null/NaN checks, intervals, literal membership, and LIKE-representable string tests (canonical NaNs, equal signed zeros, decimal thresholds at column scale). Polars applies residuals per batch, or over the whole input for windows and reductions.
-  - When both a prefix and a predicate arrive, the prefix applies first so the predicate stays residual in Polars.
-  - To let `select(pl.len())` project zero physical columns (Polars keeps the first schema field alive), the wrapper prepends a private `pl.Null` field and drops it from the public frame.
+DataFusion and Polars use [scandal-store](../crates/scandal-store) for range
+reads, version checks and asynchronous table lookups. Local Polars scans
+perform synchronous positional reads and check bound file identities before
+and after execution, including metadata-only results. Object stores use a shared reader queue
+per scan. ScanDAL sets concurrency independently of the worker count and
+prices coalescing from observed transfers. Each remote binding scopes its
+cache to its own clients. Listing revisions pin the bytes of each object.
+Table metadata resolves inside the binding's storage authority.
+
+Polars' `register_io_source` supplies projected names (including predicate inputs),
+a predicate, a prefix length and a batch size hint. The package splits top-level
+row-local conjunctions and retains the original Polars expressions for residuals.
+ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
+intervals, literal Series membership and string tests representable by LIKE.
+It binds struct fields, total numeric casts, same-type arithmetic, timezone
+conversions and calendar parts. Decimal thresholds preserve the unscaled
+integer through precision 38 and compare at the stored scale. Float comparisons use canonical NaNs and equal
+signed zeros. Polars applies residuals to each batch or, for windows and reductions,
+to the whole input. A dense prefix restricts physical rows before filtering.
+For a visible prefix across sparse coordinates or a fallible residual,
+ScanDAL projects the supported tests as a private Boolean column. Polars
+evaluates residuals on all required rows before applying that mask.
+
+The plugin slices oversized output batches after Arrow export and residual
+evaluation. This preserves the scan's page boundaries. Polars 2.2 has no row
+estimate slot on this source. An external reader can answer file heights but
+cannot publish a cardinality estimate for the filtered scan.
+
+For a height-only query Polars keeps the first field in the source schema. A
+private Null field occupies that position and is dropped from the public frame.
+This lets `select(pl.len())` request an empty physical projection. A request for
+the first data column still reads its values.
 
 #### Choosing a Polars hook
 

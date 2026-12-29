@@ -4,19 +4,24 @@ use super::*;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::match_each_signed_integer_ptype;
 
-fn counts(valid: &Mask) -> ArrayRef {
+fn counts(alloc: &BufferAllocatorRef, valid: &Mask) -> ArrayRef {
     if valid.all_true() || valid.all_false() {
         ConstantArray::new(Scalar::from(u64::from(valid.all_true())), valid.len()).into_array()
     } else {
-        PrimitiveArray::from_iter(valid.iter().map(u64::from)).into_array()
+        output::primitive(alloc, valid.iter().map(u64::from)).into_array()
     }
 }
 
-fn empty(valid: &Mask) -> ArrayRef {
+fn empty(alloc: &BufferAllocatorRef, valid: &Mask) -> ArrayRef {
     if valid.all_true() || valid.all_false() {
         ConstantArray::new(Scalar::from(valid.all_false()), valid.len()).into_array()
     } else {
-        BoolArray::new((!valid).to_bit_buffer(), Validity::NonNullable).into_array()
+        output::booleans(
+            alloc,
+            valid.iter().map(|v| Some(!v)),
+            Nullability::NonNullable,
+        )
+        .into_array()
     }
 }
 pub(in crate::kernel::group_by) fn singleton_sum(
@@ -47,12 +52,13 @@ pub(in crate::kernel::group_by) fn singleton_sum(
                 return prim.into_array().cast(out.clone());
             }
             if prim.dtype().is_float() {
-                let values = singleton_sum_v2_f64(&prim, &valid, widen_to_f64, skip_nans)?;
+                let values =
+                    singleton_sum_v2_f64(ctx.allocator(), &prim, &valid, widen_to_f64, skip_nans)?;
                 return values.mask(prim.validity()?.to_array(n));
             }
             prim.into_array().cast(out.clone())
         }
-        SumKind::Legacy => singleton_sum_int(&prim, &valid)?.cast(out.clone()),
+        SumKind::Legacy => singleton_sum_int(ctx.allocator(), &prim, &valid)?.cast(out.clone()),
         SumKind::Wide => {
             let decimal = out
                 .as_decimal_opt()
@@ -63,28 +69,34 @@ pub(in crate::kernel::group_by) fn singleton_sum(
             };
             // Only signed inputs have a wide sum.
             match_each_signed_integer_ptype!(prim.ptype(), |T| {
-                narrow::wide_decimal(prim.as_slice::<T>().iter().copied(), *decimal, validity)
+                narrow::wide_decimal(
+                    ctx.allocator(),
+                    prim.as_slice::<T>().iter().copied(),
+                    *decimal,
+                    validity,
+                )
             })
         }
         SumKind::Mean { .. } | SumKind::SumV2 { .. } => {
             let (skip_sum, skip_count) = Slots::float_nan_flags(kind);
             let floating = prim.dtype().is_float();
             let sum = if widen_to_f64 || floating {
-                singleton_sum_v2_f64(&prim, &valid, widen_to_f64, skip_sum)?
+                singleton_sum_v2_f64(ctx.allocator(), &prim, &valid, widen_to_f64, skip_sum)?
             } else {
-                singleton_sum_int(&prim, &valid)?
+                singleton_sum_int(ctx.allocator(), &prim, &valid)?
             };
             if matches!(kind, SumKind::SumV2 { .. }) {
                 return SumKind::v2(
                     sum,
                     ConstantArray::new(Scalar::from(false), n).into_array(),
-                    empty(&valid),
+                    empty(ctx.allocator(), &valid),
                 );
             }
             let count = if floating && skip_count {
                 macro_rules! count {
                     ($t:ty) => {
-                        PrimitiveArray::from_iter(
+                        output::primitive(
+                            ctx.allocator(),
                             prim.as_slice::<$t>()
                                 .iter()
                                 .enumerate()
@@ -99,7 +111,7 @@ pub(in crate::kernel::group_by) fn singleton_sum(
                     other => vortex_bail!("unsupported float mean input {other}"),
                 }
             } else {
-                counts(&valid)
+                counts(ctx.allocator(), &valid)
             };
             let sum = sum.cast(sum.dtype().as_nullable())?;
             SumKind::mean(sum, count)
@@ -108,6 +120,7 @@ pub(in crate::kernel::group_by) fn singleton_sum(
 }
 
 fn singleton_sum_v2_f64(
+    alloc: &BufferAllocatorRef,
     prim: &PrimitiveArray,
     valid: &Mask,
     widen_to_f64: bool,
@@ -121,7 +134,7 @@ fn singleton_sum_v2_f64(
         return match_each_integer_ptype!(prim.ptype(), |T| {
             let slice = prim.as_slice::<T>();
             let all_valid = valid.all_true();
-            let mut sums = BufferMut::<f64>::with_capacity(n);
+            let mut sums = alloc.with_capacity::<f64>(n);
             for (row, &v) in slice.iter().enumerate() {
                 sums.push(if all_valid || valid.value(row) {
                     v as f64
@@ -136,7 +149,7 @@ fn singleton_sum_v2_f64(
         ($t:ty, $to_f64:expr) => {{
             let slice = prim.as_slice::<$t>();
             let all_valid = valid.all_true();
-            let mut sums = BufferMut::<f64>::with_capacity(n);
+            let mut sums = alloc.with_capacity::<f64>(n);
             for (row, &v) in slice.iter().enumerate() {
                 if all_valid || valid.value(row) {
                     let x = $to_f64(v);
@@ -159,7 +172,11 @@ fn singleton_sum_v2_f64(
     }
 }
 
-fn singleton_sum_int(prim: &PrimitiveArray, valid: &Mask) -> VortexResult<ArrayRef> {
+fn singleton_sum_int(
+    alloc: &BufferAllocatorRef,
+    prim: &PrimitiveArray,
+    valid: &Mask,
+) -> VortexResult<ArrayRef> {
     let n = prim.len();
     macro_rules! build_int_sum {
         ($t:ty, $s:ty) => {{
@@ -175,7 +192,7 @@ fn singleton_sum_int(prim: &PrimitiveArray, valid: &Mask) -> VortexResult<ArrayR
             }
             let slice = prim.as_slice::<$t>();
             let all_valid = valid.all_true();
-            let mut sums = BufferMut::<$s>::with_capacity(n);
+            let mut sums = alloc.with_capacity::<$s>(n);
             for (row, &v) in slice.iter().enumerate() {
                 sums.push(if all_valid || valid.value(row) {
                     <$s as From<$t>>::from(v)
@@ -233,7 +250,7 @@ fn singleton_sum_decimal(
         match_each_decimal_value_type!(dec.values_type(), |T| {
             let input = dec.buffer::<T>();
             match_each_decimal_value_type!(width, |I| {
-                let mut sums = BufferMut::<I>::with_capacity(n);
+                let mut sums = ctx.allocator().with_capacity::<I>(n);
                 for (row, &value) in input.iter().enumerate() {
                     sums.push(if all || valid.value(row) {
                         <I as vortex_array::dtype::BigCast>::from(value)
@@ -252,9 +269,9 @@ fn singleton_sum_decimal(
         SumKind::v2(
             sum,
             ConstantArray::new(Scalar::from(false), n).into_array(),
-            empty(&valid),
+            empty(ctx.allocator(), &valid),
         )
     } else {
-        SumKind::mean(sum, counts(&valid))
+        SumKind::mean(sum, counts(ctx.allocator(), &valid))
     }
 }

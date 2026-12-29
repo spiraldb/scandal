@@ -48,7 +48,7 @@ pub(crate) async fn expand(
             && (format.is_some_and(|f| f.requires_options())
                 || formats.of(Path::new(url.prefix().as_ref())).is_some())
         {
-            files.push((Location::parse(state, pattern)?, None));
+            files.push((crate::files::location(state, pattern)?, None));
         } else {
             // Validate the current listing, including physical Hive directories.
             // A cached listing from another bind may omit newly added files.
@@ -78,12 +78,9 @@ pub(crate) async fn expand(
             }
             entries.sort_unstable_by(|a, b| a.location.cmp(&b.location));
             for meta in entries {
-                let mut file = url.get_url().clone();
-                file.path_segments_mut()
-                    .map_err(|_| datafusion::common::DataFusionError::Plan(pattern.into()))?
-                    .clear()
-                    .extend(meta.location.parts().map(|p| p.as_ref().to_owned()));
-                files.push((Location::parse(state, file.as_str())?, Some(meta)));
+                let file =
+                    scandal_store::ObjectUrl::listed_url(url.get_url(), &meta).map_err(to_df)?;
+                files.push((crate::files::location(state, file.as_str())?, Some(meta)));
             }
         }
         if files.is_empty() {

@@ -16,6 +16,9 @@ pub(super) fn encode(value: &Scalar) -> Option<u64> {
         ScalarValue::Bool(b) => u64::from(*b),
         ScalarValue::Utf8(s) => prefix(s.as_bytes()),
         ScalarValue::Binary(b) => prefix(b),
+        _ if value.dtype().is_decimal() => {
+            value.as_decimal().decimal_value()?.cast::<i64>()? as u64 ^ SIGN
+        }
         ScalarValue::Primitive(_) if value.dtype().is_unsigned_int() => {
             value.as_primitive().as_::<u64>()?
         }

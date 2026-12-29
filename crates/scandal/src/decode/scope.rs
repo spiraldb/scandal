@@ -19,7 +19,6 @@ pub(crate) enum Source {
 pub(crate) struct Address {
     /// A pull hint, deliberately outside the idempotency key.
     pub(crate) shared: bool,
-    pub(crate) record: bool,
     pub(crate) span: Span,
     pub(crate) source: Source,
 }
@@ -123,23 +122,7 @@ impl Sources {
 pub(crate) type Arg<W> = (Address, Arc<Slot<VortexResult<Bytes>, W>>);
 pub(crate) type Args<W> = Vec<Arg<W>>;
 type RangeSlot<W> = Slot<VortexResult<Bytes>, W>;
-type Keys<W> = FxHashMap<Address, RangeOwner<W>>;
-
-// A speculative read can outlive its first page without making the
-// declared value. Its next user may be in another group of the file.
-enum RangeOwner<W> {
-    Declared(Option<Arc<RangeSlot<W>>>),
-    Borrowed(Weak<RangeSlot<W>>),
-}
-
-impl<W> RangeOwner<W> {
-    fn get(&self) -> Option<Arc<RangeSlot<W>>> {
-        match self {
-            Self::Declared(slot) => slot.clone(),
-            Self::Borrowed(slot) => slot.upgrade(),
-        }
-    }
-}
+type Keys<W> = FxHashMap<Address, Weak<RangeSlot<W>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(PartialEq, Eq, Hash)]
@@ -158,7 +141,7 @@ pub(crate) struct Scope<W> {
     pub(crate) store: Option<Arc<crate::values::Store>>,
     pub(crate) link: Option<Arc<scandal_core::Link>>,
     pub(crate) clock: fn() -> u64,
-    declared_ranges: OnceLock<()>,
+    declared_ranges: FxHashMap<Address, OnceLock<Arc<RangeSlot<W>>>>,
     keys: smallvec::SmallVec<[Mutex<Keys<W>>; 1]>,
     orders: Vec<SortKey>,
     made: smallvec::SmallVec<[Slots; 1]>,
@@ -175,7 +158,7 @@ impl<W> Default for Scope<W> {
             store: None,
             link: None,
             clock: || 0,
-            declared_ranges: OnceLock::new(),
+            declared_ranges: FxHashMap::default(),
             keys: smallvec::smallvec![Mutex::default()],
             orders: vec![],
             made: smallvec::smallvec![MapLock::default()],
@@ -259,7 +242,6 @@ impl<W> Scope<W> {
     pub(crate) fn bind(&self, span: Span) -> Address {
         Address {
             shared: false,
-            record: false,
             span,
             source: self.names.resolve(span.object, span.len == 0),
         }
@@ -281,13 +263,14 @@ impl<W> Scope<W> {
         }
         // All retained tails must be known before choosing the key for a prefix.
         for span in spans {
-            self.declared_ranges.get_or_init(|| ());
             let addr = self.short(&self.bind(span));
-            self.ranges(&addr)
-                .lock()
-                .entry(addr)
-                .and_modify(|slot| *slot = RangeOwner::Declared(slot.get()))
-                .or_insert(RangeOwner::Declared(None));
+            let existing = [self, self.root()]
+                .into_iter()
+                .find_map(|s| s.ranges(&addr).lock().get(&addr).and_then(Weak::upgrade));
+            let held = self.declared_ranges.entry(addr).or_default();
+            if let Some(existing) = existing {
+                held.get_or_init(|| existing);
+            }
         }
     }
 
@@ -302,9 +285,6 @@ impl<W> Scope<W> {
             return;
         }
         drop(held);
-        if cell.recipe().is_some() {
-            return;
-        }
         for need in cell.inputs() {
             match need {
                 Need::Value(child) => self.declare(child, spans),
@@ -432,7 +412,6 @@ impl<W> Scope<W> {
         {
             return Address {
                 shared: addr.shared,
-                record: addr.record,
                 span: Span {
                     len: (r.offset - span.offset) as u32,
                     ..span
@@ -462,26 +441,13 @@ impl<W> Scope<W> {
         }))
     }
 
-    fn declared(&self, key: &Address) -> Option<parking_lot::MutexGuard<'_, Keys<W>>> {
-        if let Some(above) = &self.above
-            && let Some(keys) = above.declared(key)
-        {
-            return Some(keys);
-        }
-        self.declared_ranges.get()?;
-        let keys = self.ranges(key).lock();
-        matches!(keys.get(key), Some(RangeOwner::Declared(_))).then_some(keys)
-    }
-
-    fn registry(&self, addr: &Address) -> parking_lot::MutexGuard<'_, Keys<W>> {
-        if addr.shared {
-            self.root().ranges(addr).lock()
-        } else {
-            self.above
-                .as_ref()
-                .and_then(|a| a.declared(addr))
-                .unwrap_or_else(|| self.ranges(addr).lock())
-        }
+    // A shared address is interned at the root. Its lifetime belongs to
+    // the enclosing declaration, even if the first page never decodes it.
+    fn declared(&self, key: &Address) -> Option<&OnceLock<Arc<RangeSlot<W>>>> {
+        self.above
+            .as_ref()
+            .and_then(|a| a.declared(key))
+            .or_else(|| self.declared_ranges.get(key))
     }
 
     pub(crate) fn keyed(&self, spans: Vec<Address>) -> (Args<W>, usize) {
@@ -505,18 +471,25 @@ impl<W> Scope<W> {
             .map(|(i, s)| {
                 let addr = self.short(&s);
                 let span = addr.span;
-                let mut keys = self.registry(&addr);
+                let declared = self.declared(&addr);
+                if let Some(held) = declared
+                    && let Some(value) = held.get()
+                {
+                    return (addr, value.clone());
+                }
+                let registry = if addr.shared || declared.is_some() {
+                    self.root()
+                } else {
+                    self
+                };
+                let mut keys = registry.ranges(&addr).lock();
                 if keys.len() == keys.capacity() {
-                    keys.retain(|_, owner| {
-                        !matches!(owner, RangeOwner::Borrowed(w) if w.strong_count() == 0)
-                    });
+                    keys.retain(|_, owner| owner.strong_count() != 0);
                     let live = keys.len();
                     keys.reserve(live);
                 }
-                let slot = keys
-                    .entry(addr.clone())
-                    .or_insert_with(|| RangeOwner::Borrowed(Weak::new()));
-                let value = slot.get().unwrap_or_else(|| {
+                let slot = keys.entry(addr.clone()).or_default();
+                let value = slot.upgrade().unwrap_or_else(|| {
                     let cell = Arc::new(Slot::new(span.offset..span.offset + u64::from(span.len)));
                     let loan = match &mut loans {
                         Some(ready) => ready[i].take(),
@@ -526,12 +499,13 @@ impl<W> Scope<W> {
                         Some(bytes) => cell.land(Ok(bytes), |_| unreachable!()),
                         None => new_bytes += span.len as usize,
                     }
-                    match slot {
-                        RangeOwner::Declared(owner) => *owner = Some(cell.clone()),
-                        RangeOwner::Borrowed(weak) => *weak = Arc::downgrade(&cell),
-                    }
+                    *slot = Arc::downgrade(&cell);
                     cell
                 });
+                let value = match declared {
+                    Some(held) => held.get_or_init(|| value).clone(),
+                    None => value,
+                };
                 (addr, value)
             })
             .collect();

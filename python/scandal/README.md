@@ -25,7 +25,20 @@ with a native frame, use `orders.as_polars()` to share the plan as the exact
 Polars class. A semi-join on a payload column can filter one input of an
 unordered, unvalidated inner join before matching the two scans.
 
-File scans accept a local path or a glob in lexical order. Python glob expansion can skip unreadable directories. Keep the inputs unchanged while using the frame.
+File scans accept a path or a sequence in input order. Directories and globs
+expand in lexical order. Use a trailing slash for a remote directory and
+`glob=False` for literal paths. Remote URLs reject queries and fragments, including
+`?` wildcards. Python glob expansion can skip unreadable
+directories. Keep inputs unchanged while using the frame.
+
+Local paths, `file://`, `s3://`, `gs://`, `az://` and HTTP(S) use the same
+scan functions. HTTP servers must support byte ranges and need WebDAV for
+listings. A table takes one root with its metadata and files on the same
+storage authority. Pass object_store client options as `storage_options`.
+Cloud clients use the environment by default or a Polars-style
+`credential_provider` callable returning a credential dictionary and an
+optional Unix expiry in seconds. Supply credentials separately from URLs.
+Embedded authentication, URL queries and fragments are rejected.
 
 | Source | Python call |
 | --- | --- |
@@ -38,9 +51,18 @@ File scans accept a local path or a glob in lexical order. Python glob expansion
 | Delta Lake table | `scan_delta(path)` with an optional `version` or `timestamp` (Unix milliseconds) |
 | Checkpointed DuckDB file | `scan_duckdb(path, table)` |
 
-Set `POLARS_MAX_THREADS` before importing Polars. A shared scan pool follows the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
+Set `POLARS_MAX_THREADS` before importing Polars. Separate local and network pools each follow the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Retained reads and output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
 
-Polars passes column names, a filter, a source prefix and a batch size hint (ScanDAL ignores the batch size hint so pages are not split across exports). ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. ScanDAL sets a sorted hint only when the bound input proves a compatible order.
+`scan_parquet` accepts `hive_partitioning`, `hive_schema`, `include_file_paths`,
+`row_index_name`, `row_index_offset`, `n_rows`, `schema`, `missing_columns`
+and `extra_columns`. A single directory enables Hive parsing by default.
+Polars parses partition values and numbers rows across the listing.
+ScanDAL binds path and partition constants as file statistics. Explicit schema
+alignment and stored partition overrides scan one file at a time. For changing
+schemas use `missing_columns="insert"` or `extra_columns="ignore"`.
+Polars 2.2 rejects the removed `allow_missing_columns` argument.
+
+Polars passes column names, a filter, a source prefix and a batch size hint. ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. ScanDAL sets a sorted hint only when the bound input proves a compatible order.
 
 ## Push operations into the scan
 

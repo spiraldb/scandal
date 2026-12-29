@@ -5,6 +5,8 @@ use vortex_buffer::{BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
+mod column;
+pub(crate) use column::Column;
 mod packed;
 pub use packed::{Packed, PackedData};
 

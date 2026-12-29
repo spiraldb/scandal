@@ -4,9 +4,9 @@ use super::*;
 use crate::deser::DataBlockPointer;
 use crate::types::DuckDbStats;
 use scandal::session::new_scan_session;
-use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::{ChunkedArray, DictArray, VarBinViewArray};
 use vortex_array::dtype::Nullability;
+use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_buffer::{BitBuffer, ByteBuffer};
 
 #[test]
@@ -54,15 +54,19 @@ fn independent_dictionaries_slice_validity_in_selection_order() -> VortexResult<
         .flat_map(u32::to_le_bytes)
         .collect();
     blocks.insert(2, ByteBuffer::from(fsst));
-    for segment in &segments {
-        let selected = RowSet::from_indices(vec![1, 3])?;
-        let validity = DecodedValidity::Bitmap(BitBuffer::from_iter([false, true]));
+    let mut chunks = Vec::new();
+    for (segment, rows, flags) in [
+        (&segments[0], vec![1, 3], vec![true, false]),
+        (&segments[1], vec![0, 2, 3], vec![false, true, true]),
+    ] {
+        let selected = RowSet::from_indices(rows)?;
+        let validity = DecodedValidity::Bitmap(BitBuffer::from_iter(flags));
         let codes = StringDecoder::segment_codes(segment, &blocks, &selected, &validity)?;
-        assert_eq!(codes.as_slice::<u32>(), &[0, 1]);
+        let values = StringDecoder::segment_values(&col, segment, &blocks)?
+            .ok_or_else(|| vortex_err!("expected dictionary entries"))?;
+        chunks.push(DictArray::try_new(codes.into_array(), values)?.into_array());
     }
-    let rows = RowSet::from_indices(vec![1, 3, 4, 6, 7])?;
-    let validity = DecodedValidity::Bitmap(BitBuffer::from_iter([true, false, false, true, true]));
-    let array = StringDecoder::decode_varbin_column(&col, &segments, &blocks, &rows, &validity)?;
+    let array = ChunkedArray::try_new(chunks, col.vortex_dtype)?.into_array();
     let mut ctx = new_scan_session().create_execution_ctx();
     let values = array.execute::<VarBinViewArray>(&mut ctx)?;
     let valid = values.validity()?.execute_mask(values.len(), &mut ctx)?;
@@ -73,13 +77,16 @@ fn independent_dictionaries_slice_validity_in_selection_order() -> VortexResult<
     assert_eq!(values.bytes_at(0).as_slice(), b"a");
     assert_eq!(values.bytes_at(3).as_slice(), b"b");
     assert_eq!(values.bytes_at(4).as_slice(), b"b");
-    Ok(())
-}
-
-#[test]
-fn null_dictionary_rows_need_no_entry() -> VortexResult<()> {
-    let codes =
-        |validity| StringDecoder::indices(&[255; 8], 1, 2, 3, &RowSet::from_range(0..1), &validity);
+    // A null dictionary row needs no entry, even with an out-of-range code.
+    let mut invalid: Vec<_> = [1u32, 37, 28, 2, 2, u32::MAX, u32::MAX, 0, 1]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    invalid.push(b'a');
+    blocks.insert(1, ByteBuffer::from(invalid));
+    let codes = |validity| {
+        StringDecoder::segment_codes(&segments[0], &blocks, &RowSet::from_range(0..1), &validity)
+    };
     assert!(codes(DecodedValidity::AllValid).is_err());
     assert_eq!(codes(DecodedValidity::AllInvalid)?.as_slice::<u32>(), &[0]);
     Ok(())

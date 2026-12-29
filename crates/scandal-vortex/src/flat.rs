@@ -12,9 +12,10 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{ChunkedArray, StructArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::serde::SerializedArray;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{BufferAllocatorRef, ByteBuffer, ByteBufferMut};
 use vortex_error::VortexResult;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
@@ -30,7 +31,21 @@ fn parse(
     layout: &LayoutRef,
     bytes: ByteBuffer,
 ) -> VortexResult<(ArrayRef, SerializedArray)> {
-    let (flat, bytes) = (layout.as_::<Flat>(), BufferHandle::new_host(bytes));
+    let flat = layout.as_::<Flat>();
+    // A coalesced read can start before this segment. Align the segment
+    // here so deserialization can borrow every constituent buffer.
+    let bytes = if !bytes.is_aligned(crate::ALIGNMENT)
+        && !file
+            .session
+            .allocator()
+            .ptr_eq(BufferAllocatorRef::static_ref())
+    {
+        ByteBufferMut::copy_from_aligned_in(bytes, crate::ALIGNMENT, file.session.allocator())
+            .freeze()
+    } else {
+        bytes
+    };
+    let bytes = BufferHandle::new_host(bytes);
     let parts = match flat.array_tree() {
         Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), bytes)?,
         None => SerializedArray::try_from(bytes)?,

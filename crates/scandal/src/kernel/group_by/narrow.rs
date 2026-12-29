@@ -7,11 +7,11 @@ use crate::plan::SumKind;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DecimalDType, DecimalType, i256};
-use vortex_buffer::Buffer;
 
 /// Every signed word fits a decimal of at least 19 digits. Write straight
 /// into canonical storage for runs, singletons and indexed groups.
 pub(super) fn wide_decimal<T: Into<i64>>(
+    alloc: &BufferAllocatorRef,
     values: impl Iterator<Item = T>,
     dt: DecimalDType,
     validity: Validity,
@@ -20,11 +20,8 @@ pub(super) fn wide_decimal<T: Into<i64>>(
     let values = values.map(|v| i128::from(v.into()));
     let width = dt.canonical_values_type();
     let bytes = match width {
-        DecimalType::I128 => values.collect::<Buffer<_>>().into_byte_buffer(),
-        DecimalType::I256 => values
-            .map(i256::from_i128)
-            .collect::<Buffer<_>>()
-            .into_byte_buffer(),
+        DecimalType::I128 => output::buffer(alloc, values).into_byte_buffer(),
+        DecimalType::I256 => output::buffer(alloc, values.map(i256::from_i128)).into_byte_buffer(),
         _ => vortex_bail!("expected wide decimal partial"),
     };
     Ok(DecimalArray::try_new_handle_from_trusted_values(
@@ -37,6 +34,14 @@ pub(super) fn wide_decimal<T: Into<i64>>(
 }
 
 impl SumKind {
+    pub(super) fn sum_nullability(self) -> Nullability {
+        if matches!(self, Self::SumV2 { .. }) {
+            Nullability::NonNullable
+        } else {
+            Nullability::Nullable
+        }
+    }
+
     pub(super) fn nonempty_v2(sum: ArrayRef) -> VortexResult<ArrayRef> {
         let n = sum.len();
         let no = ConstantArray::new(Scalar::from(false), n).into_array();
@@ -92,20 +97,12 @@ impl Slots<'_> {
         decimal: Option<DecimalDType>,
     ) -> VortexResult<ArrayRef> {
         let values = self.active.iter().map(|&s| sum(s));
-        let sum = match (decimal, kind) {
-            (Some(dt), _) if dt.precision() >= 19 => wide_decimal(
-                values,
-                dt,
-                if matches!(kind, SumKind::SumV2 { .. }) {
-                    Validity::NonNullable
-                } else {
-                    Validity::AllValid
-                },
-            )?,
-            (Some(dt), SumKind::SumV2 { .. }) => DecimalArray::from_iter(values, dt).into_array(),
-            (Some(dt), _) => DecimalArray::from_option_iter(values.map(Some), dt).into_array(),
-            (None, SumKind::SumV2 { .. }) => PrimitiveArray::from_iter(values).into_array(),
-            (None, _) => PrimitiveArray::from_option_iter(values.map(Some)).into_array(),
+        let validity = Validity::from(kind.sum_nullability());
+        let sum = match decimal {
+            Some(dt) if dt.precision() >= 19 => wide_decimal(&self.alloc, values, dt, validity)?,
+            Some(dt) => output::decimal(&self.alloc, values.map(Some), dt, kind.sum_nullability())
+                .into_array(),
+            None => PrimitiveArray::new(output::buffer(&self.alloc, values), validity).into_array(),
         };
         self.populated(kind, sum)
     }
@@ -114,7 +111,8 @@ impl Slots<'_> {
         match kind {
             SumKind::Mean { .. } => SumKind::mean(
                 sum,
-                PrimitiveArray::from_iter(self.active.iter().map(|&s| self.counts[s])).into_array(),
+                output::primitive(&self.alloc, self.active.iter().map(|&s| self.counts[s]))
+                    .into_array(),
             ),
             SumKind::SumV2 { .. } => SumKind::nonempty_v2(sum),
             _ => Ok(sum),

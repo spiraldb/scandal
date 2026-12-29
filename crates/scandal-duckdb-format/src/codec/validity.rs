@@ -158,7 +158,7 @@ impl ValidityDecoder {
             return Ok(DecodedValidity::AllInvalid);
         }
 
-        let mut out_bits = BitBufferMut::with_capacity(total_selected);
+        let mut out_bits = BitBufferMut::with_capacity_in(total_selected, blocks.allocator.clone());
         for seg in validity_segs {
             let seg_end = seg.row_start.saturating_add(seg.tuple_count);
             let span = seg.row_start..seg_end;

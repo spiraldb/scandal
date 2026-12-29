@@ -63,7 +63,6 @@ impl<W> Reads<W> {
                 span,
                 source: names.source(span.object),
                 shared: false,
-                record: false,
             };
             let loan = live.lock().lend(&key);
             loan.or_else(|| host.as_ref()?(span))

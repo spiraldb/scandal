@@ -346,7 +346,7 @@ impl Gather {
             usize::MAX => pulls.div_ceil(waves),
             width => width,
         };
-        let setup = pulls.saturating_mul(self.io.link.scatter_gap(depth) as usize);
+        let setup = pulls.saturating_mul(self.io.link.gap(depth) as usize);
         let excess = (self.decoded() as usize)
             .saturating_sub(packed)
             .saturating_add(wire.saturating_sub(packed))
@@ -737,7 +737,7 @@ impl Gather {
         // Reserve one link window, never more gaps than pending keys.
         let pending = self.io.count.load(Relaxed);
         if pending != 0 {
-            let price = self.io.link.scatter_gap(pending.min(self.depth)) as usize;
+            let price = self.io.pull_gap() as usize;
             let gaps = pending.min(self.depth).saturating_mul(price);
             self.make_room(
                 (self.io.bytes.load(Relaxed) as usize)
@@ -775,8 +775,10 @@ impl Driver for Gather {
     fn scattered(&self) -> bool {
         true
     }
-    fn pack_ranges(&self) -> bool {
-        self.ended.load(Acquire)
+    fn pack_ranges(&self) -> Option<vortex_buffer::BufferAllocatorRef> {
+        self.ended
+            .load(Acquire)
+            .then(|| self.ctx.allocator().clone())
     }
     fn decode_room(&self) -> usize {
         self.headroom()
@@ -802,12 +804,6 @@ impl Driver for Gather {
             .saturating_sub(flying)
             .saturating_sub(self.ready.len().saturating_sub(self.workers))
             .min((free / mean).max(usize::from(flying == 0)))
-    }
-    fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
-        // Blocks release their inputs independently. Price gaps against
-        // concurrent pulls. The pull also limits the entire allocation.
-        let limit = self.io.pull_gap();
-        move |_| limit
     }
     fn priority(&self) -> impl Fn(&User) -> bool {
         // Identity only. Each weak subscriber pins its address.

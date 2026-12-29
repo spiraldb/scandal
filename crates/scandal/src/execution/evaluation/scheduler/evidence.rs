@@ -99,17 +99,11 @@ impl Inputs {
             d.program.rates[&Work(Goal::Field(col))]
                 .record_width(fine.rows().div_ceil(pages as u64));
         }
-        let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
         let fine = match mask {
             Some(valid) => self.plan.with_validity(fine, valid.clone()),
             None => fine,
         };
         let mut next = Self::new(fine, self.base, &local, scope)?;
-        if records {
-            for (addr, _) in &mut next.args {
-                addr.record = true;
-            }
-        }
         next.held.append(&mut self.held);
         *self = next;
         Ok(())
@@ -463,7 +457,7 @@ impl Inputs {
                     continue;
                 }
                 let (x, y) = if a < b { (a.span, b) } else { (b.span, a) };
-                if y.span.offset.saturating_sub(x.offset + u64::from(x.len)) <= gap(y) {
+                if y.span.offset.saturating_sub(x.offset + u64::from(x.len)) <= gap {
                     return None;
                 }
             }

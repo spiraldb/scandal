@@ -9,13 +9,24 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use scandal::format::Options;
 use scandal::session::ScanSessionExt;
-use scandal_polars::{Batches, Host, Prepared, Table};
+use scandal_polars::{Batches, Credentials, Host, Prepared, SchemaIssue, Settings, Storage, Table};
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
 use vortex_session::VortexSession;
 
 mod allocator;
+
+pyo3::import_exception!(polars.exceptions, ColumnNotFoundError);
+pyo3::import_exception!(polars.exceptions, SchemaError);
+
+fn scan_error(e: impl std::error::Error) -> PyErr {
+    match e.source().and_then(|err| err.downcast_ref::<SchemaIssue>()) {
+        Some(SchemaIssue::Missing(_)) => ColumnNotFoundError::new_err(e.to_string()),
+        Some(_) => SchemaError::new_err(e.to_string()),
+        None => error(e),
+    }
+}
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -81,9 +92,18 @@ struct Stream(Batches);
 
 #[pymethods]
 impl Stream {
+    fn validate(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.detach(move || self.0.validate()).map_err(error)
+    }
+
     #[getter]
     fn residual(&self) -> Vec<usize> {
         self.0.residual.clone()
+    }
+
+    #[getter]
+    fn mask(&self) -> Option<&str> {
+        self.0.mask.as_deref()
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -93,7 +113,7 @@ impl Stream {
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Batch>> {
         py.detach(|| self.0.take_next())
             .map(|batch| batch.map(Batch))
-            .map_err(error)
+            .map_err(scan_error)
     }
 
     fn stats(&self) -> (u64, u64, u64, u64, u64) {
@@ -141,6 +161,10 @@ impl Pushdown {
 
 #[pymethods]
 impl Binding {
+    fn validate(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(move || self.0.validate()).map_err(error)
+    }
+
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         let schema = FFI_ArrowSchema::try_from(&self.0.schema).map_err(error)?;
         PyCapsule::new_with_value(py, schema, c"arrow_schema")
@@ -169,26 +193,64 @@ impl Binding {
     }
 }
 
+#[pyclass(frozen)]
+struct Namespace(Arc<Storage>);
+
 #[pyfunction]
+fn expand(
+    py: Python<'_>,
+    paths: Vec<String>,
+    settings: Settings,
+    glob: bool,
+    workers: usize,
+    provider: Option<Py<PyAny>>,
+) -> PyResult<(Namespace, Vec<String>)> {
+    let buffers = allocator::polars(py)?;
+    let get = provider.map(|callback| {
+        Arc::new(move || Python::attach(|py| callback.call0(py).ok()?.extract(py).ok()))
+            as Credentials
+    });
+    py.detach(move || {
+        let (storage, paths) = host(workers, buffers)?
+            .expand(paths, settings, get, glob)
+            .map_err(error)?;
+        Ok((Namespace(Arc::new(storage)), paths))
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature=(name,paths,options,workers,storage=None,constants=None))]
 fn bind(
     py: Python<'_>,
     name: String,
     paths: Vec<String>,
     options: Options,
     workers: usize,
-) -> PyResult<Binding> {
+    storage: Option<&Namespace>,
+    constants: Option<&[u8]>,
+) -> PyResult<Option<Binding>> {
     let buffers = allocator::polars(py)?;
+    let storage = storage.map(|s| Arc::clone(&s.0)).unwrap_or_default();
     py.detach(move || {
         let host = host(workers, buffers)?;
-        host.open(&name, paths, options)
-            .map(Arc::new)
-            .map(Binding)
+        let constants = constants
+            .map(|bytes| {
+                let reader = StreamReader::try_new(bytes, None)?;
+                let schema = reader.schema();
+                let batches = reader.collect::<Result<Vec<_>, _>>()?;
+                arrow::compute::concat_batches(&schema, &batches)
+            })
+            .transpose()
+            .map_err(error)?;
+        host.open(&name, paths, options, storage, constants)
+            .map(|table| table.map(|t| Binding(Arc::new(t))))
             .map_err(error)
     })
 }
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(expand, module)?)?;
     module.add_function(wrap_pyfunction!(bind, module)?)?;
     Ok(())
 }

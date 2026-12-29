@@ -152,7 +152,7 @@ pub(super) fn representatives(
         base = end;
     }
     let entries = ChunkedArray::try_new(values, key.dtype().clone())?.into_array();
-    let codes = PrimitiveArray::from_iter(codes).into_array();
+    let codes = output::primitive(ctx.allocator(), codes).into_array();
     Ok(Some(DictArray::try_new(codes, entries)?.into_array()))
 }
 
@@ -243,7 +243,7 @@ pub(super) fn indexed(
             }
             break;
         }
-        let reps = key.take(PrimitiveArray::from_iter(first).into_array())?;
+        let reps = key.take(output::primitive(ctx.allocator(), first).into_array())?;
         let Some(width) = hashed::unify(&reps, scratch, ctx)? else {
             return Ok(None);
         };

@@ -1,6 +1,6 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
-use crate::destination::Packed;
+use crate::destination::{Column, Packed};
 use crate::kernel::FILTER_SLACK_BYTES;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
@@ -10,7 +10,7 @@ use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd}
 use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
 use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
 use vortex_array::stats::{Stat, StatsProviderExt};
-use vortex_buffer::Alignment;
+use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBufferMut};
 
 /// Share boundary values and cut only the piecewise run indices.
 pub(crate) fn split_runs(
@@ -107,16 +107,6 @@ pub(crate) fn selected(
 /// detached representation, so a compact dictionary in one column never
 /// prevents another column from releasing a large page.
 pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    fn held(a: &ArrayRef) -> usize {
-        a.depth_first_traversal()
-            .map(|part| {
-                part.buffers()
-                    .into_iter()
-                    .map(|b| b.backing_capacity())
-                    .sum::<usize>()
-            })
-            .sum()
-    }
     let mut slots = array.slots().to_vec();
     for field in slots.iter_mut().flatten() {
         // The output already has at least one code per domain entry.
@@ -127,11 +117,11 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         {
             // A sliced codes expression can still reference the entire page.
             let codes = compact(dict.codes().clone(), ctx)?;
-            let values = detach(dict.values().clone(), ctx, true)?;
+            let values = detach(dict.values().clone(), ctx, Detach::Encoded)?;
             *field = DictArray::try_new(codes, values)?.into_array();
             continue;
         }
-        let bytes = held(field);
+        let (visible, bytes) = backing::sizes(field);
         if bytes == 0 {
             continue;
         }
@@ -155,9 +145,24 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         // A compressed view can pin a coalesced read much larger than its
         // own buffers. Detach the slices in place when that is cheaper than
         // expanding the values. Count the resulting allocations either way.
-        let encoded = logical.is_some_and(|n| field.nbytes() < n as u64);
-        let packed = detach(field.clone(), ctx, encoded)?;
-        if held(&packed) < bytes {
+        let encoded = logical.is_some_and(|n| visible < n as u64);
+        let packed = if !encoded
+            && (field.is::<Chunked>() || field.is::<Dict>())
+            && let Some(out) = Column(field, ctx.allocator()).native()
+        {
+            out?
+        } else {
+            detach(
+                field.clone(),
+                ctx,
+                if encoded {
+                    Detach::Encoded
+                } else {
+                    Detach::Canonical
+                },
+            )?
+        };
+        if backing::sizes(&packed).1 < bytes {
             *field = packed;
         }
     }
@@ -168,12 +173,33 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
 /// Canonicalize children too. A list may still name every element of
 /// the page, and a dictionary or a sliced bitmap may keep its input.
 pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    detach(array, ctx, false)
+    detach(array, ctx, Detach::Canonical)
 }
 
-fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, encoded: bool) -> VortexResult<ArrayRef> {
+/// Import values from a decoder that has no allocator hook. ScanDAL-owned
+/// decoders allocate directly in the session and never need this copy.
+pub fn import_array(array: ArrayRef, ctx: &ExecutionCtx) -> VortexResult<ArrayRef> {
+    if ctx.allocator().ptr_eq(BufferAllocatorRef::static_ref()) {
+        return Ok(array);
+    }
+    detach(array, &mut ctx.clone(), Detach::Import)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Detach {
+    Canonical,
+    Encoded,
+    Import,
+}
+
+fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult<ArrayRef> {
+    // Constants (including all-null validity) serialize an inline scalar
+    // on demand. There is no backing buffer to replace.
+    if mode != Detach::Canonical && array.is::<Constant>() {
+        return Ok(array);
+    }
     let mut array = match array.dtype() {
-        _ if encoded => array,
+        _ if mode != Detach::Canonical => array,
         DType::Utf8(_) | DType::Binary(_) => array
             .execute::<VarBinViewArray>(ctx)?
             .compact_buffers(ctx)?
@@ -189,14 +215,16 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, encoded: bool) -> VortexResul
             .iter()
             .map(|slot| {
                 let Some(child) = slot else { return Ok(None) };
-                let packed = detach(child.clone(), ctx, encoded)?;
+                let packed = detach(child.clone(), ctx, mode)?;
                 // A map requires its entries to be a ListView even when
                 // compaction has made their offsets contiguous.
-                Ok::<_, vortex_error::VortexError>(Some(if !encoded && array.is::<Map>() {
-                    packed.execute::<ListViewArray>(ctx)?.into_array()
-                } else {
-                    packed
-                }))
+                Ok::<_, vortex_error::VortexError>(Some(
+                    if mode == Detach::Canonical && array.is::<Map>() {
+                        packed.execute::<ListViewArray>(ctx)?.into_array()
+                    } else {
+                        packed
+                    },
+                ))
             })
             .collect::<VortexResult<_>>()?;
         // SAFETY: materialization preserves every child's values, type and length.
@@ -217,8 +245,15 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, encoded: bool) -> VortexResul
         } else {
             bytes.len().saturating_add(padding + FILTER_SLACK_BYTES)
         };
-        if bytes.backing_capacity() > detached {
-            *b = vortex_array::buffer::BufferHandle::new_host(bytes.detach());
+        if mode == Detach::Import || bytes.backing_capacity() > detached {
+            *b = vortex_array::buffer::BufferHandle::new_host(
+                ByteBufferMut::copy_from_aligned_in(
+                    bytes.as_slice(),
+                    bytes.alignment(),
+                    ctx.allocator().clone(),
+                )
+                .freeze(),
+            );
             copied = true;
         }
     }

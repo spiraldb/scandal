@@ -13,6 +13,7 @@ use vortex_array::{
     match_each_native_ptype,
     validity::Validity,
 };
+use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 
 type Parts = Arc<Vec<ArrayRef>>;
 
@@ -200,13 +201,18 @@ impl Batch {
                         Validity::AllValid
                     } else {
                         let masks = masks()?;
-                        Validity::from_iter(
-                            lanes
-                                .clone()
-                                .map(|(s, i)| masks[s as usize].value(i as usize)),
-                        )
+                        Validity::from(BitBuffer::collect_bool_in(
+                            map.len(),
+                            |i| {
+                                let (s, j) = map[i];
+                                masks[s as usize].value(j as usize)
+                            },
+                            ctx.allocator().clone(),
+                        ))
                     };
-                    match_each_native_ptype!(ptype, |T| { primitive::<T>(parts, map, validity) })
+                    match_each_native_ptype!(ptype, |T| {
+                        primitive::<T>(parts, map, validity, ctx.allocator())
+                    })
                 } else {
                     let (sources, indices): (Vec<_>, Vec<_>) = lanes.unzip();
                     let parts = parts.clone();
@@ -246,15 +252,17 @@ impl Batch {
         if let Some(name) = &g.position {
             let mut skip = missing.iter().copied().peekable();
             names.push(name.clone());
-            arrays.push(
-                PrimitiveArray::from_iter(
-                    self.positions
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &r)| skip.next_if_eq(&(i as u32)).is_none().then_some(r)),
-                )
-                .into_array(),
+            let mut positions = ctx
+                .allocator()
+                .with_capacity(self.positions.len() - missing.len());
+            positions.extend(
+                self.positions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &r)| skip.next_if_eq(&(i as u32)).is_none().then_some(r)),
             );
+            arrays
+                .push(PrimitiveArray::new(positions.freeze(), Validity::NonNullable).into_array());
         }
         if let Some(projection) = &g.projection {
             names = projection.iter().map(|&i| names[i].clone()).collect();
@@ -391,15 +399,14 @@ fn primitive<T: vortex_array::dtype::NativePType>(
     parts: &[ArrayRef],
     lanes: &[(u32, u64)],
     validity: Validity,
+    allocator: &BufferAllocatorRef,
 ) -> ArrayRef {
     let owners = parts
         .iter()
         .map(|p| p.as_opt::<Primitive>().unwrap())
         .collect::<Vec<_>>();
     let slices = owners.iter().map(|a| a.as_slice::<T>()).collect::<Vec<_>>();
-    let data = lanes
-        .iter()
-        .map(|&(s, i)| slices[s as usize][i as usize])
-        .collect::<vortex_buffer::Buffer<T>>();
-    PrimitiveArray::new(data, validity).into_array()
+    let mut data = allocator.with_capacity(lanes.len());
+    data.extend(lanes.iter().map(|&(s, i)| slices[s as usize][i as usize]));
+    PrimitiveArray::new(data.freeze(), validity).into_array()
 }

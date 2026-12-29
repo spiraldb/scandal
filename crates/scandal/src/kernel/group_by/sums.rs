@@ -10,7 +10,7 @@ pub(super) use singleton::singleton_sum;
 use vortex_array::arrays::{BoolArray, DecimalArray};
 use vortex_array::dtype::{DecimalDType, DecimalType, NativeDecimalType, NativePType, i256};
 use vortex_array::match_each_decimal_value_type;
-use vortex_buffer::BufferMut;
+use vortex_buffer::BitBufferMut;
 use vortex_mask::Mask;
 
 trait DecimalAdd: NativeDecimalType {
@@ -277,9 +277,11 @@ impl Slots<'_> {
             let decimal = out
                 .as_decimal_opt()
                 .ok_or_else(|| vortex_err!("expected wide decimal"))?;
-            return Ok(DecimalArray::from_option_iter(
+            return Ok(output::decimal(
+                &self.alloc,
                 self.active.iter().map(|&s| sums[s]),
                 *decimal,
+                Nullability::Nullable,
             )
             .into_array());
         }
@@ -417,9 +419,11 @@ impl Slots<'_> {
                     let decimal = out
                         .as_decimal_opt()
                         .ok_or_else(|| vortex_err!("expected wide decimal"))?;
-                    return Ok(DecimalArray::from_option_iter(
+                    return Ok(output::decimal(
+                        &self.alloc,
                         self.active.iter().map(|&s| sums[s]),
                         *decimal,
+                        Nullability::Nullable,
                     )
                     .into_array());
                 }
@@ -545,7 +549,8 @@ impl Slots<'_> {
         match kind {
             // Legacy empty sums are zero. Overflow is null, including inside Mean.
             SumKind::Legacy | SumKind::Mean { .. } => {
-                let sum = PrimitiveArray::from_option_iter(
+                let sum = output::nullable(
+                    &self.alloc,
                     active().map(|p| (!p.overflow).then_some(p.sum)),
                 )
                 .into_array();
@@ -554,7 +559,7 @@ impl Slots<'_> {
                 } else {
                     SumKind::mean(
                         sum,
-                        PrimitiveArray::from_iter(active().map(|p| p.count)).into_array(),
+                        output::primitive(&self.alloc, active().map(|p| p.count)).into_array(),
                     )
                 }
             }
@@ -562,15 +567,26 @@ impl Slots<'_> {
                 if active().any(|p| p.overflow) {
                     vortex_bail!("grouped sum overflow")
                 }
-                Ok(PrimitiveArray::from_option_iter(
+                Ok(output::nullable(
+                    &self.alloc,
                     active().map(|p| (p.count != 0).then_some(p.sum)),
                 )
                 .into_array())
             }
             SumKind::SumV2 { .. } => SumKind::v2(
-                PrimitiveArray::from_iter(active().map(|p| p.sum)).into_array(),
-                BoolArray::from_iter(active().map(|p| p.overflow)).into_array(),
-                BoolArray::from_iter(active().map(|p| p.count == 0)).into_array(),
+                output::primitive(&self.alloc, active().map(|p| p.sum)).into_array(),
+                output::booleans(
+                    &self.alloc,
+                    active().map(|p| Some(p.overflow)),
+                    Nullability::NonNullable,
+                )
+                .into_array(),
+                output::booleans(
+                    &self.alloc,
+                    active().map(|p| Some(p.count == 0)),
+                    Nullability::NonNullable,
+                )
+                .into_array(),
             ),
             SumKind::Wide => unreachable!(),
         }
@@ -662,16 +678,18 @@ impl Slots<'_> {
                 if active().any(|p| p.overflow || !decimal_fits_precision(p.sum, out_dec)) {
                     vortex_bail!("grouped decimal sum overflow");
                 }
-                Ok(DecimalArray::from_option_iter(
+                Ok(output::decimal(
+                    &self.alloc,
                     active().map(|p| (p.count != 0).then_some(p.sum)),
                     out_dec,
+                    Nullability::Nullable,
                 )
                 .into_array())
             }
             SumKind::SumV2 { .. } => {
-                let mut sums = BufferMut::<I>::with_capacity(n);
-                let mut overflows = Vec::with_capacity(n);
-                let mut empties = Vec::with_capacity(n);
+                let mut sums = self.alloc.with_capacity::<I>(n);
+                let mut overflows = BitBufferMut::with_capacity_in(n, self.alloc.clone());
+                let mut empties = BitBufferMut::with_capacity_in(n, self.alloc.clone());
                 for &s in self.active {
                     let p = states[s];
                     let overflow = p.overflow || !decimal_fits_precision(p.sum, out_dec);
@@ -681,28 +699,30 @@ impl Slots<'_> {
                     } else {
                         p.sum
                     });
-                    overflows.push(overflow);
-                    empties.push(empty);
+                    overflows.append(overflow);
+                    empties.append(empty);
                 }
                 SumKind::v2(
                     DecimalArray::new(sums.freeze(), out_dec, Validity::NonNullable, ctx)
                         .into_array(),
-                    BoolArray::from_iter(overflows).into_array(),
-                    BoolArray::from_iter(empties).into_array(),
+                    BoolArray::new(overflows.freeze(), Validity::NonNullable).into_array(),
+                    BoolArray::new(empties.freeze(), Validity::NonNullable).into_array(),
                 )
             }
             SumKind::Mean { .. } => {
-                let sum_arr = DecimalArray::from_option_iter(
+                let sum_arr = output::decimal(
+                    &self.alloc,
                     self.active.iter().map(|&s| {
                         let p = states[s];
                         let overflow = p.overflow || !decimal_fits_precision(p.sum, out_dec);
                         (!overflow).then_some(p.sum)
                     }),
                     out_dec,
+                    Nullability::Nullable,
                 )
                 .into_array();
                 let count_arr =
-                    PrimitiveArray::from_iter(self.active.iter().map(|&s| states[s].count))
+                    output::primitive(&self.alloc, self.active.iter().map(|&s| states[s].count))
                         .into_array();
                 SumKind::mean(sum_arr, count_arr)
             }
