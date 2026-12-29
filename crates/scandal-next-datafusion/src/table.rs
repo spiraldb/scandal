@@ -40,6 +40,7 @@ pub struct NextTable(
     pub(crate) Option<(usize, arrow_schema::SortOptions)>,
 );
 
+#[derive(Clone)]
 pub(crate) struct Inner {
     pub positions: tokio::sync::OnceCell<NextTable>,
     pub snapshot: Option<Deferred>,
@@ -89,7 +90,16 @@ impl NextTable {
                 inputs.push((Location::Path(path), None));
             }
         }
-        Self::open_all(inputs, store, None, vec![], None, formats).await
+        Self::open_all(
+            inputs,
+            store,
+            None,
+            vec![],
+            None,
+            formats,
+            default_scandal_session(),
+        )
+        .await
     }
     pub(crate) fn store(state: &dyn Session) -> Arc<Store> {
         let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
@@ -121,7 +131,16 @@ impl NextTable {
     ) -> Result<Self> {
         formats.validate().map_err(to_df)?;
         let inputs = expand(state, locations, &formats, None).await?;
-        Self::open_all(inputs, store, None, vec![], Some(state), formats).await
+        Self::open_all(
+            inputs,
+            store,
+            None,
+            vec![],
+            Some(state),
+            formats,
+            default_scandal_session(),
+        )
+        .await
     }
 
     /// As for a DataFusion listing, partition names and Arrow types come from the caller.
@@ -179,7 +198,7 @@ impl NextTable {
             ));
         }
         let store = Self::store(state);
-        Self::open_all(inputs, store, None, columns, Some(state), formats).await
+        Self::open_all(inputs, store, None, columns, Some(state), formats, session).await
     }
 
     pub(crate) async fn open_all(
@@ -189,8 +208,8 @@ impl NextTable {
         columns: Vec<(String, Vec<Scalar>)>,
         state: Option<&dyn Session>,
         formats: Formats,
+        session: VortexSession,
     ) -> Result<Self> {
-        let session = default_scandal_session();
         let bank = state.map_or_else(
             || Memory::new(usize::MAX),
             |s| {
@@ -271,6 +290,28 @@ impl NextTable {
             None,
             None,
         ))
+    }
+
+    /// Choose a compatible Arrow representation (for example `Utf8` or
+    /// `Utf8View`) before adding a virtual position column.
+    pub fn with_arrow_schema(mut self, schema: SchemaRef) -> Result<Self> {
+        let dtype = self
+            .0
+            .session
+            .arrow()
+            .from_arrow_schema(&schema)
+            .map_err(to_df)?;
+        if self.2.is_some() || &dtype != self.0.plan.dtype() {
+            return datafusion::common::plan_err!(
+                "schema must match the physical names, types and nullability"
+            );
+        }
+        let inner = Arc::make_mut(&mut self.0);
+        inner.schema = schema;
+        // Cached extrema contain Arrow scalars in the chosen representation.
+        inner.columns.fill_with(OnceLock::new);
+        inner.positions = Default::default();
+        Ok(self)
     }
 
     /// Allow DataFusion to hand scalar output expressions to the scan.
@@ -415,6 +456,55 @@ impl TableProvider for NextTable {
 #[cfg(test)]
 mod tests {
     use super::NextTable;
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::catalog::TableProvider;
+    use datafusion::prelude::SessionContext;
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+    use vortex_arrow::ArrowSessionExt;
+
+    #[tokio::test]
+    async fn caller_registries_and_arrow_string_representation_survive_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strings.parquet");
+        let batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec![Some("orders"), None])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let ctx = SessionContext::new();
+        let session = crate::new_scandal_session();
+        let table = NextTable::open_table_with_session(
+            &ctx.state(),
+            path.to_str().unwrap(),
+            "parquet",
+            &Default::default(),
+            scandal_next_formats::defaults(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(std::ptr::eq(&*table.0.session.arrow(), &*session.arrow()));
+        let wrong = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
+        assert!(table.clone().with_arrow_schema(Arc::new(wrong)).is_err());
+        let table = table.with_arrow_schema(batch.schema()).unwrap();
+        assert_eq!(table.schema(), batch.schema());
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        let result = ctx
+            .sql("select s from t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(result, [batch]);
+    }
 
     #[tokio::test]
     async fn bind_names_the_bad_footer() {

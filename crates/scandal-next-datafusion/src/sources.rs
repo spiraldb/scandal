@@ -140,6 +140,7 @@ impl TableFunctionImpl for Function {
                 &options,
                 self.formats.clone(),
                 Arc::clone(&self.store),
+                crate::default_scandal_session(),
             )
             .await
         };
