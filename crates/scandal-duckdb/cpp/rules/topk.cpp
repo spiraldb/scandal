@@ -1,103 +1,117 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "rules/topk.hpp"
+#include "rules/binding_remap.hpp"
 
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "scan_state.hpp"
 
 #include <cstddef>
+#include <cstdint>
 
-extern "C" void duckdb_vx_set_zone_order(void *bind,
-                                         const char *column,
-                                         size_t column_len,
-                                         bool descending,
-                                         bool nulls_first);
+extern "C" bool duckdb_vx_scan_rows(const void *bind);
+extern "C" bool duckdb_vx_topn_key(void *bind, const void *expr, bool descending, bool nulls_first,
+                                   uint64_t limit, uint64_t offset, size_t ordinal, size_t count);
 
 namespace duckdb {
 
 namespace {
 
-void ApplyTopKZoneOrder(LogicalTopN &top_n) {
-    if (top_n.children.size() != 1 || top_n.orders.empty()) {
-        return;
+// Resolve each leading expression through the same chain of projections.
+// A remaining filter is a barrier. Before optimization it is still eligible
+// for pushdown, so only disable the competing row-id rewrite at that point.
+bool ApplyOrder(LogicalOperator &order, const vector<BoundOrderByNode> &keys, idx_t limit, idx_t offset, bool before) {
+    if (order.children.size() != 1 || keys.empty()) {
+        return false;
     }
-    const auto &primary = top_n.orders[0];
-    if (!primary.expression || primary.expression->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-        return;
-    }
-    const auto &order_col = primary.expression->Cast<BoundColumnRefExpression>();
-    if (order_col.Depth() != 0) {
-        return;
-    }
-
-    auto binding = order_col.Binding();
-    auto *child = top_n.children[0].get();
-    while (child->children.size() == 1 &&
-           (child->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-            child->type == LogicalOperatorType::LOGICAL_FILTER)) {
+    auto *child = order.children[0].get();
+    bool residual = false;
+    vector<LogicalProjection *> projections;
+    while (child->children.size() == 1) {
         if (child->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-            const auto &proj = child->Cast<LogicalProjection>();
-            if (binding.table_index == proj.table_index) {
-                const idx_t idx = binding.column_index;
-                if (idx >= proj.expressions.size() ||
-                    proj.expressions[idx]->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-                    return;
-                }
-                const auto &inner = proj.expressions[idx]->Cast<BoundColumnRefExpression>();
-                if (inner.Depth() != 0) {
-                    return;
-                }
-                binding = inner.Binding();
-            }
+            projections.push_back(&child->Cast<LogicalProjection>());
+        } else if (child->type == LogicalOperatorType::LOGICAL_FILTER) {
+            residual = true;
+        } else {
+            break;
         }
         child = child->children[0].get();
     }
     if (child->type != LogicalOperatorType::LOGICAL_GET) {
-        return;
+        return false;
     }
     auto &get = child->Cast<LogicalGet>();
     if (!is_table_scan(get.function) || !get.bind_data) {
+        return false;
+    }
+    auto bind = table_scan_ffi_bind(get.bind_data.get());
+    if (!duckdb_vx_scan_rows(bind) || (!before && residual) || get.extra_info.sample_options ||
+        get.row_group_order_options || has_ordinality(get)) {
+        return false;
+    }
+    idx_t n = 0;
+    for (auto &key : keys) {
+        auto expr = key.expression->Copy();
+        if (!InlineProjectionRefs(expr, projections.empty() ? nullptr : projections.front(), get, true) || !BuiltinsOnly(*expr)) {
+            break;
+        }
+        if (before) {
+            // Keep DuckDB's deferred payload fetch if the leading key cannot
+            // be ranked by the scan. Never install a bound before filters settle.
+            auto probe = get.bind_data->Copy();
+            if (!duckdb_vx_topn_key(table_scan_ffi_bind(probe.get()), expr.get(), false, false,
+                                    limit, offset, 0, keys.size())) return false;
+            get.function.late_materialization = false;
+            return true;
+        }
+        if ((key.type != OrderType::ASCENDING && key.type != OrderType::DESCENDING) ||
+            (key.null_order != OrderByNullType::NULLS_FIRST && key.null_order != OrderByNullType::NULLS_LAST)) {
+            break;
+        }
+        const bool desc = key.type == OrderType::DESCENDING;
+        const bool first = key.null_order == OrderByNullType::NULLS_FIRST;
+        if (!duckdb_vx_topn_key(bind, expr.get(), desc, first, limit, offset, n, keys.size())) {
+            break;
+        }
+        n++;
+    }
+    return n != 0;
+}
+
+void ApplyLimit(LogicalLimit &op, bool before) {
+    if (op.children.size() != 1 || op.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+        (op.offset_val.Type() != LimitNodeType::CONSTANT_VALUE && op.offset_val.Type() != LimitNodeType::UNSET)) {
         return;
     }
-    const auto &columns = get.GetColumnIds();
-    if (binding.table_index != get.table_index || binding.column_index >= columns.size() ||
-        !columns[binding.column_index].HasPrimaryIndex() ||
-        columns[binding.column_index].HasChildren() ||
-        IsVirtualColumn(columns[binding.column_index].GetPrimaryIndex())) {
-        return;
+    auto *child = op.children[0].get();
+    while (child->type == LogicalOperatorType::LOGICAL_PROJECTION && child->children.size() == 1) {
+        child = child->children[0].get();
     }
-    const idx_t storage_idx = columns[binding.column_index].GetPrimaryIndex();
-    if (storage_idx >= get.names.size()) {
-        return;
+    if (child->type == LogicalOperatorType::LOGICAL_ORDER_BY) {
+        auto &order = child->Cast<LogicalOrder>();
+        auto offset = op.offset_val.Type() == LimitNodeType::UNSET ? 0 : op.offset_val.GetConstantValue();
+        ApplyOrder(order, order.orders, op.limit_val.GetConstantValue(), offset, before);
     }
-    const string col_name = get.names[storage_idx].GetIdentifierName();
-    if (col_name.empty()) {
-        return;
-    }
-    if (primary.type != OrderType::ASCENDING && primary.type != OrderType::DESCENDING) {
-        return;
-    }
-    if (primary.null_order != OrderByNullType::NULLS_FIRST &&
-        primary.null_order != OrderByNullType::NULLS_LAST) {
-        return;
-    }
-    const bool descending = primary.type == OrderType::DESCENDING;
-    const bool nulls_first = primary.null_order == OrderByNullType::NULLS_FIRST;
-    duckdb_vx_set_zone_order(
-        table_scan_ffi_bind(get.bind_data.get()), col_name.data(), col_name.size(), descending, nulls_first);
 }
 
 } // namespace
 
-void plan_topk_zone_order(LogicalOperator &plan) {
-    if (plan.type == LogicalOperatorType::LOGICAL_TOP_N) {
-        ApplyTopKZoneOrder(plan.Cast<LogicalTopN>());
+void plan_topn(LogicalOperator &plan, bool before) {
+    if (plan.type == LogicalOperatorType::LOGICAL_LIMIT) {
+        ApplyLimit(plan.Cast<LogicalLimit>(), before);
+    } else if (plan.type == LogicalOperatorType::LOGICAL_TOP_N) {
+        auto &top = plan.Cast<LogicalTopN>();
+        if (ApplyOrder(top, top.orders, top.limit, top.offset, before) && !before) {
+            top.dynamic_filter.reset();
+        }
     }
     for (auto &child : plan.children) {
-        plan_topk_zone_order(*child);
+        plan_topn(*child, before);
     }
 }
 

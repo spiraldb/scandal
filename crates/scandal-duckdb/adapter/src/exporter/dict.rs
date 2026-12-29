@@ -142,25 +142,37 @@ impl<I: IntegerPType + AsPrimitive<u32>> DictionaryParts for DictExporter<I> {
     fn write_codes(&self, offset: usize, codes: &mut [u32]) -> VortexResult<()> {
         let src = &self.codes.as_slice::<I>()[offset..offset + codes.len()];
 
-        // A negative code becomes `usize::MAX`, so the bounds check below rejects it.
-        let mut max_code = 0;
-        match &self.nulls {
-            None => {
-                for (dst, src) in codes.iter_mut().zip(src) {
-                    max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
-                    *dst = src.as_();
+        // Copy and reduce in the code width so narrow selections vectorize.
+        let mut largest = I::zero();
+        let mut negative = false;
+        for (dst, &code) in codes.iter_mut().zip(src) {
+            largest = largest.max(code);
+            negative |= code < I::zero();
+            *dst = code.as_();
+        }
+        let mut max_code = largest.to_usize().unwrap_or(usize::MAX);
+        if let Some((valid, slot)) = &self.nulls {
+            // A null may hide an arbitrary code. Only recheck individual
+            // values when the bulk check could have seen such a code.
+            if negative || max_code >= self.values_len {
+                max_code = src
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| valid.value(offset + i))
+                    .map(|(_, code)| code.to_usize().unwrap_or(usize::MAX))
+                    .max()
+                    .unwrap_or_default();
+            }
+            let bits = valid.bit_buffer().slice(offset..offset + codes.len());
+            for (word, dst) in bits.chunks().iter_padded().zip(codes.chunks_mut(64)) {
+                let mut holes = !word;
+                while (holes.trailing_zeros() as usize) < dst.len() {
+                    dst[holes.trailing_zeros() as usize] = *slot;
+                    holes &= holes - 1;
                 }
             }
-            Some((valid, slot)) => {
-                for (i, (dst, src)) in codes.iter_mut().zip(src).enumerate() {
-                    if !valid.value(offset + i) {
-                        *dst = *slot;
-                        continue;
-                    }
-                    max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
-                    *dst = src.as_();
-                }
-            }
+        } else {
+            vortex_ensure!(!negative, "Negative dictionary code");
         }
 
         // DuckDB does not check the selection vector of a dictionary vector, so every code must
@@ -211,6 +223,7 @@ mod tests {
     use vortex::buffer::Buffer;
     use vortex::buffer::buffer;
     use vortex::error::VortexResult;
+    use vortex::mask::Mask;
     use vortex::session::VortexSession;
 
     use crate::SESSION;
@@ -228,6 +241,70 @@ mod tests {
         cache: &ConversionCache,
     ) -> VortexResult<Box<dyn ColumnExporter>> {
         new_exporter_with_flatten(array, cache, &mut SESSION.create_execution_ctx(), false)
+    }
+
+    #[test]
+    fn selections_on_different_columns_reuse_one_dictionary() -> VortexResult<()> {
+        let cache = ConversionCache::default();
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = buffer![13i64, 27].into_array();
+        let a = values
+            .take(buffer![0u8, 1, 0, 1].into_array())?
+            .slice(1..4)?;
+        let b = values
+            .take(buffer![1u16, 0, 1, 0].into_array())?
+            .filter(Mask::from_iter([true, false, true, true]))?;
+        let a = new_array_exporter(a, &cache, &mut ctx)?;
+        let b = new_array_exporter(b, &cache, &mut ctx)?;
+        let (a, b) = (a.as_dictionary().unwrap(), b.as_dictionary().unwrap());
+        assert!(std::ptr::eq(a.values(), b.values()));
+        let mut codes = [0; 3];
+        a.write_codes(0, &mut codes)?;
+        assert_eq!(codes, [1, 0, 1]);
+        b.write_codes(0, &mut codes)?;
+        assert_eq!(codes, [1, 1, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_codes_across_word_and_chunk_boundaries() -> VortexResult<()> {
+        for seed in 0..2000usize {
+            let offset = seed % 64;
+            let len = seed % 193 + 1;
+            let input = (0..offset + len + 3)
+                .map(|i| (!(i + seed).is_multiple_of(seed % 17 + 2)).then_some([0u32, 1, 2][i % 3]))
+                .collect::<Vec<_>>();
+            let arr = DictArray::try_new(
+                PrimitiveArray::from_option_iter(input.iter().copied()).into_array(),
+                buffer![10i32, 20, 30].into_array(),
+            )?;
+            let exporter = new_exporter(&arr, &ConversionCache::default())?;
+            let mut result = vec![0; len];
+            exporter
+                .as_dictionary()
+                .unwrap()
+                .write_codes(offset, &mut result)?;
+            for (value, code) in result.iter().zip(&input[offset..]) {
+                assert_eq!(*value, code.unwrap_or(3));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn negative_code_is_rejected_even_with_a_valid_maximum() -> VortexResult<()> {
+        // SAFETY: deliberately corrupt codes to test validation before DuckDB sees them.
+        let arr = unsafe {
+            DictArray::new_unchecked(
+                buffer![1i16, -1, 0].into_array(),
+                buffer![10i32, 20].into_array(),
+            )
+        };
+        let exporter = new_exporter(&arr, &ConversionCache::default())?;
+        let dict = exporter.as_dictionary().unwrap();
+        let mut codes = [0; 3];
+        assert!(dict.write_codes(0, &mut codes).is_err());
+        Ok(())
     }
 
     #[test]

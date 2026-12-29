@@ -1,0 +1,19 @@
+//! Toy format, deterministic simulator, threaded host and oracle for the scan loop. See `sim/*.rs`.
+//!
+//! `SIM_SEED` and `SIM_CASES` select oracle cases.
+#![allow(dead_code)]
+
+#[path = "sim/driver.rs"]
+mod driver;
+#[path = "sim/naive.rs"]
+mod naive;
+#[path = "sim/oracle.rs"]
+mod oracle;
+#[path = "sim/study.rs"]
+mod study;
+#[path = "sim/table.rs"]
+mod table;
+#[path = "sim/threads.rs"]
+mod threads;
+#[path = "sim/toy.rs"]
+mod toy;

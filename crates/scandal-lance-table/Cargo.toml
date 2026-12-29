@@ -6,25 +6,29 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-arrow-array.workspace = true
-arrow-ipc = { workspace = true, features = ["zstd"] }
-bytes.workspace = true
-futures.workspace = true
 hashbrown.workspace = true
+arrow-schema = { workspace = true, features = ["ffi"] }
+arrow-schema58 = { package = "arrow-schema", version = "58", features = ["ffi"] }
+vortex-arrow.workspace = true
+vortex-expr.workspace = true
+scandal = { path = "../scandal" }
+vortex-session.workspace = true
+bytes.workspace = true
 lance-core.workspace = true
-lance-file.workspace = true
 lance-table.workspace = true
 prost.workspace = true
 roaring.workspace = true
-scandal.workspace = true
-scandal-lance-file.workspace = true
-tokio.workspace = true
 vortex-array.workspace = true
-vortex-buffer.workspace = true
 vortex-error.workspace = true
 
 [dev-dependencies]
-scandal-tokio.workspace = true
+arrow-ipc = { workspace = true, features = ["zstd"] }
+arrow-array.workspace = true
+scandal-lance-file = { path = "../scandal-lance-file" }
+scandal-tablet = { path = "../scandal-tablet" }
+scandal-arrow = { path = "../scandal-arrow" }
+lance-file.workspace = true
+vortex-buffer.workspace = true
 arrow58.workspace = true
 lance.workspace = true
 tempfile.workspace = true

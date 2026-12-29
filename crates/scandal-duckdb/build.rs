@@ -82,6 +82,7 @@ fn main() {
             "cpp/rules/aggregate_pushdown.cpp",
             "cpp/rules/limit.cpp",
             "cpp/rules/topk.cpp",
+            "cpp/rules/project.cpp",
             "cpp/rules/unnest.cpp",
             "cpp/multi_file_reader.cpp",
             "cpp/table_function.cpp",

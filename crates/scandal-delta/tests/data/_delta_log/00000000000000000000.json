@@ -1,0 +1,3 @@
+{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+{"metaData":{"id":"de696e4a-9495-4652-a043-4039f599222f","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"old\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},{\"name\":\"part\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":["part"],"configuration":{}}}
+{"add":{"path":"ids.parquet","size":736,"modificationTime":100,"dataChange":true,"partitionValues":{"part":"7"},"stats":"{\"numRecords\":4,\"minValues\":{\"old\":11},\"maxValues\":{\"old\":14}}"}}

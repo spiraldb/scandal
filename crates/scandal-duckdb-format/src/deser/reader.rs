@@ -34,7 +34,7 @@ pub struct MetaReader<'a> {
 /// Resume only at a completed field boundary on the same immutable store.
 #[derive(Clone, Copy)]
 pub(crate) struct Bookmark {
-    pointer: MetaBlockPointer,
+    pub pointer: MetaBlockPointer,
     hops: usize,
 }
 

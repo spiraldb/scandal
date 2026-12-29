@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Sans-IO execution · The Scandal Explainer</title>
+<title>Sans-IO execution · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,69 +16,73 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 18</p>
     <h1>Sans-IO execution</h1>
-    <p class="lede">Scandal schedules I/O without performing any. The host tells the core what has happened and polls it for work. The core can ask the host to submit reads, run a computation or wait for a particular event, then return control without blocking the calling thread.</p>
+    <p class="lede">ScanDAL spawns no threads, tasks, timers or runtimes, performs no syscalls and never reads a system clock. The host supplies worker seats, storage reads, a shared memory bank and monotonic nanosecond timestamps—letting Tokio async streams and DuckDB’s thread pool drive the exact same core.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="pull">Driving an operator</h2>
-    <p>Each <a class="term" data-term="run" href="glossary.html#g-run">run</a> has a shared <code>Scan</code>. The host drives each <a class="term" data-term="worker" href="glossary.html#g-worker">ScanWorker</a> through <code>scandal::operator::scan</code>. Its choice of call determines who executes the <a class="term" data-term="compute-work" href="glossary.html#g-compute-work">CPU work</a>.</p>
-    <pre><code>worker.step() → ScanWorkerProgress
-    Batch(ArrayRef) | Compute(ComputeWork) | Yield | Blocked(Waiter) | Done
-worker.complete(result) → ()
+    <h2 id="pull">Driving a scan</h2>
+    <p>Each <a class="term" data-term="run" href="glossary.html#g-run"><code>Scan</code></a> exposes two simple loops: workers advance synchronous computation, and storage readers pull physical reads whenever they have capacity.</p>
+    <pre><code>// Up to Config.workers live seats
+let mut worker = scan.worker();
+match worker.step(|| clock_ns())? {
+    Progress::Output(batch) =&gt; { /* export batch; call worker.handoff(Some(clock_ns())) */ }
+    Progress::Continue      =&gt; { /* did work; step again */ }
+    Progress::Idle          =&gt; { /* wait for latched Config.notify / Config.ring */ }
+    Progress::Done          =&gt; { /* no more output for any worker */ }
+}
 
-worker.drive(ctx, executor) → ScanWorkerProgress
-    Batch(ArrayRef) | Yield | Blocked(Waiter) | Done</code></pre>
-    <p>Choose <code>ScanOrder</code> at binding. <code>RowOrdered</code> and <code>ReverseRowOrdered</code> require exact physical boundaries. <code>Unordered</code> allows incremental discovery unless another requirement needs exact positions. <code>TraversalPolicy::Adaptive</code> uses available rankings when legal. <code>TraversalPolicy::Unranked</code> disables zone and subtree ranking without guaranteeing delivery order.</p>
-    <p>Every call can also return an error. The host drains reads from <code>scan.scheduler()</code>. On <code>Compute</code>, kick I/O first, execute the job and return its result to the issuing worker through <code>complete</code>. Call <code>step()</code> again for the batch. Both probes and merge use the same compute handoff. The inline <code>drive</code> method supports the same overlap through executor hooks.</p>
-    <p>After <code>Yield</code>, schedule another turn without waiting for a wake. After <a class="term" data-term="blocked" href="glossary.html#g-blocked"><code>Blocked</code></a>, service queued I/O and register for the dependency. Retry if its epoch already advanced. Keep servicing CPU completions while waiting for I/O.</p>
-    <p><code>Done</code> ends this worker. Peers can still have work. A host that publishes a partition before attaching its worker can hold a <code>ScanLease</code> across the gap. Call <code>pause()</code> before suspending a runnable worker. A scalar aggregate host takes its accumulators once after completion. Streaming partials arrive in batches.</p>
-    <p>The host supplies buffers, scratch space and timestamps. We can update a cost estimate from the interval between submission and completion without ever reading a clock in the core. This also makes it possible to replay the same sequence of events with exactly the same timings.</p>
+// Independently, whenever the host can start a read:
+while let Some(read) = scan.next_read(clock_ns()) {
+    let sent = clock_ns();
+    let result = storage_read(read.object(), read.span());
+    read.complete_timed(sent, || clock_ns(), result);
+}</code></pre>
+    <p>Notice how clean the handoff is. Synchronous decoding and filter evaluation run directly inside <code>worker.step</code> on the calling thread—no extra bounce to return a work item and feed its result back in. When a worker hits a missing byte span, it subscribes its continuation to the <code>Slot</code> and immediately moves on to other ready work (or returns <code>Progress::Idle</code> if nothing else is runnable).</p>
+    <p>Choose the file and table readers when embedding ScanDAL. For example, <code>register_table_functions(&amp;ctx, Formats::new().file(Parquet).table(Iceberg))?</code> installs two DataFusion table functions and matching <code>SCANDAL_*</code> external-table factories. DuckDB takes the same registry in <code>db.register_formats(session, formats)?</code>.</p>
+    <p>The engine drives path requests through <code>Lookup::run</code> or <code>Lookup::run_async</code>. The host returns directory entries with the facts supplied by storage, checks missing lengths and drives cells against named paths. The host publishes revisions before looking up keyed metadata in the shared store. DuckDB scopes reuse to one connection. Once the schema is available, the host can lower filters before requesting the rest of the plan and call <code>Files::from_plan</code> to bind its objects.</p>
+    <p>Reading footers before opening a scan uses the exact same pull-read token through <code>seam::Load</code> (<code>Load::step</code>, <code>Load::next_read</code>, <code>Load::with_bank</code>). Only required footer inputs can borrow on the shared bank, and only when no other read of that load is flying.</p>
+    <p>After handling <code>Progress::Output(batch)</code>, a worker that also drives inline reads calls <code>worker.handoff(Some(clock_ns()))</code> (or <code>None</code> if another task consumes the batch) so ScanDAL measures downstream consumption speed without polluting it with host I/O time.</p>
   </section>
   <figure class="fig" id="fig-pull-loop" data-fig="18.1" data-h="260" data-h-sm="260" data-illustrative>
     <div class="fig-stage"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 18.1</span>Each completion returns to the same run. The host decides where to execute a requested computation and when to poll again.</figcaption>
+    <figcaption><span class="fig-num">Figure 18.1</span>Workers step synchronously on host threads while host I/O pulls <code>Read</code> tokens via <code>next_read</code> only when ready to start a transfer.</figcaption>
   </figure>
 
   <section class="prose">
 
-    <h2 id="who-saves">One scan under two runtimes</h2>
-    <p>Both hosts run the <a href="trace.html#revenue">same filtered sum</a> with one I/O slot and 32 bytes of input capacity. Scratch, request records and aggregate state have separate reservations. A stored partial contributes 18,750. Computing the rest requires filtering two blocks, C and D, then fetching the surviving prices.</p>
+    <h2 id="who-saves">One core under DataFusion and DuckDB</h2>
+    <p>Because ScanDAL owns zero threads and zero file handles, two very different host runtimes drive the same core natively:</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
-        <thead><tr><th>Turn and core result</th><th>Tokio host</th><th>Thread-per-core host</th></tr></thead>
+        <thead><tr><th>Responsibility</th><th>DataFusion (Tokio)</th><th>DuckDB (pipeline workers + AsyncPool)</th></tr></thead>
         <tbody>
-          <tr><td data-th="Turn and core result">1. Request q for [0, 17). Wait for q.</td><td data-th="Tokio host">Reserve 17 bytes, submit the read and register a waker.</td><td data-th="Thread-per-core host">Reserve the same bytes, enqueue q and arm the worker’s wakeup.</td></tr>
-          <tr><td data-th="Turn and core result">2. q completes. Compute C and D masks.</td><td data-th="Tokio host">Supply the buffer and schedule bounded CPU work.</td><td data-th="Thread-per-core host">Supply the buffer and execute the comparison inline.</td></tr>
-          <tr><td data-th="Turn and core result">3. Keep only 5. Request p for [64, 72).</td><td data-th="Tokio host">Save the value 20, release q and submit p.</td><td data-th="Thread-per-core host">Return the 17-byte input credit and submit p through the worker’s I/O queue.</td></tr>
-          <tr><td data-th="Turn and core result">4. p completes. Multiply 500 by 20.</td><td data-th="Tokio host">Return the job result to the run.</td><td data-th="Thread-per-core host">Run the same kernel and return 10,000.</td></tr>
-          <tr><td data-th="Turn and core result">5. Combine the two states.</td><td data-th="Tokio host">Offer a one-value batch containing 28,750.</td><td data-th="Thread-per-core host">Make the same result available to the engine’s pipeline.</td></tr>
-          <tr><td data-th="Turn and core result">6. Sink accepts. No more children.</td><td data-th="Tokio host">Release remaining scan-owned credits and complete the task.</td><td data-th="Thread-per-core host">Retire the work record and claim another run.</td></tr>
+          <tr><td data-th="Responsibility">Worker seats</td><td data-th="DataFusion (Tokio)">DataFusion output partitions poll the shared <code>Scan</code> concurrently.</td><td data-th="DuckDB (pipeline workers + AsyncPool)">DuckDB pipeline worker threads step seats from local operator state.</td></tr>
+          <tr><td data-th="Responsibility">Local file reads</td><td data-th="DataFusion (Tokio)">Tokio blocking workers pull via <code>next_read</code>, reuse one handle across consecutive reads of the same file, and recheck revision after each read.</td><td data-th="DuckDB (pipeline workers + AsyncPool)">Pipeline workers pull and execute local reads inline through DuckDB’s <code>FileSystem</code>.</td></tr>
+          <tr><td data-th="Responsibility">Remote storage reads</td><td data-th="DataFusion (Tokio)">Async <code>object_store</code> futures with conditional <code>If-Match</code> / version checks; no hard read ceiling.</td><td data-th="DuckDB (pipeline workers + AsyncPool)">Dispatched onto DuckDB’s <code>AsyncPool</code> (falling back to pipeline workers if no async threads exist).</td></tr>
+          <tr><td data-th="Responsibility">Shared memory bank</td><td data-th="DataFusion (Tokio)">Keyed by the DataFusion task memory pool (unbounded when the pool is infinite).</td><td data-th="DuckDB (pipeline workers + AsyncPool)">Keyed by DuckDB’s buffer manager with its configured maximum memory.</td></tr>
+          <tr><td data-th="Responsibility">Idle wakeups</td><td data-th="DataFusion (Tokio)">Wakes async Tokio task wakers via <code>Config.notify</code> / <code>Config.ring</code>.</td><td data-th="DuckDB (pipeline workers + AsyncPool)">Resumes blocked pipelines through DuckDB’s interrupt state.</td></tr>
         </tbody>
       </table>
     </div>
-    <p>The host can release the filter buffer as soon as the worker saves the one value of <code>quantity</code> it still needs. That reduces peak input from 25 bytes to 17. The core reports when the buffer is no longer needed, and the host decides how to reuse it.</p>
+    <p>Because every timestamp comes from <code>Config.clock</code> and <code>complete_timed</code>, the exact same sequence of steps and read completions can also be replayed deterministically in single-threaded tests or modeled exhaustively under Loom.</p>
 
-    <h3 id="wake">Wakeups</h3>
-    <p>The host can suspend a task only once the wakeup is armed. Both drivers use the <a href="work.html#dependencies">same registration protocol</a> to catch completions that race with suspension. Tokio schedules another poll through the waker. A per-core host marks the task runnable on its owning worker.</p>
-    <p>When a worker waits for memory or output capacity, the host needs an event that can release it. If no worker can release memory and no grant change is pending, registering another waiter cannot resolve the stall.</p>
+    <h3 id="wake">Latching wakeups</h3>
+    <p>Host wakeups follow two strict rules: <strong>latch before calling</strong>, and <strong>never reenter the scan inside a callback</strong>. A worker arms its notification before calling <code>worker.step</code> and sleeps only on <code>Progress::Idle</code> if no wake fired since arming. Separately, a host uses <code>scan.more_reads()</code> (or <code>ReaderQueue::fill</code>) after steps and landings to know how many reader calls to schedule; only a <code>scan.next_read</code> returning <code>None</code> arms <code>Config.reader</code>.</p>
 
-    <h2 id="drain">Cancellation and late completions</h2>
-    <p>Cancellation can arrive just after the host submits the price read <code>p</code>. The run closes discovery, releases queued work and requests cancellation of the read. If the host reports eight successful bytes anyway, the run matches the ticket, discards the buffer and releases its reservation once. The cancelled run emits no further output.</p>
-    <p>A failed read has different consequences depending on which operation needed it. If position 5 still contributes, losing its price makes the sum unknowable. The run reports one terminal error and drains outstanding work. An index can return <code>IndexEvidence::Unknown</code> to leave the predicate for evaluation on the data. An error returned by the provider propagates to the scan.</p>
+    <h2 id="drain">Cancellation, dropped reads and late completions</h2>
+    <p>A <code>Read</code> token is linear: complete it once via <code>complete</code> / <code>complete_timed</code>, or drop it. Dropping an uncompleted <code>Read</code> (for example, if a host task is aborted before starting I/O) tells ScanDAL that the read never ran—automatically returning its still-wanted spans to the queue and refunding its memory charge.</p>
+    <p>Once a scan is cancelled via <code>scan.cancel(err)</code> or dropped (for instance when the last unfinished DataFusion partition drops, or DuckDB receives a query interrupt), ScanDAL closes unfinished work and wakes every parked seat. Any already-flying reads can still complete safely on background threads: their buffers are dropped, their memory credits are released, and their bytes are counted under <code>Stats::bytes_abandoned</code>.</p>
+    <pre><code>Event                         Slot waiters   Bank charge   Result
+Host pulls Read token [64,72)      2            8 B         in flight
+Filter drops first waiter          1            8 B         still needed
+Host calls scan.cancel(err)        0            8 B         scan ends
+Late read.complete_timed(...)      0            0 B         bytes_abandoned += 8</code></pre>
+    <p>Errors follow the same clear boundary: if a required input fails, the scan records the first terminal error and returns it to all workers; if an optional evidence read (like a Bloom filter or page index) fails, ScanDAL leaves the exact test responsible instead of aborting the query.</p>
 
-    <h3 id="tickets">Shared reads</h3>
-    <p>Two morsels share ticket 41 for [64, 72). A proof eliminates the first morsel, so Scandal detaches its waiter. The second morsel still needs the price. Cancelling the entire run detaches that last waiter and lets the host cancel the transfer.</p>
-    <pre><code>Event                     Waiters   Bytes held   Output
-Submit ticket 41              2          8         —
-First morsel detaches          1          8         —
-Stop, request cancellation    0          8         —
-Ticket 41 completes late      0          0         —</code></pre>
-    <p>The eight bytes remain reserved until the host guarantees it can no longer write to the buffer. Either a completion or a cancellation acknowledgement can retire ticket 41. Because the two events can race, retirement is a single state transition. A second event for an already retired ticket releases nothing. The host keeps draining these events even after the consumer stops polling for output.</p>
-
-    <h2 id="isolation">Run isolation</h2>
-    <p>Two runs can use the same snapshot and assign different local handles to the same file. Each completion carries the original registration and run identity, so a late completion releases capacity in the cancelled run’s account even if another run has reused the handle number.</p>
+    <h2 id="isolation">Revisions and object safety</h2>
+    <p>Every <code>Read</code> carries the pinned <code>Object { name, revision }</code> resolved from the plan’s object scope (<code>Plan::with_objects</code> / <code>Config.objects</code>). Hosts verify that the underlying file revision has not changed before releasing bytes; overwriting a file in place is unsupported. Open file handles and live buffers stay safely isolated per execution while reusable keyed cells share safely across scans in <code>values::Store</code> only when both name and nonempty revision match.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

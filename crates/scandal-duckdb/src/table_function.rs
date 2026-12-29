@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use crate::ScanEngineMode;
 use crate::duckdb::TableInitInput;
 use crate::exporter::ArrayExporter;
 use crate::file_reader::FileScanState;
@@ -9,7 +10,6 @@ use custom_labels::CURRENT_LABELSET;
 #[cfg(target_os = "linux")]
 use custom_labels::sys;
 use futures::future::BoxFuture;
-use crate::ScanEngineMode;
 use scandal_duckdb_adapter::extension::table_function::GlobalState as ScanState;
 pub use scandal_duckdb_adapter::extension::table_function::*;
 use std::ops::Deref;
@@ -81,7 +81,7 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         .and_then(|value| u8::try_from(value).ok())
         .map_or_else(crate::scan_mode, ScanEngineMode::from_u8);
     let scan_v2 = mode.uses_v2();
-    let scan = init_scan(init_input, false, None)?;
+    let scan = init_scan(init_input)?;
     // V2 can overlap zone reads with planning for projections without input fields.
     let layout_pruning = !scan_v2
         || referenced_field_paths(&scan.projection)?

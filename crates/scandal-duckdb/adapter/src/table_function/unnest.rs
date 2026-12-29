@@ -25,10 +25,7 @@ pub fn pushdown_unnest(
     list_col_name: &str,
     elem_type: LogicalType,
 ) -> bool {
-    if !bind_data.aggregates.is_empty()
-        || bind_data.grouped_agg.is_some()
-        || bind_data.unnest.is_some()
-    {
+    if bind_data.has_reduction() || bind_data.unnest.is_some() {
         return false;
     }
     let Some(col_meta) = bind_data.columns.get(storage_idx) else {
@@ -115,7 +112,7 @@ pub fn pushdown_unnest_filter(
             if vx_expr.return_dtype(&bind_data.dtype).is_err() {
                 return Ok(false);
             }
-            bind_data.filters.required.push(vx_expr);
+            bind_data.required_mut().push(vx_expr);
             Ok(true)
         }
         (true, true) => {

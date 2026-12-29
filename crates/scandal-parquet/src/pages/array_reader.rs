@@ -1,20 +1,11 @@
-//! Zero-syscall `parquet::arrow::array_reader` (`ArrayReaderBuilder` / `RowGroups`) adapter for
-//! flat materialized Parquet column decoding.
-//!
-//! Backed by [`SparseChunkReader`], `FastPageDecompressor` (`ThreadCodecPool` + `PageBufferPool`),
-//! and `SharedBoundaryPageCache`, so `parquet-rs` `ArrayReader`s reuse 1 `ZSTD_DCtx` per worker
-//! thread, skip untouched pages without decompression (`supports_deferred_dictionary`), share
-//! RowGroup dictionary pages across intra-RowGroup page windows, and zero-copy convert Arrow
-//! `StringViewArray` / `BinaryViewArray` / `PrimitiveArray` / `Decimal*Array` / `BooleanArray` into
-//! Vortex `ArrayRef`.
-
+//! Flat and nested Parquet page readers over resident bytes.
 use std::borrow::Borrow;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray};
-use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use bytes::Bytes;
 use parquet::arrow::array_reader::{
@@ -36,23 +27,13 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::convert::from_arrow_dyn;
 use vortex_buffer::{Alignment, Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_mask::AllOr;
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
 
-use scandal::cache::BoundaryPageCache;
 use scandal::plan::RowSet;
 
 use super::decompress::{
-    ColMetaHandle, FastPageDecompressor, FastSequentialPageReader, PageRangePlanner, PageStream,
-    SharedBoundaryPageCache, SparseChunkReader,
+    ColMetaHandle, FastSequentialPageReader, PageRangePlanner, PageStream, SparseChunkReader,
 };
-use super::dict::DecodedDictValues;
-use super::vortex_page::ParquetPageDict;
-
-/// Single-column `PageReader` backed by [`SparseChunkReader`], `FastPageDecompressor`
-/// (`ThreadCodecPool` + `PageBufferPool`), and `SharedBoundaryPageCache`.
-///
-/// Shared by both flat [`SingleColumnRowGroup`] and nested `shredded_pack::SparseRowGroup`.
 pub(crate) enum PooledColumnPageReader<M: Borrow<ColumnChunkMetaData>> {
     Indexed {
         reader: Arc<SparseChunkReader>,
@@ -61,13 +42,9 @@ pub(crate) enum PooledColumnPageReader<M: Borrow<ColumnChunkMetaData>> {
         locations: Arc<[PageLocation]>,
         dict_pending: bool,
         dict_deferred: bool,
-        shared_dict_page: Option<Arc<OnceLock<Page>>>,
         next_page_idx: usize,
-        first_needed_row: u64,
         last_needed_row: u64,
-        window_range: Range<u64>,
         is_flat: bool,
-        boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
     },
     FastSequential(FastSequentialPageReader<M>),
     Sequential {
@@ -84,12 +61,8 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
         rg_rows: u64,
         sound_locs: Option<&Arc<[PageLocation]>>,
         start_page_idx: usize,
-        first_needed_row: u64,
         last_needed_row: u64,
-        window_range: Range<u64>,
-        shared_dict_page: Option<Arc<OnceLock<Page>>>,
         is_flat: bool,
-        boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
     ) -> ParquetResult<Self> {
         let meta = col_meta.borrow();
         if let Some(locs) = sound_locs {
@@ -107,15 +80,13 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
                         .start;
                     (chunk_start < first_data_off).then_some(chunk_start..first_data_off)
                 });
-            let has_cached_dict = shared_dict_page.as_ref().is_some_and(|c| c.get().is_some());
             // Even a page-aligned read can start after dictionary fallback.
             // In that case only an encoded page may ask for the prefix.
             let dict_deferred = dict_range.is_some()
-                && !has_cached_dict
                 && reader
                     .first_offset()
                     .is_some_and(|offset| offset >= first_data_off);
-            let dict_pending = !dict_deferred && (dict_range.is_some() || has_cached_dict);
+            let dict_pending = !dict_deferred && dict_range.is_some();
             Ok(Self::Indexed {
                 reader,
                 col_meta,
@@ -123,13 +94,9 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
                 locations: Arc::clone(locs),
                 dict_pending,
                 dict_deferred,
-                shared_dict_page,
                 next_page_idx: start_page_idx,
-                first_needed_row,
                 last_needed_row,
-                window_range,
                 is_flat,
-                boundary_page_cache,
             })
         } else if is_flat {
             match FastSequentialPageReader::try_new(&reader, col_meta, file_len, rg_rows) {
@@ -160,85 +127,12 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
         }
     }
 
-    /// Pre-scans resident Thrift page headers without decompressing any payload and returns
-    /// `true` iff every touched data page up to `last_needed_row` is dictionary-encoded and a
-    /// dictionary is available. Prevents wasted decompression on mixed dict+PLAIN columns.
-    pub(crate) fn all_touched_data_pages_dictionary(
-        &self,
-        last_needed_row: u64,
-        has_cached_dict: bool,
-        mut is_touched: impl FnMut(u64, u64) -> bool,
-    ) -> bool {
-        match self {
-            Self::FastSequential(reader) => {
-                reader.all_touched_data_pages_dictionary(last_needed_row, is_touched)
-            }
-            Self::Indexed {
-                reader,
-                rg_rows,
-                locations,
-                dict_pending,
-                dict_deferred,
-                shared_dict_page,
-                next_page_idx,
-                ..
-            } => {
-                let has_dict = has_cached_dict
-                    || *dict_pending
-                    || *dict_deferred
-                    || shared_dict_page.as_ref().is_some_and(|c| c.get().is_some());
-                if !has_dict {
-                    return false;
-                }
-                let mut saw_touched = false;
-                for (offset, loc) in locations[*next_page_idx..].iter().enumerate() {
-                    let idx = *next_page_idx + offset;
-                    let page_start = u64::try_from(loc.first_row_index).unwrap_or(0);
-                    if page_start >= last_needed_row {
-                        break;
-                    }
-                    let page_end = locations
-                        .get(idx + 1)
-                        .and_then(|n| u64::try_from(n.first_row_index).ok())
-                        .unwrap_or(*rg_rows);
-                    if !is_touched(page_start, page_end) {
-                        continue;
-                    }
-                    let Ok(off) = u64::try_from(loc.offset) else {
-                        return false;
-                    };
-                    let Ok(len) = usize::try_from(loc.compressed_page_size) else {
-                        return false;
-                    };
-                    let Ok(raw) = reader.slice_range(off, len) else {
-                        return false;
-                    };
-                    let Some(enc) = FastPageDecompressor::parse_data_page_encoding(&raw) else {
-                        return false;
-                    };
-                    if !crate::chunk::uses_dictionary(enc) {
-                        return false;
-                    }
-                    saw_touched = true;
-                }
-                saw_touched
-            }
-            Self::Sequential { .. } => false,
-        }
-    }
-
     fn resolve_dict_page(
         reader: &Arc<SparseChunkReader>,
         col_meta: &ColumnChunkMetaData,
         rg_rows: u64,
         first_loc: &PageLocation,
-        shared_dict_page: Option<&Arc<OnceLock<Page>>>,
     ) -> ParquetResult<Page> {
-        if let Some(cell) = shared_dict_page
-            && let Some(cached) = cell.get()
-        {
-            return Ok(cached.clone());
-        }
         let page = PageStream::decode_dictionary_only(
             Arc::clone(reader),
             col_meta,
@@ -247,9 +141,6 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
         )
         .map_err(|e| ParquetError::General(e.to_string()))?
         .ok_or_else(|| ParquetError::General("Missing Parquet dictionary page".into()))?;
-        if let Some(cell) = shared_dict_page {
-            let _ = cell.set(page.clone());
-        }
         Ok(page)
     }
 }
@@ -271,24 +162,14 @@ impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for PooledColumnPageReade
                 rg_rows,
                 locations,
                 dict_pending,
-                shared_dict_page,
                 next_page_idx,
-                first_needed_row,
                 last_needed_row,
-                window_range,
-                boundary_page_cache,
                 ..
             } => {
                 let meta: &ColumnChunkMetaData = (*col_meta).borrow();
                 if *dict_pending {
                     *dict_pending = false;
-                    match Self::resolve_dict_page(
-                        reader,
-                        meta,
-                        *rg_rows,
-                        &locations[0],
-                        shared_dict_page.as_ref(),
-                    ) {
+                    match Self::resolve_dict_page(reader, meta, *rg_rows, &locations[0]) {
                         Ok(page) => return Ok(Some(page)),
                         Err(_) if meta.dictionary_page_offset().is_none() => {
                             let total_rows = usize::try_from(*rg_rows).map_err(|e| {
@@ -315,27 +196,13 @@ impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for PooledColumnPageReade
                 if page_start >= *last_needed_row {
                     return Ok(None);
                 }
-                let page_end = locations
-                    .get(idx + 1)
-                    .and_then(|n| u64::try_from(n.first_row_index).ok())
-                    .unwrap_or(*rg_rows);
                 *next_page_idx += 1;
-                let cache = boundary_page_cache.as_deref().filter(|_| {
-                    BoundaryPageCache::<Page>::should_cache(
-                        page_start..page_end,
-                        *rg_rows,
-                        window_range,
-                        Some(*first_needed_row..*last_needed_row),
-                    )
-                });
-                let page = PageStream::indexed_page(reader, meta, *rg_rows, loc, cache)
+                let page = PageStream::indexed_page(reader, meta, *rg_rows, loc)
                     .map_err(|err| ParquetError::General(err.to_string()))?;
                 Ok(Some(page))
             }
             Self::FastSequential(reader) => reader.get_next_page(),
-            Self::Sequential { reader } => reader
-                .get_next_page()
-                .inspect(crate::pages::observe_fallback),
+            Self::Sequential { reader } => reader.get_next_page(),
         }
     }
 
@@ -420,26 +287,18 @@ impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for PooledColumnPageReade
                 rg_rows,
                 locations,
                 dict_deferred,
-                shared_dict_page,
                 ..
             } => {
                 if !*dict_deferred {
                     return Ok(None);
                 }
                 *dict_deferred = false;
-                let page = Self::resolve_dict_page(
-                    reader,
-                    (*col_meta).borrow(),
-                    *rg_rows,
-                    &locations[0],
-                    shared_dict_page.as_ref(),
-                )?;
+                let page =
+                    Self::resolve_dict_page(reader, (*col_meta).borrow(), *rg_rows, &locations[0])?;
                 Ok(Some(page))
             }
             Self::FastSequential(reader) => reader.take_deferred_dictionary(),
-            Self::Sequential { reader } => reader
-                .take_deferred_dictionary()
-                .inspect(crate::pages::observe_fallback),
+            Self::Sequential { reader } => reader.take_deferred_dictionary(),
         }
     }
 
@@ -467,7 +326,7 @@ impl Iterator for SingleChunkPageIterator {
 impl PageIterator for SingleChunkPageIterator {}
 
 /// Zero-syscall single-column page source backed by [`SparseChunkReader`] +
-/// [`PooledColumnPageReader`] (`ThreadCodecPool` + `PageBufferPool` + `SharedBoundaryPageCache`).
+/// [`PooledColumnPageReader`] (`ThreadCodecPool` + `PageBufferPool`).
 pub(crate) struct SingleColumnRowGroup<'a> {
     reader: Arc<SparseChunkReader>,
     pub(crate) col_meta: &'a Arc<ColumnChunkMetaData>,
@@ -478,10 +337,6 @@ pub(crate) struct SingleColumnRowGroup<'a> {
     pub(crate) first_needed_row: u64,
     pub(crate) last_needed_row: u64,
     pub(crate) window_range: Range<u64>,
-    pub(crate) shared_dict_page: Option<Arc<OnceLock<Page>>>,
-    pub(crate) shared_dict_values: Option<Arc<OnceLock<Arc<DecodedDictValues>>>>,
-    pub(crate) shared_vortex_dict: Option<Arc<OnceLock<Arc<ParquetPageDict>>>>,
-    boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
 }
 
 impl<'a> SingleColumnRowGroup<'a> {
@@ -496,10 +351,6 @@ impl<'a> SingleColumnRowGroup<'a> {
         first_needed_row: u64,
         last_needed_row: u64,
         window_range: Range<u64>,
-        shared_dict_page: Option<Arc<OnceLock<Page>>>,
-        shared_dict_values: Option<Arc<OnceLock<Arc<DecodedDictValues>>>>,
-        shared_vortex_dict: Option<Arc<OnceLock<Arc<ParquetPageDict>>>>,
-        boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
     ) -> Self {
         Self {
             reader,
@@ -511,10 +362,6 @@ impl<'a> SingleColumnRowGroup<'a> {
             first_needed_row,
             last_needed_row,
             window_range,
-            shared_dict_page,
-            shared_dict_values,
-            shared_vortex_dict,
-            boundary_page_cache,
         }
     }
 
@@ -528,12 +375,8 @@ impl<'a> SingleColumnRowGroup<'a> {
             self.rg_rows,
             self.sound_locs.as_ref(),
             self.start_page_idx,
-            self.first_needed_row,
             self.last_needed_row,
-            self.window_range.clone(),
-            self.shared_dict_page.clone(),
             true,
-            self.boundary_page_cache.as_ref().map(Arc::clone),
         )
     }
 
@@ -545,12 +388,8 @@ impl<'a> SingleColumnRowGroup<'a> {
             self.rg_rows,
             self.sound_locs.as_ref(),
             self.start_page_idx,
-            self.first_needed_row,
             self.last_needed_row,
-            self.window_range.clone(),
-            self.shared_dict_page.clone(),
             true,
-            self.boundary_page_cache.as_ref().map(Arc::clone),
         )?;
         Ok(Box::new(SingleChunkPageIterator {
             reader: Some(Box::new(page_reader)),
@@ -559,7 +398,7 @@ impl<'a> SingleColumnRowGroup<'a> {
 }
 
 /// Maps `(descr, dtype)` to the optimal Arrow target `DataType` for `ArrayReader`.
-fn target_arrow_type_for_flat_column(
+pub(super) fn target_arrow_type_for_flat_column(
     descr: &ColumnDescPtr,
     dtype: &DType,
 ) -> Option<ArrowDataType> {
@@ -822,11 +661,10 @@ pub(crate) fn fixed_size_binary_to_varbin(
     Ok(unsafe { VarBinArray::new_unchecked(offsets_arr, bytes, bin_dt, validity) }.into_array())
 }
 
-/// Decodes `rows` of a flat Parquet column chunk via native single-pass decoders (`DictArray`
-/// preservation + `PageAccumulator` / zero-copy `PLAIN`) with fallback to
-/// `parquet::arrow::array_reader` over [`SingleColumnRowGroup`].
+/// Decodes selected rows with the native page decoders, falling back to the
+/// Arrow array reader over [`SingleColumnRowGroup`].
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn try_decode_flat_column_via_array_reader(
+pub fn try_decode_flat_column_via_array_reader(
     allocator: &BufferAllocatorRef,
     col_meta: &Arc<ColumnChunkMetaData>,
     descr: &ColumnDescPtr,
@@ -837,11 +675,6 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
     window_range: &Range<u64>,
     rows: &RowSet,
     slices: &[(Range<u64>, Bytes)],
-    prefer_dict_array: bool,
-    shared_dict_page: Option<Arc<OnceLock<Page>>>,
-    shared_dict_values: Option<Arc<OnceLock<Arc<DecodedDictValues>>>>,
-    shared_vortex_dict: Option<Arc<OnceLock<Arc<ParquetPageDict>>>>,
-    boundary_page_cache: Option<Arc<SharedBoundaryPageCache>>,
 ) -> VortexResult<Option<ArrayRef>> {
     if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
         return Ok(None);
@@ -850,59 +683,17 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         return Ok(None);
     };
 
-    let (first_needed_row, last_needed_row, total_selected, bitmap_local_mask, mut runs) =
-        if rows.is_bitmap() {
-            let win_len = window_range.end.saturating_sub(window_range.start);
-            if rows.is_empty() || win_len == 0 || window_range.start >= rg_rows {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            }
-            let effective_win_len = win_len.min(rg_rows - window_range.start);
-            let Some(local_mask) = rows.slice_to_mask(0..effective_win_len) else {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            };
-            let total_selected = local_mask.true_count();
-            if total_selected == 0 {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            }
-            let first_rel = u64::try_from(local_mask.first().unwrap_or(0)).unwrap_or(0);
-            let last_rel = u64::try_from(local_mask.last().unwrap_or(0))
-                .unwrap_or(0)
-                .saturating_add(1);
-            let first_needed_row = window_range.start.saturating_add(first_rel);
-            let last_needed_row = window_range.start.saturating_add(last_rel).min(rg_rows);
-            // Defer bitmap -> runs materialization until `ArrayReader` fallback; native decoders
-            // operate directly on `rows` with zero run-vector overhead.
-            (
-                first_needed_row,
-                last_needed_row,
-                total_selected,
-                Some((local_mask, first_rel, last_rel)),
-                None,
-            )
-        } else {
-            let rg_runs = PageRangePlanner::to_rg_row_runs(rows, window_range, rg_rows);
-            if rg_runs.is_empty() {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            }
-
-            let total_selected: usize = rg_runs
-                .iter()
-                .map(|r| usize::try_from(r.end.saturating_sub(r.start)).unwrap_or(0))
-                .sum();
-            if total_selected == 0 {
-                return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-            }
-
-            let first_needed_row = rg_runs[0].start;
-            let last_needed_row = rg_runs.last().map_or(0, |r| r.end);
-            (
-                first_needed_row,
-                last_needed_row,
-                total_selected,
-                None,
-                Some(rg_runs),
-            )
-        };
+    let len = window_range
+        .end
+        .min(rg_rows)
+        .saturating_sub(window_range.start);
+    let selected = rows.intersect(&RowSet::from_range(0..len));
+    let Some(bounds) = selected.bounds() else {
+        return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
+    };
+    let first_needed_row = window_range.start + bounds.start;
+    let last_needed_row = window_range.start + bounds.end;
+    let total_selected = usize::try_from(selected.len())?;
     let sound_locs = locations.map(AsRef::as_ref);
 
     // When `OffsetIndex` is sound, jump directly to the first page covering `first_needed_row` in O(log P)!
@@ -931,25 +722,7 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         first_needed_row,
         last_needed_row,
         window_range.clone(),
-        shared_dict_page,
-        shared_dict_values,
-        shared_vortex_dict,
-        boundary_page_cache,
     );
-
-    if prefer_dict_array
-        && let Some(array) = single_rg.try_decode_dict_array(
-            allocator,
-            descr,
-            dtype,
-            rows,
-            runs.as_deref(),
-            base_row_offset,
-            total_selected,
-        )?
-    {
-        return Ok(Some(array));
-    }
 
     if let Some(array) = single_rg.decode_vortex_pages(
         allocator,
@@ -958,52 +731,26 @@ pub(crate) fn try_decode_flat_column_via_array_reader(
         descr.type_length(),
         descr.max_def_level(),
         rows,
-        runs.as_deref(),
         base_row_offset,
         total_selected,
     )? {
         return Ok(Some(array));
     }
 
-    if runs.is_none()
-        && let Some((local_mask, first_rel, last_rel)) = bitmap_local_mask
+    let span = usize::try_from(bounds.end - bounds.start)?;
+    let arrow_arr = if (sound_locs.is_some() || selected.is_bitmap())
+        && selected.run_count() > max_direct_runs(span) as u64
     {
-        let span = usize::try_from(last_rel - first_rel)?;
-        let limit = max_direct_runs(span);
-        let fragmented = total_selected > limit
-            && matches!(local_mask.bit_buffer(), AllOr::Some(bits)
-                if bits.set_slices().nth(limit).is_some());
-        runs = (!fragmented)
-            .then(|| RowSet::from_mask(window_range.start, local_mask))
-            .transpose()?
-            .map(|rows| rows.to_runs_vec());
-    }
-
-    let arrow_arr = if let Some(runs) = runs {
-        drive_array_reader_over_runs(
+        read_selected_pages(&single_rg, descr, arrow_target, &selected, base_row_offset)?
+    } else {
+        let runs = selected.shifted_forward(window_range.start)?.to_runs_vec();
+        read_spans_via_array_reader(
             &single_rg,
             descr,
             arrow_target,
-            sound_locs,
-            start_page_idx,
             base_row_offset,
-            rg_rows,
             &runs,
             total_selected,
-        )?
-    } else {
-        drive_array_reader_over_bitmap(
-            &single_rg,
-            descr,
-            arrow_target,
-            sound_locs,
-            start_page_idx,
-            base_row_offset,
-            rg_rows,
-            window_range,
-            rows,
-            first_needed_row,
-            last_needed_row,
         )?
     };
 
@@ -1060,23 +807,21 @@ fn read_spans_via_array_reader(
         .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))
 }
 
-/// Fast-path `ArrayReader` driver for `RowSet` (Bitmap): avoids `to_runs_vec()` and
-/// `BooleanBufferBuilder::append_n` loops by slicing `RowSet` (Bitmap) directly into
-/// `BitBuffer`s and building an Arrow `BooleanBuffer` for vectorized `arrow_select::filter::filter`.
-#[expect(clippy::too_many_arguments)]
-fn drive_array_reader_over_bitmap(
+/// Skip gaps of untouched pages and apply the same selection to the
+/// loaded rows regardless of how the row set is represented.
+fn read_selected_pages(
     single_rg: &SingleColumnRowGroup<'_>,
     descr: &ColumnDescPtr,
     arrow_target: ArrowDataType,
-    sound_locs: Option<&[PageLocation]>,
-    start_page_idx: usize,
-    base_row_offset: u64,
-    rg_rows: u64,
-    window_range: &Range<u64>,
     rows: &RowSet,
-    first_needed_row: u64,
-    last_needed_row: u64,
+    base_row_offset: u64,
 ) -> VortexResult<arrow_array::ArrayRef> {
+    let first_needed_row = single_rg.first_needed_row;
+    let last_needed_row = single_rg.last_needed_row;
+    let window_range = &single_rg.window_range;
+    let sound_locs = single_rg.sound_locs.as_deref();
+    let start_page_idx = single_rg.start_page_idx;
+    let rg_rows = single_rg.rg_rows;
     let clusters: Vec<Range<u64>> = if let Some(locs) = sound_locs {
         let mut out: Vec<Range<u64>> = Vec::new();
         for (offset, loc) in locs[start_page_idx..].iter().enumerate() {
@@ -1152,155 +897,6 @@ fn drive_array_reader_over_bitmap(
 // 32 rows per selector, counting a skip and a read per run.
 fn max_direct_runs(span: usize) -> usize {
     (span / 64).max(16)
-}
-
-/// Drives `ArrayReader` across `rg_runs` starting at `base_row_offset`:
-/// - Uses direct `skip_records` + `read_records` for coarse runs.
-/// - Uses loaded-page-cluster mask batching when `rg_runs` is heavily fragmented.
-#[expect(clippy::too_many_arguments)]
-fn drive_array_reader_over_runs(
-    single_rg: &SingleColumnRowGroup<'_>,
-    descr: &ColumnDescPtr,
-    arrow_target: ArrowDataType,
-    sound_locs: Option<&[PageLocation]>,
-    start_page_idx: usize,
-    base_row_offset: u64,
-    rg_rows: u64,
-    rg_runs: &[Range<u64>],
-    total_selected: usize,
-) -> VortexResult<arrow_array::ArrayRef> {
-    let span_rows = usize::try_from(
-        rg_runs
-            .last()
-            .map_or(0, |r| r.end)
-            .saturating_sub(rg_runs.first().map_or(0, |r| r.start)),
-    )
-    .unwrap_or(total_selected);
-
-    if rg_runs.len() > max_direct_runs(span_rows)
-        && let Some(locs) = sound_locs
-    {
-        let clusters = build_loaded_page_clusters(locs, start_page_idx, rg_rows, rg_runs);
-        let total_cluster_rows: usize = clusters
-            .iter()
-            .map(|c| usize::try_from(c.end - c.start).unwrap_or(0))
-            .sum();
-        if total_cluster_rows > 0 {
-            let unfiltered = read_spans_via_array_reader(
-                single_rg,
-                descr,
-                arrow_target,
-                base_row_offset,
-                &clusters,
-                total_cluster_rows,
-            )?;
-            let mut mask_builder = BooleanBufferBuilder::new(total_cluster_rows);
-            let mut run_idx = 0usize;
-            for cluster in &clusters {
-                let mut mask_pos = cluster.start;
-                while run_idx < rg_runs.len() && rg_runs[run_idx].end <= cluster.start {
-                    run_idx += 1;
-                }
-                let mut probe = run_idx;
-                while probe < rg_runs.len() && rg_runs[probe].start < cluster.end {
-                    let s = rg_runs[probe].start.max(cluster.start);
-                    let e = rg_runs[probe].end.min(cluster.end);
-                    if s > mask_pos {
-                        mask_builder.append_n(usize::try_from(s - mask_pos).unwrap_or(0), false);
-                    }
-                    if e > s {
-                        mask_builder.append_n(usize::try_from(e - s).unwrap_or(0), true);
-                    }
-                    mask_pos = e;
-                    if rg_runs[probe].end <= cluster.end {
-                        probe += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if mask_pos < cluster.end {
-                    mask_builder
-                        .append_n(usize::try_from(cluster.end - mask_pos).unwrap_or(0), false);
-                }
-                run_idx = probe;
-            }
-            return arrow_select::filter::filter(
-                unfiltered.as_ref(),
-                &BooleanArray::from(mask_builder.finish()),
-            )
-            .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"));
-        }
-    }
-
-    read_spans_via_array_reader(
-        single_rg,
-        descr,
-        arrow_target,
-        base_row_offset,
-        rg_runs,
-        total_selected,
-    )
-}
-
-/// Computes merged `[start_row .. end_row)` clusters of pages in `locs[start_page_idx..]` that
-/// overlap `rg_runs`, trimmed on the first/last page of each cluster to `[first_run_start .. last_run_end)`
-/// so trailing rows on the final page are not decoded unnecessarily, while gaps of untouched pages
-/// between clusters are skipped as exact page-aligned ranges!
-fn build_loaded_page_clusters(
-    locs: &[PageLocation],
-    start_page_idx: usize,
-    rg_rows: u64,
-    rg_runs: &[Range<u64>],
-) -> Vec<Range<u64>> {
-    let last_needed = rg_runs.last().map_or(0, |r| r.end);
-    let mut clusters: Vec<Range<u64>> = Vec::new();
-    let mut run_idx = 0usize;
-    let mut previous_page_end = None;
-
-    for (off, loc) in locs[start_page_idx..].iter().enumerate() {
-        let p_idx = start_page_idx + off;
-        let page_start = u64::try_from(loc.first_row_index).unwrap_or(0);
-        if page_start >= last_needed {
-            break;
-        }
-        let page_end = locs
-            .get(p_idx + 1)
-            .and_then(|n| u64::try_from(n.first_row_index).ok())
-            .unwrap_or(rg_rows);
-
-        while run_idx < rg_runs.len() && rg_runs[run_idx].end <= page_start {
-            run_idx += 1;
-        }
-        if run_idx >= rg_runs.len() {
-            break;
-        }
-        if rg_runs[run_idx].start >= page_end {
-            // Untouched page: leave a page-aligned gap so `skip_records` skips the entire page without decompressing!
-            continue;
-        }
-
-        // Find the last run overlapping `[page_start .. page_end)` so we stop at `max_end <= page_end`.
-        let first_ov_start = rg_runs[run_idx].start.max(page_start);
-        let mut last_ov_end = rg_runs[run_idx].end.min(page_end);
-        let mut probe = run_idx + 1;
-        while probe < rg_runs.len() && rg_runs[probe].start < page_end {
-            last_ov_end = rg_runs[probe].end.min(page_end);
-            probe += 1;
-        }
-
-        // Consecutive touched pages form one cluster. Remember the last
-        // physical page separately so its trailing rows stay unmaterialized.
-        if previous_page_end == Some(page_start)
-            && let Some(prev) = clusters.last_mut()
-        {
-            prev.end = last_ov_end;
-        } else {
-            clusters.push(first_ov_start..last_ov_end);
-        }
-        previous_page_end = Some(page_end);
-    }
-
-    clusters
 }
 
 fn build_leaf_array_reader(

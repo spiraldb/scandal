@@ -26,7 +26,7 @@ def main(plugin_path):
             source = str(path).replace("'", "''")
             sql = (
                 "SELECT CASE WHEN sum(payload) = 87 THEN 1 ELSE error('wrong rows') END "
-                f"FROM seeds('{source}') WHERE id >= 2"
+                f"FROM scandal_sequence('{source}') WHERE id >= 2"
             )
             if plugin.duckdb_query(conn, sql.encode(), None):
                 raise RuntimeError(f"plugin query failed for {source}")

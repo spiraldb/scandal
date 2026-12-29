@@ -3,7 +3,6 @@
 
 use crate::DatabaseRef;
 use crate::cpp;
-use crate::formats::TABLE_SCAN_FUNCTIONS;
 use scandal_duckdb_adapter::duckdb_try;
 use std::ffi::CString;
 use vortex::error::{VortexResult, vortex_err};
@@ -24,10 +23,7 @@ impl DatabaseExt for DatabaseRef {
             unsafe { cpp::duckdb_vx_register_table_functions(self.as_ptr()) },
             "Failed to register table functions"
         );
-        for (name, format) in TABLE_SCAN_FUNCTIONS {
-            self.register_table_scan(name, format.registration())?;
-        }
-        Ok(())
+        self.register_formats(crate::new_session(Some(self)), scandal_formats::defaults())
     }
 
     fn register_version_function(&self, version: &str) -> VortexResult<()> {

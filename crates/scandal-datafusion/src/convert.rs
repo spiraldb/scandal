@@ -1,38 +1,32 @@
-//! Native expression conversion independent of file readers.
-//!
-//! When the `vortex` feature is enabled, delegates to `vortex-datafusion`'s
-//! `DefaultExpressionConverter` before applying ScanDAL's wrapping integer math
-//! policy. Without the `vortex` feature, falls back to the built-in basic
-//! comparison, cast, and arithmetic converter. Unsupported expressions remain
-//! in DataFusion, including after an unnest.
+//! Native expression conversion and projection splitting for DataFusion.
 
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Schema};
 use datafusion::common::Result;
-#[cfg(feature = "vortex")]
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::projection::ProjectionExprs;
-#[cfg(not(feature = "vortex"))]
-use datafusion::physical_expr::utils::collect_columns;
-use scandal::plan::ScalarFnExprExt;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
+use scandal::kernel::decimal::{self, DecimalMath, Output};
 use vortex_array::VortexSessionExecute;
-#[cfg(not(feature = "vortex"))]
-use vortex_array::dtype::Nullability;
-use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::dtype::DecimalDType;
+use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar_fn::builtin::cast::{Cast, cast_is_infallible_for_values};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use vortex_arrow::ArrowSessionExt;
-#[cfg(not(feature = "vortex"))]
-use vortex_expr::pack;
+use vortex_datafusion::convert::{
+    DefaultExpressionConverter, ExpressionConverter as VortexExpressionConverter,
+};
+use vortex_expr::ScalarFnExprExt;
 use vortex_expr::{Expression, and, col, compare_with_mode, lit, or};
 use vortex_session::VortexSession;
 
 use crate::expr::{WrappingIntMath, WrappingIntOp, df_scalar_to_vortex_for_field};
-#[cfg(feature = "vortex")]
 use crate::expr::{opaque_expr, rewrite_wrapping_int_math};
 
 /// Split native projection work from the projection evaluated by DataFusion.
@@ -42,7 +36,6 @@ pub struct ProcessedProjection {
     pub leftover_projection: ProjectionExprs,
 }
 
-#[cfg(feature = "vortex")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum IntMathMode {
     None,
@@ -51,7 +44,6 @@ enum IntMathMode {
     Mixed,
 }
 
-#[cfg(feature = "vortex")]
 impl IntMathMode {
     fn merge(self, other: Self) -> Self {
         match (self, other) {
@@ -69,43 +61,107 @@ impl ExpressionConverter {
         Self(session)
     }
 
+    /// Keep the precision and scale selected by the physical planner at
+    /// every node, including intermediates introduced by projection inlining.
+    pub(crate) fn aggregate_input(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+    ) -> Result<Option<Expression>> {
+        if is_volatile(expr) {
+            return Ok(None);
+        }
+        let any = expr.as_ref() as &dyn Any;
+        if let Some(call) = any.downcast_ref::<ScalarFunctionExpr>()
+            && matches!(call.name(), "date_part" | "date_trunc")
+            && let [unit, _] = call.args()
+            && let Some(unit) = (unit.as_ref() as &dyn Any).downcast_ref::<Literal>()
+            && unit.value().to_string().eq_ignore_ascii_case("minute")
+        {
+            // Keep DataFusion's unit, timezone and result type semantics.
+            return opaque_expr(expr, schema, &self.0);
+        }
+        if let Some(bin) = any.downcast_ref::<BinaryExpr>()
+            && let DataType::Decimal128(p, s) = expr.data_type(schema)?
+        {
+            let op = match bin.op() {
+                Operator::Plus => NumericOperator::Add,
+                Operator::Minus => NumericOperator::Sub,
+                Operator::Multiply => NumericOperator::Mul,
+                _ => return Ok(None),
+            };
+            let operand = |child: &Arc<dyn PhysicalExpr>| -> Result<_> {
+                let DataType::Decimal128(precision, scale) = child.data_type(schema)? else {
+                    return Ok(None);
+                };
+                // Integer literals are decimal(20,0) in DataFusion. Align
+                // once at bind time instead of scaling each row.
+                if op != NumericOperator::Mul
+                    && scale < s
+                    && let Some(literal) = (child.as_ref() as &dyn Any).downcast_ref::<Literal>()
+                {
+                    let target = DataType::Decimal128(p, s);
+                    let value = literal.value().cast_to(&target)?;
+                    if value.is_null() && !literal.value().is_null() {
+                        return Ok(None);
+                    }
+                    let aligned: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(value));
+                    return Ok(self
+                        .try_convert(&aligned, schema)?
+                        .map(|e| (DecimalDType::new(p, s), e)));
+                }
+                Ok(self
+                    .aggregate_input(child, schema)?
+                    .map(|e| (DecimalDType::new(precision, scale), e)))
+            };
+            if let (Some((l, a)), Some((r, b))) = (operand(bin.left())?, operand(bin.right())?) {
+                // Arrow checks the signed accumulator at every operation. A
+                // successful result can have 39 digits at the precision cap.
+                let math = decimal::arithmetic(op, l, r, DecimalDType::new(p, s), [a, b]);
+                return Ok(math.map(|expr| {
+                    if p == 38 && expr.is::<DecimalMath>() {
+                        DecimalMath.new_expr(Output::checked_i128(op, s), expr.children().to_vec())
+                    } else {
+                        expr
+                    }
+                }));
+            }
+            return Ok(None);
+        }
+        self.try_convert(expr, schema)
+    }
+
     pub(crate) fn try_convert(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
         schema: &Schema,
     ) -> Result<Option<Expression>> {
-        #[cfg(feature = "vortex")]
-        {
-            use vortex_datafusion::convert::{
-                DefaultExpressionConverter, ExpressionConverter as VortexExpressionConverter,
-            };
-            let Some(converted) =
-                DefaultExpressionConverter::new(self.0.clone()).try_convert(expr, schema)?
-            else {
-                return Ok(self.basic(expr, schema));
-            };
-            match Self::integer_math_mode(expr, schema)? {
-                // Vortex's built-in `Binary(Add|Sub|Mul)` is checked (errors on integer overflow),
-                // matching DataFusion's `fail_on_overflow = true`.
-                IntMathMode::None | IntMathMode::AllChecked => Ok(Some(converted)),
-                IntMathMode::AllWrapping => {
-                    if let Ok(schema_dtype) = self.0.arrow().from_arrow_schema(schema)
-                        && let Some(rewritten) = rewrite_wrapping_int_math(converted, &schema_dtype)
-                    {
-                        return Ok(Some(rewritten));
-                    }
-                    self.fallback_integer_math(expr, schema)
-                }
-                IntMathMode::Mixed => self.fallback_integer_math(expr, schema),
-            }
+        // A scan may evaluate a whole subtree once per dictionary entry, or
+        // prove its result without calling it. Check before any native rewrite.
+        if is_volatile(expr) {
+            return Ok(None);
         }
-        #[cfg(not(feature = "vortex"))]
-        {
-            Ok(self.basic(expr, schema))
+        let Some(converted) =
+            DefaultExpressionConverter::new(self.0.clone()).try_convert(expr, schema)?
+        else {
+            return Ok(self.basic(expr, schema));
+        };
+        match Self::integer_math_mode(expr, schema)? {
+            // Vortex's built-in `Binary(Add|Sub|Mul)` is checked (errors on integer overflow),
+            // matching DataFusion's `fail_on_overflow = true`.
+            IntMathMode::None | IntMathMode::AllChecked => Ok(Some(converted)),
+            IntMathMode::AllWrapping => {
+                if let Ok(schema_dtype) = self.0.arrow().from_arrow_schema(schema)
+                    && let Some(rewritten) = rewrite_wrapping_int_math(converted, &schema_dtype)
+                {
+                    return Ok(Some(rewritten));
+                }
+                self.fallback_integer_math(expr, schema)
+            }
+            IntMathMode::Mixed => self.fallback_integer_math(expr, schema),
         }
     }
 
-    #[cfg(feature = "vortex")]
     fn fallback_integer_math(
         &self,
         expr: &Arc<dyn PhysicalExpr>,
@@ -134,7 +190,6 @@ impl ExpressionConverter {
 
     /// Classifies all integer `+`/`-`/`*` `BinaryExpr` nodes in `expr` as wrapping
     /// (`fail_on_overflow == false`), checked (`fail_on_overflow == true`), mixed, or absent.
-    #[cfg(feature = "vortex")]
     fn integer_math_mode(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<IntMathMode> {
         let mut mode = IntMathMode::None;
         expr.apply(|node| {
@@ -184,12 +239,21 @@ impl ExpressionConverter {
             let inner = self.basic(cast.expr(), schema)?;
             let src_dt = cast.expr().data_type(schema).ok()?;
             let dst_dt = cast.cast_type();
-            if src_dt.is_integer()
-                && (dst_dt.is_integer() || dst_dt.is_floating())
-                && (!cast.cast_options().safe || is_infallible_int_cast(&src_dt, dst_dt))
-            {
+            if src_dt.is_integer() && (dst_dt.is_integer() || dst_dt.is_floating()) {
                 let field = expr.return_field(schema).ok()?;
                 let target_dtype = self.0.arrow().from_arrow_field(&field).ok()?;
+                if cast.cast_options().safe {
+                    let source = self
+                        .0
+                        .arrow()
+                        .from_arrow_datatype(&src_dt, target_dtype.nullability())
+                        .ok()?;
+                    if matches!(dst_dt, arrow_schema::DataType::Float16)
+                        || !cast_is_infallible_for_values(&source, &target_dtype)
+                    {
+                        return None;
+                    }
+                }
                 return Some(Cast.new_expr(target_dtype, [inner]));
             }
             return None;
@@ -269,105 +333,25 @@ impl ExpressionConverter {
         input: &Schema,
         output: Option<&Schema>,
     ) -> Result<ProcessedProjection> {
-        #[cfg(feature = "vortex")]
-        {
-            let mut mode = IntMathMode::None;
-            if output.is_some() {
-                for item in exprs.iter() {
-                    mode = mode.merge(Self::integer_math_mode(&item.expr, input)?);
-                    if mode == IntMathMode::Mixed {
-                        break;
-                    }
-                }
-            }
-            let effective_output = if mode == IntMathMode::Mixed {
-                None
-            } else {
-                output
-            };
-            if mode == IntMathMode::AllWrapping && effective_output.is_some() {
-                let mut processed =
-                    vortex_projection(&self.0, exprs.clone(), input, effective_output)?;
-                if let Ok(ref_dtype) = self.0.arrow().from_arrow_schema(input)
-                    && let Some(rewritten) =
-                        rewrite_wrapping_int_math(processed.scan_projection.clone(), &ref_dtype)
-                {
-                    processed.scan_projection = rewritten;
-                    return Ok(processed);
-                }
-                // Never return checked Vortex `Numeric` for wrapping integer math; fall back
-                // to raw column projection so DataFusion evaluates the expression safely.
-                return vortex_projection(&self.0, exprs, input, None);
-            }
-            vortex_projection(&self.0, exprs, input, effective_output)
-        }
-        #[cfg(not(feature = "vortex"))]
-        {
-            let _ = output;
-            let mut indices = exprs
-                .iter()
-                .flat_map(|p| collect_columns(&p.expr))
-                .map(|c| c.index())
-                .collect::<Vec<_>>();
-            indices.sort_unstable();
-            indices.dedup();
-            let schema = input.project(&indices)?;
-            let fields = schema
-                .fields()
-                .iter()
-                .map(|field| {
-                    let name = field.name().as_str();
-                    (name, col(name))
-                })
-                .collect::<Vec<_>>();
-            Ok(ProcessedProjection {
-                scan_projection: pack(fields, Nullability::NonNullable),
-                scan_reference_schema: schema,
-                leftover_projection: exprs,
-            })
-        }
+        let split = match output {
+            Some(schema) => self.split_projection(exprs, input, schema)?,
+            None => self.no_pushdown_projection(exprs, input)?,
+        };
+        Ok(ProcessedProjection {
+            scan_projection: split.scan_projection,
+            scan_reference_schema: split.scan_reference_schema,
+            leftover_projection: split.leftover_projection,
+        })
     }
 }
 
-#[cfg(feature = "vortex")]
-fn vortex_projection(
-    session: &VortexSession,
-    exprs: ProjectionExprs,
-    input: &Schema,
-    output: Option<&Schema>,
-) -> Result<ProcessedProjection> {
-    use vortex_datafusion::convert::{
-        DefaultExpressionConverter, ExpressionConverter as VortexExpressionConverter,
-    };
-    let converter = DefaultExpressionConverter::new(session.clone());
-    let split = match output {
-        Some(schema) => converter.split_projection(exprs, input, schema)?,
-        None => converter.no_pushdown_projection(exprs, input)?,
-    };
-    Ok(ProcessedProjection {
-        scan_projection: split.scan_projection,
-        scan_reference_schema: split.scan_reference_schema,
-        leftover_projection: split.leftover_projection,
-    })
-}
-
-fn is_infallible_int_cast(src: &arrow_schema::DataType, dst: &arrow_schema::DataType) -> bool {
-    use arrow_schema::DataType::*;
-    if src == dst {
-        return true;
+impl VortexExpressionConverter for ExpressionConverter {
+    // The default projection splitter calls this for each output before deduplication.
+    fn try_convert(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+    ) -> Result<Option<Expression>> {
+        self.try_convert(expr, schema)
     }
-    matches!(
-        (src, dst),
-        (Int8, Int16 | Int32 | Int64 | Float32 | Float64)
-            | (Int16, Int32 | Int64 | Float32 | Float64)
-            | (Int32, Int64 | Float32 | Float64)
-            | (Int64, Float32 | Float64)
-            | (
-                UInt8,
-                UInt16 | UInt32 | UInt64 | Int16 | Int32 | Int64 | Float32 | Float64
-            )
-            | (UInt16, UInt32 | UInt64 | Int32 | Int64 | Float32 | Float64)
-            | (UInt32, UInt64 | Int64 | Float32 | Float64)
-            | (UInt64, Float32 | Float64)
-    )
 }

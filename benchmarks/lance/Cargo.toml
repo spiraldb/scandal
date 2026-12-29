@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "lance-benchmark"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[example]]
+name = "lance_native"
+path = "main.rs"
+
+[dependencies]
+rustix = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+lance = { version = "=15.0.0", default-features = false }
+datafusion = "55"

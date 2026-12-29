@@ -1,275 +1,45 @@
-//! Direct Vortex [`DictArray`] emission when in-memory Parquet page headers prove all touched
-//! data pages are dictionary-encoded, even when writers (e.g. DuckDB) omit `encoding_stats`.
-
-use std::ops::Range;
-use std::sync::Arc;
-
-use parquet::basic::Type as PhysicalType;
-use parquet::column::page::{Page, PageReader};
-use parquet::file::metadata::ColumnChunkMetaData;
-use parquet::schema::types::ColumnDescPtr;
-use scandal::plan::RowSet;
-use vortex_array::arrays::{DictArray, PrimitiveArray};
-use vortex_array::dtype::DType;
-use vortex_array::{ArrayRef, Canonical, IntoArray};
+//! Decode dictionary codes for the selected rows.
+use crate::pages::{HybridRleDecoder, PageValidity};
 use vortex_buffer::filter::append_filtered;
 use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef, BufferMut};
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
-use super::decode::finalize_validity;
-use super::stream::{PageSelectionPlan, page_overlaps_selection, page_selection};
-use crate::chunk::{data_page_encodings, uses_dictionary};
-use crate::pages::array_reader::SingleColumnRowGroup;
+use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::hybrid_codes::{SelectedCodes, scatter_slice_into};
-use crate::pages::{
-    DecodedDictValues, DefLevelSplitter, HybridRleDecoder, PageValidity, ParquetDictDecoder,
-};
 
-/// Upfront metadata check for [`SingleColumnRowGroup::try_decode_dict_array`].
-fn col_meta_may_be_dictionary_encoded(
-    col_meta: &ColumnChunkMetaData,
-    is_full_row_group: bool,
-) -> bool {
-    if col_meta.dictionary_page_offset().is_none() {
-        return false;
+fn unpack(encoded: &[u8], count: usize, scratch: &mut BufferMut<u32>) -> VortexResult<()> {
+    let (&width, stream) = encoded
+        .split_first()
+        .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
+    if scratch.capacity() < count {
+        *scratch = CodeStorage::acquire(count);
     }
-    let mut stats = data_page_encodings(col_meta).peekable();
-    if stats.peek().is_some() {
-        return if is_full_row_group {
-            stats.all(uses_dictionary)
-        } else {
-            stats.any(uses_dictionary)
-        };
-    }
-    col_meta.encodings().any(uses_dictionary)
+    scratch.clear();
+    HybridRleDecoder::decode_u32_append(stream, width, count, None, scratch)
 }
 
-impl SingleColumnRowGroup<'_> {
-    /// Emits a Vortex [`DictArray`] directly when actual in-memory page headers prove all touched
-    /// data pages are dictionary-encoded (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`), without
-    /// requiring `ColumnMetaData.encoding_stats`.
-    ///
-    /// Pre-scans resident Thrift page headers before decompressing any page so mixed dict+`PLAIN`
-    /// columns decline cleanly with zero wasted decompression.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_decode_dict_array(
-        &self,
-        allocator: &BufferAllocatorRef,
-        descr: &ColumnDescPtr,
-        dtype: &DType,
-        rows: &RowSet,
-        runs: Option<&[Range<u64>]>,
-        mut page_start: u64,
-        expected_count: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
-        let is_full_row_group = u64::try_from(expected_count).ok() == Some(self.rg_rows);
-        if descr.physical_type() == PhysicalType::INT96
-            || !col_meta_may_be_dictionary_encoded(self.col_meta, is_full_row_group)
-        {
-            return Ok(None);
-        }
-        if expected_count == 0 {
-            return Ok(Some(Canonical::empty(dtype).into_array()));
-        }
-
-        let max_def_level = descr.max_def_level();
-        let mut reader = self
-            .page_reader_borrowed()
-            .map_err(|e| vortex_err!("{e}"))?;
-
-        let has_cached_dict = self
-            .shared_dict_values
-            .as_ref()
-            .is_some_and(|c| c.get().is_some());
-        // Zero-decompress Thrift header pre-scan over all touched pages prevents double
-        // decompression on mixed dict+PLAIN columns before decompressing a single page.
-        if !reader.all_touched_data_pages_dictionary(
-            self.last_needed_row,
-            has_cached_dict,
-            |p_start, p_end| {
-                page_overlaps_selection(
-                    rows,
-                    runs,
-                    self.window_range.start,
-                    self.first_needed_row,
-                    self.last_needed_row,
-                    p_start,
-                    p_end,
-                )
-            },
-        ) {
-            return Ok(None);
-        }
-
-        let mut dict: Option<Arc<DecodedDictValues>> = self
-            .shared_dict_values
-            .as_ref()
-            .and_then(|c| c.get().map(Arc::clone));
-        let mut saved_dict_page: Option<Page> = None;
-        let mut codes: BufferMut<u32> = allocator.with_capacity(expected_count);
-        let mut scratch: BufferMut<u32> = BufferMut::empty();
-        let mut validity: Option<BitBufferMut> = None;
-
-        while page_start < self.last_needed_row {
-            let Some(meta) = reader.peek_next_page().map_err(|e| vortex_err!("{e}"))? else {
-                break;
-            };
-            if meta.is_dict {
-                if reader.supports_deferred_dictionary() {
-                    reader.skip_next_page().map_err(|e| vortex_err!("{e}"))?;
-                } else {
-                    saved_dict_page = reader.get_next_page().map_err(|e| vortex_err!("{e}"))?;
-                }
-                continue;
-            }
-            let Some(n) = meta.num_rows.or(meta.num_levels) else {
-                return Ok(None);
-            };
-            vortex_ensure!(
-                n as u64 <= self.rg_rows.saturating_sub(page_start),
-                "Invalid Parquet page row count {n}"
-            );
-            if n == 0 {
-                reader.skip_next_page().map_err(|e| vortex_err!("{e}"))?;
-                continue;
-            }
-            let page_end = page_start + n as u64;
-            let plan = page_selection(
-                rows,
-                runs,
-                self.window_range.start,
-                self.first_needed_row,
-                self.last_needed_row,
-                page_start,
-                page_end,
-            );
-            page_start = page_end;
-
-            if matches!(plan, PageSelectionPlan::Skip) {
-                reader.skip_next_page().map_err(|e| vortex_err!("{e}"))?;
-                continue;
-            }
-
-            if let Some(enc) = reader.peek_next_encoding()
-                && !uses_dictionary(enc)
-            {
-                return Ok(None);
-            }
-
-            let page = reader
-                .get_next_page()
-                .map_err(|e| vortex_err!("{e}"))?
-                .ok_or_else(|| vortex_err!("Missing selected Parquet data page"))?;
-            vortex_ensure!(
-                page.is_data_page() && page.num_values() as usize == n,
-                "Parquet page row count mismatch"
-            );
-            if !uses_dictionary(page.encoding()) {
-                return Ok(None);
-            }
-
-            let dict_ref = match &dict {
-                Some(d) => d,
-                None => {
-                    let Some(dict_page) =
-                        self.resolve_raw_dict_page(&mut reader, &mut saved_dict_page)?
-                    else {
-                        return Ok(None);
-                    };
-                    let decoded = Arc::new(ParquetDictDecoder::decode_dictionary_page(
-                        &dict_page, descr, dtype,
-                    )?);
-                    if let Some(slot) = &self.shared_dict_values {
-                        let _ = slot.set(Arc::clone(&decoded));
-                    }
-                    dict.insert(decoded)
-                }
-            };
-
-            let (encoded, page_valid) = DefLevelSplitter::split_flat_page(&page, max_def_level)?;
-            append_dict_codes_from_page(
-                &encoded,
-                n,
-                &page_valid,
-                dict_ref.len(),
-                &plan,
-                expected_count,
-                &mut codes,
-                &mut scratch,
-                &mut validity,
-            )?;
-        }
-
-        vortex_ensure!(
-            codes.len() == expected_count,
-            "DictArray decoder produced {} rows, expected {expected_count}",
-            codes.len()
-        );
-        let Some(dict) = dict else {
-            return Ok(None);
-        };
-
-        let values = if !dict.needs_present_codes_for_validation() {
-            dict.resolve_values_for_codes(&[])?
-        } else if let Some(vbits) = &validity {
-            let bits = vbits.as_slice();
-            let bit_len = vbits.len();
-            let full_bytes = bit_len >> 3;
-            let rem_bits = bit_len & 7;
-            let (chunks, tail) = bits[..full_bytes].as_chunks::<8>();
-            let mut present_count = 0usize;
-            for &c in chunks {
-                present_count += u64::from_ne_bytes(c).count_ones() as usize;
-            }
-            for &b in tail {
-                present_count += b.count_ones() as usize;
-            }
-            if rem_bits != 0 {
-                present_count += (bits[full_bytes] & ((1u8 << rem_bits) - 1)).count_ones() as usize;
-            }
-            if let Some(arr) = dict.try_resolve_dense(present_count) {
-                arr
-            } else {
-                let code_slice = codes.as_slice();
-                let mut present_codes = Vec::with_capacity(present_count);
-                for (idx, &c) in code_slice.iter().enumerate() {
-                    if (bits[idx >> 3] & (1u8 << (idx & 7))) != 0 {
-                        present_codes.push(c);
-                    }
-                }
-                dict.resolve_values_for_codes(&present_codes)?
-            }
-        } else if let Some(arr) = dict.try_resolve_dense(codes.len()) {
-            arr
-        } else {
-            dict.resolve_values_for_codes(codes.as_slice())?
-        };
-
-        let final_validity = finalize_validity(validity, dtype)?;
-        let codes_arr = PrimitiveArray::new(codes.freeze(), final_validity).into_array();
-        Ok(Some(DictArray::try_new(codes_arr, values)?.into_array()))
-    }
-}
-
+/// The engine validates codes when it binds the separately decoded dictionary.
+/// Appends the codes of selected rows of one dictionary-encoded page. Null rows get code zero.
 #[expect(clippy::too_many_arguments)]
-fn append_dict_codes_from_page(
+pub fn append_dict_codes(
     encoded: &[u8],
     page_rows: usize,
     page_valid: &PageValidity,
-    dict_len: usize,
-    plan: &PageSelectionPlan,
+    slice_offset: usize,
+    slice_len: usize,
+    mask: Option<&Mask>,
     expected_count: usize,
+    allocator: &BufferAllocatorRef,
     codes: &mut BufferMut<u32>,
     scratch: &mut BufferMut<u32>,
     validity: &mut Option<BitBufferMut>,
 ) -> VortexResult<()> {
-    let selected = plan.selected_count(page_rows);
+    let selected = mask.map_or(slice_len, Mask::true_count);
     if selected == 0 {
         return Ok(());
     }
     let prior = codes.len();
-    let (slice_offset, slice_len, mask) = plan.as_slice_and_mask(page_rows);
 
     match page_valid {
         PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
@@ -277,22 +47,11 @@ fn append_dict_codes_from_page(
                 let (&width, stream) = encoded
                     .split_first()
                     .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-                HybridRleDecoder::decode_u32_append(
-                    stream,
-                    width,
-                    page_rows,
-                    Some(dict_len),
-                    codes,
-                )?;
+                HybridRleDecoder::decode_u32_append(stream, width, page_rows, None, codes)?;
             } else if selected >= (slice_offset + slice_len).div_ceil(32) {
                 let unpack_end = slice_offset + slice_len;
-                let (&width, stream) = encoded
-                    .split_first()
-                    .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-                scratch.clear();
-                HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
+                unpack(encoded, unpack_end, scratch)?;
                 let span = &scratch.as_slice()[slice_offset..unpack_end];
-                let start = codes.len();
                 match mask {
                     None => codes.extend_from_slice(span),
                     Some(Mask::Values(values)) => {
@@ -301,33 +60,17 @@ fn append_dict_codes_from_page(
                     Some(Mask::AllTrue(_)) => codes.extend_from_slice(span),
                     Some(Mask::AllFalse(_)) => return Ok(()),
                 }
-                vortex_ensure!(
-                    codes.as_slice()[start..]
-                        .iter()
-                        .all(|&code| (code as usize) < dict_len),
-                    "Selected dictionary code out of bounds (dict_len = {dict_len})"
-                );
             } else {
                 let mut cursor = SelectedCodes::new(encoded, page_rows)?;
                 match mask {
                     None => {
                         for row in slice_offset..slice_offset + slice_len {
-                            let code = cursor.code(row)?;
-                            vortex_ensure!(
-                                (code as usize) < dict_len,
-                                "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                            );
-                            codes.push(code);
+                            codes.push(cursor.code(row)?);
                         }
                     }
                     Some(mask) => {
                         for i in mask.to_bit_buffer().set_indices() {
-                            let code = cursor.code(slice_offset + i)?;
-                            vortex_ensure!(
-                                (code as usize) < dict_len,
-                                "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                            );
-                            codes.push(code);
+                            codes.push(cursor.code(slice_offset + i)?);
                         }
                     }
                 }
@@ -341,7 +84,7 @@ fn append_dict_codes_from_page(
             present_count,
         } => {
             let vbits = validity.get_or_insert_with(|| {
-                let mut b = BitBufferMut::with_capacity(expected_count);
+                let mut b = BitBufferMut::with_capacity_in(expected_count, allocator.clone());
                 b.append_n(true, prior);
                 b
             });
@@ -354,7 +97,6 @@ fn append_dict_codes_from_page(
                 encoded,
                 valid,
                 *present_count,
-                dict_len,
                 slice_offset,
                 slice_len,
                 mask,
@@ -372,7 +114,6 @@ fn append_nullable_dict_codes(
     encoded: &[u8],
     valid: &BitBuffer,
     present_count: usize,
-    dict_len: usize,
     slice_offset: usize,
     slice_len: usize,
     mask: Option<&Mask>,
@@ -381,7 +122,7 @@ fn append_nullable_dict_codes(
     out_valid: &mut BitBufferMut,
 ) -> VortexResult<()> {
     let selected = mask.map_or(slice_len, Mask::true_count);
-    if mask.is_none() {
+    let Some(mask) = mask else {
         let is_full = slice_offset == 0 && slice_len == valid.len();
         let (p_start, unpack_end, sub_valid) = if is_full {
             (0, present_count, valid.clone())
@@ -398,24 +139,9 @@ fn append_nullable_dict_codes(
             return Ok(());
         }
         if sub_present >= unpack_end.div_ceil(32) {
-            let (&width, stream) = encoded
-                .split_first()
-                .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-            scratch.clear();
-            HybridRleDecoder::decode_u32_append(
-                stream,
-                width,
-                unpack_end,
-                is_full.then_some(dict_len),
-                scratch,
-            )?;
+            unpack(encoded, unpack_end, scratch)?;
             let present = &scratch.as_slice()[p_start..unpack_end];
-            if !is_full {
-                vortex_ensure!(
-                    present.iter().all(|&c| (c as usize) < dict_len),
-                    "Dictionary code out of bounds (dict_len = {dict_len})"
-                );
-            }
+
             scatter_slice_into(&sub_valid, present, codes);
         } else {
             let mut cursor = SelectedCodes::new(encoded, present_count)?;
@@ -424,80 +150,105 @@ fn append_nullable_dict_codes(
                 0u32,
                 codes,
                 p_start,
-                |p| {
-                    let code = cursor.code(p)?;
-                    vortex_ensure!(
-                        (code as usize) < dict_len,
-                        "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                    );
-                    Ok(code)
-                },
+                |p| cursor.code(p),
             )?;
         }
         return Ok(());
-    }
+    };
 
     let unpack_end = valid.count_range(0, slice_offset + slice_len);
-    let mut prior = 0usize;
-    let mut p = 0usize;
+    let selection = mask.to_bit_buffer();
+    let present = valid.slice(slice_offset..slice_offset + slice_len);
+    let start = unpack_end - present.true_count();
+
     if selected >= unpack_end.div_ceil(32) {
-        let (&width, stream) = encoded
-            .split_first()
-            .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-        scratch.clear();
-        HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
-        let present = scratch.as_slice();
-        let mut visit = |row: usize| -> VortexResult<()> {
-            p += valid.count_range(prior, row);
-            prior = row + 1;
-            if valid.value(row) {
-                let code = present[p];
-                vortex_ensure!(
-                    (code as usize) < dict_len,
-                    "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                );
-                codes.push(code);
-                out_valid.append(true);
-                p += 1;
-            } else {
-                codes.push(0);
-                out_valid.append(false);
-            }
-            Ok(())
-        };
-        match mask {
-            None => (slice_offset..slice_offset + slice_len).try_for_each(&mut visit),
-            Some(mask) => mask
-                .to_bit_buffer()
-                .set_indices()
-                .try_for_each(|i| visit(slice_offset + i)),
-        }
+        unpack(encoded, unpack_end, scratch)?;
+        let values = scratch.as_slice();
+        gather_selected(&present, &selection, start, codes, out_valid, |i| {
+            Ok(values[i])
+        })
     } else {
         let mut cursor = SelectedCodes::new(encoded, present_count)?;
-        let mut visit = |row: usize| -> VortexResult<()> {
-            p += valid.count_range(prior, row);
-            prior = row + 1;
-            if valid.value(row) {
-                let code = cursor.code(p)?;
-                vortex_ensure!(
-                    (code as usize) < dict_len,
-                    "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                );
-                codes.push(code);
-                out_valid.append(true);
-                p += 1;
+        gather_selected(&present, &selection, start, codes, out_valid, |i| {
+            cursor.code(i)
+        })
+    }
+}
+
+/// Definition levels index the packed stream by rank. Count each word once,
+/// then rank selected rows within it, including those at unaligned slice ends.
+pub(super) fn gather_selected<T: Copy + Default + 'static>(
+    valid: &BitBuffer,
+    selected: &BitBuffer,
+    mut base: usize,
+    values: &mut BufferMut<T>,
+    validity: &mut BitBufferMut,
+    mut read: impl FnMut(usize) -> VortexResult<T>,
+) -> VortexResult<()> {
+    // Reserve both outputs once. A selected null consumes an output slot
+    // but no physical value. Only those holes need to edit the validity.
+    let count = selected.true_count();
+    let start = values.len();
+    values.push_n(T::default(), count);
+    let mut out = &mut values.as_mut_slice()[start..];
+    let first = validity.len();
+    validity.append_n(true, count);
+    let words = valid.chunks();
+    let keep = selected.chunks();
+    for (bits, mut rows) in words.iter_padded().zip(keep.iter_padded()) {
+        let n = rows.count_ones() as usize;
+        let offset = first + count - out.len();
+        let (slots, rest) = out.split_at_mut(n);
+        out = rest;
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let bit = rows & rows.wrapping_neg();
+            if bits & bit != 0 {
+                *slot = read(base + (bits & (bit - 1)).count_ones() as usize)?;
             } else {
-                codes.push(0);
-                out_valid.append(false);
+                validity.unset(offset + i);
             }
-            Ok(())
-        };
-        match mask {
-            None => (slice_offset..slice_offset + slice_len).try_for_each(&mut visit),
-            Some(mask) => mask
-                .to_bit_buffer()
-                .set_indices()
-                .try_for_each(|i| visit(slice_offset + i)),
+            rows &= rows - 1;
         }
+        base += bits.count_ones() as usize;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_codes_rank_across_unaligned_words() -> VortexResult<()> {
+        for len in [1, 63, 64, 65, 191, 256] {
+            let valid = BitBuffer::collect_bool(len + 5, |i| i % 3 != 0).slice(5..len + 5);
+            let keep = BitBuffer::collect_bool(len + 7, |i| i % 5 != 0).slice(7..len + 7);
+            let mut codes = BufferMut::empty();
+            let mut out = BitBufferMut::with_capacity(len);
+            let mut rank = 17;
+            codes.push(11);
+            out.append(true);
+            let mut expected = vec![(11, true)];
+            for (present, selected) in valid.iter().zip(keep.iter()) {
+                if selected {
+                    expected.push((if present { rank } else { 0 }, present));
+                }
+                rank += u32::from(present);
+            }
+            gather_selected(&valid, &keep, 17, &mut codes, &mut out, |i| {
+                u32::try_from(i).map_err(|e| vortex_err!("{e}"))
+            })?;
+            assert_eq!(codes.len(), expected.len());
+            assert_eq!(
+                codes
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .zip(out.freeze().iter())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        Ok(())
     }
 }

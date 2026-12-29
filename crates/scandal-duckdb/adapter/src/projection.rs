@@ -24,6 +24,7 @@ use vortex::scalar::Scalar;
 use vortex::scan::selection::Selection;
 use vortex_utils::aliases::hash_set::HashSet;
 
+use crate::convert::ConvertCtx;
 use crate::convert::FilterConjuncts;
 use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
@@ -59,7 +60,7 @@ pub struct DuckdbField {
 }
 
 impl DuckdbField {
-    /// The value DuckDB sees in this slot, including for late table filters.
+    /// The value DuckDB sees in this slot, after projection pushdown.
     pub(crate) fn expression(&self) -> Expression {
         self.projection_expr
             .clone()
@@ -88,7 +89,7 @@ pub struct ProjectionInput<'a> {
 }
 
 impl Projection {
-    pub fn new(input: ProjectionInput) -> Self {
+    pub fn new(input: ProjectionInput<'_>, positions_from_batch: bool) -> Self {
         let projection_ids: HashSet<u64> = input.projection_ids.iter().copied().collect();
         // If projection ids are empty, use column_ids.
         // See duckdb/src/planner/operator/logical_get.cpp#L168
@@ -150,7 +151,7 @@ impl Projection {
                 file_row_number_column_pos: None,
             };
         }
-        if file_row_number_column_pos.is_some() {
+        if file_row_number_column_pos.is_some() && !positions_from_batch {
             // row_idx will be moved to correct position in scan(), prepend here
             exprs.insert(0, ("file_row_number", row_idx()));
         }
@@ -203,6 +204,24 @@ fn push_filter_expr(filter_exprs: &mut Vec<Expression>, expr: &Expression) {
 }
 
 impl FilterConjuncts {
+    pub(crate) fn collect_multi<'a>(
+        &mut self,
+        filters: &TableFilterSetRef,
+        field: impl Fn(u64) -> Option<&'a DuckdbField>,
+    ) -> VortexResult<()> {
+        // References are local to the filter. Map through the GET's projection
+        // to the stored columns before applying output expressions.
+        for (expr, slots) in filters.multi() {
+            let columns = slots
+                .into_iter()
+                .map(|slot| Some(col(field(slot)?.name.as_str())))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| vortex_err!("invalid multi-column filter projection"))?;
+            self.collect_bound_filter(expr, ConvertCtx::References(&columns))?;
+        }
+        Ok(())
+    }
+
     fn bind(
         mut self,
         dtype: &DType,
@@ -238,6 +257,10 @@ impl Filter {
         let mut filters = FilterConjuncts::default();
         let mut unnest_elem_filter_exprs = Vec::new();
         if let Some(filter) = table_filter_set {
+            filters.collect_multi(filter, |slot| {
+                let field = column_ids.get(usize::try_from(slot).ok()?)?;
+                column_fields.get(usize::try_from(*field).ok()?)
+            })?;
             for (idx, ex) in filter.into_iter().filter(|(idx, _)| {
                 let idx_u: usize = idx.as_();
                 !is_virtual_column(column_ids[idx_u])
@@ -253,7 +276,7 @@ impl Filter {
                     continue;
                 }
                 let field = column_fields.get(col_idx).vortex_expect("exists");
-                filters.collect_table_filter(ex, &field.expression(), dtype)?;
+                filters.collect_table_filter(ex, &field.name, dtype)?;
             }
         }
 
@@ -337,12 +360,12 @@ mod tests {
             projection_ids: &[],
             column_fields: &fields,
         };
-        assert_eq!(Projection::new(input.clone()).projection, root());
+        assert_eq!(Projection::new(input.clone(), false).projection, root());
 
         // file_row_number turns star into an explicit pack with row_idx first
         let ids = [FILE_ROW_NUMBER_COLUMN_IDX, 0, 1, 2];
         input.column_ids = &ids;
-        let result = Projection::new(input.clone());
+        let result = Projection::new(input.clone(), false);
         let expected = pack(
             [
                 ("file_row_number", row_idx()),
@@ -357,7 +380,7 @@ mod tests {
 
         input.column_ids = &[0, 1];
         assert_eq!(
-            Projection::new(input.clone()).projection,
+            Projection::new(input.clone(), false).projection,
             pack(
                 [("a", get_item("a", root())), ("b", get_item("b", root()))],
                 false.into()
@@ -366,7 +389,7 @@ mod tests {
 
         input.column_ids = &[0, 2, 2];
         assert_eq!(
-            Projection::new(input.clone()).projection,
+            Projection::new(input.clone(), false).projection,
             pack(
                 [
                     ("a", get_item("a", root())),
@@ -379,7 +402,7 @@ mod tests {
 
         input.column_ids = &[2, 1, 0];
         assert_eq!(
-            Projection::new(input.clone()).projection,
+            Projection::new(input.clone(), false).projection,
             pack(
                 [
                     ("c", get_item("c", root())),
@@ -399,7 +422,7 @@ mod tests {
             column_fields: &fields,
         };
         assert_eq!(
-            Projection::new(input).projection,
+            Projection::new(input, false).projection,
             pack(
                 [
                     ("a", lit(true)),
@@ -420,7 +443,7 @@ mod tests {
             projection_ids: &[0, 2],
             column_fields: &fields,
         };
-        let projection = Projection::new(input).projection;
+        let projection = Projection::new(input, false).projection;
         let expected = pack(
             [
                 ("a", get_item("a", root())),
@@ -436,7 +459,7 @@ mod tests {
             projection_ids: &[1],
             column_fields: &fields,
         };
-        let result = Projection::new(input);
+        let result = Projection::new(input, false);
         let frn_dtype = DType::Primitive(PType::U64, Nullability::Nullable);
         let expected = pack(
             [
@@ -453,7 +476,7 @@ mod tests {
             projection_ids: &[0, 1],
             column_fields: &fields,
         };
-        let result = Projection::new(input);
+        let result = Projection::new(input, false);
         let expected = pack(
             [
                 ("file_row_number", row_idx()),

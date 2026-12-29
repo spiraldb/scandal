@@ -10,7 +10,6 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result as DFResult, ScalarValue};
 use datafusion::logical_expr::ScalarUDF;
 use datafusion::physical_expr::expressions::{Column, Literal};
-use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{DynamicFilterTracking, PhysicalExprRef, ScalarFunctionExpr};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
@@ -294,29 +293,4 @@ pub(super) fn proves_null_element_rejected(
         return false;
     };
     bools.is_null(0) || !bools.value(0)
-}
-
-pub(super) fn is_identity_projection(
-    leftover: &ProjectionExprs,
-    scan_schema: &Schema,
-    output_schema: &Schema,
-) -> bool {
-    if scan_schema.fields().len() != output_schema.fields().len()
-        || leftover.as_ref().len() != output_schema.fields().len()
-    {
-        return false;
-    }
-    for (idx, p) in leftover.as_ref().iter().enumerate() {
-        let Some(col) = (p.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
-            return false;
-        };
-        if col.index() != idx
-            || p.alias != *output_schema.field(idx).name()
-            || scan_schema.field(idx).name() != output_schema.field(idx).name()
-            || scan_schema.field(idx).data_type() != output_schema.field(idx).data_type()
-        {
-            return false;
-        }
-    }
-    true
 }

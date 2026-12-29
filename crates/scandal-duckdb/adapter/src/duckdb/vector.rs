@@ -167,7 +167,7 @@ impl VectorRef {
         Ok(())
     }
 
-    // NOTE(ngates): vector doesn't hold its own length. Which makes writing a safe
+    // NOTE: vector doesn't hold its own length. Which makes writing a safe
     //  Rust API annoying...
     pub unsafe fn as_slice_mut<T>(&mut self, length: usize) -> &mut [T] {
         let ptr = unsafe { cpp::duckdb_vector_get_data(self.as_ptr()) };
@@ -246,13 +246,13 @@ impl VectorRef {
     }
 
     /// Assigns the element at the specified index with a string value.
-    /// FIXME(ngates): remove this.
+    /// FIXME: remove this.
     pub fn assign_string_element(&self, idx: usize, value: &CStr) {
         unsafe { cpp::duckdb_vector_assign_string_element(self.as_ptr(), idx as _, value.as_ptr()) }
     }
 
     pub fn logical_type(&self) -> LogicalType {
-        // NOTE(ngates): weirdly this function does indeed return an owned logical type.
+        // NOTE: weirdly this function does indeed return an owned logical type.
         unsafe { LogicalType::own(cpp::duckdb_vector_get_column_type(self.as_ptr())) }
     }
 

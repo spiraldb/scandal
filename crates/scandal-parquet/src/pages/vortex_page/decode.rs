@@ -3,11 +3,13 @@
 
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
+use scandal::kernel::FILTER_SLACK_BYTES;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
     BoolArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
 };
 use vortex_array::dtype::{DType, DecimalType, PType};
+use vortex_array::stats::{Precision, Stat};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, IntoArray};
 use vortex_buffer::{
@@ -28,7 +30,7 @@ use super::{ParquetPageData, ParquetPageDict, ParquetPageDictInner};
 use crate::pages::{PageValidity, PlainDecoder};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PageLayout {
+pub enum PageLayout {
     NarrowInt32(PType),
     NarrowInt64(DecimalType),
     Fixed4,
@@ -39,7 +41,7 @@ pub(super) enum PageLayout {
 }
 
 impl PageLayout {
-    pub(super) fn classify(phys: PhysicalType, type_length: i32, dtype: &DType) -> Option<Self> {
+    pub fn classify(phys: PhysicalType, type_length: i32, dtype: &DType) -> Option<Self> {
         if let DType::Extension(ext) = dtype {
             return Self::classify(phys, type_length, ext.storage_dtype());
         }
@@ -90,7 +92,7 @@ impl PageLayout {
 
 #[inline]
 #[allow(deprecated)]
-pub(super) const fn is_supported_encoding(encoding: Encoding) -> bool {
+pub const fn is_supported_encoding(encoding: Encoding) -> bool {
     matches!(
         encoding,
         Encoding::PLAIN | Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
@@ -120,10 +122,7 @@ pub(super) fn empty_canonical(dtype: &DType) -> ArrayRef {
 /// Converts accumulated validity bits into a Vortex [`Validity`] strictly matching `dtype`'s
 /// nullability invariant (rejecting actual nulls in a `NonNullable` column and compacting
 /// all-valid bitmaps).
-pub(super) fn finalize_validity(
-    validity: Option<BitBufferMut>,
-    dtype: &DType,
-) -> VortexResult<Validity> {
+pub fn finalize_validity(validity: Option<BitBufferMut>, dtype: &DType) -> VortexResult<Validity> {
     match validity {
         Some(b) => {
             let bits = b.freeze();
@@ -150,7 +149,8 @@ pub(super) fn finalize_validity(
 /// Zero-copy fast path for a single contiguous aligned `PLAIN` fixed-width or `BOOLEAN` page
 /// (including `max_def_level == 1` single-present-run pages after `buf.slice(8..)`).
 #[expect(clippy::too_many_arguments)]
-pub(super) fn try_decode_single_plain_zero_copy(
+pub fn try_decode_single_plain_zero_copy(
+    allocator: &BufferAllocatorRef,
     layout: PageLayout,
     payload: &Bytes,
     page_rows: usize,
@@ -160,7 +160,10 @@ pub(super) fn try_decode_single_plain_zero_copy(
     slice_len: usize,
     mask: Option<&Mask>,
 ) -> VortexResult<Option<ArrayRef>> {
-    if mask.is_some() || !page_valid.is_all_present() {
+    if !allocator.ptr_eq(BufferAllocatorRef::static_ref())
+        || mask.is_some()
+        || !page_valid.is_all_present()
+    {
         return Ok(None);
     }
     if layout == PageLayout::Bool {
@@ -172,7 +175,7 @@ pub(super) fn try_decode_single_plain_zero_copy(
         );
         let bits = BitBuffer::new(ByteBuffer::from(payload.slice(..expected)), page_rows)
             .slice(slice_offset..slice_offset + slice_len);
-        let validity = page_valid.to_vortex_validity(dtype.is_nullable());
+        let validity = Validity::from(dtype.nullability());
         let storage = BoolArray::new(bits, validity).into_array();
         return Ok(Some(rewrap_extension(dtype, storage)?));
     }
@@ -201,14 +204,15 @@ pub(super) fn try_decode_single_plain_zero_copy(
     if !byte_buf.is_aligned(align) {
         return Ok(None);
     }
-    let validity = page_valid.to_vortex_validity(dtype.is_nullable());
+    let validity = Validity::from(dtype.nullability());
     let storage = wrap_fixed_buffer(byte_buf, unwrap_extension_dtype(dtype), validity, true)?;
     Ok(Some(rewrap_extension(dtype, storage)?))
 }
 
 /// Single-pass multi-page accumulator eliminating `ChunkedArray::execute::<Canonical>()`
 /// double-copies, duplicate dictionary backing handles, and multi-page `PageBuffer` pinning.
-pub(super) struct PageAccumulator {
+pub struct PageAccumulator {
+    allocator: BufferAllocatorRef,
     layout: PageLayout,
     inner: AccumulatorInner,
     validity: Option<BitBufferMut>,
@@ -216,6 +220,9 @@ pub(super) struct PageAccumulator {
     expected_count: usize,
     rows: usize,
     needs_decimal_check: bool,
+    // Last proven byte prefix across contiguous PLAIN runs. None once
+    // a prefix is inconclusive or an append bypasses the check.
+    increasing: Option<u64>,
 }
 
 enum AccumulatorInner {
@@ -232,12 +239,20 @@ enum AccumulatorInner {
     },
 }
 
+/// Compressed and uncompressed page storage is scratch. Keep a reference
+/// to it only when the host uses the same allocator.
+fn output_bytes(bytes: impl Into<ByteBuffer>, allocator: &BufferAllocatorRef) -> ByteBuffer {
+    let bytes = bytes.into();
+    if allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
+        bytes
+    } else {
+        ByteBuffer::copy_from_in(bytes.as_slice(), allocator.clone())
+    }
+}
+
 impl PageAccumulator {
-    pub(super) fn new(
-        layout: PageLayout,
-        expected_count: usize,
-        allocator: &BufferAllocatorRef,
-    ) -> Self {
+    pub fn new(layout: PageLayout, expected_count: usize, allocator: &BufferAllocatorRef) -> Self {
+        // A final append_filtered can store one SIMD vector past the selected rows.
         let inner = match layout {
             PageLayout::NarrowInt32(PType::I8 | PType::U8)
             | PageLayout::NarrowInt64(DecimalType::I8)
@@ -256,12 +271,16 @@ impl PageAccumulator {
             | PageLayout::FlbaDecimal {
                 target: DecimalType::I32,
                 ..
-            } => AccumulatorInner::Fixed4(allocator.with_capacity(expected_count)),
+            } => AccumulatorInner::Fixed4(
+                allocator.with_capacity(expected_count + FILTER_SLACK_BYTES / size_of::<u32>()),
+            ),
             PageLayout::Fixed8
             | PageLayout::FlbaDecimal {
                 target: DecimalType::I64,
                 ..
-            } => AccumulatorInner::Fixed8(allocator.with_capacity(expected_count)),
+            } => AccumulatorInner::Fixed8(
+                allocator.with_capacity(expected_count + FILTER_SLACK_BYTES / size_of::<u64>()),
+            ),
             PageLayout::FlbaDecimal {
                 target: DecimalType::I128,
                 ..
@@ -283,6 +302,7 @@ impl PageAccumulator {
             }
         };
         Self {
+            allocator: allocator.clone(),
             layout,
             inner,
             validity: None,
@@ -290,6 +310,7 @@ impl PageAccumulator {
             expected_count,
             rows: 0,
             needs_decimal_check: false,
+            increasing: Some(0),
         }
     }
 
@@ -301,7 +322,7 @@ impl PageAccumulator {
     /// accumulator's pre-sized output buffer.
     #[allow(deprecated)]
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn append_page(
+    pub fn append_page(
         &mut self,
         payload: &Bytes,
         encoding: Encoding,
@@ -323,6 +344,9 @@ impl PageAccumulator {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
         );
 
+        if is_dict || mask.is_some() || matches!(page_valid, PageValidity::Nullable { .. }) {
+            self.increasing = None;
+        }
         match page_valid {
             PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
                 if is_dict {
@@ -350,7 +374,8 @@ impl PageAccumulator {
                 present_count,
             } => {
                 let vbits = self.validity.get_or_insert_with(|| {
-                    let mut b = BitBufferMut::with_capacity(expected_cap);
+                    let mut b =
+                        BitBufferMut::with_capacity_in(expected_cap, self.allocator.clone());
                     b.append_n(true, prior_rows);
                     b
                 });
@@ -363,6 +388,7 @@ impl PageAccumulator {
                             vortex_err!("Missing dictionary for dictionary-encoded ParquetPage")
                         })?;
                         Self::append_dict_nullable(
+                            &self.allocator,
                             &mut self.inner,
                             self.layout,
                             self.expected_count,
@@ -380,6 +406,7 @@ impl PageAccumulator {
                 } else {
                     self.needs_decimal_check = true;
                     Self::append_plain_nullable(
+                        &self.allocator,
                         &mut self.inner,
                         self.layout,
                         payload,
@@ -419,116 +446,46 @@ impl PageAccumulator {
         slice_len: usize,
         mask: Option<&Mask>,
     ) -> VortexResult<()> {
+        macro_rules! narrow {
+            ($out:expr, $physical:ty, $logical:ty) => {
+                append_plain_mapped(
+                    payload,
+                    page_rows,
+                    slice_offset,
+                    slice_len,
+                    mask,
+                    |chunk| {
+                        let value = <$physical>::from_le_bytes(chunk);
+                        match <$logical>::try_from(value) {
+                            Ok(narrow) => (narrow as _, true),
+                            Err(_) => (0, false),
+                        }
+                    },
+                    $out,
+                )
+            };
+        }
         match (&mut self.inner, self.layout) {
             (AccumulatorInner::Fixed1(out), PageLayout::NarrowInt32(PType::I8)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 4]| {
-                        let v = i32::from_le_bytes(c);
-                        i8::try_from(v)
-                            .map(i8::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT32 value {v} exceeds I8 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i32, i8)
             }
             (AccumulatorInner::Fixed1(out), PageLayout::NarrowInt32(PType::U8)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 4]| {
-                        let v = i32::from_le_bytes(c);
-                        u8::try_from(v.cast_unsigned())
-                            .map_err(|_| vortex_err!("INT32 value {v} exceeds U8 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i32, u8)
             }
             (AccumulatorInner::Fixed2(out), PageLayout::NarrowInt32(PType::I16)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 4]| {
-                        let v = i32::from_le_bytes(c);
-                        i16::try_from(v)
-                            .map(i16::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT32 value {v} exceeds I16 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i32, i16)
             }
             (AccumulatorInner::Fixed2(out), PageLayout::NarrowInt32(PType::U16)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 4]| {
-                        let v = i32::from_le_bytes(c);
-                        u16::try_from(v.cast_unsigned())
-                            .map_err(|_| vortex_err!("INT32 value {v} exceeds U16 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i32, u16)
             }
             (AccumulatorInner::Fixed1(out), PageLayout::NarrowInt64(DecimalType::I8)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 8]| {
-                        let v = i64::from_le_bytes(c);
-                        i8::try_from(v)
-                            .map(i8::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT64 value {v} exceeds I8 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i64, i8)
             }
             (AccumulatorInner::Fixed2(out), PageLayout::NarrowInt64(DecimalType::I16)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 8]| {
-                        let v = i64::from_le_bytes(c);
-                        i16::try_from(v)
-                            .map(i16::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT64 value {v} exceeds I16 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i64, i16)
             }
             (AccumulatorInner::Fixed4(out), PageLayout::NarrowInt64(DecimalType::I32)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 8]| {
-                        let v = i64::from_le_bytes(c);
-                        i32::try_from(v)
-                            .map(i32::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT64 value {v} exceeds I32 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i64, i32)
             }
             (AccumulatorInner::Fixed4(out), PageLayout::Fixed4) => append_plain_fixed(
                 payload,
@@ -654,21 +611,14 @@ impl PageAccumulator {
                 let buf_idx = u32::try_from(buffers.len())
                     .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
                 let any_non_inlined = match mask {
-                    None if slice_offset == 0 && slice_len == page_rows => {
-                        PlainDecoder::append_plain_views_fused(
-                            payload,
-                            &PageValidity::NonNullable(page_rows),
-                            buf_idx,
-                            utf8,
-                            views,
-                        )?
-                    }
-                    None => PlainDecoder::append_selected_views(
+                    None => PlainDecoder::append_plain_range(
                         payload,
-                        slice_offset..slice_offset + slice_len,
+                        slice_offset,
+                        slice_len,
                         buf_idx,
                         utf8,
                         views,
+                        &mut self.increasing,
                     )?,
                     Some(mask) => PlainDecoder::append_selected_views(
                         payload,
@@ -679,7 +629,7 @@ impl PageAccumulator {
                     )?,
                 };
                 if any_non_inlined {
-                    buffers.push(ByteBuffer::from(payload.clone()));
+                    buffers.push(output_bytes(payload.clone(), &self.allocator));
                 }
                 Ok(())
             }
@@ -780,7 +730,7 @@ impl PageAccumulator {
                     None => {
                         let idx = u32::try_from(buffers.len())
                             .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
-                        buffers.push(backing.clone());
+                        buffers.push(output_bytes(backing.clone(), &self.allocator));
                         *dict_buf_idx = Some(idx);
                         idx
                     }
@@ -807,6 +757,7 @@ impl PageAccumulator {
 
     #[expect(clippy::too_many_arguments)]
     fn append_plain_nullable(
+        allocator: &BufferAllocatorRef,
         inner: &mut AccumulatorInner,
         layout: PageLayout,
         payload: &Bytes,
@@ -1122,7 +1073,7 @@ impl PageAccumulator {
                     }
                 };
                 if any_non_inlined {
-                    buffers.push(ByteBuffer::from(payload.clone()));
+                    buffers.push(output_bytes(payload.clone(), allocator));
                 }
                 Ok(())
             }
@@ -1132,6 +1083,7 @@ impl PageAccumulator {
 
     #[expect(clippy::too_many_arguments)]
     fn append_dict_nullable(
+        allocator: &BufferAllocatorRef,
         inner: &mut AccumulatorInner,
         layout: PageLayout,
         expected_count: usize,
@@ -1239,7 +1191,7 @@ impl PageAccumulator {
                     None => {
                         let idx = u32::try_from(buffers.len())
                             .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
-                        buffers.push(backing.clone());
+                        buffers.push(output_bytes(backing.clone(), allocator));
                         *dict_buf_idx = Some(idx);
                         idx
                     }
@@ -1266,7 +1218,7 @@ impl PageAccumulator {
         }
     }
 
-    pub(super) fn finish(
+    pub fn finish(
         self,
         dtype: &DType,
         explicit_validity: Option<Validity>,
@@ -1309,10 +1261,12 @@ impl PageAccumulator {
             )?,
             AccumulatorInner::Bool(out) => BoolArray::new(out.freeze(), validity).into_array(),
             AccumulatorInner::ByteArray { views, buffers, .. } => {
+                let sorted = self.increasing.is_some()
+                    && matches!(validity, Validity::NonNullable | Validity::AllValid);
                 // SAFETY: Every view's buffer_index, offset, and UTF-8 validity was validated
                 // against `buffers` during `append_page`, and `finalize_validity` guaranteed
                 // `validity` matches `storage_dtype.nullability()`.
-                unsafe {
+                let array = unsafe {
                     VarBinViewArray::new_unchecked(
                         views.freeze(),
                         buffers.into(),
@@ -1320,7 +1274,13 @@ impl PageAccumulator {
                         validity,
                     )
                 }
-                .into_array()
+                .into_array();
+                if sorted {
+                    array
+                        .statistics()
+                        .set(Stat::IsSorted, Precision::Exact(true.into()));
+                }
+                array
             }
         };
         rewrap_extension(dtype, storage)
@@ -1366,6 +1326,7 @@ pub(super) fn decode_page(
     let page_valid = PageValidity::NonNullable(data.page_rows);
     if data.encoding == Encoding::PLAIN
         && let Some(zero_copy) = try_decode_single_plain_zero_copy(
+            allocator,
             layout,
             &data.payload,
             data.page_rows,

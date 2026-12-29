@@ -1,5 +1,5 @@
-//! Exact COUNT(DISTINCT) for Int64. Each accumulator owns its keys until it
-//! exports a partial. Only the final aggregation may replace a set by its size.
+//! Exact Int64 sets for partial DISTINCT aggregates. DataFusion merges the sets
+//! and computes the final count, sum or average.
 
 use std::sync::Arc;
 
@@ -8,17 +8,21 @@ use arrow_schema::DataType;
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use rustc_hash::FxHashSet;
-use scandal::plan::{AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable};
-use vortex_array::arrays::PrimitiveArray;
+use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
+use vortex_array::aggregate_fn::{
+    AggregateArgs, AggregateFnId, AggregateFnVTable, EmptyOptions as AggregateEmptyOptions,
+};
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{Dict, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::registry::CachedId;
 
-use super::partial::MAX_INPUT_ROWS;
-use crate::provider::vortex_to_df_err;
+use crate::to_df;
 
 #[derive(Clone, Debug)]
 pub(super) struct DistinctCount;
@@ -41,10 +45,7 @@ impl DistinctCount {
         Ok(words)
     }
 
-    pub(super) fn key_count(scalar: &Scalar) -> VortexResult<usize> {
-        Ok(Self::words(scalar)?.len())
-    }
-
+    #[cfg(test)]
     pub(super) fn extend_set(scalar: &Scalar, out: &mut FxHashSet<i64>) -> VortexResult<()> {
         let words = Self::words(scalar)?;
         for &word in words {
@@ -57,7 +58,7 @@ impl DistinctCount {
         i64::try_from(len).map_err(|_| vortex_err!("COUNT(DISTINCT) exceeds Int64"))
     }
 
-    /// Convert one Vortex partial to DataFusion's single-row `List<Int64>` state.
+    /// Convert one partial to the list type of the final accumulator.
     /// Zero-copies aligned little-endian buffers directly into Arrow `ScalarBuffer<i64>`.
     pub(super) fn arrow_state(scalar: &Scalar, target: &DataType) -> DFResult<ArrowArrayRef> {
         let DataType::List(field) = target else {
@@ -81,11 +82,8 @@ impl DistinctCount {
             ));
         }
         let num_keys = bytes.len() / size_of::<i64>();
-        if num_keys > MAX_INPUT_ROWS.get() {
-            return Err(DataFusionError::Internal(
-                "DISTINCT partial exceeds the scan input window".into(),
-            ));
-        }
+        // The producer bounds each partial (one window or one decoded
+        // batch). Arrow List offsets impose the common representation limit.
         let end = i32::try_from(num_keys).map_err(|_| {
             DataFusionError::Execution("DISTINCT state exceeds Arrow List capacity".into())
         })?;
@@ -94,36 +92,13 @@ impl DistinctCount {
                 Buffer::<i64>::from_byte_buffer(bytes.clone()).into_arrow_scalar_buffer();
             Int64Array::new(scalar_buf, None)
         } else {
-            let words = Self::words(scalar).map_err(vortex_to_df_err)?;
+            let words = Self::words(scalar).map_err(to_df)?;
             Int64Array::from_iter_values(words.iter().copied().map(i64::from_le_bytes))
         };
         Ok(Arc::new(ListArray::try_new(
             Arc::clone(field),
             OffsetBuffer::new(vec![0, end].into()),
-            Arc::new(values),
-            None,
-        )?))
-    }
-
-    /// Convert an in-memory `FxHashSet<i64>` directly into DataFusion's single-row `List<Int64>`
-    /// state without any intermediate `Scalar::binary` serialization.
-    pub(super) fn arrow_state_from_set(
-        keys: &FxHashSet<i64>,
-        target: &DataType,
-    ) -> DFResult<ArrowArrayRef> {
-        let DataType::List(field) = target else {
-            return Err(DataFusionError::Internal(format!(
-                "Expected List<Int64> DISTINCT state, got {target}"
-            )));
-        };
-        let end = i32::try_from(keys.len()).map_err(|_| {
-            DataFusionError::Execution("DISTINCT state exceeds Arrow List capacity".into())
-        })?;
-        let values = Int64Array::from_iter_values(keys.iter().copied());
-        Ok(Arc::new(ListArray::try_new(
-            Arc::clone(field),
-            OffsetBuffer::new(vec![0, end].into()),
-            Arc::new(values),
+            super::partial_array(Arc::new(values), field.data_type())?,
             None,
         )?))
     }
@@ -184,8 +159,6 @@ impl AggregateFnVTable for DistinctCount {
         _: AggregateArgs<'_, Self::Options>,
         partial: &Self::Partial,
     ) -> VortexResult<Scalar> {
-        #[cfg(test)]
-        tests::observe(partial);
         if cfg!(target_endian = "little") {
             let mut buf = BufferMut::<i64>::with_capacity(partial.len());
             buf.extend(partial.iter().copied());
@@ -207,6 +180,34 @@ impl AggregateFnVTable for DistinctCount {
 
     fn is_saturated(&self, _: AggregateArgs<'_, Self::Options>, _: &Self::Partial) -> bool {
         false
+    }
+
+    fn try_accumulate(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        partial: &mut Self::Partial,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        if !batch.is::<Dict>() {
+            return Ok(false);
+        }
+        // DISTINCT keys use the dictionary coverage proof, or collect hit
+        // codes when filtered. The set still coalesces duplicate entries.
+        let key = BoundExpression::new_root(batch.dtype().clone());
+        let groups = AtomicGroupByCardinalityPolicy::new().group(batch, &[key], &[], ctx)?;
+        let groups = groups.execute::<StructArray>(ctx)?;
+        let values = groups
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(ctx)?;
+        self.accumulate(
+            args,
+            partial,
+            &Columnar::Canonical(Canonical::Primitive(values)),
+            ctx,
+        )?;
+        Ok(true)
     }
 
     fn accumulate(
@@ -283,74 +284,29 @@ impl AggregateFnVTable for DistinctCount {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use vortex_array::arrays::DictArray;
 
-    use scandal::operator::scan::ScanRequest;
-    use scandal::operator::scan::{Scan, ScanOrder, ScanWorkerProgress};
-    use scandal::plan::{AggRequest, AggregateFnVTableExt, RowIdLeaf};
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
 
     use super::*;
 
-    // The inline driver runs on this thread. Observe the actual hash table
-    // before serialization, independent of the consumer's output buffers.
-    thread_local! {
-        static PEAK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-    }
-
-    pub(super) fn observe(keys: &FxHashSet<i64>) {
-        let (count, capacity) = PEAK.get();
-        PEAK.set((count.max(keys.len()), capacity.max(keys.capacity())));
-    }
-
     #[test]
-    fn cardinality_growth_produces_more_states_at_constant_capacity() -> VortexResult<()> {
-        let mut first_capacity = None;
-        for windows in [1, 128] {
-            PEAK.set((0, 0));
-            let rows = windows * MAX_INPUT_ROWS.get();
-            let root = RowIdLeaf::new_i64(0, rows as u64).into_plan();
-            let request = AggRequest::root(
-                root.dtype().clone(),
-                DistinctCount.bind(AggregateEmptyOptions),
-            );
-            let request =
-                ScanRequest::new(None, scandal::plan::Emit::scalar_aggregate(vec![request]))
-                    .with_reorderable_aggregates(|req| req.func().is::<DistinctCount>());
-            let scan = Scan::builder(root, request, ScanOrder::Unordered)?
-                .start_partials(MAX_INPUT_ROWS)?;
-            let mut worker = scan.worker();
-            let mut ctx = ExecutionCtx::new(scan.session().clone());
-            let mut emitted = 0;
-            let mut total = 0;
-            loop {
-                match worker.step()? {
-                    ScanWorkerProgress::Compute(work) => {
-                        worker.complete(work.execute())?;
-                        continue;
-                    }
-                    ScanWorkerProgress::Batch(batch) => {
-                        let row = batch.execute_scalar(0, &mut ctx)?;
-                        let value = row
-                            .as_struct()
-                            .field_by_idx(0)
-                            .ok_or_else(|| vortex_err!("Missing set"))?;
-                        let keys = DistinctCount::words(&value)?;
-                        assert!(keys.len() <= MAX_INPUT_ROWS.get());
-                        total += keys.len();
-                        emitted += 1;
-                    }
-                    ScanWorkerProgress::Yield => {}
-                    ScanWorkerProgress::Done => break,
-                    _ => vortex_bail!("Resident input requested I/O"),
-                }
-            }
-            let (peak, capacity) = PEAK.get();
-            eprintln!("unique={rows} partials={emitted} peak_keys={peak} peak_capacity={capacity}");
-            assert_eq!(total, rows);
-            assert!(emitted >= windows);
-            assert_eq!(peak, MAX_INPUT_ROWS.get());
-            assert_eq!(capacity, *first_capacity.get_or_insert(capacity));
-        }
+    fn dictionary_distinct_counts_only_referenced_non_null_values() -> VortexResult<()> {
+        let values =
+            PrimitiveArray::from_option_iter([Some(-1i64), None, Some(7), Some(-1), Some(9)])
+                .into_array();
+        let codes =
+            PrimitiveArray::from_option_iter([Some(3u8), Some(0), Some(1), None, Some(4), Some(3)])
+                .into_array();
+        let dict = DictArray::try_new(codes, values)?.into_array();
+        let mut ctx = ExecutionCtx::new(crate::default_scandal_session());
+        let mut acc = DistinctCount
+            .bind(AggregateEmptyOptions)
+            .accumulator(dict.dtype())?;
+        acc.accumulate(&dict, &mut ctx)?;
+        let mut keys = FxHashSet::default();
+        DistinctCount::extend_set(&acc.flush()?, &mut keys)?;
+        assert_eq!(keys, [-1i64, 9].into_iter().collect());
         Ok(())
     }
 }

@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use itertools::Itertools;
+use scandal::condition::membership::in_list_of;
 use tracing::debug;
 use vortex::buffer::Buffer;
 use vortex::dtype::DType;
@@ -13,9 +14,9 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex::expr::Expression;
 use vortex::expr::and_collect;
+use vortex::expr::col;
 use vortex::expr::dynamic_with_mode;
 use vortex::expr::get_item;
-use vortex::expr::in_list_of_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
 use vortex::expr::lit;
@@ -28,6 +29,7 @@ use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use super::compare::compare;
 use super::compare::compare_mode;
+use super::expr::ConvertCtx;
 use super::expr::try_from_bound_expression_with_col_sub;
 use crate::cpp::DUCKDB_VX_EXPR_TYPE;
 use crate::duckdb::DynamicFilter;
@@ -66,7 +68,18 @@ impl FilterConjuncts {
         }
     }
 
+    // DuckDB binds static and dynamic table filters to storage before it
+    // pushes a projection. Never substitute a projected value here.
     pub(crate) fn collect_table_filter(
+        &mut self,
+        value: &TableFilterRef,
+        name: &str,
+        dtype: &DType,
+    ) -> VortexResult<()> {
+        self.collect_at(value, &col(name), dtype)
+    }
+
+    fn collect_at(
         &mut self,
         value: &TableFilterRef,
         col: &Expression,
@@ -75,14 +88,14 @@ impl FilterConjuncts {
         match value.as_class() {
             TableFilterClass::ConjunctionAnd(and) => {
                 for child in and.children() {
-                    self.collect_table_filter(child, col, dtype)?;
+                    self.collect_at(child, col, dtype)?;
                 }
             }
             TableFilterClass::ExpressionRef(expr) => {
-                self.collect_bound_filter(expr, Some(col), Some(dtype), None)?;
+                self.collect_bound_filter(expr, ConvertCtx::Stored(col))?;
             }
             TableFilterClass::StructExtract(name, child) => {
-                self.collect_table_filter(child, &get_item(name, col.clone()), dtype)?;
+                self.collect_at(child, &get_item(name, col.clone()), dtype)?;
             }
             TableFilterClass::Optional(child) => {
                 if let Ok(expr) = convert_term(child.as_class(), col, dtype) {
@@ -101,7 +114,7 @@ pub fn try_from_table_filter(
     scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
     let mut filters = FilterConjuncts::default();
-    filters.collect_table_filter(value, col, scope_dtype)?;
+    filters.collect_at(value, col, scope_dtype)?;
     Ok(and_collect(
         filters.required.into_iter().chain(filters.advisory),
     ))
@@ -156,16 +169,14 @@ fn convert_term(
             );
             let dtype = scalars[0].dtype().clone();
             let mode = compare_mode(&dtype);
-            in_list_of_with_mode(col.clone(), dtype, scalars, mode)?
+            in_list_of(col.clone(), dtype, scalars, mode)?
         }
         TableFilterClass::Dynamic(dynamic) => {
             dynamic_filter_expr(dynamic, col.return_dtype(scope_dtype)?, col.clone())?
         }
-        TableFilterClass::ExpressionRef(expr) => {
-            try_from_bound_expression_with_col_sub(expr, col, scope_dtype)?
-                .ok_or_else(|| vortex_err!("cannot execute DuckDB filter term {expr}"))?
-        }
-        TableFilterClass::Bloom => vortex_bail!("bloom filter table filter is not supported"),
+        TableFilterClass::ExpressionRef(expr) => try_from_bound_expression_with_col_sub(expr, col)?
+            .ok_or_else(|| vortex_err!("cannot execute DuckDB filter term {expr}"))?,
+        TableFilterClass::LegacyJoin => vortex_bail!("expected an optional join filter"),
     })
 }
 
@@ -283,7 +294,7 @@ fn intersect_virtual_filters(
 }
 
 /// Since 2.0 some filters are ExpressionRef instead of TableFilterRef
-fn try_from_v2_virtual_column_filter(
+pub(crate) fn try_from_v2_virtual_column_filter(
     expr: &ExpressionRef,
 ) -> VortexResult<(Selection, Option<Range<u64>>)> {
     // DuckDB may combine an optional row-id IN list with an opaque
@@ -293,11 +304,9 @@ fn try_from_v2_virtual_column_filter(
     {
         return intersect_virtual_filters(and.children().map(try_from_v2_virtual_column_filter));
     }
-    let Some(ExpressionClass::BoundFunction(bfn)) = expr.as_class() else {
-        return Ok((Selection::All, None));
-    };
-    let Some(inner) = bfn.optional() else {
-        return Ok((Selection::All, None));
+    let inner = match expr.as_class() {
+        Some(ExpressionClass::BoundFunction(function)) => function.optional().unwrap_or(expr),
+        _ => expr,
     };
     match inner.as_class() {
         Some(ExpressionClass::BoundOperator(op))

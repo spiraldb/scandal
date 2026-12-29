@@ -1,29 +1,25 @@
-//! Filters whose physical values or backing object differ from the scan binding.
-
+//! Bloom filters whose physical values or backing object differ from the scan binding.
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Date64Array, Int64Array, RecordBatch};
 use arrow_schema::DataType;
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::basic::Type as PhysicalType;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use vortex_array::scalar::Scalar;
+use scandal::plan::FieldOrdinal;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
-use vortex_temporal::datetime::{Date, TimeUnit};
 
-use scandal::compile::MembershipClause;
-use scandal::io::{IoLimits, IoScheduler, ObjectId, ObjectIdentity, ObjectSpec};
-use scandal::plan::{IoContext, bound};
-
-use crate::format::ParquetFile;
-use crate::metadata::pq_err;
-use crate::tests::run_sans_io;
-use crate::{ParquetBloomStore, ParquetSession};
+use crate::ParquetBloom;
+use crate::metadata::{ParquetSchemaMap, pq_err};
+use crate::pages::PageRangePlanner;
 
 const DAY_MS: i64 = 86_400_000;
 
-fn write_file(scheduler: &Arc<IoScheduler>) -> VortexResult<(Bytes, ObjectId, ParquetFile)> {
+fn write_file() -> VortexResult<(Bytes, ParquetMetaData)> {
     let dates: ArrayRef = Arc::new(Date64Array::from(vec![DAY_MS]));
     let keys: ArrayRef = Arc::new(Int64Array::from(vec![7_i64]));
     let batch = RecordBatch::try_from_iter([("date", dates), ("key", keys)])
@@ -38,86 +34,55 @@ fn write_file(scheduler: &Arc<IoScheduler>) -> VortexResult<(Bytes, ObjectId, Pa
     writer.write(&batch).map_err(pq_err)?;
     writer.close().map_err(pq_err)?;
     let bytes = Bytes::from(out);
-    let spec = ObjectSpec::new(
-        ObjectIdentity::unique("pq-unsupported-bloom"),
-        16,
-        None,
-        u64::try_from(bytes.len()).ok(),
-    );
-    let scope = scheduler.scope();
-    let mut session = scope.session();
-    let mut io = IoContext::new(&scope, &mut session);
-    let (file, _, _) = run_sans_io(
-        scheduler,
-        &bytes,
-        ParquetFile::open(&spec, ParquetSession::new(), &mut io),
-    )?;
-    Ok((bytes, scheduler.register(spec), file))
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes)
+        .map_err(pq_err)?;
+    Ok((bytes, meta))
 }
 
 #[test]
 fn date64_milliseconds_cannot_probe_int32_days() -> VortexResult<()> {
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let (bytes, object, file) = write_file(&scheduler)?;
-    let schema = file.schema_map();
-    let chunk = file.metadata().column_chunk(0, 0).map_err(pq_err)?;
+    let (_, metadata) = write_file()?;
+    let chunk = metadata.row_group(0).column(0);
     assert_eq!(chunk.column_type(), PhysicalType::INT32);
-    assert!(chunk.statistics().is_none());
     assert!(chunk.bloom_filter_offset().is_some());
+    let session = scandal::session::new_scan_session();
+    let schema =
+        ParquetSchemaMap::try_new(&Arc::new(metadata), ArrowReaderOptions::new(), &session)?;
     assert_eq!(
         schema.arrow_schema().field(0).data_type(),
         &DataType::Date64
     );
-
-    // The literal fits in i32, but the writer hashed 1, not 86_400_000.
-    let date = Scalar::extension::<Date>(TimeUnit::Milliseconds, Scalar::from(DAY_MS));
-    let column = bound::col("date", schema.vortex_dtype().clone());
-    let predicate = bound::eq(column, bound::lit(date));
-    assert_eq!(MembershipClause::extract_all(&predicate).len(), 1);
-    let store = ParquetBloomStore::new(object, Arc::clone(file.metadata()));
-    assert!(store.index_cost(0, schema, &predicate).is_none());
-    let scope = scheduler.scope();
-    let mut session = scope.session();
-    let mut io = IoContext::new(&scope, &mut session);
-    let (refuted, reads, _) = run_sans_io(
-        &scheduler,
-        &bytes,
-        store.refutes(0, schema, &predicate, &mut io, |_| 1),
-    )?;
-    assert!(!refuted);
-    assert_eq!(reads, 0);
+    // The writer hashed one day, while the literal carries 86,400,000 milliseconds.
+    assert_eq!(ParquetBloom::leaf(&schema, FieldOrdinal(0)), None);
+    assert_eq!(ParquetBloom::leaf(&schema, FieldOrdinal(1)), Some(1));
     Ok(())
 }
 
 #[test]
 fn external_chunk_offsets_do_not_address_the_footer_object() -> VortexResult<()> {
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::unlimited(), None));
-    let (bytes, object, file) = write_file(&scheduler)?;
-    let schema = file.schema_map();
-    let column = bound::col("key", schema.vortex_dtype().clone());
-    let predicate = bound::eq(column, bound::lit(7_i64));
-    let local = ParquetBloomStore::new(object, Arc::clone(file.metadata()));
-    assert!(local.index_cost(0, schema, &predicate).is_some());
-
-    // Keep the valid local offset and change only which object owns it.
-    let mut footer = file.metadata().as_ref().clone().into_builder();
-    let mut group = footer.take_row_groups().remove(0).into_builder();
-    let mut columns = group.take_columns();
-    columns[1] = columns[1]
+    let (bytes, metadata) = write_file()?;
+    let chunk = metadata.row_group(0).column(1);
+    let len = bytes.len() as u64;
+    PageRangePlanner::validate_chunk_bounds(chunk, len)?;
+    let external = chunk
         .clone()
         .into_builder()
         .set_file_path("other.parquet".to_owned())
         .build()
         .map_err(pq_err)?;
-    let group = group.set_column_metadata(columns).build().map_err(pq_err)?;
-    let metadata = footer.set_row_groups(vec![group]).build();
-    let store = ParquetBloomStore::new(object, Arc::new(metadata));
-    assert!(store.index_cost(0, schema, &predicate).is_none());
-    let scope = scheduler.scope();
-    let mut session = scope.session();
-    let mut io = IoContext::new(&scope, &mut session);
-    let (filter, reads, _) = run_sans_io(&scheduler, &bytes, store.get_or_load(0, 1, &mut io))?;
-    assert!(filter.is_none());
-    assert_eq!(reads, 0);
+    assert!(PageRangePlanner::validate_chunk_bounds(&external, len).is_err());
+    Ok(())
+}
+
+#[test]
+fn malformed_filter_is_unknown_and_not_fetched_again() -> VortexResult<()> {
+    let (bytes, metadata) = write_file()?;
+    let chunk = metadata.row_group(0).column(1);
+    let offset = chunk.bloom_filter_offset().unwrap() as usize;
+    let length = chunk.bloom_filter_length().unwrap() as usize;
+    let payload = ByteBuffer::copy_from(&bytes[offset..offset + length]);
+    assert!(ParquetBloom::decode(&payload, chunk)?.is_some());
+    assert!(ParquetBloom::decode(&payload.slice(0..2), chunk).is_err());
     Ok(())
 }

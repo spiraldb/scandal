@@ -1,0 +1,517 @@
+//! Visit each file or row group only on its planning turn.
+use super::file::order;
+use super::*;
+use crate::aggregate::ZoneFold;
+use crate::ledger::Kind;
+use crate::plan::{AnyCell, Children, SortKey};
+use pages::Found;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::{
+    IntoArray,
+    arrays::{ConstantArray, StructArray},
+    validity::Validity,
+};
+
+/// Child ordinal, scan addresses, position among visits and the declaring catalog.
+pub(super) type Group = (Option<usize>, Range<u64>, u64, Arc<catalog::Catalog>);
+
+pub(super) type Cold = Vec<(
+    Range<u64>,
+    usize,
+    Kind,
+    Arc<dyn AnyCell>,
+    (usize, Vec<Address>),
+)>;
+
+type GroupBounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
+
+#[derive(Default)]
+pub(super) struct RangeEntry {
+    groups: smallvec::SmallVec<[usize; 1]>,
+    pub(super) maps: Arc<file::Maps>,
+}
+
+/// Sequence numbers let a conjunct resume after the last table it considered
+/// even when earlier tables have retired out of order.
+#[derive(Default)]
+pub(super) struct Bounds {
+    next: usize,
+    live: BTreeMap<usize, GroupBounds>,
+    pub(super) by_range: BTreeMap<(u64, u64), RangeEntry>,
+}
+
+impl Bounds {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &GroupBounds> {
+        self.live.values()
+    }
+
+    pub(super) fn at<'a>(
+        &'a self,
+        range: &Range<u64>,
+    ) -> impl Iterator<Item = &'a GroupBounds> + use<'a> {
+        self.by_range
+            .get(&(range.start, range.end))
+            .into_iter()
+            .flat_map(|entry| &entry.groups)
+            .map(|id| &self.live[id])
+    }
+
+    pub(super) fn push(&mut self, group: GroupBounds) {
+        let range = &group.0;
+        self.by_range
+            .entry((range.start, range.end))
+            .or_default()
+            .groups
+            .push(self.next);
+        self.live.insert(self.next, group);
+        self.next += 1;
+    }
+
+    pub(super) fn retire(&mut self, range: &Range<u64>) {
+        if let Some(ids) = self.by_range.remove(&(range.start, range.end)) {
+            for id in ids.groups {
+                self.live.remove(&id);
+            }
+        }
+    }
+}
+
+/// Every new table adds independent evidence. Keep the prefix already
+/// considered by each conjunct, including inconclusive answers.
+#[derive(Default)]
+pub(in crate::execution::evaluation) struct Tables {
+    pub(super) probe: Ticket,
+    pub(super) indexes: Vec<(Range<u64>, Arc<crate::plan::Index>)>,
+    pub(super) bounds: Bounds,
+    pub(super) excluded: RowSet,
+    through: Vec<(u64, usize)>,
+    pub(super) answers: Arc<Answers>,
+    pub(super) catalog_versions: Vec<u64>,
+}
+
+impl Tables {
+    pub(in crate::execution::evaluation) fn live(&self, rows: u64) -> RowSet {
+        self.answers
+            .1
+            .iter()
+            .fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
+                rows.difference(reject)
+            })
+    }
+
+    pub(in crate::execution::evaluation) fn indexes(&mut self, node: &Plan, range: Range<u64>) {
+        for offer in node.evidence() {
+            if let crate::plan::Evidence::Index(index) = offer {
+                self.indexes.push((range.clone(), index.clone()));
+            }
+        }
+    }
+
+    pub(in crate::execution::evaluation) fn declare(
+        &mut self,
+        program: &Program,
+        rows: Range<u64>,
+        key: SortKey,
+    ) {
+        for (c, search) in program
+            .query
+            .conditions
+            .iter()
+            .zip(&mut Arc::make_mut(&mut self.answers).2)
+        {
+            if let Some(search) = search {
+                search.declare(c, rows.clone(), key)
+            }
+        }
+    }
+}
+
+impl Program {
+    /// A visit points at its declaring concat and child ordinal. Descend
+    /// resident directories without invoking a lazy file provider. Catalogs
+    /// stay in the coordinates and object scopes in which they were written.
+    pub(super) fn enter(&self, ordered: bool, scope: Scope) -> VortexResult<Vec<Group>> {
+        let mut groups = vec![];
+        self.visit(&self.plan, scope, 0, None, &mut groups)?;
+        if !self.order.is_empty() && !ordered && self.limit == u64::MAX {
+            let mut runs: Vec<_> = groups
+                .into_iter()
+                .map(|g| {
+                    let key = order::tuple(self, |i, k| {
+                        g.3.ancestors().find_map(|catalog| {
+                            order::bounds(
+                                self,
+                                catalog.keys.get(i)?.as_ref()?,
+                                catalog.local(&g.1),
+                                k,
+                            )
+                        })
+                    });
+                    (key, g)
+                })
+                .collect();
+            order::sort(self, &mut runs);
+            groups = runs.into_iter().map(|(_, g)| g).collect();
+        }
+        Ok(groups)
+    }
+
+    fn visit(
+        &self,
+        node: &Arc<Plan>,
+        mut scope: Scope,
+        base: u64,
+        parent: Option<Arc<catalog::Catalog>>,
+        groups: &mut Vec<Group>,
+    ) -> VortexResult<()> {
+        let Shape::Concat { row_ends, children } = node.shape() else {
+            groups.push((
+                None,
+                base..base + node.rows(),
+                0,
+                Arc::new(catalog::Catalog::new(node.clone(), scope, base, parent)),
+            ));
+            return Ok(());
+        };
+        self.each_order(node, |key| scope.inherit(key));
+        scope.list(node.objects());
+        scope.hold(node.held().to_vec());
+        let mut catalog = catalog::Catalog::new(node.clone(), scope, base, parent);
+        let scope = catalog.scope.clone();
+        let at = Arrived::new(&|_| None, &self.ctx, &scope);
+        for (i, column) in self
+            .query
+            .columns
+            .iter()
+            .enumerate()
+            .take(self.query.columns.len() - usize::from(self.query.deletes))
+        {
+            if self
+                .query
+                .conditions
+                .iter()
+                .any(|c| c.input.columns.contains(&i))
+            {
+                for (kind, cell) in node.zone_cells(&column.path, true) {
+                    at.missing.borrow_mut().clear();
+                    if let Some(table) = self.table(&cell, &at)
+                        && table.dtype().eq_ignore_nullability(&column.dtype)
+                    {
+                        catalog.add(self, i, &column.path, &table)?;
+                    } else if !at.missing.borrow().is_empty() {
+                        catalog.cold.push((i, kind, cell, at.missing.take()));
+                    }
+                }
+            }
+        }
+        for k in &self.order {
+            catalog.keys.push(
+                node.zone_cells(&self.query.columns[k.col].path, false)
+                    .find_map(|(_, cell)| self.table(&cell, &at)),
+            );
+        }
+        scope.keep(at.cells.take());
+        drop(at);
+        catalog.prepare(self)?;
+        let catalog = Arc::new(catalog);
+        let mut start = base;
+        for (i, end) in row_ends.iter().enumerate() {
+            let rows = start..base + end;
+            start = rows.end;
+            if rows.is_empty() {
+                continue;
+            }
+            if let Children::Resident(parts) = children
+                && let part = &parts[i]
+                && matches!(part.shape(), Shape::Concat { .. })
+                && (!part.is_dense()
+                    || part.child_objects()
+                    || catalog
+                        .ancestors()
+                        .any(|c| c.keys.first().is_some_and(Option::is_some)))
+            {
+                self.visit(
+                    part,
+                    Scope::below(&scope),
+                    rows.start,
+                    Some(catalog.clone()),
+                    groups,
+                )?;
+            } else {
+                groups.push((Some(i), rows, 0, catalog.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Tables at hand and optional evidence for tests still undecided. None if no row can
+    /// pass, which is asked before layouts are read and before any of those tables is.
+    pub(in crate::execution::evaluation) fn zone_inputs(
+        &self,
+        rows: u64,
+        found: Found,
+        at: &Arrived<'_>,
+        early: bool,
+        tables: &mut Tables,
+    ) -> VortexResult<Option<Cold>> {
+        let mut cold = vec![];
+        let mut ordinal = 0;
+        for (range, cells) in found {
+            let whole = range == (0..rows);
+            let mut warm = vec![];
+            for (i, kind, cell) in cells {
+                ordinal += 1;
+                if let Ok(value) = at.scope.available(&cell) {
+                    if let Ok(table) = value.downcast() {
+                        warm.push((i, table, kind));
+                    }
+                    continue;
+                }
+                let mut spans = vec![];
+                crate::decode::needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
+                // The parts of a file repeat what its own table says
+                // unless they came with a layout.
+                if !early && !whole && kind == Kind::TreeZones && spans.is_empty() {
+                    continue;
+                }
+                let value = self.table(&cell, at);
+                let missing = at.missing.take();
+                if let Some(table) = value {
+                    warm.push((i, table, kind));
+                } else if !missing.is_empty() {
+                    cold.push((range.clone(), i, kind, cell, (ordinal, missing)));
+                }
+            }
+            if !warm.is_empty()
+                && !tables.bounds.at(&range).any(|(_, t)| {
+                    t.len() == warm.len()
+                        && t.iter()
+                            .zip(&warm)
+                            .all(|((a, x, _), (b, y, _))| a == b && Arc::ptr_eq(x, y))
+                })
+            {
+                tables.bounds.push((range, warm))
+            }
+        }
+        // The footer can already settle a test, or another test can
+        // reject the entire file. Never subscribe to a map for those rows.
+        if early || !cold.is_empty() {
+            let answers = self.judge(tables)?;
+            let proofs = &answers.1;
+            let live = tables.live(rows);
+            if live.is_empty() {
+                return Ok(None);
+            }
+            cold.retain(|(range, i, kind, ..)| {
+                self.query.uses_zone(*i) && *kind != Kind::Membership
+                    || proofs.iter().any(|(id, accept, _)| {
+                        let test = self.query.conditions.get(*id);
+                        // The bound may first become usable after the footer.
+                        // Keeping its recipe does not subscribe to the bytes.
+                        test.input.columns.contains(i)
+                            && (*kind != Kind::Membership || test.membership().is_some())
+                            && live.difference(accept).overlaps_range(range.clone())
+                    })
+            });
+        }
+        Ok(Some(cold))
+    }
+
+    /// The partial answer of a whole file, where every row counts and the zones at hand are exact.
+    pub(super) fn answer(
+        &self,
+        rows: u64,
+        tables: &mut Tables,
+        cols: &[Column],
+        at: &Arrived<'_>,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let Output::Aggregate { keys, requests, .. } = self.query.output() else {
+            return Ok(None);
+        };
+        if rows == 0
+            || self
+                .judge(tables)?
+                .1
+                .iter()
+                .any(|(_, accept, _)| accept.len() != rows)
+        {
+            return Ok(None);
+        }
+        let mut ctx = self.ctx.clone();
+        let names = group_by_field_names(keys.len(), requests.len());
+        let mut columns = vec![];
+        for key in keys {
+            let Some(col) = self.query.columns.iter().position(|f| f.matches(key)) else {
+                return Ok(None);
+            };
+            let field = &self.query.columns[col];
+            if field.path.len() != 1 || !field.dtype.is_int() {
+                return Ok(None);
+            }
+            let Some(zone) = tables
+                .bounds
+                .iter()
+                .filter(|(r, _)| *r == (0..rows))
+                .flat_map(|(_, t)| t)
+                .find_map(|(i, t, kind)| {
+                    (*kind != Kind::Membership
+                        && *i == col
+                        && t.row_ends().as_ref() == [rows]
+                        && t.dtype().eq_ignore_nullability(&field.dtype))
+                    .then(|| t.claim(0, &mut ctx).ok())
+                    .flatten()
+                })
+            else {
+                return Ok(None);
+            };
+            // With no nulls, as many distinct values as entries proves every
+            // entry occurs exactly once in the set of groups. Codes add nothing.
+            if keys.len() == 1
+                && requests.is_empty()
+                && zone.null_count == Some(0)
+                && let Shape::Dict { values, .. } = cols[col].1.shape()
+                && let Some(count) = zone.distinct_count
+                && let Some(dict) = at
+                    .value(&values.entries().erase())
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.downcast::<Dictionary>().ok())
+                && dict.array.len() as u64 == count
+            {
+                let array = dict.array.as_ref().clone().cast(field.dtype.clone())?;
+                return Ok(Some(
+                    StructArray::try_new(
+                        names,
+                        vec![array],
+                        count as usize,
+                        Validity::NonNullable,
+                    )?
+                    .into_array(),
+                ));
+            }
+            let Some(value) = zone.key(&field.dtype, rows) else {
+                return Ok(None);
+            };
+            columns.push(ConstantArray::new(value, 1).into_array());
+        }
+        let mut fold = ZoneFold::new(requests, rows, self.plan.rows())?;
+        for (slot, req) in requests
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.is_row_count())
+        {
+            let Some((col, field)) = self
+                .query
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, f)| req.input().is_some_and(|input| f.matches(input)))
+            else {
+                return Ok(None);
+            };
+            let offers = tables.bounds.iter().flat_map(|(range, columns)| {
+                columns
+                    .iter()
+                    .filter(move |(i, _, kind)| *i == col && *kind != Kind::Membership)
+                    .map(move |(_, table, _)| (range.clone(), table.as_ref()))
+            });
+            if !fold.add(slot, req, field, offers, &mut ctx, |table, ctx| {
+                self.winning_extremum(slot, req, table, ctx)
+            })? {
+                return Ok(None);
+            }
+        }
+        fold.state.flush_group(names, columns).map(Some)
+    }
+
+    pub(super) fn cause(&self, c: &crate::condition::Condition, kind: Kind) -> Event {
+        if c.is_advice() {
+            return if self.query.top.is_some() {
+                Event::zones_top
+            } else {
+                Event::zones_join
+            };
+        }
+        match kind {
+            Kind::Membership => Event::zones_bloom,
+            Kind::Refinement => Event::zones_index,
+            _ => Event::zones_stats,
+        }
+    }
+
+    pub(in crate::execution::evaluation) fn judge(
+        &self,
+        tables: &mut Tables,
+    ) -> VortexResult<Arc<Answers>> {
+        let mut ctx = self.ctx.clone();
+        self.query.conditions.refresh();
+        let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
+        *version = 0;
+        // A catalog rejection may have stopped at the first failing test.
+        searches.resize_with(self.query.conditions.len(), || None);
+        for (i, c) in self.query.conditions.iter().enumerate() {
+            // Sample before taking the snapshot so a concurrent change
+            // can cause an extra refresh but never hide a newer bound.
+            let generation = c.revision();
+            *version += generation;
+            if i == answers.len() {
+                tables.through.push((generation, 0));
+                answers.push((c.id(), RowSet::empty(), RowSet::empty()));
+            }
+            let (seen, through) = &mut tables.through[i];
+            let (_, accept, reject) = &mut answers[i];
+            if *seen != generation || searches[i].as_ref().is_some_and(|s| !s.current(c)) {
+                (*seen, *through) = (generation, 0);
+                (*accept, *reject) = (RowSet::empty(), RowSet::empty());
+                let mut next = c.search();
+                if let (Some(old), Some(new)) = (&mut searches[i], &mut next) {
+                    new.orders = std::mem::take(&mut old.orders);
+                }
+                searches[i] = next;
+            }
+            for (range, group) in tables.bounds.live.range(*through..).map(|(_, entry)| entry) {
+                let zones: Vec<_> = group
+                    .iter()
+                    .filter(|(i, _, _)| c.input.columns.contains(i))
+                    .map(|(i, table, _)| (&self.query.columns[*i].path, &**table))
+                    .collect();
+                if zones.is_empty() {
+                    continue;
+                }
+                let ordered = if let (Some(search), [(_, table)]) = (&mut searches[i], &zones[..]) {
+                    search.zones(c, range.clone(), table, &mut ctx)?
+                } else {
+                    None
+                };
+                let proof = match ordered {
+                    Some(proof) => proof,
+                    None => c.prove_in(0, 0..range.end - range.start, &zones, &mut ctx)?,
+                };
+                let rejected = proof.reject.shifted_forward(range.start)?;
+                if !rejected.is_empty() {
+                    // A fine proof may accompany a coarser table. Charge the
+                    // joint conclusion to its finest participating grid.
+                    let (_, table, kind) = group
+                        .iter()
+                        .filter(|(i, _, _)| c.input.columns.contains(i))
+                        .max_by_key(|(_, t, _)| t.row_ends().len())
+                        .unwrap();
+                    let cause = self.cause(c, *kind);
+                    let ends = table.row_ends();
+                    rejected.difference(&tables.excluded).visit_runs(|r| {
+                        let r = r.start - range.start..r.end - range.start;
+                        let first =
+                            ends.partition_point(|&end| end < r.start) + usize::from(r.start != 0);
+                        let last = ends.partition_point(|&end| end <= r.end);
+                        cause.add(last.saturating_sub(first) as u64);
+                    });
+                    tables.excluded = tables.excluded.union(&rejected);
+                }
+                *accept = accept.union(&proof.accept.shifted_forward(range.start)?);
+                *reject = reject.union(&rejected);
+            }
+            *through = tables.bounds.next;
+        }
+        Ok(tables.answers.clone())
+    }
+}

@@ -6,11 +6,11 @@ use std::path::Path;
 use std::ptr;
 
 use cpp::duckdb_database;
+use scandal::format::Argument;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 
 use crate::TableScan;
-use crate::convert::join_filter;
 use crate::cpp;
 use crate::duckdb::Data;
 use crate::duckdb::connection::Connection;
@@ -131,7 +131,6 @@ impl Database {
 impl DatabaseRef {
     /// Register a table function. The DuckDB catalog owns the supplied factory.
     pub fn register_table_scan(&self, name: &str, scan: TableScan) -> VortexResult<()> {
-        join_filter::register(&scan.session);
         let c_name =
             CString::new(name).map_err(|_| vortex_err!("Invalid table function name: {name}"))?;
         let extension = scan
@@ -139,6 +138,26 @@ impl DatabaseRef {
             .map(CString::new)
             .transpose()
             .map_err(|_| vortex_err!("Invalid extension for {name}"))?;
+        let options = scan.source.format.options();
+        let names = options
+            .iter()
+            .map(|spec| {
+                CString::new(spec.name).map_err(|_| vortex_err!("Invalid option for {name}"))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let options = options
+            .iter()
+            .zip(&names)
+            .map(|(spec, key)| cpp::duckdb_vx_table_option {
+                name: key.as_ptr(),
+                kind: match spec.kind {
+                    Argument::String => cpp::duckdb_type::DUCKDB_TYPE_VARCHAR,
+                    Argument::Integer => cpp::duckdb_type::DUCKDB_TYPE_BIGINT,
+                    Argument::Unsigned => cpp::duckdb_type::DUCKDB_TYPE_UBIGINT,
+                },
+                required: spec.required,
+            })
+            .collect::<Vec<_>>();
         let arguments = scan.arguments;
         let replayable = scan.replayable;
         let registration = Data::from(Box::new(scan));
@@ -150,6 +169,8 @@ impl DatabaseRef {
                     extension.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     registration.into_ptr(),
                     arguments as cpp::idx_t,
+                    options.as_ptr(),
+                    options.len(),
                     replayable,
                 )
             },

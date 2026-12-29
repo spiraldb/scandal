@@ -1,0 +1,32 @@
+[package]
+name = "scandal-store"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hashbrown.workspace = true
+scandal = { path = "../scandal" }
+object_store.workspace = true
+tokio.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+url = "2"
+vortex-array.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+vortex-session.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+vortex.workspace = true
+scandal-formats = { path = "../scandal-formats" }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "time", "rt-multi-thread"] }
+futures = { workspace = true, features = ["executor"] }
+
+[lints]
+workspace = true

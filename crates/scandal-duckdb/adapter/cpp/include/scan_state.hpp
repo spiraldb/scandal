@@ -17,10 +17,14 @@ static_assert(sizeof(idx_t) == 8);
 struct VortexBindResult {
     vector<LogicalType> &return_types;
     vector<Identifier> &names;
+    vector<Value> *constants = nullptr;
+    bool union_by_name = false;
 };
 
+void plan_position_joins(Binder &binder, unique_ptr<LogicalOperator> &root, unique_ptr<LogicalOperator> &node);
+bool has_ordinality(const LogicalGet &get);
 bool is_table_scan(const BoundTableFunction &function);
-void set_table_scan_limit(FunctionData *bind_data, idx_t output_limit, idx_t estimated_matches);
+void set_table_scan_limit(FunctionData *bind_data, idx_t output_limit);
 void *table_scan_ffi_bind(const FunctionData *bind_data);
 void serialize_scan_state(Serializer &serializer, void *ffi_bind);
 void deserialize_scan_state(void *ffi_bind, const string &state, vector<LogicalType> &types);

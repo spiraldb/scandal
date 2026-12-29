@@ -3,37 +3,37 @@
 Fig.mount("fig-timeline", function (ctx) {
   var traces = {
     revenue: [
-      [0, 0, 2, "Skip H", "Manifest · UK only\nRequired country · US\nNo footer requested"],
-      [0, 1, 1, "Fold B", "Positions 2 and 3 · both pass\nExact product sum · 18,750\nPrice reads · none"],
-      [0, 4, 0, "Filter input", "P · [0, 17) · 17 bytes\nCodes, quantity, validity\nSubscriber · C and D masks"],
-      [4, 5, 1, "Masks", "C · keep 5\nD · no match\nRelease input, retain 20"],
-      [5, 9, 0, "Price", "P · [64, 72) · 8 bytes\nTriggered by C’s mask\n500 for position 5"],
-      [9, 10, 1, "Finish", "500 × 20 = 10,000\nMerge with 18,750\nOutput · 28,750"]
+      [0, 0, 2, "Skip H", "Manifest · country = UK\nRequired · country = US\nfiles_excluded += 1 (never opened)"],
+      [0, 1, 1, "Fold B", "Positions 2 and 3 · both pass\nExact Zone.sum(price) · 800\nPrice reads · none"],
+      [0, 4, 0, "Filter input", "P · [0, 17) · 17 bytes\nCodes, quantity, validity\nShared slot for C and D"],
+      [4, 5, 1, "Masks", "C · keep 5\nD · row 6 UK, row 7 NULL → empty\nRelease 17-byte input"],
+      [5, 9, 0, "Price", "P · [64, 72) · 8 bytes\nPulled after C settles\n500 for position 5"],
+      [9, 10, 1, "Finish", "Accumulate 500 + folded 800\nEmit partial SUM(price) · 1,300"]
     ],
     rank: [
-      [0, 8, 0, "H payload", "H · [0, 3456)\nAll 96 winners guaranteed\nIDs and descriptions"],
-      [0, 4, 0, "P scores", "P · [120, 152) · 32 bytes\nEight scores\nFour places remain"],
-      [4, 5, 1, "Rank", "Keep 6, 5, 3, 7\nCutoff · 70\nUnlock two gathers"],
-      [5, 9, 0, "P IDs", "P · [100, 120) · 20 bytes\n16 useful + 4 gap\nCustomer IDs"],
-      [5, 10, 0, "P text", "P · [256, 416) · 160 bytes\n128 useful + 32 gap\nFour descriptions"],
-      [10, 11, 1, "Reorder", "File order · 3, 5, 6, 7\nGather · 2, 1, 0, 3\nDeliver after H"]
+      [0, 8, 0, "H payload", "H · [0, 3456)\nAll 96 winners proved by score bounds\nIDs and descriptions pulled immediately"],
+      [0, 4, 0, "P scores", "P · [120, 152) · 32 bytes\nEight scores\nFour winner slots remain"],
+      [4, 5, 1, "Rank", "Keep 6, 5, 3, 7\nTop-N cutoff · 70\nUnlock deferred payload reads"],
+      [5, 9, 0, "P IDs", "P · [100, 120) · 20 bytes\n16 useful + 4 bytes_bridged\nCustomer IDs"],
+      [5, 10, 0, "P text", "P · [256, 416) · 160 bytes\n128 useful + 32 bytes_bridged\nFour descriptions"],
+      [10, 11, 1, "Deliver", "File order · 3, 5, 6, 7\nEmit winner batch for host sort"]
     ],
     join: [
-      [0, 4, 0, "P keys", "P · [88, 120) · 32 bytes\nHold keys for projection\nBuild side separate"],
-      [3, 3, 2, "Skip H", "Complete set · 10, 40\nH contains only 50\nDrop pending H requests"],
-      [4, 5, 1, "Probe", "Test membership\nKeep 0, 2, 5, 6\nFour candidates"],
-      [5, 9, 0, "Prefix", "P · [0, 88) · 88 bytes\nCodes, quantity, price\nLive during prefix read · 120 bytes"],
+      [0, 4, 0, "P keys", "P · [88, 120) · 32 bytes\nKeep keys for projection\nBuild side separate"],
+      [3, 3, 2, "Skip H", "Advice closed · {10, 40}\nH holds only 50\nneeds_withdrawn += 1 before pull"],
+      [4, 5, 1, "Filter", "Test membership\nKeep 0, 2, 5, 6\nFour candidates"],
+      [5, 9, 0, "Prefix", "P · [0, 88) · 88 bytes\nCodes, quantity, price\nLive bank charge · 120 bytes"],
       [9, 13, 0, "Score + text", "P · [120, 152), [160, 192)\nP · [224, 256)\n96 bytes + keys · peak 128 bytes"],
-      [13, 17, 0, "Last text", "P · [320, 384) · 64 bytes\nPositions 5 and 6\nRelease after gathering"],
-      [17, 18, 1, "Join", "Engine attaches customers\n10, 10, 10, 40\nFour joined rows"]
+      [13, 17, 0, "Last text", "P · [320, 384) · 64 bytes\nPositions 5 and 6\nRelease after projection"],
+      [17, 18, 1, "Join", "Host attaches customers\n10, 10, 10, 40\nFour joined rows"]
     ],
     wide: [
-      [0, 1, 1, "Footer", "orders-0042.parquet\nEvaluate quantity > 10\nInspect groups 17 and 18"],
-      [1, 1, 2, "Skip 17", "Footer · max(quantity) = 8\nGroup 17 cannot pass\n4.2 MiB avoided (estimate)"],
-      [1, 5, 0, "Group 18", "Read pages of quantity\nGroup 18 straddles 10\nFilter still required"],
-      [5, 7, 1, "Filter", "1,284 rows survive\nSix description page ranges\nTrigger projection"],
-      [7, 15, 0, "Read 1842", "orders-0042.parquet\nDescription · 8.2–9.4 MiB (rounded)\n6 pages · 84 KiB gap · 5 GETs saved"],
-      [15, 17, 1, "Project", "Gather 1,284 descriptions\nReturn projection\nRelease shared input"]
+      [0, 1, 1, "Footer", "orders-0042.parquet\nEvaluate quantity > 10\nInspect row groups 17 and 18"],
+      [1, 1, 2, "Skip 17", "ZoneTable · max(quantity) = 8\nGroup 17 rejected\nzones_stats += 1"],
+      [1, 5, 0, "Group 18", "Read quantity pages\nGroup 18 straddles 10\nExact filter required"],
+      [5, 7, 1, "Filter", "1,284 rows survive\nSix description page spans\nStretch settles; unlock projection"],
+      [7, 15, 0, "Read 1842", "orders-0042.parquet\nDescription · 8.2–9.4 MiB\n6 pages coalesced · 84 KiB bytes_bridged"],
+      [15, 17, 1, "Project", "Decode 1,284 descriptions\nEmit Batch\nRelease Paid input buffer"]
     ]
   };
   var selected = 4;

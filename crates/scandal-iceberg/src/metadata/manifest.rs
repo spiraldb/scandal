@@ -18,6 +18,15 @@ pub struct Manifest {
     pub added_snapshot_id: i64,
     pub first_row_id: Option<i64>,
     key_metadata: Option<ByteBuf>,
+    pub partitions: Option<Vec<Summary>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Summary {
+    pub contains_null: bool,
+    pub contains_nan: Option<bool>,
+    pub lower_bound: Option<ByteBuf>,
+    pub upper_bound: Option<ByteBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +97,24 @@ fn is_deleted_entry(value: &Value) -> bool {
 }
 
 impl SelectedSnapshot {
+    /// Register the required subset before scheduling reads. Delete manifests
+    /// can still reference files in an excluded data manifest.
+    pub fn matching_manifests(
+        &mut self,
+        bytes: &[u8],
+        mut keep: impl FnMut(&Manifest) -> bool,
+    ) -> VortexResult<Vec<Manifest>> {
+        let mut manifests = self.manifests(bytes)?;
+        let total = manifests.len();
+        manifests.retain(|m| m.content != 0 || keep(m));
+        self.pruned = total != manifests.len();
+        if !manifests.iter().any(|m| m.content == 0) {
+            manifests.clear();
+        }
+        self.expected = Some(manifests.clone());
+        Ok(manifests)
+    }
+
     /// Register the full set of prerequisites before scheduling individual manifest reads.
     pub fn manifests(&mut self, bytes: &[u8]) -> VortexResult<Vec<Manifest>> {
         let manifests: Vec<Manifest> =

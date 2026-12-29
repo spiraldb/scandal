@@ -13,6 +13,7 @@ mod vector;
 
 #[cfg(any(test, feature = "_extension"))]
 pub use dtype::FromLogicalType;
+pub(crate) use expr::ConvertCtx;
 pub use expr::PushedAggregate;
 pub use expr::can_push_expression;
 pub use expr::try_from_bound_expression;
@@ -22,6 +23,7 @@ pub use expr::try_from_projection_expression;
 pub use scalar::*;
 pub use table_filter::FilterConjuncts;
 pub use table_filter::try_from_table_filter;
+pub(crate) use table_filter::try_from_v2_virtual_column_filter;
 pub use table_filter::try_from_virtual_column_filter;
 #[cfg(feature = "_extension")]
 pub use vector::data_chunk_to_vortex;

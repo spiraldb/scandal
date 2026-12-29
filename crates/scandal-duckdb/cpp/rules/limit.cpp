@@ -6,19 +6,22 @@
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "scan_state.hpp"
 
+extern "C" bool duckdb_vx_scan_rows(const void *bind);
+extern "C" bool duckdb_vx_exact_limit(const void *bind);
+
 namespace duckdb {
 
 namespace {
 
-void ApplyScanLimit(LogicalLimit &limit, ScanLimitPass pass) {
+bool ApplyScanLimit(LogicalLimit &limit, ScanLimitPass pass) {
     if (limit.children.size() != 1 || limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE) {
-        return;
+        return false;
     }
     idx_t offset = 0;
     if (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) {
         offset = limit.offset_val.GetConstantValue();
     } else if (limit.offset_val.Type() != LimitNodeType::UNSET) {
-        return;
+        return false;
     }
 
     // Look through filters only when choosing the scan strategy. A filter
@@ -31,14 +34,12 @@ void ApplyScanLimit(LogicalLimit &limit, ScanLimitPass pass) {
         child = child->children[0].get();
     }
     if (child->type != LogicalOperatorType::LOGICAL_GET) {
-        return;
+        return false;
     }
     auto &get = child->Cast<LogicalGet>();
-    if (!is_table_scan(get.function) || !get.bind_data || get.dynamic_filters ||
-        get.table_filters.HasMultiColumnFilters() || get.extra_info.sample_options ||
-        get.row_group_order_options || get.ordinality_idx.IsValid() ||
-        get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
-        return;
+    if (!is_table_scan(get.function) || !get.bind_data || get.extra_info.sample_options ||
+        get.row_group_order_options || has_ordinality(get)) {
+        return false;
     }
 
     if (before) {
@@ -48,26 +49,29 @@ void ApplyScanLimit(LogicalLimit &limit, ScanLimitPass pass) {
         if (offset == 0) {
             get.function.late_materialization = false;
         }
-        return;
+        return false;
     }
 
-    // DuckDB still applies LIMIT and OFFSET. Bound the shared scan's
-    // output only after every required predicate has moved into the scan.
+    // Only a scan counting exact survivors can replace the host LIMIT.
+    // Keep the operator for OFFSET or any hint the host may need to recheck.
     const auto count = limit.limit_val.GetConstantValue();
-    if (count < DConstants::INVALID_INDEX - offset) {
-        const idx_t estimated = get.has_estimated_cardinality ? get.estimated_cardinality : 0;
-        set_table_scan_limit(get.bind_data.get(), count + offset, estimated);
+    if (count < DConstants::INVALID_INDEX - offset && duckdb_vx_scan_rows(table_scan_ffi_bind(get.bind_data.get()))) {
+        set_table_scan_limit(get.bind_data.get(), count + offset);
+        return offset == 0 && !get.dynamic_filters && !get.table_filters.HasFilters() &&
+               duckdb_vx_exact_limit(table_scan_ffi_bind(get.bind_data.get()));
     }
+    return false;
 }
 
 } // namespace
 
-void plan_table_scan_limits(LogicalOperator &plan, ScanLimitPass pass) {
-    if (plan.type == LogicalOperatorType::LOGICAL_LIMIT) {
-        ApplyScanLimit(plan.Cast<LogicalLimit>(), pass);
+void plan_table_scan_limits(unique_ptr<LogicalOperator> &plan, ScanLimitPass pass) {
+    if (plan->type == LogicalOperatorType::LOGICAL_LIMIT && ApplyScanLimit(plan->Cast<LogicalLimit>(), pass)) {
+        auto child = std::move(plan->children[0]);
+        plan = std::move(child);
     }
-    for (auto &child : plan.children) {
-        plan_table_scan_limits(*child, pass);
+    for (auto &child : plan->children) {
+        plan_table_scan_limits(child, pass);
     }
 }
 

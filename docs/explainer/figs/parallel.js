@@ -112,8 +112,8 @@
     var mode = Fig.seg(ctx.controls, function () { draw(); });
     Fig.stepper(ctx.root, { steps: FRAMES, initial: "last", interval: 220, onStep: function (i) { frame = i; draw(); } });
     Fig.legend(ctx.root, [
-      { label: "worker 0’s static share, run by another worker", cls: "is-claim" },
-      { label: "morsel", cls: "is-keep" },
+      { label: "seat 0’s static share, split to a peer", cls: "is-claim" },
+      { label: "work span", cls: "is-keep" },
       { label: "claim or split", cls: "is-muted" }
     ]);
 
@@ -130,10 +130,10 @@
       var now = Math.round(tMax * frame / (FRAMES - 1));
       if (frame === FRAMES - 1) now = tMax;
 
-      // Strip of the 24 morsels, coloured by state.
+      // Strip of the 24 spans, coloured by state.
       var cw = (W - padL - padR) / N_CHILD;
-      if (narrow) el("text", { x: 0, y: 12, text: "24 morsels" });
-      else el("text", { x: 0, y: stripY + 12, text: "24 morsels" });
+      if (narrow) el("text", { x: 0, y: 12, text: "24 spans" });
+      else el("text", { x: 0, y: stripY + 12, text: "24 spans" });
       R.kids.forEach(function (c, i) {
         var st = c.doneT != null && c.doneT <= now ? (moved(i, c.w) ? "is-claim" : "is-keep") : c.claimT != null && c.claimT <= now ? "is-muted" : null;
         el("rect", { x: padL + i * cw + 0.5, y: stripY, width: Math.max(1, cw - 1), height: stripH, rx: 1, "class": st, "data-cell": st ? null : "" });
@@ -180,8 +180,8 @@
     ctx.root.addEventListener("fig:select", function (ev) { if (shown) readout(shown.R, shown.other, shown.m, ev.detail ? ev.detail._w : null); });
     function readout(R, other, m, w) {
       var items = [
-        { label: m === "frontier" ? "Shared queue" : "Static partitions", value: R.wall + " steps", claim: m === "frontier" },
-        { label: m === "frontier" ? "Static partitions" : "Shared queue", value: other.wall + " steps" }
+        { label: m === "frontier" ? "Dynamic cursor" : "Static partitions", value: R.wall + " steps", claim: m === "frontier" },
+        { label: m === "frontier" ? "Static partitions" : "Dynamic cursor", value: other.wall + " steps" }
       ];
       Fig.readout(ctx.readout, items);
     }

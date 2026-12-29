@@ -1,6 +1,6 @@
 //! Parity and EXPLAIN checks for float arithmetic, grouped SUM(BIGINT)/SUM_NO_OVERFLOW,
-//! GROUP BY constant + column (CB-Q34 pattern), advisory Top-K zone ordering,
-//! EvidenceEvaluator rules, and intentionally unpushed ILIKE / integer arithmetic.
+//! GROUP BY constant + column (CB-Q34 pattern), Top-K ordering,
+//! zone proofs, and intentionally unpushed ILIKE / integer arithmetic.
 
 use super::{Database, VortexResult, assert_same, rows, tempdir};
 
@@ -71,7 +71,7 @@ fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> 
             assert_same(&conn, &source, query)?;
         }
 
-        // Exercise EvidenceEvaluator rules (float + LIKE prefix predicates).
+        // Exercise zone proofs (float + LIKE prefix predicates).
         for query in [
             "SELECT COUNT(*) FROM {t} WHERE x > 4500.0 AND s LIKE 'Alpha_%'",
             "SELECT COUNT(*) FROM {t} WHERE s LIKE 'beta_%' AND y >= 3.0",
@@ -105,12 +105,12 @@ fn grouped_wide_sum_and_group_by_const_parity() -> VortexResult<()> {
         ))?;
         let source = format!("scandal_{format}('{path}/grouped.{format}')");
 
-        // DuckDB handles grouped BIGINT sums, including a group
+        // The scan emits wide BIGINT sums, including a group
         // whose sum exceeds i64::MAX (5000 * 5e15 = 2.5e19) and an all-NULL group (k = 4).
         let sum_big = "SELECT k, SUM(big) AS s FROM {t} GROUP BY k ORDER BY k";
         let explain = format!("EXPLAIN (FORMAT JSON) {}", sum_big.replace("{t}", &source));
         let plan = format!("{:?}", rows(&conn, &explain)?);
-        assert!(!plan.contains("Grouped Measures"), "{format}: {plan}");
+        assert!(plan.contains("wide_sum"), "{format}: {plan}");
         assert_same(&conn, &source, sum_big)?;
 
         // Grouped SUM_NO_OVERFLOW on both INTEGER and BIGINT (filtered to avoid overflow).
@@ -134,10 +134,7 @@ fn grouped_wide_sum_and_group_by_const_parity() -> VortexResult<()> {
             sum_no_ovf_big.replace("{t}", &source)
         );
         let plan_big = format!("{:?}", rows(&conn, &explain_big)?);
-        assert!(
-            !plan_big.contains("Grouped Measures"),
-            "{format}: {plan_big}"
-        );
+        assert!(plan_big.contains("wide_sum"), "{format}: {plan_big}");
         assert_same(&conn, &source, sum_no_ovf_big)?;
 
         // ClickBench Q34 pattern: GROUP BY 1, s (constant expression + column).
@@ -170,34 +167,19 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
         }
         let source = format!("scandal_{format}('{path}/tk_*.{format}')");
 
-        for (query, expected_hint) in [
-            (
-                "SELECT id, val FROM {t} ORDER BY val ASC NULLS FIRST, id ASC LIMIT 5",
-                "val ASC NULLS FIRST",
-            ),
-            (
-                "SELECT id, val FROM {t} ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",
-                "val ASC NULLS LAST",
-            ),
-            (
-                "SELECT id, val FROM {t} ORDER BY val DESC NULLS FIRST, id ASC LIMIT 5",
-                "val DESC NULLS FIRST",
-            ),
-            (
-                "SELECT id, val FROM {t} ORDER BY val DESC NULLS LAST, id ASC LIMIT 5",
-                "val DESC NULLS LAST",
-            ),
-            // Filter-only column exercises non-empty projection_ids alongside Zone Order.
-            (
-                "SELECT id, val FROM {t} WHERE other > 3 ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",
-                "val ASC NULLS LAST",
-            ),
+        for query in [
+            "SELECT id, val FROM {t} ORDER BY val ASC NULLS FIRST, id ASC LIMIT 5",
+            "SELECT id, val FROM {t} ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",
+            "SELECT id, val FROM {t} ORDER BY val DESC NULLS FIRST, id ASC LIMIT 5",
+            "SELECT id, val FROM {t} ORDER BY val DESC NULLS LAST, id ASC LIMIT 5",
+            // Exercise a filter on an unprojected field.
+            "SELECT id, val FROM {t} WHERE other > 3 ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",
         ] {
             let explain = format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &source));
             let plan = format!("{:?}", rows(&conn, &explain)?);
             assert!(
-                plan.contains(expected_hint),
-                "{format} missing `{expected_hint}` in explain: {plan}"
+                plan.contains("5 + 0, 2 keys"),
+                "{format} missing Top N in explain: {plan}"
             );
             assert_same(&conn, &source, query)?;
         }

@@ -1,4 +1,7 @@
-//! DuckDB still owns LIMIT and OFFSET. Only the bounded scan underneath is optional.
+//! The scan counts exact survivors. DuckDB applies OFFSET and rechecks candidates.
+
+use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use std::sync::atomic::Ordering;
 
 use super::{Database, VortexResult, assert_same, rows, tempdir};
 
@@ -67,6 +70,35 @@ fn limit_counts_matches_across_files_and_leaves_offset_to_duckdb() -> VortexResu
             "SELECT (SELECT COUNT(*) FROM (SELECT tip FROM {t} WHERE tip = 2 LIMIT 7)), \
                     (SELECT COUNT(*) FROM {t} WHERE tip = 2)",
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn filtered_limit_uses_parallel_workers_and_keeps_the_prefix() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    let path = dir.path().join("many.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i, i%7 AS k FROM range(500000) t(i)) TO '{}' (ROW_GROUP_SIZE 4096)",
+        path.display()
+    ))?;
+    let query = format!(
+        "SELECT i FROM scandal_parquet('{}') WHERE k = 2 LIMIT 40000",
+        path.display()
+    );
+    assert!(format!("{:?}", rows(&conn, &format!("EXPLAIN {query}"))?).contains("Scan Limit"));
+    let expected = rows(&conn, "SELECT 7*i+2 FROM range(40000) t(i)")?;
+    for preserve in [true, false] {
+        conn.query(&format!("SET preserve_insertion_order={preserve}"))?;
+        let before = IO.scan_workers.load(Ordering::Relaxed);
+        let result = rows(&conn, &format!("SELECT i FROM ({query}) ORDER BY i"))?;
+        assert_eq!(format!("{result:?}"), format!("{expected:?}"));
+        let workers = IO.scan_workers.load(Ordering::Relaxed) - before;
+        assert!(workers > 1, "{workers} workers, preserve={preserve}");
     }
     Ok(())
 }

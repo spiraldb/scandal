@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use scandal::kernel::decimal;
+use scandal::kernel::minute::{Minute, MinuteOp};
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -14,7 +16,6 @@ use vortex::expr::cast;
 use vortex::expr::get_item;
 use vortex::expr::list_length;
 use vortex::expr::lit;
-use vortex::expr::root;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::scalar::NumericOperator;
@@ -86,7 +87,7 @@ fn returns_a_list(expr: &ExpressionRef) -> bool {
 
 /// Struct field table filters skip `can_push_expression`, so fail rather than drop them.
 fn unsupported_struct_access(ctx: ConvertCtx<'_>, what: &str) -> VortexResult<Option<Expression>> {
-    if ctx.col_sub.is_some() {
+    if matches!(ctx, ConvertCtx::Stored(_)) {
         vortex_bail!("{what} is not supported");
     }
     Ok(None)
@@ -115,8 +116,8 @@ fn list_length_input<'a>(func: &BoundFunction<'a>) -> Option<&'a ExpressionRef> 
 // TODO(connor): Send extension literals from the DuckDB and DataFusion converters, and map
 // truncating DuckDB casts to named functions, as the DataFusion converter does for timestamps
 // (item RU3 of https://github.com/vortex-data/vortex/issues/11114).
-pub(super) fn can_push_cast(cast: &duckdb::BoundCast<'_>, target: &duckdb::LogicalTypeRef) -> bool {
-    !cast.is_try && target.is_primitive_integer() && cast.child.return_type().is_primitive_integer()
+pub(super) fn integer_cast(cast: &duckdb::BoundCast<'_>, target: &duckdb::LogicalTypeRef) -> bool {
+    target.is_primitive_integer() && cast.child.return_type().is_primitive_integer()
 }
 
 /// Returns the Vortex [`NumericOperator`] when a DuckDB `+`/`-`/`*` call matches Vortex's
@@ -154,6 +155,10 @@ fn numeric_op_for_function(
     .then_some(op)
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Keep the fallbacks for the bound function dispatch together."
+)]
 pub(super) fn try_from_bound_function(
     func: &BoundFunction,
     return_type: &duckdb::LogicalTypeRef,
@@ -244,6 +249,70 @@ pub(super) fn try_from_bound_function(
         }
         name => {
             let children: Vec<_> = func.children().collect();
+            if matches!(ctx, ConvertCtx::Measure(_)) {
+                let minute = match (name, children.as_slice()) {
+                    ("minute", [t]) => Some((MinuteOp::Extract, *t)),
+                    ("date_trunc", [unit, t])
+                        if from_bound_str(unit)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("minute")) =>
+                    {
+                        Some((MinuteOp::Truncate, *t))
+                    }
+                    _ => None,
+                };
+                if let Some((op, t)) = minute {
+                    return Ok(
+                        try_from_expression_inner(t, ctx)?.map(|arg| Minute.new_expr(op, [arg]))
+                    );
+                }
+                // A measure sees only admitted rows. Checked arithmetic here
+                // cannot bypass a WHERE guard as it could in a filter.
+                if let [l, r] = children.as_slice()
+                    && return_type.is_primitive_integer()
+                    && [l, r]
+                        .iter()
+                        .all(|e| e.return_type().as_type_id() == return_type.as_type_id())
+                    && let Some(op) = match name {
+                        "+" => Some(NumericOperator::Add),
+                        "-" => Some(NumericOperator::Sub),
+                        "*" => Some(NumericOperator::Mul),
+                        _ => None,
+                    }
+                {
+                    let (Some(lhs), Some(rhs)) = (
+                        try_from_expression_inner(l, ctx)?,
+                        try_from_expression_inner(r, ctx)?,
+                    ) else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Numeric.new_expr(op, [lhs, rhs])));
+                }
+                if let [l, r] = children.as_slice()
+                    && return_type.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL
+                {
+                    let op = match name {
+                        "+" => NumericOperator::Add,
+                        "-" => NumericOperator::Sub,
+                        "*" => NumericOperator::Mul,
+                        _ => return Ok(None),
+                    };
+                    let decimal = |ty| DType::from_logical_type(ty, Nullability::Nullable);
+                    let (DType::Decimal(a, _), DType::Decimal(b, _), DType::Decimal(out, _)) = (
+                        decimal(l.return_type())?,
+                        decimal(r.return_type())?,
+                        decimal(return_type)?,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let (Some(lhs), Some(rhs)) = (
+                        try_from_expression_inner(l, ctx)?,
+                        try_from_expression_inner(r, ctx)?,
+                    ) else {
+                        return Ok(None);
+                    };
+                    return Ok(decimal::arithmetic(op, a, b, out, [lhs, rhs]));
+                }
+            }
             if let Some(op) = numeric_op_for_function(name, &children, return_type) {
                 let Some(lhs) = try_from_expression_inner(children[0], ctx)? else {
                     return Ok(None);
@@ -273,7 +342,9 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
         BoundColumnRef(_) => true,
         BoundConstant(_) => true,
         BoundCast(cast) => {
-            can_push_cast(&cast, value.return_type()) && can_push_expression(cast.child)
+            !cast.can_throw
+                && integer_cast(&cast, value.return_type())
+                && can_push_expression(cast.child)
         }
         BoundRef => true,
         BoundComparison(comp) => can_push_expression(comp.left) && can_push_expression(comp.right),
@@ -334,26 +405,25 @@ pub fn try_from_projection_expression(
         ExpressionClass::BoundFunction(func) => {
             match func.scalar_function.name() {
                 "strlen" => {
-                    let col = byte_length(get_item(field.name.as_str(), root()));
+                    let col = byte_length(field.expression());
                     // byte_length returns u64, strlen expects i64
                     let dtype = DType::Primitive(PType::I64, field.dtype.nullability());
                     let col = cast(col, dtype);
                     Some(col)
                 }
                 "array_length" | "len" | "length" if list_length_input(&func).is_some() => {
-                    Some(build_list_length(get_item(field.name.as_str(), root())))
+                    Some(build_list_length(field.expression()))
                 }
                 _ => None,
             }
         }
         BoundCast(c) => {
             let target = value.return_type();
-            if !can_push_cast(&c, target) {
+            if c.can_throw || !integer_cast(&c, target) {
                 None
             } else {
                 let dtype = DType::from_logical_type(target, field.dtype.nullability())?;
-                let col = get_item(field.name.as_str(), root());
-                Some(cast(col, dtype))
+                Some(cast(field.expression(), dtype))
             }
         }
         _ => None,

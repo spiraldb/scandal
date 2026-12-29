@@ -7,7 +7,10 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::header::{DuckDbFileHeader, INVALID_BLOCK_ID, INVALID_INDEX, METADATA_BLOCK_COUNT};
+use super::header::{
+    DEFAULT_BLOCK_HEADER_SIZE, DuckDbChecksum, DuckDbFileHeader, INVALID_BLOCK_ID, INVALID_INDEX,
+    METADATA_BLOCK_COUNT,
+};
 
 /// Field tag (`0xFFFF`) terminating every serialized DuckDB TLV object.
 pub const MESSAGE_TERMINATOR_FIELD_ID: u16 = 0xFFFF;
@@ -77,33 +80,13 @@ impl Default for DataBlockPointer {
     }
 }
 
-impl DataBlockPointer {
-    /// Returns `true` iff `block_id >= 0`.
-    #[inline]
-    #[must_use]
-    pub const fn is_valid(&self) -> bool {
-        self.block_id >= 0
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-enum Retention {
-    #[default]
-    Reusable,
-    Image(Bytes),
-    Execution,
-    // Deferred reads can populate a shared descriptor cache, but their
-    // backing bytes die with this one evidence or expansion operation.
-    Operation(Arc<MetadataBlockStore>),
-}
-
 /// Pre-fetched or lazily-populated, checksum-verified map of DuckDB metadata blocks (`block_id -> 262,136B payload`).
 #[derive(Clone, Debug, Default)]
 pub struct MetadataBlockStore {
     header: Option<DuckDbFileHeader>,
     sub_block_size: usize,
     blocks: Arc<RwLock<FxHashMap<i64, Bytes>>>,
-    retention: Retention,
+    base: Option<Arc<MetadataBlockStore>>,
 }
 
 impl MetadataBlockStore {
@@ -114,7 +97,7 @@ impl MetadataBlockStore {
             header: None,
             sub_block_size,
             blocks: Arc::new(RwLock::new(FxHashMap::default())),
-            retention: Retention::Reusable,
+            base: None,
         }
     }
 
@@ -128,42 +111,45 @@ impl MetadataBlockStore {
         }
     }
 
-    /// Returns the attached `DuckDbFileHeader` if present.
-    #[inline]
-    #[must_use]
-    pub const fn header(&self) -> Option<&DuckDbFileHeader> {
-        self.header.as_ref()
+    pub(crate) fn file_header(&self) -> VortexResult<&DuckDbFileHeader> {
+        self.header
+            .as_ref()
+            .ok_or_else(|| vortex_err!("missing DuckDB header"))
     }
 
-    pub(crate) fn execution(header: DuckDbFileHeader) -> Self {
-        Self {
-            retention: Retention::Execution,
-            ..Self::with_header(header)
+    /// Bytes per block on disk.
+    pub fn width(&self) -> VortexResult<u32> {
+        u32::try_from(self.file_header()?.active_db.block_alloc_size)
+            .map_err(|_| vortex_err!("oversized DuckDB block"))
+    }
+
+    /// Where block `id` starts in the file.
+    pub fn offset(&self, id: i64) -> VortexResult<u64> {
+        self.file_header()?.active_db.block_file_offset(id)
+    }
+
+    /// The payload of block `id`, if its checksum matches.
+    pub fn verify(&self, id: i64, raw: Bytes) -> VortexResult<Bytes> {
+        let len = self.width()? as usize;
+        let offset = self.offset(id)?;
+        vortex_ensure!(
+            raw.len() == len && raw.len() >= DEFAULT_BLOCK_HEADER_SIZE,
+            "unexpected length for DuckDB block {id}"
+        );
+        DuckDbChecksum::verify_block(&raw, offset)?;
+        Ok(raw.slice(DEFAULT_BLOCK_HEADER_SIZE..))
+    }
+
+    pub fn overlay(&self, extra: &[(i64, Bytes)]) -> Self {
+        let mut map = FxHashMap::with_capacity_and_hasher(extra.len(), Default::default());
+        for (id, payload) in extra {
+            map.insert(*id, payload.clone());
         }
-    }
-
-    pub(crate) fn retain_image(&mut self, bytes: Bytes) {
-        self.retention = Retention::Image(bytes);
-    }
-
-    pub(crate) fn image(&self) -> Option<&Bytes> {
-        match &self.retention {
-            Retention::Image(bytes) => Some(bytes),
-            Retention::Operation(base) => base.image(),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn reusable(&self) -> bool {
-        matches!(self.retention, Retention::Reusable | Retention::Image(_))
-    }
-
-    pub(crate) fn operation(self: &Arc<Self>) -> Self {
-        debug_assert!(!matches!(self.retention, Retention::Operation(_)));
         Self {
-            retention: Retention::Operation(Arc::clone(self)),
             header: self.header.clone(),
-            ..Self::new(self.sub_block_size)
+            sub_block_size: self.sub_block_size,
+            blocks: Arc::new(RwLock::new(map)),
+            base: Some(Arc::new(self.clone())),
         }
     }
 
@@ -171,7 +157,7 @@ impl MetadataBlockStore {
     #[must_use]
     pub fn contains(&self, id: i64) -> bool {
         self.blocks.read().contains_key(&id)
-            || matches!(&self.retention, Retention::Operation(base) if base.contains(id))
+            || self.base.as_ref().is_some_and(|base| base.contains(id))
     }
 
     /// Publish an immutable verified payload. Release racing owners outside the lock.
@@ -187,13 +173,6 @@ impl MetadataBlockStore {
     #[must_use]
     pub fn len(&self) -> usize {
         self.blocks.read().len()
-    }
-
-    /// Returns `true` if no metadata blocks are loaded.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.blocks.read().is_empty()
     }
 
     /// Looks up a single zero-copy metadata sub-block slice (`sub_block_size` bytes).
@@ -213,17 +192,11 @@ impl MetadataBlockStore {
         let guard = self.blocks.read();
         let Some(block_bytes) = guard.get(&bid) else {
             drop(guard);
-            return match &self.retention {
-                Retention::Operation(base) => base.sub_block(ptr),
-                Retention::Image(bytes) => {
-                    let header = self
-                        .header()
-                        .ok_or_else(|| vortex_err!("missing image header"))?;
-                    crate::metadata::Block::new(header, bid)?.load(self, bytes)?;
-                    self.sub_block(ptr)
-                }
-                _ => Err(MetaReadError::NeedBlock(bid)),
-            };
+            return self
+                .base
+                .as_ref()
+                .ok_or(MetaReadError::NeedBlock(bid))?
+                .sub_block(ptr);
         };
         let start = idx * self.sub_block_size;
         let end = start + self.sub_block_size;
@@ -235,73 +208,8 @@ impl MetadataBlockStore {
         }
         Ok(block_bytes.slice(start..end))
     }
-
-    /// Check at most one container's worth of links without parsing descriptors.
-    /// A stream may span several sub-blocks of an already resident block.
-    pub(crate) fn is_resident_chain(&self, mut ptr: MetaBlockPointer) -> bool {
-        // A whole image never incurs metadata I/O. Verification belongs to
-        // the consumer of the descriptor, not cost estimation.
-        if self.image().is_some() {
-            return true;
-        }
-        for _ in 0..METADATA_BLOCK_COUNT {
-            let Ok(sub) = self.sub_block(ptr) else {
-                return false;
-            };
-            let Some(header) = sub.first_chunk::<8>() else {
-                return false;
-            };
-            ptr = MetaBlockPointer::new(u64::from_le_bytes(*header), 0);
-            if !ptr.is_valid() {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Follows the `next_block` (`u64` LE at byte `0..8` of each sub-block) linked list starting at
-    /// `start` and appends any unloaded `block_id`s to `missing`.
-    pub fn collect_chain_missing(
-        &self,
-        start: MetaBlockPointer,
-        missing: &mut Vec<i64>,
-    ) -> VortexResult<()> {
-        if !start.is_valid() {
-            return Ok(());
-        }
-        let mut cur = start;
-        let mut hops = 0usize;
-        while cur.is_valid() {
-            hops += 1;
-            vortex_ensure!(
-                hops <= MAX_META_CHAIN_HOPS,
-                "Metadata sub-block chain exceeded {MAX_META_CHAIN_HOPS} hops (cycle detected)"
-            );
-            match self.sub_block(cur) {
-                Ok(sub) => {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(&sub[..8]);
-                    let next_raw = u64::from_le_bytes(arr);
-                    if next_raw == INVALID_INDEX {
-                        break;
-                    }
-                    cur = MetaBlockPointer::new(next_raw, 0);
-                }
-                Err(MetaReadError::NeedBlock(bid)) => {
-                    if !missing.contains(&bid) {
-                        missing.push(bid);
-                    }
-                    break;
-                }
-                Err(MetaReadError::Corrupt(err)) => return Err(err),
-            }
-        }
-        Ok(())
-    }
 }
 
-/// Sans-IO error returned by [`MetaReader`] / [`BinaryDeserializer`] when an unloaded metadata block
-/// is encountered (allowing the caller to batch-fetch missing blocks via `IoScheduler`).
 mod binary;
 mod reader;
 

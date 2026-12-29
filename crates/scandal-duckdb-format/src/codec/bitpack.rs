@@ -2,7 +2,8 @@
 
 use std::ops::Range;
 
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_buffer::BufferMut;
+use vortex_error::{VortexExpect, VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use scandal::kernel::RowSet;
 
@@ -55,18 +56,6 @@ impl DuckDbFastPFor {
             .map(|bits| bits / 8)
             .ok_or_else(|| vortex_err!("Bitpacking required_size overflow"))
     }
-
-    /// Computes `BitpackingPrimitives::MinimumBitWidth<u32, false>(max_val)`.
-    #[inline]
-    #[must_use]
-    #[expect(clippy::cast_possible_truncation)]
-    pub const fn minimum_bit_width_u32(max_val: u32) -> u8 {
-        if max_val == 0 {
-            return 0;
-        }
-        let raw = (32 - max_val.leading_zeros()) as u8;
-        if raw + 4 > 32 { 32 } else { raw }
-    }
 }
 
 // DuckDB packs consecutive little-endian bits even when the C++ routines
@@ -75,15 +64,15 @@ impl DuckDbFastPFor {
 macro_rules! packed_word {
     (@flag) => { false };
     (@flag $flag:ident) => { $flag };
-    ($t:ty, $window:ty, $unpack:ident, $decode:ident $(, $flag:ident)?) => {
-        impl DuckDbFastPFor {
+    ($t:ty, $window:ty, [$($unpack:ident)?], $decode:ident $(, $flag:ident)?) => {
+        $(impl DuckDbFastPFor {
             pub fn $unpack(src: &[u8], count: usize, width: u8, out: &mut [$t]) -> VortexResult<()> {
                 vortex_ensure!(out.len() >= count, "short unpack output");
                 check_packed::<$t>(src, count, width)?;
                 <$t as Packed>::unpack(src, width, 0, &mut out[..count]);
                 Ok(())
             }
-        }
+        })?
 
         impl Packed for $t {
             fn unpack(src: &[u8], width: u8, start: usize, out: &mut [Self]) {
@@ -103,9 +92,9 @@ macro_rules! packed_word {
                 let extract = |bytes: &[u8], bit: usize| {
                     let pos = bit >> 3;
                     let shift = bit & 7;
-                    let mut lane = [0; LOAD];
-                    lane.copy_from_slice(&bytes[pos..pos+LOAD]);
-                    let word = <$window>::from_le_bytes(lane);
+                    let lane = bytes[pos..].first_chunk::<LOAD>()
+                        .vortex_expect("full window in the input or padded suffix");
+                    let word = <$window>::from_le_bytes(*lane);
                     #[allow(clippy::cast_possible_truncation)]
                     let value = (word >> shift) as Self;
                     // HugeInt has no wider native load. At most seven high
@@ -151,7 +140,7 @@ macro_rules! packed_word {
         }
 
         impl BitPackingDecoder {
-            pub fn $decode(bytes: &[u8], count: usize, rows: &RowSet, $($flag: bool,)? out: &mut Vec<$t>) -> VortexResult<()> {
+            pub fn $decode(bytes: &[u8], count: usize, rows: &RowSet, $($flag: bool,)? out: &mut BufferMut<$t>) -> VortexResult<()> {
                 Self::decode(bytes, count, rows, packed_word!(@flag $($flag)?), out)
             }
         }
@@ -165,11 +154,11 @@ trait Packed: Copy + Default + Into<u128> {
     fn scaled(self, i: usize) -> Self;
 }
 
-packed_word!(u8, u16, unpack_u8, decode_u8, is_bool);
-packed_word!(u16, u32, unpack_u16, decode_u16);
-packed_word!(u32, u64, unpack_u32, decode_u32);
-packed_word!(u64, u128, unpack_u64, decode_u64);
-packed_word!(u128, u128, unpack_u128, decode_u128);
+packed_word!(u8, u16, [unpack_u8], decode_u8, is_bool);
+packed_word!(u16, u32, [unpack_u16], decode_u16);
+packed_word!(u32, u64, [unpack_u32], decode_u32);
+packed_word!(u64, u128, [unpack_u64], decode_u64);
+packed_word!(u128, u128, [], decode_u128);
 
 fn check_packed<T>(src: &[u8], count: usize, width: u8) -> VortexResult<()> {
     vortex_ensure!(
@@ -246,7 +235,7 @@ impl BitPackingDecoder {
         count: usize,
         rows: &RowSet,
         is_bool: bool,
-        out: &mut Vec<T>,
+        out: &mut BufferMut<T>,
     ) -> VortexResult<()> {
         let (_, groups) = Self::parse_group_table(bytes, count)?;
         let size = size_of::<T>();
@@ -273,7 +262,7 @@ impl BitPackingDecoder {
                 } else {
                     frame
                 };
-                out.resize(out.len() + sub.len() as usize, value);
+                out.push_n(value, sub.len() as usize);
                 continue;
             }
             let second = T::read(&data[size..]);
@@ -305,7 +294,7 @@ impl BitPackingDecoder {
             } else {
                 for run in runs {
                     let start = out.len();
-                    out.resize(start + (run.end - run.start) as usize, T::default());
+                    out.push_n(T::default(), (run.end - run.start) as usize);
                     T::unpack(packed, width, run.start as usize - base, &mut out[start..]);
                     for value in &mut out[start..] {
                         *value = value.add(frame);
@@ -322,7 +311,7 @@ pub(crate) fn emit_selected_from_group<T: Copy>(
     group_vals: &[T],
     group_base_row: u64,
     sub_rows: &RowSet,
-    out: &mut Vec<T>,
+    out: &mut BufferMut<T>,
 ) {
     for r in sub_rows.to_runs_vec() {
         let Range { start, end } = r;

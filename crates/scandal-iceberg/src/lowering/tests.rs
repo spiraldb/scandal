@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use scandal::compile::EvidenceEvaluator;
-use scandal::plan::{FieldMapping, FieldOrdinal};
+use scandal::plan::{FieldIds, FieldMapping, FieldOrdinal, Names};
+use scandal::session::new_scan_session;
 use serde_json::json;
 use vortex_array::scalar::{DecimalValue, Scalar};
 
@@ -20,9 +20,16 @@ fn added_struct_inherits_child_defaults_and_rejects_overrides() -> Result<(), Bo
             {"id":13,"name":"counts","required":false,"initial-default":{"keys":[],"values":[]},"type":{"type":"map","key-id":14,"value-id":15,"key":"string","value":"long","value-required":true}}
         ]}}
     ]}))?;
-    let session = EvidenceEvaluator::default_session();
+    let session = &new_scan_session();
     let evolution = schema.evolution(session)?;
-    let mappings = evolution.resolve_mappings(evolution.table_dtype(), Some(&[Some(99)]))?;
+    let mappings = evolution.resolve_fields(
+        evolution.table_dtype(),
+        &[FieldIds {
+            id: Some(99),
+            children: vec![],
+        }],
+        Names::Exact,
+    )?;
     let FieldMapping::Constant(default) = &mappings[0] else {
         return Err("expected missing field constant".into());
     };
@@ -51,11 +58,18 @@ fn unknown_overrides_physical_values_and_special_defaults_are_rejected()
     let mut schema: Schema = serde_json::from_value(json!({"schema-id":1,"fields":[
         {"id":1,"name":"ignored","required":false,"type":"unknown"}
     ]}))?;
-    let session = EvidenceEvaluator::default_session();
+    let session = &new_scan_session();
     let evolution = schema.evolution(session)?;
     schema.fields[0].field_type = json!("long");
     let physical = schema.evolution(session)?;
-    let mappings = evolution.resolve_mappings(physical.table_dtype(), Some(&[Some(1)]))?;
+    let mappings = evolution.resolve_fields(
+        physical.table_dtype(),
+        &[FieldIds {
+            id: Some(1),
+            children: vec![],
+        }],
+        Names::Exact,
+    )?;
     assert!(matches!(&mappings[0],FieldMapping::Constant(value) if value.is_null()));
     for t in ["unknown", "variant", "geometry", "geography(4326)"] {
         schema.fields[0].field_type = json!(t);
@@ -83,7 +97,7 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
         {"id": 12, "name": "flt_contradictory", "required": false, "type": "double"},
         {"id": 13, "name": "int_with_nan", "required": false, "type": "int"}
     ]}))?;
-    let session = EvidenceEvaluator::default_session();
+    let session = &new_scan_session();
     let evolution = schema.evolution(session)?;
 
     let mut lower = BTreeMap::new();
@@ -138,6 +152,7 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
         snapshot_id: 1,
         partition_spec_id: 0,
         partition: BTreeMap::new(),
+        transforms: Default::default(),
         identity_partitions: BTreeMap::new(),
         lower_bounds: lower,
         upper_bounds: upper,
@@ -180,8 +195,9 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
         Some(DecimalValue::I128(-125))
     );
     assert_eq!(
-        dec.max
+        dec.upper
             .as_ref()
+            .map(|u| &u.0)
             .and_then(|s| s.as_decimal().decimal_value()),
         Some(DecimalValue::I128(500))
     );
@@ -197,7 +213,7 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
         Some(19_000)
     );
     assert_eq!(
-        date_stats.max.as_ref().and_then(|s| {
+        date_stats.upper.as_ref().map(|u| &u.0).and_then(|s| {
             s.as_extension()
                 .to_storage_scalar()
                 .as_primitive()
@@ -226,7 +242,7 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
             Some(lo)
         );
         assert_eq!(
-            stats.max.as_ref().and_then(|s| {
+            stats.upper.as_ref().map(|u| &u.0).and_then(|s| {
                 s.as_extension()
                     .to_storage_scalar()
                     .as_primitive()

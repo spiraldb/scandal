@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use super::reduction::{Measure, Reduction};
+use crate::convert::PushedAggregate;
 use scandal::plan::AggRequest;
 use scandal::plan::IntegerSum;
+use scandal::plan::NullableSum;
 use scandal::plan::SumWidth;
 use tracing::debug;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::NumericalAggregateOpts;
 use vortex::aggregate_fn::combined::PairOptions;
 use vortex::aggregate_fn::fns::count::Count;
-use vortex::aggregate_fn::fns::max::Max;
 use vortex::aggregate_fn::fns::mean::Mean;
-use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
 use vortex::dtype::DType;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
 use vortex::expr::Expression;
+use vortex::expr::proto::ExprSerializeProtoExt;
 
 use crate::convert::try_from_grouped_expression;
 use crate::duckdb::ExpressionRef;
@@ -43,16 +44,77 @@ pub enum GroupedMeasure {
     Count(Expression),
     Min(Expression),
     Max(Expression),
-    /// Emits Vortex `SumV2` partial struct `{sum, is_overflow, is_empty}`.
+    /// Nullable grouped sum.
     Sum(Expression),
-    /// Emits Vortex `Mean` partial struct `{sum, count}`.
+    DecimalSum(Expression),
+    /// Scalar only. Grouped means are a sum followed by a count.
     Mean(Expression),
-    /// Emits Vortex `IntegerSum(SumWidth::Wide)` (`Decimal(39, 0)`, narrowed to
-    /// `Decimal(38, 0)` on export) for overflow-free `AVG(BIGINT)`.
+    /// Emits Vortex `IntegerSum(SumWidth::Wide)` as DuckDB HUGEINT.
     WideSum(Expression),
 }
 
 impl GroupedMeasure {
+    pub(super) fn bind(
+        kind: &str,
+        vx_expr: Expression,
+        scope: &DType,
+        scalar: bool,
+    ) -> VortexResult<Option<Self>> {
+        let dtype = vx_expr.return_dtype(scope)?;
+        let measure = match kind {
+            "decimal_sum" if dtype.is_decimal() => GroupedMeasure::DecimalSum(vx_expr),
+            "count" => GroupedMeasure::Count(vx_expr),
+            "min" => {
+                if matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
+                    || !crate::convert::supports_scalar_export(&dtype)
+                {
+                    return Ok(None);
+                }
+                GroupedMeasure::Min(vx_expr)
+            }
+            "max" => {
+                if matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
+                    || !crate::convert::supports_scalar_export(&dtype)
+                {
+                    return Ok(None);
+                }
+                GroupedMeasure::Max(vx_expr)
+            }
+            // Restrict to widths that
+            // cannot overflow i64 within a single batch (plus f32/f64).
+            "mean" if scalar && dtype.is_signed_int() => GroupedMeasure::Mean(vx_expr),
+            "sum" | "mean" if scalar || kind == "sum" => {
+                if !matches!(
+                    dtype,
+                    DType::Primitive(
+                        PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
+                        _
+                    )
+                ) {
+                    return Ok(None);
+                }
+                if kind == "sum" {
+                    GroupedMeasure::Sum(vx_expr)
+                } else {
+                    GroupedMeasure::Mean(vx_expr)
+                }
+            }
+            // Overflow-free i128 sum for grouped AVG(BIGINT).
+            "wide_sum" => {
+                if !matches!(dtype, DType::Primitive(PType::I32 | PType::I64, _)) {
+                    return Ok(None);
+                }
+                GroupedMeasure::WideSum(vx_expr)
+            }
+            _ => return Ok(None),
+        };
+        let req = measure.to_agg_request(scope)?;
+        if req.partial_dtype().is_none() {
+            return Ok(None);
+        }
+        Ok(Some(measure))
+    }
+
     pub(super) fn kind_str(&self) -> &'static str {
         match self {
             Self::CountStar => COUNT_STAR_KIND,
@@ -60,6 +122,7 @@ impl GroupedMeasure {
             Self::Min(_) => "min",
             Self::Max(_) => "max",
             Self::Sum(_) => "sum",
+            Self::DecimalSum(_) => "decimal_sum",
             Self::Mean(_) => "mean",
             Self::WideSum(_) => "wide_sum",
         }
@@ -71,6 +134,7 @@ impl GroupedMeasure {
             Self::Count(e)
             | Self::Min(e)
             | Self::Max(e)
+            | Self::DecimalSum(e)
             | Self::Sum(e)
             | Self::Mean(e)
             | Self::WideSum(e) => Some(e),
@@ -90,9 +154,9 @@ impl GroupedMeasure {
         let func = match self {
             Self::CountStar => unreachable!(),
             Self::Count(_) => Count.bind(opts),
-            Self::Min(_) => Min.bind(opts),
-            Self::Max(_) => Max.bind(opts),
-            Self::Sum(_) => SumV2.bind(opts),
+            Self::Min(_) => PushedAggregate::Min.to_vortex_fn(bound.dtype()),
+            Self::Max(_) => PushedAggregate::Max.to_vortex_fn(bound.dtype()),
+            Self::Sum(_) | Self::DecimalSum(_) => NullableSum.bind(opts),
             Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
             Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
         };
@@ -100,10 +164,10 @@ impl GroupedMeasure {
     }
 }
 
-/// Returns true when DuckDB's logical type matches the physical type Scandal emits for `vortex_ty`.
+/// Returns true when DuckDB's logical type matches the physical type ScanDAL emits for `vortex_ty`.
 /// Guards against DuckDB's `compressed_materialization` narrowing integer/string columns before
 /// our optimizer extension runs (e.g. `INTEGER` -> `TINYINT` or `VARCHAR` -> `UBIGINT`).
-fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType) -> bool {
+pub(crate) fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType) -> bool {
     let Ok(expected) = LogicalType::try_from(vortex_ty) else {
         return false;
     };
@@ -125,11 +189,14 @@ pub fn pushdown_grouped_aggregates(
     measures_in: &[(&str, Option<&ExpressionRef>)],
     table_filters: &TableFilterSetRef,
     column_ids: &[u64],
+    rows: Option<std::ops::Range<u64>>,
 ) -> VortexResult<bool> {
     if bind_data.unnest.is_some()
-        || !bind_data.aggregates.is_empty()
-        || bind_data.grouped_agg.is_some()
-        || key_exprs.is_empty()
+        || bind_data.has_reduction()
+        || (key_exprs.is_empty()
+            && (measures_in.is_empty()
+                || (!bind_data.pinned_reader
+                    && measures_in.iter().any(|(kind, _)| *kind != "decimal_sum"))))
     {
         return Ok(false);
     }
@@ -149,13 +216,13 @@ pub fn pushdown_grouped_aggregates(
         {
             return Ok(false);
         }
-        keys.push(vx_expr);
+        keys.push(vx_expr.serialize_proto()?);
     }
 
     let mut measures = Vec::with_capacity(measures_in.len());
     for &(kind, expr_opt) in measures_in {
         if kind == COUNT_STAR_KIND {
-            measures.push(GroupedMeasure::CountStar);
+            measures.push(Measure::star());
             continue;
         }
         let Some(expr) = expr_opt else {
@@ -172,70 +239,11 @@ pub fn pushdown_grouped_aggregates(
         if !duckdb_type_matches(expr.return_type(), &dtype) {
             return Ok(false);
         }
-        let measure = match kind {
-            "count" => GroupedMeasure::Count(vx_expr),
-            "min" => {
-                if dtype.is_float()
-                    || matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
-                    || !crate::convert::supports_scalar_export(&dtype)
-                {
-                    return Ok(false);
-                }
-                GroupedMeasure::Min(vx_expr)
-            }
-            "max" => {
-                if matches!(dtype, DType::List(..) | DType::FixedSizeList(..))
-                    || !crate::convert::supports_scalar_export(&dtype)
-                {
-                    return Ok(false);
-                }
-                GroupedMeasure::Max(vx_expr)
-            }
-            // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
-            // cannot overflow i64 within a single batch (plus f32/f64), and skip
-            // multi-key group-bys where Scandal falls back to singleton partials.
-            "sum" => {
-                if keys.len() > 1
-                    || !matches!(
-                        dtype,
-                        DType::Primitive(
-                            PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
-                            _
-                        )
-                    )
-                {
-                    return Ok(false);
-                }
-                GroupedMeasure::Sum(vx_expr)
-            }
-            "mean" => {
-                if keys.len() > 1
-                    || !matches!(
-                        dtype,
-                        DType::Primitive(
-                            PType::I8 | PType::I16 | PType::I32 | PType::F32 | PType::F64,
-                            _
-                        )
-                    )
-                {
-                    return Ok(false);
-                }
-                GroupedMeasure::Mean(vx_expr)
-            }
-            // Overflow-free i128 sum for grouped AVG(BIGINT).
-            "wide_sum" => {
-                if keys.len() > 1 || !matches!(dtype, DType::Primitive(PType::I64, _)) {
-                    return Ok(false);
-                }
-                GroupedMeasure::WideSum(vx_expr)
-            }
-            _ => return Ok(false),
-        };
-        let req = measure.to_agg_request(&bind_data.dtype)?;
-        if req.partial_dtype().is_none() {
-            return Ok(false);
-        }
-        measures.push(measure);
+        measures.push(Measure {
+            kind: kind.into(),
+            expr: Some(vx_expr.serialize_proto()?),
+            column: None,
+        });
     }
 
     let Some(filters) = convert_table_filters(bind_data, table_filters, |scan_index| {
@@ -249,7 +257,10 @@ pub fn pushdown_grouped_aggregates(
         return Ok(false);
     };
 
-    bind_data.filters.required.extend(filters);
-    bind_data.grouped_agg = Some(GroupedAggregatePushdown { keys, measures });
-    Ok(true)
+    bind_data.required_mut().extend(filters);
+    let accepted = Reduction::new(bind_data, keys, measures, rows)?.bind(bind_data)?;
+    if accepted && let Some(reduction) = &mut bind_data.reduction {
+        reduction.input_slots.extend_from_slice(column_ids);
+    }
+    Ok(accepted)
 }

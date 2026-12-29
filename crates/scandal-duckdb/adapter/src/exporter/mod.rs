@@ -4,7 +4,7 @@
 mod all_invalid;
 mod bool;
 mod cache;
-mod canonical;
+pub(crate) mod canonical;
 mod chunked;
 mod constant;
 mod decimal;
@@ -28,18 +28,21 @@ mod vector;
 pub use cache::ConversionCache;
 #[cfg(feature = "_extension")]
 pub use decimal::precision_to_duckdb_storage_size;
+use scandal::destination::Packed;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::Chunked;
 use vortex::array::arrays::Constant;
 use vortex::array::arrays::Dict;
+use vortex::array::arrays::Filter;
 use vortex::array::arrays::List;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::Struct;
 use vortex::array::arrays::StructArray;
 use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::buffer::BitChunks;
 use vortex::encodings::fastlanes::RLE;
 use vortex::encodings::runend::RunEnd;
@@ -64,6 +67,7 @@ pub struct ArrayExporter {
 }
 
 impl ArrayExporter {
+    #[cfg(any(test, feature = "_extension"))]
     pub fn try_new(
         array: &StructArray,
         cache: &ConversionCache,
@@ -216,7 +220,7 @@ impl ArrayExporter {
 
 /// Exporter for a single column of a DuckDB data chunk.
 ///
-/// NOTE(ngates): we could actually convert this into a Vortex compute function that takes
+/// NOTE: we could actually convert this into a Vortex compute function that takes
 ///  the offset, len and `WritableVector` as options. Not sure what it should return though?
 ///  This would allow Vortex extension authors to plug into the DuckDB exporter system.
 pub trait ColumnExporter: 'static {
@@ -269,6 +273,13 @@ fn new_array_exporter_with_flatten(
     ctx: &mut ExecutionCtx,
     flatten: bool,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
+    // A reader can return a selection over encoded data. Let the encoding
+    // move the selection onto its codes before choosing the vector type.
+    let array = if array.is::<Slice>() || array.is::<Filter>() {
+        array.optimize_ctx(ctx)?
+    } else {
+        array
+    };
     let array = match array.try_downcast::<Constant>() {
         Ok(array) => return constant::new_exporter_with_flatten(array, cache, ctx, flatten),
         Err(array) => array,
@@ -289,6 +300,10 @@ fn new_array_exporter_with_flatten(
         Err(array) => array,
     };
 
+    if let Some(dict) = Packed::dictionary(&array, ctx)? {
+        return dict::new_exporter_with_flatten(&dict, cache, ctx, flatten);
+    }
+
     let array = match array.try_downcast::<Dict>() {
         Ok(array) => return dict::new_exporter_with_flatten(&array, cache, ctx, flatten),
         Err(array) => array,
@@ -304,6 +319,9 @@ fn new_array_exporter_with_flatten(
         Err(array) => array,
     };
 
+    if let Some(exporter) = primitive::try_widen(&array, ctx)? {
+        return Ok(exporter);
+    }
     canonical::new_exporter(array, cache, ctx)
 }
 

@@ -1,4 +1,4 @@
-//! Iceberg v3 snapshot discovery from caller-supplied object bytes.
+//! Iceberg v2 and v3 snapshot discovery from caller-supplied object bytes.
 //!
 //! Selection pins the schema and manifest list. Decode each listed manifest independently,
 //! then resolve the complete set before exposing files or scheduling delete reads.
@@ -21,7 +21,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 pub use manifest::{DecodedManifest, Manifest};
 pub use mapping::NameMapping;
-pub use resolve::{DataFile, DeletionVector, ResolvedSnapshot};
+pub use resolve::{DataFile, DeletionVector, PositionDelete, ResolvedSnapshot};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -33,11 +33,14 @@ pub struct TableMetadata {
     partition_specs: Vec<partition::PartitionSpec>,
     table_uuid: String,
     current_schema_id: i32,
+    last_column_id: Option<i32>,
     schemas: Vec<Schema>,
-    next_row_id: i64,
+    next_row_id: Option<i64>,
     current_snapshot_id: Option<i64>,
     #[serde(default)]
     snapshots: Vec<Snapshot>,
+    #[serde(default)]
+    snapshot_log: Vec<LogEntry>,
     #[serde(default)]
     refs: BTreeMap<String, Reference>,
 }
@@ -59,14 +62,42 @@ enum ReferenceKind {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+struct LogEntry {
+    timestamp_ms: i64,
+    snapshot_id: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 struct Snapshot {
     snapshot_id: i64,
+    summary: Option<Summary>,
     schema_id: Option<i32>,
     sequence_number: i64,
     manifest_list: String,
     first_row_id: Option<i64>,
     added_rows: Option<i64>,
     key_id: Option<String>,
+}
+
+/// Snapshot summary properties are optional strings supplied by the writer.
+/// Keep only planning hints. Position records can repeat or reference stale files.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct Summary {
+    total_records: Value,
+    total_position_deletes: Value,
+}
+
+impl Summary {
+    fn estimated_rows(&self) -> Option<u64> {
+        let records = self.total_records.as_str()?.parse::<u64>().ok()?;
+        let positions = self
+            .total_position_deletes
+            .as_str()
+            .and_then(|s| s.parse().ok());
+        Some(records.saturating_sub(positions.unwrap_or(0)))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -96,20 +127,36 @@ pub enum SnapshotSelector<'a> {
 
 #[derive(Clone, Debug)]
 pub struct SelectedSnapshot {
+    /// Writer hint for planning before manifest resolution, never an exact count.
+    pub estimated_rows: Option<u64>,
     pub table_uuid: String,
     pub name_mapping: Option<Arc<NameMapping>>,
+    /// Physical bindings including the current-name fallback for ID-less imports.
+    pub file_mapping: Arc<NameMapping>,
     pub snapshot_id: i64,
     pub sequence_number: i64,
     pub manifest_list: String,
     pub schema: Schema,
     pub first_row_id: Option<i64>,
     pub added_rows: Option<i64>,
-    next_row_id: i64,
+    next_row_id: Option<i64>,
+    pruned: bool,
     expected: Option<Vec<Manifest>>,
     partition_specs: Vec<partition::PartitionSpec>,
 }
 
 impl TableMetadata {
+    /// Use the log of the main branch, excluding staged and rolled-back commits.
+    pub fn as_of(&self, millis: i64) -> VortexResult<SelectedSnapshot> {
+        let entry = self
+            .snapshot_log
+            .iter()
+            .rev()
+            .find(|e| e.timestamp_ms <= millis)
+            .ok_or_else(|| vortex_err!("no Iceberg snapshot at {millis}"))?;
+        self.select(SnapshotSelector::Id(entry.snapshot_id))
+    }
+
     pub fn has_current_snapshot(&self) -> bool {
         self.current_snapshot_id.is_some_and(|id| id >= 0)
     }
@@ -131,10 +178,16 @@ impl TableMetadata {
         };
         let table: Self = serde_json::from_slice(bytes)
             .map_err(|e| vortex_err!("invalid Iceberg table metadata: {e}"))?;
-        if table.format_version != 3 {
-            vortex_bail!("expected Iceberg format v3, got {}", table.format_version);
+        if !matches!(table.format_version, 2 | 3) {
+            vortex_bail!(
+                "expected Iceberg format v2 or v3, got {}",
+                table.format_version
+            );
         }
-        if table.table_uuid.is_empty() || table.next_row_id < 0 {
+        if table.table_uuid.is_empty()
+            || table.next_row_id.is_some_and(|n| n < 0)
+            || (table.format_version == 3) != table.next_row_id.is_some()
+        {
             vortex_bail!("invalid Iceberg table UUID or next-row-id");
         }
         let mut spec_ids = BTreeSet::new();
@@ -220,12 +273,14 @@ impl TableMetadata {
                     && count >= 0
                     && first
                         .checked_add(count)
-                        .is_some_and(|end| end <= self.next_row_id) => {}
+                        .is_some_and(|end| self.next_row_id.is_some_and(|n| end <= n)) => {}
             _ => vortex_bail!("invalid row lineage for snapshot {id}"),
         }
         Ok(SelectedSnapshot {
+            estimated_rows: snapshot.summary.as_ref().and_then(Summary::estimated_rows),
             table_uuid: self.table_uuid.clone(),
             name_mapping: self.properties.mapping.as_ref().map(Arc::clone),
+            file_mapping: NameMapping::for_files(self),
             snapshot_id: id,
             sequence_number: snapshot.sequence_number,
             schema: schema.clone(),
@@ -233,6 +288,7 @@ impl TableMetadata {
             first_row_id: snapshot.first_row_id,
             added_rows: snapshot.added_rows,
             next_row_id: self.next_row_id,
+            pruned: false,
             expected: None,
             partition_specs: self.partition_specs.clone(),
         })

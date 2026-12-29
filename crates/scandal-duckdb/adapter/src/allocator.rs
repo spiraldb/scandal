@@ -8,19 +8,84 @@
 //! for Vortex buffers and decoded arrays. Local positional reads and copies
 //! that inherit their allocator use DuckDB's process-wide default allocator.
 //! The C allocation API can route large buffers through a different heap.
-//! Neither API replaces Scandal's accounting for live segment memory.
 
 use std::alloc::Layout;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::LazyLock;
 
+use crate::buffer_pool::BufferPool;
 use allocator_api2::alloc::AllocError;
 use allocator_api2::alloc::Allocator;
-use crate::buffer_pool::BufferPool;
 use vortex::buffer::BufferAllocatorRef;
 
-use crate::cpp;
+use crate::{DatabaseRef, cpp};
+use scandal::scan::MemoryAccount;
+use std::any::Any;
+use vortex::array::memory::MemorySessionExt;
+use vortex::session::{SessionExt, SessionVar, VortexSession};
+
+#[derive(Debug)]
+pub(crate) struct Account(NonNull<c_void>);
+
+// SAFETY: C++ owns a thread-safe weak database reference. Each update
+// takes a strong reference for the duration of the buffer pool call.
+unsafe impl Send for Account {}
+unsafe impl Sync for Account {}
+
+impl Account {
+    pub(crate) fn new(context: cpp::duckdb_client_context) -> Self {
+        Self::owner(std::ptr::null_mut(), context)
+    }
+
+    fn owner(db: cpp::duckdb_database, context: cpp::duckdb_client_context) -> Self {
+        let ptr = unsafe { cpp::duckdb_vx_memory_owner(db, context) };
+        Self(unsafe { NonNull::new_unchecked(ptr) })
+    }
+
+    pub(crate) fn update(&self, delta: i64) {
+        unsafe { cpp::duckdb_vx_memory_change(self.0.as_ptr(), delta) }
+    }
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        unsafe { cpp::duckdb_vx_memory_release(self.0.as_ptr()) }
+    }
+}
+
+impl MemoryAccount for Account {
+    fn grow(&self, bytes: usize) {
+        self.update(bytes as i64);
+    }
+    fn shrink(&self, bytes: usize) {
+        self.update(-(bytes as i64));
+    }
+}
+
+#[derive(Debug)]
+struct DatabasePool(BufferAllocatorRef);
+impl SessionVar for DatabasePool {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl DatabaseRef {
+    /// Install the database's pool in a fresh session before sharing it.
+    pub fn scan_allocator(&self, session: VortexSession) -> VortexSession {
+        let owner = Account::owner(self.as_ptr(), std::ptr::null_mut());
+        let pool =
+            BufferAllocatorRef::new(BufferPool::new(DuckDbAllocator, POOL_BYTES).accounted(owner));
+        session.register(DatabasePool(pool.clone()));
+        session.with_allocator(pool)
+    }
+}
+
+const POOL_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum alignment we trust `duckdb_malloc` to satisfy directly without an alignment header.
 const DIRECT_ALIGN_MAX: usize = align_of::<usize>();
@@ -33,7 +98,7 @@ pub struct DuckDbAllocator;
 static SESSION_ALLOCATOR: LazyLock<BufferAllocatorRef> = LazyLock::new(|| {
     // This is the adapter's own session allocator. Applications supplying
     // their own allocator retain full control of its lifetime and policy.
-    BufferAllocatorRef::new(BufferPool::new(DuckDbAllocator, 32 * 1024 * 1024))
+    BufferAllocatorRef::new(BufferPool::new(DuckDbAllocator, POOL_BYTES))
 });
 
 impl DuckDbAllocator {
@@ -41,6 +106,18 @@ impl DuckDbAllocator {
     #[must_use]
     pub fn buffer_allocator() -> BufferAllocatorRef {
         SESSION_ALLOCATOR.clone()
+    }
+
+    pub(crate) fn session_read(session: &VortexSession) -> BufferAllocatorRef {
+        let allocator = session.allocator();
+        if session
+            .get_opt::<DatabasePool>()
+            .is_some_and(|p| allocator.ptr_eq(&p.0))
+        {
+            BufferAllocatorRef::new(ReadAllocator)
+        } else {
+            Self::for_read(allocator)
+        }
     }
 
     /// Use the host's native allocator only for the adapter's own read buffers.

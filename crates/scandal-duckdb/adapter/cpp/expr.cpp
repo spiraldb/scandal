@@ -8,6 +8,7 @@
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -53,6 +54,12 @@ extern "C" duckdb_vx_expr_class duckdb_vx_expr_get_class(duckdb_vx_expr ffi_expr
         return DUCKDB_VX_EXPR_CLASS_INVALID;
     }
     auto expr = reinterpret_cast<Expression *>(ffi_expr);
+    // All conversions, including projection shortcuts, ask for the class first.
+    // IsConsistent walks the children and checks the bound function's stability.
+    // A query-stable call can enter only after DuckDB folds it to a constant.
+    if (!expr->IsConsistent()) {
+        return DUCKDB_VX_EXPR_CLASS_INVALID;
+    }
     return static_cast<duckdb_vx_expr_class>(expr->GetExpressionClass());
 }
 
@@ -181,20 +188,37 @@ extern "C" void duckdb_vx_expr_get_bound_function(duckdb_vx_expr ffi_expr,
     out->bind_info = expr.BindInfoMutable().get();
 }
 
-extern "C" duckdb_vx_expr duckdb_vx_expr_get_bound_cast_child(duckdb_vx_expr ffi_expr) {
+extern "C" duckdb_vx_expr duckdb_vx_expr_get_bound_cast(duckdb_vx_expr ffi_expr, bool *can_throw) {
     D_ASSERT(ffi_expr);
     auto &expr = reinterpret_cast<Expression *>(ffi_expr)->Cast<BoundFunctionExpression>();
+    if (BoundCastExpression::IsTryCast(expr)) {
+        return nullptr;
+    }
+    *can_throw = expr.CanThrow();
     return reinterpret_cast<duckdb_vx_expr>(BoundCastExpression::ChildMutable(expr).get());
-}
-
-extern "C" bool duckdb_vx_expr_get_bound_cast_is_try(duckdb_vx_expr ffi_expr) {
-    D_ASSERT(ffi_expr);
-    auto &expr = reinterpret_cast<Expression *>(ffi_expr)->Cast<BoundFunctionExpression>();
-    return BoundCastExpression::IsTryCast(expr);
 }
 
 extern "C" duckdb_vx_agg_func duckdb_vx_expr_get_bound_aggregate_function(duckdb_vx_expr ffi_expr) {
     D_ASSERT(ffi_expr);
     auto &expr = reinterpret_cast<Expression *>(ffi_expr)->Cast<BoundAggregateExpression>();
     return reinterpret_cast<duckdb_vx_agg_func>(&expr.FunctionMutable());
+}
+
+extern "C" bool duckdb_vx_expr_single_case(duckdb_vx_expr ffi, duckdb_vx_expr *children) {
+    if (duckdb_vx_expr_get_class(ffi) != DUCKDB_VX_EXPR_CLASS_BOUND_CASE) {
+        return false;
+    }
+    auto &expr = reinterpret_cast<Expression *>(ffi)->Cast<BoundCaseExpression>();
+    if (expr.CaseChecks().size() != 1) {
+        return false;
+    }
+    auto &check = expr.CaseChecks().front();
+    // A CASE can also be a key or a DISTINCT argument, evaluated eagerly.
+    if (check.when_expr->CanThrow() || check.then_expr->CanThrow() || expr.ElseExpression()->CanThrow()) {
+        return false;
+    }
+    children[0] = reinterpret_cast<duckdb_vx_expr>(check.when_expr.get());
+    children[1] = reinterpret_cast<duckdb_vx_expr>(check.then_expr.get());
+    children[2] = reinterpret_cast<duckdb_vx_expr>(expr.ElseExpression().get());
+    return true;
 }

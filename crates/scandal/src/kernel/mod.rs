@@ -1,54 +1,48 @@
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright the Vortex contributors
-
-//! Pure synchronous zero-I/O execution kernels.
-//!
-//! Includes row selection with [RowSet], work splitting with [Cursor] and
-//! range coalescing under [CoalesceConfig].
-
-pub(crate) mod admission;
+//! Synchronous operations on decoded values and physical row sets.
+mod agg;
+#[cfg(feature = "arrow")]
+pub mod arrow;
+pub(crate) use agg::AccumulatorSet;
 pub(crate) mod cardinality;
-pub mod coalesce;
-pub mod cursor;
-pub mod dict_filter;
+pub mod decimal;
+pub(crate) mod dict_filter;
+mod dict_projection;
 pub(crate) mod float_extremum;
-pub(crate) mod float_sum;
-pub mod gallop;
+mod float_sum;
+pub(crate) mod gallop;
+pub(crate) use gallop::ZoneGallop;
+pub mod group_by;
 pub(crate) mod integer;
-pub mod key_runs;
-pub(crate) mod key_span;
-pub mod late_mat;
-pub mod loser_tree;
-pub mod morsel;
-#[cfg(feature = "probe")]
-pub(crate) mod ordered_rows;
-pub(crate) mod partitions;
-#[cfg(feature = "merge")]
-pub(crate) mod prefix;
-pub mod probe;
-#[cfg(any(feature = "probe", feature = "merge"))]
-pub mod row_key;
-pub mod row_set;
-mod sorted_array;
-pub use sorted_array::{ParsedProbeKeys, ProbeAccess, ProbeBounds, SegmentProbe};
-pub(crate) mod split_advice;
-pub(crate) mod zone_set;
-pub(crate) mod zones;
-
-pub use coalesce::CoalesceConfig;
-pub use cursor::Cursor;
-pub use dict_filter::eval_codes_mask;
-pub use gallop::ZoneGallop;
-pub use key_runs::{KeyRun, KeyRunEncoder};
-pub use key_span::ZoneKeySpan;
-pub use late_mat::{
-    LateMatCostGate, LateMatDecision, LateMaterializationMode, ObjectLatencyProfile,
-};
-pub use loser_tree::{DuplicateKeyPolicy, KeyMergeResult, LoserTree};
-pub use probe::{
-    AlpExponents, AlpF64Chunk, CompressedProbe, ForI64Chunk, FsstChunk, FsstSymbolTable, KeyEncode,
-    NullsOrder, ProbeKey, SortDirection, SortOrder, SortedNullSpan,
-};
-#[cfg(any(feature = "probe", feature = "merge"))]
-pub use row_key::{CompositeKeySpec, RowKey, RowKeyTable, RowKeyView, SortKeyColumn};
+pub mod minute;
+pub(crate) mod output;
+pub(crate) mod project;
+pub mod wrapping_math;
 pub use row_set::RowSet;
+pub use scandal_core::row_set;
+pub(crate) mod unnest;
+
+/// One trailing vector reserved by vortex_buffer::filter::append_filtered.
+pub const FILTER_SLACK_BYTES: usize = 64;
+
+/// Physical sort direction of a column.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+/// Physical placement of `NULL`s in a sorted column.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NullsOrder {
+    First,
+    Last,
+}
+
+pub mod cost {
+    pub const FIELD_NS: f64 = 3.;
+    pub const GATHER_NS: f64 = 2.;
+
+    pub fn host_row_ns(fields: usize) -> f64 {
+        FIELD_NS * (fields + 1) as f64
+    }
+}

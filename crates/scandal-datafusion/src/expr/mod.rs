@@ -2,7 +2,7 @@
 //! translation into Vortex expressions and dynamic expression sources.
 
 mod hash_lookup;
-
+pub(crate) use hash_lookup::bitmap;
 mod decimal;
 mod dynamic;
 mod membership;
@@ -23,11 +23,9 @@ use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::{
     Column as PhysicalColumn, Literal as PhysicalLiteral,
 };
-use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     PhysicalExpr, create_physical_expr, split_conjunction as split_physical_conjunction,
 };
-use scandal::plan::FieldOrdinal;
 use std::any::Any;
 use std::sync::Arc;
 use vortex_array::dtype::DType;
@@ -38,23 +36,16 @@ use vortex_expr::{Expression, and_collect};
 use vortex_session::VortexSession;
 
 use decimal::try_translate_decimal_cast_comparison;
-pub(crate) use dynamic::{
-    OpenTimeDynamicPruning, convert_dynamic_filter_to_vortex, dynamic_conjuncts,
-    extract_open_time_dynamic_pruning,
-};
-pub use dynamic::{
-    contains_dynamic_filter, extract_dynamic_field_ordinals, is_pure_dynamic_filter,
-};
-pub(crate) use hash_lookup::register as register_hash_lookup;
+use dynamic::contains_dynamic_filter;
+pub use dynamic::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
 pub(crate) use membership::df_scalar_to_vortex_for_field;
 use membership::try_translate_pure_col_in_list;
 use opaque::DataFusionExprFn;
 pub(crate) use opaque::expr_contains_opaque;
-#[cfg(feature = "vortex")]
 pub(crate) use opaque::opaque_expr;
-#[cfg(feature = "vortex")]
-pub(crate) use scandal::expr::rewrite_wrapping_int_math;
-pub(crate) use scandal::expr::{WrappingIntMath, WrappingIntOp};
+pub(crate) use scandal::kernel::wrapping_math::{
+    WrappingIntMath, WrappingIntOp, rewrite_wrapping_int_math,
+};
 use string_prefix::{try_translate_substr_prefix, unwrap_lossless_string_binary_casts};
 
 #[inline]
@@ -62,25 +53,18 @@ fn expr_any(expr: &Arc<dyn PhysicalExpr>) -> &dyn Any {
     expr.as_ref()
 }
 
-/// An open Vortex [`Expression`] pushed down from DataFusion along with its referenced top-level
-/// table [`FieldOrdinal`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushedPredicate {
     expr: Expression,
-    cols: Arc<[FieldOrdinal]>,
     // DataFusion retains a FilterExec for this predicate and costs it there.
     residual: bool,
 }
 
 impl PushedPredicate {
-    /// Creates a new [`PushedPredicate`] from an open Vortex `expr` and referenced table `cols`.
     #[must_use]
-    pub fn new(expr: Expression, mut cols: Vec<FieldOrdinal>) -> Self {
-        cols.sort_unstable();
-        cols.dedup();
+    pub fn new(expr: Expression) -> Self {
         Self {
             expr,
-            cols: Arc::from(cols),
             residual: false,
         }
     }
@@ -90,7 +74,7 @@ impl PushedPredicate {
         self
     }
 
-    pub(crate) fn has_residual(&self) -> bool {
+    pub fn has_residual(&self) -> bool {
         self.residual
     }
 
@@ -99,13 +83,6 @@ impl PushedPredicate {
     #[must_use]
     pub const fn expr(&self) -> &Expression {
         &self.expr
-    }
-
-    /// Sorted, deduplicated top-level table [`FieldOrdinal`]s referenced by this predicate.
-    #[inline]
-    #[must_use]
-    pub fn referenced_cols(&self) -> &[FieldOrdinal] {
-        &self.cols
     }
 
     /// Binds this predicate against `root_dtype`, validating that its result is `DType::Bool(_)`.
@@ -139,15 +116,15 @@ impl PushedPredicate {
     }
 }
 
-/// Outcome of translating a DataFusion logical or physical filter into `scandal`.
+/// Outcome of translating a DataFusion logical or physical filter into ScanDAL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranslatedFilter {
-    /// `scandal` evaluates this predicate with 100% SQL parity; DataFusion may drop `FilterExec`.
+    /// ScanDAL evaluates this predicate exactly. DataFusion may drop `FilterExec`.
     Exact(PushedPredicate),
-    /// `scandal` evaluates this predicate as a sound superset / zone pruner; DataFusion retains
+    /// ScanDAL returns a superset of matching rows. DataFusion retains
     /// a residual filter for exact row semantics.
     Inexact(PushedPredicate),
-    /// Predicate cannot be pushed down into `scandal`.
+    /// Predicate cannot be pushed down into ScanDAL.
     Unsupported,
 }
 
@@ -204,7 +181,7 @@ pub(crate) fn translate_logical_expr_with_cached(
 }
 
 /// Translates a DataFusion physical [`PhysicalExpr`] (whose column indices refer to `projection`
-/// into `table_schema`) into a [`TranslatedFilter`] with table-level [`FieldOrdinal`]s.
+/// into `table_schema`) into a [`TranslatedFilter`] in table coordinates.
 #[must_use]
 pub fn translate_physical_expr(
     expr: &Arc<dyn PhysicalExpr>,
@@ -281,17 +258,7 @@ fn translate_leaf(
         return TranslatedFilter::Unsupported;
     }
 
-    let mut cols: Vec<FieldOrdinal> = collect_columns(&remapped)
-        .into_iter()
-        .filter_map(|c| {
-            let idx = c.index();
-            (idx < table_schema.fields().len()).then_some(FieldOrdinal(idx))
-        })
-        .collect();
-    cols.sort_unstable();
-    cols.dedup();
-
-    TranslatedFilter::Exact(PushedPredicate::new(vx_expr, cols))
+    TranslatedFilter::Exact(PushedPredicate::new(vx_expr))
 }
 
 fn combine_and(lhs: TranslatedFilter, rhs: TranslatedFilter) -> TranslatedFilter {
@@ -318,15 +285,13 @@ fn combine_and(lhs: TranslatedFilter, rhs: TranslatedFilter) -> TranslatedFilter
 }
 
 fn and_pushed_predicates(lhs: PushedPredicate, rhs: PushedPredicate) -> PushedPredicate {
-    let mut cols = lhs.cols.to_vec();
-    cols.extend_from_slice(&rhs.cols);
     let expr = vortex_expr::and(lhs.expr, rhs.expr);
-    PushedPredicate::new(expr, cols)
+    PushedPredicate::new(expr)
 }
 
 /// Rewrites `PhysicalColumn` indices in `expr` from `projection` (projected output positions)
 /// to `table_schema` positions so `DynamicFilterPhysicalExpr` snapshots and pushed physical
-/// expressions reference table [`FieldOrdinal`]s.
+/// expressions reference table columns.
 #[must_use]
 pub fn remap_physical_expr_to_table(
     expr: &Arc<dyn PhysicalExpr>,
@@ -338,7 +303,7 @@ pub fn remap_physical_expr_to_table(
 
 /// Rewrite the input slots of a physical expression, retaining live
 /// subscriptions through DataFusion's `with_new_children` implementation.
-pub(crate) fn rebind_columns(
+pub fn rebind_columns(
     expr: &Arc<dyn PhysicalExpr>,
     target: &Schema,
     slot: impl Fn(usize) -> Option<usize>,
@@ -364,7 +329,7 @@ pub(crate) fn rebind_columns(
 
 /// Whether evaluating `expr` can never fail, so the scan may evaluate it on rows the host would
 /// skip (e.g. element filters hoisted ahead of an `UNNEST`, or advisory dynamic filters).
-pub(crate) fn is_infallible(expr: &Expression) -> bool {
+pub fn is_infallible(expr: &Expression) -> bool {
     expr.as_scalar()
         .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible())
         && expr.children().iter().all(is_infallible)
@@ -402,10 +367,11 @@ const fn flip_operator(op: Operator) -> Option<Operator> {
     }
 }
 
-pub(crate) fn convert_table_expr(
+/// Lower a physical expression whose columns refer to the table schema.
+pub fn convert_table_expr(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
     session: &VortexSession,
 ) -> DFResult<Option<Expression>> {
-    ExpressionConverter::new(session.clone()).try_convert(expr, schema)
+    ExpressionConverter::new(session.clone()).aggregate_input(expr, schema)
 }

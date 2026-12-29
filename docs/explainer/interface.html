@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>The anatomy of a layout · The Scandal Explainer</title>
+<title>The anatomy of a plan · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -15,95 +15,122 @@
 <main id="main" class="page">
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-1">Part I — The architecture</a> · Chapter 2</p>
-    <h1>The anatomy of a layout</h1>
-    <p class="lede">A layout describes a collection of rows and how to access them. We can describe an entire file with a reference to it and a way to discover its contents. This matters when the layout represents a table with millions of files.</p>
+    <h1>The anatomy of a plan</h1>
+    <p class="lede">A format in ScanDAL is completely declarative. It never opens a file, schedules a read or picks a page size for speed. It builds an immutable <code>Plan</code> tree describing what data exists, how bytes turn into values, what evidence is available and where work can legally split.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="plan">Layouts compose</h2>
+    <h2 id="plan">Plans compose</h2>
     <pre><code>SELECT SUM(price * quantity)
 FROM orders
-WHERE country = &#x27;US&#x27;
+WHERE country = 'US'
   AND quantity &gt; 10</code></pre>
-    <p>An Iceberg snapshot identifies a version of a table. Here a manifest lists two Parquet files. H contains 96 shipments to the UK, and P contains eight shipments with a mix of destinations. Because the manifest records H’s destination, the scan can exclude H before requesting its contents.</p>
-    <p>The <a class="term" data-term="layout" href="glossary.html#g-layout">layout</a> represents this organization as a tree. A <code>PartitionSequence</code> describes data split into successive groups of rows. A <code>Lazy</code> node describes how to discover a child. Here the scan opens P and leaves H unexpanded.</p>
-    <pre><code>PartitionSequence                   snapshot
-└─ Lazy                        manifest
-   └─ PartitionSequence              data files
-      ├─ Lazy H                UK, 96 rows
-      └─ Lazy P                Parquet, 8 rows
-         └─ PartitionSequence        row groups
-            └─ Zoned           row group statistics
-               └─ Struct       columns
-                  ├─ Dict      country
-                  │  ├─ Leaf   codes
-                  │  └─ Leaf   values
-                  ├─ Zoned     page index for quantity
-                  │  └─ Leaf   quantity
-                  └─ Leaf      price</code></pre>
-    <p>The Iceberg reader supplies the outer sequences and a reference to P. The Parquet reader interprets P’s footer and describes each row group as a <code>Struct</code>. Only the three fields used by the query appear here.</p>
-    <p>A <code>Zoned</code> <a class="term" data-term="wrapper-node" href="glossary.html#g-wrapper-node">wrapper</a> associates a <code>ZoneSource</code> with its child. The outer wrapper exposes statistics for the entire row group. The inner one exposes bounds for individual pages of <code>quantity</code> and the row ranges they cover. A single wrapper can describe many pages.</p>
-    <p>For <code>quantity &gt; 10</code>, the group maximum of 30 leaves the group in contention. The first page’s maximum of 8 rules out positions 0 and 1. Scandal can remove those positions from the price selection even though the price pages have <a href="why.html#zones">different boundaries</a>. If the group maximum were 8, the scan could skip the entire group without fetching the page index.</p>
+    <p>An Iceberg snapshot describes a version of a table. Here a manifest lists two data files: H holds 96 shipments to the UK, and P holds eight shipments with mixed destinations. Because the manifest attaches H’s partition value as evidence, ScanDAL rules out H before ever reading its footer.</p>
+    <p>In ScanDAL, everything from a multi-file table down to a single column page is one typed tree: <code>Plan</code> (<code>Plan&lt;true&gt;</code> for tables of rows) and <code>ColumnPlan</code> (<code>Plan&lt;false&gt;</code> for columns and nested fields). That const generic enforces a clean structural rule at compile time: row-level operations like <code>Plan::deletes</code> and file object scopes can only wrap rows, never individual columns.</p>
+    <pre><code>Concat                              snapshot directory (disjoint addresses)
+├─ Unopened H  [Zones: country=UK]  96 rows · never opened
+└─ Deletes                          file P with position deletes
+   ├─ deleted: Leaf                 Bool column plan of tombstones
+   └─ Unopened P                    8 rows · opens via footer Cell
+      └─ Concat                     Parquet row groups
+         └─ Struct [Zones: RG]      columns
+            ├─ Dict                 country
+            │  ├─ codes: Leaf       u8 codes
+            │  └─ values: Leaf      shared entry table
+            ├─ Packed [refine]      quantity chunk → optional page index
+            │  └─ Concat            individual pages + page Zones
+            └─ Leaf                 price</code></pre>
+    <p>Every node has one of nine concrete shapes: <code>Concat</code>, <code>Struct</code>, <code>Leaf</code>, <code>Dict</code>, <code>List</code>, <code>Validity</code>, <code>Deletes</code>, <code>Unopened</code> and <code>Packed</code>. We call turning a format’s native metadata into this tree <a class="term" data-term="lowering" href="glossary.html#g-lowering">lowering</a>. The same planner logic walks a table directory of a million files, a sequence of Parquet row groups, or a Vortex chunked layout.</p>
 
-    <p>We call the translation from a format’s structures into these common nodes <a class="term" data-term="lowering" href="glossary.html#g-lowering">lowering</a>. Each format supplies its own <a class="term" data-term="lowerer" href="glossary.html#g-lowerer">lowerer</a>. A pleasant consequence is that the code that selects rows from a sequence works equally well on a list of files, a set of Parquet row groups or the chunks of a Vortex array.</p>
-
-    <h3 id="horizontal">Row partitions and field boundaries</h3>
-    <p>A <code>PartitionSequence</code> partitions rows horizontally. To find row 5 in two successive groups of four rows, Scandal subtracts the first group’s extent and requests row 1 from the second. A <code>Struct</code> partitions the same rows vertically. Projecting row 5 requests position 5 from each selected field, even if their storage boundaries differ.</p>
+    <h3 id="horizontal">Horizontal concatenations and vertical structs</h3>
+    <p><code>Shape::Concat</code> joins horizontal ranges of rows, carrying a sorted slice of <code>row_ends</code> and <code>Children</code> that may be resident or constructed lazily on demand. <code>Shape::Struct</code> joins vertical columns over the same row range. Each column keeps its own page boundaries independently:</p>
     <pre><code>Position    0 1 2 3 4 5 6 7
 Country    [0 1 2][3 4 5 6 7]
 Quantity   [0 1][2 3][4 5][6 7]
 Price      [0 1 2 3][4 5 6 7]</code></pre>
-    <p>Rows 2 through 5, written [2, 6), span two chunks in each of two columns. The second chunk of <code>country</code> begins at 3 and the second chunk of <code>price</code> begins at 4. Pairing their first elements gives the destination from row 3 and the price from row 4. Scandal can split the work at positions 3 and 4, giving [2, 3), [3, 4) and [4, 6). Each of those ranges now lies inside one chunk of every field.</p>
+    <p>When rows 2 through 5 survive filtering, ScanDAL intersects the settled stretches with each projected column’s own page grid. A shared projection page opens as soon as every stretch touching it has decided—never waiting for unrelated rows elsewhere in the file.</p>
 
-    <h3 id="indirect">Child arrays with different coordinates</h3>
-    <p>A <code>Dict</code> stores one code per row, but its values occupy a separate array. If the code at row 5 is 1, the corresponding value is at position 1. A <code>List</code> uses two offsets to map a row to a range of elements. Both are <a href="domains.html">row transformations</a>. A nullable <code>Struct</code> keeps its children aligned but can hide a child value through its own validity bit.</p>
-    <h3 id="statistics">The scope of an index</h3>
-    <p>A Vortex zone map and a Parquet page index can both supply bounds over ranges of rows in a field. For the same bounds and coverage, Scandal derives the same <a href="plan.html#falsify-rules">proofs</a>. The formats can differ in where the ranges start and end, what statistics are available and what it costs to obtain them.</p>
-    <p><code>Plan::Indexed</code> independently attaches a <code>SecondaryIndex</code> such as a Bloom filter. The same child can have both wrappers or either one alone. Removing an optional source may change the reads but must preserve the answer.</p>
-    <p><code>Plan::Zoned</code> binds statistics to the retained rows. Resident answers can use different page boundaries for each column. Only a partition with verified coverage can prune rows during execution. A whole-file sum can survive lowering only if the same physical rows remain in order and visibility permits it.</p>
-    <p><code>Plan::Selected</code> restricts the query’s candidates. <code>Plan::Deleted</code> enforces stored visibility. Both preserve original physical positions. Selecting fewer rows does not prove a predicate or count as a stored delete.</p>
+    <h3 id="indirect">First-class dictionaries, lists and validity</h3>
+    <p>Formats do not hide structural encodings inside opaque blobs. A dictionary column is a first-class <code>Shape::Dict</code> node with separate <code>codes</code> and <code>values</code> child plans. A list is <code>Shape::List</code> with separate <code>offsets</code>, <code>elements</code> and optional <code>sizes</code>. Out-of-line null bitmaps are <code>Shape::Validity</code> pairing non-null values with a <code>Bool</code> column plan.</p>
+    <p>Making these first-class plan shapes means <a href="domains.html">row transformations</a>, caching, pruning and expression splitting all work identically whether the bytes came from Parquet, Vortex, Lance, Arrow IPC or a <code>.duckdb</code> file.</p>
+
+    <h3 id="statistics">Evidence attaches anywhere</h3>
+    <p>Instead of separate wrapper node types for each kind of index, any <code>Plan</code> or <code>ColumnPlan</code> node carries a list of <code>Evidence</code> hooks attached via <code>.with_evidence(...)</code>: zone statistics (<code>Evidence::Zones</code>), membership exclusions like Bloom filters or Murmur3 buckets (<code>Evidence::Membership</code>), sort orders (<code>Evidence::Sorted</code> / <code>Evidence::FieldOrder</code>) and snapshot-verified candidate indexes (<code>Evidence::Index</code>). Each fact names a relative <code>FieldPath</code> and feeds the single <a href="plan.html#lattice">evidence lattice</a>.</p>
   </section>
-  <figure class="fig" id="fig-plan-tree" data-fig="2.1" data-h="344" data-h-sm="568" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Node kind">
-      <div class="seg" role="radiogroup" aria-label="Highlight a node kind">
-        <button type="button" role="radio" aria-checked="true" data-value="Zoned">Zoned</button>
+  <figure class="fig" id="fig-plan-tree" data-fig="2.1" data-h="356" data-h-sm="580" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Plan shape">
+      <div class="seg" role="radiogroup" aria-label="Highlight a concept">
+        <button type="button" role="radio" aria-checked="true" data-value="Evidence">Evidence</button>
         <button type="button" role="radio" aria-checked="false" data-value="Dict">Dict</button>
+        <button type="button" role="radio" aria-checked="false" data-value="Refine">Refine</button>
         <button type="button" role="radio" aria-checked="false" data-value="Leaf">Leaf</button>
       </div>
     </div>
     <div class="fig-stage"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 2.1</span>Both layouts expose bounds for <code>quantity</code>. The Parquet layout also shows the row group statistics from the footer. Each zone source describes the rows of its child.</figcaption>
+    <figcaption><span class="fig-num">Figure 2.1</span>Vortex and Parquet lower into the same <code>Plan</code> shapes. Evidence attaches directly to nodes, and Parquet exposes page-level splits as an optional refinement on the coarse column chunk.</figcaption>
   </figure>
 
   <section class="prose">
 
-    <h2 id="discovery">Lazy discovery</h2>
-    <p>With two files, a <code>PartitionList</code> can hold a reference to each child. With a billion files, even 16 bytes per reference and its associated state take 16 GB before the first file opens. A <code>PartitionSource</code> can instead expose a directory and construct a child only when the scan requests it.</p>
-    <p>A directly addressed directory can locate a child without visiting its predecessors. A linked directory may need to traverse every preceding page. Either representation can bound the number of descriptors in memory.</p>
-    <p><code>partition_count()</code> can return a billion even when the directory has no exact <code>row_index()</code>. Knowing how many files it lists tells us little about how many rows each contains. Even a zero estimate leaves discovery outstanding.</p>
-    <pre><code>let child = partitions.partition_plan(index, Some(&amp;demand))?;
-let decision = node.prune(&amp;demand);</code></pre>
-    <p>These synchronous operations receive only the local <code>SubtreeDemand</code>. A child can itself be lazy. Only <code>PruneDecision::CannotMatch</code> rules it out at this boundary. Asynchronous discovery can request bytes and use executable predicates.</p>
-    <pre><code>let plan = node.expand(&amp;expansion, &amp;mut io).await?;</code></pre>
-    <p>The engine supplies a scoped <code>ExpansionRequest</code> and a separate <code>IoContext</code>. Standalone callers that need one snapshot for several files can call <code>request.for_expansion(&amp;session)</code> once and reuse it.</p>
-    <p>An unordered request for one row can open a bounded set of children and use the first match. For a complete aggregate the cursor keeps advancing until every child contributes or is ruled out. If the manifest has no country facts, even H’s footer may be necessary.</p>
+    <h2 id="tables">Tables are plans made of other plans</h2>
+    <p>Table formats like Delta Lake, Iceberg and Lance tables do not invent a separate scan engine. Hosts pass them one validated <code>Formats</code> registry of file readers (Arrow IPC, DuckDB, Lance, Parquet and Vortex in the default bundle, plus any custom format an application registers). The table layer resolves manifests, partition values, schema evolution and deletes, and emits a single <code>Plan</code> composing those file readers, even when a single table mixes formats across files.</p>
+    <p>A <code>Directory</code> assigns each file a disjoint sparse range of root row addresses up front, even before a file’s footer has revealed its exact row count. The gap between a file’s real row count and the end of its reserved address slot simply contains no rows. That keeps every physical address stable across files without forcing an eager footer read of every predecessor. You can even call <code>Plan::concat</code> to combine an Iceberg snapshot, in-memory resident columns and host-served buffers into one scan with one filter and one Top-N.</p>
+    <p>Row deletions follow the same philosophy: <code>Plan::deletes(child, deleted)</code> wraps a row plan with a non-null <code>Bool</code> <code>ColumnPlan</code> where <code>true</code> means deleted. Because deletes are just another column plan, they share the same caching, lazy decoding, and zone evidence (a delete page known to be all-false skips decoding completely). At bind time, ScanDAL turns <code>deleted = false</code> into one more required condition—excluding deleted rows without ever renumbering the child’s physical addresses, so every child zone map and index stays valid in its original coordinates.</p>
+    <p>Live row counts flow out of the same tree. Each manifest entry carries a <code>Count</code>: its physical row count (certified dense if the file format promises no internal holes via <code>FileFormat::dense()</code>) minus inclusive bounds <code>.deleting(min, max)</code> from each deletion vector or position-delete file. An unfiltered <code>COUNT(*)</code> adds exact counts straight from metadata and opens only the files whose lower and upper live bounds still differ.</p>
+  </section>
+  <figure class="fig" id="fig-table-deletes" data-fig="2.2" data-h="270" data-h-sm="360" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Table composition and deletes">
+      <div class="seg" role="radiogroup" aria-label="Delete scenario">
+        <button type="button" role="radio" aria-checked="false" data-value="none">No deletes</button>
+        <button type="button" role="radio" aria-checked="true" data-value="dv">Deletion vector (exact)</button>
+        <button type="button" role="radio" aria-checked="false" data-value="pos">Position delete file (bounded)</button>
+      </div>
+    </div>
+    <div class="fig-stage" role="group" aria-label="A multi-file table plan combining Parquet and Vortex files with sparse directory addresses, a delete mask plan, and derived live-row count bounds"></div>
+    <div class="fig-readout" aria-live="polite"></div>
+    <figcaption><span class="fig-num">Figure 2.2</span>A table composes file plans under disjoint directory addresses. Deletes mask rows as a child <code>Bool</code> plan without renumbering, and <code>Plan::count</code> derives live-row bounds to decide whether <code>COUNT(*)</code> must open a file.</figcaption>
+  </figure>
 
-    <h2 id="request">One layout, multiple queries</h2>
-    <p>For <code>ORDER BY score DESC LIMIT 100</code>, every one of H’s 96 rows qualifies. H’s scores descend from 196 to 101, and P’s highest score is 100. The ranking scan can start with H while the revenue scan skips it. In the example below P also stores <code>SUM(price * quantity)</code> for two qualifying rows.</p>
+  <section class="prose">
 
+    <h2 id="cells">Pure cells, zero futures</h2>
+    <p>How does a format read a footer, parse a page index or load a dictionary if it is not allowed to perform I/O or return an async future? With <a class="term" data-term="cell" href="glossary.html#g-cell"><code>Cell&lt;T&gt;</code></a>.</p>
+    <p>A <code>Cell&lt;T&gt;</code> is an immutable, synchronous parse recipe over typed inputs: byte <code>Span</code>s, other <code>Cell</code>s or lists of them. When its inputs arrive, ScanDAL calls the recipe synchronously. It returns either <code>Step::Ready(value, weight)</code>—handing back the parsed value and how many newly retained bytes it holds—or <code>Step::More(extra)</code> to ask for additional inputs (such as the missing prefix of a footer larger than the initial 64 KiB trailer).</p>
+    <pre><code>Cell::read((tail, None::&lt;Span&gt;), |(tail, prefix)| {
+    if footer_size &lt;= tail_body {
+        Ok(Step::Ready(parse_footer(tail_slice)?, footer_size))
+    } else if let Some(prefix) = prefix {
+        Ok(Step::Ready(parse_footer_split(prefix, tail_slice)?, footer_size))
+    } else {
+        Ok(Step::More(missing_prefix_span))
+    }
+})</code></pre>
+    <p>Because every prerequisite is explicit data rather than an opaque state hidden inside an <code>async fn</code>, ScanDAL can detect dependency cycles before running a maker, deduplicate identical reads across concurrent workers, retain tail bytes already fetched in a footer via <code>Plan::holding_bytes</code>, pin shared cells to a node’s scope via <code>Plan::holding</code>, and cache keyed results (<code>Cell::keyed</code> / <code>Cell::keyed_range</code>) across scans in a shared <a href="io.html#store"><code>values::Store</code></a>.</p>
+
+    <h2 id="discovery">Lazy discovery and refinement</h2>
+    <p>With millions of files or thousands of column chunks, we must not parse metadata we will never touch. ScanDAL separates two distinct kinds of laziness:</p>
+    <ul>
+      <li><code>Shape::Unopened(Cell&lt;Arc&lt;Plan&gt;&gt;)</code> represents a file or group whose description is not loaded yet. The planner must open it before reading its rows—unless evidence attached above it (like manifest partition bounds) rules it out first.</li>
+      <li><code>Shape::Packed(Cell&lt;Arc&lt;ColumnPlan&gt;&gt;)</code> represents a self-describing column payload or page index that only unpacks once selection reaches that column.</li>
+    </ul>
+    <h3 id="refine">Coarse-to-fine refinement</h3>
+    <p>A format never guesses whether splitting a column chunk into pages will be faster or slower. Instead, it exposes every natural layout it has—coarse to fine—using <a class="term" data-term="refinement" href="glossary.html#g-refinement"><code>Plan::with_refine</code></a>. A Parquet column chunk, for instance, is a coarse node that offers its page-offset and column-index layout as a refinement cell. A Lance <code>MiniBlock</code> chunk exposes its chunk index the same way.</p>
+    <p>ScanDAL alone decides whether to take the refinement by comparing the cost in time of reading the coarse chunk directly against the cost of fetching the index plus only the needed fine pages. On a high-latency object store where the whole chunk is tiny, ScanDAL declines the refinement and saves a round trip. On a wide selective chunk, it fetches the index and reads only the surviving pages.</p>
+
+    <h2 id="request">One plan, many queries</h2>
+    <p>A <code>Plan</code> holds no query state, no open file handles and no mutable buffers. The exact same <code>Arc&lt;Plan&gt;</code> can serve our revenue query and our Top-100 score query concurrently:</p>
     <pre><code>                          Revenue              Top 100
-Snapshot H                UK only              Scores 196 … 101
-First demand in H         None                 IDs and descriptions
-First demand in P         Codes and quantity   Scores
-Next demand in P          Price at 5           Payload at 3, 5, 6, 7</code></pre>
-    <p>We can safely cache H’s UK destination under the snapshot and file version. Caching the decision to skip H under that same key loses 96 winners in the ranking query. That decision belongs to the <a href="contract.html#program">compiled query</a>.</p>
-    <p>Each execution binds its own object handles, requests and resource account. A cached description of P survives cancellation of the sum because it belongs to the immutable snapshot. A pending request for P’s prices belongs to the sum and can be dropped without disturbing the ranking scan.</p>
+File H evidence           country = UK         score in [101, 196]
+First demand in H         None (pruned)        customer_id, description
+First demand in P         country, quantity    score
+Next demand in P          price at 2, 3, 5     payload at 3, 5, 6, 7</code></pre>
+    <p>We can safely cache H’s parsed metadata and statistics under its object name and revision. The decision to skip H belongs strictly to the revenue scan’s execution state; cancelling that scan drops its pending reads without disturbing the ranking scan.</p>
 
-    <h2 id="traits">Leaf access</h2>
-    <p>A <a class="term" data-term="leaf" href="glossary.html#g-leaf">leaf</a> is where the description of a column meets its representation. For an array already in memory, projecting every price may only require sharing the existing buffer. For a file, we need to know which bytes to fetch and how to interpret them.</p>
-    <p>The <a href="trace.html">byte traces</a> use a packed, uncompressed copy of P’s eight rows. In this layout every price is independently addressable. Byte ranges include the start and exclude the end.</p>
+    <h2 id="traits">Leaves and codecs</h2>
+    <p>At the bottom of a column plan sits a <a class="term" data-term="leaf" href="glossary.html#g-leaf"><code>Leaf</code></a> pairing its byte inputs with a <a class="term" data-term="codec" href="glossary.html#g-codec"><code>Codec</code></a>. A codec separates a one-time <code>open</code> step (for example, decompressing a page or reading a header) from <code>decode</code> over a <code>Run</code> of selected rows—allowing adjacent leaves sharing the same codec to decode together. Each codec also declares its legal split points: <code>Cuts::Anywhere</code> when rows can be sliced freely (like uncompressed fixed-width values), <code>Cuts::Whole</code> when a compressed frame must decode intact, and optional <code>Codec::block_end</code> boundaries (like Lance mini-blocks) so random access decodes only touched blocks.</p>
+    <p>Throughout this book, the worked byte traces use a small uncompressed copy of file P’s eight rows where every price is independently addressable. Byte ranges are half-open <code>[start, end)</code>.</p>
     <pre id="bytes"><code>Bytes       Field         Representation
 [0, 8)      country       one dictionary code per row
 [8, 17)     quantity      eight values and a validity byte
@@ -111,8 +138,7 @@ Next demand in P          Price at 5           Payload at 3, 5, 6, 7</code></pre
 [88, 120)   customer_id   eight 32-bit integers
 [120, 152)  score         eight 32-bit integers
 [160, 416)  description   eight 32-byte slots</code></pre>
-    <p>The gaps are padding. The price array starts at byte 24 and occupies 8 × 8 = 64 bytes. A dense scan of this column can request [24, 88) in one operation. If just position 5 survives the filter, its price starts at 24 + 5 × 8 = 64. The leaf can request [64, 72) and decode the integer 500.</p>
-    <p>If the last four prices share a compressed page with no restart point, reading position 5 requires that whole page. Scandal asks the leaf for the ranges because the number of selected rows alone tells us neither the size of the page nor where decoding can start.</p>
+    <p>The gaps are alignment padding. The price column starts at byte 24 and occupies 8 × 8 = 64 bytes. With <code>Cuts::Anywhere</code>, reading row 5 alone can fetch just <code>[64, 72)</code> and decode 500. When rows 4 through 7 share a compressed page with <code>Cuts::Whole</code>, the codec opens that page once and decodes only the masked lane for row 5.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

@@ -1,30 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::sync::Arc;
+use std::borrow::Cow;
+#[cfg(feature = "_extension")]
 use std::sync::atomic::AtomicU64;
+#[cfg(feature = "_extension")]
 use std::sync::atomic::Ordering;
 
 use num_traits::AsPrimitive;
+#[cfg(feature = "_extension")]
 use parking_lot::Mutex;
-use scandal::ScanSessionExt;
-use scandal::format::ZoneRankingHint;
-use scandal::io::IoScheduler;
-use scandal::operator::scan::AccumulatorSet;
-use scandal::operator::scan::ScanRequest;
 use scandal::plan::AggRequest;
-use scandal::plan::BoundFieldExt;
 use scandal::plan::Emit;
 use scandal::plan::IntegerSum;
 use scandal::plan::UnnestNullHandling;
 use scandal::plan::UnnestSpec;
 use tracing::debug;
+#[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;
 use vortex::aggregate_fn::combined::Combined;
+use vortex::aggregate_fn::fns::sum_v2::SumV2;
+#[cfg(feature = "_extension")]
 use vortex::array::ArrayRef;
+#[cfg(feature = "_extension")]
 use vortex::array::Canonical;
+#[cfg(feature = "_extension")]
 use vortex::array::ExecutionCtx;
+#[cfg(feature = "_extension")]
 use vortex::array::arrays::Struct;
+#[cfg(feature = "_extension")]
 use vortex::array::arrays::StructArray;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
@@ -32,15 +36,14 @@ use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
-use vortex::expr::Expression;
 use vortex::expr::and_collect;
 use vortex::expr::get_item;
 use vortex::expr::lit;
 use vortex::expr::pack;
 use vortex::expr::root;
-use vortex::functions::dynamic::DynamicComparison;
+use vortex::expr::{BoundExpression, Expression};
 use vortex::scalar::Scalar;
-use vortex::scalar_fn::builtin::operators::CompareOperator;
+#[cfg(feature = "_extension")]
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::convert::integer_mean::IntegerMean;
@@ -49,22 +52,24 @@ use crate::duckdb::DataChunkRef;
 use crate::duckdb::LogicalTypeRef;
 use crate::duckdb::TableInitInput;
 use crate::duckdb::Value;
-use crate::native_io::DuckDbFileSystem;
-use crate::native_io::DuckDbIo;
+#[cfg(feature = "_extension")]
 use crate::projection::DuckdbField;
 use crate::projection::Filter;
 use crate::projection::Projection;
 use crate::projection::ProjectionInput;
-use crate::scan_v3::default_io_limits;
-use crate::scan_v3::default_segment_budget;
 
+#[cfg(feature = "_extension")]
 use super::AggregateState;
+use super::BindState;
 use super::ColumnAggregate;
+#[cfg(feature = "_extension")]
 use super::GlobalState;
 use super::UnnestPushdown;
+#[cfg(feature = "_extension")]
 use super::aggregate::aggregate_input_dtype;
 use super::optimize_and_bind;
 
+#[cfg(feature = "_extension")]
 /// Called by every thread when all work is done. May be called multiple times
 /// by same thread. Caller (us) must synchronize to ensure the final chunk
 /// population happens only once. Returns true if any data was appended to
@@ -78,28 +83,6 @@ pub fn finalize_scan(global: &GlobalState, chunk: &mut DataChunkRef) -> VortexRe
         return Ok(false);
     }
     state.output_row_written = true;
-
-    if let Some(mut v3_agg) = state.v3_accumulators.take() {
-        let scalars = v3_agg.finish()?;
-        for (idx, (aggregate, scalar)) in global.aggregates.iter().zip(scalars).enumerate() {
-            let value = match aggregate {
-                ColumnAggregate::CountStar => {
-                    let count = scalar
-                        .as_primitive_opt()
-                        .and_then(|p| p.as_::<u64>())
-                        .unwrap_or(0) as i64;
-                    Value::from(count)
-                }
-                ColumnAggregate::Real { .. } => {
-                    let expected = chunk.get_vector_mut(idx).logical_type();
-                    aggregate_output_value(scalar, &expected)?
-                }
-            };
-            chunk.get_vector_mut(idx).reference_value(&value);
-        }
-        chunk.set_len(1);
-        return Ok(true);
-    }
 
     let (base, rest) = state
         .partials
@@ -126,6 +109,71 @@ pub fn finalize_scan(global: &GlobalState, chunk: &mut DataChunkRef) -> VortexRe
     }
     chunk.set_len(1);
     Ok(true)
+}
+
+pub(crate) fn write_aggregates(
+    aggregates: &[ColumnAggregate],
+    scalars: Vec<Scalar>,
+    chunk: &mut DataChunkRef,
+) -> VortexResult<bool> {
+    for (idx, (aggregate, scalar)) in aggregates.iter().zip(scalars).enumerate() {
+        let value = match aggregate {
+            ColumnAggregate::CountStar => {
+                let count = scalar
+                    .as_primitive_opt()
+                    .and_then(|p| p.as_::<u64>())
+                    .unwrap_or(0) as i64;
+                Value::from(count)
+            }
+            ColumnAggregate::Real { .. } => {
+                let expected = chunk.get_vector_mut(idx).logical_type();
+                aggregate_output_value(scalar, &expected)?
+            }
+        };
+        chunk.get_vector_mut(idx).reference_value(&value);
+    }
+    chunk.set_len(1);
+    Ok(true)
+}
+
+pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
+    request.is_floating_sum()
+        || request.func().is::<Combined<IntegerMean>>()
+        || (request.func().is::<SumV2>() && request.input_dtype().is_boolean())
+}
+
+fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
+    if let Some(grouped) = bind_data.grouped_agg() {
+        let keys = grouped
+            .keys
+            .iter()
+            .cloned()
+            .map(|expr| optimize_and_bind(expr, &bind_data.dtype))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let measures = grouped
+            .measures
+            .iter()
+            .map(|m| m.to_agg_request(&bind_data.dtype))
+            .collect::<VortexResult<Vec<_>>>()?;
+        return Emit::grouped_aggregate(keys, measures);
+    }
+    let mut agg_reqs = Vec::with_capacity(bind_data.aggregates().len());
+    for spec in bind_data.aggregates() {
+        match spec {
+            ColumnAggregate::CountStar => agg_reqs.push(AggRequest::row_count()),
+            ColumnAggregate::Real {
+                projection_id,
+                aggregate,
+            } => {
+                let column: usize = projection_id.as_();
+                let field = &bind_data.columns[column];
+                let bound = optimize_and_bind(field.expression(), &bind_data.dtype)?;
+                let func = aggregate.to_vortex_fn(bound.dtype());
+                agg_reqs.push(AggRequest::expr(bound, func));
+            }
+        }
+    }
+    Ok(Emit::scalar_aggregate(agg_reqs))
 }
 
 fn build_unnest_elem_projection_expr(
@@ -159,108 +207,132 @@ fn build_unnest_elem_projection_expr(
     Some(pack(packed_fields, elem_dtype.nullability()))
 }
 
-pub fn init_scan(
-    init_input: &TableInitInput,
-    use_scandal: bool,
-    reader: Option<Arc<dyn crate::ObjectReader>>,
-) -> VortexResult<GlobalState> {
-    // DuckDB's MultiFileReader expects a slot for each filter-only column.
-    init_scan_with_projection(
-        init_input,
-        use_scandal,
-        reader,
-        init_input.column_ids(),
-        init_input.projection_ids(),
-    )
+// DuckDB still extracts by ordinal from a full-width vector. Materialize
+// only the requested branches. GetItem propagates nulls down each path.
+fn project_children(
+    expr: Expression,
+    dtype: &DType,
+    count: u64,
+    tree: &mut &[[u64; 2]],
+) -> VortexResult<Expression> {
+    if count == 0 {
+        return Ok(expr);
+    }
+    let Some(fields) = dtype.as_struct_fields_opt() else {
+        vortex_bail!("expected struct in DuckDB projection")
+    };
+    let mut children = fields
+        .names()
+        .iter()
+        .cloned()
+        .zip(
+            fields
+                .fields()
+                .map(|ty| lit(Scalar::null(ty.as_nullable()))),
+        )
+        .collect::<Vec<_>>();
+    for _ in 0..count {
+        let Some((&[index, n], rest)) = tree.split_first() else {
+            vortex_bail!("incomplete DuckDB projection")
+        };
+        *tree = rest;
+        let index = usize::try_from(index)?;
+        let Some((name, output)) = children.get_mut(index) else {
+            vortex_bail!("invalid DuckDB child index")
+        };
+        let child = fields.field_by_index(index).vortex_expect("checked index");
+        *output = project_children(get_item(name.clone(), expr.clone()), &child, n, tree)?;
+    }
+    Ok(pack(children, dtype.nullability()))
 }
 
-pub(crate) fn init_scan_with_projection(
+/// Bind filters and output slots for ScanDAL or DuckDB’s native Vortex reader.
+pub(crate) fn bind_output(
     init_input: &TableInitInput,
     use_scandal: bool,
-    reader: Option<Arc<dyn crate::ObjectReader>>,
     output_columns: &[u64],
     projection_ids: &[u64],
-) -> VortexResult<GlobalState> {
+) -> VortexResult<(Filter, Option<BoundExpression>, Emit, Option<usize>)> {
     let bind_data = init_input.bind_data();
-
-    if !use_scandal {
-        build_partials(&bind_data.aggregates, &bind_data.columns, &bind_data.dtype)?;
+    let rows = !bind_data.has_reduction();
+    let mut columns = Cow::Borrowed(&bind_data.columns);
+    let mut tree = init_input.extracts();
+    while let Some((&[index, count], rest)) = tree.split_first() {
+        tree = rest;
+        let Some(field) = columns.to_mut().get_mut(usize::try_from(index)?) else {
+            vortex_bail!("invalid DuckDB projection column")
+        };
+        field.projection_expr = Some(project_children(
+            field.expression(),
+            &field.dtype,
+            count,
+            &mut tree,
+        )?);
     }
-    #[cfg(feature = "_extension")]
-    let has_count_star = bind_data
-        .aggregates
-        .iter()
-        .any(|a| matches!(a, ColumnAggregate::CountStar));
-
-    let column_ids = init_input.column_ids();
-
-    let unnest_resolved = match bind_data.unnest.as_ref() {
-        Some(unnest) => {
-            let list_path = FieldPath::from_name(unnest.list_col.as_str());
-            let elem_dtype = UnnestSpec::elem_dtype(&bind_data.dtype, &list_path)?;
-            let virtual_dtype = UnnestSpec::virtual_row_dtype(
-                &bind_data.dtype,
-                &list_path,
-                UnnestNullHandling::Drop,
-            )?;
-            let mut cols_override = None;
-            if let Some(elem_proj_expr) = build_unnest_elem_projection_expr(unnest, &elem_dtype)
-                && unnest.storage_idx < bind_data.columns.len()
-            {
-                let mut cloned = bind_data.columns.clone();
-                cloned[unnest.storage_idx].projection_expr = Some(elem_proj_expr);
-                cols_override = Some(cloned);
-            }
-            Some((unnest, list_path, elem_dtype, virtual_dtype, cols_override))
+    let expansion = if let Some(unnest) = &bind_data.unnest {
+        let path = FieldPath::from_name(unnest.list_col.as_str());
+        let element = UnnestSpec::elem_dtype(&bind_data.dtype, &path)?;
+        if let Some(expr) = build_unnest_elem_projection_expr(unnest, &element) {
+            let Some(column) = columns.to_mut().get_mut(unnest.storage_idx) else {
+                vortex_bail!("missing unnest column")
+            };
+            column.projection_expr = Some(expr);
         }
-        None => None,
+        Some((unnest, path, element))
+    } else {
+        None
     };
 
-    let proj_columns = unnest_resolved
-        .as_ref()
-        .and_then(|(_, _, _, _, cols)| cols.as_deref())
-        .unwrap_or(&bind_data.columns);
-
+    // Aggregate GETs already absorbed their filters and reindexed their slots.
+    let mut predicates = Cow::Borrowed(&bind_data.filters);
+    if use_scandal
+        && bind_data.grouped_agg().is_some()
+        && let Some(reduction) = &bind_data.reduction
+        && let Some(filters) = init_input.table_filter_set()
+    {
+        // Only optional hints arrive after reduction pushdown. ScanDAL
+        // checks their dependencies against the group keys.
+        for (slot, filter) in filters {
+            let Some(&id) = reduction.input_slots.get(usize::try_from(slot)?) else {
+                continue;
+            };
+            let Some(field) = bind_data.columns.get(usize::try_from(id)?) else {
+                continue;
+            };
+            let mut terms = crate::convert::FilterConjuncts::default();
+            terms.collect_table_filter(filter, &field.name, &bind_data.dtype)?;
+            predicates.to_mut().advisory.extend(terms.advisory);
+        }
+    }
+    let (filter, dynamic_elem_filters, advisory) = Filter::new_with_unnest(
+        rows.then(|| init_input.table_filter_set()).flatten(),
+        init_input.column_ids(),
+        &bind_data.columns,
+        &predicates,
+        use_scandal,
+        &bind_data.dtype,
+        expansion.as_ref().map(|(u, _, elem)| (u.storage_idx, elem)),
+    )?;
     let Projection {
         projection,
         file_row_number_column_pos,
-    } = if bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none() {
-        let input = ProjectionInput {
-            column_ids: output_columns,
-            projection_ids,
-            column_fields: proj_columns,
-        };
-        Projection::new(input)
-    } else if bind_data.grouped_agg.is_some() {
+    } = if rows {
+        Projection::new(
+            ProjectionInput {
+                column_ids: output_columns,
+                projection_ids,
+                column_fields: &columns,
+            },
+            bind_data.pinned_reader,
+        )
+    } else if use_scandal || bind_data.grouped_agg().is_some() {
         Projection {
             projection: root(),
             file_row_number_column_pos: None,
         }
     } else {
-        Projection::new_aggregate(&bind_data.aggregates, &bind_data.columns)
+        Projection::new_aggregate(bind_data.aggregates(), &bind_data.columns)
     };
-
-    let unnest_filter_col = unnest_resolved
-        .as_ref()
-        .map(|(unnest, _, elem_dtype, _, _)| (unnest.storage_idx, elem_dtype));
-    // Rewritten aggregate/grouped GETs already absorbed all table filters into
-    // `bind_data.filters.required` and reindexed `column_ids` to aggregate output slots,
-    // so never re-interpret post-rewrite table/dynamic filters against physical columns.
-    let raw_table_filters = (bind_data.aggregates.is_empty() && bind_data.grouped_agg.is_none())
-        .then(|| init_input.table_filter_set())
-        .flatten();
-    let (filter, dynamic_elem_filters, advisory) = Filter::new_with_unnest(
-        raw_table_filters,
-        column_ids,
-        &bind_data.columns,
-        &bind_data.filters,
-        use_scandal
-            && unnest_resolved.is_none()
-            && bind_data.aggregates.is_empty()
-            && bind_data.grouped_agg.is_none(),
-        &bind_data.dtype,
-        unnest_filter_col,
-    )?;
     debug!(
         %projection,
         filter = filter.filter
@@ -271,168 +343,68 @@ pub(crate) fn init_scan_with_projection(
         "table function scan input"
     );
 
-    let projection = if let Some((_, _, _, virtual_dtype, _)) = &unnest_resolved {
-        optimize_and_bind(projection, virtual_dtype)?
+    let emit = if let Some((unnest, list_path, elem_dtype)) = expansion {
+        let virtual_dtype =
+            UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
+        let projection = optimize_and_bind(projection, &virtual_dtype)?;
+        let elements = unnest
+            .element_filters
+            .iter()
+            .cloned()
+            .chain(dynamic_elem_filters);
+        let elem_filter = and_collect(elements)
+            .map(|expr| optimize_and_bind(expr, &elem_dtype))
+            .transpose()?;
+        let post_filter = and_collect(unnest.post_filters.clone())
+            .map(|expr| optimize_and_bind(expr, &virtual_dtype))
+            .transpose()?;
+        let spec = UnnestSpec::new(list_path, projection)
+            .with_element_filter(elem_filter)
+            .with_post_filter(post_filter);
+        Emit::unnest(spec)
+    } else if use_scandal && !rows {
+        bind_aggregates(bind_data)?
     } else {
-        optimize_and_bind(projection, &bind_data.dtype)?
+        Emit::Project(optimize_and_bind(projection, &bind_data.dtype)?)
+    };
+    Ok((filter, advisory, emit, file_row_number_column_pos))
+}
+
+#[cfg(feature = "_extension")]
+pub fn init_scan(init_input: &TableInitInput) -> VortexResult<GlobalState> {
+    let bind_data = init_input.bind_data();
+    build_partials(bind_data.aggregates(), &bind_data.columns, &bind_data.dtype)?;
+    let has_count_star = bind_data
+        .aggregates()
+        .iter()
+        .any(|a| matches!(a, ColumnAggregate::CountStar));
+
+    let (filter, _, emit, file_row_number_column_pos) = bind_output(
+        init_input,
+        false,
+        init_input.column_ids(),
+        init_input.projection_ids(),
+    )?;
+    let projection = match &emit {
+        Emit::Project(expr) => expr.clone(),
+        Emit::Unnest(spec) => spec.projection.clone(),
+        Emit::Aggregate { .. } => BoundExpression::new_root(bind_data.dtype.clone()),
     };
     let max_threads = init_input.max_threads();
-    let native_io = use_scandal.then(|| {
-        // SAFETY: the client context outlives the query's global state, and DuckDB runs or
-        // destroys every async task of the query before it ends.
-        let reader = reader.unwrap_or_else(|| {
-            Arc::new(unsafe {
-                DuckDbFileSystem::new(init_input.client_context(), bind_data.session.clone())
-            })
-        });
-        let budget = bind_data
-            .session
-            .scan_budget()
-            .unwrap_or_else(|| default_segment_budget(max_threads));
-        let limits = bind_data
-            .session
-            .scan_io_limits()
-            .unwrap_or_else(|| default_io_limits(bind_data.is_remote));
-        DuckDbIo::new(Arc::new(IoScheduler::new(limits, Some(budget))), reader)
-    });
-    let base_request =
-        if use_scandal {
-            if let Some((unnest, list_path, elem_dtype, virtual_dtype, _)) = unnest_resolved {
-                let elem_filter = and_collect(
-                    unnest
-                        .element_filters
-                        .iter()
-                        .cloned()
-                        .chain(dynamic_elem_filters),
-                )
-                .map(|expr| optimize_and_bind(expr, &elem_dtype))
-                .transpose()?;
-                let post_filter = and_collect(unnest.post_filters.clone())
-                    .map(|expr| optimize_and_bind(expr, &virtual_dtype))
-                    .transpose()?;
-                let spec = UnnestSpec::new(list_path, projection.clone())
-                    .with_null_handling(UnnestNullHandling::Drop)
-                    .with_element_filter(elem_filter)
-                    .with_post_filter(post_filter);
-                Some(ScanRequest::new_with_session(
-                    filter.filter.clone(),
-                    Emit::unnest(spec),
-                    &bind_data.session,
-                ))
-            } else if let Some(grouped) = bind_data.grouped_agg.as_ref() {
-                let keys = grouped
-                    .keys
-                    .iter()
-                    .cloned()
-                    .map(|expr| optimize_and_bind(expr, &bind_data.dtype))
-                    .collect::<VortexResult<Vec<_>>>()?;
-                let measures = grouped
-                    .measures
-                    .iter()
-                    .map(|m| m.to_agg_request(&bind_data.dtype))
-                    .collect::<VortexResult<Vec<_>>>()?;
-                Some(
-                    ScanRequest::new_with_session(
-                        filter.filter.clone(),
-                        Emit::grouped_aggregate(keys, measures)?,
-                        &bind_data.session,
-                    )
-                    .with_reorderable_aggregates(|request| {
-                        request.is_floating_sum() || request.input_dtype().is_signed_int()
-                    }),
-                )
-            } else if bind_data.aggregates.is_empty() {
-                // Prefer an explicit Top-N order hint (which carries exact NULLS FIRST/LAST);
-                // otherwise infer direction from a tightening dynamic bound comparison.
-                // Strictly advisory: DuckDB owns the comparison (including ties/NaNs) and final order.
-                let topk_hint = bind_data.topk_zone_order.as_ref().and_then(
-                    |(name, descending, nulls_first)| {
-                        let bound = vortex::expr::col(name.as_str())
-                            .bind(&bind_data.dtype)
-                            .ok()?;
-                        Some(ZoneRankingHint {
-                            column: bound.physical_field(&bind_data.dtype)?,
-                            descending: *descending,
-                            nulls_first: *nulls_first,
-                        })
-                    },
-                );
-                let zone_order = topk_hint.or_else(|| {
-                    advisory.as_ref().and_then(|expr| {
-                        let descending = match expr.as_opt::<DynamicComparison>()?.operator() {
-                            CompareOperator::Lt | CompareOperator::Lte => false,
-                            CompareOperator::Gt | CompareOperator::Gte => true,
-                            _ => return None,
-                        };
-                        Some(ZoneRankingHint {
-                            column: expr.child(0).physical_field(&bind_data.dtype)?,
-                            descending,
-                            nulls_first: false,
-                        })
-                    })
-                });
-                let mut request = ScanRequest::new_with_advisory_filter(
-                    filter.filter.clone(),
-                    advisory,
-                    Emit::Project(projection.clone()),
-                    &bind_data.session,
-                );
-                request.hints.zone_order = zone_order;
-                Some(request)
-            } else {
-                let mut agg_reqs = Vec::with_capacity(bind_data.aggregates.len());
-                for spec in &bind_data.aggregates {
-                    match spec {
-                        ColumnAggregate::CountStar => agg_reqs.push(AggRequest::row_count()),
-                        ColumnAggregate::Real {
-                            projection_id,
-                            aggregate,
-                        } => {
-                            let column: usize = projection_id.as_();
-                            let field = &bind_data.columns[column];
-                            let bound = optimize_and_bind(field.expression(), &bind_data.dtype)?;
-                            let func = aggregate.to_vortex_fn(bound.dtype());
-                            agg_reqs.push(AggRequest::expr(bound, func));
-                        }
-                    }
-                }
-                let request = ScanRequest::new_with_session(
-                    filter.filter.clone(),
-                    Emit::scalar_aggregate(agg_reqs),
-                    &bind_data.session,
-                )
-                .with_reorderable_aggregates(|request| {
-                    request.is_floating_sum() || request.func().is::<Combined<IntegerMean>>()
-                });
-                Some(request)
-            }
-        } else {
-            None
-        };
-    let mut aggregate_state = AggregateState::default();
-    if let Some(request) = &base_request
-        && request.emit().is_scalar_aggregate()
-    {
-        aggregate_state.v3_accumulators = Some(AccumulatorSet::new(request.emit().aggregates()));
-    }
     Ok(GlobalState {
-        #[cfg(feature = "_extension")]
         projection,
         filter,
-        aggregates: bind_data.aggregates.clone(),
-        #[cfg(feature = "_extension")]
+        aggregates: bind_data.aggregates().to_vec(),
         has_count_star,
-        #[cfg(feature = "_extension")]
-        aggregate_schema: (!bind_data.aggregates.is_empty()).then(|| bind_data.dtype.clone()),
-        aggregate_state: Mutex::new(aggregate_state),
+        aggregate_schema: (!bind_data.aggregates().is_empty()).then(|| bind_data.dtype.clone()),
+        aggregate_state: Mutex::new(AggregateState::default()),
         row_count: AtomicU64::new(0),
         file_row_number_column_pos,
-        native_io,
-        base_request,
         max_threads,
     })
 }
 
+#[cfg(feature = "_extension")]
 pub fn build_partials(
     aggregates: &[ColumnAggregate],
     fields: &[DuckdbField],
@@ -458,6 +430,7 @@ pub fn build_partials(
     Ok(partials)
 }
 
+#[cfg(feature = "_extension")]
 pub fn convert_result(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<StructArray> {
     // By the time we got here, array is fully optimized, don't call
     // optimize_recursive or similar functions here.
@@ -492,6 +465,11 @@ fn aggregate_output_value(scalar: Scalar, expected: &LogicalTypeRef) -> VortexRe
                 Some(value) => Value::from(i64::try_from(value)?),
                 None => Value::null(expected),
             })
+        }
+        DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL => {
+            let (width, scale) = expected.as_decimal();
+            let ty = vortex::dtype::DecimalDType::try_new(width, scale.try_into()?)?;
+            Value::try_from(scalar.cast(&DType::Decimal(ty, scalar.dtype().nullability()))?)
         }
         _ => Value::try_from(scalar),
     }

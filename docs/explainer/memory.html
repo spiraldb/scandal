@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Memory and backpressure · The Scandal Explainer</title>
+<title>Memory and backpressure · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,57 +16,49 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-4">Part IV — Keeping the machine busy</a> · Chapter 16</p>
     <h1>Memory and backpressure</h1>
-    <p class="lede">We sometimes need to allocate memory in order to free memory. A decoder might need 16 MiB of scratch space to release 80 MiB of compressed input. If we’ve already promised the last 16 MiB to incoming reads, the decoder can’t start.</p>
+    <p class="lede">Sometimes a scan has to allocate memory in order to free memory. Rather than building fragile pre-reservation systems or deadlock detectors, ScanDAL prevents deadlocks by construction: each scan’s earliest unfinished delivery and its dependencies can always borrow, while speculative work waits.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="ledger">Allocations and reservations</h2>
-    <p>For delivery in file order, the first missing batch is the <strong>ordered head</strong>. In this example it still needs decoding. Later batches occupy 24 MiB, and the consumer cannot release them until that first batch arrives.</p>
-    <p>A <a class="term" data-term="grant" href="glossary.html#g-grant">grant</a> is a capacity limit shared by every worker and descendant of one run. It covers physical allocations still owned by the scan and capacity promised to operations that can finish without further permission. This illustrative host ledger includes scratch, decoded output and metadata in addition to compressed inputs. The rows below represent separate charges.</p>
+    <h2 id="ledger">Why memory limits deadlock naive scanners</h2>
+    <p>When delivering in physical order, the earliest unfinished batch is the <strong>delivery head</strong>. Suppose a 256 MiB memory pool is completely full: 80 MiB in compressed read buffers, 64 MiB in reads already flying, 48 MiB in decoded arrays, 24 MiB in later batches waiting behind the missing head, and 40 MiB in active decode scratch and state.</p>
+    <p>To finish the delivery head and release both the 80 MiB compressed input and the 24 MiB ordered backlog, the decoder needs 16 MiB of new output buffer. Completing every flying read does not help—each completion keeps its buffer alive. If a strict memory cap refuses the head’s 16 MiB allocation, every worker stalls forever.</p>
+
+    <h3 id="reserve">Deadlock freedom by construction: the head can always borrow</h3>
+    <p>ScanDAL’s <a class="term" data-term="bank" href="glossary.html#g-bank"><code>Memory</code> bank</a> (in <code>scandal-core</code>) solves this with one simple invariant:</p>
+    <ul>
+      <li><strong>Shared bank per host pool:</strong> concurrent scans sharing a host pool share one <code>Memory</code> ledger (DataFusion keys by task memory pool; DuckDB keys by its buffer manager with its configured maximum memory).</li>
+      <li><strong>The head path borrows:</strong> each scan continuously identifies its earliest unfinished delivery and every transitive page or byte span it depends on (<code>Path</code>). That head path is <em>always</em> permitted to call <code>Memory::borrow</code>, even if doing so pushes the bank temporarily into debt (<code>debt_bytes</code>).</li>
+      <li><strong>Everything else waits:</strong> speculative reads, later stretches and optional read-ahead call <code>Memory::take</code>. When the bank has no free capacity, they park a <code>Waiter</code> and stop growing memory until either a delivery refunds credit or that stretch is promoted to become the new head.</li>
+      <li><strong>Client isolation:</strong> a paused consumer holding a batch cannot steal another scan’s right to borrow for its own delivery head.</li>
+    </ul>
+
+    <h2 id="budget">What gets charged—and when</h2>
     <div class="tbl-scroll">
       <table class="tbl stack">
-        <thead><tr><th>Charge</th><th>MiB</th><th>What releases it</th></tr></thead>
+        <thead><tr><th>Lifecycle stage</th><th>Memory charge</th><th>What releases it</th></tr></thead>
         <tbody>
-          <tr><td data-th="Charge">Compressed inputs</td><td data-th="MiB">80</td><td data-th="What releases it">Last consumer releases the backing allocation.</td></tr>
-          <tr><td data-th="Charge">In-flight reservations</td><td data-th="MiB">64</td><td data-th="What releases it">Completion converts a reservation to an allocation or retires it.</td></tr>
-          <tr><td data-th="Charge">Decode scratch</td><td data-th="MiB">32</td><td data-th="What releases it">The kernel returns its working space.</td></tr>
-          <tr><td data-th="Charge">Materialized arrays</td><td data-th="MiB">48</td><td data-th="What releases it">Delivery transfers ownership or releases them.</td></tr>
-          <tr><td data-th="Charge">Ordered output backlog</td><td data-th="MiB">24</td><td data-th="What releases it">The missing earlier batch arrives and the sink accepts output.</td></tr>
-          <tr><td data-th="Charge">Other state</td><td data-th="MiB">8</td><td data-th="What releases it">Work records, masks and metadata retire.</td></tr>
-          <tr><td data-th="Charge">Total</td><td data-th="MiB">256</td><td data-th="What releases it">No uncommitted capacity remains.</td></tr>
+          <tr><td data-th="Lifecycle stage">Queued read need (weak <code>Slot</code>)</td><td data-th="Memory charge">0 bytes</td><td data-th="What releases it">Nothing to release; drops automatically if cancelled.</td></tr>
+          <tr><td data-th="Lifecycle stage">Pulled <code>Read</code> token</td><td data-th="Memory charge">Full physical span charged at <code>next_read</code></td><td data-th="What releases it">Dropping the <code>Read</code> refunds it; completing transfers the <code>Charge</code> to the buffer.</td></tr>
+          <tr><td data-th="Lifecycle stage">Retained read slices (<code>Paid</code>)</td><td data-th="Memory charge">Backing allocation stays charged across all slices</td><td data-th="What releases it">Last slice drops (or survivors are compacted into a smaller buffer).</td></tr>
+          <tr><td data-th="Lifecycle stage">Decoded arrays &amp; queued output</td><td data-th="Memory charge">Estimated before decode; actual bytes held until handoff</td><td data-th="What releases it">Host pops the <code>Batch</code> from <code>Worker::step</code>.</td></tr>
+          <tr><td data-th="Lifecycle stage">Cross-scan <code>values::Store</code></td><td data-th="Memory charge">Separate evictable cache budget</td><td data-th="What releases it">GreedyDual-Size-Frequency eviction under store pressure.</td></tr>
         </tbody>
       </table>
     </div>
-    <p>We’ve committed all 256 MiB. The existing scratch belongs to other operations, so we can’t start the decoder. If those operations are themselves waiting for the missing batch and nothing else can release memory, we have a deadlock.</p>
-    <p>Even completing every outstanding read doesn’t help. A completion turns a reservation into a buffer of the same size, leaving exactly as much space for the decoder as we had before.</p>
+    <p>Splitting a <code>Charge</code> across slices can never increase the total bill, and views share their backing credit. When decode admission refuses a non-head decode, the worker cleanly discards the attempt and retries from its inputs after a refund or promotion to head.</p>
 
-    <h3 id="reserve">Space for progress</h3>
-    <p>The host can prevent this cycle by limiting transfer reservations to 48 MiB and reserving the remaining 16 MiB for the head’s decoder. The output already has space in the 48 MiB of arrays. When the decoder finishes, it releases the scratch and the last reference to the 80 MiB input. The charge falls to 256 − 16 − 80 = 160 MiB.</p>
-    <p>If the decoder must also allocate an 8 MiB result before releasing its input, the reserve rises to <strong>24 MiB</strong>. The scheduler needs to cover the peak additional space up to the first release. Reserving just the scratch in that case lets the worker start but leaves it unable to finish.</p>
-
-    <h2 id="budget">Shared buffers</h2>
-    <p>An eight-byte slice of a one-MiB buffer keeps the entire allocation alive. Taking another 4 KiB slice costs us a reference but no more buffer space. Once only the eight-byte slice remains, a small copy can free nearly a MiB. We do, of course, have to find eight bytes for the copy first.</p>
-    <p>The core’s <code>SegmentBudget</code> counts raw payload bytes. At one instant the host total is <code>active_bytes() + resident_bytes()</code>. The two calls can sample different instants. Device bytes use a separate pool. Ordered output, scratch and private driver memory require their own accounting.</p>
-    <p>A zero-copy batch can keep resident backing bytes charged after its run ends or its cache entry disappears. Adding <code>reclaimable_host_bytes</code> would double count shared storage. Only the last alias releases the charge.</p>
-
-    <h3 id="buffer">The cost of retaining a slice</h3>
-    <p>The <a href="trace.html#join">customer join</a> reads a 32-byte key vector and the preceding 88 bytes of file P. Both fit under a 128-byte input limit. A single physical read of [0, 120) changes how much memory the worker can release while it still needs the keys.</p>
-    <pre><code>After projecting the prefix          Charged   Free
+    <h3 id="buffer">Shared slices and compaction</h3>
+    <p>An eight-byte slice of a 1 MiB read buffer keeps the whole 1 MiB <code>Paid</code> allocation charged until dropped. In the <a href="trace.html#join">customer join</a> on file P, coalescing the 88-byte prefix with the 32-byte key vector into one 120-byte read saves a round trip, yet holding a slice of the keys retains all 120 bytes unless copied:</p>
+    <pre><code>After projecting the prefix          Charged   Free (128 B cap)
 Two reads, release [0, 88)                32     96
-One read, retain [88, 120) as a view     120      8</code></pre>
-    <p>The next three requests need 96 bytes. In the first schedule 32 + 96 fits the grant exactly. In the second, only eight bytes remain free. Even making a 32-byte copy of the keys exceeds the input limit by 24 bytes.</p>
-    <p>The scheduler can avoid the merge if it knows the keys outlive the other fields. If the merged read has already finished, the worker can copy the keys to space reserved for output and release the input before requesting more. Charging only the visible slice hides the very constraint that distinguishes these schedules.</p>
+One read, retain [88, 120) as view       120      8</code></pre>
+    <p>When a settled, unshared primitive page retains only a small fraction of survivors while slower columns are still arriving, ScanDAL can compact those survivors into a tight buffer (<code>Backing</code>) and drop the large read buffer early—and if credit is tight, optional compaction simply keeps the original page instead of stalling.</p>
 
-    <h2 id="in-flight">Consumer backpressure</h2>
-    <p>When the consumer pauses, Scandal limits how many later batches can wait and how many bytes they can hold. It stops admitting work that only grows the backlog. The host can still retire submitted reads within their reservations and finish the ordered head. A wakeup from the consumer resumes delivery. A <a class="term" data-term="in-flight-budget" href="glossary.html#g-in-flight-budget">request limit</a> alone cannot bound decoded arrays or a retained dictionary.</p>
-
-    <h3 id="queries">Input and output lifetimes</h3>
-    <p>A worker can release its inputs as soon as it updates a sum. Ranking retains keys and addresses until the winners are known. If the gather copies values into a compact output array, both the input buffers and that array count toward peak memory during the copy.</p>
-    <p>The join can share a customer-ID vector across matching and projection. A slow consumer can hold it after the hash lookup finishes. A scheduler choosing between another speculative lookup and completing that batch favors the operation that releases the retained allocation.</p>
-
-    <h2 id="oversize">Operations larger than the grant</h2>
-    <p>A range can split at any boundary where the format supports independent decoding. For a decode that needs more than the entire grant, the host either offers more capacity or returns a resource error. Waiting is safe only if a grant change or a release can wake the run. If all holders need the same exhausted account to finish, Scandal reports the cycle.</p>
+    <h2 id="in-flight">Backpressure and soft limits</h2>
+    <p>When a downstream consumer slows down, queued output batches stay charged in the bank until popped. That naturally drains free capacity, stops non-head reads and decodes from piling up, and lets only the head finish—creating smooth end-to-end backpressure without extra queues or manual watermarks.</p>
+    <p>We are explicit about what the current bank is and is not: <strong>memory limits are soft</strong>. A head borrow can temporarily overshoot capacity (tracked in <code>Stats::peak_bytes</code> and <code>Stats::debt_bytes</code>), parsed cell values outside the bank are not strictly capped, and host arrays exported across handoff may outlive the scan’s charge if the host buffers them downstream. That tradeoff prevents deadlocks and careless waste without paying the complexity cost of strict hard memory accounting.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

@@ -2,8 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use scandal::plan::{Names, Plan, SchemaEvolution};
 use serde::{Deserialize, Deserializer, de::Error};
-use vortex_array::dtype::DType;
+
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -35,96 +36,141 @@ struct MappedField {
 /// Case-sensitive physical aliases. Dots are literal characters within a name.
 #[derive(Clone, Debug, Default)]
 pub struct NameMapping {
-    names: BTreeMap<String, Arc<Binding>>,
+    names: BTreeMap<i32, BTreeMap<String, Option<i32>>>,
 }
 
-#[derive(Debug)]
-struct Binding {
-    id: Option<i32>,
-    children: NameMapping,
+impl super::Field {
+    fn visit(
+        &self,
+        parent: i32,
+        record: &mut impl FnMut(i32, String, i32) -> Option<()>,
+    ) -> Option<()> {
+        record(parent, self.name.clone(), self.id)?;
+        for child in self.children().ok()? {
+            child.visit(self.id, record)?;
+        }
+        Some(())
+    }
+}
+
+impl super::TableMetadata {
+    // The parser checked schema IDs for uniqueness. Prove that every schema
+    // and allocated field ID is present before trusting current names.
+    fn stable_names(&self) -> Option<NameMapping> {
+        let last = self.last_column_id?;
+        let mut by_id = BTreeMap::new();
+        let mut by_name = BTreeMap::new();
+        let mut record = |parent, name: String, id| {
+            let path = (parent, name);
+            (id <= last
+                && *by_id.entry(id).or_insert_with(|| path.clone()) == path
+                && *by_name.entry(path).or_insert(id) == id)
+                .then_some(())
+        };
+        for schema in &self.schemas {
+            if usize::try_from(schema.schema_id).ok()? >= self.schemas.len() {
+                return None;
+            }
+            for f in &schema.fields {
+                f.visit(0, &mut record)?;
+            }
+        }
+        if by_id.len() != usize::try_from(last).ok()? {
+            return None;
+        }
+        let mut mapping = NameMapping::default();
+        for ((parent, name), id) in by_name {
+            mapping
+                .names
+                .entry(parent)
+                .or_default()
+                .insert(name, Some(id));
+        }
+        Some(mapping)
+    }
 }
 
 impl NameMapping {
+    pub(super) fn for_files(table: &super::TableMetadata) -> Arc<Self> {
+        table
+            .properties
+            .mapping
+            .clone()
+            .unwrap_or_else(|| Arc::new(table.stable_names().unwrap_or_default()))
+    }
+
+    pub(crate) fn bind(
+        &self,
+        file: &Arc<Plan>,
+        table: &SchemaEvolution,
+    ) -> VortexResult<Arc<Plan>> {
+        table.bind_with(file, Names::Exact, &[], |parent, name, id| {
+            self.physical_id(parent.unwrap_or_default(), name, id, |id| {
+                table.missing_default(id).is_some()
+            })
+        })
+    }
+
+    pub(super) fn physical_id(
+        &self,
+        parent: i32,
+        name: &str,
+        embedded: Option<i32>,
+        has_identity: impl Fn(i32) -> bool,
+    ) -> VortexResult<Option<i32>> {
+        if let Some(id) = embedded {
+            if id <= 0 {
+                vortex_bail!("invalid embedded Iceberg field ID {id} for {name}")
+            }
+            return Ok(Some(id));
+        }
+        let id = self
+            .names
+            .get(&parent)
+            .and_then(|fields| fields.get(name))
+            .ok_or_else(|| {
+                vortex_err!(
+                    "missing Iceberg field ID for {name}, provide schema.name-mapping.default"
+                )
+            })?;
+        // Only an embedded ID outranks an identity partition.
+        Ok(id.filter(|&i| !has_identity(i)))
+    }
+
     /// Parse the JSON array stored in `schema.name-mapping.default`.
     pub fn parse(json: &str) -> VortexResult<Self> {
         let fields = serde_json::from_str(json)
             .map_err(|e| vortex_err!("invalid Iceberg name mapping: {e}"))?;
-        Self::build(fields, &mut BTreeSet::new())
+        let mut mapping = Self::default();
+        mapping.add(0, fields, &mut BTreeSet::new())?;
+        Ok(mapping)
     }
 
-    fn build(fields: Vec<MappedField>, ids: &mut BTreeSet<i32>) -> VortexResult<Self> {
-        let mut mapping = Self::default();
+    fn add(
+        &mut self,
+        parent: i32,
+        fields: Vec<MappedField>,
+        ids: &mut BTreeSet<i32>,
+    ) -> VortexResult<()> {
         for field in fields {
-            if let Some(id) = field.id
-                && (id <= 0 || !ids.insert(id))
-            {
-                vortex_bail!("invalid or duplicate Iceberg mapped field ID {id}");
+            if let Some(id) = field.id {
+                if id <= 0 || !ids.insert(id) {
+                    vortex_bail!("invalid or duplicate Iceberg mapped field ID {id}")
+                }
+                self.add(id, field.fields, ids)?;
             }
-            let binding = Arc::new(Binding {
-                id: field.id,
-                children: Self::build(field.fields, ids)?,
-            });
             for name in field.names {
-                if mapping
+                if self
                     .names
-                    .insert(name.clone(), Arc::clone(&binding))
+                    .entry(parent)
+                    .or_default()
+                    .insert(name.clone(), field.id)
                     .is_some()
                 {
                     vortex_bail!("ambiguous Iceberg name mapping for {name}");
                 }
             }
         }
-        Ok(mapping)
-    }
-
-    pub fn field_id(&self, name: &str) -> Option<i32> {
-        self.names.get(name)?.id
-    }
-    pub fn children(&self, name: &str) -> Option<&Self> {
-        Some(&self.names.get(name)?.children)
-    }
-
-    pub(crate) fn physical_ids(
-        mapping: Option<&Self>,
-        dtype: &DType,
-        embedded: Option<Vec<Option<i32>>>,
-        has_identity: impl Fn(i32) -> bool,
-    ) -> VortexResult<Vec<Option<i32>>> {
-        let fields = dtype
-            .as_struct_fields_opt()
-            .ok_or_else(|| vortex_err!("expected a physical Iceberg struct"))?;
-        let mut ids = embedded.unwrap_or_else(|| vec![None; fields.nfields()]);
-        if ids.len() != fields.nfields() {
-            vortex_bail!("Iceberg physical field ID count mismatch");
-        }
-        for (i, id) in ids.iter_mut().enumerate() {
-            if id.is_some() {
-                continue;
-            }
-            let name = &fields.names()[i];
-            let binding = mapping
-                .and_then(|m| m.names.get(name.as_ref()))
-                .ok_or_else(|| {
-                    vortex_err!("missing Iceberg field ID or explicit name mapping for {name}")
-                })?;
-            // A mapped name with no field-id explicitly identifies an ignored extra.
-            let Some(mapped) = binding.id else {
-                continue;
-            };
-            // Only embedded IDs outrank identity partition values. A name
-            // mapping cannot shadow a partition constant with the same ID.
-            if has_identity(mapped) {
-                continue;
-            }
-            // The top-level FieldSource contract cannot certify child identities.
-            if fields
-                .field_by_index(i)
-                .is_some_and(|dtype| dtype.is_nested())
-            {
-                vortex_bail!("cannot establish nested Iceberg field IDs for {name}");
-            }
-            *id = Some(mapped);
-        }
-        Ok(ids)
+        Ok(())
     }
 }

@@ -6,8 +6,9 @@ use std::fmt::Formatter;
 use std::fmt::Result;
 use std::str::FromStr;
 
-use scandal::plan::IntegerSum;
+use scandal::plan::NullableSum;
 use scandal::plan::SumWidth;
+use scandal::plan::{CanonicalFloatExtremum, IntegerSum, TotalOrderFloatOpts};
 use vortex::aggregate_fn::AggregateFnRef;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
@@ -78,9 +79,16 @@ impl PushedAggregate {
             NumericalAggregateOpts::default()
         };
         match self {
+            Self::Min | Self::Max if dtype.is_float() => {
+                CanonicalFloatExtremum.bind(TotalOrderFloatOpts {
+                    is_max: self == Self::Max,
+                    is_f32: matches!(dtype, DType::Primitive(vortex::dtype::PType::F32, _)),
+                })
+            }
             Self::Min => Min.bind(opts),
             Self::Max => Max.bind(opts),
             Self::Sum if dtype.is_signed_int() => IntegerSum.bind(SumWidth::Wide),
+            Self::Sum if dtype.is_decimal() => NullableSum.bind(opts),
             Self::Sum => SumV2.bind(opts),
             Self::Mean if dtype.is_signed_int() => {
                 Combined(IntegerMean).bind(PairOptions(SumWidth::Wide, opts))

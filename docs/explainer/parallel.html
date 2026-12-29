@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Parallelism and scalability · The Scandal Explainer</title>
+<title>Parallelism and scalability · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -20,49 +20,56 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-4">Part IV — Keeping the machine busy</a> · Chapter 17</p>
     <h1>Parallelism and scalability</h1>
-    <p class="lede">It’s tempting to split a scan into equal ranges of rows, particularly when we know the row counts before we open the files. The cost of processing those rows can be much harder to predict.</p>
+    <p class="lede">Splitting a table into equal row ranges looks balanced until one range holds compressed strings and another holds pruned integers. Scaling cleanly to high core counts requires dynamic tail splitting, steady worker roles and zero global locks.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="skew">Load imbalance</h2>
-    <p>Each of sixteen groups holds the same number of rows. Decoding a group of long strings takes nine times as long as decoding a group of integers. If the first four groups contain the strings, assigning consecutive groups in fours puts all the expensive work on worker 0. One time unit below is the cost of decoding an integer group.</p>
+    <h2 id="skew">Why static row splits stall cores</h2>
+    <p>Suppose sixteen groups hold the same number of rows, and decoding a group of long strings takes nine times as long as decoding a group of integers. If the first four groups hold the strings, giving each of four workers four consecutive groups leaves three cores idle for 32 out of 36 time units:</p>
     <pre><code>Fixed contiguous shares
 Worker 0    9 9 9 9    36
 Worker 1    1 1 1 1     4
 Worker 2    1 1 1 1     4
 Worker 3    1 1 1 1     4</code></pre>
-    <p>The three idle workers spend 32 time units each waiting for worker 0. We use just 48 / (4 × 36), or a third of the available compute capacity. Giving each worker one heavy group and three light ones brings the ideal completion time down to 12. We haven’t changed the number of rows assigned to anyone.</p>
+    <p>Utilization collapses to 48 / (4 × 36) = 33%. Dynamically handing each worker one heavy group and three light ones drops elapsed time from 36 to 12—3× faster without changing a single byte of data.</p>
 
-    <h2 id="frontier">Work stealing</h2>
-    <p>A worker estimates remaining work from the ranges a format expects to fetch, the cost of its kernels and the regions that existing proofs exclude. Workers can expand different manifests independently and refine the estimate for each child as they go. When a worker runs out of work, <a class="term" data-term="work-stealing" href="glossary.html#g-work-stealing">work stealing</a> transfers a ready morsel or splits a long unclaimed range. It cannot split an indivisible decode halfway through its kernel.</p>
-    <p>When we split a range we try to divide the estimated remaining cost evenly. That can mean handing over just two of eight unclaimed children. If a read already covers both halves of the work, the workers share it and resume their respective tasks on completion.</p>
+    <h2 id="frontier">Start big, split tails dynamically</h2>
+    <p>Splitting everything into tiny chunks up front wastes dispatch overhead and shatters coalesced reads. Keeping chunks huge leaves stragglers at the end of the scan. ScanDAL starts big and splits tails dynamically at plan-hinted boundaries:</p>
+    <ul>
+      <li><strong><code>Cursor</code> ranges:</strong> each worker claims a prefix of a runnable work range and republishes the tail so idle seats can bisect and claim unclaimed work without waiting on a global lock.</li>
+      <li><strong>Plan-hinted split points:</strong> formats expose natural boundaries—row groups, Parquet pages via <code>with_refine</code>, and <code>Codec::cuts</code> (<code>Cuts::Anywhere</code> vs <code>Cuts::Whole</code>). Even after a cheap open step, surviving rows can split across seats at page and batch boundaries.</li>
+      <li><strong>Priced lane splitting (<code>finish::shares</code>):</strong> ScanDAL does not blindly split every small batch across 64 cores. It chooses how many parallel lanes to open by stopping as soon as dividing remaining work across one more lane saves less time than the extra dispatch and batch-assembly cost.</li>
+    </ul>
   </section>
   <figure class="fig" id="fig-morsel-sim" data-fig="17.1" data-h="330" data-h-sm="420" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Scheduling controls">
       <div class="seg" role="radiogroup" aria-label="Scheduling">
-        <button type="button" role="radio" aria-checked="true" data-value="frontier">Shared queue</button>
+        <button type="button" role="radio" aria-checked="true" data-value="frontier">Dynamic cursor</button>
         <button type="button" role="radio" aria-checked="false" data-value="static">Static partitions</button>
       </div>
     </div>
-    <div class="fig-stage" role="group" aria-label="Four worker lanes over time. Worker 0 runs three times slower"></div>
+    <div class="fig-stage" role="group" aria-label="Four worker seats over time. Worker 0 runs three times slower"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 17.1</span>Here the tasks have equal cost but worker 0 runs more slowly. Reassigning unclaimed tasks reduces the time other workers wait for it.</figcaption>
+    <figcaption><span class="fig-num">Figure 17.1</span>Worker 0 runs three times more slowly than its peers. Dynamic range splitting lets faster seats absorb worker 0’s remaining spans instead of idling at the end.</figcaption>
   </figure>
 
   <section class="prose">
 
-    <h2 id="locality">Locality and stragglers</h2>
-    <p>In the diagram worker 0 takes three times as long per task as its peers. A worker waiting for a remote footer can also finish late, but moving the wait leaves the transfer time unchanged. Other workers can still advance independent branches until they reach the limit on out-of-order output.</p>
-    <p>At larger core counts, updating one shared queue for every row can cost more than the comparisons. Scandal keeps selection buffers and short queues local, publishes ranges of work and merges partials in groups. On a NUMA machine a worker close to the backing memory can often process a large decoded array more cheaply than a remote peer. That benefit shrinks if the local worker has a long queue.</p>
+    <h2 id="locality">No global lock and steady roles</h2>
+    <p>At high core counts, a single mutex guarding every row or every batch destroys scaling. ScanDAL keeps hot-path coordination lock-free or seat-local:</p>
+    <ul>
+      <li><strong>Per-seat state and counters:</strong> each seat accumulates thread-local counters and publishes into its own 64-byte cache-line-aligned <code>WorkerTotals</code> slot on return—avoiding cross-core cache-line bouncing even if the host moves a worker handle between OS threads.</li>
+      <li><strong>Steady worker roles:</strong> seats prefer staying in their current role (<code>Role::Frontier</code> or <code>Role::Cpu</code>) across consecutive turns, guided by live queue lengths and drain speeds, rather than fighting peers over every queue.</li>
+      <li><strong>Sharded cross-scan cache:</strong> <code>values::Store</code> shards entries across worker-count shards so concurrent cache hits rarely contend on the same lock.</li>
+    </ul>
 
-    <h2 id="global">A shared Top-K cutoff</h2>
-    <p>Workers can establish a global Top-K cutoff before any individual worker has K rows. In the <a href="patterns.html#hundred">ranking query</a>, one worker has 96 eligible positions and another has eight. Merging their candidates gives a cutoff of 70 for the top 100. The merge must count each position once, even if a speculative task returns a duplicate.</p>
-    <p>Publishing the new cutoff can spare another worker from opening a region whose maximum is below 70. For a sum, publishing each addition helps no other worker prune its input. Workers can accumulate local results and exchange partial states much less frequently.</p>
+    <h2 id="global">Shared cutoffs vs. local accumulators</h2>
+    <p>Different operators need different cross-worker communication frequencies. In a <a href="patterns.html#topk">Top-N scan</a>, workers publish improved cutoffs into shared dynamic advice promptly so peers immediately skip weaker zones. In an <a href="aggregation.html">aggregate scan</a>, updating a global sum on every row would serialize every core for zero pruning benefit—so each seat accumulates partial states locally and emits compact partial rows at batch or file boundaries.</p>
 
-    <h2 id="scale">Scaling efficiency</h2>
-    <p>The four-worker assignment above completes in 36 units for 48 units of serial work, a speedup of 1.33×. The balanced assignment reaches 4× only if scheduling, communication and merging take no time. For example, two extra units of coordination on the critical path increase the balanced time from 12 to 14 and reduce speedup to 48 / 14 ≈ 3.43×.</p>
-    <p>Increasing queue traffic and falling throughput per core suggest that workers spend more time exchanging tasks or accessing remote memory. A full I/O queue and idle cores suggest a different limit. Both comparisons need the same input and consumer, with helper threads and the final merge included in the cost.</p>
+    <h2 id="scale">Scaling up to the core count</h2>
+    <p>In the skewed example above, static splits finish in 36 units for 48 units of serial work (1.33× speedup on 4 cores). Dynamic splitting reaches 48 / 12 = 4× ideally, or 48 / 14 ≈ 3.43× with two units of coordination overhead on the critical path.</p>
+    <p>ScanDAL is designed and measured from one worker up to the hardware core count—never oversubscribed beyond available cores, where OS preemption noise hides algorithmic bottlenecks. When scaling efficiency drops before reaching core count, look at two separate symptoms: one busy seat at the tail points to indivisible skew or a serial handoff; all seats idling with reads in flight points to storage latency or link saturation.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
