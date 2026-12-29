@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="ScanDAL, the scanning data access layer, is Vortex's sans-I/O columnar scan engine. One core brings pruning, late materialization, and adaptive I/O scheduling to Parquet, Vortex, Lance, Iceberg, DuckDB files, and Arrow IPC across DataFusion, DuckDB, and custom hosts.">
+<meta name="description" content="ScanDAL, the scanning data access layer, is Vortex's sans-I/O columnar scan engine. One core brings pruning, late materialization, and adaptive I/O scheduling to Parquet, Vortex, Lance, Delta Lake, Iceberg, DuckDB files, and Arrow IPC across DataFusion, DuckDB, Python Polars, and custom hosts.">
 <title>ScanDAL · The scanning data access layer</title>
 <link rel="icon" href="explainer/assets/favicon.svg">
 <script src="explainer/appearance.js"></script>
@@ -21,7 +21,7 @@
   <div>
     <h1>ScanDAL</h1>
     <p class="lead">The scanning data access layer. Vortex’s sans-I/O columnar scan engine.</p>
-    <p>Many people see <a href="https://github.com/vortex-data/vortex">Vortex</a> as a file format. Really it has always been a framework for late-materialized columnar compute — the file format exists to use all of those capabilities. ScanDAL takes the same scan engineering and puts it behind one embeddable core for Parquet, Vortex, Lance, Iceberg, DuckDB database files, Arrow IPC, and custom formats across DataFusion, DuckDB, and your own host.</p>
+    <p>Many people see <a href="https://github.com/vortex-data/vortex">Vortex</a> as a file format. Really it has always been a framework for late-materialized columnar compute — the file format exists to use all of those capabilities. ScanDAL takes the same scan engineering and puts it behind one embeddable core for Parquet, Vortex, Lance, Delta Lake, Iceberg, DuckDB database files, Arrow IPC, and custom formats across DataFusion, DuckDB, Python Polars, and your own host.</p>
     <div class="links">
       <a class="primary" href="docs.html">Get started</a>
       <a href="benchmarks.html">Benchmarks</a>
@@ -48,100 +48,113 @@
 
 <figure class="diagram-card" data-diagram="mxn" id="diagram-mxn">
   <div class="diagram-stage">
-    <svg class="diagram-svg" viewBox="0 0 760 320" role="img" aria-label="N plus M architecture: seven storage formats connect through one ScanDAL sans-IO core to DataFusion, DuckDB, and custom Rust hosts">
+    <svg class="diagram-svg" viewBox="0 0 760 360" role="img" aria-label="N plus M architecture: storage formats connect through one ScanDAL sans-IO core to DataFusion, DuckDB, Python Polars, and custom Rust hosts">
       <text x="12" y="18" class="svg-kicker">Formats (M adapters)</text>
       <text x="380" y="18" text-anchor="middle" class="svg-kicker">One sans-I/O core</text>
       <text x="748" y="18" text-anchor="end" class="svg-kicker">Hosts (N adapters)</text>
 
       <!-- Edges left to core -->
-      <path class="edge-line" data-edges="fmt-parquet core host-df host-duck host-custom" d="M 192 52 C 235 52, 235 120, 272 120"/>
-      <path class="edge-line" data-edges="fmt-vortex core host-df host-duck host-custom" d="M 192 92 C 235 92, 235 135, 272 135"/>
-      <path class="edge-line" data-edges="fmt-lance core host-df host-duck host-custom" d="M 192 132 C 235 132, 235 150, 272 150"/>
-      <path class="edge-line" data-edges="fmt-iceberg core host-df host-duck host-custom" d="M 192 172 C 235 172, 235 168, 272 168"/>
-      <path class="edge-line" data-edges="fmt-duckdb core host-df host-duck host-custom" d="M 192 212 C 235 212, 235 186, 272 186"/>
-      <path class="edge-line" data-edges="fmt-arrow core host-df host-duck host-custom" d="M 192 252 C 235 252, 235 204, 272 204"/>
-      <path class="edge-line" data-edges="fmt-custom core host-df host-duck host-custom" d="M 192 292 C 235 292, 235 222, 272 222"/>
+      <path class="edge-line" data-edges="fmt-parquet core host-df host-duck host-polars host-custom" d="M 192 52 C 235 52, 235 124, 272 124"/>
+      <path class="edge-line" data-edges="fmt-vortex core host-df host-duck host-polars host-custom" d="M 192 92 C 235 92, 235 140, 272 140"/>
+      <path class="edge-line" data-edges="fmt-lance core host-df host-duck host-polars host-custom" d="M 192 132 C 235 132, 235 156, 272 156"/>
+      <path class="edge-line" data-edges="fmt-delta core host-df host-duck host-polars host-custom" d="M 192 172 C 235 172, 235 174, 272 174"/>
+      <path class="edge-line" data-edges="fmt-iceberg core host-df host-duck host-polars host-custom" d="M 192 212 C 235 212, 235 192, 272 192"/>
+      <path class="edge-line" data-edges="fmt-duckdb core host-df host-duck host-polars host-custom" d="M 192 252 C 235 252, 235 210, 272 210"/>
+      <path class="edge-line" data-edges="fmt-arrow core host-df host-duck host-polars host-custom" d="M 192 292 C 235 292, 235 228, 272 228"/>
+      <path class="edge-line" data-edges="fmt-custom core host-df host-duck host-polars host-custom" d="M 192 332 C 235 332, 235 246, 272 246"/>
 
       <!-- Edges core to right -->
-      <path class="edge-line" data-edges="host-df core fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" d="M 488 130 C 528 130, 528 84, 568 84"/>
-      <path class="edge-line" data-edges="host-duck core fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" d="M 488 170 C 528 170, 528 170, 568 170"/>
-      <path class="edge-line" data-edges="host-custom core fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" d="M 488 210 C 528 210, 528 256, 568 256"/>
+      <path class="edge-line" data-edges="host-df core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" d="M 488 134 C 528 134, 528 74, 568 74"/>
+      <path class="edge-line" data-edges="host-duck core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" d="M 488 168 C 528 168, 528 150, 568 150"/>
+      <path class="edge-line" data-edges="host-polars core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" d="M 488 202 C 528 202, 528 226, 568 226"/>
+      <path class="edge-line" data-edges="host-custom core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" d="M 488 236 C 528 236, 528 302, 568 302"/>
 
       <!-- Left: Format nodes -->
-      <g data-node="fmt-parquet" data-links="core host-df host-duck host-custom" data-title="Parquet (scandal-parquet · 4.4k LOC)" data-detail="V1/V2 pages, page-index refinement, Bloom filters (Membership), sorting_columns, shared ColumnPlan::dict, nested Struct/List/Map, Iceberg field IDs.">
+      <g data-node="fmt-parquet" data-links="core host-df host-duck host-polars host-custom" data-title="Parquet (scandal-parquet)" data-detail="V1/V2 pages, typed page-by-page decoding, page-index refinement, Bloom filters (Membership), sorting_columns, shared ColumnPlan::dict, nested Struct/List/Map and Variant, Iceberg and Delta field IDs.">
         <rect class="node-box" x="12" y="34" width="180" height="34" rx="5"/>
         <text x="24" y="50" class="svg-title">Parquet</text>
         <text x="24" y="62" class="svg-sub">page index · bloom · dict</text>
       </g>
-      <g data-node="fmt-vortex" data-links="core host-df host-duck host-custom" data-title="Vortex (scandal-vortex · 1.1k LOC)" data-detail="Struct, Flat, Chunked, Zoned, Dict, List, ListView, and Indexed layouts; 64-byte aligned reads; per-encoding cut hints; exact Sum and IsSorted stats.">
+      <g data-node="fmt-vortex" data-links="core host-df host-duck host-polars host-custom" data-title="Vortex (scandal-vortex)" data-detail="Struct, Flat, Chunked, Zoned, Dict, List, ListView, and Indexed layouts; 64-byte aligned reads; per-encoding cut hints; exact Sum and IsSorted stats.">
         <rect class="node-box" x="12" y="74" width="180" height="34" rx="5"/>
         <text x="24" y="90" class="svg-title">Vortex</text>
         <text x="24" y="102" class="svg-sub">zones · dict · stats</text>
       </g>
-      <g data-node="fmt-lance" data-links="core host-df host-duck host-custom" data-title="Lance files &amp; tables (scandal-lance-file* · 2.6k LOC)" data-detail="V2.1/V2.2 MiniBlock, FullZip, and Constant layouts plus pinned V1/V2 manifests, field-ID fragments, Roaring/IPC deletes, and mixed-format tables.">
+      <g data-node="fmt-lance" data-links="core host-df host-duck host-polars host-custom" data-title="Lance files &amp; tables (scandal-lance-file, scandal-lance-table)" data-detail="V2.1/V2.2 MiniBlock, FullZip, Constant, and flat BlobLayout plus pinned V1/V2 manifests, nested schemas with subfield reads across fragments, Roaring/IPC deletes, and mixed-format tables.">
         <rect class="node-box" x="12" y="114" width="180" height="34" rx="5"/>
         <text x="24" y="130" class="svg-title">Lance files &amp; tables</text>
-        <text x="24" y="142" class="svg-sub">manifests · deletes</text>
+        <text x="24" y="142" class="svg-sub">manifests · nested · deletes</text>
       </g>
-      <g data-node="fmt-iceberg" data-links="core host-df host-duck host-custom" data-title="Iceberg (scandal-iceberg · 1.3k LOC)" data-detail="v2/v3 snapshots, manifest &amp; partition pruning (identity, truncate, time, Murmur3 bucket), Parquet position deletes, v3 Puffin deletion vectors, any registered file format.">
+      <g data-node="fmt-delta" data-links="core host-df host-duck host-polars host-custom" data-title="Delta Lake (scandal-delta)" data-detail="Latest, version, or timestamp snapshots; classic, multipart, and v2 checkpoints; partition and file pruning; schema evolution; inline and external deletion vectors.">
         <rect class="node-box" x="12" y="154" width="180" height="34" rx="5"/>
-        <text x="24" y="170" class="svg-title">Iceberg v2 / v3</text>
-        <text x="24" y="182" class="svg-sub">partitions · deletes</text>
+        <text x="24" y="170" class="svg-title">Delta Lake</text>
+        <text x="24" y="182" class="svg-sub">checkpoints · pruning · DVs</text>
       </g>
-      <g data-node="fmt-duckdb" data-links="core host-df host-duck host-custom" data-title="DuckDB files (scandal-duckdb-format · 1.3k LOC)" data-detail="Pure-Rust reader for checkpointed .duckdb flat tables: RLE, bitpacking, dict, FSST, ALP/ALPRD, Roaring, DictFSST, Zstd strings, zone maps, row-group deletes.">
+      <g data-node="fmt-iceberg" data-links="core host-df host-duck host-polars host-custom" data-title="Iceberg (scandal-iceberg)" data-detail="v2/v3 snapshots, manifest &amp; partition pruning (identity, truncate, time, Murmur3 bucket), registered position-delete readers, v3 Puffin deletion vectors, any registered file format.">
         <rect class="node-box" x="12" y="194" width="180" height="34" rx="5"/>
-        <text x="24" y="210" class="svg-title">.duckdb files</text>
-        <text x="24" y="222" class="svg-sub">zones · deletes</text>
+        <text x="24" y="210" class="svg-title">Iceberg v2 / v3</text>
+        <text x="24" y="222" class="svg-sub">partitions · deletes</text>
       </g>
-      <g data-node="fmt-arrow" data-links="core host-df host-duck host-custom" data-title="Arrow IPC (scandal-arrow · 0.7k LOC)" data-detail="Little-endian IPC files with uncompressed, LZ4_FRAME, and ZSTD buffers; separate validity plans; Struct, List/ListView, FixedSizeList, and flat Dictionary.">
+      <g data-node="fmt-duckdb" data-links="core host-df host-duck host-polars host-custom" data-title="DuckDB files (scandal-duckdb-format)" data-detail="Pure-Rust reader for checkpointed .duckdb flat tables: RLE, bitpacking, dict, FSST, ALP/ALPRD, Roaring, DictFSST, Zstd strings, zone maps, row-group deletes.">
         <rect class="node-box" x="12" y="234" width="180" height="34" rx="5"/>
-        <text x="24" y="250" class="svg-title">Arrow IPC</text>
-        <text x="24" y="262" class="svg-sub">LZ4 · ZSTD</text>
+        <text x="24" y="250" class="svg-title">.duckdb files</text>
+        <text x="24" y="262" class="svg-sub">zones · deletes</text>
       </g>
-      <g data-node="fmt-custom" data-links="core host-df host-duck host-custom" data-title="Custom Format (Formats::with)" data-detail="Export one Format value (open_tail callback returning Cell&lt;Arc&lt;Plan&gt;&gt;) and register it once to unlock DataFusion, DuckDB, Iceberg, and Lance tables.">
-        <rect class="node-dashed" x="12" y="274" width="180" height="34" rx="5"/>
-        <text x="24" y="290" class="svg-title">+ Custom Format</text>
-        <text x="24" y="302" class="svg-sub">Format::new · ~500 LOC</text>
+      <g data-node="fmt-arrow" data-links="core host-df host-duck host-polars host-custom" data-title="Arrow IPC (scandal-arrow)" data-detail="Little-endian IPC files with uncompressed, LZ4_FRAME, and ZSTD buffers; separate validity plans; Struct, List/ListView, FixedSizeList, and flat Dictionary.">
+        <rect class="node-box" x="12" y="274" width="180" height="34" rx="5"/>
+        <text x="24" y="290" class="svg-title">Arrow IPC</text>
+        <text x="24" y="302" class="svg-sub">LZ4 · ZSTD</text>
+      </g>
+      <g data-node="fmt-custom" data-links="core host-df host-duck host-polars host-custom" data-title="Custom Format (Formats::file / Formats::table)" data-detail="Implement FileFormat or TableFormat and register it once in Formats to use it across DataFusion, DuckDB, Polars, Iceberg, and Lance tables.">
+        <rect class="node-dashed" x="12" y="314" width="180" height="34" rx="5"/>
+        <text x="24" y="330" class="svg-title">+ Custom Format</text>
+        <text x="24" y="342" class="svg-sub">FileFormat · TableFormat</text>
       </g>
 
       <!-- Center: ScanDAL core -->
-      <g data-node="core" data-links="fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom host-df host-duck host-custom" data-title="ScanDAL core (scandal + scandal-core · 22.3k LOC)" data-detail="Zero threads, tasks, or syscalls. Owns Plan lowering, the evidence lattice, time-based cost pricing, pull-read coalescing, soft Memory budgets, values::Store, and Gather.">
-        <rect class="node-core" x="272" y="76" width="216" height="186" rx="8"/>
-        <text x="380" y="106" text-anchor="middle" class="node-core-text" style="font-size:15px">ScanDAL core</text>
-        <text x="380" y="124" text-anchor="middle" class="node-core-sub">no threads · no I/O · no clock</text>
-        <line x1="292" y1="138" x2="468" y2="138" stroke="currentColor" stroke-opacity="0.25" style="color:var(--sp-on-accent)"/>
-        <text x="380" y="160" text-anchor="middle" class="node-core-sub">Immutable Plan trees &amp; Cells</text>
-        <text x="380" y="180" text-anchor="middle" class="node-core-sub">Unified evidence lattice</text>
-        <text x="380" y="200" text-anchor="middle" class="node-core-sub">Time-based cost model (Link)</text>
-        <text x="380" y="220" text-anchor="middle" class="node-core-sub">Pull-read coalescing &amp; Memory</text>
-        <text x="380" y="240" text-anchor="middle" class="node-core-sub">Shared Store &amp; Gather</text>
+      <g data-node="core" data-links="fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom host-df host-duck host-polars host-custom" data-title="ScanDAL core (scandal + scandal-core)" data-detail="Zero threads, tasks, or syscalls. Owns Plan lowering, the evidence lattice, time-based cost pricing, pull-read coalescing, soft Memory budgets, values::Store, and Gather.">
+        <rect class="node-core" x="272" y="96" width="216" height="186" rx="8"/>
+        <text x="380" y="126" text-anchor="middle" class="node-core-text" style="font-size:15px">ScanDAL core</text>
+        <text x="380" y="144" text-anchor="middle" class="node-core-sub">no threads · no I/O · no clock</text>
+        <line x1="292" y1="158" x2="468" y2="158" stroke="currentColor" stroke-opacity="0.25" style="color:var(--sp-on-accent)"/>
+        <text x="380" y="180" text-anchor="middle" class="node-core-sub">Immutable Plan trees &amp; Cells</text>
+        <text x="380" y="200" text-anchor="middle" class="node-core-sub">Unified evidence lattice</text>
+        <text x="380" y="220" text-anchor="middle" class="node-core-sub">Time-based cost model (Link)</text>
+        <text x="380" y="240" text-anchor="middle" class="node-core-sub">Pull-read coalescing &amp; Memory</text>
+        <text x="380" y="260" text-anchor="middle" class="node-core-sub">Shared Store &amp; Gather</text>
       </g>
 
       <!-- Right: Host nodes -->
-      <g data-node="host-df" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Apache DataFusion 56 (scandal-datafusion · 4.0k LOC)" data-detail="scandal_* SQL UDTFs, ScandalTable, physical rules (filters, dynamic join filters, projections, aggregates, Top-N, LIMIT, UNNEST, PositionJoin/Take), local files and object_store.">
-        <rect class="node-box" x="568" y="48" width="180" height="72" rx="5"/>
-        <text x="580" y="70" class="svg-title">DataFusion 56</text>
-        <text x="580" y="86" class="svg-sub">scandal_* UDTFs · ScandalTable</text>
-        <text x="580" y="102" class="svg-sub">Tokio · object_store</text>
+      <g data-node="host-df" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Apache DataFusion 56 (scandal-datafusion)" data-detail="scandal_* SQL UDTFs, ScandalTable, physical rules (filters, dynamic join filters, struct subfields, aggregates, Top-N, LIMIT, UNNEST, PositionJoin/Take), statistics, ordering, local files and object_store.">
+        <rect class="node-box" x="568" y="42" width="180" height="64" rx="5"/>
+        <text x="580" y="62" class="svg-title">DataFusion 56</text>
+        <text x="580" y="77" class="svg-sub">scandal_* UDTFs · ScandalTable</text>
+        <text x="580" y="92" class="svg-sub">Tokio · object_store</text>
       </g>
-      <g data-node="host-duck" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="DuckDB v2.0 (scandal-duckdb · 1.8k Rust + 2.5k C++)" data-detail="scandal_*, scandal_take_*, and scandal_revision_* table functions; filters, dynamic join range filters, struct subfields, aggregates, Top-N, LIMIT, UNNEST, DuckDB FileSystem &amp; AsyncPool.">
-        <rect class="node-box" x="568" y="134" width="180" height="72" rx="5"/>
-        <text x="580" y="156" class="svg-title">DuckDB v2.0</text>
-        <text x="580" y="172" class="svg-sub">scandal_* · scandal_take_*</text>
-        <text x="580" y="188" class="svg-sub">DuckDB FileSystem</text>
+      <g data-node="host-duck" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="DuckDB v2.0 (scandal-duckdb)" data-detail="scandal_*, scandal_take_*, and scandal_revision_* table functions; filters, dynamic join range and Bloom filters, struct subfields, aggregates, Top-N, LIMIT, UNNEST, statistics, progress, DuckDB FileSystem &amp; AsyncPool.">
+        <rect class="node-box" x="568" y="118" width="180" height="64" rx="5"/>
+        <text x="580" y="138" class="svg-title">DuckDB v2.0</text>
+        <text x="580" y="153" class="svg-sub">scandal_* · scandal_take_*</text>
+        <text x="580" y="168" class="svg-sub">DuckDB FileSystem</text>
       </g>
-      <g data-node="host-custom" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Custom Rust host (Scan::open + seam::Load)" data-detail="Supply workers calling Worker::step(now), pull reads via Scan::next_read(now), complete Read tokens with bytes and nanosecond timestamps. Same scan decisions everywhere.">
-        <rect class="node-dashed" x="568" y="220" width="180" height="72" rx="5"/>
-        <text x="580" y="242" class="svg-title">+ Custom host</text>
-        <text x="580" y="258" class="svg-sub">Worker::step(now)</text>
-        <text x="580" y="274" class="svg-sub">Scan::next_read(now)</text>
+      <g data-node="host-polars" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Python Polars 2.2 (scandal-polars)" data-detail="scan_* LazyFrame functions for local files and tables; column projection, typed filters, prefix limits, ordered Arrow batches over the C Data Interface.">
+        <rect class="node-box" x="568" y="194" width="180" height="64" rx="5"/>
+        <text x="580" y="214" class="svg-title">Python Polars 2.2</text>
+        <text x="580" y="229" class="svg-sub">scan_* LazyFrames</text>
+        <text x="580" y="244" class="svg-sub">Arrow C Data Interface</text>
+      </g>
+      <g data-node="host-custom" data-links="core fmt-parquet fmt-vortex fmt-lance fmt-delta fmt-iceberg fmt-duckdb fmt-arrow fmt-custom" data-title="Custom Rust host (Scan::open + seam::Load)" data-detail="Supply workers calling Worker::step(now), pull reads via Scan::next_read(now), complete Read tokens with bytes and nanosecond timestamps. Same scan decisions everywhere.">
+        <rect class="node-dashed" x="568" y="270" width="180" height="64" rx="5"/>
+        <text x="580" y="290" class="svg-title">+ Custom host</text>
+        <text x="580" y="305" class="svg-sub">Worker::step(now)</text>
+        <text x="580" y="320" class="svg-sub">Scan::next_read(now)</text>
       </g>
     </svg>
   </div>
   <div class="diagram-readout" aria-live="polite">
     <strong>Architecture</strong><span>Select any format, host, or the core to inspect what it owns. Every host receives the same pruning, late materialization, and I/O scheduling across every registered format.</span>
   </div>
-  <figcaption>One sans-I/O scan core shared by seven built-in formats (plus embedding-supplied <code>Format</code> readers) and multiple query engine hosts.</figcaption>
+  <figcaption>One sans-I/O scan core shared by built-in file and table formats (plus embedding-supplied <code>FileFormat</code> and <code>TableFormat</code> readers) and multiple query engine hosts.</figcaption>
 </figure>
 
 <h2 id="how-it-works">How a scan runs</h2>
@@ -225,7 +238,7 @@
 </dl>
 
 <h2 id="support">Supported today</h2>
-<p>Both SQL hosts take an explicit <code>Formats</code> list (shipping Arrow IPC, Lance, Parquet, and Vortex by default, plus <code>scandal_duckdb</code>, <code>scandal_iceberg</code>, and <code>scandal_lance</code>). Embedding programs can register custom readers once and use them across DataFusion, DuckDB, Iceberg, and Lance tables.</p>
+<p>Hosts take an explicit <code>Formats</code> registry. The default bundle (<code>scandal_formats::defaults()</code>) includes Arrow IPC, DuckDB, Lance, Parquet, and Vortex files plus Delta Lake, Iceberg, and Lance tables. Embedding programs can register custom readers once and use them across DataFusion, DuckDB, Polars, Iceberg, and Lance tables.</p>
 
 <div class="scroll">
   <table>
@@ -234,7 +247,6 @@
         <th scope="col">Layer</th>
         <th scope="col">Component</th>
         <th scope="col">Highlights</th>
-        <th scope="col" class="num">Rust LOC</th>
       </tr>
     </thead>
     <tbody>
@@ -242,60 +254,61 @@
         <td>Core</td>
         <td><code>scandal-core</code>, <code>scandal</code>, <code>scandal-list</code>, <code>scandal-formats</code></td>
         <td>Sans-I/O scheduling, <code>Plan</code>, evidence lattice, cost model, pull-read driver, <code>Store</code>, <code>Gather</code>, <code>audit</code></td>
-        <td class="num">22.3k</td>
       </tr>
       <tr>
         <td>Format</td>
         <td>Parquet (<code>scandal-parquet</code>)</td>
-        <td>V1/V2 pages, page-index refinement, Bloom filters, <code>sorting_columns</code>, shared dicts, nested types, Iceberg field IDs</td>
-        <td class="num">4.4k</td>
+        <td>V1/V2 pages, typed page-by-page decoding, page-index refinement, Bloom filters, <code>sorting_columns</code>, shared dicts, nested types and Variant, Iceberg and Delta field IDs</td>
       </tr>
       <tr>
         <td>Format</td>
-        <td>Lance files &amp; tables (<code>scandal-lance-file*</code>)</td>
-        <td>V2.1/V2.2 <code>MiniBlock</code>/<code>FullZip</code>/<code>Constant</code>, manifests, field-ID fragments, Roaring/IPC deletes, mixed-format tables</td>
-        <td class="num">2.6k</td>
+        <td>Lance files &amp; tables (<code>scandal-lance-file</code>, <code>scandal-lance-table</code>)</td>
+        <td>V2.1/V2.2 <code>MiniBlock</code>/<code>FullZip</code>/<code>Constant</code>/flat <code>BlobLayout</code>, manifests, nested schemas with subfield reads, Roaring/IPC deletes, mixed-format tables</td>
+      </tr>
+      <tr>
+        <td>Format</td>
+        <td>Delta Lake (<code>scandal-delta</code>)</td>
+        <td>Latest, version or timestamp snapshots, classic/multipart/v2 checkpoints, partition and file pruning, schema evolution, inline and external deletion vectors</td>
       </tr>
       <tr>
         <td>Format</td>
         <td>Iceberg (<code>scandal-iceberg</code>)</td>
-        <td>v2/v3 snapshots, manifest &amp; partition pruning (including Murmur3 bucket), position deletes, v3 Puffin DVs, any registered format</td>
-        <td class="num">1.3k</td>
+        <td>v2/v3 snapshots, manifest &amp; partition pruning (including Murmur3 bucket), registered position-delete readers, v3 Puffin DVs, any registered format</td>
       </tr>
       <tr>
         <td>Format</td>
         <td>DuckDB files (<code>scandal-duckdb-format</code>)</td>
         <td>Checkpointed <code>.duckdb</code> flat tables, RLE/bitpack/dict/FSST/ALP/Roaring/Zstd, zone maps, row-group deletes</td>
-        <td class="num">1.3k</td>
       </tr>
       <tr>
         <td>Format</td>
         <td>Vortex (<code>scandal-vortex</code>)</td>
         <td><code>Struct</code>, <code>Flat</code>, <code>Chunked</code>, <code>Zoned</code>, <code>Dict</code>, <code>List</code>, <code>ListView</code>, <code>Indexed</code>, 64-byte alignment, exact stats</td>
-        <td class="num">1.1k</td>
       </tr>
       <tr>
         <td>Format</td>
         <td>Arrow IPC (<code>scandal-arrow</code>)</td>
         <td>Little-endian IPC, uncompressed/LZ4/ZSTD, separate validity, nested structs/lists, flat dictionaries</td>
-        <td class="num">0.7k</td>
       </tr>
       <tr>
         <td>Host</td>
         <td>Apache DataFusion 56 (<code>scandal-datafusion</code>)</td>
-        <td><code>scandal_*</code> UDTFs, <code>ScandalTable</code>, physical rules (filters, dynamic join filters, aggregates, Top-N, <code>UNNEST</code>, <code>Take</code>)</td>
-        <td class="num">4.0k</td>
+        <td><code>scandal_*</code> UDTFs, <code>ScandalTable</code>, physical rules (filters, dynamic join filters, struct subfields, aggregates, Top-N, <code>UNNEST</code>, <code>Take</code>), statistics, ordering, metrics</td>
       </tr>
       <tr>
         <td>Host</td>
         <td>DuckDB v2.0 (<code>scandal-duckdb</code>)</td>
-        <td><code>scandal_*</code>, <code>scandal_take_*</code>, <code>scandal_revision_*</code>, pushdowns, DuckDB <code>FileSystem</code> &amp; <code>AsyncPool</code></td>
-        <td class="num">1.8k + 2.5k C++</td>
+        <td><code>scandal_*</code>, <code>scandal_take_*</code>, <code>scandal_revision_*</code>, pushdowns, join Bloom filters, statistics, progress reporting, DuckDB <code>FileSystem</code> &amp; <code>AsyncPool</code></td>
+      </tr>
+      <tr>
+        <td>Host</td>
+        <td>Python Polars 2.2 (<code>scandal-polars</code>)</td>
+        <td><code>scan_*</code> LazyFrame sources with column projection, typed filters, prefix limits, and ordered Arrow batches</td>
       </tr>
     </tbody>
   </table>
 </div>
-<p class="note">Line counts exclude tests, blank lines, and comments; format adapters delegate decompression and container parsing to existing libraries. See the <a href="docs.html#formats">full format and host tables</a> for current limits.</p>
+<p class="note">See the <a href="docs.html#formats">full format and host tables</a> for current limits.</p>
 
 <h2 id="benchmarks">Benchmarks</h2>
 <p>Paired comparisons against each engine’s own reader are under way at scale factor 10+ (multiple files per table), all 100 million ClickBench rows, and Iceberg on local and simulated object storage. Every answer is verified equal, and both elapsed wall time and process CPU time are reported per query.</p>
@@ -345,7 +358,8 @@
 <ul>
   <li><strong>No sorted streaming key probes.</strong> Position lookups (<code>Gather</code>) and static/dynamic <code>IN</code> filters exist; streaming sorted-key semi/anti-joins do not.</li>
   <li><strong>Forward and Top-N order only.</strong> No reverse physical scans.</li>
-  <li><strong>Format and storage gaps:</strong> no file/footer encryption, Iceberg equality deletes, Parquet shredded Variant, Lance V2.0/V2.3/Blob or nested Lance table manifests, per-range remote <code>If-Match</code> in DuckDB’s <code>FileSystem</code> bridge, strict hard memory caps, or GPU/device buffer placement.</li>
+  <li><strong>Format and storage gaps:</strong> no file/footer encryption, Iceberg equality deletes, Parquet shredded Variant path pruning, Lance V2.0/V2.3 pages, per-range remote <code>If-Match</code> in DuckDB’s <code>FileSystem</code> bridge, strict hard memory caps, or GPU/device buffer placement.</li>
+  <li><strong>Known host planner case:</strong> DuckDB picks a worse join order for TPC-DS Q17, Q25, Q29 and Q72 on Parquet when given more accurate estimates.</li>
   <li><strong>No Hudi or Postgres connectors.</strong></li>
 </ul>
 

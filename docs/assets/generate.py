@@ -152,14 +152,14 @@ def txt(
 
 
 def render_architecture(t: Theme) -> str:
-    w, h = 1180, 588
+    w, h = 1180, 628
     p: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
         f'viewBox="0 0 {w} {h}" role="img" aria-labelledby="t d">',
         '<title id="t">ScanDAL architecture: N + M columnar scanning</title>',
         '<desc id="d">Comparison of N by M bespoke readers against ScanDAL\'s N + M '
-        "sans-I/O scan core connecting DataFusion, DuckDB, and custom Rust hosts to "
-        "Iceberg, Lance tables, Parquet, Vortex, Lance files, Arrow IPC, DuckDB files, "
+        "sans-I/O scan core connecting DataFusion, DuckDB, Python Polars, and custom Rust hosts to "
+        "Delta Lake, Iceberg, Lance tables, Parquet, Vortex, Lance files, Arrow IPC, DuckDB files, "
         "and custom formats.</desc>",
         "<defs>",
         f'<marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" '
@@ -180,7 +180,7 @@ def render_architecture(t: Theme) -> str:
     ]
 
     # --- Left panel: N x M (Before) ---
-    lx, ly, lw, lh = 28, 86, 224, 474
+    lx, ly, lw, lh = 28, 86, 224, 514
     p.append(
         f'<rect x="{lx}" y="{ly}" width="{lw}" height="{lh}" rx="12" '
         f'fill="{t.card}" stroke="{t.card_border}"/>'
@@ -228,14 +228,14 @@ def render_architecture(t: Theme) -> str:
         p.append(txt(lx + 16, 390 + i * 20, line, size=12, fill=t.muted, max_width=lw - 32))
 
     # Transition arrow
-    p.append(f'<circle cx="272" cy="323" r="14" fill="{t.subcard}" stroke="{t.card_border}"/>')
+    p.append(f'<circle cx="272" cy="343" r="14" fill="{t.subcard}" stroke="{t.card_border}"/>')
     p.append(
-        f'<path d="M 268 317 L 275 323 L 268 329" fill="none" stroke="{t.accent}" '
+        f'<path d="M 268 337 L 275 343 L 268 349" fill="none" stroke="{t.accent}" '
         f'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
     )
 
     # --- Right panel: N + M (ScanDAL) ---
-    rx, ry, rw, rh = 292, 86, 860, 474
+    rx, ry, rw, rh = 292, 86, 860, 514
     p.append(
         f'<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" rx="12" '
         f'fill="{t.card}" stroke="{t.card_border}"/>'
@@ -257,13 +257,14 @@ def render_architecture(t: Theme) -> str:
     p.append(txt(hx, ry + 83, "Workers, I/O, pushdowns", size=11, fill=t.muted, mono=True))
 
     hosts = [
-        ("Apache DataFusion", "scandal-datafusion", "SQL UDTFs, ScandalTable, rules", 204),
-        ("DuckDB", "scandal-duckdb", "scandal_* scans & take functions", 296),
-        ("Custom Rust host", "Scan + Gather", "Any runtime or storage layer", 388),
+        ("Apache DataFusion", "scandal-datafusion", "SQL UDTFs, ScandalTable, rules", 190),
+        ("DuckDB", "scandal-duckdb", "scandal_* scans & take", 280),
+        ("Python Polars", "scandal-polars", "LazyFrame scan_* sources", 370),
+        ("Custom Rust host", "Scan + Gather", "Any runtime or storage layer", 460),
     ]
 
     # Column 2: ScanDAL core
-    cx, cy, cw, ch = hx + hw + 38, 178, 286, 356
+    cx, cy, cw, ch = hx + hw + 38, 188, 286, 356
     p.append(
         f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="12" '
         f'fill="{t.core_bg}" stroke="{t.core_border}" stroke-width="1.5"/>'
@@ -299,7 +300,7 @@ def render_architecture(t: Theme) -> str:
         mid_y = hy + 38
         p.append(
             f'<path d="M {hx + hw} {mid_y} C {hx + hw + 18} {mid_y}, '
-            f'{cx - 18} 356, {cx - 2} 356" fill="none" stroke="{t.accent}" '
+            f'{cx - 18} 366, {cx - 2} 366" fill="none" stroke="{t.accent}" '
             f'stroke-width="1.8" marker-end="url(#arr-accent)"/>'
         )
 
@@ -309,15 +310,16 @@ def render_architecture(t: Theme) -> str:
     p.append(txt(fx, ry + 83, "Declarative Plan + pure Codec", size=11, fill=t.muted, mono=True))
 
     # Table formats box
-    tx, ty, tw, th = fx, 178, fw, 146
+    tx, ty, tw, th = fx, 178, fw, 192
     p.append(
         f'<rect x="{tx}" y="{ty}" width="{tw}" height="{th}" rx="10" '
         f'fill="{t.teal_soft}" stroke="{t.teal_border}" stroke-dasharray="5 3"/>'
     )
     p.append(txt(tx + 12, ty + 20, "TABLE FORMATS", size=10, weight=700, fill=t.teal, mono=True, letter_spacing=0.8))
-    p.append(txt(tx + 12, ty + 36, "Compose over any registered Format", size=10.5, fill=t.muted, max_width=tw - 24))
+    p.append(txt(tx + 12, ty + 36, "Compose over registered FileFormats", size=10.5, fill=t.muted, max_width=tw - 24))
 
     for idx, (tname, tsub) in enumerate([
+        ("Delta Lake", "logs, checkpoints, deletion vectors"),
         ("Iceberg v2 / v3", "manifests, pruning, deletes & DVs"),
         ("Lance tables", "manifests, fragments, deletion bitmaps"),
     ]):
@@ -332,35 +334,35 @@ def render_architecture(t: Theme) -> str:
     # Arrow from table formats down into file formats ("e.g. Vortex inside Iceberg")
     ax = tx + 68
     p.append(
-        f'<line x1="{ax:.1f}" y1="{ty + th}" x2="{ax:.1f}" y2="{ty + th + 26}" '
+        f'<line x1="{ax:.1f}" y1="{ty + th}" x2="{ax:.1f}" y2="{ty + th + 24}" '
         f'stroke="{t.teal}" stroke-width="1.8" marker-end="url(#arr-teal)"/>'
     )
     p.append(
-        txt(ax + 10, ty + th + 17, "e.g. Vortex inside Iceberg",
+        txt(ax + 10, ty + th + 16, "e.g. Vortex inside Iceberg",
             size=10.5, weight=600, fill=t.teal, max_width=tw - 78)
     )
 
     # File formats box
-    ffx, ffy, ffw, ffh = fx, 352, fw, 124
+    ffx, ffy, ffw, ffh = fx, 396, fw, 124
     p.append(
         f'<rect x="{ffx}" y="{ffy}" width="{ffw}" height="{ffh}" rx="10" '
         f'fill="{t.subcard}" stroke="{t.subcard_border}"/>'
     )
-    p.append(txt(ffx + 12, ffy + 20, "FILE FORMATS (Formats LIST)", size=10, weight=700, fill=t.accent, mono=True, letter_spacing=0.6))
+    p.append(txt(ffx + 12, ffy + 20, "FILE FORMATS (Formats)", size=10, weight=700, fill=t.accent, mono=True, letter_spacing=0.6))
 
     pills = [
         ("Parquet", 0, 0),
         ("Vortex", 1, 0),
         ("Lance", 0, 1),
         ("Arrow IPC", 1, 1),
-        ("Custom Format", 0, 2),
+        ("Custom FileFormat", 0, 2),
     ]
     pw, ph = 108, 24
     for label, col, row in pills:
         px = ffx + 12 + col * (pw + 12)
         py = ffy + 30 + row * (ph + 7)
-        wide = (pw * 2 + 12) if label == "Custom Format" else pw
-        dash = ' stroke-dasharray="4 3"' if label == "Custom Format" else ""
+        wide = (pw * 2 + 12) if label == "Custom FileFormat" else pw
+        dash = ' stroke-dasharray="4 3"' if label == "Custom FileFormat" else ""
         p.append(
             f'<rect x="{px}" y="{py}" width="{wide}" height="{ph}" rx="6" '
             f'fill="{t.card}" stroke="{t.card_border}"{dash}/>'
@@ -368,7 +370,7 @@ def render_architecture(t: Theme) -> str:
         p.append(txt(px + wide / 2, py + 16, label, size=11.5, weight=600, fill=t.ink, anchor="middle"))
 
     # DuckDB files standalone box
-    dx, dy, dw, dh = fx, 488, fw, 46
+    dx, dy, dw, dh = fx, 532, fw, 46
     p.append(
         f'<rect x="{dx}" y="{dy}" width="{dw}" height="{dh}" rx="9" '
         f'fill="{t.subcard}" stroke="{t.subcard_border}"/>'
@@ -377,9 +379,9 @@ def render_architecture(t: Theme) -> str:
     p.append(txt(dx + 12, dy + 36, "Checkpointed flat tables", size=10.5, fill=t.muted, max_width=dw - 24))
 
     # Connectors from core to right column boxes
-    for target_y in [251, 414, 511]:
+    for target_y in [274, 458, 555]:
         p.append(
-            f'<path d="M {cx + cw} 356 C {cx + cw + 18} 356, '
+            f'<path d="M {cx + cw} 366 C {cx + cw + 18} 366, '
             f'{fx - 18} {target_y}, {fx - 2} {target_y}" fill="none" stroke="{t.accent}" '
             f'stroke-width="1.8" marker-end="url(#arr-accent)"/>'
         )

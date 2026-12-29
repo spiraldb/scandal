@@ -134,7 +134,8 @@ SUITES: tuple[SuiteSpec, ...] = (
         description=(
             "99 TPC-DS decision-support queries at scale factor 10 across 24 tables stored in "
             "multiple files per table. Every query answer is verified against the engine's own "
-            "reader."
+            "reader. Known slow case: DuckDB picks a worse join order for Q17, Q25, Q29 and Q72 "
+            "on Parquet when given more accurate estimates."
         ),
         hosts=("DataFusion", "DuckDB"),
         formats=("Parquet", "Vortex", "Lance"),
