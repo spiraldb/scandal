@@ -21,7 +21,7 @@ use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::external;
-use crate::nested::{Block, Blocks, Parts};
+use crate::nested::{Blocks, Parts};
 use crate::page::{Pages, check_flat, part};
 use crate::values::{Validity, array};
 
@@ -380,19 +380,27 @@ pub(crate) fn nested(
         .then(|| pages.buffer(page, 1))
         .transpose()?;
     Ok(Cell::read(index, move |index| {
-        let width = index.map_or(0, |b| b.len() / (rows as usize + 1));
-        let mut blocks = Vec::new();
-        let mut start = 0;
-        for row in 0..rows {
-            let end = if let Some(index) = index {
-                vortex_ensure!(matches!(width, 1 | 2 | 4 | 8), "invalid Lance row index");
-                let i = (row as usize + 1) * width;
-                word(&index[i..i + width])
-            } else if let Kind::Fixed { stride, .. } = codec.kind {
-                start + stride as u64
-            } else {
-                vortex_bail!("missing Lance row index")
-            };
+        let offsets = if let Some(index) = index {
+            let width = index.len() / (rows as usize + 1);
+            vortex_ensure!(matches!(width, 1 | 2 | 4 | 8), "invalid Lance row index");
+            index.chunks_exact(width).map(word).collect::<Vec<_>>()
+        } else if let Kind::Fixed { stride, .. } = codec.kind {
+            (0..=rows).map(|i| i * stride as u64).collect()
+        } else {
+            vortex_bail!("missing Lance row index")
+        };
+        vortex_ensure!(
+            offsets.len() as u64 == rows + 1
+                && offsets.first() == Some(&0)
+                && offsets.is_sorted()
+                && offsets.last() == Some(&u64::from(data.len)),
+            "invalid Lance full zip extent"
+        );
+        let weight = size_of_val(offsets.as_slice());
+        let (codec, layers, required) = (Arc::clone(&codec), Arc::clone(&layers), required.clone());
+        let records = Blocks::Records(Box::new(move |rows| {
+            let start = offsets[rows.start as usize];
+            let end = offsets[rows.end as usize];
             let (codec, layers, required) =
                 (Arc::clone(&codec), Arc::clone(&layers), required.clone());
             let parts = Cell::read(part(data, start..end)?, move |data| {
@@ -430,18 +438,9 @@ pub(crate) fn nested(
                     data.len() + usize::try_from(items)? * 16,
                 ))
             });
-            blocks.push(Block {
-                rows: row..row + 1,
-                parts,
-            });
-            start = end;
-        }
-        vortex_ensure!(
-            start == u64::from(data.len),
-            "invalid Lance full zip extent"
-        );
-        let weight = size_of_val(blocks.as_slice());
-        Ok(Step::Ready(Blocks(blocks), weight))
+            Ok(parts)
+        }));
+        Ok(Step::Ready(records, weight))
     }))
 }
 

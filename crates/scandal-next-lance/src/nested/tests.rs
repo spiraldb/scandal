@@ -1,8 +1,10 @@
-
 use super::*;
 use crate::constant;
 use arrow::datatypes::{DataType, Field};
-use lance_encoding::decoder::PageEncoding;
+use lance_encoding::decoder::{PageEncoding, PageInfo};
+use lance_encoding::format::metadata::{ConstantLayout, PageLayout, RepDefLayer};
+use scandal_next::seam::load;
+use vortex_array::ExecutionCtx;
 use vortex_array::dtype::Nullability::Nullable;
 
 fn strings() -> Pages {
@@ -13,10 +15,6 @@ fn strings() -> Pages {
         session: scandal_next::session::new_scan_session(),
     }
 }
-
-use lance_encoding::decoder::PageInfo;
-use lance_encoding::format::metadata::{ConstantLayout, PageLayout, RepDefLayer};
-use scandal_next::seam::load;
 
 #[test]
 fn constant_nulls_cover_each_repetition() -> VortexResult<()> {
@@ -42,10 +40,11 @@ fn constant_nulls_cover_each_repetition() -> VortexResult<()> {
         ]))
     })?;
     let path = Path::decode(&[parts], 0..3, &[None, None], &data)?;
-    assert_eq!(path.values.rows(), 3);
+    assert_eq!(path.layers[0].offsets, [0, 2, 4, 6]);
+    assert_eq!(path.values.rows(), 6);
+    assert_eq!(path.layers[1].valid, [false; 6]);
     Ok(())
 }
-use vortex_array::ExecutionCtx;
 
 #[test]
 fn omitted_levels_for_a_null_struct() -> VortexResult<()> {
@@ -81,6 +80,7 @@ fn omitted_levels_for_a_null_struct() -> VortexResult<()> {
     );
     Ok(())
 }
+
 #[test]
 fn empty_dictionary_list_needs_no_codes() -> VortexResult<()> {
     let data = strings();

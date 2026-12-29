@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::bridge::{arrow_schema, schema_dtype};
+use crate::bridge::{arrow_field, arrow_schema};
 use arrow::datatypes::{Field, Schema as ArrowSchema};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lance_core::datatypes::Schema;
@@ -25,7 +25,6 @@ use vortex_session::VortexSession;
 use crate::external;
 use crate::nested::{Binding, Leaf};
 use crate::page::Pages;
-use arrow::datatypes::DataType;
 use vortex_arrow::ArrowSessionExt;
 
 const TRAILER: u64 = 40;
@@ -65,21 +64,26 @@ struct Parsed {
     leaves: Vec<(usize, Field)>,
 }
 
-fn leaves(root: usize, field: &Field, out: &mut Vec<(usize, Field)>) {
-    match field.data_type() {
-        DataType::Struct(fields) => {
-            for child in fields {
-                leaves(root, child, out);
-            }
+/// Lance assigns physical indexes to leaves and packed fields. A packed
+/// field occupies one index regardless of its logical child count.
+fn leaves(
+    root: usize,
+    field: &lance_core::datatypes::Field,
+    columns: &BTreeMap<i32, usize>,
+    out: &mut Vec<(usize, Field)>,
+) -> VortexResult<()> {
+    if let Some(index) = columns.get(&field.id) {
+        vortex_ensure!(
+            *index == out.len(),
+            "invalid structural Lance column {index}"
+        );
+        out.push((root, arrow_field(&arrow58::datatypes::Field::from(field))?));
+    } else {
+        for child in &field.children {
+            leaves(root, child, columns, out)?;
         }
-        DataType::Map(child, _) | DataType::List(child) | DataType::LargeList(child) => {
-            leaves(root, child, out)
-        }
-        DataType::FixedSizeList(child, _) if matches!(child.data_type(), DataType::Struct(_)) => {
-            leaves(root, child, out)
-        }
-        _ => out.push((root, field.clone())),
     }
+    Ok(())
 }
 
 struct Trailer {
@@ -187,18 +191,22 @@ fn parse(
         .collect();
     let arrow = arrow_schema(&schema)?;
     let mut physical = Vec::new();
-    if schema.fields.iter().any(|f| !f.children.is_empty()) {
-        for (i, field) in arrow.fields.iter().enumerate() {
-            leaves(i, field, &mut physical);
+    if matches!(
+        trailer.version,
+        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+    ) && schema.fields.iter().any(|f| !f.children.is_empty())
+    {
+        for (i, field) in schema.fields.iter().enumerate() {
+            leaves(i, field, &columns, &mut physical)?;
         }
     }
     let file = Parsed {
         tail: tail.clone(),
         version: trailer.version,
         rows: descriptor.length,
+        dtype: VortexSession::empty().arrow().from_arrow_schema(&arrow)?,
         arrow,
         leaves: physical,
-        dtype: schema_dtype(&schema)?,
         metadata,
         columns,
         schema,
@@ -248,14 +256,13 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
             }
             columns.push(column);
         }
-        let nested = Arc::clone(&file);
+        let nested = (!file.leaves.is_empty()).then(|| Arc::clone(&file));
         let fields = Children::typed(move |field, target| file.field(field, target).map(Arc::new));
-        Ok(Arc::new(
-            Plan::group(rows, dtype, fields)?
-                .with_physical_columns(columns)?
-                .with_physical_fields(move |indexes, ty| nested.nested(indexes, ty))
-                .holding_bytes(object, start, tail),
-        ))
+        let mut plan = Plan::group(rows, dtype, fields)?.with_physical_columns(columns)?;
+        if let Some(nested) = nested {
+            plan = plan.with_physical_fields(move |indexes, ty| nested.nested(indexes, ty));
+        }
+        Ok(Arc::new(plan.holding_bytes(object, start, tail)))
     })
 }
 

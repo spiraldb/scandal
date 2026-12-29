@@ -510,6 +510,6 @@ pub(crate) fn nested(
             "Lance chunk index covers {finished} of {rows} rows"
         );
         let weight = size_of_val(blocks.as_slice());
-        Ok(Step::Ready(Blocks(blocks), weight))
+        Ok(Step::Ready(Blocks::Chunks(blocks), weight))
     }))
 }

@@ -495,11 +495,18 @@ impl Program {
                     // A projected descendant may already carry these exact flags.
                     let part = if field.dtype.is_struct() {
                         part.map(|flags| {
-                            flags.flags_for(fields[..data].iter().filter_map(|other| {
-                                (!other.dtype.is_struct())
-                                    .then(|| other.path.strip_prefix(&field.path[..]))
-                                    .flatten()
-                            }))
+                            let descendants = |predicate| {
+                                fields[..data]
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(move |(j, other)| {
+                                        if other.dtype.is_struct() || tested(j) != predicate {
+                                            return None;
+                                        }
+                                        other.path.strip_prefix(&field.path[..])
+                                    })
+                            };
+                            flags.flags_for(descendants(true).chain(descendants(false)))
                         })
                     } else {
                         part

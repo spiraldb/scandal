@@ -81,7 +81,7 @@ impl Pages {
 /// Without lists or structs a page has one layer, whose definition level is 1 for null.
 pub(crate) fn check_flat(layers: &[i32]) -> VortexResult<()> {
     let flat = matches!(layers, [layer] if *layer == RepDefLayer::RepdefAllValidItem as i32 || *layer == RepDefLayer::RepdefNullableItem as i32);
-    vortex_ensure!(flat, "Lance pages of nested values are not supported");
+    vortex_ensure!(flat, "unexpected levels in a flat Lance column");
     Ok(())
 }
 

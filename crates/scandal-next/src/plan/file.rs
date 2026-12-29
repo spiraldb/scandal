@@ -268,7 +268,8 @@ impl ColumnPlan {
         Ok(Arc::new(plan))
     }
 
-    pub(crate) fn flags_for<'a>(
+    /// Prefer a flag stream from a requested descendant, when the file offers one.
+    pub fn flags_for<'a>(
         self: &Arc<Self>,
         descendants: impl Iterator<Item = &'a [FieldOrdinal]>,
     ) -> Arc<Self> {

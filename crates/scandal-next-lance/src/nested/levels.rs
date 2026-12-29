@@ -15,6 +15,8 @@ use crate::page::Pages;
 /// One independently readable block. Values stay compressed until selected.
 pub(crate) struct Parts {
     rep: Vec<u16>,
+    /// Level and value positions at each new row in a repeated stream.
+    starts: Vec<(usize, usize)>,
     def: Vec<u16>,
     meanings: Vec<Meaning>,
     values: Arc<Plan>,
@@ -64,7 +66,24 @@ impl Parts {
             rep.is_empty() || def.is_empty() || rep.len() == def.len(),
             "inconsistent Lance levels"
         );
+        let mut starts = Vec::new();
+        if !rep.is_empty() {
+            let max_rep = meanings.iter().filter(|m| m.is_list()).count() as u16;
+            let visible = lance_encoding::repdef::max_visible_level(&meanings);
+            let mut slot = 0;
+            for (i, &level) in rep.iter().enumerate() {
+                if level == max_rep {
+                    starts.push((i, slot));
+                }
+                slot += usize::from(def.get(i).is_none_or(|&d| d <= visible));
+            }
+            vortex_ensure!(
+                slot == values.rows() as usize,
+                "Lance repetition stream and value count disagree"
+            );
+        }
         Ok(Self {
+            starts,
             rep,
             def,
             meanings,
@@ -73,11 +92,23 @@ impl Parts {
         })
     }
 
-    fn len(&self) -> usize {
-        self.rep
-            .len()
-            .max(self.def.len())
-            .max(self.values.rows() as usize)
+    fn rows_started(&self) -> usize {
+        if self.rep.is_empty() {
+            self.values.rows() as usize
+        } else {
+            self.starts.len()
+        }
+    }
+
+    fn position(&self, row: usize) -> (usize, usize) {
+        if self.rep.is_empty() {
+            (row, row)
+        } else {
+            self.starts
+                .get(row)
+                .copied()
+                .unwrap_or((self.rep.len(), self.values.rows() as usize))
+        }
     }
 
     /// Slice in physical value coordinates, before attaching validity and dictionary.
@@ -116,28 +147,29 @@ impl Path {
             "Lance path of {} fields has layers {meanings:?}",
             sizes.len()
         );
-        let max_rep = meanings.iter().filter(|m| m.is_list()).count() as u16;
-        let visible = lance_encoding::repdef::max_visible_level(meanings);
         let (mut levels, mut values) = (Vec::new(), Vec::new());
         let mut starts = 0;
         for block in blocks {
-            let (mut offset, mut len) = (0, 0);
-            for i in 0..block.len() {
-                let rep = block.rep.get(i).copied().unwrap_or(0);
-                let def = block.def.get(i).copied().unwrap_or(0);
-                starts += usize::from(rep == max_rep);
-                if starts > rows.end {
-                    break;
-                }
-                if starts <= rows.start {
-                    offset += usize::from(def <= visible);
-                } else {
-                    levels.push((rep, def));
-                    len += usize::from(def <= visible);
-                }
+            // A continuation at the head of a block belongs to the last
+            // row of its predecessor. Only the first block needs trimming.
+            let (begin, from) = if starts > rows.start {
+                (0, 0)
+            } else {
+                block.position(rows.start - starts)
+            };
+            let (end, to) = block.position((rows.end - starts).min(block.rows_started()));
+            levels.extend((begin..end).map(|i| {
+                (
+                    block.rep.get(i).copied().unwrap_or(0),
+                    block.def.get(i).copied().unwrap_or(0),
+                )
+            }));
+            if to > from {
+                values.push(block.slice(from..to)?);
             }
-            if len != 0 {
-                values.push(block.slice(offset..offset + len)?);
+            starts += block.rows_started();
+            if starts > rows.end {
+                break;
             }
         }
         let mut layers = Vec::with_capacity(meanings.len());
