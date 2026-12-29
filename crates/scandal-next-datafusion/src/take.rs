@@ -35,12 +35,12 @@ impl NextTable {
     // Predicate pruning at manifest binding would renumber files. Resolve
     // the complete snapshot before accepting physical addresses.
     pub(crate) async fn position_source(&self) -> Result<Self> {
-        let table = if let Some((t, env)) = &self.0.snapshot {
+        let table = if let Some(t) = &self.0.snapshot {
             self.0
                 .positions
                 .get_or_try_init(|| async {
                     let state = datafusion::execution::SessionStateBuilder::new()
-                        .with_runtime_env(Arc::clone(env))
+                        .with_runtime_env(Arc::clone(&t.env))
                         .build();
                     self.directory(&state, t, &[]).await
                 })

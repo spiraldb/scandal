@@ -4,6 +4,7 @@ use std::sync::Arc;
 use datafusion::catalog::Session;
 use datafusion::common::{Result, plan_datafusion_err};
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::{TryStreamExt, future::try_join_all};
 use hashbrown::HashMap;
 use object_store::{ObjectMeta, ObjectStoreExt};
@@ -23,6 +24,12 @@ use crate::files::{Directory, Files, Location, Selection, Version};
 use crate::sources::expand;
 use crate::{NextTable, to_df};
 
+pub(crate) struct Deferred {
+    table: Arc<dyn Table>,
+    pub env: Arc<RuntimeEnv>,
+    first: Option<(String, ObjectMeta)>,
+}
+
 pub(crate) struct Resolver<'a> {
     state: &'a dyn Session,
     formats: &'a Formats,
@@ -32,7 +39,7 @@ pub(crate) struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    fn new(
+    pub(crate) fn new(
         state: &'a dyn Session,
         formats: &'a Formats,
         session: &'a VortexSession,
@@ -261,9 +268,12 @@ impl NextTable {
             .run_async(&resolver)
             .await
             .map_err(to_df)?;
-        if let Lookup::Ready(plan) = table.plan(None).map_err(to_df)? {
-            return resolver.snapshot(plan, files.as_ref());
-        }
+        // Keep the validator of the pending lookup, not the whole listing.
+        let first = match table.plan(None).map_err(to_df)? {
+            Lookup::Ready(plan) => return resolver.snapshot(plan, files.as_ref()),
+            Lookup::Whole(path, ..) => resolver.listed.lock().remove_entry(&path),
+            _ => None,
+        };
         let empty = Plan::concat(table.dtype().clone(), vec![]).map_err(to_df)?;
         let files = match files {
             Some(f) => f,
@@ -273,16 +283,24 @@ impl NextTable {
             files,
             Arc::new(empty),
             session,
-            Some((table, Arc::clone(state.runtime_env()))),
+            Some(Deferred {
+                table,
+                env: Arc::clone(state.runtime_env()),
+                first,
+            }),
         )
     }
     pub(crate) async fn directory(
         &self,
         state: &dyn Session,
-        table: &Arc<dyn Table>,
+        deferred: &Deferred,
         filters: &[PushedPredicate],
     ) -> Result<Self> {
         let resolver = Resolver::new(state, &self.0.files.5, &self.0.session, &self.0.files.1);
+        if let Some((path, meta)) = &deferred.first {
+            resolver.listed.lock().insert(path.clone(), meta.clone());
+        }
+        let table = &deferred.table;
         let filter = PushedPredicate::bind_conjunction(filters, table.dtype()).map_err(to_df)?;
         let (plan, _) = table
             .plan(filter.as_ref())

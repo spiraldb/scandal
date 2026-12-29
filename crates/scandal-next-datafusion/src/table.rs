@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
-use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -28,10 +27,9 @@ use vortex_session::VortexSession;
 use crate::exec::NextExec;
 use crate::files::Selection;
 use crate::files::{Files, Location, Version};
-use crate::lookup::Resolver;
+use crate::lookup::{Deferred, Resolver};
 use crate::sources::{Input, expand};
 use crate::{Formats, to_df};
-use scandal_next::format::Table;
 
 /// A pinned file collection or table snapshot.
 #[derive(Clone)]
@@ -39,7 +37,7 @@ pub struct NextTable(pub(crate) Arc<Inner>, bool, pub(super) Option<SchemaRef>);
 
 pub(crate) struct Inner {
     pub positions: tokio::sync::OnceCell<NextTable>,
-    pub snapshot: Option<(Arc<dyn Table>, Arc<RuntimeEnv>)>,
+    pub snapshot: Option<Deferred>,
     pub files: Arc<Files>,
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
@@ -244,7 +242,7 @@ impl NextTable {
         files: Arc<Files>,
         plan: Arc<Plan>,
         session: VortexSession,
-        snapshot: Option<(Arc<dyn Table>, Arc<RuntimeEnv>)>,
+        snapshot: Option<Deferred>,
     ) -> Result<Self> {
         let schema = Arc::new(
             session
@@ -388,7 +386,7 @@ impl TableProvider for NextTable {
             <[usize]>::to_vec,
         );
         let table = match &self.0.snapshot {
-            Some((t, _)) => self.directory(state, t, &predicates).await?,
+            Some(t) => self.directory(state, t, &predicates).await?,
             _ => self.clone(),
         };
         let mut scan = NextExec::try_new(

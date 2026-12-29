@@ -17,6 +17,10 @@ use object_store::{
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
 
+use crate::lookup::Resolver;
+use scandal_datafusion::default_scandal_session;
+use scandal_next::lookup::Lookup;
+use scandal_next::scan::LinkEstimate;
 use scandal_next::values::Store;
 
 use super::*;
@@ -616,7 +620,7 @@ async fn table_lookup_work() -> Result<()> {
             assert_eq!(
                 gate.counts(),
                 if warm || repeat {
-                    (0, 0, 1, 640, 1)
+                    (0, 0, 0, 0, 0)
                 } else {
                     (0, 0, 3, 640 + 872 + 867, 2)
                 }
@@ -627,7 +631,7 @@ async fn table_lookup_work() -> Result<()> {
             .await?
             .create_physical_plan()
             .await?;
-        assert_eq!(gate.counts(), (0, 0, 1, 640, 1));
+        assert_eq!(gate.counts(), (0, 0, 0, 0, 0));
         ctx.deregister_table("events")?;
         let _table = NextTable::open_table_with_store(
             &state,
@@ -647,5 +651,123 @@ async fn table_lookup_work() -> Result<()> {
             }
         );
     }
+    // A different revision of the same length must miss.
+    gate.put(
+        &"events/metadata/version-hint.text".into(),
+        b"x\n".to_vec().into(),
+    )
+    .await?;
+    let result = NextTable::open_table_with_store(
+        &state,
+        "gate://disk/events",
+        "iceberg",
+        &options,
+        formats,
+        store,
+    )
+    .await;
+    assert!(result.err().unwrap().to_string().contains("version-hint"));
+    assert_eq!(gate.counts(), (1, 0, 1, 2, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lookup_link_follows_the_resolved_object() -> Result<()> {
+    let gate = Arc::new(Gate::new(true));
+    let ctx = SessionContext::new();
+    ctx.register_object_store(&"gate://disk".try_into().unwrap(), gate.clone());
+    gate.put(&"list".into(), vec![0; 128].into()).await?;
+    let dir = tempfile::tempdir()?;
+    let local = dir.path().join("list");
+    std::fs::write(&local, [0; 128])?;
+    let (state, formats, session) = (
+        ctx.state(),
+        scandal_next_formats::defaults(),
+        default_scandal_session(),
+    );
+    let host = Resolver::new(&state, &formats, &session, &Store::new(usize::MAX));
+    for (path, remote) in [
+        (format!("FILE://{}", local.display()), false),
+        ("gate://disk/list".to_owned(), true),
+    ] {
+        let request = Lookup::whole_with_link(
+            path,
+            |_, link| Ok(Cell::ready(link)),
+            |link| Ok(Lookup::Ready(*link)),
+        );
+        let (link, files) = request.run_async(&host).await.map_err(crate::to_df)?;
+        assert_eq!(link, files.unwrap().2.estimate());
+        assert_eq!(link == LinkEstimate::LOCAL_DISK, !remote);
+        if remote {
+            assert_ne!(link, LinkEstimate::OBJECT_STORE);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_paths_overlap_before_catalog_reads() -> Result<()> {
+    let gate = Arc::new(Gate::new(true));
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(3));
+    ctx.register_object_store(&"gate://disk".try_into().unwrap(), gate.clone());
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.duckdb");
+    let cli = std::env::var("DUCKDB_BIN").unwrap_or_else(|_| "duckdb".into());
+    assert!(
+        std::process::Command::new(cli)
+            .arg(&path)
+            .args(["-c", "CREATE TABLE t AS SELECT 1 AS i; CHECKPOINT"])
+            .status()?
+            .success()
+    );
+    let bytes = std::fs::read(path)?;
+    for i in 0..3 {
+        gate.put(&format!("db/{i}.duckdb").into(), bytes.clone().into())
+            .await?;
+    }
+    let options = crate::Options::from([("table".into(), "t".into())]);
+    let formats = scandal_next_formats::defaults();
+    let state = ctx.state();
+    gate.open.forget_permits(usize::MAX);
+    let release = async {
+        for wave in 1..=2 {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while gate.asked.load(SeqCst) < wave * 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all three files should start each read together");
+            if wave == 1 {
+                // One LIST, one wave of log checks, three blocked headers.
+                assert_eq!(gate.waits.load(SeqCst), 3);
+            }
+            gate.open.add_permits(3);
+        }
+    };
+    let (table, ()) = tokio::join!(
+        NextTable::open_table(
+            &state,
+            "gate://disk/db/",
+            "duckdb",
+            &options,
+            formats.clone()
+        ),
+        release,
+    );
+    assert_eq!(table?.files().len(), 3);
+    let (list, heads, reads, _, _) = gate.counts();
+    assert_eq!((list, heads, reads), (1, 9, 6));
+    gate.free();
+    let _single = NextTable::open_table(
+        &ctx.state(),
+        "gate://disk/db/0.duckdb",
+        "duckdb",
+        &options,
+        formats,
+    )
+    .await?;
+    let (_, heads, reads, _, _) = gate.counts();
+    assert_eq!((heads, reads), (4, 2));
     Ok(())
 }

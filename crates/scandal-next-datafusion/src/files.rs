@@ -466,7 +466,9 @@ impl Files {
         let location = &self.0.locations[i];
         let Location::Object(store, url) = location else {
             let bytes = self.read_local(span, &mut LocalReader::default())?;
-            if let Some(version) = self.0.version(i) {
+            if self.0.pinned[i].get().is_none()
+                && let Some(version) = self.0.version(i)
+            {
                 self.0.publish(i, version.revision());
             }
             return Ok(bytes);
@@ -505,7 +507,9 @@ impl Files {
             .await
             .map_err(|e| vortex_err!("{url}: {e}"))?;
         let version = self.0.pin(i, observed)?;
-        self.0.publish(i, version.revision());
+        if self.0.pinned[i].get().is_none() {
+            self.0.publish(i, version.revision());
+        }
         Ok(ByteBuffer::from(bytes).aligned(alignment))
     }
 
