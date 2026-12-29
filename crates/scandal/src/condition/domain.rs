@@ -70,10 +70,9 @@ impl Dictionary {
         Ok(truth)
     }
 
-    /// The bounds of a zone can leave entries that all pass or all fail. Finding out saves testing
-    /// the codes at best. Compare the two entry probes per sort comparison
-    /// with one code lookup per row in this judgement.
-    /// None where it would take more, or where the values have no order in common.
+    /// Zone bounds can leave entries that all pass or all fail. At best this
+    /// saves one code lookup per row. Budget the sort in words, counting two
+    /// scalar records per comparison and one index per lookup.
     pub(super) fn between(
         &self,
         lo: Option<&Scalar>,
@@ -106,7 +105,8 @@ impl Dictionary {
         } else {
             let n = self.array.len() as u64;
             let comparisons = n.saturating_mul(u64::from(n.max(2).ilog2()));
-            if comparisons.saturating_mul(2) > rows {
+            let words = size_of::<(Scalar, usize)>() / size_of::<usize>();
+            if comparisons.saturating_mul(2 * words as u64) > rows {
                 return Ok(None);
             }
             #[cfg(test)]
