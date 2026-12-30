@@ -36,8 +36,13 @@ use scandal::fields::Path;
 use scandal::plan::FieldOrdinal;
 use scandal_vortex::open;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::fns::{sum::Sum, sum_v2::SumV2};
-use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, NumericalAggregateOpts};
+use vortex_array::aggregate_fn::fns::{
+    all_nan::AllNan, all_non_nan::AllNonNan, all_non_null::AllNonNull, all_null::AllNull, sum::Sum,
+    sum_v2::SumV2,
+};
+use vortex_array::aggregate_fn::{
+    AggregateFnRef, AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts,
+};
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::Nullability;
 use vortex_array::stats::Stat;
@@ -105,9 +110,18 @@ fn write(rng: &mut Rng, batch: &RecordBatch, session: &VortexSession) -> VortexR
                 .with_dict_max_bytes(rng.pick(&[300, 1 << 20]))
                 .build()
         });
-        if rng.below(3) == 0 {
-            options = options.with_file_statistics(vec![]);
-        }
+        options = match rng.below(3) {
+            0 => options.with_file_statistics(vec![]),
+            1 => options
+                .include_nested_statistics()
+                .with_file_statistics(vec![
+                    AllNull.bind(EmptyOptions),
+                    AllNonNull.bind(EmptyOptions),
+                    AllNan.bind(EmptyOptions),
+                    AllNonNan.bind(EmptyOptions),
+                ]),
+            _ => options,
+        };
         let mut out = ByteBufferMut::empty();
         options.write(&mut out, array.to_array_stream()).await?;
         Ok(Bytes::copy_from_slice(out.freeze().as_slice()))
@@ -149,6 +163,12 @@ fn matches_what_was_written(seeds: std::ops::Range<u64>) {
             let (dtype, nullable) = (rng.pick(&types), rng.below(3) > 0);
             columns.push(column(&mut rng, &dtype, rows, nullable));
             fields.push(Field::new(format!("c{i}"), dtype, nullable));
+        }
+        if rng.below(2) == 0 {
+            fields.push(Field::new("nulls", DataType::Float64, true));
+            columns.push(Arc::new(Float64Array::new_null(rows)));
+            fields.push(Field::new("nans", DataType::Float64, true));
+            columns.push(Arc::new(Float64Array::from(vec![f64::NAN; rows])));
         }
         // Columns that do not compress, so that the others do not all come with the footer.
         for i in 0..if rng.below(2) == 0 {
