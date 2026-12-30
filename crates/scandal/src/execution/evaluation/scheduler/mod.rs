@@ -170,7 +170,6 @@ use std::collections::BTreeMap;
 pub(crate) type Op = ((usize, Goal), Ticket);
 type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
 type Delivery = (Batch, Vec<Backing>, f64);
-type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
 type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
@@ -298,9 +297,10 @@ impl Program {
         let tests = &program.query.conditions;
         let projected_keys = (0..program.query.projected)
             .filter(|col| {
-                tests
-                    .iter()
-                    .any(|c| c.is_advice() && c.input.columns.contains(col))
+                program.query.top.is_none()
+                    && tests
+                        .iter()
+                        .any(|c| c.is_advice() && c.input.columns.contains(col))
             })
             .collect();
         let prefix = program.limit != u64::MAX;
@@ -537,20 +537,43 @@ impl Scheduler {
         if lead > 0 && self.heap() && !self.has_catalog {
             return lead <= self.reads && !self.io.blocked.load(Acquire);
         }
-        if self.prefix {
+        // Before the first delivery a stretch can already supply a
+        // batch to every worker. For this trial only observed whole
+        // page rejections reduce the work, since every live page opens.
+        let rows = if self.prefix {
+            self.needed.load(Acquire)
+        } else if self.speculative
+            && self.streaming()
+            && file.is_none()
+            && self.sequence.load(Relaxed) == 0
+            && matches!(self.program.query.output(), Output::Project(_))
+        {
+            self.program.batch.saturating_mul(self.workers as u64)
+        } else {
+            u64::MAX
+        };
+        if rows != u64::MAX {
             let from = first.unwrap_or(self.groups[row_file].2);
-            let book = &self.program.rates;
-            let survive = self
-                .program
-                .query
-                .conditions
-                .iter()
-                .map(|c| book[&Work(Goal::Test(c.id()))].get(c.revision()).filter())
-                .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
-                .map(|(_, cut, _)| 1. - cut)
-                .product::<f64>();
-            if start.saturating_sub(from) as f64 * survive >= self.needed.load(Acquire) as f64 {
-                return false;
+            let distance = start.saturating_sub(from);
+            if distance >= rows {
+                let survive = tests
+                    .iter()
+                    .map(|c| {
+                        let rate = self.program.rates[&Work(Goal::Test(c.id()))].get(c.revision());
+                        if !self.prefix {
+                            return 1. - rate.observed().1;
+                        }
+                        let (_, cut, seen) = rate.filter();
+                        if self.program.query.deletes && seen.is_none() {
+                            1.
+                        } else {
+                            1. - cut
+                        }
+                    })
+                    .product::<f64>();
+                if distance as f64 * survive >= rows as f64 {
+                    return false;
+                }
             }
         }
         // File descriptions supply reads too. A worker can cover the
@@ -559,7 +582,7 @@ impl Scheduler {
             && ahead.saturating_add(lead) < self.width.load(Acquire)
             && !self.io.blocked.load(Acquire)
     }
-    // 1. Worker ns per completed turn and per landed read.
+    // Worker ns per completed turn and per landed read.
     fn cover(&self) -> (u64, u64) {
         let [spent, units] = self.spent.each_ref().map(|n| n.load(Relaxed));
         let unit = spent.checked_div(units).unwrap_or(0);
@@ -594,12 +617,12 @@ impl Scheduler {
     // not a read. When publishing neighbours together, form the CPU
     // refill before applying the link limit to the resulting extents.
     fn refill(&self, physical: bool) -> usize {
-        // 2. Mean issue-to-landing time of completed reads.
+        // Mean issue-to-landing time of completed reads.
         let wait = self.io.link.mean_ns();
         let (unit, read) = self.cover();
         let ready = self.scan.stock();
         let deficit = self.workers.saturating_sub(ready);
-        // 3. Reserve one turn per worker. Only surplus work covers the wait.
+        // Reserve one turn per worker. Only surplus work covers the wait.
         let reserve = ready.saturating_sub(self.workers) as u64;
         let uncovered = wait
             .saturating_mul(self.workers as u64)

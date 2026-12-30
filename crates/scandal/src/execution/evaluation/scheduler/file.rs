@@ -45,6 +45,12 @@ struct Table {
     installed: AtomicBool,
 }
 
+struct PlanInputs {
+    slot: Mutex<Option<Inputs>>,
+    retained: AtomicUsize,
+    charged: AtomicBool,
+}
+
 pub(super) struct File {
     visits: OnceLock<Vec<order::Visit>>,
     g: usize,
@@ -64,7 +70,6 @@ pub(super) struct File {
     unvisited: AtomicUsize,
     remaining: AtomicUsize,
     inputs: Vec<Vec<PlanInputs>>,
-    retained: Vec<Vec<AtomicUsize>>,
     selected: Option<RowSet>,
     conditions: usize,
     ranked: bool,
@@ -581,17 +586,17 @@ impl Scheduler {
             .take(program.query.projected)
             .map(|c| c.2.clone())
             .collect();
-        let users: Vec<Vec<_>> = cols
+        let inputs = cols
             .iter()
             .map(|c| {
                 c.2.iter()
-                    .map(|p| AtomicUsize::new(overlaps(&strips, &p.rows).count()))
+                    .map(|p| PlanInputs {
+                        slot: Mutex::default(),
+                        retained: AtomicUsize::new(overlaps(&strips, &p.rows).count()),
+                        charged: AtomicBool::new(false),
+                    })
                     .collect()
             })
-            .collect();
-        let inputs = cols
-            .iter()
-            .map(|c| c.2.iter().map(|_| PlanInputs::default()).collect())
             .collect();
         let file = Arc::new(File {
             visits: OnceLock::new(),
@@ -605,7 +610,6 @@ impl Scheduler {
             cols,
             known,
             through,
-            retained: users,
             inputs,
             tables: Mutex::new(tables),
             by_strip,
@@ -707,6 +711,16 @@ impl File {
         }
     }
 
+    fn live_pages<'a>(
+        &'a self,
+        col: usize,
+        span: &Range<u64>,
+        live: &'a RowSet,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let column = &self.cols[col];
+        covering(column, span).filter(move |&j| live.overlaps_range(column.2[j].rows.clone()))
+    }
+
     fn page_input(&self, col: usize, j: usize, selected: Option<&RowSet>) -> VortexResult<Inputs> {
         let column = &self.cols[col];
         let page = &column.2[j];
@@ -723,36 +737,33 @@ impl File {
         }
         Inputs::new(node, base, &rows, &self.scope)
     }
-    fn install(&self, d: &Scheduler, i: usize) -> VortexResult<usize> {
+    fn install(&self, d: &Scheduler, i: usize, active: &[ConditionId]) -> VortexResult<usize> {
         let span = &self.strips[i].0;
         let cols = &self.cols;
         let mut charge = 0;
         let (mut object, mut start, mut end) = (None, u64::MAX, 0);
         for (col, column) in cols.iter().enumerate() {
-            if d.program.winner_only(col) {
+            // Only install and charge a page when its first consumer appears.
+            let tests = &d.program.query.conditions;
+            if d.program.winner_only(col)
+                || (d.streaming()
+                    && col >= self.known.len()
+                    && !active
+                        .iter()
+                        .any(|&id| tests.get(id).input.columns.contains(&col)))
+            {
                 continue;
             }
-            // Install every input so later advice can use it. Only a
-            // current consumer contributes to the transfer and memory budget.
-            let used = col < self.known.len()
-                || !d.streaming()
-                || d.program
-                    .query
-                    .conditions
-                    .iter()
-                    .any(|t| t.input.columns.contains(&col) && t.is_usable());
             let [read, made] = d.grown[col].each_ref().map(|n| n.load(Relaxed) as usize);
             for j in covering(column, span) {
-                let page = &column.2[j];
-                if page.rows.start < span.start || page.get().is_some() {
+                let page = &self.inputs[col][j];
+                // A neighbour can install the slot to share an edge before its first use.
+                if column.2[j].get().is_some() || page.charged.swap(true, Relaxed) {
                     continue;
                 }
-                let mut input = self.inputs[col][j].lock();
+                let mut input = page.slot.lock();
                 if input.is_none() {
                     *input = Some(self.page_input(col, j, None)?);
-                }
-                if !used {
-                    continue;
                 }
                 let input = input.as_ref().unwrap();
                 for (addr, _) in &input.args[..input.direct] {
@@ -796,8 +807,27 @@ impl File {
                 return Ok(());
             }
 
+            tests.refresh();
+            let version = d.proof_version();
+            // The same resident evidence can exclude a different set of pages after a delivery.
+            let mut proofs = self.proofs.load_full().unwrap();
+            if proofs.0 != version {
+                let mut tables = self.tables.lock();
+                proofs = program.judge(&mut tables)?;
+                self.proofs.store(Some(proofs.clone()));
+            }
+            let mut state = self.strip(i).state.lock();
+            for (id, accept, reject) in &proofs.1 {
+                state.2[id.0 as usize].generation = tests.get(*id).revision();
+                state.0 = state.0.difference(reject);
+                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
+                    state.1.push(*id)
+                }
+            }
+
             // A prediction can shorten this refill. Only host pulls and makers spend.
-            room = room.saturating_sub(self.install(d, i)?);
+            room = room.saturating_sub(self.install(d, i, &state.1)?);
+            drop(state);
             // Planning walks each stretch once, including on a reordered visit.
             self.unvisited.fetch_sub(1, Relaxed);
             let pos = self.position(i);
@@ -828,24 +858,6 @@ impl File {
                 d.advance(self.g + 1, expose)
             }
 
-            tests.refresh();
-            let version = d.proof_version();
-            // The same resident evidence can exclude a different set of pages after a delivery.
-            let mut proofs = self.proofs.load_full().unwrap();
-            if proofs.0 != version {
-                let mut tables = self.tables.lock();
-                proofs = program.judge(&mut tables)?;
-                self.proofs.store(Some(proofs.clone()));
-            }
-            let mut state = self.strip(i).state.lock();
-            for (id, accept, reject) in &proofs.1 {
-                state.2[id.0 as usize].generation = tests.get(*id).revision();
-                state.0 = state.0.difference(reject);
-                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
-                    state.1.push(*id)
-                }
-            }
-            drop(state);
             self.choose(d, push, fields, goal == Goal::Rank, i, None)?;
             if self.visits.get().is_some() {
                 break;
@@ -913,7 +925,7 @@ impl File {
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
-                    let mut slot = self.inputs[col][i].lock();
+                    let mut slot = self.inputs[col][i].slot.lock();
                     if rows.is_empty() {
                         let stale = slot.take();
                         drop(slot);
@@ -934,7 +946,7 @@ impl File {
                             1,
                             now().saturating_sub(start),
                         ));
-                        *self.inputs[col][i].lock() = Some(input);
+                        *self.inputs[col][i].slot.lock() = Some(input);
                         fields.wants.push(Want::Page(col, i, true));
                         continue;
                     }
@@ -965,7 +977,7 @@ impl File {
                     else {
                         continue;
                     };
-                    let mut input = self.inputs[col][i].lock().take().unwrap();
+                    let mut input = self.inputs[col][i].slot.lock().take().unwrap();
                     let start = now();
                     let read = crate::reads::indexed(&input.args);
                     let mut at = Arrived::new(&read, &program.ctx, &self.scope);
@@ -985,7 +997,7 @@ impl File {
                         drop(at);
                         drop(read);
                         input.args.extend(self.scope.keyed(missing).0);
-                        *self.inputs[col][i].lock() = Some(input);
+                        *self.inputs[col][i].slot.lock() = Some(input);
                         fields.wants.push(Want::Page(col, i, true));
                         continue;
                     };
@@ -997,7 +1009,7 @@ impl File {
                         let PageData { array, held, .. } = value.as_mut().unwrap();
                         // Scalars consume the selection without splitting it into host batches.
                         if col < self.known.len()
-                            && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
+                            && (n > program.batch || self.inputs[col][i].retained.load(Relaxed) > 1)
                             && !matches!(program.query.output(), Output::Aggregate { keys, .. } if keys.is_empty())
                         {
                             #[cfg(test)]
@@ -1014,7 +1026,7 @@ impl File {
                                     // Retry with the measured size and the same landed reads.
                                     input.retry_bytes = n;
                                     input.args = args.clone();
-                                    *self.inputs[col][i].lock() = Some(input);
+                                    *self.inputs[col][i].slot.lock() = Some(input);
                                     after.delay((op, None), i)
                                 })
                             })
@@ -1037,10 +1049,10 @@ impl File {
                     // Elements at the edge of a page belong to its neighbour too.
                     if !edges.is_empty() || !edge_cells.is_empty() {
                         for near in [i.wrapping_sub(1), i + 1] {
-                            let Some(slot) = self.inputs[col].get(near) else {
+                            let Some(next) = self.inputs[col].get(near) else {
                                 continue;
                             };
-                            let mut slot = slot.lock();
+                            let mut slot = next.slot.lock();
                             // The next list page may belong to a later refill. Give
                             // its shared edge a home before dropping the last reference.
                             if near > i
@@ -1083,6 +1095,8 @@ impl File {
                     }
                     let c = tests.get(id);
                     let version = c.revision();
+                    let before =
+                        std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
                     let hits = match program.test_rows(
                         (
                             id,
@@ -1091,7 +1105,7 @@ impl File {
                         ),
                         self,
                         self.strip(i),
-                        &under,
+                        (&under, version > before && under.len() == live.len()),
                         seat,
                         now,
                     ) {
@@ -1109,16 +1123,6 @@ impl File {
                     // A successful hint can leave no output to publish its sample.
                     if c.is_advice() {
                         program.publish_samples(&mut seat.2);
-                    }
-                    let before =
-                        std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
-                    if c.is_advice()
-                        && version > before
-                        && hits.is_empty()
-                        && under.len() == live.len()
-                        && let Some(lost) = self.strip(i).ahead.lock().as_mut()
-                    {
-                        *lost = true;
                     }
                     self.choose(
                         d,

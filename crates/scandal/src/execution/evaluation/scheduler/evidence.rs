@@ -154,7 +154,7 @@ impl File {
             let column = &self.cols[col];
             let key = column.0;
             let page = &column.2[i];
-            let slot = &self.inputs[col][i];
+            let slot = &self.inputs[col][i].slot;
             let mut guard = slot.lock();
             let Some(input) = guard.as_ref() else {
                 assert!(!open);
@@ -246,7 +246,7 @@ impl File {
             if !live.overlaps_range(page.clone()) {
                 continue;
             }
-            let slot = self.inputs[col][j].lock();
+            let slot = self.inputs[col][j].slot.lock();
             let Some(input) = slot.as_ref().filter(|p| p.finer.is_none()) else {
                 continue;
             };

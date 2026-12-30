@@ -287,7 +287,7 @@ impl File {
                         continue;
                     }
                     decode += cpu(Goal::Open(column.0));
-                    let guard = self.inputs[col][j].lock();
+                    let guard = self.inputs[col][j].slot.lock();
                     let Some(input) = guard.as_ref() else {
                         continue;
                     };
@@ -370,7 +370,7 @@ impl File {
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
-                let slot = self.inputs[col][j].lock();
+                let slot = self.inputs[col][j].slot.lock();
                 let Some(input) = slot.as_ref() else { continue };
                 let page = if order.contains(&k) {
                     price.inputs(&input.args, now)
@@ -531,7 +531,7 @@ impl File {
                         }
                         let j = page_at(&self.cols[col], bounds.start);
                         if column[j].get().is_none()
-                            && let Some(input) = self.inputs[col][j].lock().as_ref()
+                            && let Some(input) = self.inputs[col][j].slot.lock().as_ref()
                         {
                             let page = price.inputs(&input.args, now);
                             if page.slots > 0 {
@@ -571,7 +571,7 @@ impl File {
                     if page.slots <= room
                         && (k != streams.len() || page.work <= payload)
                         && page.rides(survive, left)
-                        && let Some(input) = self.inputs[col][j].lock().as_ref()
+                        && let Some(input) = self.inputs[col][j].slot.lock().as_ref()
                         // A coarse companion risks its full size even on a hit.
                         && (input.finer.is_none() || page.work < survive * left)
                     {

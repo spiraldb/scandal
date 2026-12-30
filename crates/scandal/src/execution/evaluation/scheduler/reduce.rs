@@ -243,11 +243,11 @@ impl File {
             .skip(columns.start)
         {
             for j in covering(column, span) {
-                if self.retained[col][j].fetch_sub(1, AcqRel) == 1 {
+                if self.inputs[col][j].retained.fetch_sub(1, AcqRel) == 1 {
                     if let Some(value) = column.2[j].get() {
                         value.lock().take();
                     }
-                    self.inputs[col][j].lock().take();
+                    self.inputs[col][j].slot.lock().take();
                 }
             }
         }

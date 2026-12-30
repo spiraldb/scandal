@@ -1452,3 +1452,47 @@ fn a_key_with_a_resident_layout_can_still_need_a_read() -> VortexResult<()> {
     assert_eq!(finish(&scan, &mut worker)?, [0, 1, 2, 3]);
     Ok(())
 }
+
+#[test]
+fn one_stretch_can_supply_the_first_batch_to_every_worker() -> VortexResult<()> {
+    let plan = table(vec![ints(0..16, &[4, 8, 12, 16], 0)]);
+    let filter = JoinFilter::default();
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let cfg = Config {
+        workers: 2,
+        batch_rows: 2,
+        ..config()
+    };
+    let scan = scan::Scan::open(plan, query, cfg)?;
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker)?, Progress::Idle));
+    let first = scan.next_read(1).unwrap();
+    assert_eq!((first.span().offset, first.span().len), (0, 1));
+    assert!(scan.next_read(1).is_none());
+    let data = bytes(&first);
+    first.complete(2, Ok(data));
+    // No advice arrives. The first output alone opens the next flight.
+    let mut rows = vec![];
+    while let Progress::Output(batch) = advance(&mut worker)? {
+        rows.extend(batch.positions());
+    }
+    let next = reads(&scan);
+    assert!(
+        next.iter()
+            .any(|r| r.span().offset + u64::from(r.span().len) > 16)
+    );
+    for read in next {
+        let data = bytes(&read);
+        read.complete(3, Ok(data));
+    }
+    rows.extend(finish(&scan, &mut worker)?);
+    rows.sort_unstable();
+    assert_eq!(rows, (0..16).collect::<Vec<_>>());
+    Ok(())
+}

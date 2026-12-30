@@ -31,8 +31,8 @@ pub(crate) fn sum_slice_as_f64<T: Copy>(values: &[T], to_f64: impl Fn(T) -> f64)
     let mut lanes = [0.0_f64; FLOAT_SUM_LANES];
     let (chunks, remainder) = values.as_chunks::<FLOAT_SUM_LANES>();
     for chunk in chunks {
-        for (lane, &v) in lanes.iter_mut().zip(chunk.iter()) {
-            *lane += to_f64(v);
+        for i in 0..FLOAT_SUM_LANES {
+            lanes[i] += to_f64(chunk[i]);
         }
     }
     for (lane, &v) in lanes.iter_mut().zip(remainder.iter()) {

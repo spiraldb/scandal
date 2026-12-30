@@ -17,6 +17,7 @@ use vortex_functions::expr::dynamic;
 thread_local!(pub(super) static MAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+mod advice;
 mod index;
 mod parking;
 mod proof;

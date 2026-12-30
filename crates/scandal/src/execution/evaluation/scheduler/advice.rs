@@ -1,5 +1,5 @@
-//! Settlement makes output eligible. A later hint may remove rows using
-//! only columns that have already arrived. Nothing waits for a hint.
+//! A late hint can cut rows before settlement or during projection.
+//! It uses only keys already available for the surviving rows.
 use super::*;
 use crate::query::{BoundQuery, Template};
 use vortex_mask::Mask;
@@ -148,7 +148,7 @@ impl Program {
         (id, search, ticket): (ConditionId, Option<&crate::condition::Search>, &Ticket),
         file: &File,
         strip: &Strip,
-        under: &RowSet,
+        (under, late): (&RowSet, bool),
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
     ) -> VortexResult<RowSet> {
@@ -176,11 +176,8 @@ impl Program {
         let hits = if let Some(col) = c.page_test() {
             let column = &cols[col];
             let mut hits = vec![];
-            for j in covering(column, span) {
+            for j in file.live_pages(col, span, under) {
                 let page = &column.2[j];
-                if !under.overlaps_range(page.rows.clone()) {
-                    continue;
-                }
                 let mut value = page.get().unwrap().lock();
                 let PageData {
                     rows,
@@ -213,6 +210,13 @@ impl Program {
             evaluated = batch.len() as u64;
             under.try_intersect_by_rank(&self.test_batch(id, file, strip, under, batch)?)?
         };
+        if c.is_advice()
+            && late
+            && hits.is_empty()
+            && let Some(lost) = strip.ahead.lock().as_mut()
+        {
+            *lost = true;
+        }
         Event::values_tested.add(evaluated);
         let (n, cut, full, ns) = (
             under.len(),
@@ -252,17 +256,16 @@ impl File {
         let rows = &strip.decision.rows;
         d.program.query.conditions.refresh();
         for c in d.program.query.conditions.iter().filter(|c| c.is_advice()) {
-            let seen = &mut facts.2[c.id().0 as usize];
+            let index = c.id().0 as usize;
             let version = c.revision();
-            if version <= seen.generation || !c.is_usable() {
+            if version <= facts.2[index].generation || !c.is_usable() {
                 continue;
             }
-            if c.input
-                .columns
-                .iter()
-                .all(|&i| covering(&cols[i], rows).all(|j| cols[i].2[j].get().is_some()))
-            {
-                *seen = Seen {
+            if c.input.columns.iter().all(|&i| {
+                self.live_pages(i, rows, &facts.0)
+                    .all(|j| cols[i].2[j].get().is_some())
+            }) {
+                facts.2[index] = Seen {
                     generation: version,
                     ..Default::default()
                 };
@@ -288,7 +291,7 @@ impl File {
                 ),
                 self,
                 strip,
-                &facts.0,
+                (&facts.0, true),
                 seat,
                 now,
             )?;
