@@ -211,6 +211,9 @@ impl Table {
         };
         let mut batches = self.start(Job::Scan(query), schema, residual, batch_rows, columns)?;
         batches.mask = mask;
+        if publishers.collecting() {
+            batches.patience = usize::MAX;
+        }
         batches.publishers = publishers;
         Ok(batches)
     }
@@ -306,7 +309,7 @@ impl Table {
             remote,
             pending: BTreeMap::new(),
             sequence: 0,
-            taken: 0,
+            patience: 0,
             publishers: join::Publishers::default(),
             mask: None,
             residual,
@@ -325,7 +328,8 @@ pub struct Batches {
     remote: bool,
     pending: BTreeMap<u64, Delivery>,
     sequence: u64,
-    taken: usize,
+    /// Rows the next group may wait for.
+    patience: usize,
     publishers: join::Publishers,
     /// Indices of the original conjuncts Polars must evaluate.
     pub residual: Vec<usize>,
@@ -345,20 +349,20 @@ impl Batches {
         self.take_group(0).map(|mut group| group.pop())
     }
 
-    /// Group complete exports, up to the host's requested row count and never
-    /// waiting for more rows than it has already taken: a consumer that stops
-    /// early gets its first rows at once, one that drains makes few calls.
+    /// Group complete exports up to the host's requested row count. A consumer
+    /// that may stop early never waits for more rows than it has already
+    /// taken. A join build always drains, so it waits for full groups.
     /// Only successful EOF, including file validation, completes a key set.
     pub fn take_group(&mut self, limit: usize) -> VortexResult<Vec<ArrayRef>> {
         let host = Arc::clone(&self.host);
-        let mut rows = limit.min(self.taken);
+        let mut rows = limit.min(self.patience);
         let mut chunks = Vec::new();
         let end = host.pools.for_input(self.remote).block_on(async {
             loop {
                 if let Some((frame, consumed)) = self.pending.remove(&self.sequence) {
                     let _ = consumed.send(());
                     self.sequence += 1;
-                    self.taken += frame.len();
+                    self.patience = self.patience.saturating_add(frame.len());
                     rows = rows.saturating_sub(frame.len());
                     chunks.push(frame);
                     if rows == 0 {

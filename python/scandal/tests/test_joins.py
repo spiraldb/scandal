@@ -216,7 +216,7 @@ class Joins(unittest.TestCase):
         self.assertEqual(len(opened), 2)
         assert_frame_equal(actual, expected, check_row_order=False)
 
-    def test_producer_chunks(self):
+    def test_group_sizes(self):
         path = self.root / "chunks.parquet"
         frame = pl.DataFrame({
             "k": range(29),
@@ -225,20 +225,20 @@ class Joins(unittest.TestCase):
         })
         frame.write_parquet(path, row_group_size=5)
         table = scandal.scan_parquet(path)._io_source._scandal_table
-        keys = scandal._native.Keys()
-        stream = table.scan(None, [], None, 3, ([], [("k", keys)]))
-        batches = list(iter(lambda: stream.next_batch(10), None))
-        del stream
-        frames = [pl.DataFrame(batch) for batch in batches]
-        # A group reaches the requested size without ever waiting for more
-        # rows than its consumer already has.
-        taken = 0
-        for df in frames[:-1]:
-            wanted = min(10, taken)
-            self.assertGreaterEqual(df.height, wanted)
-            self.assertLess(df.height, wanted + 3 + (wanted == 0))
-            taken += df.height
-        assert_frame_equal(pl.concat(frames), frame)
+        # A join build waits for full groups. Any other consumer may stop, so
+        # its group never waits for more rows than it already has.
+        for builds in ([("k", scandal._native.Keys())], []):
+            stream = table.scan(None, [], None, 3, ([], builds))
+            batches = list(iter(lambda: stream.next_batch(10), None))
+            del stream
+            frames = [pl.DataFrame(batch) for batch in batches]
+            taken = 0
+            for df in frames[:-1]:
+                wanted = 10 if builds else min(10, taken)
+                self.assertGreaterEqual(df.height, wanted)
+                self.assertLess(df.height, max(wanted, 1) + 3)
+                taken += df.height
+            assert_frame_equal(pl.concat(frames), frame)
 
     def test_publication(self):
         # Drive real IO iterators in a known order to exercise EOF and drop,

@@ -64,6 +64,10 @@ pub(crate) struct Publishers {
 }
 
 impl Publishers {
+    pub fn collecting(&self) -> bool {
+        !self.builds.is_empty()
+    }
+
     /// Advice may arrive while this group is in flight. Use it on the
     /// outgoing keys before the group leaves us. Polars owns the join and
     /// still receives the original rows. Never retain a delivered group.
