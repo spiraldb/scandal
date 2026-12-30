@@ -233,13 +233,30 @@ mod arrow {
         let values = Packed::bind(&codes, &entries)?.unwrap();
         let target = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Int32));
         let field = Field::new_struct("", vec![Field::new("x", target, false)], false);
-        let rows = StructArray::from_fields(&[("x", values)])?.into_array();
+        let rows = StructArray::from_fields(&[("x", values.clone())])?.into_array();
         let out = rows.export_struct(&field, &ArrowExportOptions::default(), &mut ctx)?;
         let dict = out.as_struct().column(0).as_dictionary::<UInt32Type>();
         assert_eq!(dict.keys().values().as_ref(), &[2, 0, 2]);
         assert_eq!(
             dict.values().as_primitive::<Int32Type>().values().as_ref(),
             &[-1, 5, 13]
+        );
+
+        // Joined keys must be shifted by the table size, including unused entries.
+        let join = |entries| -> VortexResult<_> {
+            let next = Packed::bind(&codes, &entries)?.unwrap();
+            let joined = ChunkedArray::try_new(vec![values.clone(), next], values.dtype().clone())?;
+            Ok(StructArray::from_fields(&[("x", joined.into_array())])?.into_array())
+        };
+        let rows = join(PrimitiveArray::from_iter([4i32, 6, 8]).into_array())?;
+        let out = rows.export_struct(&field, &ArrowExportOptions::default(), &mut ctx)?;
+        let dict = out.as_struct().column(0).as_dictionary::<UInt32Type>();
+        assert_eq!(dict.keys().values().as_ref(), &[2, 0, 2, 5, 3, 5]);
+
+        let bad = join(PrimitiveArray::from_iter([4i32, 6]).into_array())?;
+        assert!(
+            bad.export_struct(&field, &ArrowExportOptions::default(), &mut ctx)
+                .is_err()
         );
         Ok(())
     }
