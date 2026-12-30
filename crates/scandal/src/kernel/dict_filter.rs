@@ -11,23 +11,27 @@ use vortex_array::arrays::{Dict, Extension, Primitive, PrimitiveArray, Struct};
 use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::match_each_integer_ptype;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::{BitBuffer, BufferAllocatorRef, collect_bool_word};
+use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_temporal::datetime::AnyTemporal;
 
-/// Compare all-present integers in their storage type. Either column can
-/// still have a dictionary when it is consumed only by the comparison.
+/// Compare all-present integers in their storage type, including temporal
+/// values. Compare literals to dictionary entries and columns by row.
 pub fn compare_columns(
     rows: &ArrayRef,
     expr: &BoundExpression,
     alloc: &BufferAllocatorRef,
 ) -> Option<Mask> {
     let op = expr.as_opt::<Compare>()?.operator();
-    if expr.child(0).dtype() != expr.child(1).dtype() {
+    let first = usize::from(expr.child(0).is::<Literal>());
+    let op = if first == 0 { op } else { op.swap() };
+    let rhs = expr.child(1 - first);
+    if !expr.child(first).dtype().eq_ignore_nullability(rhs.dtype()) {
         return None;
     }
     let fields = rows.as_opt::<Struct>()?;
@@ -60,13 +64,20 @@ pub fn compare_columns(
             .is_on_host()
             .then(|| (codes, values.into_owned()))
     };
-    let (a, x) = column(0)?;
-    let (b, y) = column(1)?;
+    let (a, x) = column(first)?;
     let a = a.as_ref().map(|a| a.as_slice::<u32>());
-    let b = b.as_ref().map(|b| b.as_slice::<u32>());
     match_each_integer_ptype!(x.ptype(), |T| {
         let x = (x.as_slice::<T>(), a);
-        let y = (y.as_slice::<T>(), b);
+        let column_data;
+        let y = if let Some(value) = rhs.as_opt::<Literal>() {
+            let storage = value.as_extension_opt().map(|e| e.to_storage_scalar());
+            let value = storage.as_ref().unwrap_or(value);
+            Operand::Literal(value.as_primitive_opt()?.try_typed_value::<T>().ok()??)
+        } else {
+            column_data = column(1 - first)?;
+            let (b, y) = &column_data;
+            Operand::Column(y.as_slice::<T>(), b.as_ref().map(|b| b.as_slice::<u32>()))
+        };
         match op {
             CompareOperator::Eq => compare_inputs(alloc, x, y, |u, v| u == v),
             CompareOperator::NotEq => compare_inputs(alloc, x, y, |u, v| u != v),
@@ -78,13 +89,27 @@ pub fn compare_columns(
     })
 }
 
+enum Operand<'a, T> {
+    Literal(T),
+    Column(&'a [T], Option<&'a [u32]>),
+}
+
 /// Resolve the operator and both storage forms outside the row loop.
 fn compare_inputs<T: Copy>(
     alloc: &BufferAllocatorRef,
     (x, a): (&[T], Option<&[u32]>),
-    (y, b): (&[T], Option<&[u32]>),
+    right: Operand<'_, T>,
     compare: impl Fn(T, T) -> bool,
 ) -> Option<Mask> {
+    let (y, b) = match right {
+        Operand::Column(y, b) => (y, b),
+        Operand::Literal(v) => {
+            // Dictionary comparisons evaluate the literal on the entries.
+            return a
+                .is_none()
+                .then(|| Mask::from_buffer(compare_values(alloc, x, |u| compare(u, v))));
+        }
+    };
     let left = |i: u32| x.get(i as usize).copied();
     let right = |i: u32| y.get(i as usize).copied();
     match (a, b) {
@@ -95,8 +120,6 @@ fn compare_inputs<T: Copy>(
     }
 }
 
-/// Both inputs advance by a word of the output mask, whether each
-/// input holds values or indices. Resolve dictionary lookups on the store.
 fn compare_pairs<L: Copy, R: Copy>(
     alloc: &BufferAllocatorRef,
     left: &[L],
@@ -104,25 +127,14 @@ fn compare_pairs<L: Copy, R: Copy>(
     compare: impl Fn(L, R) -> Option<bool>,
 ) -> Option<Mask> {
     let mut valid = true;
-    let mut test = |u, v| {
-        compare(u, v).unwrap_or_else(|| {
+    let test = |i: usize| {
+        compare(left[i], right[i]).unwrap_or_else(|| {
             valid = false;
             false
         })
     };
-    let len = left.len();
-    let mut words = alloc.with_capacity(len.div_ceil(64));
-    let (left, a_tail) = left.as_chunks::<64>();
-    let (right, b_tail) = right.as_chunks::<64>();
-    for (u, v) in left.iter().zip(right) {
-        words.push(collect_bool_word(64, |i| test(u[i], v[i])));
-    }
-    if !a_tail.is_empty() {
-        words.push(collect_bool_word(a_tail.len(), |i| {
-            test(a_tail[i], b_tail[i])
-        }));
-    }
-    valid.then(|| Mask::from_buffer(BitBuffer::new(words.freeze().into_byte_buffer(), len)))
+    let hits = BitBuffer::collect_bool_in(left.len(), test, alloc.clone());
+    valid.then(|| Mask::from_buffer(hits))
 }
 
 /// Evaluates a dictionary `val_mask` against `codes`, returning a `Mask` of length `codes.len()`
@@ -133,14 +145,7 @@ pub fn eval_codes_mask(
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
     let len = codes.len();
-    if len == 0 {
-        return Ok(Mask::new_false(0));
-    }
-
-    if val_mask.is_empty() {
-        return Ok(Mask::new_false(len));
-    }
-    if matches!(val_mask, Mask::AllFalse(_)) {
+    if len == 0 || val_mask.is_empty() || matches!(val_mask, Mask::AllFalse(_)) {
         return Ok(Mask::new_false(len));
     }
     if let Mask::AllTrue(n) = val_mask
@@ -185,19 +190,12 @@ thread_local! {
     static GATHERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn compare_codes<T: Copy>(
+fn compare_values<T: Copy>(
     alloc: &BufferAllocatorRef,
-    codes: &[T],
+    values: &[T],
     matches: impl Fn(T) -> bool,
 ) -> BitBuffer {
-    BitBuffer::collect_bool_multiversioned_in(
-        codes.len(),
-        move |i| {
-            // SAFETY: the collector visits exactly 0..codes.len().
-            matches(unsafe { *codes.get_unchecked(i) })
-        },
-        alloc.clone(),
-    )
+    BitBuffer::collect_bool_in(values.len(), |i| matches(values[i]), alloc.clone())
 }
 
 fn eval_indices<T: Copy + TryInto<usize>>(
@@ -207,14 +205,14 @@ fn eval_indices<T: Copy + TryInto<usize>>(
 ) -> BitBuffer {
     let index = |code: T| code.try_into().unwrap_or(usize::MAX);
     match mask {
-        Mask::AllTrue(n) => compare_codes(alloc, codes, |c| index(c) < *n),
+        Mask::AllTrue(n) => compare_values(alloc, codes, |c| index(c) < *n),
         Mask::AllFalse(_) => BitBuffer::new_unset_in(codes.len(), alloc.clone()),
         Mask::Values(v) => {
             let len = mask.len();
             let bits = v.bit_buffer();
             // Never scan more entry words than we have codes to look up.
             if len.div_ceil(64) > codes.len() {
-                return compare_codes(alloc, codes, |c| {
+                return compare_values(alloc, codes, |c| {
                     let i = index(c);
                     i < len && bits.value(i)
                 });
@@ -222,12 +220,12 @@ fn eval_indices<T: Copy + TryInto<usize>>(
             if mask.true_count() == 1
                 && let Some(hit) = mask.first()
             {
-                return compare_codes(alloc, codes, |c| index(c) == hit);
+                return compare_values(alloc, codes, |c| index(c) == hit);
             }
             if mask.false_count() == 1
                 && let Some(miss) = bits.select_unset(0)
             {
-                return compare_codes(alloc, codes, |c| {
+                return compare_values(alloc, codes, |c| {
                     let code = index(c);
                     (code < len) & (code != miss)
                 });
@@ -242,62 +240,88 @@ fn eval_indices<T: Copy + TryInto<usize>>(
                 .flat_map(|w| [w as u32, (w >> 32) as u32])
                 .collect();
             let words = words.as_slice();
-            compare_codes(alloc, codes, move |c| {
-                let i = index(c);
-                words.get(i / 32).copied().unwrap_or(0) & (1 << (i % 32)) != 0
-            })
+            BitBuffer::collect_bool_multiversioned_in(
+                codes.len(),
+                move |row| {
+                    // SAFETY: the collector visits exactly 0..codes.len().
+                    let i = index(unsafe { *codes.get_unchecked(row) });
+                    words.get(i / 32).copied().unwrap_or(0) & (1 << (i % 32)) != 0
+                },
+                alloc.clone(),
+            )
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::arrays::{DictArray, PrimitiveArray, StructArray};
+    use vortex_array::arrays::{DictArray, ExtensionArray, PrimitiveArray, StructArray};
+    use vortex_array::dtype::Nullability::{NonNullable, Nullable};
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator::{
         Eq, Gt, Gte, Lt, Lte, NotEq,
     };
-    use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
     use vortex_array::validity::Validity;
     use vortex_array::{ExecutionCtx, IntoArray};
     use vortex_buffer::{BitBuffer, Buffer, BufferAllocatorRef};
     use vortex_error::VortexResult;
-    use vortex_expr::{col, compare_with_mode};
+    use vortex_expr::{col, compare_with_mode, lit};
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::{Date, TimeUnit};
 
     use super::{GATHERED, eval_codes_mask};
 
     #[test]
-    fn independent_domains_compare_values_instead_of_code_order() -> VortexResult<()> {
-        let dict = |values: [i32; 3], stride: usize| {
-            let codes = PrimitiveArray::from_iter((0..133).map(|i| ((i / stride) % 3) as u32));
-            DictArray::try_new(
-                codes.into_array(),
-                PrimitiveArray::from_iter(values).into_array(),
-            )
-        };
+    fn integer_comparisons_resolve_literals_and_independent_dictionaries() -> VortexResult<()> {
         let x = [7, -3, 7];
         let y = [-3, 7, 10];
-        let columns = |values: [i32; 3], stride| -> VortexResult<_> {
-            let flat = PrimitiveArray::from_iter((0..133).map(|i| values[i / stride % 3]));
-            Ok([dict(values, stride)?.into_array(), flat.into_array()])
+        let alloc = BufferAllocatorRef::static_ref();
+        let columns = |values: [i32; 3], stride: usize| -> VortexResult<_> {
+            let indices = (0..133).map(|i| (i / stride) % 3);
+            let flat = PrimitiveArray::from_iter(indices.clone().map(|i| values[i]));
+            let codes = PrimitiveArray::from_iter(indices.map(|i| i as u32));
+            let entries = PrimitiveArray::from_iter(values).into_array();
+            Ok([
+                DictArray::try_new(codes.into_array(), entries)?.into_array(),
+                flat.into_array(),
+            ])
         };
+        let date = Date::new(TimeUnit::Days, Nullable).erased();
+        let days = Buffer::from_iter((0..133).map(|i| x[i % 3]));
+        let days = PrimitiveArray::new(days, Validity::AllValid);
+        let dates = ExtensionArray::try_new(date, days.into_array())?.into_array();
+        let null = lit(Scalar::null(dates.dtype().clone()));
+        let rows = StructArray::from_fields(&[("x", dates)])?.into_array();
+        let day = lit(Scalar::extension_ref(
+            Date::new(TimeUnit::Days, NonNullable).erased(),
+            7_i32.into(),
+        ));
+        let bound =
+            compare_with_mode(Eq, CompareMode::TOTAL_ORDER, col("x"), null).bind(rows.dtype())?;
+        assert!(super::compare_columns(&rows, &bound, alloc).is_none());
         for op in [Eq, NotEq, Lt, Lte, Gt, Gte] {
             let expr = compare_with_mode(op, CompareMode::TOTAL_ORDER, col("x"), col("y"));
             let predicate = op.to_predicate::<i32>();
             let want: Mask = (0..133)
                 .map(|i| predicate(x[i % 3], y[i / 3 % 3]))
                 .collect();
+            for (a, b, test) in [
+                (col("x"), day.clone(), op),
+                (day.clone(), col("x"), op.swap()),
+            ] {
+                let bound =
+                    compare_with_mode(test, CompareMode::TOTAL_ORDER, a, b).bind(rows.dtype())?;
+                let expected = (0..133).map(|i| predicate(x[i % 3], 7)).collect::<Mask>();
+                assert_eq!(super::compare_columns(&rows, &bound, alloc), Some(expected));
+            }
             for left in columns(x, 1)? {
                 for right in columns(y, 3)? {
                     let rows = StructArray::from_fields(&[("x", left.clone()), ("y", right)])?
                         .into_array();
                     let bound = expr.clone().bind(rows.dtype())?;
-                    assert_eq!(
-                        super::compare_columns(&rows, &bound, BufferAllocatorRef::static_ref())
-                            .unwrap(),
-                        want
-                    );
+                    assert_eq!(super::compare_columns(&rows, &bound, alloc).unwrap(), want);
                 }
             }
         }
@@ -313,18 +337,10 @@ mod tests {
             )?
             .into_array();
             let rows = StructArray::from_fields(&[("x", dict.clone()), ("y", dict)])?.into_array();
-            let expr = compare_with_mode(
-                CompareOperator::Eq,
-                CompareMode::TOTAL_ORDER,
-                col("x"),
-                col("y"),
-            )
-            .bind(rows.dtype())?;
-            Ok(super::compare_columns(
-                &rows,
-                &expr,
-                BufferAllocatorRef::static_ref(),
-            ))
+            let expr = compare_with_mode(Eq, CompareMode::TOTAL_ORDER, col("x"), col("y"));
+            let bound = expr.bind(rows.dtype())?;
+            let alloc = BufferAllocatorRef::static_ref();
+            Ok(super::compare_columns(&rows, &bound, alloc))
         };
         assert_eq!(
             compare(Validity::AllValid, Validity::AllValid)?,
