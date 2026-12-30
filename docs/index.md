@@ -85,7 +85,7 @@ loop {
 }
 ```
 
-This is enough for one thread with blocking reads. An engine with more threads gives each of them a worker, and wakes them as reads complete. DuckDB's morsel-driven pipelines, DataFusion's streams on Tokio and Polars' streaming engine all run the same scan in this way. Batches are Vortex arrays, which export to Arrow. A C API for engines that aren't written in Rust is planned.
+This is enough for one thread with blocking reads. An engine with more threads gives each of them a worker, and wakes them as reads complete. DuckDB's morsel-driven pipelines, DataFusion's streams on Tokio and Polars' streaming engine all run the same scan in this way. Batches are Vortex arrays, which export to Arrow. The experimental C API lets a host drive reads and consume batches from a single Parquet file.
 
 The query can be as simple as a list of columns. Filters that an engine can't translate stay in the engine, and aggregates, Top-N, join filters and `UNNEST` can be handed over one at a time. Our integrations with DataFusion and DuckDB hand over nearly everything, and are 10,000 and 20,000 lines as a result. A first version needs very little of that, and can run beside the readers an engine already has until it replaces them. [Embed it in an engine](extend/engine.md) starts from the loop above.
 

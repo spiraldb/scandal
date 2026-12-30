@@ -5,6 +5,7 @@ members = [
     "crates/scandal-polars",
     "crates/scandal-store",
     "crates/scandal",
+    "crates/scandal-c",
     "crates/scandal-formats",
     "crates/scandal-tablet",
     "crates/scandal-toy",
