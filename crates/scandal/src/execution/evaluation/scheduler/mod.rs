@@ -169,14 +169,14 @@ use std::collections::BTreeMap;
 
 pub(crate) type Op = ((usize, Goal), Ticket);
 type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
-type Delivery = (Batch, Vec<Backing>, f64);
-type PlanInputs = Mutex<Option<file::Inputs>>;
-type Tests = Vec<(ConditionId, RowSet, RowSet)>;
-
-type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
+type Delivery = (Batch, Vec<Backing>);
+pub(super) type Answers = Vec<(
+    crate::condition::Conclusion,
+    Option<crate::condition::Search>,
+)>;
 mod catalog;
 
-use crate::execution::Question::Evidence as ProofRate;
+use crate::execution::Question::ProofRate;
 use crate::ledger::{History, Kind, Ledger, Purchase};
 use scandal_core::work::Input;
 mod file;
@@ -191,14 +191,16 @@ pub(crate) type Scope = scope::Scope<Resume<Op>>;
 
 pub(super) use crate::decode::backing::Backing;
 use scandal_core::work::{Charge, Resume};
-type Path = BTreeMap<u64, Arc<AtomicU64>>;
+// The first delivery publishes its dependency end and independent batches together.
+type Mark = Arc<OnceLock<(u64, usize)>>;
+type Path = BTreeMap<u64, Mark>;
 
 type Expose<'a> = dyn Fn(usize, Goal, usize, u64) + 'a;
 type SendWork<'a> = Push<'a, Op>;
 #[derive(Clone)]
 enum Want {
     Page(usize, usize, bool),
-    Evidence(usize, Goal, Args, Arc<Purchase>),
+    Metadata(usize, Goal, Args, Arc<Purchase>),
 }
 #[derive(Default)]
 struct Fields {
@@ -223,7 +225,7 @@ pub(crate) struct Scheduler {
     serial: Option<Mutex<AccumulatorSet>>,
     prefix: bool,
     speculative: bool,
-    advice: Vec<bool>,
+    projected_keys: Vec<usize>,
     records: Arc<Records>,
     groups: Vec<plan::Group>,
     active: Vec<ArcSwapOption<File>>,
@@ -296,20 +298,24 @@ impl Program {
             .collect();
         program.prepare_rates();
         let tests = &program.query.conditions;
-        let advice: Vec<_> = (0..program.query.projected)
-            .map(|col| {
-                tests.iter().any(|c| {
-                    program.query.top.is_none() && c.is_advice() && c.input.columns.contains(&col)
-                })
+        let prefix = program.limit != u64::MAX;
+        let projected_keys = (0..program.query.projected)
+            .filter(|col| {
+                !prefix
+                    && program.query.top.is_none()
+                    && tests
+                        .iter()
+                        .any(|c| c.is_advice() && c.input.columns.contains(col))
             })
             .collect();
-        let prefix = program.limit != u64::MAX;
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
-        let width = AtomicUsize::new(if speculative {
-            config.workers
-        } else {
-            usize::MAX
-        });
+        let width = AtomicUsize::new(
+            if prefix || tests.len() > usize::from(program.query.deletes) {
+                config.workers
+            } else {
+                usize::MAX
+            },
+        );
 
         let workers = config.workers;
         let notify = config.notify.clone();
@@ -372,7 +378,7 @@ impl Program {
             workers,
             prefix,
             speculative,
-            advice,
+            projected_keys,
             records: records.clone(),
             layouts: AtomicUsize::new(0),
             ranked_prefix: AtomicUsize::new(0),
@@ -462,15 +468,6 @@ impl Drop for Scheduler {
 }
 
 impl Scheduler {
-    fn proof_version(&self) -> u64 {
-        self.program
-            .query
-            .conditions
-            .iter()
-            .map(|c| c.revision())
-            .sum()
-    }
-
     fn spans(&self, per_file: usize) -> usize {
         if self.until.load(Acquire) != u64::MAX {
             return self.ranked_prefix.load(Relaxed);
@@ -483,19 +480,19 @@ impl Scheduler {
 
     // Only the first delivery can extend the borrowing path. Count its
     // direct dependencies, never the independent suffix in later files.
-    fn exposure(path: &Path, start: u64) -> (bool, usize) {
+    fn exposure(path: &Path, start: u64) -> (bool, usize, usize) {
         let Some((_, first)) = path.first_key_value() else {
-            return (true, 0);
+            return (true, 0, 0);
         };
-        let end = first.load(Acquire);
-        (start < end, path.len() - path.range(..end).count())
+        let (end, ready) = first.get().copied().unwrap_or_default();
+        (start < end, path.len() - path.range(..end).count(), ready)
     }
     fn heap(&self) -> bool {
         !self.program.order.is_empty() && !self.ordered && !self.prefix
     }
     fn admit(&self, start: u64, file: Option<usize>) -> bool {
         let path = self.history.lock();
-        let (head, ahead) = Self::exposure(&path, start);
+        let (head, ahead, ready) = Self::exposure(&path, start);
         let first = path.first_key_value().map(|(&at, _)| at);
         drop(path);
         let row_file = self.planning.load(Acquire);
@@ -503,31 +500,12 @@ impl Scheduler {
         if start >= self.until.load(Acquire) || head && lead == 0 {
             return true;
         }
-        // Until the first filter result, a deep queue separates every
-        // test read from its neighbours. Give each worker a stretch, then
-        // let the observed survival rate decide the next handoff.
-        let tests = &self.program.query.conditions;
-        if !self.speculative
-            && ahead >= self.workers
-            && !(self.io.link.flying() > 0 && self.need() > 0)
-            && tests.len() > usize::from(self.program.query.deletes)
-            && self.program.query.projected > 0
-            && !self.first_trip(self.io.link.flying())
-            && tests.iter().all(|t| {
-                self.program.rates[&Work(Goal::Test(t.id()))]
-                    .get(t.revision())
-                    .trials
-                    == 0
-            })
-        {
-            return false;
-        }
         // A refund can lift a read refusal while the head still owes memory.
         // Only grow its dependency chain until there is room for other work.
         if !self.io.memory.available_or_wait(&self.io.wake) {
             return false;
         }
-        // Without catalog evidence a heap still needs the descriptions
+        // Without catalog bounds a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
         if lead > 0 && self.heap() && !self.has_catalog {
             return lead <= self.reads && !self.io.blocked.load(Acquire);
@@ -548,13 +526,15 @@ impl Scheduler {
                 return false;
             }
         }
-        // File descriptions supply reads too. A worker can cover the
-        // measured wait with independent files before their rows run.
+        // Independent reads can share the exposed wait. File descriptions
+        // take reader slots but do not commit another stretch.
         (lead < self.workers || lead < self.need())
-            && ahead.saturating_add(lead) < self.width.load(Acquire)
+            && (file.is_some()
+                || ahead + ready < self.width.load(Acquire)
+                || ready < self.workers && self.first_trip(self.io.link.flying()))
             && !self.io.blocked.load(Acquire)
     }
-    // 1. Worker ns per completed turn and per landed read.
+    // Worker ns per completed turn and per landed read.
     fn cover(&self) -> (u64, u64) {
         let [spent, units] = self.spent.each_ref().map(|n| n.load(Relaxed));
         let unit = spent.checked_div(units).unwrap_or(0);
@@ -563,8 +543,7 @@ impl Scheduler {
     }
 
     fn streaming(&self) -> bool {
-        !self.speculative
-            || (!self.prefix && self.program.order.is_empty() && self.proof_version() != 0)
+        !self.prefix && self.top.is_none()
     }
 
     fn first_trip(&self, flying: usize) -> bool {
@@ -572,7 +551,7 @@ impl Scheduler {
         // An idle worker can still fill the exposed trip with independent
         // work. Recheck queued and in-flight bytes after each turn.
         flying > 0
-            && !self.speculative
+            && self.streaming()
             && self.io.landed.load(Relaxed) == 0
             && self.scan.stock() < self.workers
             && self.io.outstanding() < self.io.link.estimate().round_trip_bytes()
@@ -590,12 +569,12 @@ impl Scheduler {
     // not a read. When publishing neighbours together, form the CPU
     // refill before applying the link limit to the resulting extents.
     fn refill(&self, physical: bool) -> usize {
-        // 2. Mean issue-to-landing time of completed reads.
+        // Mean issue-to-landing time of completed reads.
         let wait = self.io.link.mean_ns();
         let (unit, read) = self.cover();
         let ready = self.scan.stock();
         let deficit = self.workers.saturating_sub(ready);
-        // 3. Reserve one turn per worker. Only surplus work covers the wait.
+        // Reserve one turn per worker. Only surplus work covers the wait.
         let reserve = ready.saturating_sub(self.workers) as u64;
         let uncovered = wait
             .saturating_mul(self.workers as u64)
@@ -616,13 +595,6 @@ impl Scheduler {
             let parallel = self.io.link.parallel();
             (uncovered.div_ceil(interval) as usize).min(parallel.saturating_add(parallel))
         };
-        // 4. Until a bound arrives, none of the observed work includes its
-        // pruning. Replace a missing turn but risk only one further read.
-        let unpriced = self.top.is_none()
-            && self.speculative
-            && self.advice.contains(&true)
-            && self.proof_version() == 0;
-        let extra = if unpriced { extra.min(1) } else { extra };
         deficit
             .saturating_add(extra)
             .min(self.reads)
@@ -661,7 +633,7 @@ impl Scheduler {
         }
     }
 
-    // 5. Refill together when demand exceeds queued spans. A bound can stop the next stretch.
+    // Refill together when demand exceeds queued spans. A bound can stop the next stretch.
     fn schedule(&self, idle: bool, last: Option<Role>) -> bool {
         let wants = self.io.count.load(Acquire);
         if wants > 0 {
@@ -676,7 +648,10 @@ impl Scheduler {
         let rank_starved = idle && self.top.is_some() && self.history.lock().is_empty();
         if !rank_starved
             && !self.io.blocked.load(Acquire)
-            && (!idle || self.io.link.flying() > 0 || (wants > 0 && self.io.has_subscriber()))
+            // A queued hint cannot borrow. With no credit, expose the
+            // decisions that can turn it into a dependency of the head.
+            && (!idle || self.io.link.flying() > 0
+                || (wants > 0 && self.io.memory.available() > 0 && self.io.has_subscriber()))
         {
             if !idle && self.stay(last, Role::Frontier) {
                 return false;
@@ -727,20 +702,23 @@ impl Scheduler {
         self.ordered && matches!(self.program.query.output(), Output::Project(_))
     }
 
-    fn enqueue(&self, inputs: f64, mut batch: Batch, credit: Vec<Backing>) {
+    fn enqueue(&self, mut batch: Batch, credit: Vec<Backing>) {
         batch.sequence = self.sequence.fetch_add(1, Relaxed);
-        self.output.push((batch, credit, inputs));
+        self.output.push((batch, credit));
         // The producer can leave after this turn. A parked peer must be
         // able to take the batch and return its memory grant.
         self.scan.nudge()
     }
     fn resize_window(&self, lost: bool) {
-        if !self.speculative {
+        if self.width.load(Relaxed) == usize::MAX && !lost {
             return;
         }
+        // On a loss halve the exposure actually reached. The allowance
+        // can be much larger when the link or memory limits the flight.
+        let exposed = (lost && self.streaming()).then(|| self.history.lock().len());
         let _ = self.width.try_update(AcqRel, Acquire, |w| {
             Some(if lost {
-                (w / 2).max(self.workers)
+                (w.min(exposed.unwrap_or(w)) / 2).max(self.workers)
             } else {
                 w.saturating_mul(2)
             })
@@ -774,8 +752,8 @@ impl Scheduler {
                 self.program.rates[&Work(Goal::Host)].returned(rows, ns);
             }
         }
-        if let Some((out, _, inputs)) = self.output.pop() {
-            *left = Some((now(), inputs));
+        if let Some((out, _)) = self.output.pop() {
+            *left = Some((now(), out.array.len() as f64));
             return Ok(Progress::Output(out));
         }
         if self.schedule(!self.scan.available(), *last) {

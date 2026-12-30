@@ -9,7 +9,7 @@ use vortex_array::dtype::{DType, FieldName, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure};
 
-use super::{Cell, Directory, Evidence, Plan, Step};
+use super::{Cell, Directory, Plan, Step};
 use crate::condition::{Zone, ZoneTable};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,7 +189,7 @@ impl Directory {
             types = keep.iter().map(|&i| types[i].clone()).collect();
             names = keep.drain(..).map(|i| names[i].clone()).collect();
         }
-        let mut evidence = vec![None; names.len()];
+        let mut zones = vec![None; names.len()];
         let ends = Self::row_ends(files);
         let mut values = Vec::new();
         for (name, column) in columns {
@@ -207,19 +207,19 @@ impl Directory {
             if index == names.len() {
                 names.push(name.into());
                 types.push(ty.clone());
-                evidence.push(None);
+                zones.push(None);
             } else {
-                vortex_ensure!(evidence[index].is_none(), "duplicate column {name}");
+                vortex_ensure!(zones[index].is_none(), "duplicate column {name}");
                 types[index] = ty.clone();
             }
-            let zones = column
+            let claims = column
                 .iter()
                 .map(|v| Zone::from_constant(v, Self::STRIDE))
                 .collect::<Vec<_>>();
-            evidence[index] = Some(Cell::ready(ZoneTable::from_zones(
+            zones[index] = Some(Cell::ready(ZoneTable::from_zones(
                 ty,
                 Arc::clone(&ends),
-                &zones,
+                &claims,
                 ctx,
             )?));
             values.push((index, column));
@@ -257,14 +257,13 @@ impl Directory {
                 Ok(Step::Ready(bind(i, &file)?, 0))
             }))
         })?;
-        if files == 1 || evidence.iter().all(Option::is_none) {
+        if files == 1 || zones.iter().all(Option::is_none) {
             return Ok(root);
         }
-        let mut root = Arc::into_inner(root).expect("fresh directory");
-        root.evidence.push(Evidence::Zones(Arc::new(move |path| {
+        let root = Arc::into_inner(root).expect("fresh directory");
+        Ok(Arc::new(root.with_field_zones(move |path| {
             let [field] = path else { return None };
-            evidence.get(field.0)?.clone()
-        })));
-        Ok(Arc::new(root))
+            zones.get(field.0)?.clone()
+        })))
     }
 }

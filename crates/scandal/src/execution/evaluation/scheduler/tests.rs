@@ -5,7 +5,7 @@ use crate::execution::evaluation::tests::{case, values};
 use crate::fields::Path;
 use crate::plan::IntegerSum;
 use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
-use crate::plan::{Cell, Children, Evidence, FloatOrder, SortDirection, SortKey, Step};
+use crate::plan::{Cell, Children, FloatOrder, Order, SortDirection, SortKey, Step};
 use crate::scan::{self, Wanted};
 use crate::tests::work::ZONES;
 use std::sync::atomic::AtomicI64;
@@ -17,6 +17,7 @@ use vortex_functions::expr::dynamic;
 thread_local!(pub(super) static MAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+mod advice;
 mod index;
 mod parking;
 mod proof;
@@ -764,7 +765,7 @@ fn restart_after_pending() {
 }
 
 #[test]
-fn bound_after_settlement_suppresses_payload_read() {
+fn a_resident_key_can_suppress_the_payload_read_before_settlement() {
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
         StructFields::new(["x", "y"].into(), vec![dtype.clone(); 2]),
@@ -825,7 +826,7 @@ fn bound_after_settlement_suppresses_payload_read() {
 }
 
 #[test]
-fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
+fn crossing_projections_progress_without_credit_or_advice() {
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
         StructFields::new(["x", "y"].into(), vec![dtype.clone(); 2]),
@@ -860,8 +861,8 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
             .collect();
         Arc::new(ColumnPlan::concat(dtype.clone(), chunks).unwrap())
     };
-    // The step is four. The payload at 0..5 needs the second
-    // decision. That decision's advice column at 4..9 needs the third.
+    // The payload at 0..5 spans two decisions. Its second user shares
+    // the key at 4..9 with a third. The head can proceed without that key.
     let fields = Children::resident(vec![pieces(0, &[4, 9, 12]), pieces(12, &[5, 12])]);
     let plan = Plan::group(12, root.clone(), fields).unwrap();
     let query = Query {
@@ -1046,7 +1047,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         }]
         .into(),
         memory: 4096,
-        reads: 8,
+        reads: 2,
         ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -1056,6 +1057,8 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
     let mut rows = vec![];
     for (turn, limit, expected) in [
         (None, -1, vec![0]),
+        // The first useful turn doubles the window. Tightening the
+        // bound wastes the second bet. Do not refill its slot.
         (Some(0), 8, vec![1, 2]),
         (Some(2), 2, vec![1]),
     ] {
@@ -1315,7 +1318,7 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
             ZoneTable::from_zones(dtype.clone(), ends.clone().into(), &zones, &mut ctx).unwrap();
         let parts = table.clone();
         let schema = root.clone();
-        let plan = Plan::groups(root.clone(), ends.into(), move |g| {
+        let plan = Plan::groups(root.clone(), ends.into(), move |g, rows, schema| {
             let column = ColumnPlan::array(
                 10,
                 dtype.clone(),
@@ -1337,10 +1340,9 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
                 &zones[g..g + 1],
                 &mut ExecutionCtx::new(crate::session::new_scan_session()),
             )?;
-            let zones = crate::plan::Evidence::Zones(Arc::new(move |_| {
-                Some(crate::plan::Cell::ready(zone.clone()))
-            }));
-            Ok((Children::resident(vec![Arc::new(column)]), vec![zones]))
+            let fields = Children::resident(vec![Arc::new(column)]);
+            Ok(Plan::group(rows, schema, fields)?
+                .with_field_zones(move |_| Some(Cell::ready(zone.clone()))))
         })
         .unwrap();
         let plan = if catalog {
@@ -1553,18 +1555,16 @@ mod feed;
 
 #[test]
 fn delayed_delivery_only_exempts_its_page_dependencies() {
-    let mut path: super::Path = (0..10_000)
-        .map(|i| (i, Arc::new(AtomicU64::new(0))))
-        .collect();
-    assert_eq!(Scheduler::exposure(&path, 10_000), (false, 10_000));
+    let mut path: super::Path = (0..10_000).map(|i| (i, Arc::default())).collect();
+    assert_eq!(Scheduler::exposure(&path, 10_000), (false, 10_000, 0));
     // The second projection cannot extend the first delivery's path.
-    path[&0].store(2, Release);
-    path[&1].store(3, Release);
+    path[&0].set((2, 1)).unwrap();
+    path[&1].set((3, 2)).unwrap();
     path.remove(&2);
-    assert_eq!(Scheduler::exposure(&path, 1), (true, 9997));
-    assert_eq!(Scheduler::exposure(&path, 2), (false, 9997));
+    assert_eq!(Scheduler::exposure(&path, 1), (true, 9997, 1));
+    assert_eq!(Scheduler::exposure(&path, 2), (false, 9997, 1));
     path.remove(&0);
-    assert_eq!(Scheduler::exposure(&path, 2), (true, 9997));
+    assert_eq!(Scheduler::exposure(&path, 2), (true, 9997, 2));
 }
 
 #[test]
@@ -1585,23 +1585,19 @@ fn sorted_catalog_skips_unopened_groups() {
         .collect();
     let bounds =
         Cell::ready(ZoneTable::from_zones(dtype.clone(), ends.clone(), &zones, &mut ctx).unwrap());
-    let plan = Plan::groups(root, ends, |g| {
+    let plan = Plan::groups(root, ends, |g, rows, schema| {
         assert_eq!(g, 256);
-        Ok((
-            Children::resident(vec![ints([512], &[1], 1), ints([1], &[1], 3)]),
-            vec![],
-        ))
+        let fields = Children::resident(vec![ints([512], &[1], 1), ints([1], &[1], 3)]);
+        Plan::group(rows, schema, fields)
     })
     .unwrap()
-    .with_evidence(Evidence::Sorted(SortKey {
+    .with_order(Order::Run(SortKey {
         field: FieldOrdinal(0),
         direction: SortDirection::Ascending,
         nulls: None,
         comparator: FloatOrder::TotalOrder,
     }))
-    .with_evidence(Evidence::Zones(Arc::new(move |path| {
-        (path == [FieldOrdinal(0)]).then(|| bounds.clone())
-    })));
+    .with_field_zones(move |path| (path == [FieldOrdinal(0)]).then(|| bounds.clone()));
     let keys = Scalar::list(
         Arc::new(dtype),
         [511_i64, 512, 515].map(Scalar::from).to_vec(),
@@ -1656,8 +1652,7 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
     };
     let program = Program::new(plan, query, crate::session::new_scan_session())?;
     let mut tables = plan::Tables::default();
-    let catalog = catalog::Catalog::new(program.plan.clone(), Scope::default(), 0, None);
-    assert!(!catalog.excludes(&program, 0..2, &mut tables)?);
+    program.judge(&mut tables)?;
     let column = |i| {
         program
             .query
@@ -1691,31 +1686,14 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
     bound.store(2, Relaxed);
     let last = program.judge(&mut tables)?;
     assert_eq!(ZONES.get() - before, 3);
-    assert!(first.1[1].2.is_empty());
-    assert_eq!(last.1[1].2.len(), 2);
+    assert!(first[1].0.reject.is_empty());
+    assert_eq!(last[1].0.reject.len(), 2);
     Ok(())
 }
 
 #[test]
 fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
-    let plan = table(vec![ints(0..100, &[100], 0)]);
-    let bound = Arc::new(AtomicI64::new(101));
-    let read = bound.clone();
-    let hint = dynamic(
-        CompareOperator::Lt,
-        move || Some(read.load(Relaxed).into()),
-        DType::Primitive(PType::I64, NonNullable),
-        true,
-        vortex_expr::col("a"),
-    );
-    let query = Query {
-        rows: None,
-        ordered: false,
-        filter: None,
-        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
-        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
-    };
-    let mut program = Program::new(plan, query, crate::session::new_scan_session())?;
+    let (mut program, bound) = moving_bound(table(vec![ints(0..100, &[100], 0)]), 102)?;
     program.prepare_rates();
     let test = program.query.conditions.get(ConditionId(0));
     let before = test.generation();
@@ -1736,10 +1714,8 @@ fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
-    let plan = table(vec![ints(0..100, &[100], 0)]);
-    let bound = Arc::new(AtomicI64::new(102));
+fn moving_bound(plan: Arc<Plan>, limit: i64) -> VortexResult<(Program, Arc<AtomicI64>)> {
+    let bound = Arc::new(AtomicI64::new(limit));
     let read = bound.clone();
     let hint = dynamic(
         CompareOperator::Lt,
@@ -1755,8 +1731,16 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
         wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let session = crate::session::new_scan_session();
-    let scan = Program::new(plan, query, session.clone())?.drive(Config::new(session), false)?;
+    Ok((
+        Program::new(plan, query, crate::session::new_scan_session())?,
+        bound,
+    ))
+}
+
+#[test]
+fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
+    let (program, bound) = moving_bound(table(vec![ints(0..100, &[100], 0)]), 102)?;
+    let scan = program.drive(Config::new(crate::session::new_scan_session()), false)?;
     let mut driver = scan.driver().unwrap();
     while !matches!(scan.step(&mut driver, &|| 1)?, Progress::Idle) {}
     let root = scan.root.load_full().unwrap();
@@ -1769,9 +1753,10 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
         vec![id],
         vec![Seen {
             generation: c.generation(),
-            entries: false,
+            ..Default::default()
         }],
         None,
+        Default::default(),
     );
     bound.store(101, Relaxed);
     let version = c.generation();
@@ -1782,7 +1767,7 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
     file.pick(d, 0, &mut state, None);
     assert!(state.1.is_empty());
     assert_eq!(d.program.rates[&Work(goal)].get(version).opportunities, 2);
-    assert_eq!(state.2[0].generation, version);
+    assert_ne!(state.2[0].generation, version, "pricing is not a verdict");
     Ok(())
 }
 
@@ -1804,7 +1789,7 @@ fn crossing(mid: u64, bound: Arc<AtomicI64>) -> VortexResult<(Arc<Plan>, Query)>
     )?;
     let plan = table(vec![
         ints(0..8, &[mid, 8], 0),
-        Arc::new(b.with_evidence(Evidence::zones(Cell::ready(map)))),
+        Arc::new(b.with_zones(Cell::ready(map))),
     ]);
     let hint = dynamic(
         CompareOperator::Lt,

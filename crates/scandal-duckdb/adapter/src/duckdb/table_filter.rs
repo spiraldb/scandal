@@ -145,22 +145,15 @@ impl TableFilterRef {
             cpp::DUCKDB_VX_TABLE_FILTER_TYPE::DUCKDB_VX_TABLE_FILTER_TYPE_STRUCT_EXTRACT => {
                 let mut out = cpp::duckdb_vx_table_filter_struct_extract {
                     child_filter: ptr::null_mut(),
-                    child_name: ptr::null_mut(),
-                    child_name_len: 0,
+                    child_index: 0,
                 };
                 unsafe {
                     cpp::duckdb_vx_table_filter_get_struct_extract(self.as_ptr(), &raw mut out)
                 };
 
-                let name = unsafe {
-                    str::from_utf8_unchecked(std::slice::from_raw_parts(
-                        out.child_name.cast::<u8>(),
-                        out.child_name_len,
-                    ))
-                };
                 let child_filter = unsafe { TableFilter::borrow(out.child_filter) };
 
-                TableFilterClass::StructExtract(name, child_filter)
+                TableFilterClass::StructExtract(out.child_index, child_filter)
             }
             cpp::DUCKDB_VX_TABLE_FILTER_TYPE::DUCKDB_VX_TABLE_FILTER_TYPE_OPTIONAL_FILTER => {
                 let child_filter = unsafe {
@@ -222,7 +215,7 @@ pub enum TableFilterClass<'a> {
     IsNotNull,
     ConjunctionOr(Conjunction<'a>),
     ConjunctionAnd(Conjunction<'a>),
-    StructExtract(&'a str, &'a TableFilterRef),
+    StructExtract(usize, &'a TableFilterRef),
     Optional(&'a TableFilterRef),
     InFilter(Values<'a>),
     Dynamic(DynamicFilter),

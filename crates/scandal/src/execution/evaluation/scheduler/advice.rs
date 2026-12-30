@@ -1,5 +1,5 @@
-//! Settlement makes output eligible. A later hint may remove rows using
-//! only columns that have already arrived. Nothing waits for a hint.
+//! A late hint can cut rows before settlement or during projection.
+//! It uses only keys already available for the surviving rows.
 use super::*;
 use crate::query::{BoundQuery, Template};
 use vortex_mask::Mask;
@@ -176,11 +176,8 @@ impl Program {
         let hits = if let Some(col) = c.page_test() {
             let column = &cols[col];
             let mut hits = vec![];
-            for j in covering(column, span) {
+            for j in file.live_pages(col, span, under) {
                 let page = &column.2[j];
-                if !under.overlaps_range(page.rows.clone()) {
-                    continue;
-                }
                 let mut value = page.get().unwrap().lock();
                 let PageData {
                     rows,
@@ -230,44 +227,109 @@ impl Program {
     }
 }
 impl File {
+    /// Apply exclusions before deciding which surviving rows still need a test.
+    pub(super) fn review(
+        &self,
+        d: &Scheduler,
+        i: usize,
+        state: &mut Facts,
+        late: bool,
+    ) -> VortexResult<Arc<Answers>> {
+        let tests = &d.program.query.conditions;
+        tests.refresh();
+        let (live, pending, seen, _, previous) = state;
+        let mut proofs = self.proofs.load_full().unwrap();
+        if previous.as_ptr() == Arc::as_ptr(&proofs)
+            && (!d.speculative
+                || tests
+                    .iter()
+                    .zip(&*seen)
+                    .all(|(c, s)| c.revision() == s.generation))
+        {
+            return Ok(proofs);
+        }
+        let stale = |p: &Answers, tables: Option<&plan::Tables>| {
+            tests.iter().zip(p).any(|(c, (a, _))| {
+                c.revision() != a.generation && tables.is_none_or(|t| t.can_judge(c))
+            })
+        };
+        if d.speculative && stale(&proofs, None) {
+            let mut tables = self.tables.lock();
+            proofs = tables.answers.clone();
+            if stale(&proofs, Some(&tables)) {
+                proofs = d.program.judge(&mut tables)?;
+                self.proofs.store(Some(proofs.clone()));
+            }
+        }
+        if previous.as_ptr() != Arc::as_ptr(&proofs) {
+            for (proof, _) in proofs.iter() {
+                if !proof.reject.is_empty() {
+                    *live = live.difference(&proof.reject);
+                }
+            }
+            *previous = Arc::downgrade(&proofs);
+        }
+        let first = seen.is_empty();
+        seen.resize(tests.len(), Seen::default());
+        for ((c, (proof, _)), mark) in tests.iter().zip(proofs.iter()).zip(seen) {
+            let generation = c.revision();
+            let changed = first || mark.generation != generation;
+            if !changed && !pending.contains(&c.id()) {
+                continue;
+            }
+            mark.generation = generation;
+            mark.maybe = (proof.generation == generation
+                && proof.accept.overlaps_range(self.strips[i].0.clone()))
+            .then(|| (live.len(), live.difference(&proof.accept)));
+            if mark.needed(live).is_empty() || !c.is_usable() {
+                pending.retain(|&id| id != c.id());
+            } else if changed && (first || !pending.contains(&c.id())) {
+                pending.push(c.id());
+                if !first && !late {
+                    self.install(d, i, &[c.id()])?;
+                }
+            }
+        }
+        Ok(proofs)
+    }
+
     pub(super) fn current(
         &self,
         d: &Scheduler,
+        goal: Goal,
         i: usize,
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
     ) -> VortexResult<parking_lot::MutexGuard<'_, Facts>> {
         // Payload pages can race to apply the same update. The version
         // and its survivors change together, under this stretch alone.
-        let cols = &self.cols;
         let strip = self.strip(i);
         let mut facts = strip.state.lock();
-        if d.top.is_some() || strip.decision.decided().is_none() || facts.0.is_empty() {
+        if !d.speculative
+            || d.top.is_some()
+            || (goal != Goal::Advice && strip.decision.decided().is_none())
+            || facts.0.is_empty()
+        {
             return Ok(facts);
         }
-        let rows = &strip.decision.rows;
-        d.program.query.conditions.refresh();
-        for c in d.program.query.conditions.iter().filter(|c| c.is_advice()) {
-            let seen = &mut facts.2[c.id().0 as usize];
-            let version = c.revision();
-            if version <= seen.generation || !c.is_usable() {
-                continue;
-            }
-            if c.input
-                .columns
-                .iter()
-                .all(|&i| covering(&cols[i], rows).all(|j| cols[i].2[j].get().is_some()))
-            {
-                *seen = Seen {
-                    generation: version,
-                    ..Default::default()
-                };
-                facts.1.push(c.id());
-            }
-        }
-        if facts.1.is_empty() {
+        let before = facts.0.len();
+        let proofs = self.review(d, i, &mut facts, true)?;
+        if facts.1.is_empty() && facts.0.len() == before {
             return Ok(facts);
         }
+        // A projected key can become resident later without changing the verdict.
+        let (live, pending, seen, ..) = &mut *facts;
+        let tests = &d.program.query.conditions;
+        let waiting: smallvec::SmallVec<[_; 2]> = pending
+            .extract_if(.., |id| {
+                let mark = &mut seen[id.0 as usize];
+                mark.restrict(live);
+                tests.get(*id).input.columns.iter().any(|&col| {
+                    self.live_pages(col, &strip.decision.rows, mark.needed(live))
+                        .any(|j| self.cols[col].2[j].get().is_none())
+                })
+            })
+            .collect();
         while !facts.1.is_empty() && !facts.0.is_empty() {
             let (best, ticket) = self
                 .pick(d, i, &mut facts, None)
@@ -276,19 +338,26 @@ impl File {
                 break;
             }
             let id = facts.1.remove(best);
-            facts.0 = d.program.test_rows(
-                (
-                    id,
-                    d.program.query.conditions.get(id).search().as_ref(),
-                    &ticket,
-                ),
+            let (_, search) = &proofs[id.0 as usize];
+            let under = facts.2[id.0 as usize].needed(&facts.0);
+            let hits = d.program.test_rows(
+                (id, search.as_ref(), &ticket),
                 self,
                 strip,
-                &facts.0,
+                under,
                 seat,
                 now,
             )?;
+            facts.0 = facts.0.difference(&under.difference(&hits));
+            facts.2[id.0 as usize].maybe = None;
             d.records.late(seat);
+        }
+        facts.1.extend(waiting);
+        d.records.late_rejections(before - facts.0.len());
+        if facts.0.is_empty()
+            && let Some(lost) = strip.ahead.lock().as_mut()
+        {
+            *lost = true;
         }
         // Other stretches can use the observed selectivity while this
         // one waits for its payload.

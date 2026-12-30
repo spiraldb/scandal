@@ -2,6 +2,7 @@
 use super::file::order;
 use super::*;
 use crate::aggregate::ZoneFold;
+use crate::condition::Condition;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Children, SortKey};
 use pages::Found;
@@ -25,6 +26,13 @@ pub(super) type Cold = Vec<(
 
 type GroupBounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 
+impl Condition {
+    pub(in crate::execution::evaluation) fn uses(&self, col: usize, kind: Kind) -> bool {
+        self.input.columns.contains(&col)
+            && (kind != Kind::Membership || self.membership().is_some())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RangeEntry {
     groups: smallvec::SmallVec<[usize; 1]>,
@@ -36,13 +44,13 @@ pub(super) struct RangeEntry {
 #[derive(Default)]
 pub(super) struct Bounds {
     next: usize,
-    live: BTreeMap<usize, GroupBounds>,
+    live: BTreeMap<usize, (GroupBounds, u64)>,
     pub(super) by_range: BTreeMap<(u64, u64), RangeEntry>,
 }
 
 impl Bounds {
     pub(super) fn iter(&self) -> impl Iterator<Item = &GroupBounds> {
-        self.live.values()
+        self.live.values().map(|(group, _)| group)
     }
 
     pub(super) fn at<'a>(
@@ -53,58 +61,84 @@ impl Bounds {
             .get(&(range.start, range.end))
             .into_iter()
             .flat_map(|entry| &entry.groups)
-            .map(|id| &self.live[id])
+            .filter_map(|id| {
+                let (group, offset) = &self.live[id];
+                (*offset == 0).then_some(group)
+            })
     }
 
     pub(super) fn push(&mut self, group: GroupBounds) {
+        self.push_at(group, 0)
+    }
+
+    pub(super) fn push_at(&mut self, group: GroupBounds, offset: u64) {
         let range = &group.0;
         self.by_range
             .entry((range.start, range.end))
             .or_default()
             .groups
             .push(self.next);
-        self.live.insert(self.next, group);
+        self.live.insert(self.next, (group, offset));
         self.next += 1;
     }
 
-    pub(super) fn retire(&mut self, range: &Range<u64>) {
-        if let Some(ids) = self.by_range.remove(&(range.start, range.end)) {
-            for id in ids.groups {
-                self.live.remove(&id);
+    pub(super) fn retire(&mut self, range: &Range<u64>, late: Option<&Program>) {
+        let key = (range.start, range.end);
+        if let Some(entry) = self.by_range.get_mut(&key) {
+            entry.groups.retain(|id| {
+                let ((_, group), _) = self.live.get_mut(id).unwrap();
+                group.retain(|(col, _, kind)| {
+                    late.is_some_and(|p| {
+                        p.query
+                            .conditions
+                            .iter()
+                            .any(|c| c.is_advice() && c.uses(*col, *kind))
+                    })
+                });
+                if group.is_empty() {
+                    self.live.remove(id);
+                    return false;
+                }
+                true
+            });
+            if entry.groups.is_empty() {
+                self.by_range.remove(&key);
             }
         }
     }
 }
 
-/// Every new table adds independent evidence. Keep the prefix already
-/// considered by each conjunct, including inconclusive answers.
+/// Track how many tables each conjunct has judged, including inconclusive answers.
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
+    pub(super) catalog: Option<Group>,
     pub(super) probe: Ticket,
     pub(super) indexes: Vec<(Range<u64>, Arc<crate::plan::Index>)>,
     pub(super) bounds: Bounds,
+    pub(super) through: usize,
+    // Union across conditions, also used to count each newly excluded zone once.
     pub(super) excluded: RowSet,
-    through: Vec<(u64, usize)>,
     pub(super) answers: Arc<Answers>,
-    pub(super) catalog_versions: Vec<u64>,
 }
 
 impl Tables {
     pub(in crate::execution::evaluation) fn live(&self, rows: u64) -> RowSet {
-        self.answers
-            .1
-            .iter()
-            .fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
-                rows.difference(reject)
-            })
+        RowSet::from_range(0..rows).difference(&self.excluded)
+    }
+
+    pub(super) fn can_judge(&self, c: &Condition) -> bool {
+        self.catalog
+            .as_ref()
+            .is_some_and(|(_, _, _, cat)| cat.covers(c))
+            || self
+                .bounds
+                .iter()
+                .any(|(_, group)| group.iter().any(|(i, _, k)| c.uses(*i, *k)))
     }
 
     pub(in crate::execution::evaluation) fn indexes(&mut self, node: &Plan, range: Range<u64>) {
-        for offer in node.evidence() {
-            if let crate::plan::Evidence::Index(index) = offer {
-                self.indexes.push((range.clone(), index.clone()));
-            }
-        }
+        self.indexes
+            .extend(node.indexes().map(|index| (range.clone(), index.clone())));
     }
 
     pub(in crate::execution::evaluation) fn declare(
@@ -113,11 +147,11 @@ impl Tables {
         rows: Range<u64>,
         key: SortKey,
     ) {
-        for (c, search) in program
+        for (c, (_, search)) in program
             .query
             .conditions
             .iter()
-            .zip(&mut Arc::make_mut(&mut self.answers).2)
+            .zip(Arc::make_mut(&mut self.answers).iter_mut())
         {
             if let Some(search) = search {
                 search.declare(c, rows.clone(), key)
@@ -186,17 +220,16 @@ impl Program {
             .enumerate()
             .take(self.query.columns.len() - usize::from(self.query.deletes))
         {
-            if self
-                .query
-                .conditions
-                .iter()
-                .any(|c| c.input.columns.contains(&i))
-            {
-                for (kind, cell) in node.zone_cells(&column.path, true) {
+            let uses = |kind| self.query.conditions.iter().any(|c| c.uses(i, kind));
+            if uses(Kind::TreeZones) {
+                for (kind, cell) in node.zone_cells(&column.path, uses(Kind::Membership)) {
                     at.missing.borrow_mut().clear();
                     if let Some(table) = self.table(&cell, &at)
                         && table.dtype().eq_ignore_nullability(&column.dtype)
                     {
+                        if kind != Kind::Membership {
+                            catalog.columns.push(i);
+                        }
                         catalog.add(self, i, &column.path, &table)?;
                     } else if !at.missing.borrow().is_empty() {
                         catalog.cold.push((i, kind, cell, at.missing.take()));
@@ -244,7 +277,7 @@ impl Program {
         Ok(())
     }
 
-    /// Tables at hand and optional evidence for tests still undecided. None if no row can
+    /// Resident and optional tables for undecided conditions. None if no row can
     /// pass, which is asked before layouts are read and before any of those tables is.
     pub(in crate::execution::evaluation) fn zone_inputs(
         &self,
@@ -297,21 +330,21 @@ impl Program {
         // reject the entire file. Never subscribe to a map for those rows.
         if early || !cold.is_empty() {
             let answers = self.judge(tables)?;
-            let proofs = &answers.1;
             let live = tables.live(rows);
             if live.is_empty() {
                 return Ok(None);
             }
             cold.retain(|(range, i, kind, ..)| {
                 self.query.uses_zone(*i) && *kind != Kind::Membership
-                    || proofs.iter().any(|(id, accept, _)| {
-                        let test = self.query.conditions.get(*id);
-                        // The bound may first become usable after the footer.
-                        // Keeping its recipe does not subscribe to the bytes.
-                        test.input.columns.contains(i)
-                            && (*kind != Kind::Membership || test.membership().is_some())
-                            && live.difference(accept).overlaps_range(range.clone())
-                    })
+                    || self.query.conditions.iter().zip(answers.iter()).any(
+                        |(test, (proof, ..))| {
+                            // The bound may first become usable after the footer.
+                            // Keeping its recipe does not subscribe to the bytes.
+                            test.uses(*i, *kind)
+                                && (test.is_advice()
+                                    || live.difference(&proof.accept).overlaps_range(range.clone()))
+                        },
+                    )
             });
         }
         Ok(Some(cold))
@@ -328,12 +361,11 @@ impl Program {
         let Output::Aggregate { keys, requests, .. } = self.query.output() else {
             return Ok(None);
         };
+        let whole = RowSet::from_range(0..rows);
         if rows == 0
-            || self
-                .judge(tables)?
-                .1
-                .iter()
-                .any(|(_, accept, _)| accept.len() != rows)
+            || self.judge(tables)?.iter().any(|(proof, ..)| {
+                !whole.difference(&proof.accept).is_empty() || !proof.reject.is_empty()
+            })
         {
             return Ok(None);
         }
@@ -424,7 +456,7 @@ impl Program {
         fold.state.flush_group(names, columns).map(Some)
     }
 
-    pub(super) fn cause(&self, c: &crate::condition::Condition, kind: Kind) -> Event {
+    pub(super) fn cause(&self, c: &Condition, kind: Kind) -> Event {
         if c.is_advice() {
             return if self.query.top.is_some() {
                 Event::zones_top
@@ -445,61 +477,77 @@ impl Program {
     ) -> VortexResult<Arc<Answers>> {
         let mut ctx = self.ctx.clone();
         self.query.conditions.refresh();
-        let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
-        *version = 0;
-        // A catalog rejection may have stopped at the first failing test.
-        searches.resize_with(self.query.conditions.len(), || None);
+        let answers = Arc::make_mut(&mut tables.answers);
         for (i, c) in self.query.conditions.iter().enumerate() {
-            // Sample before taking the snapshot so a concurrent change
-            // can cause an extra refresh but never hide a newer bound.
+            // Sample before taking the snapshot. A concurrent change can
+            // cause an extra refresh, never a newer tag on an older proof.
             let generation = c.revision();
-            *version += generation;
-            if i == answers.len() {
-                tables.through.push((generation, 0));
-                answers.push((c.id(), RowSet::empty(), RowSet::empty()));
+            let first = i == answers.len();
+            if first {
+                answers.push(Default::default());
             }
-            let (seen, through) = &mut tables.through[i];
-            let (_, accept, reject) = &mut answers[i];
-            if *seen != generation || searches[i].as_ref().is_some_and(|s| !s.current(c)) {
-                (*seen, *through) = (generation, 0);
-                (*accept, *reject) = (RowSet::empty(), RowSet::empty());
-                let mut next = c.search();
-                if let (Some(old), Some(new)) = (&mut searches[i], &mut next) {
-                    new.orders = std::mem::take(&mut old.orders);
+            let (answer, search) = &mut answers[i];
+            let mut through = tables.through;
+            if first || answer.generation != generation {
+                answer.generation = generation;
+                answer.accept = RowSet::empty();
+                through = 0;
+                let old = std::mem::replace(search, c.search());
+                if let (Some(old), Some(new)) = (old, search.as_mut()) {
+                    new.orders = old.orders;
                 }
-                searches[i] = next;
+                if !(self.query.deletes && i == 0)
+                    && let Some((_, rows, _, catalog)) = &tables.catalog
+                    && (first || catalog.covers(c))
+                {
+                    catalog.apply(self, rows, c, answer, search)?;
+                    if !answer.reject.is_empty() {
+                        tables.excluded = tables.excluded.union(&answer.reject);
+                    }
+                }
             }
-            for (range, group) in tables.bounds.live.range(*through..).map(|(_, entry)| entry) {
+            for (_, ((range, group), offset)) in tables.bounds.live.range(through..) {
+                let offset = *offset;
                 let zones: Vec<_> = group
                     .iter()
-                    .filter(|(i, _, _)| c.input.columns.contains(i))
+                    .filter(|(i, _, kind)| c.uses(*i, *kind))
                     .map(|(i, table, _)| (&self.query.columns[*i].path, &**table))
                     .collect();
                 if zones.is_empty() {
                     continue;
                 }
-                let ordered = if let (Some(search), [(_, table)]) = (&mut searches[i], &zones[..]) {
+                let ordered = if let (0, Some(search), [(_, table)]) =
+                    (offset, search.as_mut(), &zones[..])
+                {
                     search.zones(c, range.clone(), table, &mut ctx)?
                 } else {
                     None
                 };
                 let proof = match ordered {
                     Some(proof) => proof,
-                    None => c.prove_in(0, 0..range.end - range.start, &zones, &mut ctx)?,
+                    None => c.prove_in(
+                        0,
+                        offset..offset + (range.end - range.start),
+                        &zones,
+                        &mut ctx,
+                    )?,
                 };
-                let rejected = proof.reject.shifted_forward(range.start)?;
+                let rejected = proof
+                    .reject
+                    .shifted_back(offset)
+                    .shifted_forward(range.start)?;
                 if !rejected.is_empty() {
                     // A fine proof may accompany a coarser table. Charge the
                     // joint conclusion to its finest participating grid.
                     let (_, table, kind) = group
                         .iter()
-                        .filter(|(i, _, _)| c.input.columns.contains(i))
+                        .filter(|(i, _, kind)| c.uses(*i, *kind))
                         .max_by_key(|(_, t, _)| t.row_ends().len())
                         .unwrap();
                     let cause = self.cause(c, *kind);
                     let ends = table.row_ends();
                     rejected.difference(&tables.excluded).visit_runs(|r| {
-                        let r = r.start - range.start..r.end - range.start;
+                        let r = offset + (r.start - range.start)..offset + (r.end - range.start);
                         let first =
                             ends.partition_point(|&end| end < r.start) + usize::from(r.start != 0);
                         let last = ends.partition_point(|&end| end <= r.end);
@@ -507,11 +555,16 @@ impl Program {
                     });
                     tables.excluded = tables.excluded.union(&rejected);
                 }
-                *accept = accept.union(&proof.accept.shifted_forward(range.start)?);
-                *reject = reject.union(&rejected);
+                answer.accept = answer.accept.union(
+                    &proof
+                        .accept
+                        .shifted_back(offset)
+                        .shifted_forward(range.start)?,
+                );
+                answer.reject = answer.reject.union(&rejected);
             }
-            *through = tables.bounds.next;
         }
+        tables.through = tables.bounds.next;
         Ok(tables.answers.clone())
     }
 }

@@ -3,8 +3,9 @@ use std::sync::Arc;
 use arrow_array::builder::{Int32Builder, ListBuilder, MapBuilder, StructBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
-use arrow_array::{ArrayRef, BooleanArray, Int32Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
 use arrow_array::{ListArray, StringArray, StructArray};
+use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field};
 use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
@@ -113,38 +114,73 @@ fn check_nested(seeds: std::ops::Range<u64>) -> usize {
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 47, 193]);
         let batch = table(&mut rng, rows);
-        // As in COPY exports, every vector has the same length, with
-        // ordinary Parquet LIST levels. Keep long strings below a struct.
+        // A nullable event owns a required vector and an optional map.
+        // Locations have two independent lists beside a dictionary leaf.
         let extended = seed % 2 == 0;
         let batch = if extended {
             let text = StringArray::from_iter(
                 (0..rows).map(|i| (i % 5 != 0).then(|| format!("event {i} λ").repeat(128))),
             );
-            let event = StructArray::from(vec![(
-                Arc::new(Field::new("body", DataType::Utf8, true)),
-                Arc::new(text) as ArrayRef,
-            )]);
+            let record = |children: [(&str, ArrayRef, bool); 3]| {
+                let (schema, arrays, len) = RecordBatch::try_from_iter_with_nullable(children)
+                    .unwrap()
+                    .into_parts();
+                StructArray::new(
+                    schema.fields().clone(),
+                    arrays,
+                    Some(NullBuffer::from_iter((0..len).map(|i| i % 7 != 0))),
+                )
+            };
             let vectors = ListArray::from_iter_primitive::<Float32Type, _, _>(
                 (0..rows).map(|i| Some((0..128).map(move |j| Some((i + j) as f32)))),
             );
-            let mut fields = batch
-                .schema()
+            let event = record([
+                ("body", Arc::new(text), true),
+                ("vector", Arc::new(vectors), false),
+                ("tags", Arc::clone(batch.column(4)), true),
+            ]);
+            let deep = batch.column(3).as_list::<i32>();
+            let lines = deep.values();
+            let names = StringArray::from_iter_values(
+                (0..lines.len()).map(|i| format!("location {}", i % 7)),
+            );
+            let addresses = ListArray::from_iter_primitive::<Int32Type, _, _>(
+                (0..lines.len()).map(|i| (i % 3 != 0).then(|| (0..(i % 5) as i32).map(Some))),
+            );
+            let locations = record([
+                ("name", Arc::new(names), false),
+                ("lines", Arc::clone(lines), true),
+                ("addresses", Arc::new(addresses), true),
+            ]);
+            let trace = ListArray::new(
+                Arc::new(Field::new_list_field(locations.data_type().clone(), true)),
+                deep.offsets().clone(),
+                Arc::new(locations),
+                deep.nulls().cloned(),
+            );
+            let (schema, arrays, _) = batch.into_parts();
+            let fields = schema
                 .fields()
                 .iter()
-                .map(|f| f.name().clone())
-                .zip(batch.columns().iter().cloned())
-                .collect::<Vec<_>>();
-            fields.push(("event".into(), Arc::new(event)));
-            fields.push(("vector".into(), Arc::new(vectors)));
-            RecordBatch::try_from_iter(fields).unwrap()
+                .map(|f| f.name().as_str())
+                .zip(arrays);
+            RecordBatch::try_from_iter(fields.chain([
+                ("event", Arc::new(event) as ArrayRef),
+                ("trace", Arc::new(trace)),
+            ]))
+            .unwrap()
         } else {
             batch
         };
+        let mut layout = Rng(seed);
         let props = WriterProperties::builder()
             .set_dictionary_enabled(rng.below(2) == 0)
             .set_compression(rng.pick(&[Compression::SNAPPY, Compression::UNCOMPRESSED]))
             .set_writer_version(rng.pick(&[WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0]))
-            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_dictionary_page_size_limit(layout.pick(&[64, 1 << 20]))
+            .set_statistics_enabled(
+                layout.pick(&[EnabledStatistics::Page, EnabledStatistics::Chunk]),
+            )
             .set_offset_index_disabled(rng.below(2) == 0)
             .set_max_row_group_row_count(Some(rng.pick(&[31, 250])))
             .set_data_page_row_count_limit(11)
@@ -157,20 +193,17 @@ fn check_nested(seeds: std::ops::Range<u64>) -> usize {
         let mut leaves = vec![0];
         for base in [1, 3] {
             let mask = rng.below(4);
-            for i in 0..2 {
-                if mask & (1 << i) != 0 {
-                    leaves.push(base + i);
-                }
-            }
+            leaves.extend((0..2).filter(|i| mask & (1 << i) != 0).map(|i| base + i));
         }
-        if rng.below(2) == 0 {
-            leaves.push(5);
-        }
+        leaves.extend((rng.below(2) == 0).then_some(5));
         if leaves.len() == 1 || rng.below(2) == 0 {
             leaves.extend([6, 7]);
         }
         if extended {
-            leaves.extend([8, 9]);
+            leaves.extend(8..12);
+            leaves.extend((layout.below(3) != 0).then_some(12));
+            leaves.push(13);
+            leaves.extend((layout.below(2) == 0).then_some(14));
         }
         let builder = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();
         let mask = ProjectionMask::leaves(builder.parquet_schema(), leaves.iter().copied());

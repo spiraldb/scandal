@@ -1,4 +1,4 @@
-//! Scan engine where formats describe and the scan decides. See docs/DESIGN.md.
+//! Scan engine where formats describe and the scan decides. See docs/internals/overview.md.
 
 pub mod aggregate;
 #[cfg(feature = "audit")]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::{Cell, Evidence};
+use crate::plan::Cell;
 use crate::scan::LinkEstimate;
 use vortex_array::scalar::Scalar;
 use vortex_functions::expr::in_list;
@@ -32,7 +32,7 @@ fn zoned(
         },
         move |_| Ok(Step::Ready(map.clone(), 0)),
     );
-    Arc::new(column.with_evidence(Evidence::zones(cell)))
+    Arc::new(column.with_zones(cell))
 }
 
 fn pages(base: u64) -> Arc<ColumnPlan> {
@@ -228,7 +228,7 @@ fn a_descending_visit_can_save_the_physically_earlier_pages() {
         &mut ExecutionCtx::new(session.clone()),
     )
     .unwrap();
-    let keys = keys.with_evidence(Evidence::zones(Cell::ready(map)));
+    let keys = keys.with_zones(Cell::ready(map));
     let plan = table(vec![pages(0), Arc::new(keys)]);
     let query = Query {
         rows: None,
@@ -635,9 +635,7 @@ fn resident_file_rejection_needs_no_column_layout() {
         Children::new(|_| panic!("excluded file")),
     )
     .unwrap()
-    .with_evidence(Evidence::Zones(Arc::new(move |_| {
-        Some(Cell::ready(zones.clone()))
-    })));
+    .with_field_zones(move |_| Some(Cell::ready(zones.clone())));
     let other = table(vec![ints([0], &[1], 55)]);
     let plan = Plan::concat(schema, vec![Arc::new(file), other]).unwrap();
     assert_eq!(first_wave(remote(Arc::new(plan), small_keys(), 2)), [55]);
@@ -645,11 +643,12 @@ fn resident_file_rejection_needs_no_column_layout() {
 
 #[test]
 fn one_worker_can_fill_the_first_trip_from_independent_files() {
-    first_trip(8, false);
-    first_trip(16, true);
+    first_trip(8, false, false);
+    first_trip(16, true, false);
+    first_trip(16, true, true);
 }
 
-fn first_trip(bytes: u64, payload: bool) {
+fn first_trip(bytes: u64, payload: bool, advice: bool) {
     let files: Vec<_> = (0..8)
         .map(|i| {
             table(vec![
@@ -663,7 +662,14 @@ fn first_trip(bytes: u64, payload: bool) {
         rows: None,
         filter: Some(small_keys().bind(plan.dtype()).unwrap()),
         ordered: false,
-        wanted: Wanted::All,
+        // A test left out of the chosen order must not reserve its
+        // projected column or discount its chance of being needed.
+        wanted: if advice {
+            let hint = vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(2i64));
+            Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype()).unwrap()).unwrap()])
+        } else {
+            Wanted::All
+        },
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
     };
     let config = Config {
@@ -865,9 +871,7 @@ fn optional_summaries_spend_only_on_remaining_work_and_recover() {
                 }
                 Ok(Step::Ready(map.clone(), 0))
             });
-            files.push(table(vec![Arc::new(
-                data.with_evidence(Evidence::zones(cell)),
-            )]));
+            files.push(table(vec![Arc::new(data.with_zones(cell))]));
         }
         let root = files[0].dtype().clone();
         let request =
@@ -1014,14 +1018,12 @@ fn rejected_catalog_groups_need_no_worker_turns() {
             &mut ExecutionCtx::new(crate::session::new_scan_session()),
         )
         .unwrap();
-        let plan = Plan::groups(root, ends, move |g| {
+        let plan = Plan::groups(root, ends, move |g, rows, schema| {
             assert_eq!(g as i64, key);
-            Ok((Children::resident(vec![ints([key], &[1], 1)]), vec![]))
+            Plan::group(rows, schema, Children::resident(vec![ints([key], &[1], 1)]))
         })
         .unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |_| {
-            Some(Cell::ready(table.clone()))
-        })));
+        .with_field_zones(move |_| Some(Cell::ready(table.clone())));
         let filter = vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(key));
         let scan = remote(Arc::new(plan), filter, 1);
         let mut worker = scan.worker();
@@ -1047,7 +1049,7 @@ fn rejected_catalog_groups_need_no_worker_turns() {
 }
 
 #[test]
-fn evidence_outside_the_buyers_rows_reaches_sibling_conditions() -> VortexResult<()> {
+fn zones_outside_the_buyers_rows_reach_sibling_conditions() -> VortexResult<()> {
     let plan = table(vec![ints([2, 4], &[2], 1)]);
     let hint = dynamic(
         CompareOperator::Gt,
@@ -1077,7 +1079,7 @@ fn evidence_outside_the_buyers_rows_reaches_sibling_conditions() -> VortexResult
         .bounds
         .push((0..2, vec![(0, zones, Kind::TreeZones)]));
     let proof = program.judge(&mut tables)?;
-    assert_eq!(proof.1[1].2.len(), 1);
+    assert_eq!(proof[1].0.reject.len(), 1);
     Ok(())
 }
 
@@ -1085,11 +1087,12 @@ fn evidence_outside_the_buyers_rows_reaches_sibling_conditions() -> VortexResult
 fn maps_retire_by_range() -> VortexResult<()> {
     let root = table(vec![ints([0], &[1], 0)]).dtype().clone();
     let n = 32;
-    let plan = Plan::groups(root.clone(), (1..=n).map(|x| 2 * x).collect(), move |g| {
+    let ends = (1..=n).map(|x| 2 * x).collect();
+    let plan = Plan::groups(root.clone(), ends, move |g, rows, schema| {
         let base = g as u64 * 100;
         let column = Arc::try_unwrap(ints([0, 1], &[2], base)).ok().unwrap();
         let column = zoned(column, base + 50, 1, [0, 1].into_iter());
-        Ok((Children::resident(vec![column]), vec![]))
+        Plan::group(rows, schema, Children::resident(vec![column]))
     })?;
     let scan = Ask {
         workers: 1,
@@ -1107,53 +1110,41 @@ fn maps_retire_by_range() -> VortexResult<()> {
 }
 
 #[test]
-fn tighter_advice_revisits_the_old_catalog_rejection() -> VortexResult<()> {
-    let plan = table(vec![ints([2, 4], &[2], 1)]);
-    let bound = Arc::new(AtomicI64::new(2));
-    let source = bound.clone();
-    let hint = dynamic(
-        CompareOperator::Gt,
-        move || Some(source.load(Relaxed).into()),
-        DType::Primitive(PType::I64, NonNullable),
-        true,
-        vortex_expr::col("a"),
-    );
-    let query = Query {
-        filter: None,
-        rows: None,
-        ordered: false,
-        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
-        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
-    };
-    let program = Program::new(plan, query, crate::session::new_scan_session())?;
+fn only_the_catalog_rejection_survives_retirement_and_tightening() -> VortexResult<()> {
+    let (program, bound) = moving_bound(table(vec![ints([4, 2], &[2], 1)]), 4)?;
     let mut tables = plan::Tables::default();
     let ty = DType::Primitive(PType::I64, NonNullable);
-    program.judge(&mut tables)?;
-    // Catalog bytes stay in the catalog scope. Only the conclusion is installed locally.
-    Arc::make_mut(&mut tables.answers).1[0].2 = RowSet::from_range(0..1);
-    bound.store(3, Relaxed);
+    // A catalog zone starts before this file. Once it retires, only the verdict remains.
     let zones = Arc::new(ZoneTable::from_zones(
         ty,
-        [1, 2].into(),
-        &[2_i64, 4].map(|v| Zone::from_constant(&v.into(), 1)),
+        [2, 3].into(),
+        &[
+            Zone::from_constant(&4_i64.into(), 2),
+            Zone::from_constant(&2_i64.into(), 1),
+        ],
         &mut program.ctx.clone(),
     )?);
     tables
         .bounds
-        .push((0..2, vec![(0, zones, Kind::TreeZones)]));
+        .push_at((0..2, vec![(0, zones, Kind::TreeZones)]), 1);
+    let first = program.judge(&mut tables)?;
+    assert_eq!(first[0].0.accept, RowSet::from_range(1..2));
+    tables.bounds.retire(&(0..2), None);
+    bound.store(3, Relaxed);
     let proof = program.judge(&mut tables)?;
-    assert_eq!(proof.1[0].2.len(), 1);
+    assert_eq!(proof[0].0.reject, RowSet::from_range(0..1));
+    assert!(proof[0].0.accept.is_empty());
     Ok(())
 }
 
 #[test]
 fn cut_suffix_releases_unused_map_inputs() -> VortexResult<()> {
     let root = table(vec![ints([0], &[1], 0)]).dtype().clone();
-    let plan = Plan::groups(root.clone(), [2, 4, 6, 8].into(), move |g| {
+    let plan = Plan::groups(root.clone(), [2, 4, 6, 8].into(), move |g, rows, schema| {
         let base = g as u64 * 100;
         let column = Arc::try_unwrap(ints([0, 1], &[2], base)).ok().unwrap();
         let column = zoned(column, base + 50, 1, [0, 1].into_iter());
-        Ok((Children::resident(vec![column]), vec![]))
+        Plan::group(rows, schema, Children::resident(vec![column]))
     })?;
     let plan = Arc::new(Plan::unopened(8, root.clone(), Cell::ready(Arc::new(plan))));
     let query = Query {
@@ -1215,9 +1206,8 @@ fn a_pruned_file_before_limit_does_not_fetch_the_suffix() -> VortexResult<()> {
         &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )?;
     let plan = Arc::new(
-        Plan::concat(root.clone(), files)?.with_evidence(Evidence::Zones(Arc::new(move |_| {
-            Some(Cell::ready(zones.clone()))
-        }))),
+        Plan::concat(root.clone(), files)?
+            .with_field_zones(move |_| Some(Cell::ready(zones.clone()))),
     );
     let query = Query {
         filter: Some(small_keys().bind(&root)?),

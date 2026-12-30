@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #include "expr.h"
+#include "duckdb/function/scalar/struct_utils.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -69,15 +70,16 @@ extern "C" duckdb_logical_type duckdb_vx_expr_get_return_type(duckdb_vx_expr ffi
     return reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&expr->GetReturnType()));
 }
 
-extern "C" const char *duckdb_vx_expr_get_bound_column_ref_get_name(duckdb_vx_expr ffi_expr) {
-    if (!ffi_expr) {
-        return nullptr;
-    }
-    auto &expr = reinterpret_cast<Expression *>(ffi_expr)->Cast<BoundColumnRefExpression>();
-    auto str = expr.GetName();
-    auto result = static_cast<char *>(duckdb_malloc(str.size() + 1));
-    memcpy(result, str.c_str(), str.size() + 1);
-    return result;
+extern "C" size_t duckdb_vx_struct_index(duckdb_vx_expr expr) {
+    auto &fn = reinterpret_cast<Expression *>(expr)->Cast<BoundFunctionExpression>();
+    idx_t index;
+    return TryGetStructExtractChildIndex(fn, index) ? index : DConstants::INVALID_INDEX;
+}
+
+extern "C" uint64_t duckdb_vx_expr_scan_column(duckdb_vx_expr ffi_expr) {
+    auto &binding = reinterpret_cast<Expression *>(ffi_expr)->Cast<BoundColumnRefExpression>().Binding();
+    if (binding.table_index.IsValid() || !binding.column_index.IsValid()) return DConstants::INVALID_INDEX;
+    return binding.column_index.GetIndex();
 }
 
 extern "C" duckdb_value duckdb_vx_expr_bound_constant_get_value(duckdb_vx_expr ffi_expr) {

@@ -78,13 +78,12 @@ impl File {
         // to discard this attempt and repeat the piece.
         let op = (self.g, Goal::Reduce(index, lanes));
         let mut ctx = program.ctx.clone();
-        let mut saved = 0;
+        let mut emitted = 0;
         match out {
             Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
                 let mut state = serial.lock();
                 state.accumulate_batch(requests, &batch, &mut ctx)?;
                 program.publish_extrema(&state);
-                saved = rows.len();
             }
             Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
                 // Reserve the batch when it first has rows. At the end a zero
@@ -97,7 +96,6 @@ impl File {
                     )),
                 };
                 acc.accumulate_batch(requests, &batch, &mut ctx)?;
-                saved = rows.len();
                 program.publish_extrema(acc);
             }
             Output::Aggregate { keys, requests, .. } => {
@@ -110,9 +108,8 @@ impl File {
                     return Ok(false);
                 };
                 d.records.group(array.len(), elapsed);
-                saved = rows.len().saturating_sub(array.len() as u64);
+                emitted = array.len() as u64;
                 d.enqueue(
-                    rows.len() as f64,
                     Batch::new(self.base + span.start, RowSet::empty(), array),
                     credit,
                 );
@@ -190,11 +187,12 @@ impl File {
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
                 };
+                emitted = array.len() as u64;
                 batch.array = array;
                 if d.ordered {
-                    pending.lock().push((batch, credit, rows.len() as f64));
+                    pending.lock().push((batch, credit));
                 } else {
-                    d.enqueue(rows.len() as f64, batch, credit);
+                    d.enqueue(batch, credit);
                 }
             }
             // The last row before a limit may put out more than is left of it.
@@ -209,29 +207,26 @@ impl File {
                     let Some(credit) = d.output_credit(op, &output.array, &inputs, park) else {
                         return Ok(false);
                     };
-                    for start in (0..len).step_by(program.batch as usize) {
-                        let end = len.min(start.saturating_add(program.batch as usize));
-                        d.enqueue(
-                            rows.len() as f64 * (end - start) as f64 / len as f64,
-                            output.expanded_slice(start..end)?,
-                            credit.clone(),
-                        );
+                    emitted = len as u64;
+                    let lanes = if emitted / program.batch >= d.workers as u64 || d.workers == 1 {
+                        1
+                    } else {
+                        d.shares(d.workers, Remaining::Delivery)(emitted)
+                    };
+                    let batch = d.batch(emitted, lanes) as usize;
+                    for start in (0..len).step_by(batch) {
+                        let end = len.min(start.saturating_add(batch));
+                        d.enqueue(output.expanded_slice(start..end)?, credit.clone());
                     }
-                    if len as u64 > program.batch {
+                    if len > batch {
                         (d.notify)()
                     }
                 }
             }
         }
-        seat.2.push((
-            (Goal::Groups, 0),
-            rows.len(),
-            saved,
-            rows.len(),
-            rows.len(),
-            now().saturating_sub(begin),
-        ));
-        d.records.handoff(now().saturating_sub(begin));
+        let elapsed = now().saturating_sub(begin);
+        program.rates[&Work(Goal::Groups)].assembled(rows.len(), emitted, elapsed);
+        d.records.handoff(elapsed);
         Ok(true)
     }
     pub(super) fn release_pages(&self, span: &Range<u64>, columns: Range<usize>) {
@@ -243,11 +238,11 @@ impl File {
             .skip(columns.start)
         {
             for j in covering(column, span) {
-                if self.retained[col][j].fetch_sub(1, AcqRel) == 1 {
+                if self.inputs[col][j].retained.fetch_sub(1, AcqRel) == 1 {
                     if let Some(value) = column.2[j].get() {
                         value.lock().take();
                     }
-                    self.inputs[col][j].lock().take();
+                    self.inputs[col][j].lock().input.take();
                 }
             }
         }
@@ -255,11 +250,7 @@ impl File {
 
     // Release inputs after the last host batch.
     pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) {
-        let Strip {
-            decision: strip,
-            projection,
-            ..
-        } = self.strip(i);
+        let strip = &self.strip(i).decision;
         if d.program.query.live() {
             *self.strip(i).reading.lock() = Vec::new();
         }
@@ -277,12 +268,7 @@ impl File {
         if self.ranked {
             d.retry();
         } else {
-            let ahead = self.strip(i).ahead.lock().take();
             d.retired(self.position(i));
-            // A stretch pruned without making a bet says nothing about a wider window.
-            if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
-                d.resize_window(ahead.is_some() && projection.get().is_none());
-            }
         }
         if self.requested(&strip.rows) {
             d.open_spans.fetch_sub(1, Relaxed);
@@ -319,8 +305,8 @@ impl File {
             if let Some(projection) = file.strip(j).projection.get() {
                 let mut outputs = std::mem::take(&mut *projection.pending.lock());
                 outputs.sort_unstable_by_key(|(b, ..)| b.start);
-                for (batch, credit, inputs) in outputs {
-                    d.enqueue(inputs, batch, credit);
+                for (batch, credit) in outputs {
+                    d.enqueue(batch, credit);
                 }
             }
             file.delivered(d);

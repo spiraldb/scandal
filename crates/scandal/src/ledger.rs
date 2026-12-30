@@ -99,7 +99,7 @@ impl Ledger {
         self.update(version, |h| h.sample(rows, cut, full, units, ns));
     }
 
-    // Discount elapsed time and contributing input rows together.
+    // Discount elapsed time and delivered rows together.
     pub fn returned(&self, rows: f64, ns: u64) {
         if rows <= 0. || ns == 0 {
             return;
@@ -107,7 +107,14 @@ impl Ledger {
         let mut h = self.0.lock();
         h.units = h.units * 0.5 + rows;
         h.elapsed = h.elapsed * 0.5 + ns as f64;
-        h.rate = Some(h.elapsed / h.units);
+        h.full = Some(h.elapsed / h.units);
+    }
+
+    // Assembly costs work per input even when it emits no rows.
+    pub(crate) fn assembled(&self, rows: u64, emitted: u64, ns: u64) {
+        let mut h = self.0.lock();
+        h.sample(rows, rows.saturating_sub(emitted), rows, rows, ns);
+        h.emitted += emitted;
     }
 
     pub fn record_width(&self, width: u64) {
@@ -127,9 +134,11 @@ pub(crate) struct History {
     pub opportunities: u64,
     cleared: f64,
     rows: u64,
+    emitted: u64,
     rejected: u64,
     empty: u64,
-    rate: Option<f64>,
+    full: Option<f64>,
+    selected: Option<f64>,
     units: f64,
     elapsed: f64,
 }
@@ -137,12 +146,17 @@ pub(crate) struct History {
 impl History {
     pub fn sample(&mut self, rows: u64, cut: u64, full: u64, units: u64, ns: u64) {
         self.opportunities += 1;
-        self.record(
-            cut as f64 / rows.max(1) as f64,
-            ns,
-            units,
-            self.opportunities,
-        );
+        let hit = cut as f64 / rows.max(1) as f64;
+        self.record(hit, ns, units, self.opportunities);
+        if units > 0 && ns > 0 {
+            let best = if rows == full {
+                &mut self.full
+            } else {
+                &mut self.selected
+            };
+            let rate = ns as f64 / units as f64;
+            *best = Some(best.unwrap_or(rate).min(rate));
+        }
         self.rows += rows;
         self.rejected += cut;
         if rows == cut {
@@ -158,8 +172,6 @@ impl History {
         if units > 0 {
             self.elapsed += ns as f64;
             self.units += units as f64;
-            let rate = ns as f64 / units as f64;
-            self.rate = Some(self.rate.unwrap_or(rate).min(rate));
         }
     }
 
@@ -201,13 +213,28 @@ impl History {
         (self.trials > 0).then(|| self.elapsed / self.trials as f64)
     }
 
+    /// Output rows per input row across completed assemblies.
+    pub(crate) fn output_per_row(&self) -> f64 {
+        if self.rows == 0 {
+            1.
+        } else {
+            self.emitted as f64 / self.rows as f64
+        }
+    }
+
     pub(crate) fn recipe(&self) -> f64 {
         self.elapsed / self.units.max(1.)
     }
 
+    // Borrow the other measurement only until this input has a price.
+    pub(crate) fn test_ns(&self, full: bool) -> f64 {
+        let rate = if full { self.full } else { self.selected };
+        rate.or(self.full).or(self.selected).unwrap_or_default()
+    }
+
     pub(crate) fn filter(&self) -> (Option<f64>, f64, Option<f64>) {
         let settled = (self.trials > 0).then(|| self.empty as f64 / self.trials as f64);
-        (self.rate, self.rejection().0, settled)
+        (self.full, self.rejection().0, settled)
     }
 }
 

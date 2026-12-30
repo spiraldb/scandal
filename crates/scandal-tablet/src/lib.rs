@@ -10,7 +10,7 @@ use std::sync::Arc;
 use scandal::condition::MembershipClause;
 use scandal::condition::{InclusiveUpper, Membership, ZoneColumns, ZoneTable};
 use scandal::format::FileFormat;
-use scandal::plan::{Cell, Children, Codec, ColumnPlan, Evidence, Plan, Span, Step};
+use scandal::plan::{Cell, Children, Codec, ColumnPlan, Plan, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
@@ -167,9 +167,9 @@ fn table(file: File, groups: &[Group]) -> VortexResult<Plan> {
         &mut ExecutionCtx::new(scandal::session::new_scan_session()),
     )?;
     let zones = Cell::ready(zones);
-    Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
+    Ok(plan.with_field_zones(move |path| {
         matches!(path, [field] if field.0 == 0).then(|| zones.clone())
-    }))))
+    }))
 }
 
 fn bits(b: &[u8], rows: usize) -> VortexResult<vortex_array::ArrayRef> {
@@ -233,9 +233,8 @@ fn group(file: File, g: &Group) -> VortexResult<Plan> {
         Ok(Step::Ready(table.with_membership(set), b.len()))
     });
     let values = ColumnPlan::dict(Arc::new(codes), Arc::new(entries))?;
-    let city = ColumnPlan::nullable(Arc::new(values), flags(g.present)?)?.with_evidence(
-        Evidence::Membership(Arc::new(move |p| p.is_empty().then(|| vocabulary.clone()))),
-    );
+    let city = ColumnPlan::nullable(Arc::new(values), flags(g.present)?)?
+        .with_membership(move |p| p.is_empty().then(|| vocabulary.clone()));
     let decoder = Arc::new(PriceDecoder);
     let price = file.pages(
         n,

@@ -3,6 +3,26 @@
 use super::*;
 
 impl File {
+    pub(super) fn retire_maps(&self, strips: Range<usize>, late: Option<&Program>, delivery: bool) {
+        for j in strips {
+            for maps in self.maps(j) {
+                let left = if delivery {
+                    &maps.delivering
+                } else {
+                    &maps.left
+                };
+                if left.fetch_sub(1, AcqRel) == 1 {
+                    self.tables.lock().bounds.retire(&maps.range, late);
+                    if late.is_some() {
+                        for table in &maps.cold {
+                            table.args.lock().clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
         push(((self.g, op), None), r)
     }
@@ -42,7 +62,6 @@ impl File {
         fields: &mut Fields,
         ranked: bool,
         i: usize,
-        hits: Option<RowSet>,
     ) -> VortexResult<()> {
         let program = &d.program;
         let Strip {
@@ -54,9 +73,7 @@ impl File {
         if strip.decided().is_some() {
             return Ok(());
         }
-        if let Some(hits) = hits {
-            state.0 = state.0.intersect(&hits);
-        }
+        self.review(d, i, &mut state, false)?;
         while !state.0.is_empty() && !state.1.is_empty() {
             let Some((best, ticket)) = self.pick(d, i, &mut state, Some(fields)) else {
                 return Ok(());
@@ -67,24 +84,24 @@ impl File {
             let id = state.1[best];
             if !state.2[id.0 as usize].entries {
                 self.dictionary(d, i, id, &mut state.0)?;
+                let (live, _, seen, ..) = &mut *state;
+                seen[id.0 as usize].restrict(live);
             }
             if self.g == 0 && i == 0 {
                 d.records.order[state.1.len() - 1].store(id.0 as usize + 1, Relaxed);
             }
-            state.1.remove(best);
             let test = program.query.conditions.get(id);
             // Ranking is itself the last exact key test. Buying the keys
             // twice also conceals the last round of reads from overlap.
             if d.top.is_some()
                 && test.is_advice()
-                && (state.1.is_empty()
+                && (state.1.len() == 1
                     || id == program.query.conditions.iter().last().unwrap().id())
             {
+                state.1.remove(best);
                 continue;
             }
-            let needed = state
-                .0
-                .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+            let needed = state.2[id.0 as usize].needed(&state.0).clone();
             drop(state);
             return self.require(
                 d,
@@ -119,6 +136,33 @@ impl File {
             self.signal(d, push, i, Goal::Rank);
             return Ok(());
         }
+        // An already resident projected key can settle a late bound without
+        // a trip. Otherwise request all projection pages together.
+        if !state.0.is_empty() && !d.projected_keys.is_empty() {
+            let keys = d
+                .projected_keys
+                .iter()
+                .copied()
+                .filter(|&col| {
+                    self.live_pages(col, &strip.rows, &state.0).all(|j| {
+                        let page = &self.cols[col].2[j];
+                        page.get().is_some()
+                            || page.rows.start >= strip.rows.start
+                                && page.rows.end <= strip.rows.end
+                                && self.inputs[col][j]
+                                    .lock()
+                                    .input
+                                    .as_ref()
+                                    .is_some_and(Inputs::resident_array)
+                    })
+                })
+                .collect::<smallvec::SmallVec<[_; 2]>>();
+            if !keys.is_empty() {
+                let live = state.0.clone();
+                drop(state);
+                return self.require(d, push, fields, (Goal::Advice, i, None), &keys, &live);
+            }
+        }
         self.settle(d, push, fields, i, state)
     }
 
@@ -135,11 +179,7 @@ impl File {
         let strip = &self.strip(i).decision;
         let mut need = vec![];
         for &col in columns {
-            for j in covering(&cols[col], &strip.rows) {
-                if needed.overlaps_range(cols[col].2[j].rows.clone()) {
-                    need.push((col, j))
-                }
-            }
+            need.extend(self.live_pages(col, &strip.rows, needed).map(|j| (col, j)));
         }
         self.strip(i).missing.store(need.len(), Release);
         if need.is_empty() {
@@ -229,7 +269,6 @@ impl File {
         let mut replaced = vec![];
         let mut state = state;
         let (cols, projected, strip) = (&self.cols, self.known.len(), &self.strip(i).decision);
-        let early = self.rows > 0 && d.advice.contains(&true);
         let mut ready = vec![];
         let ends = if d.prefix && !state.0.is_empty() {
             d.program.output_ends(self, self.strip(i), &state.0)?
@@ -278,16 +317,6 @@ impl File {
         if !state.0.is_empty() && state.0.len() < strip.rows.end - strip.rows.start {
             self.compact(d, i, &state.0, None, &mut replaced)?;
         }
-        if early {
-            let n: usize = d
-                .advice
-                .iter()
-                .enumerate()
-                .filter(|(_, yes)| **yes)
-                .map(|(col, _)| covering(&cols[col], &strip.rows).count())
-                .sum();
-            self.strip(i).missing.store(n + 1, Release);
-        }
         strip
             .claim
             .get()
@@ -299,31 +328,17 @@ impl File {
             .map(|p| p.rows.end)
             .max()
             .unwrap_or(strip.rows.end);
-        // Advice holding the last of these pages may itself straddle
-        // another decision. No independent projection extends this path.
-        let required = if early {
-            let last = self
-                .strips
-                .partition_point(|(r, _)| r.start < required)
-                .saturating_sub(1);
-            let row = self.strips[last].0.end.saturating_sub(1);
-            d.advice
-                .iter()
-                .enumerate()
-                .filter(|(_, yes)| **yes)
-                .map(|(col, _)| cols[col].2[page_at(&cols[col], row)].rows.end)
-                .fold(required, u64::max)
+        // An undecided test occupies one worker. A settled projection
+        // can already give independent batches to several workers.
+        let end = self.position(i) + (required - strip.rows.start);
+        let batches = if d.streaming() && matches!(d.program.query.output(), Output::Project(_)) {
+            (state.0.len() / d.program.batch).min(d.workers as u64) as usize
         } else {
-            required
+            0
         };
-        self.strip(i)
-            .mark
-            .store(self.position(i) + (required - strip.rows.start), Release);
+        self.strip(i).mark.set((end, batches)).unwrap();
         if !self.ranked && !state.0.is_empty() {
             for (col, c) in cols[..projected].iter().enumerate() {
-                if early && !d.advice[col] {
-                    continue;
-                }
                 for j in covering(c, &strip.rows) {
                     if c.2[j].rows.end > strip.rows.end
                         && state.0.overlaps_range(c.2[j].rows.clone())
@@ -336,22 +351,12 @@ impl File {
         drop(state);
         drop(cancelled);
         drop(replaced);
-        let end = if last { self.by_strip.len() } else { i + 1 };
-        for j in i..end {
-            for maps in self.maps(j) {
-                if maps.left.fetch_sub(1, AcqRel) == 1 {
-                    self.tables.lock().bounds.retire(&maps.range);
-                }
-            }
-        }
-        if early {
-            let (early, late) = ready.into_iter().partition(|(col, _)| d.advice[*col]);
-            *self.strip(i).deferred.lock() = late;
-            ready = early;
-            if self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {
-                self.send(push, Goal::Advice, i..i + 1)
-            }
-        }
+        let late = (d.streaming() && d.speculative).then_some(&d.program);
+        self.retire_maps(
+            i..if last { self.by_strip.len() } else { i + 1 },
+            late,
+            false,
+        );
         for (col, run) in ready {
             for j in run {
                 let page = &cols[col].2[j];
@@ -362,8 +367,8 @@ impl File {
                         .0
                         .overlaps_range(page.rows.clone())
                 });
-                if !used && !d.advice[col] {
-                    // No decode or advice to resume. Pay down the users here
+                if !used {
+                    // No decode to resume. Pay down the users here
                     // instead of queuing one empty turn per projected page.
                     for k in self.users(page) {
                         self.projected(d, push, k);
@@ -373,10 +378,15 @@ impl File {
                 if d.program.winner_only(col) {
                     // Borrow any provisional slots before releasing the hint.
                     let input = self.page_input(col, j, Some(&self.live_rows(page)))?;
-                    let previous = self.inputs[col][j].lock().replace(input);
+                    let previous = self.inputs[col][j].lock().input.replace(input);
                     drop(previous);
                 }
-                self.payload(push, fields, col, j, used);
+                page.require(
+                    (None, j, None),
+                    &mut fields.wants,
+                    &Want::Page(col, j, true),
+                    |u| self.resume(push, u, col),
+                );
             }
         }
         d.promoted();
@@ -390,24 +400,5 @@ impl File {
             self.signal(d, push, i + 1, Goal::Rank)
         }
         Ok(())
-    }
-    pub(super) fn payload(
-        &self,
-        push: &SendWork<'_>,
-        fields: &mut Fields,
-        col: usize,
-        j: usize,
-        used: bool,
-    ) {
-        if used {
-            self.cols[col].2[j].require(
-                (None, j, None),
-                &mut fields.wants,
-                &Want::Page(col, j, true),
-                |u| self.resume(push, u, col),
-            )
-        } else {
-            self.send(push, Goal::Emit(col), j..j + 1)
-        }
     }
 }

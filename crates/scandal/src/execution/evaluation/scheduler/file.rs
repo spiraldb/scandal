@@ -1,5 +1,4 @@
-//! A file is installed once, when its footer finishes. Only the planning
-//! turn installs page inputs. The last handoff releases the file.
+//! A file is installed once, when its footer finishes. The last handoff releases it.
 use super::*;
 #[path = "memory.rs"]
 pub(super) mod memory;
@@ -12,15 +11,15 @@ mod decide;
 #[path = "reduce.rs"]
 mod reduce;
 
-#[path = "evidence.rs"]
-mod evidence;
 #[path = "finish.rs"]
 mod finish;
+#[path = "inputs.rs"]
+mod inputs;
 #[path = "price.rs"]
 pub(super) mod price;
 #[path = "winners.rs"]
 pub(super) mod winners;
-pub(super) use evidence::Inputs;
+pub(super) use inputs::Inputs;
 
 #[path = "order.rs"]
 pub(super) mod order;
@@ -31,6 +30,7 @@ pub(super) mod order;
 pub(super) struct Maps {
     range: Range<u64>,
     cold: Vec<Table>,
+    delivering: AtomicUsize,
     left: AtomicUsize,
 }
 
@@ -43,6 +43,70 @@ struct Table {
     args: Mutex<Args>,
     buyer: Mutex<std::sync::Weak<Purchase>>,
     installed: AtomicBool,
+}
+
+struct PlanInputs<T = Inputs> {
+    slot: crate::values::Mutex<PageInput<T>>,
+    retained: AtomicUsize,
+}
+
+// A neighbour can supply an edge before the first charge. Decode can
+// later take the input out of the slot without reopening installation.
+struct PageInput<T> {
+    input: Option<T>,
+    charged: bool,
+}
+
+impl<T> PlanInputs<T> {
+    fn new(users: usize) -> Self {
+        Self {
+            slot: crate::values::Mutex::new(PageInput {
+                input: None,
+                charged: false,
+            }),
+            retained: AtomicUsize::new(users),
+        }
+    }
+
+    fn lock(&self) -> crate::values::MutexGuard<'_, PageInput<T>> {
+        crate::values::lock(&self.slot)
+    }
+
+    fn install(
+        &self,
+        make: impl FnOnce() -> VortexResult<T>,
+    ) -> VortexResult<Option<crate::values::MutexGuard<'_, PageInput<T>>>> {
+        let mut slot = self.lock();
+        if slot.charged {
+            return Ok(None);
+        }
+        if slot.input.is_none() {
+            slot.input = Some(make()?);
+        }
+        slot.charged = true;
+        Ok(Some(slot))
+    }
+}
+
+#[cfg(all(test, scandal_loom, feature = "loom"))]
+mod models {
+    use super::PlanInputs;
+    use loom::{sync::Arc, thread};
+
+    #[test]
+    fn loom_shared_page_install() {
+        loom::model(|| {
+            let page = Arc::new(PlanInputs::new(2));
+            let require = |p: Arc<PlanInputs<u8>>| {
+                let charged = p.install(|| Ok(42)).unwrap().is_some();
+                assert_eq!(p.lock().input, Some(42));
+                charged
+            };
+            let other = page.clone();
+            let worker = thread::spawn(move || require(other));
+            assert_ne!(require(page), worker.join().unwrap());
+        });
+    }
 }
 
 pub(super) struct File {
@@ -64,9 +128,7 @@ pub(super) struct File {
     unvisited: AtomicUsize,
     remaining: AtomicUsize,
     inputs: Vec<Vec<PlanInputs>>,
-    retained: Vec<Vec<AtomicUsize>>,
     selected: Option<RowSet>,
-    conditions: usize,
     ranked: bool,
     pub(super) scope: Scope,
 }
@@ -97,22 +159,43 @@ pub(crate) struct Strip {
     left: AtomicUsize,
     projection: OnceLock<Projection>,
     reading: Mutex<Vec<Option<Arc<Frozen>>>>,
-    deferred: Mutex<Vec<(usize, Range<usize>)>>,
     ahead: Mutex<Option<bool>>,
-    mark: Arc<AtomicU64>,
+    mark: Mark,
     gate: AtomicUsize,
 }
 
+// Price only the work still divisible at this point.
+enum Remaining {
+    Tests(u64),
+    Assembly(u64),
+    Delivery,
+}
+
 impl Scheduler {
-    // During description we can still divide row tests. At projection the
-    // survivors are exact and existing host batches need only dispatch.
-    fn shares(&self, lanes: usize, before_tests: bool, setup: u64) -> impl Fn(u64) -> usize {
+    fn shares(&self, lanes: usize, remaining: Remaining) -> impl Fn(u64) -> usize {
         let program = &self.program;
-        let groups = program.rates[&Work(Goal::Groups)].get(0);
-        let (rate, saved, _) = groups.filter();
-        let mut cpu = rate.unwrap_or(1.);
-        let mut turns = 2; // assembly and delivery
-        if before_tests {
+        let turn = self.cover().0 as f64;
+        let movement = match self.movement.load(Relaxed) {
+            0 => 1_000.,
+            ns => ns as f64,
+        };
+        // Until a batch has been made use the current setup time. A coarse
+        // clock can give every step within a turn the same timestamp.
+        let (mut cpu, mut turns, assembly, saved) = match remaining {
+            Remaining::Delivery => (0., 1, 0., 0.),
+            Remaining::Tests(setup) | Remaining::Assembly(setup) => {
+                let groups = program.rates[&Work(Goal::Groups)].get(0);
+                let (rate, saved, _) = groups.filter();
+                let setup = if setup == 0 { movement } else { setup as f64 };
+                (
+                    rate.unwrap_or(1.),
+                    2,
+                    groups.mean_ns().unwrap_or(setup),
+                    saved,
+                )
+            }
+        };
+        if let Remaining::Tests(_) = remaining {
             for c in program.query.conditions.iter() {
                 if c.page_test().is_none() {
                     cpu += program.rates[&Work(Goal::Test(c.id()))]
@@ -124,19 +207,6 @@ impl Scheduler {
                 turns += 1;
             }
         }
-        // A turn decoding a page says nothing about the fixed cost of
-        // assembling a batch. Until a batch has been made use the current
-        // setup time. Until the host returns use the same estimate for it.
-        let turn = self.cover().0 as f64;
-        let movement = match self.movement.load(Relaxed) {
-            0 => 1_000.,
-            ns => ns as f64,
-        };
-        // A coarse clock can give every step within a turn the same
-        // timestamp. Use one dispatch for unresolved setup too.
-        let assembly = groups
-            .mean_ns()
-            .unwrap_or(if setup == 0 { movement } else { setup as f64 });
         let host = match self.host.load(Relaxed) {
             0 => assembly,
             ns => ns as f64,
@@ -144,21 +214,23 @@ impl Scheduler {
         let dispatch = movement * turns as f64;
         let ready = self.scan.stock() as f64 * turn + self.output.len() as f64 * host;
         let workers = self.workers as f64;
-        let output = if before_tests {
-            0.
+        let (output, extra) = if let Remaining::Tests(_) = remaining {
+            (0., assembly + host)
         } else if program.query.is_aggregate() {
-            1. - saved
+            (1. - saved, assembly + host)
         } else {
-            // A projection also divides the host's row work. Its elapsed
-            // return still charges the extra batch in full. Start at one
-            // operation per projected column.
-            let input = &program.query.input;
-            cpu += program.rates[&Work(Goal::Host)]
-                .get(0)
-                .filter()
-                .0
-                .unwrap_or(input.columns.len() as f64);
-            1.
+            // Once measured per row, drain time is divisible work. Charging
+            // it again per new batch would penalize splitting a slow return.
+            let rate = program.rates[&Work(Goal::Host)].get(0).filter().0;
+            cpu += rate.unwrap_or(program.query.input.columns.len() as f64);
+            (
+                1.,
+                if rate.is_some() {
+                    assembly
+                } else {
+                    assembly + host
+                },
+            )
         };
         move |rows| {
             let work = rows as f64 * cpu;
@@ -169,9 +241,14 @@ impl Scheduler {
                 (ready + work) / workers,
                 dispatch,
                 batches,
-                assembly + host,
+                extra,
             )
         }
+    }
+
+    // Bound a worker's share by the host's maximum output rows.
+    fn batch(&self, rows: u64, lanes: usize) -> u64 {
+        rows.div_ceil(lanes as u64).clamp(1, self.program.batch)
     }
 
     #[expect(
@@ -203,7 +280,7 @@ impl Scheduler {
             {
                 Event::rows_considered.add(program.plan.rows());
                 self.scan.partition().finish();
-                self.enqueue(0., Batch::new(0, RowSet::empty(), answer), credit);
+                self.enqueue(Batch::new(0, RowSet::empty(), answer), credit);
             }
             return Ok(());
         }
@@ -228,10 +305,19 @@ impl Scheduler {
         let opening = self.opening[g].lock().take();
         let (opening, mut tables) = match opening {
             Some((root, args, scope, t)) => (Some((root, args, scope)), *t),
-            None => (None, plan::Tables::default()),
+            None => (
+                None,
+                plan::Tables {
+                    catalog: Some(self.groups[g].clone()),
+                    ..Default::default()
+                },
+            ),
         };
         let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty)
-            || catalog.excludes(program, base..end, &mut tables)?;
+            || program
+                .judge(&mut tables)?
+                .iter()
+                .any(|(proof, ..)| proof.reject.len() == end - base);
         if !skip {
             for key in catalog.scope.orders() {
                 tables.declare(program, 0..end - base, key);
@@ -423,7 +509,7 @@ impl Scheduler {
                 }) else {
                     return Ok(());
                 };
-                self.enqueue(0., Batch::new(base, RowSet::empty(), answer), credit);
+                self.enqueue(Batch::new(base, RowSet::empty(), answer), credit);
             }
         }
         if program.query.conditions.is_empty() {
@@ -435,7 +521,7 @@ impl Scheduler {
         // wave of work as if it ran alongside the first.
         let lanes = self.workers / self.spans(strips.len()).max(1);
         if lanes > 1 && rows > 0 {
-            let share = self.shares(lanes, true, elapsed());
+            let share = self.shares(lanes, Remaining::Tests(elapsed()));
             strips = strips
                 .into_iter()
                 .flat_map(|r| {
@@ -455,10 +541,9 @@ impl Scheduler {
             .ancestors()
             .filter(|c| rows > 0 && matches!(c.plan.shape(), Shape::Concat { .. }))
             .flat_map(|c| {
-                c.plan.evidence().iter().filter_map(move |e| match e {
-                    crate::plan::Evidence::Index(index) => Some((0..rows, index.clone(), Some(c))),
-                    _ => None,
-                })
+                c.plan
+                    .indexes()
+                    .map(move |index| (0..rows, index.clone(), Some(c)))
             });
         for (range, index, parent) in tables
             .indexes
@@ -574,6 +659,7 @@ impl Scheduler {
                     .inspect(|&i| by_strip[i].push(Arc::downgrade(&entry.maps)))
                     .count();
                 entry.maps.left.store(n, Relaxed);
+                entry.maps.delivering.store(n, Relaxed);
             }
         }
         let through = AtomicUsize::new(strips.len());
@@ -582,17 +668,13 @@ impl Scheduler {
             .take(program.query.projected)
             .map(|c| c.2.clone())
             .collect();
-        let users: Vec<Vec<_>> = cols
+        let inputs = cols
             .iter()
             .map(|c| {
                 c.2.iter()
-                    .map(|p| AtomicUsize::new(overlaps(&strips, &p.rows).count()))
+                    .map(|p| PlanInputs::new(overlaps(&strips, &p.rows).count()))
                     .collect()
             })
-            .collect();
-        let inputs = cols
-            .iter()
-            .map(|c| c.2.iter().map(|_| PlanInputs::default()).collect())
             .collect();
         let file = Arc::new(File {
             visits: OnceLock::new(),
@@ -606,7 +688,6 @@ impl Scheduler {
             cols,
             known,
             through,
-            retained: users,
             inputs,
             tables: Mutex::new(tables),
             by_strip,
@@ -615,7 +696,6 @@ impl Scheduler {
             strips,
             proofs,
             selected: selected_rows,
-            conditions: program.query.conditions.iter().count(),
             ranked: self.top.is_some(),
             scope,
         });
@@ -669,13 +749,12 @@ impl File {
                     rows: range,
                     claim: OnceLock::new(),
                 },
-                state: Mutex::new((live, vec![], vec![Seen::default(); self.conditions], None)),
+                state: Mutex::new((live, vec![], vec![], None, Default::default())),
                 // The final selection is one more input to the projection.
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
                 projection: Default::default(),
                 reading: Default::default(),
-                deferred: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
                 missing: Default::default(),
@@ -709,6 +788,16 @@ impl File {
         }
     }
 
+    fn live_pages<'a>(
+        &'a self,
+        col: usize,
+        span: &Range<u64>,
+        live: &'a RowSet,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let column = &self.cols[col];
+        covering(column, span).filter(move |&j| live.overlaps_range(column.2[j].rows.clone()))
+    }
+
     fn page_input(&self, col: usize, j: usize, selected: Option<&RowSet>) -> VortexResult<Inputs> {
         let column = &self.cols[col];
         let page = &column.2[j];
@@ -725,26 +814,34 @@ impl File {
         }
         Inputs::new(node, base, &rows, &self.scope)
     }
-    fn install(&self, d: &Scheduler, i: usize) -> VortexResult<usize> {
+    fn install(&self, d: &Scheduler, i: usize, active: &[ConditionId]) -> VortexResult<usize> {
         let span = &self.strips[i].0;
         let cols = &self.cols;
         let mut charge = 0;
         let (mut object, mut start, mut end) = (None, u64::MAX, 0);
         for (col, column) in cols.iter().enumerate() {
-            if d.program.winner_only(col) {
+            // Only install and charge a page when its first consumer appears.
+            let tests = &d.program.query.conditions;
+            if d.program.winner_only(col)
+                || (d.streaming()
+                    && col >= self.known.len()
+                    && !active
+                        .iter()
+                        .any(|&id| tests.get(id).input.columns.contains(&col)))
+            {
                 continue;
             }
             let [read, made] = d.grown[col].each_ref().map(|n| n.load(Relaxed) as usize);
             for j in covering(column, span) {
-                let page = &column.2[j];
-                if page.rows.start < span.start || page.get().is_some() {
+                let page = &self.inputs[col][j];
+                // A neighbour can install the slot to share an edge before its first use.
+                if column.2[j].get().is_some() {
                     continue;
                 }
-                let mut input = self.inputs[col][j].lock();
-                if input.is_none() {
-                    *input = Some(self.page_input(col, j, None)?);
-                }
-                let input = input.as_ref().unwrap();
+                let Some(input) = page.install(|| self.page_input(col, j, None))? else {
+                    continue;
+                };
+                let input = input.input.as_ref().unwrap();
                 for (addr, _) in &input.args[..input.direct] {
                     if *object.get_or_insert(addr.span.object) != addr.span.object {
                         continue;
@@ -768,8 +865,7 @@ impl File {
         push: &SendWork<'_>,
         fields: &mut Fields,
     ) -> VortexResult<()> {
-        let (program, goal) = (&d.program, Goal::Visible);
-        let tests = &program.query.conditions;
+        let goal = Goal::Visible;
         // A hint can shrink a selection, but the ordinary admission
         // window already bounds that risk. Only an ordered cutoff
         // can make the next stretch unnecessary by position alone.
@@ -786,8 +882,10 @@ impl File {
                 return Ok(());
             }
 
-            // A prediction can shorten this refill. Only host pulls and makers spend.
-            room = room.saturating_sub(self.install(d, i)?);
+            let mut state = self.strip(i).state.lock();
+            self.review(d, i, &mut state, false)?;
+            room = room.saturating_sub(self.install(d, i, &state.1)?);
+            drop(state);
             // Planning walks each stretch once, including on a reordered visit.
             self.unvisited.fetch_sub(1, Relaxed);
             let pos = self.position(i);
@@ -797,7 +895,7 @@ impl File {
                 if d.speculative
                     && path
                         .first_key_value()
-                        .is_some_and(|(_, head)| pos >= head.load(Acquire))
+                        .is_some_and(|(_, head)| head.get().is_none_or(|&(end, _)| pos >= end))
                 {
                     *strip.ahead.lock() = Some(false);
                 }
@@ -818,25 +916,7 @@ impl File {
                 d.advance(self.g + 1, expose)
             }
 
-            tests.refresh();
-            let version = d.proof_version();
-            // The same resident evidence can exclude a different set of pages after a delivery.
-            let mut proofs = self.proofs.load_full().unwrap();
-            if proofs.0 != version {
-                let mut tables = self.tables.lock();
-                proofs = program.judge(&mut tables)?;
-                self.proofs.store(Some(proofs.clone()));
-            }
-            let mut state = self.strip(i).state.lock();
-            for (id, accept, reject) in &proofs.1 {
-                state.2[id.0 as usize].generation = tests.get(*id).revision();
-                state.0 = state.0.difference(reject);
-                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
-                    state.1.push(*id)
-                }
-            }
-            drop(state);
-            self.choose(d, push, fields, goal == Goal::Rank, i, None)?;
+            self.choose(d, push, fields, false, i)?;
             if self.visits.get().is_some() {
                 break;
             }
@@ -845,33 +925,6 @@ impl File {
             {
                 expose(self.g, goal, i + 1, self.at + span.end);
                 break;
-            }
-        }
-        Ok(())
-    }
-
-    fn release_payload(
-        &self,
-        d: &Scheduler,
-        push: &SendWork<'_>,
-        fields: &mut Fields,
-        seat: &mut Seat,
-        now: &dyn Fn() -> u64,
-        i: usize,
-    ) -> VortexResult<()> {
-        let cols = &self.cols;
-        let ready = std::mem::take(&mut *self.strip(i).deferred.lock());
-        for (col, run) in ready {
-            for j in run {
-                let page = &cols[col].2[j];
-                let mut used = false;
-                for k in self.users(page) {
-                    used |= self
-                        .current(d, k, seat, now)?
-                        .0
-                        .overlaps_range(page.rows.clone());
-                }
-                self.payload(push, fields, col, j, used);
             }
         }
         Ok(())
@@ -904,7 +957,7 @@ impl File {
                 }
                 Goal::Entries => {
                     self.apply_entries(d, i, ticket.as_ref().unwrap(), now)?;
-                    self.choose(d, push, fields, false, i, None)?;
+                    self.choose(d, push, fields, false, i)?;
                 }
                 Goal::Rank if d.top.is_some() => self.compete(d, push, i, seat)?,
                 Goal::Winners => {
@@ -914,7 +967,7 @@ impl File {
                 }
                 Goal::Rank => {
                     if i < self.through.load(Acquire) {
-                        self.choose(d, push, fields, goal == Goal::Rank, i, None)?
+                        self.choose(d, push, fields, goal == Goal::Rank, i)?
                     }
                 }
                 Goal::Visible => return self.plan(d, i, expose, push, fields),
@@ -925,21 +978,21 @@ impl File {
                     let selected = self
                         .users(page)
                         .map(|j| {
-                            self.current(d, j, seat, now)
+                            self.current(d, goal, j, seat, now)
                                 .map(|r| r.0.intersect(&RowSet::from_range(page.rows.clone())))
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
                     let mut slot = self.inputs[col][i].lock();
                     if rows.is_empty() {
-                        let stale = slot.take();
+                        let stale = slot.input.take();
                         drop(slot);
                         drop(stale);
                         page.land(Mutex::new(None), |user| self.resume(push, user, col));
                         continue;
                     }
                     if matches!(goal, Goal::Field(_)) {
-                        let mut input = slot.take().unwrap();
+                        let mut input = slot.input.take().unwrap();
                         drop(slot);
                         let start = now();
                         input.refine(d, col, &rows, &self.scope)?;
@@ -951,13 +1004,13 @@ impl File {
                             1,
                             now().saturating_sub(start),
                         ));
-                        *self.inputs[col][i].lock() = Some(input);
+                        self.inputs[col][i].lock().input = Some(input);
                         fields.wants.push(Want::Page(col, i, true));
                         continue;
                     }
                     let n = rows.len();
                     let [read, made] = d.grown[col].each_ref().map(|n| n.load(Relaxed));
-                    let input = slot.as_ref().unwrap();
+                    let input = slot.input.as_ref().unwrap();
                     let bytes = input
                         .args
                         .iter()
@@ -982,7 +1035,7 @@ impl File {
                     else {
                         continue;
                     };
-                    let mut input = self.inputs[col][i].lock().take().unwrap();
+                    let mut input = self.inputs[col][i].lock().input.take().unwrap();
                     let start = now();
                     let read = crate::reads::indexed(&input.args);
                     let mut at = Arrived::new(&read, &program.ctx, &self.scope);
@@ -1002,7 +1055,7 @@ impl File {
                         drop(at);
                         drop(read);
                         input.args.extend(self.scope.keyed(missing).0);
-                        *self.inputs[col][i].lock() = Some(input);
+                        self.inputs[col][i].lock().input = Some(input);
                         fields.wants.push(Want::Page(col, i, true));
                         continue;
                     };
@@ -1014,7 +1067,7 @@ impl File {
                         let PageData { array, held, .. } = value.as_mut().unwrap();
                         // Scalars consume the selection without splitting it into host batches.
                         if col < self.known.len()
-                            && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
+                            && (n > program.batch || self.inputs[col][i].retained.load(Relaxed) > 1)
                             && !matches!(program.query.output(), Output::Aggregate { keys, .. } if keys.is_empty())
                         {
                             #[cfg(test)]
@@ -1031,7 +1084,7 @@ impl File {
                                     // Retry with the measured size and the same landed reads.
                                     input.retry_bytes = n;
                                     input.args = args.clone();
-                                    *self.inputs[col][i].lock() = Some(input);
+                                    self.inputs[col][i].lock().input = Some(input);
                                     after.delay((op, None), i)
                                 })
                             })
@@ -1054,22 +1107,22 @@ impl File {
                     // Elements at the edge of a page belong to its neighbour too.
                     if !edges.is_empty() || !edge_cells.is_empty() {
                         for near in [i.wrapping_sub(1), i + 1] {
-                            let Some(slot) = self.inputs[col].get(near) else {
+                            let Some(next) = self.inputs[col].get(near) else {
                                 continue;
                             };
-                            let mut slot = slot.lock();
+                            let mut slot = next.lock();
                             // The next list page may belong to a later refill. Give
                             // its shared edge a home before dropping the last reference.
                             if near > i
-                                && slot.is_none()
+                                && slot.input.is_none()
                                 && self
                                     .users(&cols[col].2[near])
                                     .next()
                                     .is_some_and(|k| self.strips[k].1.get().is_none())
                             {
-                                *slot = Some(self.page_input(col, near, None)?);
+                                slot.input = Some(self.page_input(col, near, None)?);
                             }
-                            if let Some(other) = slot.as_mut() {
+                            if let Some(other) = slot.input.as_mut() {
                                 other.held.extend(edge_cells.iter().cloned());
                                 other
                                     .args
@@ -1083,29 +1136,31 @@ impl File {
                         continue;
                     }
                     let state = &self.strip(i).state;
+                    let c = tests.get(id);
+                    tests.refresh();
                     let facts = self.proofs.load();
-                    let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
-                    let live = state.lock().0.clone();
-                    let under = live.difference(accepted);
-                    if under.is_empty() {
-                        self.choose(
-                            d,
-                            push,
-                            fields,
-                            goal == Goal::Rank,
-                            i,
-                            Some(accepted.clone()),
-                        )?;
+                    let proofs = facts.as_ref().unwrap();
+                    let mut guard = state.lock();
+                    // Keep the test pending until its pages match the verdict we will use.
+                    if guard.2[id.0 as usize].generation != c.revision()
+                        || guard.4.as_ptr() != Arc::as_ptr(proofs)
+                    {
+                        drop(guard);
+                        self.choose(d, push, fields, false, i)?;
                         continue;
                     }
-                    let c = tests.get(id);
-                    let version = c.revision();
+                    guard.1.retain(|&pending| pending != id);
+                    let under = guard.2[id.0 as usize]
+                        .maybe
+                        .take()
+                        .map_or_else(|| guard.0.clone(), |(_, rows)| rows);
+                    drop(guard);
+                    if under.is_empty() {
+                        self.choose(d, push, fields, false, i)?;
+                        continue;
+                    }
                     let hits = match program.test_rows(
-                        (
-                            id,
-                            facts.as_ref().unwrap().2[id.0 as usize].as_ref(),
-                            ticket,
-                        ),
+                        (id, proofs[id.0 as usize].1.as_ref(), ticket),
                         self,
                         self.strip(i),
                         &under,
@@ -1127,33 +1182,19 @@ impl File {
                     if c.is_advice() {
                         program.publish_samples(&mut seat.2);
                     }
-                    let before =
-                        std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
-                    if c.is_advice()
-                        && version > before
-                        && hits.is_empty()
-                        && under.len() == live.len()
-                        && let Some(lost) = self.strip(i).ahead.lock().as_mut()
-                    {
-                        *lost = true;
+                    let mut guard = state.lock();
+                    if under.len() != hits.len() {
+                        guard.0 = guard.0.difference(&under.difference(&hits));
                     }
-                    self.choose(
-                        d,
-                        push,
-                        fields,
-                        goal == Goal::Rank,
-                        i,
-                        Some(hits.union(accepted)),
-                    )?
+                    drop(guard);
+                    self.choose(d, push, fields, false, i)?
                 }
                 Goal::Advice => {
-                    self.release_payload(d, push, fields, seat, now, i)?;
+                    let state = self.current(d, goal, i, seat, now)?;
+                    self.settle(d, push, fields, i, state)?;
                 }
                 Goal::Emit(col) => {
                     for j in self.users(&cols[col].2[i]) {
-                        if d.advice[col] && self.strip(j).missing.fetch_sub(1, AcqRel) == 1 {
-                            self.release_payload(d, push, fields, seat, now, j)?;
-                        }
                         self.projected(d, push, j);
                     }
                 }
@@ -1171,7 +1212,6 @@ impl File {
                                 continue;
                             };
                             d.enqueue(
-                                0.,
                                 Batch::new(self.base, RowSet::empty(), answer.clone()),
                                 credit,
                             );
@@ -1179,8 +1219,17 @@ impl File {
                     }
                     // Transfer the survivors under the same lock as late advice.
                     // Neighbours now see no demand, even while output is parked.
-                    let live =
-                        std::mem::replace(&mut self.current(d, i, seat, now)?.0, RowSet::empty());
+                    let live = std::mem::replace(
+                        &mut self.current(d, goal, i, seat, now)?.0,
+                        RowSet::empty(),
+                    );
+                    if d.streaming() && d.speculative {
+                        self.retire_maps(i..i + 1, None, true);
+                    }
+                    if !self.ranked && self.requested(&self.strip(i).decision.rows) {
+                        let lost = self.strip(i).ahead.lock().take() == Some(true);
+                        d.resize_window(lost);
+                    }
                     if live.is_empty() {
                         self.retire(d, push, i);
                         continue;
@@ -1190,6 +1239,7 @@ impl File {
                     let split = match out {
                         Output::Project(_) => true,
                         Output::Aggregate { .. } => !d.ordered,
+                        // The output ranks are known after expansion.
                         Output::Unnest(_) => false,
                     };
                     let mut lanes = if d.prefix || !split {
@@ -1200,12 +1250,11 @@ impl File {
                         d.workers.saturating_sub(d.scan.stock()).max(1)
                     };
                     if lanes > 1 {
-                        lanes = d.shares(lanes, false, now().saturating_sub(fields.at))(live.len());
+                        let work = Remaining::Assembly(now().saturating_sub(fields.at));
+                        lanes = d.shares(lanes, work)(live.len());
                     }
-                    // Hand off complete host batches when they exist. Otherwise
-                    // cut once by surviving rank and share those boundaries.
-                    let batch = if matches!(out, Output::Project(_)) && live.len() > program.batch {
-                        program.batch
+                    let batch = if matches!(out, Output::Project(_)) {
+                        d.batch(live.len(), lanes)
                     } else {
                         live.len().div_ceil(lanes as u64)
                     };

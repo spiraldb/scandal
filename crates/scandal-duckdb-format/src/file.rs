@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::DuckDbSegmentDesc;
-use scandal::plan::{Cell, Children, Evidence, Plan, Step};
+use scandal::plan::{Cell, Children, Plan, Step};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::column::Column;
@@ -26,13 +26,12 @@ pub(crate) fn plan(table: Arc<Table>) -> VortexResult<Arc<Plan>> {
     }
     let dtype = table.meta.struct_dtype.clone();
     let catalog = Arc::clone(&table);
-    let evidence = Evidence::Zones(Arc::new(move |path| {
-        let [field] = path else { return None };
-        stats::catalog(&catalog, field.0, rows).map(Cell::ready)
-    }));
     let owner = Arc::clone(&table);
     let groups = move |group| row_group(&owner, groups[group]).map(Arc::new);
-    let plan = Plan::lazy(dtype, row_ends.into(), groups)?.with_evidence(evidence);
+    let plan = Plan::lazy(dtype, row_ends.into(), groups)?.with_field_zones(move |path| {
+        let [field] = path else { return None };
+        stats::catalog(&catalog, field.0, rows).map(Cell::ready)
+    });
     Ok(Arc::new(table.blocks.holding(plan)))
 }
 
@@ -78,14 +77,14 @@ fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Pla
     let owner = Arc::clone(table);
     // Once refinement has fetched the segments, a measure can use the
     // same statistics even if no predicate asked for them earlier.
-    let evidence = Evidence::zones(zones.clone());
+    let segment_zones = zones.clone();
     let refine = Cell::read(segments.clone(), move |segments| {
         let weight = segments.data.len() * size_of::<Plan>();
-        let plan = Column::plan(&owner, column, &segments)?.with_evidence(evidence.clone());
+        let plan = Column::plan(&owner, column, &segments)?.with_zones(segment_zones.clone());
         Ok(Step::Ready(Arc::new(plan), weight))
     });
     let dtype = table.meta.columns[column].vortex_dtype.clone();
     Ok(Plan::unopened(rows, dtype, refine)
         .holding(&segments)
-        .with_evidence(Evidence::zones(zones)))
+        .with_zones(zones))
 }

@@ -292,7 +292,7 @@ fn scan_with(
                 output.count = stats.rows_delivered as usize;
                 output.bytes = stats.bytes_read;
                 assert_eq!(opened.len(), output.reads.len());
-                // The naive frontier reads no evidence, so it may fail on a file that this engine
+                // The naive frontier skips statistics, so it may fail on a file that this engine
                 // never read, and only then.
                 match named {
                     Ok(named) => assert_eq!(named, (output.columns.clone(), output.count)),
@@ -1177,9 +1177,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
     // Row index 2 has key 3 (already deleted by `% 3 == 0`), rows 0 and 1 have keys 1 and 2 (newly deleted).
     let extra_set = scandal::kernel::RowSet::from_indices(vec![0, 1, 2])?;
     let extra_flags = scandal::plan::ColumnPlan::flags(30, scandal::plan::Cell::ready(extra_set))
-        .with_evidence(scandal::plan::Evidence::zones(scandal::plan::Cell::ready(
-            extra_zone,
-        )));
+        .with_zones(scandal::plan::Cell::ready(extra_zone));
     let frag0 = Arc::try_unwrap(frag0_table.plan.get(0)?).unwrap();
     let objects = frag0.objects().to_vec();
     let stacked = Arc::new(

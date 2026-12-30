@@ -22,9 +22,12 @@ mod value;
 mod vector;
 mod vector_buffer;
 
+use crate::cpp;
 use crate::native_io::panic_message;
+use std::error::Error;
 use std::ffi::CStr;
 use std::ffi::c_void;
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
@@ -47,10 +50,39 @@ pub use table_init_input::*;
 pub use value::*;
 pub use vector::*;
 pub use vector_buffer::*;
+use vortex::error::VortexError;
 use vortex::error::VortexResult;
-use vortex::error::vortex_bail;
 
-use crate::cpp;
+// The worker that reports an error may differ from the one that raised it.
+#[derive(Clone, Debug)]
+struct DuckError {
+    kind: u8,
+    message: String,
+}
+
+impl fmt::Display for DuckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for DuckError {}
+
+impl DuckError {
+    fn from_scan(error: VortexError) -> Self {
+        let mut source = error.source();
+        while let Some(err) = source {
+            if let Some(duck) = err.downcast_ref::<Self>() {
+                return duck.clone();
+            }
+            source = err.source();
+        }
+        Self {
+            kind: 0,
+            message: error.to_string(),
+        }
+    }
+}
 
 /// Converts a `duckdb_vx_error` out-parameter into a [`VortexResult`], freeing the error if set.
 ///
@@ -66,8 +98,12 @@ pub(crate) unsafe fn check_vx_error(err: cpp::duckdb_vx_error) -> VortexResult<(
     let msg = unsafe { CStr::from_ptr(cpp::duckdb_vx_error_value(err)) }
         .to_string_lossy()
         .into_owned();
+    let kind = unsafe { cpp::duckdb_vx_error_type(err) };
     unsafe { cpp::duckdb_vx_error_free(err) };
-    vortex_bail!("{msg}")
+    if kind == 0 {
+        return Err(VortexError::new(msg));
+    }
+    Err(VortexError::external(DuckError { kind, message: msg }))
 }
 
 /// Try to execute a Rust function, or else return a null pointer and set the error.
@@ -93,20 +129,24 @@ pub(crate) fn try_or_else<T>(
     fallback: T,
     function: impl FnOnce() -> VortexResult<T>,
 ) -> T {
-    let result = catch_unwind(AssertUnwindSafe(|| function().map_err(|e| e.to_string())))
-        .unwrap_or_else(|panic| {
-            Err(format!(
-                "ScanDAL callback panicked: {}",
-                panic_message(&*panic)
-            ))
-        });
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        function().map_err(DuckError::from_scan)
+    }))
+    .unwrap_or_else(|panic| {
+        Err(DuckError {
+            kind: 0,
+            message: format!("ScanDAL callback panicked: {}", panic_message(&*panic)),
+        })
+    });
     match result {
         Ok(value) => {
             *error_out = ptr::null_mut();
             value
         }
-        Err(msg) => {
-            *error_out = unsafe { cpp::duckdb_vx_error_create(msg.as_ptr().cast(), msg.len()) };
+        Err(DuckError { kind, message }) => {
+            *error_out = unsafe {
+                cpp::duckdb_vx_error_create(message.as_ptr().cast(), message.len(), kind)
+            };
             fallback
         }
     }

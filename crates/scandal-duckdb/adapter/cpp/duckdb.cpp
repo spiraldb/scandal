@@ -7,6 +7,7 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/assert.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/geometry_crs.hpp"
@@ -96,33 +97,38 @@ extern "C" duckdb_state duckdb_data_chunk_verify(duckdb_data_chunk chunk, duckdb
     });
 }
 
-extern "C" duckdb_vx_error duckdb_vx_error_create(const char *message, size_t message_length) {
-    return reinterpret_cast<duckdb_vx_error>(new std::string(message, message_length));
+struct duckdb_vx_error_ {
+    std::string message;
+    ExceptionType type;
+};
+
+extern "C" duckdb_vx_error duckdb_vx_error_create(const char *message, size_t len, uint8_t type) {
+    return new duckdb_vx_error_ {std::string(message, len), static_cast<ExceptionType>(type)};
 }
 
 extern "C" const char *duckdb_vx_error_value(duckdb_vx_error err) {
-    auto str = reinterpret_cast<std::string *>(err);
-    return str->c_str();
+    return err->message.c_str();
+}
+
+extern "C" uint8_t duckdb_vx_error_type(duckdb_vx_error err) {
+    return static_cast<uint8_t>(err->type);
 }
 
 extern "C" void duckdb_vx_error_free(duckdb_vx_error err) {
-    auto str = reinterpret_cast<std::string *>(err);
-    delete str;
+    delete err;
 }
 
 std::string IntoErrString(duckdb_vx_error error) {
-    if (!error) {
-        return {};
-    }
-    std::string *const error_str = reinterpret_cast<std::string *>(error);
-    std::string out = std::move(*error_str);
-    duckdb_vx_error_free(error);
-    return out;
+    if (!error) return {};
+    auto value = std::move(*error);
+    delete error;
+    if (value.type != ExceptionType::INVALID) ErrorData(value.type, value.message).Throw();
+    return std::move(value.message);
 }
 
 duckdb_state SetError(duckdb_vx_error *error_out, std::string_view message) {
     D_ASSERT(error_out != nullptr && "SetError called with null error_out");
-    *error_out = duckdb_vx_error_create(message.data(), message.size());
+    *error_out = duckdb_vx_error_create(message.data(), message.size(), 0);
     return DuckDBError;
 }
 

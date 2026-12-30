@@ -2,19 +2,20 @@
 
 use std::sync::Arc;
 
+use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Span, Step};
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{Columns, Pack, Window};
+use super::{Columns, Pack, Reader, Window};
 use vortex_array::dtype::DType;
 
 impl Pack {
-    pub(super) fn refine(self: &Arc<Self>, coarse: VortexResult<Columns>) -> VortexResult<Columns> {
+    pub(super) fn refine(self: &Arc<Self>) -> VortexResult<Columns> {
         let group = self.footer.metadata.row_group(self.group);
         let start = Span::trailer(self.footer.object, self.footer.len).offset;
-        let histograms = self.flags == 0
-            && self.apart
+        let histograms = (self.flags == 0 || self.dtype.is_list())
+            && matches!(self.reader, Reader::Split(_))
             && self.leaves.iter().all(|&i| {
                 let col = group.column(i);
                 [col.offset_index_range(), col.column_index_range()]
@@ -25,7 +26,7 @@ impl Pack {
         let mut columns = vec![];
         for &i in &self.leaves {
             let Some(index) = self.footer.offsets(self.group, i)? else {
-                return coarse;
+                return self.whole();
             };
             offsets.push(index);
             if histograms && let Some(column) = self.footer.column_index(self.group, i)? {
@@ -41,20 +42,31 @@ impl Pack {
         });
         let pack = Arc::clone(self);
         let refine = Cell::read((indexes, columns), move |(indexes, columns)| {
-            if histograms
-                && let Some(plan) = pack.indexed(&indexes, &columns.collect::<Vec<_>>())?
-            {
-                return Ok(Step::Ready(
-                    PhysicalPath {
-                        values: Arc::new(plan),
-                        flags: vec![],
-                    },
-                    0,
-                ));
-            }
-            Ok(Step::Ready(pack.paged(Arc::clone(&indexes))?, 0))
+            let columns = columns.collect::<Vec<_>>();
+            // Only a row boundary can start an independent decoder. A repeated
+            // row number or a different number of root starts requires carry.
+            let aligned = indexes.iter().enumerate().all(|(i, pages)| {
+                pages.windows(2).enumerate().all(|(j, pair)| {
+                    let rows = pair[1].first_row_index - pair[0].first_row_index;
+                    rows > 0
+                        && columns
+                            .get(i)
+                            .filter(|c| c.num_pages() == pages.len() as u64)
+                            .and_then(|c| c.repetition_level_histogram(j))
+                            .and_then(|h| h.first())
+                            .is_none_or(|&n| n == rows)
+                })
+            });
+            let path = if aligned {
+                pack.paged(Arc::clone(&indexes), &columns)?
+            } else {
+                Self::physical(pack.whole()?)
+            };
+            Ok(Step::Ready(path, 0))
         });
-        if !histograms && let Ok((values, flags)) = coarse {
+        if (!histograms || self.flags > 0)
+            && let Ok((values, flags)) = self.whole()
+        {
             let flags = flags
                 .into_iter()
                 .enumerate()
@@ -71,7 +83,46 @@ impl Pack {
         ))
     }
 
-    fn paged(self: &Arc<Self>, indexes: Arc<[Arc<[PageLocation]>]>) -> VortexResult<PhysicalPath> {
+    fn physical((values, flags): Columns) -> PhysicalPath {
+        PhysicalPath {
+            values: Arc::new(values),
+            flags: flags.into_iter().map(Arc::new).collect(),
+        }
+    }
+
+    fn paged(
+        self: &Arc<Self>,
+        indexes: Arc<[Arc<[PageLocation]>]>,
+        columns: &[Arc<ColumnIndexMetaData>],
+    ) -> VortexResult<PhysicalPath> {
+        // All windows share a single declaration of each dictionary prefix.
+        let mut dictionaries = Vec::new();
+        let mut entries = Vec::new();
+        for (i, (pages, chunk)) in indexes.iter().zip(&self.chunks).enumerate() {
+            let prefix = chunk.start..pages[0].offset as u64;
+            if matches!(self.reader, Reader::Split(_)) {
+                entries.push(
+                    (!prefix.is_empty())
+                        .then(|| self.dictionary(i, prefix, None))
+                        .transpose()?,
+                );
+            } else if !prefix.is_empty() {
+                let span = self.footer.need(&prefix)?;
+                let dictionary = Cell::read(span, |bytes| {
+                    Ok(Step::Ready(
+                        bytes::Bytes::copy_from_slice(bytes),
+                        bytes.len(),
+                    ))
+                })
+                .keyed_range::<bytes::Bytes>(span, self.footer.ordinal(self.group, self.leaves[i]));
+                dictionaries.push((prefix, dictionary));
+            }
+        }
+        if self.flags == 0
+            && let Some(plan) = self.indexed(&indexes, columns, &entries)?
+        {
+            return Ok(Self::physical((plan, vec![])));
+        }
         let shortest = indexes
             .iter()
             .min_by_key(|pages| pages.len())
@@ -91,29 +142,6 @@ impl Pack {
             .chain([self.rows])
             .collect();
 
-        // All windows share a single declaration of each dictionary prefix.
-        let mut dictionaries = Vec::new();
-        let mut entries = Vec::new();
-        for (i, (pages, chunk)) in indexes.iter().zip(&self.chunks).enumerate() {
-            let prefix = chunk.start..pages[0].offset as u64;
-            if self.apart {
-                entries.push(
-                    (!prefix.is_empty())
-                        .then(|| self.dictionary(i, prefix))
-                        .transpose()?,
-                );
-            } else if !prefix.is_empty() {
-                let span = self.footer.need(&prefix)?;
-                let dictionary = Cell::read(span, |bytes| {
-                    Ok(Step::Ready(
-                        bytes::Bytes::copy_from_slice(bytes),
-                        bytes.len(),
-                    ))
-                })
-                .keyed_range::<bytes::Bytes>(span, self.footer.ordinal(self.group, self.leaves[i]));
-                dictionaries.push((prefix, dictionary));
-            }
-        }
         let pack = Arc::clone(self);
         let row_ends = Arc::clone(&ends);
         let shared = dictionaries.clone();
@@ -147,11 +175,7 @@ impl Pack {
             Ok(window.plan(inputs, ranges, &tables))
         };
         let path = PhysicalPath::lazy(self.dtype.clone(), self.flags, row_ends, move |i| {
-            let (values, flags) = window(i)?;
-            Ok(PhysicalPath {
-                values: Arc::new(values),
-                flags: flags.into_iter().map(Arc::new).collect(),
-            })
+            window(i).map(Self::physical)
         })?;
         let mut plan =
             Arc::into_inner(path.values).ok_or_else(|| vortex_err!("shared page plan"))?;

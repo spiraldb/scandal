@@ -1,6 +1,7 @@
 //! Repetition and definition levels live inside the data pages. A repeated
 //! field has separate parent and element coordinates.
 
+mod indexed;
 mod list;
 mod pages;
 mod streams;
@@ -99,68 +100,47 @@ pub(super) fn plan(
         let end = start + count_arrow_leaves(field.data_type());
         let leaves = &leaves[start..end];
         start = end;
-        let cheapest = leaves
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, i)| metadata.column(**i).compressed_size())
-            .ok_or_else(|| vortex_err!("empty Parquet path"))?
-            .0;
-        let schema = footer.metadata.file_metadata().schema_descr();
-        let mask = ProjectionMask::leaves(schema, leaves.iter().copied());
-        let levels = parquet_to_arrow_field_levels(
-            schema,
-            mask,
-            Some(footer.schema.arrow_schema().fields()),
-        )
-        .map_err(|e| vortex_err!("{e}"))?;
+        let reader = match list::Split::new(footer, group, leaves, field, dtype, ancestors) {
+            Some(split) => Reader::Split(split),
+            None => {
+                let schema = footer.metadata.file_metadata().schema_descr();
+                let mask = ProjectionMask::leaves(schema, leaves.iter().copied());
+                let levels = parquet_to_arrow_field_levels(
+                    schema,
+                    mask,
+                    Some(footer.schema.arrow_schema().fields()),
+                )
+                .map_err(|e| vortex_err!("{e}"))?;
+                Reader::Arrow(levels)
+            }
+        };
         let chunks = leaves
             .iter()
             .map(|&i| PageRangePlanner::validate_chunk_bounds(metadata.column(i), footer.len))
             .collect::<VortexResult<Vec<_>>>()?;
-        let mut pack = Pack {
+        let pack = Arc::new(Pack {
             footer: Arc::clone(footer),
             group,
             rows,
             leaves: leaves.into(),
             field: Arc::clone(field),
             dtype: dtype.clone(),
-            anchor: cheapest,
-            ancestors,
+            depth: path.len(),
             flags: if parents.iter().any(|(_, needed)| *needed) {
                 path.len()
             } else {
                 0
             },
-            levels,
+            reader,
             chunks,
-            apart: false,
-        };
-        pack.apart = pack.splittable();
-        let pack = Arc::new(pack);
-        let whole = Window {
-            pack: Arc::clone(&pack),
-            rows: 0..rows,
-            indexes: Arc::from([]),
-        };
-        let inputs = pack
-            .chunks
-            .iter()
-            .map(|range| footer.need(range))
-            .collect::<VortexResult<Vec<_>>>();
-        let coarse = inputs.map(|inputs| {
-            whole.plan(
-                inputs.into_iter().map(Buffer::Read).collect(),
-                pack.chunks.clone(),
-                &[],
-            )
         });
-        let (mut values, flags) = pack.refine(coarse)?;
+        let (mut values, flags) = pack.refine()?;
         if let &[leaf] = leaves
             && !field.data_type().is_nested()
             && ParquetBloom::supports(&footer.schema, field, leaf)
             && let Some(bloom) = crate::file::bloom(footer, group, leaf, rows, dtype, dtype)
         {
-            values = values.with_evidence(bloom);
+            values = values.with_membership(move |path| path.is_empty().then(|| bloom.clone()));
         }
         let mut streams = flags.into_iter();
         let flags = parents
@@ -189,18 +169,34 @@ struct Pack {
     chunks: Vec<Range<u64>>,
     field: FieldRef,
     dtype: DType,
-    anchor: usize,
-    ancestors: Vec<Node>,
+    depth: usize,
     flags: usize,
-    levels: FieldLevels,
-    /// Whether the lists are planned as offsets and elements.
-    apart: bool,
+    reader: Reader,
+}
+
+enum Reader {
+    Split(list::Split),
+    Arrow(FieldLevels),
 }
 
 impl Pack {
+    fn whole(self: &Arc<Self>) -> VortexResult<Columns> {
+        let window = Window {
+            pack: Arc::clone(self),
+            rows: 0..self.rows,
+            indexes: Arc::from([]),
+        };
+        let inputs = self
+            .chunks
+            .iter()
+            .map(|range| self.footer.need(range).map(Buffer::Read))
+            .collect::<VortexResult<_>>()?;
+        Ok(window.plan(inputs, self.chunks.clone(), &[]))
+    }
+
     fn import(&self, batch: &RecordBatch) -> VortexResult<ArrayRef> {
         import_arrow_to_vortex(
-            Arc::clone(descend(batch, self.ancestors.len())),
+            Arc::clone(descend(batch, self.depth)),
             &self.field,
             &self.dtype,
             &self.footer.session,
@@ -224,7 +220,7 @@ impl Window {
     ) -> Columns {
         let rows = self.rows.end - self.rows.start;
         let pack = Arc::clone(&self.pack);
-        if pack.apart {
+        if matches!(pack.reader, Reader::Split(_)) {
             let (plan, levels) = self.apart(inputs, ranges, dicts);
             let flags = (0..pack.flags)
                 .map(|depth| streams::Column::flags(levels.clone(), depth, rows))
@@ -288,13 +284,12 @@ impl Window {
             reader: Arc::new(reader),
         };
         let rows = usize::try_from(self.rows.end - self.rows.start)?;
-        let mut batches = ParquetRecordBatchReader::try_new_with_row_groups(
-            &self.pack.levels,
-            &group,
-            rows,
-            None,
-        )
-        .map_err(|e| vortex_err!("{e}"))?;
+        let Reader::Arrow(levels) = &self.pack.reader else {
+            unreachable!("split leaves decode their own pages")
+        };
+        let mut batches =
+            ParquetRecordBatchReader::try_new_with_row_groups(levels, &group, rows, None)
+                .map_err(|e| vortex_err!("{e}"))?;
         let batch = batches
             .next()
             .transpose()

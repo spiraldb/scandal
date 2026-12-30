@@ -10,7 +10,7 @@ use roaring::RoaringTreemap;
 use scandal::condition::{Zone, ZoneTable};
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{Cell, ColumnPlan, Evidence, Need, Plan, Shape, Span, Step};
+use scandal::plan::{Cell, ColumnPlan, Need, Plan, Shape, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
@@ -45,19 +45,11 @@ fn column(
     session: &VortexSession,
 ) -> VortexResult<Cell<Column>> {
     let plan = group.field(field)?;
-    let zones = plan
-        .evidence()
-        .iter()
-        .find_map(|e| match e {
-            Evidence::Zones(get) => get(&[]),
-            _ => None,
-        })
-        .or_else(|| {
-            group.evidence().iter().find_map(|e| match e {
-                Evidence::Zones(get) => get(&[FieldOrdinal(field)]),
-                _ => None,
-            })
-        });
+    let zones = plan.zone_sources().find_map(|get| get(&[])).or_else(|| {
+        group
+            .zone_sources()
+            .find_map(|get| get(&[FieldOrdinal(field)]))
+    });
     let refined = plan
         .refinement()
         .cloned()

@@ -25,6 +25,7 @@ struct PhysicalField {
 
 #[derive(Default)]
 pub(super) struct FileMetadata {
+    pub(super) orders: smallvec::SmallVec<[super::Order; 1]>,
     pub(super) counts: Option<Arc<[super::Count]>>,
     field_ids: Option<Vec<FieldIds>>,
     columns: Option<Vec<Option<usize>>>,

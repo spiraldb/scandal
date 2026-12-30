@@ -59,7 +59,7 @@
 <text x="574.0" y="234.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">scandal · scandal-core</text>
 <rect x="572" y="252" width="258" height="48" rx="8" fill="#293548" stroke="#475569"/>
 <text x="582.0" y="272.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f8fafc" text-anchor="start">Evidence lattice</text>
-<text x="582.0" y="289.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">Zones, Bloom, dicts, sort, advice</text>
+<text x="582.0" y="289.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">Rows in, out or maybe, per condition</text>
 <rect x="572" y="308" width="258" height="48" rx="8" fill="#293548" stroke="#475569"/>
 <text x="582.0" y="328.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f8fafc" text-anchor="start">Time-based cost model</text>
 <text x="582.0" y="345.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#cbd5e1" text-anchor="start">Live Link, predicate order, read-ahead</text>

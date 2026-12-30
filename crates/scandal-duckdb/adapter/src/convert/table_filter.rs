@@ -94,8 +94,8 @@ impl FilterConjuncts {
             TableFilterClass::ExpressionRef(expr) => {
                 self.collect_bound_filter(expr, ConvertCtx::Stored(col))?;
             }
-            TableFilterClass::StructExtract(name, child) => {
-                self.collect_at(child, &get_item(name, col.clone()), dtype)?;
+            TableFilterClass::StructExtract(index, child) => {
+                self.collect_at(child, &struct_field(col, dtype, index)?, dtype)?;
             }
             TableFilterClass::Optional(child) => {
                 if let Ok(expr) = convert_term(child.as_class(), col, dtype) {
@@ -118,6 +118,15 @@ pub fn try_from_table_filter(
     Ok(and_collect(
         filters.required.into_iter().chain(filters.advisory),
     ))
+}
+
+fn struct_field(col: &Expression, scope: &DType, index: usize) -> VortexResult<Expression> {
+    let dtype = col.return_dtype(scope)?;
+    let field = dtype
+        .as_struct_fields_opt()
+        .and_then(|fields| fields.names().get(index))
+        .ok_or_else(|| vortex_err!("missing struct field {index} in {dtype}"))?;
+    Ok(get_item(field.clone(), col.clone()))
 }
 
 // Once inside a term (especially OR), partial conversion can change its
@@ -155,8 +164,12 @@ fn convert_term(
         }
         TableFilterClass::IsNull => is_null(col.clone()),
         TableFilterClass::IsNotNull => is_not_null(col.clone()),
-        TableFilterClass::StructExtract(name, child) => {
-            return convert_term(child.as_class(), &get_item(name, col.clone()), scope_dtype);
+        TableFilterClass::StructExtract(index, child) => {
+            return convert_term(
+                child.as_class(),
+                &struct_field(col, scope_dtype, index)?,
+                scope_dtype,
+            );
         }
         TableFilterClass::Optional(child) => {
             return convert_term(child.as_class(), col, scope_dtype);

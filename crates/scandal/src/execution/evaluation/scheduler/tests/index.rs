@@ -67,7 +67,7 @@ fn run_case(mut seed: u64, stale: bool, cost: u64) -> VortexResult<(Vec<u64>, Ve
     if nested {
         plan = Plan::concat(dtype.clone(), vec![Arc::new(plan)])?;
     }
-    plan = plan.with_evidence(Evidence::Index(Arc::new(index)));
+    plan = plan.with_index(Arc::new(index));
     if nested {
         plan = Plan::concat(dtype, vec![Arc::new(plan)])?;
     }
@@ -183,9 +183,7 @@ fn exact_sidecars_save_the_test_and_uninformative_ones_lose_the_bid() {
                 },
             );
             let index = Index::new(file, pin(file), filter, 1, cell);
-            files.push(Arc::new(
-                plan.with_evidence(Evidence::Index(Arc::new(index))),
-            ));
+            files.push(Arc::new(plan.with_index(Arc::new(index))));
         }
         let root = Plan::concat(files[0].dtype().clone(), files).unwrap();
         let query = Query {
@@ -262,7 +260,7 @@ fn only_the_matching_conjunct_can_use_the_file_bitmap() {
         exact: true,
     });
     let index = Index::new(0, pin(0), membership(1i64), 0, cell);
-    let file = Arc::new(file.with_evidence(Evidence::Index(Arc::new(index))));
+    let file = Arc::new(file.with_index(Arc::new(index)));
     for v in [1i64, 2] {
         let query = Query {
             rows: None,

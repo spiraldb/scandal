@@ -39,10 +39,12 @@ impl Records {
     pub(super) fn file(&self) {
         self.files.fetch_add(1, Relaxed);
     }
+    pub(super) fn late_rejections(&self, rows: u64) {
+        self.sample(2, rows);
+    }
     pub(super) fn late(&self, _seat: &Seat) {
         #[cfg(any(test, feature = "counters"))]
-        if let Some(&(_, n, cut, _, _, ns)) = _seat.2.last() {
-            self.sample(2, cut);
+        if let Some(&(_, n, _, _, _, ns)) = _seat.2.last() {
             self.sample(7, n);
             self.sample(8, ns)
         }

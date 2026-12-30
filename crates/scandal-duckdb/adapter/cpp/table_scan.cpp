@@ -18,6 +18,7 @@
 #include "scan_state.hpp"
 #include "expr.h"
 #include "join_filter.hpp"
+#include "scalar.hpp"
 #include "table_function.h"
 #include "adapter.h"
 
@@ -45,6 +46,38 @@
 #include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/storage/statistics/struct_stats.hpp"
 #include "duckdb/function/partition_stats.hpp"
+
+// In a scan-owned copy the column is relative to the stored schema. Removing
+// the table binding distinguishes it from a slot in a DuckDB logical plan.
+bool bind_scan_column(const LogicalGet &get, BoundColumnRefExpression &column, bool allow_struct, bool allow_position) {
+    auto &binding = column.BindingMutable();
+    const auto &ids = get.GetColumnIds();
+    if (column.Depth() || binding.table_index != get.table_index || binding.column_index >= ids.size()) {
+        return false;
+    }
+    const auto &id = ids[binding.column_index];
+    if (!id.HasPrimaryIndex()) return false;
+    const idx_t index = id.GetPrimaryIndex();
+    if (IsVirtualColumn(index)) {
+        if (!allow_position || index != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) return false;
+    } else if (index >= get.returned_types.size() ||
+               (id.HasChildren() && (!allow_struct || column.GetReturnType().id() != LogicalTypeId::STRUCT ||
+                                     column.GetReturnType() != get.returned_types[index]))) {
+        return false;
+    }
+    binding = ColumnBinding(TableIndex(), ProjectionIndex(index));
+    return true;
+}
+
+unique_ptr<Expression> scan_filter(const LogicalGet &get, const Expression &filter) {
+    auto copy = filter.Copy();
+    bool ok = true;
+    ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(copy, [&](BoundColumnRefExpression &column, auto &) {
+        ok = ok && bind_scan_column(get, column, true, true);
+    });
+    if (!ok) return nullptr;
+    return copy;
+}
 
 namespace {
 
@@ -127,6 +160,7 @@ struct RevisionState final : GlobalTableFunctionState {
 };
 
 struct TableScanLocalState final : LocalTableFunctionState {
+    ScalarWorker expressions;
     unique_ptr<CData> ffi_local;
 };
 
@@ -502,18 +536,19 @@ unique_ptr<LocalTableFunctionState> TableScanInitLocal(ExecutionContext &context
                                                        TableFunctionInitInput &input,
                                                        GlobalTableFunctionState *global_state) {
     auto &global = global_state->Cast<TableScanGlobalState>();
+    auto result = make_uniq<TableScanLocalState>();
+    ScalarScope scalars(context.client, result->expressions);
     std::call_once(global.open, [&] { OpenScan(context, input, global); });
     duckdb_vx_error error = nullptr;
     const duckdb_vx_data ffi_local = duckdb_table_scan_init_local(global.ffi_global->DataPtr(), &error);
     if (error) {
         throw InvalidInputException(IntoErrString(error));
     }
-    auto result = make_uniq<TableScanLocalState>();
     result->ffi_local = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_local));
     return result;
 }
 
-void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+void TableScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
     const TableScanGlobalState &global = input.global_state->Cast<TableScanGlobalState>();
     TableScanLocalState &local = input.local_state->Cast<TableScanLocalState>();
     // A synchronous scan must not return BLOCKED without tasks, so it waits on its thread.
@@ -525,6 +560,7 @@ void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &ou
         duckdb_vx_error error = nullptr;
         duckdb_vx_scan_status status;
         {
+            ScalarScope scalars(context, local.expressions);
             JoinScope scope(global.filters);
             status = duckdb_table_scan_scan(
                 global.ffi_global->DataPtr(),
@@ -635,9 +671,21 @@ void TableScanPushdownComplexFilter(ClientContext &,
     const auto &bind = bind_data->Cast<TableScanBindData>();
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
+    // DuckDB can offer inferred conjuncts before their source predicates.
+    // Only the finished filter plan establishes their evaluation order.
+    const bool unordered = filters.size() > 1;
     for (auto iter = filters.begin(); iter != filters.end();) {
+        if (unordered && (*iter)->CanThrow()) {
+            ++iter;
+            continue;
+        }
+        auto copy = scan_filter(get, **iter);
+        if (!copy) {
+            ++iter;
+            continue;
+        }
         if (!bind.source->position.empty() && UsesPosition(get, **iter)) {
-            if (duckdb_position_expression(ffi_bind, reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
+            if (duckdb_position_expression(ffi_bind, reinterpret_cast<duckdb_vx_expr>(copy.get()))) {
                 iter = filters.erase(iter);
             } else {
                 ++iter;
@@ -650,7 +698,7 @@ void TableScanPushdownComplexFilter(ClientContext &,
         }
         const bool pushed =
             duckdb_table_function_pushdown_complex_filter(ffi_bind,
-                                                          reinterpret_cast<duckdb_vx_expr>(iter->get()),
+                                                          reinterpret_cast<duckdb_vx_expr>(copy.get()),
                                                           &error);
         if (error) {
             throw BinderException(IntoErrString(error));
@@ -658,7 +706,7 @@ void TableScanPushdownComplexFilter(ClientContext &,
         // A residual blocks ScanDAL's limit and Top N. Once both filter
         // conversion paths decline it, let DuckDB fetch payloads by row ID.
         if (!pushed && bind.source->positioned && !get.function.late_materialization &&
-            !duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
+            !duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(copy.get()))) {
             get.function.late_materialization = true;
         }
         iter = pushed && !ReportsNoNulls(get, bind, **iter) ? filters.erase(iter) : std::next(iter);

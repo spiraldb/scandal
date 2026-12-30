@@ -1,15 +1,21 @@
 //! Polars owns the Python Expr and consumes the Arrow C Data Interface.
 use std::sync::{Arc, OnceLock};
 
-use arrow::array::ArrayRef;
+use arrow::array::{ArrayRef, AsArray};
+use arrow::datatypes::Schema;
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
+use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::ipc::reader::StreamReader;
+use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
+use scandal::condition::join::JoinFilter;
 use scandal::format::Options;
 use scandal::session::ScanSessionExt;
-use scandal_polars::{Batches, Credentials, Host, Prepared, SchemaIssue, Settings, Storage, Table};
+use scandal_polars::{
+    Batches, Credentials, Host, Joins, Prepared, SchemaIssue, Settings, Storage, Table,
+};
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
@@ -87,6 +93,34 @@ impl Batch {
     }
 }
 
+/// A Polars batch can span several independently decoded Arrow chunks.
+#[pyclass(frozen)]
+struct Chunks(Vec<ArrayRef>);
+
+#[pymethods]
+impl Chunks {
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        if requested_schema.is_some() {
+            return Err(PyValueError::new_err("schema conversion unsupported"));
+        }
+        // Let the Arrow reader construct each record as Polars pulls it.
+        let schema = Schema::new(self.0[0].as_struct().fields().clone());
+        let batches = self
+            .0
+            .clone()
+            .into_iter()
+            .map(|a| Ok(RecordBatch::from(a.as_struct())));
+        let reader = RecordBatchIterator::new(batches, Arc::new(schema));
+        let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+        PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
+    }
+}
+
 #[pyclass]
 struct Stream(Batches);
 
@@ -116,6 +150,13 @@ impl Stream {
             .map_err(scan_error)
     }
 
+    /// Drain several fragments without reacquiring the GIL or asking the
+    /// host to consume each one first.
+    fn next_batch(&mut self, py: Python<'_>, rows: usize) -> PyResult<Option<Chunks>> {
+        let arrays = py.detach(|| self.0.take_group(rows)).map_err(scan_error)?;
+        Ok((!arrays.is_empty()).then_some(Chunks(arrays)))
+    }
+
     fn stats(&self) -> (u64, u64, u64, u64, u64) {
         let stats = self.0.stats();
         (
@@ -127,6 +168,20 @@ impl Stream {
         )
     }
 }
+
+#[pyclass(frozen, from_py_object, weakref)]
+#[derive(Clone, Default)]
+struct Keys(JoinFilter);
+
+#[pymethods]
+impl Keys {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+type Links = Vec<(String, Keys)>;
 
 #[pyclass(frozen)]
 struct Binding(Arc<Table>);
@@ -179,15 +234,34 @@ impl Binding {
         self.0.prepare(request).map(|plan| Pushdown(Some(plan)))
     }
 
+    #[pyo3(signature = (columns, predicates, prefix, batch_size, joins=None, unused=None))]
     fn scan(
-        &self,
-        py: Python<'_>,
+        slf: PyRef<'_, Self>,
         columns: Option<Vec<String>>,
         predicates: Vec<Option<String>>,
         prefix: Option<u64>,
         batch_size: Option<usize>,
+        joins: Option<(Links, Links)>,
+        unused: Option<Vec<String>>,
     ) -> PyResult<Stream> {
-        py.detach(move || self.0.scan(columns, &predicates, prefix, batch_size))
+        let links = |v: Links| v.into_iter().map(|(field, keys)| (field, keys.0)).collect();
+        let (probes, builds) = joins.unwrap_or_default();
+        let joins = Joins {
+            probes: links(probes),
+            builds: links(builds),
+        };
+        let table = &slf.0;
+        slf.py()
+            .detach(move || {
+                table.scan_with_joins(
+                    columns,
+                    &predicates,
+                    prefix,
+                    batch_size,
+                    joins,
+                    unused.as_deref().unwrap_or_default(),
+                )
+            })
             .map(Stream)
             .map_err(error)
     }
@@ -250,6 +324,7 @@ fn bind(
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Keys>()?;
     module.add_function(wrap_pyfunction!(expand, module)?)?;
     module.add_function(wrap_pyfunction!(bind, module)?)?;
     Ok(())

@@ -1,5 +1,5 @@
 //! Only snapshot prerequisites participate in table lookup. The scan's
-//! predicates see the directory evidence before visiting individual files.
+//! predicates see the directory statistics before visiting individual files.
 #[path = "time.rs"]
 mod time;
 

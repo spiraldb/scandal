@@ -134,7 +134,7 @@ pub trait BoundFieldExt {
     fn top_field_ordinal(&self) -> Option<FieldOrdinal>;
     /// Resolve a direct column against the schema that owns its statistics. Request ordinals
     /// may differ after projection or reordering. A nullable parent can introduce nulls
-    /// absent from child statistics, and a nested path needs its own evidence.
+    /// absent from child statistics, and a nested path needs its own statistics.
     #[must_use]
     fn physical_field(&self, physical: &DType) -> Option<FieldOrdinal>;
 }

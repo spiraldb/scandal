@@ -443,7 +443,7 @@ pub(crate) trait Driver: Sized {
         }
     }
 
-    // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
+    // Only a pull takes spans, in object and offset order, discarding those past the limit.
     fn form(self: &Arc<Self>, now: u64, object: Option<u32>) -> Option<Flight<Self>> {
         let gap = self.gap_limit();
         let mut queue = self.reads().queue.lock();

@@ -38,10 +38,11 @@ const EXTRACT_MARKER: &str = ".vx-extract-complete";
 /// Marks a source tree extracted by [`extract_prebuilt_source`].
 const PARTIAL_EXTRACT_MARKER: &str = ".vx-extract-partial-complete";
 
-const SOURCE_FILES: [&str; 7] = [
+const SOURCE_FILES: [&str; 8] = [
     "cpp/duckdb.cpp",
     "cpp/scan_state.cpp",
     "cpp/expr.cpp",
+    "cpp/scalar.cpp",
     "cpp/file_system.cpp",
     "cpp/table_filter.cpp",
     "cpp/table_scan.cpp",

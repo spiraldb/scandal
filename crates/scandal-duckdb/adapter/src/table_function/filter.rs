@@ -18,7 +18,12 @@ pub fn pushdown_complex_filter(
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
     let mut filters = FilterConjuncts::default();
-    if !filters.collect_bound_filter(expr, ConvertCtx::Output(&bind_data.columns))? {
+    let ctx = if bind_data.pinned_reader {
+        ConvertCtx::Scan(&bind_data.columns)
+    } else {
+        ConvertCtx::Output(&bind_data.columns)
+    };
+    if !filters.collect_bound_filter(expr, ctx)? {
         return Ok(false);
     }
     // Commit only after every conjunct binds. DuckDB retains the whole

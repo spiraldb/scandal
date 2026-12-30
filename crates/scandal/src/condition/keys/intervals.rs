@@ -243,7 +243,7 @@ impl Search {
                     slices.push((rows.start + gap.end, lower..lower));
                     if !self.negated || keys.null {
                         no.push(gap)
-                    } else if !c.is_advice() {
+                    } else {
                         yes.push(gap)
                     }
                     i = next;
@@ -281,7 +281,7 @@ impl Search {
             }
             slices.push((rows.start + span.end, slice.clone()));
             match self.decision(&d, !slice.is_empty()) {
-                Some(true) if !c.is_advice() => yes.push(span),
+                Some(true) => yes.push(span),
                 Some(false) => no.push(span),
                 _ => (),
             }
@@ -296,6 +296,7 @@ impl Search {
             ends: slices.into(),
         });
         Ok(Some(Conclusion {
+            generation: self.snapshot.generation,
             accept: RowSet::from_ranges(yes),
             reject: RowSet::from_ranges(no),
         }))

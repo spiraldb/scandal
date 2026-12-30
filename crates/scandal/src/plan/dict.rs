@@ -15,8 +15,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use super::{
-    Bound, Cell, Children, ColumnPlan, DType, Evidence, Piece, Requests, Shape, Span, Step,
-    VortexSession,
+    Bound, Cell, Children, ColumnPlan, DType, Piece, Requests, Shape, Span, Step, VortexSession,
 };
 use crate::condition::{Dictionary, Zone, ZoneTable};
 
@@ -132,7 +131,7 @@ impl ColumnPlan {
         Self::array(rows, value.dtype().clone(), Vec::<Span>::new(), move |_| {
             Ok(ConstantArray::new(value.clone(), rows as usize).into_array())
         })
-        .with_evidence(Evidence::zones(table))
+        .with_zones(table)
     }
 
     /// Shared recipe for the independent domain named by a Dict.

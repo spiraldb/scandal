@@ -104,6 +104,23 @@ DuckDB using the loop above with `parts = 100` and `file_row_number` from
 `read_parquet('hits.parquet', file_row_number=true)` in place of `rowid`.
 Exclude that extra column from the output.
 
+### Long and nested lists
+
+[lists.sql](sql/lists.sql) is a standalone development suite. Generate both
+tables with [Vortex Bench](https://github.com/vortex-data/vortex/tree/7b5dc3a/vortex-bench)
+and register the same files with each reader. Use the DuckDB SQL dialect
+in DataFusion for the list lambdas.
+
+| Queries | Table | Input |
+| --- | --- | --- |
+| S0–S10 | `statpopgen` | Vortex contributors’ [StatPopGen queries](https://github.com/vortex-data/vortex/blob/7b5dc3a/vortex-bench/sql/statpopgen.sql) on the first 100,000 gnomAD chr21 variants |
+| U1–U5 | `statpopgen` | The same variants, including nullable `GT` and `DP` lists |
+| U6 | `stacktraces` | PolarSignals SF1, one million samples with `locations[].lines[]` |
+
+Compare unordered rows with multiplicity, preserving list order and null
+positions. U1 and U5 each return 415,100,000 rows. The DuckDB checker used by
+`run.py` rejects list cells, so use a consumer that handles nested results.
+
 ### Convert the same files
 
 For Vortex, keep the Parquet and Vortex files side by side under the same
@@ -181,6 +198,21 @@ The metadata and manifests must retain their S3 URIs. The runner serves
 the mirror on loopback with 30 ms latency and 100 MiB/s per request.
 The service is only needed for preparation.
 
+## Timing and answer checks
+
+Each reader runs in a fresh process per query and repetition, rotating start
+order, with CPU affinity, worker counts, and glibc trim thresholds set.
+DataFusion times table registration through collection; DuckDB creates views
+before timing the query. Both exclude answer serialization and report process
+read counts and bytes (simulated S3 adds `heads`, `gets`, and
+`transferred_bytes`).
+
+Examples write answers to `SCANDAL_ANSWER` with 10 significant digits for
+doubles (6 for DuckDB floats) and sort rows when SQL omits `ORDER BY`.
+ClickBench uses `C0`–`C42` with tie-breakers before `LIMIT`, and TPC-DS sorts
+serialized rows preserving duplicates. `run.py` compares SHA-256 digests across
+readers and repetitions and exits nonzero on any failure or mismatch.
+
 ## Resume and publish
 
 Repeat the same command with the same output to resume. Keep inputs and
@@ -207,4 +239,4 @@ python3 benchmarks/bench.py render --check
 python3 -m unittest discover -s benchmarks
 ```
 
-See [Benchmarking](../docs/BENCHMARKING.md) for timing boundaries and interpretation.
+See [Measuring performance](../docs/reference/contributing.md#measuring-performance) for profiling, `ab.py`, and glibc allocator settings.

@@ -433,7 +433,7 @@ fn reader_scan_aggregate(global: &GlobalState, local: &mut LocalState) -> Vortex
 pub fn reader_get_statistics(
     file: &OpenFileReader,
     bind: &BindState,
-    column: &str,
+    column: usize,
 ) -> Option<ColumnStatistics> {
     if !bind.aggregates().is_empty() {
         return None;
@@ -444,6 +444,7 @@ pub fn reader_get_statistics(
         .as_any()
         .downcast_ref::<FileStatsLayoutReader>()?;
 
+    let column = bind.columns.get(column)?.name.as_str();
     let (stats, dtype) = reader
         .file_stats()
         .get_by_path(&FieldPath::from_name(column))?;
@@ -490,9 +491,11 @@ pub fn footer_get_cached(path: &str) -> VortexResult<Option<Footer>> {
 }
 
 /// Called by one thread for every footer in planning phase
-pub fn footer_get_statistics(footer: &Footer, column: &str) -> Option<ColumnStatistics> {
+pub fn footer_get_statistics(footer: &Footer, column: usize) -> Option<ColumnStatistics> {
     let stats = footer.statistics()?;
-    let (stats, dtype) = stats.get_by_path(&FieldPath::from_name(column))?;
+    let fields = footer.dtype().as_struct_fields_opt()?;
+    let name = fields.names().get(column)?;
+    let (stats, dtype) = stats.get_by_path(&FieldPath::from_name(name.clone()))?;
     let stats = ColumnStatisticsAggregate::new(stats);
     match ColumnStatistics::try_from(stats, dtype.clone()) {
         Ok(stats) => Some(stats),

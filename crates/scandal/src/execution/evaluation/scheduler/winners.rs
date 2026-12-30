@@ -62,7 +62,7 @@ impl Ranking {
                         continue;
                     }
                     let slot = &file.inputs[col][j];
-                    if d.program.winner_only(col) && slot.lock().is_none() {
+                    if d.program.winner_only(col) && slot.lock().input.is_none() {
                         // A provisional winner never makes a layout error mandatory.
                         let Ok(input) = file.page_input(col, j, Some(&rows)) else {
                             continue;
@@ -71,11 +71,11 @@ impl Ranking {
                         if self.left.load(Acquire) == 0 {
                             continue;
                         }
-                        guard.get_or_insert(input);
+                        guard.input.get_or_insert(input);
                     }
                     let guard = slot.lock();
                     // A refinement still needs the final rows to choose its inputs.
-                    if let Some(input) = guard.as_ref().filter(|p| p.finer.is_none()) {
+                    if let Some(input) = guard.input.as_ref().filter(|p| p.finer.is_none()) {
                         for arg in &input.args {
                             arg.1
                                 .require(Resume::hint(u64::MAX), &mut wants, arg, Resume::landed);

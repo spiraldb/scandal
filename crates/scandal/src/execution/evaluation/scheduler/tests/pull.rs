@@ -1,5 +1,6 @@
 //! A host asks for each read when it can start one.
 use super::*;
+use crate::condition::join::JoinFilter;
 use std::collections::BTreeSet;
 
 /// One row a page, `pages` of them in each file, two bytes apart in one object.
@@ -813,9 +814,10 @@ fn a_taken_read_moves_bytes_from_queue_to_flight() {
 #[test]
 fn an_unopened_file_constructs_only_the_dense_prefix() {
     let root = table(vec![ints([1], &[1], 0)]).dtype().clone();
-    let groups = Plan::groups(root.clone(), [2, 4].into(), |i| {
+    let groups = Plan::groups(root.clone(), [2, 4].into(), |i, rows, schema| {
         assert_eq!(i, 0, "unneeded group");
-        Ok((Children::resident(vec![ints([1, 2], &[2], 0)]), vec![]))
+        let fields = Children::resident(vec![ints([1, 2], &[2], 0)]);
+        Plan::group(rows, schema, fields)
     })
     .unwrap();
     let file = Plan::unopened(4, root, crate::plan::Cell::ready(Arc::new(groups)));
@@ -1241,7 +1243,7 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
                 d.io.memory
                     .take(d.io.memory.capacity() - 1, false, &d.io.wake)
                     .unwrap();
-            d.history.lock().get(&0).unwrap().store(2, Release);
+            d.history.lock().get(&0).unwrap().set((2, 0)).unwrap();
             assert!(!d.schedule(true, None));
             // The consumer can also leave after the seat has parked.
             let _live = blocked.then_some(slot);
@@ -1255,7 +1257,7 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
 #[test]
 fn promoting_the_next_dependency_wakes_a_parked_seat() {
     parked_gate(|d| {
-        d.history.lock().get(&0).unwrap().store(2, Release);
+        d.history.lock().get(&0).unwrap().set((2, 0)).unwrap();
         d.promoted();
     });
 }
@@ -1390,5 +1392,234 @@ fn concurrent_parts_keep_their_handles_and_inherit_host_pins() -> VortexResult<(
     }
     output.sort();
     assert_eq!(output, [vec![Some(1), Some(42)], vec![Some(2), Some(42)]]);
+    Ok(())
+}
+
+#[test]
+fn unpublished_advice_leaves_projection_reads_together() -> VortexResult<()> {
+    let plan = table(vec![ints(0..4, &[4], 0), ints(4..8, &[4], 1)]);
+    let filter = JoinFilter::default();
+    let advice = filter.advice("a", plan.dtype())?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![advice]),
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )?,
+    };
+    let scan = scan::Scan::open(plan, query, config())?;
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker)?, Progress::Idle));
+    let read = scan.next_read(1).unwrap();
+    assert_eq!((read.span().offset, read.span().len), (0, 2));
+    let mut keys = filter.build(2, 1024);
+    keys.extend([0i64, 1].into_iter());
+    keys.finish();
+    let data = bytes(&read);
+    read.complete(2, Ok(data));
+    assert_eq!(finish(&scan, &mut worker)?, [0, 1]);
+    assert_eq!(scan.stats().reads, 1);
+    Ok(())
+}
+
+#[test]
+fn a_key_with_a_resident_layout_can_still_need_a_read() -> VortexResult<()> {
+    let key = ints(0..4, &[4], 0);
+    let packed = ColumnPlan::packed(4, key.dtype().clone(), Cell::ready(key));
+    let plan = table(vec![Arc::new(packed), ints(4..8, &[4], 10)]);
+    let filter = JoinFilter::default();
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )?,
+    };
+    let scan = scan::Scan::open(plan, query, config())?;
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker)?, Progress::Idle));
+    let wave = reads(&scan);
+    assert_eq!(wave.len(), 2);
+    for read in wave {
+        let data = bytes(&read);
+        read.complete(2, Ok(data));
+    }
+    assert_eq!(finish(&scan, &mut worker)?, [0, 1, 2, 3]);
+    Ok(())
+}
+
+#[test]
+fn one_stretch_can_supply_the_first_batch_to_every_worker() -> VortexResult<()> {
+    let plan = table(vec![ints(0..16, &[4, 8, 12, 16], 0)]);
+    let filter = JoinFilter::default();
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let cfg = Config {
+        workers: 2,
+        batch_rows: 2,
+        ..config()
+    };
+    let scan = scan::Scan::open(plan, query, cfg)?;
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker)?, Progress::Idle));
+    let first = scan.next_read(1).unwrap();
+    assert_eq!((first.span().offset, first.span().len), (0, 1));
+    assert!(scan.next_read(1).is_none());
+    let data = bytes(&first);
+    first.complete(2, Ok(data));
+    // No advice arrives. Settling the projection opens the next flight.
+    let mut rows = vec![];
+    while let Progress::Output(batch) = advance(&mut worker)? {
+        rows.extend(batch.positions());
+    }
+    let next = reads(&scan);
+    assert!(
+        next.iter()
+            .any(|r| r.span().offset + u64::from(r.span().len) > 16)
+    );
+    for read in next {
+        let data = bytes(&read);
+        read.complete(3, Ok(data));
+    }
+    rows.extend(finish(&scan, &mut worker)?);
+    rows.sort_unstable();
+    assert_eq!(rows, (0..16).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn published_advice_keeps_workers_busy_even_without_output() -> VortexResult<()> {
+    let ends: Vec<_> = (1..=16).map(|i| i * 1000).collect();
+    let plan = table(vec![
+        ints((0..1000).cycle().take(16000), &ends, 0),
+        ints(0..16000, &ends, 10_000_000),
+    ]);
+    for (reject, ordered) in [(true, false), (false, false), (false, true)] {
+        let filter = JoinFilter::default();
+        let mut keys = filter.build(1000, 65536);
+        // The exact test leaves one row per strip, which the join rejects.
+        // In the other scan the join alone accepts every row.
+        let (column, exact) = if reject {
+            keys.extend([999_999i64].into_iter());
+            let eq = vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(0i64));
+            ("b", Some(eq.bind(plan.dtype())?))
+        } else {
+            keys.extend(0..1000i64);
+            ("a", None)
+        };
+        keys.finish();
+        let query = Query {
+            rows: None,
+            filter: exact,
+            ordered,
+            wanted: Wanted::Candidates(vec![filter.advice(column, plan.dtype())?]),
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+        };
+        let cfg = Config {
+            batch_rows: 64,
+            ..config()
+        };
+        let workers = cfg.workers;
+        let scan = scan::Scan::open(plan.clone(), query, cfg)?;
+        let mut worker = scan.worker();
+        let mut waves = vec![];
+        let mut rows = vec![];
+        loop {
+            match advance(&mut worker)? {
+                Progress::Idle => {
+                    let wave = reads(&scan);
+                    assert!(!wave.is_empty());
+                    waves.push(wave.len());
+                    for read in wave {
+                        let data = bytes(&read);
+                        read.complete(2, Ok(data));
+                    }
+                }
+                Progress::Output(batch) => rows.extend(batch.positions()),
+                Progress::Done => break,
+                Progress::Continue => unreachable!(),
+            }
+        }
+        assert!(waves[0] >= workers, "{waves:?}");
+        assert!(waves[1..].iter().any(|&n| n >= workers), "{waves:?}");
+        rows.sort_unstable();
+        let count = if reject { 0 } else { plan.rows() };
+        assert_eq!(rows, (0..count).collect::<Vec<_>>());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_available_key_can_spare_the_payload() -> VortexResult<()> {
+    let resident = || ColumnPlan::resident(PrimitiveArray::from_iter(0..4i64).into_array());
+    let key = Arc::try_unwrap(ints([2; 4], &[4], 0)).ok().unwrap();
+    let zones = ZoneTable::from_zones(
+        key.dtype().clone(),
+        [4].into(),
+        &[Zone::from_constant(&2i64.into(), 4)],
+        &mut ExecutionCtx::new(crate::session::new_scan_session()),
+    )?;
+    let proven = Arc::new(key.with_zones(Cell::ready(zones)));
+    // Publish after the exact test has decoded its input. The key
+    // either shares that input or is known from a constant zone.
+    for (key, input) in [(resident(), "a"), (proven, "c")] {
+        let plan = table(vec![key, ints(0..4, &[4], 100), resident()]);
+        let filter = JoinFilter::default();
+        let exact = vortex_expr::gt_eq(vortex_expr::col(input), vortex_expr::lit(0i64));
+        let query = Query {
+            rows: None,
+            filter: Some(exact.bind(plan.dtype())?),
+            ordered: false,
+            wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+            emit: Path::project(
+                plan.dtype(),
+                vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+            )?,
+        };
+        let scan = scan::Scan::open(plan, query, config())?;
+        let mut worker = scan.worker();
+        while scan.stats().pages_decoded == 0 {
+            assert!(matches!(worker.step(|| 1)?, Progress::Continue));
+        }
+        filter.build(4, 1024).finish();
+        assert!(matches!(advance(&mut worker)?, Progress::Done));
+        assert_eq!(scan.stats().values_tested, if input == "a" { 8 } else { 4 });
+        assert!(reads(&scan).is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_ordered_aggregate_has_no_independent_projection_batches() -> VortexResult<()> {
+    let plan = table(vec![ints(0..16, &[4, 8, 12, 16], 0)]);
+    let filter = JoinFilter::default();
+    let key = vortex_expr::col("a").bind(plan.dtype())?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: true,
+        wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+        emit: Emit::grouped_aggregate(vec![key], vec![AggRequest::row_count()])?,
+    };
+    let cfg = Config {
+        workers: 2,
+        batch_rows: 2,
+        ..config()
+    };
+    let scan = scan::Scan::open(plan, query, cfg)?;
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker)?, Progress::Idle));
+    assert!(reads(&scan).len() >= 2);
     Ok(())
 }

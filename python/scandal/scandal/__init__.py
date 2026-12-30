@@ -7,10 +7,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import polars as pl
-from polars.io.plugins import register_io_source
 
 from . import _native, _options
 from ._frame import ScanFrame
+from ._joins import Source
 from ._engine import InMemoryEngine as InMemoryEngine
 from ._engine import StreamingEngine as StreamingEngine
 from ._engine import collect as collect
@@ -40,6 +40,11 @@ def _encode(expr):
         return None
 
 
+def _insert(frames, index, placeholder):
+    for frame in frames:
+        yield frame.insert_column(index, placeholder.new_from_index(0, frame.height))
+
+
 def _scan(name, paths, storage=None, constants=None, **options):
     options = {k: str(v) for k, v in options.items() if v is not None}
     args = () if storage is None else (storage,)
@@ -55,12 +60,10 @@ def _scan(name, paths, storage=None, constants=None, **options):
     height = "__scandal_height"
     while height in data_schema:
         height += "_"
-    placeholder = pl.Series(height, [None], dtype=pl.Null)
 
     schema = pl.Schema({height: pl.Null, **data_schema})
 
-    def batches(columns, predicate, n_rows):
-        include_height = columns is None or height in columns
+    def batches(columns, predicate, n_rows, joins, batch_size):
         if columns is not None:
             physical = [c for c in columns if c != height]
         else:
@@ -73,15 +76,20 @@ def _scan(name, paths, storage=None, constants=None, **options):
             else:
                 terms = [predicate]
         encoded = [_encode(term) for term in terms]
-        stream = table.scan(physical, encoded, n_rows, None)
-        frames = (pl.DataFrame(batch) for batch in stream)
-        if include_height:
-            index = 0 if columns is None else columns.index(height)
-            frames = (
-                frame.insert_column(index, placeholder.new_from_index(0, frame.height))
-                for frame in frames
-            )
+        unused = set()
+        if joins and joins.unused and columns == joins.columns and predicate is not None and n_rows is None:
+            unused = joins.unused.intersection(predicate.meta.root_names())
+        stream = table.scan(physical, encoded, n_rows, None, joins.links() if joins else None, list(unused))
+        chunks = iter(lambda: stream.next_batch(batch_size), None) if batch_size else stream
+        frames = (pl.DataFrame(batch) for batch in chunks)
         residual = [terms[i] for i in stream.residual]
+        if residual:
+            unused.clear()
+        unused.add(height)
+        for index, name in enumerate(schema if columns is None else columns):
+            if name in unused:
+                placeholder = pl.Series(name, [None], dtype=schema[name])
+                frames = _insert(frames, index, placeholder)
         if (mask := stream.mask) is not None:
             # Evaluate fallible terms before applying the scan's Boolean mask.
             for frame in frames:
@@ -103,25 +111,27 @@ def _scan(name, paths, storage=None, constants=None, **options):
                 empty = empty.select(columns)
             yield pl.concat([empty, *frames], rechunk=False).filter(predicate)
 
-    def source(columns, predicate, n_rows, batch_size):
-        for batch in batches(columns, predicate, n_rows):
+    def source(columns, predicate, n_rows, batch_size, joins=None):
+        for batch in batches(columns, predicate, n_rows, joins, batch_size):
             yield from _options.slices(batch, batch_size)
 
     source._scandal_table = table
-    frame = register_io_source(
-        source,
-        schema=schema,
-        validate_schema=True,
-        is_pure=True,
-        explain_name="ScanDAL",
-        explain_detail=name,
-    ).drop(height)
-    if (order := table.sorted) is not None:
-        key, descending, last = order
-        frame = frame.set_sorted(key, descending=descending, nulls_last=last)
-    result = ScanFrame.source(frame, data_schema)
-    result._io_source = source
-    return result
+
+    def fresh():
+        frame = pl.LazyFrame._scan_python_function(
+            scan_fn=Source(source),
+            schema=schema,
+            validate_schema=True,
+            is_pure=True,
+            explain_name="ScanDAL",
+            explain_detail=name,
+        ).drop(height)
+        if (order := table.sorted) is not None:
+            key, descending, last = order
+            frame = frame.set_sorted(key, descending=descending, nulls_last=last)
+        return frame
+
+    return ScanFrame.source(fresh, data_schema, source)
 
 
 def _auto_provider(paths, settings):

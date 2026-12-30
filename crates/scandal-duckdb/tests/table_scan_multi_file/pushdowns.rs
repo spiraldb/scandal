@@ -1,6 +1,6 @@
 //! Parity and EXPLAIN checks for float arithmetic, grouped SUM(BIGINT)/SUM_NO_OVERFLOW,
 //! GROUP BY constant + column (CB-Q34 pattern), Top-K ordering,
-//! zone proofs, and intentionally unpushed ILIKE / integer arithmetic.
+//! zone proofs, ILIKE and checked integer arithmetic.
 
 use super::{Database, VortexResult, assert_same, rows, tempdir};
 
@@ -46,9 +46,7 @@ fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> 
             assert_same(&conn, &source, query)?;
         }
 
-        // Non-ASCII ILIKE must NOT be pushed (utf8proc_tolower vs Unicode simple case folding).
-        // DuckDB may still attach an advisory range bound in `Filters`, so verify `~~*` remains
-        // in DuckDB's own FILTER operator above the scan.
+        // Non-ASCII ILIKE uses DuckDB case folding inside the scan.
         for query in [
             "SELECT COUNT(*), SUM(id) FROM {t} WHERE s ILIKE 'istanbul'",
             "SELECT COUNT(*), SUM(id) FROM {t} WHERE s ILIKE 's'",
@@ -56,14 +54,13 @@ fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> 
             let explain = format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &source));
             let plan = format!("{:?}", rows(&conn, &explain)?);
             assert!(
-                plan.contains("~~*"),
-                "{format} unexpectedly pushed ILIKE for `{query}`: {plan}"
+                plan.contains("scandal.duckdb.scalar"),
+                "{format} did not push ILIKE for `{query}`: {plan}"
             );
             assert_same(&conn, &source, query)?;
         }
 
-        // Integer checked arithmetic must NOT be pushed so OR short-circuiting and
-        // AND guard filter ordering never trip Vortex overflow errors on INT64_MAX.
+        // Neither the OR branch nor the AND guard may overflow on INT64_MAX.
         for query in [
             "SELECT COUNT(*) FROM {t} WHERE flag = 1 OR a + 10 > 0",
             "SELECT COUNT(*) FROM {t} WHERE a < 100 AND a + 10 > 0",
@@ -182,6 +179,153 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
                 "{format} missing Top N in explain: {plan}"
             );
             assert_same(&conn, &source, query)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn aliases_preserve_column_bindings() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("bindings.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i AS a, i%5 AS b, [i,i+1] AS xs, [i+10] AS ys,
+                      {{'key':i%3}} AS details
+               FROM range(25) t(i)) TO '{}' (FORMAT PARQUET)",
+        path.display()
+    ))?;
+    for (reader, view) in [("read_parquet", "native"), ("scandal_parquet", "scanned")] {
+        conn.query(&format!(
+            "CREATE VIEW {view} AS SELECT a AS b,b AS a,xs AS ys,ys AS xs,details
+             FROM {reader}('{}')",
+            path.display()
+        ))?;
+    }
+    for (source, id, key, list, details) in [
+        ("@ AS t(b,a,ys,xs,details)", "b", "a", "ys", "details"),
+        ("@ AS t(uid,k,items,other,d)", "uid", "k", "items", "d"),
+        (
+            "@ AS t(uid,file_row_number,items,other,d)",
+            "uid",
+            "file_row_number",
+            "items",
+            "d",
+        ),
+        (
+            "(SELECT a AS b,b AS a,xs AS ys,ys AS xs,details FROM @)",
+            "b",
+            "a",
+            "ys",
+            "details",
+        ),
+        ("#", "b", "a", "ys", "details"),
+    ] {
+        let query = |sql: &str, reader: &str, view: &str| {
+            let file = format!("{reader}('{}')", path.display());
+            let from = source.replace('@', &file).replace('#', view);
+            sql.replace('$', &from)
+        };
+        for sql in [
+            format!("SELECT count(*) FROM $ WHERE {key}=1"),
+            format!("SELECT {id}, {key}*2, {details}.KEY FROM $ ORDER BY 1"),
+            format!("SELECT {key},sum({id}) FROM $ GROUP BY 1 ORDER BY 1"),
+            format!("SELECT sum({key}*2) FROM $"),
+            format!("SELECT {id} FROM $ JOIN (VALUES (1),(2)) v(j) ON {key}=j ORDER BY 1"),
+            format!("SELECT {id} FROM $ ORDER BY {key} DESC,{id} LIMIT 4"),
+            format!("SELECT {key},unnest({list}) AS item FROM $ ORDER BY 1,2"),
+        ] {
+            let actual = query(&sql, "scandal_parquet", "scanned");
+            let expected = query(&sql, "read_parquet", "native");
+            assert_eq!(
+                format!("{:?}", rows(&conn, &actual)?),
+                format!("{:?}", rows(&conn, &expected)?),
+                "{actual}"
+            );
+        }
+    }
+    let physical = dir.path().join("physical.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i AS id, 7-i AS file_row_number FROM range(8) t(i)) TO '{}' (FORMAT PARQUET)",
+        physical.display()
+    ))?;
+    let sql = format!(
+        "SELECT id FROM scandal_parquet('{}') WHERE file_row_number=1",
+        physical.display()
+    );
+    let expected = rows(&conn, &sql.replace("scandal_parquet", "read_parquet"))?;
+    assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
+    let plan = rows(
+        &conn,
+        &format!(
+            "EXPLAIN SELECT k,sum(uid) FROM scandal_parquet('{}') AS t(uid,k,items,other,d) GROUP BY k",
+            path.display()
+        ),
+    )?;
+    assert!(format!("{plan:?}").contains("Grouped Keys"), "{plan:?}");
+    Ok(())
+}
+
+#[test]
+fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    conn.query(
+        "CREATE TABLE native AS SELECT i AS id, NULL::INTEGER AS x, NULL::VARCHAR AS method, \
+         1000::INTEGER AS number FROM range(4096) t(i)",
+    )?;
+    let path = dir.path().display();
+    for format in ["parquet", "vortex"] {
+        for i in 0..2 {
+            conn.query(&format!(
+                "COPY (SELECT * FROM native WHERE id % 2 = {i}) TO '{path}/{i}.{format}' (FORMAT {format})"
+            ))?;
+        }
+        let source = format!("scandal_{format}('{path}/*.{format}')");
+        for filter in [
+            "x = 1",
+            "x <> 1",
+            "x < 1",
+            "x <= 1",
+            "x > 1",
+            "x >= 1",
+            "x BETWEEN 1 AND 2",
+            "x IN (1, 3, 5)",
+            "method LIKE 'G%T'",
+            "method ILIKE 'g%t'",
+            "NOT (method ILIKE 'g%t')",
+            "NOT (x IS NULL)",
+            "x = 1 OR method ILIKE 'g%t'",
+            "id % 3 = 1 AND x = 1",
+            "CAST(number AS TINYINT) < 0 AND method = 'GET'",
+        ] {
+            let sql = format!("EXPLAIN ANALYZE SELECT id FROM {source} WHERE {filter}");
+            let result = rows(&conn, &sql)?;
+            let super::ExtractedValue::Varchar(plan) = &result[0][1] else {
+                return Err(super::vortex_err!("missing analyzed plan"));
+            };
+            // Zero reads alone also permits evaluating a synthesized null column.
+            for metric in ["files_excluded: 2 ", "reads: 0 ", "rows_delivered: 0 "] {
+                assert!(plan.as_str().contains(metric), "{sql}: {}", plan.as_str());
+            }
+        }
+        for filter in [
+            "x IS NULL",
+            "x IS DISTINCT FROM 1",
+            "COALESCE(x, 1) = 1",
+            "COALESCE(method, 'GET') ILIKE 'g%t'",
+            "method ILIKE 'g%t' OR id % 3 = 1",
+        ] {
+            assert_same(
+                &conn,
+                &source,
+                &format!("SELECT id FROM {{t}} WHERE {filter} ORDER BY id"),
+            )?;
         }
     }
     Ok(())

@@ -6691,6 +6691,7 @@ dependencies = [
  "vortex-session",
  "vortex-temporal",
  "vortex-uuid",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -6704,6 +6705,7 @@ dependencies = [
  "futures",
  "glob",
  "hashbrown 0.17.2",
+ "memchr",
  "object_store 0.14.2",
  "regex",
  "regex-syntax",

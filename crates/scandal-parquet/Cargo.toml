@@ -20,6 +20,7 @@ vortex-arrow.workspace = true
 vortex-functions.workspace = true
 scandal = { path = "../scandal" }
 crc32fast = "1"
+zstd = "0.14"
 vortex-parquet-variant.workspace = true
 vortex-temporal.workspace = true
 vortex-uuid.workspace = true

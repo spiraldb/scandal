@@ -3,13 +3,15 @@ use std::borrow::Borrow;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::PageValidity;
+use crate::metadata::pq_err;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use bytes::Bytes;
 use parquet::arrow::array_reader::{
-    ArrayReader, PrimitiveArrayReader, make_byte_view_array_reader,
+    ArrayReader, PrimitiveArrayReader, make_byte_array_reader, make_byte_view_array_reader,
     make_fixed_len_byte_array_reader,
 };
 use parquet::basic::{Encoding, Type as PhysicalType};
@@ -19,9 +21,9 @@ use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::serialized_reader::SerializedPageReader;
-use parquet::schema::types::ColumnDescPtr;
+use parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, VarBinArray};
-use vortex_array::dtype::{DType, DecimalType, Nullability, PType};
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::convert::from_arrow_dyn;
@@ -468,25 +470,23 @@ pub(super) fn target_arrow_type_for_flat_column(
         DType::Decimal(dec_dt, _) => {
             let p = dec_dt.precision();
             let s = dec_dt.scale();
-            match dec_dt.canonical_values_type() {
-                DecimalType::I8 | DecimalType::I16 => {
-                    if phys == PhysicalType::INT64 {
-                        Some(ArrowDataType::Decimal64(p, s))
-                    } else {
-                        Some(ArrowDataType::Decimal32(p, s))
-                    }
-                }
-                DecimalType::I32 => {
-                    if phys == PhysicalType::INT64 {
-                        Some(ArrowDataType::Decimal64(p, s))
-                    } else {
-                        Some(ArrowDataType::Decimal32(p, s))
-                    }
-                }
-                DecimalType::I64 => Some(ArrowDataType::Decimal64(p, s)),
-                DecimalType::I128 => Some(ArrowDataType::Decimal128(p, s)),
-                DecimalType::I256 => Some(ArrowDataType::Decimal256(p, s)),
-            }
+            // Parquet can sign-extend a decimal beyond its precision's minimum width.
+            let width = match phys {
+                PhysicalType::INT32 => 4,
+                PhysicalType::INT64 => 8,
+                PhysicalType::FIXED_LEN_BYTE_ARRAY => usize::try_from(descr.type_length()).ok()?,
+                // parquet-rs decodes variable byte arrays as Decimal128 or Decimal256.
+                PhysicalType::BYTE_ARRAY => 16,
+                _ => return None,
+            };
+            let width = width.max(dec_dt.canonical_values_type().byte_width());
+            Some(match width {
+                1..=4 => ArrowDataType::Decimal32(p, s),
+                5..=8 => ArrowDataType::Decimal64(p, s),
+                9..=16 => ArrowDataType::Decimal128(p, s),
+                17..=32 => ArrowDataType::Decimal256(p, s),
+                _ => return None,
+            })
         }
         DType::Utf8(_) => Some(ArrowDataType::Utf8View),
         DType::Binary(_) => match phys {
@@ -774,37 +774,23 @@ fn read_spans_via_array_reader(
     spans: &[Range<u64>],
     total_rows: usize,
 ) -> VortexResult<arrow_array::ArrayRef> {
-    let mut array_reader =
-        build_leaf_array_reader(single_rg, descr, arrow_target, total_rows.max(1))?;
+    let pages = single_rg.page_iterator().map_err(pq_err)?;
+    let mut array_reader = leaf_reader(pages, Arc::clone(descr), arrow_target, total_rows.max(1))?;
     let mut row_cursor = base_row_offset;
     for span in spans {
         if span.start > row_cursor {
-            let gap = usize::try_from(span.start - row_cursor)
-                .map_err(|e| vortex_err!("Skip count overflow: {e}"))?;
-            let skipped = array_reader
-                .skip_records(gap)
-                .map_err(|e| vortex_err!("ArrayReader::skip_records failed: {e}"))?;
-            vortex_ensure!(
-                skipped == gap,
-                "ArrayReader::skip_records skipped {skipped} of {gap} rows"
-            );
+            let gap = usize::try_from(span.start - row_cursor)?;
+            let skipped = array_reader.skip_records(gap).map_err(pq_err)?;
+            vortex_ensure!(skipped == gap, "skipped {skipped} of {gap} Parquet rows");
         }
-        let to_read = usize::try_from(span.end - span.start)
-            .map_err(|e| vortex_err!("Read count overflow: {e}"))?;
-        if to_read > 0 {
-            let read = array_reader
-                .read_records(to_read)
-                .map_err(|e| vortex_err!("ArrayReader::read_records failed: {e}"))?;
-            vortex_ensure!(
-                read == to_read,
-                "ArrayReader::read_records read {read} of {to_read} rows"
-            );
+        let count = usize::try_from(span.end - span.start)?;
+        if count != 0 {
+            let read = array_reader.read_records(count).map_err(pq_err)?;
+            vortex_ensure!(read == count, "read {read} of {count} Parquet rows");
         }
         row_cursor = span.end;
     }
-    array_reader
-        .consume_batch()
-        .map_err(|e| vortex_err!("ArrayReader::consume_batch failed: {e}"))
+    array_reader.consume_batch().map_err(pq_err)
 }
 
 /// Skip gaps of untouched pages and apply the same selection to the
@@ -899,61 +885,106 @@ fn max_direct_runs(span: usize) -> usize {
     (span / 64).max(16)
 }
 
-fn build_leaf_array_reader(
-    single_rg: &SingleColumnRowGroup<'_>,
-    descr: &ColumnDescPtr,
-    arrow_target: ArrowDataType,
-    batch_size: usize,
+fn leaf_reader(
+    pages: Box<dyn PageIterator>,
+    column: ColumnDescPtr,
+    ty: ArrowDataType,
+    batch: usize,
 ) -> VortexResult<Box<dyn ArrayReader>> {
-    let page_iter = single_rg
-        .page_iterator()
-        .map_err(|e| vortex_err!("SingleColumnRowGroup::page_iterator: {e}"))?;
-    let col_desc = Arc::clone(descr);
-    let arrow_opt = Some(arrow_target);
-
-    let reader: Box<dyn ArrayReader> = match col_desc.physical_type() {
-        PhysicalType::BOOLEAN => Box::new(
-            PrimitiveArrayReader::<BoolType>::new(page_iter, col_desc, arrow_opt, batch_size, None)
-                .map_err(|e| vortex_err!("PrimitiveArrayReader(Bool): {e}"))?,
-        ),
-        PhysicalType::INT32 => Box::new(
-            PrimitiveArrayReader::<Int32Type>::new(
-                page_iter, col_desc, arrow_opt, batch_size, None,
-            )
-            .map_err(|e| vortex_err!("PrimitiveArrayReader(Int32): {e}"))?,
-        ),
-        PhysicalType::INT64 => Box::new(
-            PrimitiveArrayReader::<Int64Type>::new(
-                page_iter, col_desc, arrow_opt, batch_size, None,
-            )
-            .map_err(|e| vortex_err!("PrimitiveArrayReader(Int64): {e}"))?,
-        ),
-        PhysicalType::INT96 => Box::new(
-            PrimitiveArrayReader::<Int96Type>::new(
-                page_iter, col_desc, arrow_opt, batch_size, None,
-            )
-            .map_err(|e| vortex_err!("PrimitiveArrayReader(Int96): {e}"))?,
-        ),
-        PhysicalType::FLOAT => Box::new(
-            PrimitiveArrayReader::<FloatType>::new(
-                page_iter, col_desc, arrow_opt, batch_size, None,
-            )
-            .map_err(|e| vortex_err!("PrimitiveArrayReader(Float): {e}"))?,
-        ),
-        PhysicalType::DOUBLE => Box::new(
-            PrimitiveArrayReader::<DoubleType>::new(
-                page_iter, col_desc, arrow_opt, batch_size, None,
-            )
-            .map_err(|e| vortex_err!("PrimitiveArrayReader(Double): {e}"))?,
-        ),
-        PhysicalType::BYTE_ARRAY => {
-            make_byte_view_array_reader(page_iter, col_desc, arrow_opt, batch_size, None)
-                .map_err(|e| vortex_err!("make_byte_view_array_reader: {e}"))?
-        }
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            make_fixed_len_byte_array_reader(page_iter, col_desc, arrow_opt, batch_size, None)
-                .map_err(|e| vortex_err!("make_fixed_len_byte_array_reader: {e}"))?
-        }
+    macro_rules! primitive {
+        ($ty:ty) => {
+            return PrimitiveArrayReader::<$ty>::new(pages, column, Some(ty), batch, None)
+                .map(|r| Box::new(r) as Box<dyn ArrayReader>)
+                .map_err(pq_err)
+        };
+    }
+    let make = match column.physical_type() {
+        PhysicalType::BOOLEAN => primitive!(BoolType),
+        PhysicalType::INT32 => primitive!(Int32Type),
+        PhysicalType::INT64 => primitive!(Int64Type),
+        PhysicalType::INT96 => primitive!(Int96Type),
+        PhysicalType::FLOAT => primitive!(FloatType),
+        PhysicalType::DOUBLE => primitive!(DoubleType),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => make_fixed_len_byte_array_reader,
+        PhysicalType::BYTE_ARRAY if ty.is_decimal() => make_byte_array_reader,
+        PhysicalType::BYTE_ARRAY => make_byte_view_array_reader,
     };
-    Ok(reader)
+    make(pages, column, Some(ty), batch, None).map_err(pq_err)
+}
+
+/// A payload whose levels have already been consumed. The flat reader sees
+/// only the physical values, including for DELTA and BYTE_STREAM_SPLIT.
+struct Payload(Option<Page>);
+
+impl Iterator for Payload {
+    type Item = ParquetResult<Page>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.take().map(Ok)
+    }
+}
+
+impl PageReader for Payload {
+    fn get_next_page(&mut self) -> ParquetResult<Option<Page>> {
+        Ok(self.0.take())
+    }
+
+    fn peek_next_page(&mut self) -> ParquetResult<Option<PageMetadata>> {
+        Ok(self.0.as_ref().map(|p| PageMetadata {
+            num_rows: Some(p.num_values() as usize),
+            num_levels: Some(p.num_values() as usize),
+            is_dict: false,
+        }))
+    }
+
+    fn skip_next_page(&mut self) -> ParquetResult<()> {
+        self.0 = None;
+        Ok(())
+    }
+}
+
+pub(crate) fn decode_payload(
+    descr: &ColumnDescPtr,
+    dtype: &DType,
+    encoding: Encoding,
+    bytes: Bytes,
+    validity: &PageValidity,
+) -> VortexResult<ArrayRef> {
+    let n = validity.present_count();
+    let target = target_arrow_type_for_flat_column(descr, dtype)
+        .ok_or_else(|| vortex_err!("unsupported Parquet leaf {dtype}"))?;
+    let column = Arc::new(ColumnDescriptor::new(
+        descr.self_type_ptr(),
+        0,
+        0,
+        descr.path().clone(),
+    ));
+    let page = Page::DataPage {
+        buf: bytes,
+        num_values: u32::try_from(n)?,
+        encoding,
+        def_level_encoding: Encoding::RLE,
+        rep_level_encoding: Encoding::RLE,
+        statistics: None,
+    };
+    let pages = SingleChunkPageIterator {
+        reader: Some(Box::new(Payload(Some(page)))),
+    };
+    let mut reader = leaf_reader(Box::new(pages), column, target, n.max(1))?;
+    let mut array = reader.next_batch(n).map_err(pq_err)?;
+    vortex_ensure!(array.len() == n, "short Parquet payload");
+    if let PageValidity::Nullable { valid, .. } = validity {
+        // A required child still occupies a slot beneath a null struct.
+        let mut at = 0;
+        let indices = arrow_array::UInt32Array::from_iter(valid.iter().map(|present| {
+            if present {
+                at += 1;
+                Some(at - 1)
+            } else {
+                (!dtype.is_nullable()).then_some(0)
+            }
+        }));
+        array = arrow_select::take::take(&array, &indices, None)?;
+    }
+    convert_arrow_to_vortex(array, descr, dtype)
 }

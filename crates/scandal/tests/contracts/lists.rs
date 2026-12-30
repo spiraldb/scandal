@@ -58,7 +58,7 @@ fn limited_reductions_admit_only_exact_visible_rows() {
             Arc::try_unwrap(page(0, 1))
                 .ok()
                 .unwrap()
-                .with_evidence(Evidence::zones(Cell::ready(stats))),
+                .with_zones(Cell::ready(stats)),
         ),
         ints([0, 1, 2, 3]),
     ]);
@@ -182,7 +182,7 @@ fn element_zones_only_cover_their_elements() {
     .unwrap();
     let elements = Plan::concat(dt, vec![page(0, 1), page(8192, 5)])
         .unwrap()
-        .with_evidence(Evidence::zones(Cell::ready(zones)));
+        .with_zones(Cell::ready(zones));
     let p = lists(Arc::new(elements), &[0, 3, 6, 8]);
     let (rows, reads) = run(
         p.clone(),
@@ -248,7 +248,7 @@ fn unnest_applies_the_cap_in_passing_element_order() {
 }
 
 #[test]
-fn failed_element_zone_is_only_lost_evidence() {
+fn failed_element_zone_falls_back_to_reading_elements() {
     let stats = Cell::<ZoneTable>::read(
         Span {
             object: 0,
@@ -257,10 +257,7 @@ fn failed_element_zone_is_only_lost_evidence() {
         },
         |_| Err(vortex_err!("invalid optional map")),
     );
-    let elements = Arc::try_unwrap(page(0, 1))
-        .ok()
-        .unwrap()
-        .with_evidence(Evidence::zones(stats));
+    let elements = Arc::try_unwrap(page(0, 1)).ok().unwrap().with_zones(stats);
     let p = lists(Arc::new(elements), &[0, 1, 4]);
     let (rows, reads) = run_on(
         p.clone(),
@@ -292,7 +289,7 @@ fn element_field_proof_uses_its_own_path() {
     let x = Arc::try_unwrap(page(0, 1))
         .ok()
         .unwrap()
-        .with_evidence(Evidence::zones(Cell::ready(stats)));
+        .with_zones(Cell::ready(stats));
     let pair = DType::Struct(
         StructFields::new(["x", "y"].into_iter().collect(), vec![dt; 2]),
         Nullability::NonNullable,
@@ -344,8 +341,8 @@ fn a_resident_element_proof_wins_before_a_cold_map() {
     let elements = Arc::try_unwrap(page(0, 5))
         .ok()
         .unwrap()
-        .with_evidence(Evidence::zones(cold))
-        .with_evidence(Evidence::zones(Cell::ready(table)));
+        .with_zones(cold)
+        .with_zones(Cell::ready(table));
     let p = lists(Arc::new(elements), &[0, 1, 4]);
     let (rows, reads) = run(p.clone(), project(&p, quantifier(true)), None, Wanted::All);
     assert_eq!(rows, [vec![true.into()], vec![true.into()]]);
@@ -419,10 +416,7 @@ fn a_fetched_element_proof_applies_only_to_elements() {
         },
         move |_| Ok(scandal::plan::Step::Ready(table.clone(), 0)),
     );
-    let elements = Arc::try_unwrap(page(0, 5))
-        .ok()
-        .unwrap()
-        .with_evidence(Evidence::zones(cold));
+    let elements = Arc::try_unwrap(page(0, 5)).ok().unwrap().with_zones(cold);
     let p = lists(Arc::new(elements), &[0, 1, 4]);
     let (rows, reads) = run_on(
         p.clone(),
@@ -580,7 +574,7 @@ fn unnest_later_conjunct_can_exclude_element_pages() {
     let y = Arc::try_unwrap(page(0, 1))
         .ok()
         .unwrap()
-        .with_evidence(Evidence::zones(Cell::ready(stats)));
+        .with_zones(Cell::ready(stats));
     let pair = DType::struct_([("x", dt.clone()), ("y", dt)], Nullability::NonNullable);
     let elements = ColumnPlan::structure(
         4,

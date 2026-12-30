@@ -183,20 +183,17 @@ fn build_unnest_elem_projection_expr(
     let projected = unnest.projected_subfields.as_ref()?;
     let struct_fields = elem_dtype.as_struct_fields_opt()?;
     if projected.len() >= struct_fields.nfields()
-        && struct_fields.names().iter().all(|fname| {
-            projected
-                .iter()
-                .any(|u| u.eq_ignore_ascii_case(fname.as_ref()))
-        })
+        && struct_fields
+            .names()
+            .iter()
+            .all(|fname| projected.iter().any(|u| u == fname.as_ref()))
     {
         return None;
     }
     let list_col_expr = get_item(unnest.list_col.as_str(), root());
     let mut packed_fields = Vec::with_capacity(struct_fields.nfields());
     for (fname, fdtype) in struct_fields.names().iter().zip(struct_fields.fields()) {
-        let is_used = projected
-            .iter()
-            .any(|u| u.eq_ignore_ascii_case(fname.as_ref()));
+        let is_used = projected.iter().any(|u| u == fname.as_ref());
         let expr = if is_used {
             get_item(fname.clone(), list_col_expr.clone())
         } else {

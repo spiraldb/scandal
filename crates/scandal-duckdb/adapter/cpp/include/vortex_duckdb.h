@@ -16,7 +16,8 @@ typedef struct duckdb_vx_data_ *duckdb_vx_data;
 typedef struct duckdb_vx_reusable_dict_ *duckdb_vx_reusable_dict;
 
 //! Create a DuckDB vortex error.
-duckdb_vx_error duckdb_vx_error_create(const char *message, size_t message_length);
+duckdb_vx_error duckdb_vx_error_create(const char *message, size_t message_length, uint8_t exception_type);
+uint8_t duckdb_vx_error_type(duckdb_vx_error err);
 
 // Borrows the message owned by the err type.
 const char *duckdb_vx_error_value(duckdb_vx_error err);

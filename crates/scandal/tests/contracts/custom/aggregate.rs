@@ -257,7 +257,7 @@ fn custom_state_is_the_same_for_exact_zones_groups_and_host_merge() -> VortexRes
     let cell = Cell::ready(zones);
     let plan = Arc::into_inner(group(vec![Arc::new(column)]))
         .unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
+        .with_field_zones(move |_| Some(cell.clone()));
     let reqs = [AggRequest::top_field(
         plan.dtype(),
         FieldOrdinal(0),

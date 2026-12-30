@@ -76,7 +76,8 @@ impl std::fmt::Display for ObjectUrl {
     }
 }
 
-use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
+use futures::TryStreamExt;
+use object_store::{GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt};
 use scandal::files::{FileOps, Reader, object_name};
 use scandal::format::FileFormat;
 use scandal::link::Link;
@@ -611,21 +612,39 @@ impl Files {
         if result.range != range {
             vortex_bail!("{url}: {:?} came for {range:?}", result.range)
         }
-        let bytes = result.bytes().await.map_err(|e| url.error(e))?;
+        let bytes = self.store_bytes(url, result, alignment).await?;
         let version = self.pin_object(i, observed)?;
         if self.0.pinned[i].get().is_none() {
             self.0.publish(i, version.revision());
         }
-        Ok(self.store_bytes(ByteBuffer::from(bytes), alignment))
+        Ok(bytes)
     }
 
-    fn store_bytes(&self, bytes: ByteBuffer, alignment: Alignment) -> ByteBuffer {
-        if self.6.ptr_eq(BufferAllocatorRef::static_ref()) {
-            bytes.aligned(alignment)
+    /// Collect a streaming response directly into the aligned host allocation.
+    async fn store_bytes(
+        &self,
+        url: &ObjectUrl,
+        result: GetResult,
+        alignment: Alignment,
+    ) -> VortexResult<ByteBuffer> {
+        let len = usize::try_from(result.range.end - result.range.start)?;
+        let bytes = if self.6.ptr_eq(BufferAllocatorRef::static_ref()) {
+            ByteBuffer::from(result.bytes().await.map_err(|e| url.error(e))?).aligned(alignment)
         } else {
-            ByteBufferMut::copy_from_aligned_in(bytes.as_slice(), alignment, self.6.clone())
-                .freeze()
+            let mut body = result.into_stream();
+            let mut out = ByteBufferMut::with_capacity_aligned_in(len, alignment, self.6.clone());
+            while let Some(chunk) = body.try_next().await.map_err(|e| url.error(e))? {
+                if chunk.len() > len - out.len() {
+                    vortex_bail!("{url}: response exceeds {len} bytes")
+                }
+                out.extend_from_slice(&chunk);
+            }
+            out.freeze()
+        };
+        if bytes.len() != len {
+            vortex_bail!("{url}: expected {len} bytes, got {}", bytes.len())
         }
+        Ok(bytes)
     }
 
     // Whole metadata and footer suffixes both discover the revision
@@ -673,17 +692,14 @@ impl Files {
             }
             files.pin_object(i, result.meta.clone())?;
             files.0.issue(span);
-            let bytes = result.bytes().await.map_err(|e| url.error(e))?;
+            let alignment = if suffix {
+                files.alignment(location)
+            } else {
+                Alignment::none()
+            };
+            let bytes = files.store_bytes(url, result, alignment).await?;
             files.2.land(span.len.into(), started, now());
-            let bytes = ByteBuffer::from(bytes);
-            Ok(Some((
-                span,
-                if suffix {
-                    files.store_bytes(bytes, files.alignment(location))
-                } else {
-                    files.store_bytes(bytes, Alignment::none())
-                },
-            )))
+            Ok(Some((span, bytes)))
         })
         .await
     }

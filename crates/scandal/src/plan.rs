@@ -96,7 +96,7 @@ type Parse<T> = Box<dyn Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step
 /// and hands out clones.
 ///
 /// The value stays for as long as the node that declares the cell with [`Plan::holding`], or names it as
-/// evidence, refinement or deletes, is explored or in use by a batch. Any other value stays while its
+/// statistics, refinement or deletes, is explored or in use by a batch. Any other value stays while its
 /// immediate user does, and after that while there is memory to spare. Declared too low, it may be read
 /// again. Too high, it stays longer than it has to. The rows are the same.
 pub struct Cell<T>(Arc<CellInner<T>>);
@@ -120,7 +120,7 @@ impl Cell<Arc<Plan>> {
 }
 
 impl Cell<ZoneTable> {
-    /// Convert metadata into evidence only when the scan needs the table.
+    /// Build a zone table from metadata only when the scan needs it.
     pub fn zones<T: Send + Sync + 'static>(
         metadata: Cell<T>,
         make: impl Fn(&T) -> VortexResult<ZoneTable> + Send + Sync + 'static,
@@ -400,7 +400,7 @@ pub struct Plan<const ROWS: bool = true> {
     whole: OnceLock<Cell<Dictionary>>,
     dense: bool,
     finer: Option<Cell<Arc<Self>>>,
-    evidence: Vec<Evidence>,
+    facts: Vec<Fact>,
     held: Vec<Arc<dyn AnyCell>>,
     objects: Arc<[(u32, Object)]>,
     file_metadata: Option<Box<file::FileMetadata>>,
@@ -765,7 +765,7 @@ impl ErasedCodec for Whole {
     }
 }
 
-/// Ordinals from the type of the node that holds the evidence. Empty for the node itself.
+/// Field ordinals relative to a plan node. Empty for the node itself.
 pub type FieldPath = [FieldOrdinal];
 
 /// One component of a trusted lexicographic order over this node's rows.
@@ -780,29 +780,20 @@ pub struct SortKey {
     pub comparator: FloatOrder,
 }
 
-/// Data about the values of a field in a node's rows. What it says about a condition is not the
-/// format's business. None if there is nothing for the field. Below a nullable struct they may count
-/// the values that a child holds where the struct is null.
-#[non_exhaustive]
+/// Independent orders over a node's rows.
 #[derive(Clone)]
-pub enum Evidence {
-    /// An ordered run. Separate declarations are independent orders.
-    /// Only the leading key orders rows independently.
-    Sorted(SortKey),
-    /// Independent orders stored with each field's statistics.
-    FieldOrder(Arc<dyn Fn(FieldOrdinal) -> Option<SortKey> + Send + Sync>),
-    /// Whole-column exclusion for a necessary equality or set membership.
-    Membership(FieldZones),
-    /// A row proof for one bound condition.
-    Index(Arc<Index>),
-    Zones(FieldZones),
+pub enum Order {
+    /// Only the leading key of a sorted run orders rows independently.
+    Run(SortKey),
+    /// Look up each field's own order, if known.
+    ByField(Arc<dyn Fn(FieldOrdinal) -> Option<SortKey> + Send + Sync>),
 }
 
-impl Evidence {
-    /// A table of the node itself.
-    pub fn zones(table: Cell<ZoneTable>) -> Self {
-        Self::Zones(Arc::new(move |path| path.is_empty().then(|| table.clone())))
-    }
+#[derive(Clone)]
+enum Fact {
+    Zones(FieldZones),
+    Membership(FieldZones),
+    Index(Arc<Index>),
 }
 
 impl<const R: bool> Plan<R> {
@@ -823,7 +814,7 @@ impl<const R: bool> Plan<R> {
             dense,
             whole: OnceLock::new(),
             finer: None,
-            evidence: vec![],
+            facts: vec![],
             held: vec![],
             objects: Arc::default(),
             file_metadata: None,
@@ -839,9 +830,6 @@ impl<const R: bool> Plan<R> {
     }
     pub fn shape(&self) -> &Shape<R> {
         &self.shape
-    }
-    pub fn evidence(&self) -> &[Evidence] {
-        &self.evidence
     }
     pub(crate) fn held(&self) -> &[Arc<dyn AnyCell>] {
         &self.held
@@ -1011,10 +999,63 @@ impl<const R: bool> Plan<R> {
         Self::new(rows_at_most, dtype, Shape::Unopened(refine))
     }
 
-    pub fn with_evidence(mut self, evidence: Evidence) -> Self {
-        self.evidence.push(evidence);
+    /// Declare an independent sort order over this node's rows.
+    pub fn with_order(mut self, order: Order) -> Self {
+        let metadata = self.file_metadata.get_or_insert_default();
+        metadata.orders.push(order);
         self
     }
+
+    pub fn orders(&self) -> &[Order] {
+        self.file_metadata.as_ref().map_or(&[], |m| &m.orders)
+    }
+
+    /// Zone statistics for the node itself.
+    pub fn with_zones(self, table: Cell<ZoneTable>) -> Self {
+        self.with_field_zones(move |path| path.is_empty().then(|| table.clone()))
+    }
+
+    /// Zone statistics by relative field path. Return None for unknown paths.
+    /// Below a nullable struct, statistics may include values hidden by its nulls.
+    pub fn with_field_zones(
+        mut self,
+        get: impl Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync + 'static,
+    ) -> Self {
+        self.facts.push(Fact::Zones(Arc::new(get)));
+        self
+    }
+
+    /// A separately priced filter by field path for equality and IN conditions.
+    /// Supply a [ZoneTable] with [ZoneTable::with_membership].
+    pub fn with_membership(
+        mut self,
+        get: impl Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync + 'static,
+    ) -> Self {
+        self.facts.push(Fact::Membership(Arc::new(get)));
+        self
+    }
+
+    /// A snapshot-bound row index for one condition.
+    pub fn with_index(mut self, index: Arc<Index>) -> Self {
+        self.facts.push(Fact::Index(index));
+        self
+    }
+
+    /// Zone table lookups in declaration order, without resolving any cells.
+    pub fn zone_sources(&self) -> impl Iterator<Item = &FieldZones> {
+        self.facts.iter().filter_map(|fact| match fact {
+            Fact::Zones(get) => Some(get),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn indexes(&self) -> impl Iterator<Item = &Arc<Index>> {
+        self.facts.iter().filter_map(|fact| match fact {
+            Fact::Index(index) => Some(index),
+            _ => None,
+        })
+    }
+
     pub fn with_refine(mut self, refine: Cell<Arc<Self>>) -> VortexResult<Self> {
         vortex_ensure!(
             matches!(
@@ -1193,28 +1234,30 @@ impl Plan {
         self: Arc<Self>,
         lookup: impl Fn(usize) -> Option<Cell<ZoneTable>> + Send + Sync + 'static,
     ) -> VortexResult<Arc<Self>> {
-        let catalog = Evidence::Zones(Arc::new(move |path| {
+        let snapshot = Self::concat(self.dtype().clone(), vec![self])?;
+        Ok(Arc::new(snapshot.with_field_zones(move |path| {
             let [field] = path else { return None };
             lookup(field.0)
-        }));
-        let snapshot = Self::concat(self.dtype().clone(), vec![self])?;
-        Ok(Arc::new(snapshot.with_evidence(catalog)))
+        })))
     }
 
-    /// A file of row groups. The provider supplies fields and evidence only,
-    /// so the row ends certify the count without constructing any groups.
+    /// A file of dense row groups. Build each [Plan::group] lazily from
+    /// its ordinal, row count and schema. Return that group with its declarations.
+    /// The ends certify the file count even for groups the scan never visits.
     pub fn groups(
         dtype: DType,
         ends: Arc<[u64]>,
-        get: impl Fn(usize) -> VortexResult<(Children, Vec<Evidence>)> + Send + Sync + 'static,
+        get: impl Fn(usize, u64, DType) -> VortexResult<Self> + Send + Sync + 'static,
     ) -> VortexResult<Self> {
         let schema = dtype.clone();
         let rows = ends.clone();
         let mut plan = Self::lazy(dtype, ends, move |i| {
-            let (fields, evidence) = get(i)?;
             let n = rows[i] - i.checked_sub(1).map_or(0, |j| rows[j]);
-            let mut group = Self::group(n, schema.clone(), fields)?;
-            group.evidence = evidence;
+            let group = get(i, n, schema.clone())?;
+            vortex_ensure!(
+                matches!(group.shape, Shape::Struct { .. }),
+                "expected row group {i}"
+            );
             Ok(Arc::new(group))
         })?;
         plan.dense = true;
@@ -1352,9 +1395,9 @@ impl<const R: bool> fmt::Debug for Plan<R> {
         };
         write!(
             f,
-            "{shape}[{} rows, {} evidence{}]",
+            "{shape}[{} rows, {} facts{}]",
             self.rows,
-            self.evidence.len(),
+            self.facts.len() + self.orders().len(),
             if self.refinement().is_some() {
                 ", refinable"
             } else {
@@ -1374,7 +1417,7 @@ impl Plan {
         self.resident_zones_at(&[field], session)
     }
 
-    /// Whole-relation resident evidence for a path through struct fields.
+    /// Whole-relation resident zones for a path through struct fields.
     pub fn resident_zones_at(
         &self,
         path: &[FieldOrdinal],
@@ -1433,10 +1476,7 @@ impl<const R: bool> Plan<R> {
         path: &FieldPath,
         session: &VortexSession,
     ) -> Option<Arc<ZoneTable>> {
-        self.evidence().iter().find_map(|offer| {
-            let Evidence::Zones(get) = offer else {
-                return None;
-            };
+        self.zone_sources().find_map(|get| {
             let table = get(path)?.local(session)?;
             table.covers(self.rows()).then_some(table)
         })
@@ -1447,24 +1487,18 @@ impl<const R: bool> Plan<R> {
         path: &'a crate::plan::FieldPath,
         membership: bool,
     ) -> impl Iterator<Item = (Kind, Arc<dyn AnyCell>)> + 'a {
-        self.evidence().iter().filter_map(move |offer| match offer {
-            Evidence::Zones(get) => get(path).map(|t| {
-                (
-                    if R {
-                        Kind::TreeZones
-                    } else {
-                        Kind::ColumnZones
-                    },
-                    t.erase(),
-                )
-            }),
-            Evidence::Membership(get) if membership => {
-                get(path).map(|t| (Kind::Membership, t.erase()))
-            }
-            Evidence::Index(_)
-            | Evidence::Membership(_)
-            | Evidence::Sorted(_)
-            | Evidence::FieldOrder(_) => None,
+        let zones = if R {
+            Kind::TreeZones
+        } else {
+            Kind::ColumnZones
+        };
+        self.facts.iter().filter_map(move |fact| {
+            let (kind, get) = match fact {
+                Fact::Zones(get) => (zones, get),
+                Fact::Membership(get) if membership => (Kind::Membership, get),
+                _ => return None,
+            };
+            Some((kind, get(path)?.erase()))
         })
     }
 }

@@ -19,7 +19,6 @@ use vortex_session::VortexSession;
 use super::image::{self, Setup};
 use scandal::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal::fields::Path;
-use scandal::plan::Evidence;
 use scandal::plan::{Cell, Children, ColumnPlan, Plan, Shape, Span, Step};
 use scandal::scan::{LinkEstimate, Query, Wanted};
 use scandal::seam::Object;
@@ -519,7 +518,7 @@ fn zones_or_an_infallible_filter_can_discard_the_blob() {
         let plan = Arc::try_unwrap(file()).ok().unwrap();
         let plan = if zoned {
             let cell = Cell::ready(table.clone());
-            plan.with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))))
+            plan.with_field_zones(move |_| Some(cell.clone()))
         } else {
             plan
         };

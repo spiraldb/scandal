@@ -261,6 +261,14 @@ impl File {
         } else {
             1.
         };
+        state.1.retain(|id| {
+            let seen = &mut state.2[id.0 as usize];
+            seen.restrict(&state.0);
+            !seen.needed(&state.0).is_empty()
+        });
+        if state.1.is_empty() {
+            return Some((0, None));
+        }
         let first = state.1[0].0;
         let required = state.1.iter().any(|&id| {
             let t = tests.get(id);
@@ -274,7 +282,8 @@ impl File {
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
         let mut owed = Order::new();
         let mut rates = SmallVec::<[History; 8]>::new();
-        let charge = |columns: &[usize], step: &mut Test| {
+        let needed = |id: ConditionId| state.2[id.0 as usize].needed(&state.0);
+        let charge = |columns: &[usize], rows: &RowSet, step: &mut Test| {
             let mut work = Trip::default();
             for &col in columns {
                 let column = &self.cols[col];
@@ -283,12 +292,12 @@ impl File {
                 let mut decode = 0.;
                 for offset in unopened(&column.2[first..=last]) {
                     let j = first + offset;
-                    if !state.0.overlaps_range(column.2[j].rows.clone()) {
+                    if !rows.overlaps_range(column.2[j].rows.clone()) {
                         continue;
                     }
                     decode += cpu(Goal::Open(column.0));
                     let guard = self.inputs[col][j].lock();
-                    let Some(input) = guard.as_ref() else {
+                    let Some(input) = guard.input.as_ref() else {
                         continue;
                     };
                     for (s, arg) in input.args.iter().enumerate() {
@@ -313,10 +322,10 @@ impl File {
             step.wait = price.latency(work);
             work
         };
+        let span = &self.strips[i].0;
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
             let rate = book[&Work(Goal::Test(id))].get(test.revision());
-            state.2[id.0 as usize].generation = rate.version;
             // Until both sides have a price, keep trying the test.
             // A measured zero cut cannot save even an unknown host cost.
             let priced = rate.trials > 0 && (host.is_some() || rate.observed().0 == 0.);
@@ -326,14 +335,16 @@ impl File {
             } else {
                 rate.rejection()
             };
+            let rows = needed(id);
             let mut step = Test {
-                cpu: rate.recipe() / workers * state.0.len() as f64,
+                cpu: rate.test_ns(rows.len() == span.end - span.start) / workers
+                    * rows.len() as f64,
                 cut,
                 reject,
                 guarded: test.must_follow().contains(&first),
                 ..Default::default()
             };
-            let work = charge(&test.input.columns, &mut step);
+            let work = charge(&test.input.columns, rows, &mut step);
             if advice && priced {
                 optional.push((k, rate));
             } else if !(test.is_advice() && required && work.slots > 0) {
@@ -343,12 +354,16 @@ impl File {
             streams.push(work);
             steps.push(step);
         }
+        // Tests save input rows. The host charges for the rows they would emit.
+        let groups = book[&Work(Goal::Groups)].get(0);
         let mut delivery = Test {
-            cpu: (cpu(Goal::Groups) + host.unwrap_or_default() / workers) * state.0.len() as f64,
+            cpu: (groups.recipe() + host.unwrap_or_default() * groups.output_per_row())
+                * state.0.len() as f64
+                / workers,
             ..Test::default()
         };
         let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();
-        charge(&columns, &mut delivery);
+        charge(&columns, &state.0, &mut delivery);
         steps.push(delivery);
         let mut order = rank(&steps, owed);
         advise(&mut steps, &mut order, &mut optional);
@@ -365,11 +380,16 @@ impl File {
             {
                 continue;
             }
+            let Some(bounds) = needed(id).bounds() else {
+                continue;
+            };
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
-                let Some(input) = slot.as_ref() else { continue };
+                let Some(input) = slot.input.as_ref() else {
+                    continue;
+                };
                 let page = if order.contains(&k) {
                     price.inputs(&input.args, now)
                 } else {
@@ -382,8 +402,7 @@ impl File {
                 }
                 let mut offer = |map: Option<(usize, usize)>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
-                    let history =
-                        d.program.rates[&ProofRate(key)].get(state.2[id.0 as usize].generation);
+                    let history = d.program.rates[&ProofRate(key)].get(rates[k].version);
                     let joined =
                         map.is_some_and(|(j, k)| maps[j].cold[k].buyer.lock().strong_count() != 0);
                     let mut trip = price.inputs(args, now);
@@ -462,8 +481,8 @@ impl File {
                 head = order[0];
             }
             if head == state.1.len() {
-                for &id in &state.1 {
-                    book[&Work(Goal::Test(id))].skip(state.2[id.0 as usize].generation);
+                for (&id, rate) in state.1.iter().zip(&rates) {
+                    book[&Work(Goal::Test(id))].skip(rate.version);
                 }
                 state.1.clear();
                 return Some((head, ticket));
@@ -512,23 +531,24 @@ impl File {
                 }
                 // Projection follows the last test. When independent reads
                 // already share a trip, price those pages on the same flight.
+                // A skipped test has no claim on a projected input.
+                let active = &order[..order.len() - 1];
                 if chosen.is_none()
                     && (d.io.link.flying() > 0 || rates[head].trials > 0)
                     && d.streaming()
                     && room > 0
-                    && rates.iter().all(|r| r.filter().2 != Some(1.))
+                    && active.iter().all(|&k| rates[k].filter().2 != Some(1.))
                 {
                     for (col, column) in self.known.iter().enumerate() {
-                        if state
-                            .1
+                        if active
                             .iter()
-                            .any(|&id| tests.get(id).input.columns.contains(&col))
+                            .any(|&k| tests.get(state.1[k]).input.columns.contains(&col))
                         {
                             continue;
                         }
                         let j = page_at(&self.cols[col], bounds.start);
                         if column[j].get().is_none()
-                            && let Some(input) = self.inputs[col][j].lock().as_ref()
+                            && let Some(input) = self.inputs[col][j].lock().input.as_ref()
                         {
                             let page = price.inputs(&input.args, now);
                             if page.slots > 0 {
@@ -568,7 +588,7 @@ impl File {
                     if page.slots <= room
                         && (k != streams.len() || page.work <= payload)
                         && page.rides(survive, left)
-                        && let Some(input) = self.inputs[col][j].lock().as_ref()
+                        && let Some(input) = self.inputs[col][j].lock().input.as_ref()
                         // A coarse companion risks its full size even on a hit.
                         && (input.finer.is_none() || page.work < survive * left)
                     {
@@ -594,7 +614,7 @@ impl File {
         fields
             .unwrap()
             .wants
-            .push(Want::Evidence(i, goal, args, ticket.unwrap()));
+            .push(Want::Metadata(i, goal, args, ticket.unwrap()));
         None
     }
 }

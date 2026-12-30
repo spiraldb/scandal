@@ -77,7 +77,7 @@ fn deferred_struct_visits_only_the_chosen_paths_and_validity() {
 }
 
 #[test]
-fn nested_zone_is_evidence_for_the_child_alone() {
+fn nested_zone_describes_only_the_child() {
     let z = ZoneTable::from_zones(
         ints([0]).dtype().clone(),
         vec![4].into(),
@@ -91,7 +91,7 @@ fn nested_zone_is_evidence_for_the_child_alone() {
     let x = Arc::try_unwrap(delayed(ints(7..11), 100))
         .ok()
         .unwrap()
-        .with_evidence(Evidence::zones(Cell::ready(z)));
+        .with_zones(Cell::ready(z));
     let p = nested(Arc::new(x));
     let emit = Path::project(p.dtype(), vec![Path::from(FieldOrdinal(0))]).unwrap();
     let filter = compare_with_mode(
@@ -166,7 +166,7 @@ fn a_null_at_any_of_sixteen_levels_hides_the_leaf() {
 }
 
 #[test]
-fn mapped_paths_share_evidence_and_skip_unselected_siblings() -> VortexResult<()> {
+fn mapped_paths_share_zones_and_skip_unselected_siblings() -> VortexResult<()> {
     let p = nested(delayed(ints(0..4), 100));
     let mut ctx = ExecutionCtx::new(SESSION.clone());
     let zones = Cell::ready(ZoneTable::from_zones(
@@ -178,13 +178,9 @@ fn mapped_paths_share_evidence_and_skip_unselected_siblings() -> VortexResult<()
         }],
         &mut ctx,
     )?);
-    let file = Arc::new(
-        Arc::into_inner(p)
-            .unwrap()
-            .with_evidence(Evidence::Zones(Arc::new(move |path| {
-                (path == [FieldOrdinal(0), FieldOrdinal(1)]).then(|| zones.clone())
-            }))),
-    );
+    let file = Arc::new(Arc::into_inner(p).unwrap().with_field_zones(move |path| {
+        (path == [FieldOrdinal(0), FieldOrdinal(1)]).then(|| zones.clone())
+    }));
     let same = SchemaEvolution::new(file.dtype().clone())?;
     assert!(Arc::ptr_eq(
         &file,

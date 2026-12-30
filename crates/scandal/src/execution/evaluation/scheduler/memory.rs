@@ -64,7 +64,9 @@ impl Scheduler {
         if matches!(goal, Goal::Describe) {
             return false;
         }
-        let end = mark.load(Acquire).max(at.saturating_add(1));
+        let end = mark.get().map_or(at.saturating_add(1), |&(end, _)| {
+            end.max(at.saturating_add(1))
+        });
         let Some(file) = self.active[g].load_full() else {
             return false;
         };
@@ -72,23 +74,7 @@ impl Scheduler {
             // The work index is a piece within this strip.
             return file.position(strip) == at;
         }
-        // A projected page serves the head directly or supplies the
-        // advice holding one of its payloads. The end in the planning
-        // window is only an upper bound on which decisions those need.
-        let serves = |col: usize, page: &Page| {
-            file.users(page).any(|j| {
-                if file.position(j) == at {
-                    return true;
-                }
-                self.advice[col]
-                    && file.strip(j).deferred.lock().iter().any(|(c, run)| {
-                        run.clone().any(|p| {
-                            file.users(&file.cols[*c].2[p])
-                                .any(|k| file.position(k) == at)
-                        })
-                    })
-            })
-        };
+        let serves = |page: &Page| file.users(page).any(|j| file.position(j) == at);
         let decision = |k| {
             let pos = file.position(k);
             if pos == at {
@@ -99,8 +85,7 @@ impl Scheduler {
             }
             file.cols[..file.known.len()]
                 .iter()
-                .enumerate()
-                .any(|(col, c)| covering(c, &file.strips[k].0).any(|p| serves(col, &c.2[p])))
+                .any(|c| covering(c, &file.strips[k].0).any(|p| serves(&c.2[p])))
         };
         let (Goal::Open(col) | Goal::Field(col)) = goal else {
             return decision(i);
@@ -110,7 +95,7 @@ impl Scheduler {
             if test.is_some() {
                 decision(k)
             } else {
-                serves(col, page)
+                serves(page)
             }
         })
     }

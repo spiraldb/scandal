@@ -1,5 +1,5 @@
 //! An exact zone contributes one state of the bound function. Missing
-//! evidence leaves the rows for the ordinary input kernel.
+//! statistics leave the rows for the ordinary input kernel.
 use crate::condition::Zone;
 use crate::plan::{AggRequest, NanPolicy, Reduction, SumKind, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTable;

@@ -14,9 +14,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use super::{
-    Bound, Cell, Codec, ColumnPlan, Cuts, Evidence, Need, Opening, Plan, Run, Shape, Step,
-};
+use super::{Bound, Cell, Codec, ColumnPlan, Cuts, Need, Opening, Plan, Run, Shape, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
 type Select = dyn Fn(&RowSet) -> Cell<RowSet> + Send + Sync;
@@ -119,7 +117,7 @@ impl ColumnPlan {
             &[zone],
             &mut session.create_execution_ctx(),
         )?;
-        Ok(flags.with_evidence(Evidence::zones(Cell::ready(table))))
+        Ok(flags.with_zones(Cell::ready(table)))
     }
 
     /// Like flags, but the recipe may omit deletes outside the requested addresses.
@@ -155,9 +153,8 @@ impl ColumnPlan {
 impl Plan {
     /// The rows of `child` but those that `deleted` marks. Rows keep their addresses: the node
     /// excludes and never renumbers, so statistics and zones of the child stay true of its
-    /// addresses. `deleted` has one non-null flag for each row of the child. What a format knows
-    /// of it, such as the number of deleted rows or the parts with none, is its ordinary
-    /// evidence.
+    /// addresses. `deleted` has one non-null flag for each row of the child. Declare deletion
+    /// counts and bounds on `deleted`.
     ///
     /// Only a plan of rows can be given: a field, and anything below one, cannot carry deletes.
     ///

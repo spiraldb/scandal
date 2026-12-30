@@ -13,8 +13,8 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{
-    Cell, Children, ColumnPlan, Cuts, Decode, ErasedCodec, Evidence, FieldMapping, FieldOrdinal,
-    FieldPath, FieldZones, Inputs, Opened, Piece, Plan, SchemaEvolution, Shape, Step,
+    Cell, Children, ColumnPlan, Cuts, Decode, ErasedCodec, Fact, FieldMapping, FieldOrdinal,
+    FieldPath, FieldZones, Inputs, Opened, Order, Piece, Plan, SchemaEvolution, Shape, Step,
 };
 
 type Mapping = [FieldMapping];
@@ -157,31 +157,34 @@ impl<const R: bool> Plan<R> {
             result.file_metadata.get_or_insert_default().counts = Some(counts);
         }
         result.finer = self.finer.as_ref().map(|c| c.project(ty, map));
-        for offer in self.evidence() {
-            result.evidence.push(match offer {
-                Evidence::Zones(get) => Evidence::Zones(zones(get, self.dtype(), ty, map)),
-                Evidence::Membership(get) => {
-                    Evidence::Membership(zones(get, self.dtype(), ty, map))
-                }
-                Evidence::Sorted(key) => {
+        for offer in &self.facts {
+            result.facts.push(match offer {
+                Fact::Zones(get) => Fact::Zones(zones(get, self.dtype(), ty, map)),
+                Fact::Membership(get) => Fact::Membership(zones(get, self.dtype(), ty, map)),
+                Fact::Index(_) => continue,
+            });
+        }
+        for order in self.orders() {
+            let mapped = match order {
+                Order::Run(key) => {
                     let Some(field) = map.iter().position(|m| m.source() == Some(key.field)) else {
                         continue;
                     };
                     let mut key = *key;
                     key.field = FieldOrdinal(field);
-                    Evidence::Sorted(key)
+                    Order::Run(key)
                 }
-                Evidence::FieldOrder(get) => {
+                Order::ByField(get) => {
                     let map = map.clone();
                     let get = get.clone();
-                    Evidence::FieldOrder(Arc::new(move |field| {
+                    Order::ByField(Arc::new(move |field| {
                         let mut key = get(map.get(field.0)?.source()?)?;
                         key.field = field;
                         Some(key)
                     }))
                 }
-                Evidence::Index(_) => continue,
-            });
+            };
+            result = result.with_order(mapped);
         }
         Ok(Arc::new(result))
     }
@@ -219,9 +222,13 @@ impl ColumnPlan {
                 self.project(&required, map)?
             };
             let flags = crate::fields::all_valid(child.rows());
-            let evidence = child.evidence.clone();
+            let facts = child.facts.clone();
+            let orders = child.orders().iter().cloned().collect::<SmallVec<[_; 1]>>();
             let mut widened = Self::nullable(child, flags)?;
-            widened.evidence = evidence;
+            widened.facts = facts;
+            if !orders.is_empty() {
+                widened.file_metadata.get_or_insert_default().orders = orders;
+            }
             return Ok(Arc::new(widened));
         }
         self.project(ty, map)

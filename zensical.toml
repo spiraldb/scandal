@@ -1,0 +1,106 @@
+[project]
+site_name = "ScanDAL"
+site_url = "https://spiraldb.github.io/scandal/"
+site_description = "ScanDAL, the scanning data access layer: one scan engine for many file formats and query engines"
+repo_url = "https://github.com/spiraldb/scandal"
+repo_name = "spiraldb/scandal"
+edit_uri = "edit/develop/docs/"
+docs_dir = "docs"
+exclude_docs = """
+REQUIREMENTS.md
+generate.py
+"""
+site_dir = "site"
+extra_css = ["assets/site.css"]
+nav = [
+  { "Introduction" = "index.md" },
+  { "Get started" = [
+    { "Quickstart" = "quickstart.md" },
+    { "What is supported" = "support.md" },
+  ] },
+  { "How it works" = [
+    { "How a scan runs" = "internals/overview.md" },
+    { "Plans" = "internals/plans.md" },
+    { "The evidence lattice" = "internals/evidence.md" },
+    { "One price for every decision" = "internals/cost.md" },
+    { "I/O scheduling" = "internals/io.md" },
+    { "Workers" = "internals/workers.md" },
+    { "Decoding" = "internals/decoding.md" },
+    { "Staying encoded" = "internals/encoded.md" },
+    { "Runtime filters" = "internals/runtime-filters.md" },
+    { "Aggregates and UNNEST" = "internals/aggregates.md" },
+    { "Estimates" = "internals/estimates.md" },
+    { "Positions and Gather" = "internals/positions.md" },
+    { "Memory and caching" = "internals/memory.md" },
+  ] },
+  { "Engines" = [
+    { "DataFusion" = "engines/datafusion.md" },
+    { "DuckDB" = "engines/duckdb.md" },
+    { "Polars" = "engines/polars.md" },
+  ] },
+  { "Extending ScanDAL" = [
+    { "Add a file format" = "extend/file-format.md" },
+    { "Add a table format" = "extend/table-format.md" },
+    { "Embed it in an engine" = "extend/engine.md" },
+    { "Test an integration" = "extend/testing.md" },
+  ] },
+  { "Reference" = [
+    { "Techniques" = "reference/techniques.md" },
+    { "Benchmarks" = "reference/benchmarks.md" },
+    { "TPC-H SF10" = "reference/benchmarks/tpch-sf10.md" },
+    { "ClickBench (100M rows)" = "reference/benchmarks/clickbench.md" },
+    { "TPC-DS SF10" = "reference/benchmarks/tpcds-sf10.md" },
+    { "TPC-H SF10 (simulated)" = "reference/benchmarks/tpch-object-store.md" },
+    { "Iceberg (local)" = "reference/benchmarks/iceberg-local.md" },
+    { "Iceberg (simulated)" = "reference/benchmarks/iceberg-object-store.md" },
+    { "Delta (local)" = "reference/benchmarks/delta-local.md" },
+    { "Delta (simulated)" = "reference/benchmarks/delta-object-store.md" },
+    { "Contributing" = "reference/contributing.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+  "toc.follow",
+]
+favicon = "assets/favicon.svg"
+logo = "assets/scandal-wordmark-light.svg"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+footnotes = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+pymdownx.details = {}
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true

@@ -55,7 +55,7 @@ pub struct Config {
     pub session: VortexSession,
     /// Maximum number of live worker handles.
     pub workers: usize,
-    /// Maximum rows in a projection handed to the host.
+    /// Maximum output rows per projection batch, including rows expanded from lists.
     pub batch_rows: usize,
     /// The most reads that the host can have under way at a time. How many there are is up to the
     /// scan ([`Scan::more_reads`]).
@@ -290,7 +290,7 @@ pub struct Stats {
     pub files: u64,
     /// Files admitted to planning, including a footer already resident.
     pub files_opened: u64,
-    /// Files ruled out before planning, or by resident footer evidence.
+    /// Files ruled out before planning, or by resident footer statistics.
     pub files_excluded: u64,
     /// Root rows in admitted files before tests, excluding directory padding.
     pub rows_considered: u64,

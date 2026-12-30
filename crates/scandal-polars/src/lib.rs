@@ -1,4 +1,18 @@
 //! Bounded local and network runtimes behind Polars' ordered IO iterator.
+//!
+//! # Polars 2.2 hooks
+//!
+//! | Hook | Availability and behavior |
+//! | --- | --- |
+//! | `register_io_source` | Public, unstable. Both local engines call the generator; `_scan_python_function` exposes no parent plan, cardinality, or runtime join filter. |
+//! | `scan_external_reader` | Public, unstable. Passes projection, row index, signed pre-slice, filters, pipeline count; Top-N `dynamic_pred` is unreadable from Python. |
+//! | `LazyFrameResolver.lazy()` | Public, unstable. Resolves schema, projection, limit, filters, filter-only columns; empty projection requests height; no parent/runtime filters. |
+//! | `lazyframe_resolver.v1` / `file_reader.v1` | Private C contracts. Discards `row_estimate`; runs after join ordering; v1 filters omit arithmetic, struct fields, NaN, temporal, regex. |
+//! | `new_from_dataset_object` | Private. Runs before join ordering; `table_statistics` bounds must cover all files; calling `visit()` during expansion can deadlock on the GIL. |
+//! | `LazyFrame.set_sorted` | Public assertion on both engines when the bound input proves a leading order and null placement. |
+//! | `LazyFrame.collect(engine=...)` | Public selection, unstable API. `post_opt_callback` (`set_udf`) returns a `DataFrame` on the in-memory executor even for streaming. |
+//!
+//! `PyLazyFrame.visit()` (version `(16, 2)`) exposes neither a resolver nor its FFI scan.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -26,6 +40,7 @@ use vortex_session::VortexSession;
 
 mod driver;
 mod files;
+mod join;
 
 mod predicate;
 mod pushdown;
@@ -33,6 +48,7 @@ pub use pushdown::Prepared;
 mod source;
 use driver::{Job, Running};
 pub use files::{Credentials, Settings, Storage};
+pub use join::Joins;
 pub use source::SchemaIssue;
 
 /// Decode one Polars list literal into its constituent Arrow arrays.
@@ -127,10 +143,37 @@ impl Table {
         prefix: Option<u64>,
         batch_rows: Option<usize>,
     ) -> VortexResult<Batches> {
+        self.scan_with_joins(
+            columns,
+            predicates,
+            prefix,
+            batch_rows,
+            Joins::default(),
+            &[],
+        )
+    }
+
+    /// Bind runtime advice only to an unrestricted, fully pushed scan.
+    pub fn scan_with_joins(
+        &self,
+        columns: Option<Vec<String>>,
+        predicates: &[Option<String>],
+        prefix: Option<u64>,
+        batch_rows: Option<usize>,
+        joins: Joins,
+        unused: &[String],
+    ) -> VortexResult<Batches> {
+        let dtype = self.bound.dtype();
+        let (mut filter, residual, fallible) =
+            predicate::bind_split(predicates, dtype, &self.host.session, self.host.decode_list);
+        // Keep the full request for lazy file schema checks. Only the
+        // emitted fields shrink, and a residual keeps all of its inputs.
+        let omit = prefix.is_none() && filter.is_some() && residual.is_empty();
         let indices: Vec<_> = match &columns {
             None => (0..self.schema.fields.len()).collect(),
             Some(names) => names
                 .iter()
+                .filter(|n| !omit || !unused.contains(n))
                 .map(|n| self.schema.index_of(n).map_err(|e| vortex_err!("{e}")))
                 .collect::<VortexResult<_>>()?,
         };
@@ -142,9 +185,6 @@ impl Table {
             .into_iter()
             .map(|i| FieldOrdinal(i).into())
             .collect();
-        let dtype = self.bound.dtype();
-        let (mut filter, residual, fallible) =
-            predicate::bind_split(predicates, dtype, &self.host.session, self.host.decode_list);
         let rows = match (&self.bound, prefix) {
             (source::Bound::Files(_, plan, _), Some(n))
                 if filter.is_some()
@@ -180,9 +220,14 @@ impl Table {
             emit = Emit::Project(Pack.try_new_bound_expr(options, children)?);
             mask = Some(name);
         }
-        let wanted = prefix
+        let mut wanted = prefix
             .filter(|_| rows.is_none())
             .map_or(Wanted::All, Wanted::First);
+        let publishers = if prefix.is_none() && residual.is_empty() {
+            joins.bind(self, &schema, &mut wanted)
+        } else {
+            join::Publishers::default()
+        };
         let query = Query {
             rows,
             filter,
@@ -192,6 +237,10 @@ impl Table {
         };
         let mut batches = self.start(Job::Scan(query), schema, residual, batch_rows, columns)?;
         batches.mask = mask;
+        if publishers.collecting() {
+            batches.patience = usize::MAX;
+        }
+        batches.publishers = publishers;
         Ok(batches)
     }
 
@@ -286,6 +335,8 @@ impl Table {
             remote,
             pending: BTreeMap::new(),
             sequence: 0,
+            patience: 0,
+            publishers: join::Publishers::default(),
             mask: None,
             residual,
         })
@@ -303,6 +354,9 @@ pub struct Batches {
     remote: bool,
     pending: BTreeMap<u64, Delivery>,
     sequence: u64,
+    /// Rows the next group may wait for.
+    patience: usize,
+    publishers: join::Publishers,
     /// Indices of the original conjuncts Polars must evaluate.
     pub residual: Vec<usize>,
     pub mask: Option<String>,
@@ -318,13 +372,29 @@ impl Batches {
     }
 
     pub fn take_next(&mut self) -> VortexResult<Option<ArrayRef>> {
+        self.take_group(0).map(|mut group| group.pop())
+    }
+
+    /// Group complete exports up to the host's requested row count. A consumer
+    /// that may stop early never waits for more rows than it has already
+    /// taken. A join build always drains, so it waits for full groups.
+    /// Only successful EOF, including file validation, completes a key set.
+    pub fn take_group(&mut self, limit: usize) -> VortexResult<Vec<ArrayRef>> {
         let host = Arc::clone(&self.host);
-        host.pools.for_input(self.remote).block_on(async {
+        let mut rows = limit.min(self.patience);
+        let mut chunks = Vec::new();
+        let end = host.pools.for_input(self.remote).block_on(async {
             loop {
                 if let Some((frame, consumed)) = self.pending.remove(&self.sequence) {
                     let _ = consumed.send(());
                     self.sequence += 1;
-                    return Ok(Some(frame));
+                    self.patience = self.patience.saturating_add(frame.len());
+                    rows = rows.saturating_sub(frame.len());
+                    chunks.push(frame);
+                    if rows == 0 {
+                        return Ok(false);
+                    }
+                    continue;
                 }
                 tokio::select! {
                     Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => {
@@ -338,11 +408,16 @@ impl Batches {
                             return Err(vortex_err!("missing output batch {}", self.sequence));
                         }
                         self.validate()?;
-                        return Ok(None);
+                        return Ok(true);
                     }
                 }
             }
-        })
+        })?;
+        self.publishers.observe(&chunks, &host.session);
+        if end {
+            self.publishers.finish();
+        }
+        Ok(chunks)
     }
 }
 

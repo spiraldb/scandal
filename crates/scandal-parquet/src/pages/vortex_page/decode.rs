@@ -1,6 +1,8 @@
 //! Single-pass [`PageAccumulator`] and single-page zero-copy fast path for
 //! [`super::ParquetPageData`] and [`super::stream`].
 
+mod inflate;
+
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
 use scandal::kernel::FILTER_SLACK_BYTES;
@@ -8,10 +10,11 @@ use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::{
     BoolArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
 };
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::stats::{Precision, Stat};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, Canonical, IntoArray};
+use vortex_array::{ArrayRef, Canonical, IntoArray, match_each_decimal_value_type};
 use vortex_buffer::{
     Alignment, BitBuffer, BitBufferMut, Buffer, BufferAllocatorRef, BufferMut, ByteBuffer,
 };
@@ -248,6 +251,33 @@ fn output_bytes(bytes: impl Into<ByteBuffer>, allocator: &BufferAllocatorRef) ->
     } else {
         ByteBuffer::copy_from_in(bytes.as_slice(), allocator.clone())
     }
+}
+
+/// Selected PLAIN strings name disjoint ranges in page order. Keep only
+/// their external bytes so sparse views do not pin a decompression buffer.
+fn string_backing(
+    payload: &Bytes,
+    views: &mut [BinaryView],
+    page_rows: usize,
+    allocator: &BufferAllocatorRef,
+) -> VortexResult<ByteBuffer> {
+    if views.len() == page_rows {
+        return Ok(output_bytes(payload.clone(), allocator));
+    }
+    let len = views
+        .iter()
+        .filter(|v| !v.is_inlined())
+        .map(|v| v.as_view().size as usize)
+        .sum();
+    let mut out = allocator.with_capacity(len);
+    for view in views.iter_mut().filter(|v| !v.is_inlined()) {
+        let v = view.as_view_mut();
+        let start = v.offset as usize;
+        // Each preceding value occupies at most its original on-page length.
+        v.offset = u32::try_from(out.len())?;
+        out.extend_from_slice(&payload[start..start + v.size as usize]);
+    }
+    Ok(out.freeze())
 }
 
 impl PageAccumulator {
@@ -610,6 +640,7 @@ impl PageAccumulator {
             ) => {
                 let buf_idx = u32::try_from(buffers.len())
                     .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
+                let base = views.len();
                 let any_non_inlined = match mask {
                     None => PlainDecoder::append_plain_range(
                         payload,
@@ -629,7 +660,12 @@ impl PageAccumulator {
                     )?,
                 };
                 if any_non_inlined {
-                    buffers.push(output_bytes(payload.clone(), &self.allocator));
+                    buffers.push(string_backing(
+                        payload,
+                        &mut views.as_mut_slice()[base..],
+                        page_rows,
+                        &self.allocator,
+                    )?);
                 }
                 Ok(())
             }
@@ -1038,6 +1074,7 @@ impl PageAccumulator {
             ) => {
                 let buf_idx = u32::try_from(buffers.len())
                     .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
+                let base = views.len();
                 let any_non_inlined = if is_full {
                     out_valid.append_buffer(valid);
                     PlainDecoder::append_plain_views_fused(
@@ -1073,7 +1110,12 @@ impl PageAccumulator {
                     }
                 };
                 if any_non_inlined {
-                    buffers.push(output_bytes(payload.clone(), allocator));
+                    buffers.push(string_backing(
+                        payload,
+                        &mut views.as_mut_slice()[base..],
+                        valid.len(),
+                        allocator,
+                    )?);
                 }
                 Ok(())
             }
@@ -1390,55 +1432,26 @@ fn wrap_fixed_buffer(
         DType::Primitive(PType::F64, _) => {
             Ok(PrimitiveArray::new(Buffer::<f64>::from_byte_buffer(bytes), validity).into_array())
         }
-        DType::Decimal(dec_dt, _) => match dec_dt.canonical_values_type() {
-            DecimalType::I8 => {
-                let buf = Buffer::<i8>::from_byte_buffer(bytes);
-                if check_decimal {
-                    PlainDecoder::checked_decimal(buf, *dec_dt, validity)
-                } else {
-                    // SAFETY: Every non-null value came from a precision-checked `ParquetPageDict`,
-                    // and every null slot is zero-filled (`0` is valid for every `DecimalDType`).
-                    Ok(unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array())
-                }
+        DType::Decimal(dec_dt, _) => {
+            let width = dec_dt.canonical_values_type();
+            if check_decimal {
+                match_each_decimal_value_type!(width, |T| {
+                    PlainDecoder::checked_decimal(
+                        Buffer::<T>::from_byte_buffer(bytes),
+                        *dec_dt,
+                        validity,
+                    )
+                })
+            } else {
+                Ok(DecimalArray::try_new_handle_from_trusted_values(
+                    BufferHandle::new_host(bytes),
+                    width,
+                    *dec_dt,
+                    validity,
+                )?
+                .into_array())
             }
-            DecimalType::I16 => {
-                let buf = Buffer::<i16>::from_byte_buffer(bytes);
-                if check_decimal {
-                    PlainDecoder::checked_decimal(buf, *dec_dt, validity)
-                } else {
-                    // SAFETY: Same as `DecimalType::I8` above.
-                    Ok(unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array())
-                }
-            }
-            DecimalType::I32 => {
-                let buf = Buffer::<i32>::from_byte_buffer(bytes);
-                if check_decimal {
-                    PlainDecoder::checked_decimal(buf, *dec_dt, validity)
-                } else {
-                    // SAFETY: Same as `DecimalType::I8` above.
-                    Ok(unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array())
-                }
-            }
-            DecimalType::I64 => {
-                let buf = Buffer::<i64>::from_byte_buffer(bytes);
-                if check_decimal {
-                    PlainDecoder::checked_decimal(buf, *dec_dt, validity)
-                } else {
-                    // SAFETY: Same as `DecimalType::I8` above.
-                    Ok(unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array())
-                }
-            }
-            DecimalType::I128 => {
-                let buf = Buffer::<i128>::from_byte_buffer(bytes);
-                if check_decimal {
-                    PlainDecoder::checked_decimal(buf, *dec_dt, validity)
-                } else {
-                    // SAFETY: Same as `DecimalType::I8` above.
-                    Ok(unsafe { DecimalArray::new_unchecked(buf, *dec_dt, validity) }.into_array())
-                }
-            }
-            other => vortex_bail!("Unsupported ParquetPage decimal type {other:?}"),
-        },
+        }
         other => vortex_bail!("Unsupported ParquetPage fixed dtype {other}"),
     }
 }

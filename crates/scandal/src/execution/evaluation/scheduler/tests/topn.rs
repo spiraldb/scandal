@@ -12,7 +12,7 @@ fn winners_keep_boundary_ties_and_leave_offset_to_sort() {
             let dtype = run.dtype().clone();
             let sorted = Plan::concat(dtype.clone(), vec![run])
                 .unwrap()
-                .with_evidence(Evidence::Sorted(SortKey {
+                .with_order(Order::Run(SortKey {
                     field: FieldOrdinal(0),
                     direction: SortDirection::Ascending,
                     nulls: None,
@@ -907,10 +907,12 @@ fn only_winning_groups_describe_lazy_payload() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     let root = table(vec![ints([1], &[1], 0), ints([2], &[1], 100)]);
-    let plan = Plan::groups(root.dtype().clone(), vec![2, 4].into(), move |g| {
-        let counter = counter.clone();
-        Ok((
-            Children::new(move |field| {
+    let plan = Plan::groups(
+        root.dtype().clone(),
+        [2, 4].into(),
+        move |g, rows, schema| {
+            let counter = counter.clone();
+            let fields = Children::new(move |field| {
                 if field == 0 {
                     Ok(ints(
                         [4, 3].map(|x| x - 2 * g as i64),
@@ -921,10 +923,10 @@ fn only_winning_groups_describe_lazy_payload() {
                     counter.fetch_add(1, Relaxed);
                     Ok(ints([10, 20], &[1, 2], 100 + 4 * g as u64))
                 }
-            }),
-            vec![],
-        ))
-    })
+            });
+            Plan::group(rows, schema, fields)
+        },
+    )
     .unwrap();
     let ask = Ask {
         workers: 1,

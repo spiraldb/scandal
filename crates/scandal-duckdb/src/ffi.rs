@@ -119,17 +119,12 @@ pub unsafe extern "C-unwind" fn duckdb_reader_open(
 pub unsafe extern "C-unwind" fn duckdb_reader_get_statistics(
     file: *const c_void,
     bind: *const c_void,
-    column_name: *const c_char,
-    column_name_len: usize,
+    column: usize,
     stats_out: *mut cpp::duckdb_column_statistics,
 ) -> bool {
     let file = unsafe { file.cast::<OpenFileReader>().as_ref() }.vortex_expect("null pointer");
-    let name_bytes =
-        unsafe { std::slice::from_raw_parts(column_name.cast::<u8>(), column_name_len) };
     let bind = unsafe { bind.cast::<BindState>().as_ref() }.vortex_expect("null pointer");
-    let name = String::from_utf8_lossy(name_bytes);
-
-    let Some(stats) = reader_get_statistics(file, bind, &name) else {
+    let Some(stats) = reader_get_statistics(file, bind, column) else {
         return false;
     };
     let stats_out = unsafe { &mut *stats_out };
@@ -173,15 +168,11 @@ pub unsafe extern "C-unwind" fn duckdb_footer_get_cached(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_footer_get_statistics(
     footer: *const c_void,
-    column_name: *const c_char,
-    column_name_len: usize,
+    column: usize,
     stats_out: *mut cpp::duckdb_column_statistics,
 ) -> bool {
     let footer = unsafe { footer.cast::<Footer>().as_ref() }.vortex_expect("null pointer");
-    let name_bytes =
-        unsafe { std::slice::from_raw_parts(column_name.cast::<u8>(), column_name_len) };
-    let name = String::from_utf8_lossy(name_bytes);
-    let Some(stats) = footer_get_statistics(footer, &name) else {
+    let Some(stats) = footer_get_statistics(footer, column) else {
         return false;
     };
     let stats_out = unsafe { &mut *stats_out };
@@ -256,7 +247,13 @@ pub unsafe extern "C-unwind" fn duckdb_reader_scan(
         Ok(false) => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED,
         Err(err) => {
             let msg = err.to_string();
-            unsafe { error.write(cpp::duckdb_vx_error_create(msg.as_ptr().cast(), msg.len())) };
+            unsafe {
+                error.write(cpp::duckdb_vx_error_create(
+                    msg.as_ptr().cast(),
+                    msg.len(),
+                    0,
+                ))
+            };
             cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED
         }
     }
@@ -473,18 +470,14 @@ pub unsafe extern "C-unwind" fn duckdb_copy_function_get_written_column_statisti
 pub unsafe extern "C-unwind" fn duckdb_vx_unnest_pushdown(
     bind_data: *mut c_void,
     storage_idx: usize,
-    list_col_name: *const c_char,
     elem_type: cpp::duckdb_logical_type,
 ) -> bool {
-    if bind_data.is_null() || list_col_name.is_null() || elem_type.is_null() {
+    if bind_data.is_null() || elem_type.is_null() {
         return false;
     }
-    let Ok(name) = unsafe { CStr::from_ptr(list_col_name) }.to_str() else {
-        return false;
-    };
     let bind = unsafe { &mut *bind_data.cast::<BindState>() };
     let elem_type = unsafe { LogicalType::borrow(elem_type) }.to_owned();
-    pushdown_unnest(bind, storage_idx, name, elem_type)
+    pushdown_unnest(bind, storage_idx, elem_type)
 }
 
 #[unsafe(no_mangle)]
@@ -506,23 +499,16 @@ pub unsafe extern "C-unwind" fn duckdb_vx_unnest_pushdown_filter(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_vx_unnest_set_projected_subfields(
     bind_data: *mut c_void,
-    names: *const *const c_char,
-    lens: *const usize,
+    indices: *const usize,
     count: usize,
 ) {
-    if bind_data.is_null() || (count > 0 && (names.is_null() || lens.is_null())) {
+    let Some(bind) = (unsafe { bind_data.cast::<BindState>().as_mut() }) else {
         return;
-    }
-    let bind = unsafe { &mut *bind_data.cast::<BindState>() };
-    let mut subfields = Vec::with_capacity(count);
-    for i in 0..count {
-        let ptr = unsafe { *names.add(i) };
-        let len = unsafe { *lens.add(i) };
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-        let Ok(name) = std::str::from_utf8(bytes) else {
-            return;
-        };
-        subfields.push(name.to_owned());
-    }
-    set_unnest_projected_subfields(bind, subfields);
+    };
+    let indices = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(indices, count) }
+    };
+    set_unnest_projected_subfields(bind, indices);
 }
