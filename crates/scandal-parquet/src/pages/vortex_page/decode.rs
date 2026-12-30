@@ -250,6 +250,33 @@ fn output_bytes(bytes: impl Into<ByteBuffer>, allocator: &BufferAllocatorRef) ->
     }
 }
 
+/// Selected PLAIN strings name disjoint ranges in page order. Keep only
+/// their external bytes so sparse views do not pin a decompression buffer.
+fn string_backing(
+    payload: &Bytes,
+    views: &mut [BinaryView],
+    page_rows: usize,
+    allocator: &BufferAllocatorRef,
+) -> VortexResult<ByteBuffer> {
+    if views.len() == page_rows {
+        return Ok(output_bytes(payload.clone(), allocator));
+    }
+    let len = views
+        .iter()
+        .filter(|v| !v.is_inlined())
+        .map(|v| v.as_view().size as usize)
+        .sum();
+    let mut out = allocator.with_capacity(len);
+    for view in views.iter_mut().filter(|v| !v.is_inlined()) {
+        let v = view.as_view_mut();
+        let start = v.offset as usize;
+        // Each preceding value occupies at most its original on-page length.
+        v.offset = u32::try_from(out.len())?;
+        out.extend_from_slice(&payload[start..start + v.size as usize]);
+    }
+    Ok(out.freeze())
+}
+
 impl PageAccumulator {
     pub fn new(layout: PageLayout, expected_count: usize, allocator: &BufferAllocatorRef) -> Self {
         // A final append_filtered can store one SIMD vector past the selected rows.
@@ -610,6 +637,7 @@ impl PageAccumulator {
             ) => {
                 let buf_idx = u32::try_from(buffers.len())
                     .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
+                let base = views.len();
                 let any_non_inlined = match mask {
                     None => PlainDecoder::append_plain_range(
                         payload,
@@ -629,7 +657,12 @@ impl PageAccumulator {
                     )?,
                 };
                 if any_non_inlined {
-                    buffers.push(output_bytes(payload.clone(), &self.allocator));
+                    buffers.push(string_backing(
+                        payload,
+                        &mut views.as_mut_slice()[base..],
+                        page_rows,
+                        &self.allocator,
+                    )?);
                 }
                 Ok(())
             }
@@ -1038,6 +1071,7 @@ impl PageAccumulator {
             ) => {
                 let buf_idx = u32::try_from(buffers.len())
                     .map_err(|_| vortex_err!("Too many VarBinView buffers"))?;
+                let base = views.len();
                 let any_non_inlined = if is_full {
                     out_valid.append_buffer(valid);
                     PlainDecoder::append_plain_views_fused(
@@ -1073,7 +1107,12 @@ impl PageAccumulator {
                     }
                 };
                 if any_non_inlined {
-                    buffers.push(output_bytes(payload.clone(), allocator));
+                    buffers.push(string_backing(
+                        payload,
+                        &mut views.as_mut_slice()[base..],
+                        valid.len(),
+                        allocator,
+                    )?);
                 }
                 Ok(())
             }

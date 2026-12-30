@@ -63,6 +63,41 @@ fn plain_byte_array_bytes(vals: &[&[u8]]) -> Bytes {
 }
 
 #[test]
+fn sparse_views_rebase_only_selected_external_strings() -> VortexResult<()> {
+    let mut out = PageAccumulator::new(
+        PageLayout::ByteArray { utf8: true },
+        6,
+        BufferAllocatorRef::static_ref(),
+    );
+    let first = b"first external string";
+    let last = b"second external string";
+    for _ in 0..2 {
+        out.append_page(
+            &plain_byte_array_bytes(&[&[0xff; 256], first, b"a", &[0; 256], last]),
+            Encoding::PLAIN,
+            5,
+            &PageValidity::NonNullable(5),
+            None,
+            0,
+            5,
+            Some(&Mask::from_iter([false, true, true, false, true])),
+        )?;
+    }
+    let array = out.finish(&DType::Utf8(Nullability::NonNullable), None)?;
+    let views = array.execute::<VarBinViewArray>(&mut ExecutionCtx::new(test_session()))?;
+    for (i, page) in views.views().chunks_exact(3).enumerate() {
+        assert_eq!(views.buffer(i).len(), first.len() + last.len());
+        assert!(page[1].is_inlined());
+        for (view, expected) in [(page[0], first.as_slice()), (page[2], last.as_slice())] {
+            let v = view.as_view();
+            assert_eq!(v.buffer_index as usize, i);
+            assert_eq!(&views.buffer(i)[v.as_range()], expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn byte_order_proof_must_cross_pages_and_resolve_prefixes() -> VortexResult<()> {
     let a = b"abcdefgh-long-a".as_slice();
     let b = b"abcdefgi-long-b".as_slice();
