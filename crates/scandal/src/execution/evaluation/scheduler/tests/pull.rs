@@ -1242,7 +1242,7 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
                 d.io.memory
                     .take(d.io.memory.capacity() - 1, false, &d.io.wake)
                     .unwrap();
-            d.history.lock().get(&0).unwrap().store(2, Release);
+            d.history.lock().get(&0).unwrap().set((2, 0)).unwrap();
             assert!(!d.schedule(true, None));
             // The consumer can also leave after the seat has parked.
             let _live = blocked.then_some(slot);
@@ -1256,7 +1256,7 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
 #[test]
 fn promoting_the_next_dependency_wakes_a_parked_seat() {
     parked_gate(|d| {
-        d.history.lock().get(&0).unwrap().store(2, Release);
+        d.history.lock().get(&0).unwrap().set((2, 0)).unwrap();
         d.promoted();
     });
 }
@@ -1494,6 +1494,68 @@ fn one_stretch_can_supply_the_first_batch_to_every_worker() -> VortexResult<()> 
     rows.extend(finish(&scan, &mut worker)?);
     rows.sort_unstable();
     assert_eq!(rows, (0..16).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn published_advice_keeps_workers_busy_even_without_output() -> VortexResult<()> {
+    let ends: Vec<_> = (1..=16).map(|i| i * 1000).collect();
+    let plan = table(vec![
+        ints((0..1000).cycle().take(16000), &ends, 0),
+        ints(0..16000, &ends, 10_000_000),
+    ]);
+    for reject in [true, false] {
+        let filter = JoinFilter::default();
+        let mut keys = filter.build(1000, 65536);
+        // The exact test leaves one row per strip, which the join rejects.
+        // In the other scan the join alone accepts every row.
+        let (column, exact) = if reject {
+            keys.extend([999_999i64].into_iter());
+            let eq = vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(0i64));
+            ("b", Some(eq.bind(plan.dtype())?))
+        } else {
+            keys.extend(0..1000i64);
+            ("a", None)
+        };
+        keys.finish();
+        let query = Query {
+            rows: None,
+            filter: exact,
+            ordered: false,
+            wanted: Wanted::Candidates(vec![filter.advice(column, plan.dtype())?]),
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+        };
+        let cfg = Config {
+            batch_rows: 64,
+            ..config()
+        };
+        let workers = cfg.workers;
+        let scan = scan::Scan::open(plan.clone(), query, cfg)?;
+        let mut worker = scan.worker();
+        let mut waves = vec![];
+        let mut rows = vec![];
+        loop {
+            match advance(&mut worker)? {
+                Progress::Idle => {
+                    let wave = reads(&scan);
+                    assert!(!wave.is_empty());
+                    waves.push(wave.len());
+                    for read in wave {
+                        let data = bytes(&read);
+                        read.complete(2, Ok(data));
+                    }
+                }
+                Progress::Output(batch) => rows.extend(batch.positions()),
+                Progress::Done => break,
+                Progress::Continue => unreachable!(),
+            }
+        }
+        assert!(waves[0] >= workers, "{waves:?}");
+        assert!(waves[1..].iter().any(|&n| n >= workers), "{waves:?}");
+        rows.sort_unstable();
+        let count = if reject { 0 } else { plan.rows() };
+        assert_eq!(rows, (0..count).collect::<Vec<_>>());
+    }
     Ok(())
 }
 

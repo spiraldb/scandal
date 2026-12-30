@@ -311,9 +311,11 @@ impl File {
             .map(|p| p.rows.end)
             .max()
             .unwrap_or(strip.rows.end);
-        self.strip(i)
-            .mark
-            .store(self.position(i) + (required - strip.rows.start), Release);
+        // An undecided test occupies one worker. A settled projection
+        // can already give independent batches to several workers.
+        let end = self.position(i) + (required - strip.rows.start);
+        let batches = (state.0.len() / d.program.batch).min(d.workers as u64);
+        self.strip(i).mark.set((end, batches as usize)).unwrap();
         if !self.ranked && !state.0.is_empty() {
             for (col, c) in cols[..projected].iter().enumerate() {
                 for j in covering(c, &strip.rows) {

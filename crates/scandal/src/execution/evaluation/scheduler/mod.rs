@@ -190,7 +190,9 @@ pub(crate) type Scope = scope::Scope<Resume<Op>>;
 
 pub(super) use crate::decode::backing::Backing;
 use scandal_core::work::{Charge, Resume};
-type Path = BTreeMap<u64, Arc<AtomicU64>>;
+// The first delivery publishes its dependency end and independent batches together.
+type Mark = Arc<OnceLock<(u64, usize)>>;
+type Path = BTreeMap<u64, Mark>;
 
 type Expose<'a> = dyn Fn(usize, Goal, usize, u64) + 'a;
 type SendWork<'a> = Push<'a, Op>;
@@ -306,13 +308,13 @@ impl Program {
             })
             .collect();
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
-        // A cutoff can strand the suffix by position alone. A streaming
-        // scan limits exposure only after a tightening has wasted work.
-        let width = AtomicUsize::new(if prefix || program.query.top.is_some() {
-            config.workers
-        } else {
-            usize::MAX
-        });
+        let width = AtomicUsize::new(
+            if prefix || tests.len() > usize::from(program.query.deletes) {
+                config.workers
+            } else {
+                usize::MAX
+            },
+        );
 
         let workers = config.workers;
         let notify = config.notify.clone();
@@ -486,47 +488,25 @@ impl Scheduler {
 
     // Only the first delivery can extend the borrowing path. Count its
     // direct dependencies, never the independent suffix in later files.
-    fn exposure(path: &Path, start: u64) -> (bool, usize) {
+    fn exposure(path: &Path, start: u64) -> (bool, usize, usize) {
         let Some((_, first)) = path.first_key_value() else {
-            return (true, 0);
+            return (true, 0, 0);
         };
-        let end = first.load(Acquire);
-        (start < end, path.len() - path.range(..end).count())
+        let (end, ready) = first.get().copied().unwrap_or_default();
+        (start < end, path.len() - path.range(..end).count(), ready)
     }
     fn heap(&self) -> bool {
         !self.program.order.is_empty() && !self.ordered && !self.prefix
     }
     fn admit(&self, start: u64, file: Option<usize>) -> bool {
         let path = self.history.lock();
-        let (head, ahead) = Self::exposure(&path, start);
+        let (head, ahead, ready) = Self::exposure(&path, start);
         let first = path.first_key_value().map(|(&at, _)| at);
         drop(path);
         let row_file = self.planning.load(Acquire);
         let lead = file.unwrap_or_default().saturating_sub(row_file);
         if start >= self.until.load(Acquire) || head && lead == 0 {
             return true;
-        }
-        // Until the first filter result, a deep queue separates every
-        // test read from its neighbours. Give each worker a stretch, then
-        // let the observed survival rate decide the next handoff.
-        let tests = &self.program.query.conditions;
-        if self.streaming()
-            && ahead >= self.workers
-            && !(self.io.link.flying() > 0 && self.need() > 0)
-            && tests
-                .iter()
-                .skip(usize::from(self.program.query.deletes))
-                .any(|c| !c.is_advice())
-            && self.program.query.projected > 0
-            && !self.first_trip(self.io.link.flying())
-            && tests.iter().all(|t| {
-                self.program.rates[&Work(Goal::Test(t.id()))]
-                    .get(t.revision())
-                    .trials
-                    == 0
-            })
-        {
-            return false;
         }
         // A refund can lift a read refusal while the head still owes memory.
         // Only grow its dependency chain until there is room for other work.
@@ -538,49 +518,28 @@ impl Scheduler {
         if lead > 0 && self.heap() && !self.has_catalog {
             return lead <= self.reads && !self.io.blocked.load(Acquire);
         }
-        // Before the first delivery a stretch can already supply a
-        // batch to every worker. For this trial only observed whole
-        // page rejections reduce the work, since every live page opens.
-        let rows = if self.prefix {
-            self.needed.load(Acquire)
-        } else if self.speculative
-            && self.streaming()
-            && file.is_none()
-            && self.sequence.load(Relaxed) == 0
-            && matches!(self.program.query.output(), Output::Project(_))
-        {
-            self.program.batch.saturating_mul(self.workers as u64)
-        } else {
-            u64::MAX
-        };
-        if rows != u64::MAX {
+        if self.prefix {
             let from = first.unwrap_or(self.groups[row_file].2);
-            let distance = start.saturating_sub(from);
-            if distance >= rows {
-                let survive = tests
-                    .iter()
-                    .map(|c| {
-                        let rate = self.program.rates[&Work(Goal::Test(c.id()))].get(c.revision());
-                        if !self.prefix {
-                            return 1. - rate.observed().1;
-                        }
-                        let (_, cut, seen) = rate.filter();
-                        if self.program.query.deletes && seen.is_none() {
-                            1.
-                        } else {
-                            1. - cut
-                        }
-                    })
-                    .product::<f64>();
-                if distance as f64 * survive >= rows as f64 {
-                    return false;
-                }
+            let book = &self.program.rates;
+            let survive = self
+                .program
+                .query
+                .conditions
+                .iter()
+                .map(|c| book[&Work(Goal::Test(c.id()))].get(c.revision()).filter())
+                .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
+                .map(|(_, cut, _)| 1. - cut)
+                .product::<f64>();
+            if start.saturating_sub(from) as f64 * survive >= self.needed.load(Acquire) as f64 {
+                return false;
             }
         }
-        // File descriptions supply reads too. A worker can cover the
-        // measured wait with independent files before their rows run.
+        // Independent reads can share the exposed wait. File descriptions
+        // take reader slots but do not commit another stretch.
         (lead < self.workers || lead < self.need())
-            && ahead.saturating_add(lead) < self.width.load(Acquire)
+            && (file.is_some()
+                || ahead + ready < self.width.load(Acquire)
+                || ready < self.workers && self.first_trip(self.io.link.flying()))
             && !self.io.blocked.load(Acquire)
     }
     // Worker ns per completed turn and per landed read.
@@ -759,12 +718,12 @@ impl Scheduler {
         self.scan.nudge()
     }
     fn resize_window(&self, lost: bool) {
-        if !self.speculative {
+        if self.width.load(Relaxed) == usize::MAX && !lost {
             return;
         }
         // On a loss halve the exposure actually reached. The allowance
         // can be much larger when the link or memory limits the flight.
-        let exposed = (lost && self.streaming()).then(|| self.history.lock().len() + 1);
+        let exposed = (lost && self.streaming()).then(|| self.history.lock().len());
         let _ = self.width.try_update(AcqRel, Acquire, |w| {
             Some(if lost {
                 (w.min(exposed.unwrap_or(w)) / 2).max(self.workers)

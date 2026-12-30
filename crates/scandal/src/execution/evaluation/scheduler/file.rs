@@ -103,7 +103,7 @@ pub(crate) struct Strip {
     projection: OnceLock<Projection>,
     reading: Mutex<Vec<Option<Arc<Frozen>>>>,
     ahead: Mutex<Option<bool>>,
-    mark: Arc<AtomicU64>,
+    mark: Mark,
     gate: AtomicUsize,
 }
 
@@ -837,7 +837,7 @@ impl File {
                 if d.speculative
                     && path
                         .first_key_value()
-                        .is_some_and(|(_, head)| pos >= head.load(Acquire))
+                        .is_some_and(|(_, head)| head.get().is_none_or(|&(end, _)| pos >= end))
                 {
                     *strip.ahead.lock() = Some(false);
                 }
@@ -1168,6 +1168,10 @@ impl File {
                         &mut self.current(d, goal, i, seat, now)?.0,
                         RowSet::empty(),
                     );
+                    if !self.ranked && self.requested(&self.strip(i).decision.rows) {
+                        let lost = self.strip(i).ahead.lock().take() == Some(true);
+                        d.resize_window(lost);
+                    }
                     if live.is_empty() {
                         self.retire(d, push, i);
                         continue;
