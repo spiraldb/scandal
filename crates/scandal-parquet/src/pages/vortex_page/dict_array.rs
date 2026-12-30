@@ -202,24 +202,8 @@ pub(super) fn gather_selected<T: Copy + Default + 'static>(
     let words = valid.chunks();
     let keep = selected.chunks();
     for (bits, mut rows) in words.iter_padded().zip(keep.iter_padded()) {
-        if rows == 0 {
-            base += bits.count_ones() as usize;
-            continue;
-        }
-        if rows == u64::MAX {
-            let offset = first + count - out.len();
-            let (slots, rest) = out.split_at_mut(64);
-            for (i, slot) in slots.iter_mut().enumerate() {
-                if bits & (1 << i) != 0 {
-                    *slot = read(base)?;
-                    base += 1;
-                } else {
-                    validity.unset(offset + i);
-                }
-            }
-            out = rest;
-            continue;
-        }
+        // Even a full selection word needs physical ranks when validity
+        // is mixed. The set-bit loop also skips empty words naturally.
         let n = rows.count_ones() as usize;
         let offset = first + count - out.len();
         let (slots, rest) = out.split_at_mut(n);

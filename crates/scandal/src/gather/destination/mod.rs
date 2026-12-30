@@ -155,8 +155,20 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
         lookup: impl Fn(u32) -> Option<T> + Copy,
         write: impl FnOnce(&mut dyn IndexSink) -> VortexResult<()>,
     ) -> VortexResult<()> {
+        if self.selection.all_true() {
+            self.write_page::<true, _>(lookup, write)
+        } else {
+            self.write_page::<false, _>(lookup, write)
+        }
+    }
+
+    fn write_page<const FULL: bool, F: Fn(u32) -> Option<T> + Copy>(
+        self,
+        lookup: F,
+        write: impl FnOnce(&mut dyn IndexSink) -> VortexResult<()>,
+    ) -> VortexResult<()> {
         let expected = self.out.len() + self.selection.true_count();
-        let mut indexed = Indexed { dest: self, lookup };
+        let mut indexed = Indexed::<_, _, FULL> { dest: self, lookup };
         write(&mut indexed)?;
         vortex_ensure!(
             indexed.dest.row == indexed.dest.selection.len() && indexed.dest.out.len() == expected,
@@ -166,13 +178,18 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
     }
 }
 
-struct Indexed<'a, T, F> {
+struct Indexed<'a, T, F, const FULL: bool> {
     dest: Destination<'a, T>,
     lookup: F,
 }
 
-impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_, T, F> {
+impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy, const FULL: bool> IndexSink
+    for Indexed<'_, T, F, FULL>
+{
     fn skip_unselected(&mut self, count: usize) -> bool {
+        if FULL {
+            return false;
+        }
         let dest = &mut self.dest;
         let Mask::Values(values) = dest.selection else {
             return false;
@@ -198,7 +215,11 @@ impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_
             count <= dest.selection.len() - dest.row,
             "too many dictionary indices"
         );
-        let n = selected(dest.selection, dest.row, count);
+        let n = if FULL {
+            count
+        } else {
+            selected(dest.selection, dest.row, count)
+        };
         dest.row += count;
         if n > 0 {
             let value = (self.lookup)(index)
@@ -209,7 +230,26 @@ impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_
     }
 
     fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
-        self.dest.append(indices, self.lookup)
+        if !FULL {
+            return self.dest.append(indices, self.lookup);
+        }
+        let dest = &mut self.dest;
+        vortex_ensure!(
+            indices.len() <= dest.selection.len() - dest.row,
+            "too many dictionary indices"
+        );
+        let len = dest.out.len();
+        let slots = &mut dest.out.spare_capacity_mut()[..indices.len()];
+        for (slot, &index) in slots.iter_mut().zip(indices) {
+            slot.write(
+                (self.lookup)(index)
+                    .ok_or_else(|| vortex_err!("dictionary index {index} out of bounds"))?,
+            );
+        }
+        // SAFETY: every input initialized one reserved slot.
+        unsafe { dest.out.set_len(len + indices.len()) };
+        dest.row += indices.len();
+        Ok(())
     }
 }
 
