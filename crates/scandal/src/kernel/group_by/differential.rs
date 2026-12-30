@@ -139,19 +139,19 @@ fn first_preserves_order_when_dictionary_codes_alias() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     for (codes, values) in [
         (
-            PrimitiveArray::from_option_iter([None, Some(0u8)]).into_array(),
+            PrimitiveArray::from_option_iter([None, Some(0u8), None]).into_array(),
             VarBinViewArray::from_iter_nullable_str([None::<&str>]).into_array(),
         ),
         (
-            PrimitiveArray::from_iter([1u8, 0]).into_array(),
+            PrimitiveArray::from_iter([1u8, 0, 1]).into_array(),
             VarBinViewArray::from_iter_str(["same", "same"]).into_array(),
         ),
     ] {
         let key = DictArray::try_new(codes, values)?.into_array();
         let batch = StructArray::try_new(
             FieldNames::from(["k", "v"]),
-            vec![key, PrimitiveArray::from_iter([11u64, 22]).into_array()],
-            2,
+            vec![key, PrimitiveArray::from_iter([11u64, 22, 33]).into_array()],
+            3,
             Validity::NonNullable,
         )?
         .into_array();
@@ -160,6 +160,7 @@ fn first_preserves_order_when_dictionary_codes_alias() -> VortexResult<()> {
         let req = AggRequest::expr(v, First.bind(EmptyOptions));
         let groups = eval_group_by_chunk(&batch, &[k], std::slice::from_ref(&req), &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(groups.len(), 1);
         let mut acc = req.func().accumulator(&req.input_dtype())?;
         for row in 0..groups.len() {
             acc.combine_partials(&groups.unmasked_field(1).execute_scalar(row, &mut ctx)?)?;
