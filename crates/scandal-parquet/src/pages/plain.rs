@@ -171,6 +171,22 @@ impl PlainDecoder {
         parquet::utf8::check_valid_utf8(slice).is_ok()
     }
 
+    /// A candidate only. Every prefix must match before offsets are trusted.
+    fn stride(buffer: &[u8], count: usize, check_utf8: bool) -> Option<(&[u8; 4], u32, usize)> {
+        if let Some(header) = buffer.first_chunk::<4>()
+            && let len = u32::from_le_bytes(*header)
+            && len as usize > BinaryView::MAX_INLINED_SIZE
+            && (!check_utf8 || header.is_ascii())
+            && u32::try_from(buffer.len()).is_ok()
+            && let Some(stride) = (len as usize).checked_add(4)
+            && stride.checked_mul(count) == Some(buffer.len())
+        {
+            Some((header, len, stride))
+        } else {
+            None
+        }
+    }
+
     /// A contiguous slice needs no per-row selection. Offsets still address the whole page.
     pub(super) fn append_plain_range(
         buffer: &[u8],
@@ -192,13 +208,7 @@ impl PlainDecoder {
         // Equal-length records let us issue independent loads. Check every
         // header before committing the views or the cross-page order proof.
         if start == 0
-            && let Some(header) = buffer.first_chunk::<4>()
-            && let len = u32::from_le_bytes(*header)
-            && len as usize > BinaryView::MAX_INLINED_SIZE
-            && (!check_utf8 || header.is_ascii())
-            && u32::try_from(buffer.len()).is_ok()
-            && let Some(stride) = (len as usize).checked_add(4)
-            && stride.checked_mul(count) == Some(buffer.len())
+            && let Some((header, len, stride)) = Self::stride(buffer, count, check_utf8)
         {
             let mut previous = increasing.unwrap_or_default();
             let mut ordered = increasing.is_some();
@@ -321,34 +331,99 @@ impl PlainDecoder {
         Ok(cursor.has_non_inlined)
     }
 
-    /// Appends views for the strictly increasing physical positions yielded by `indices`.
-    /// Returns `true` iff any appended view references `buffer`.
+    /// Validate across gaps first. Only invalid spans need another walk
+    /// with validation restricted to the live strings.
     pub(super) fn append_selected_views(
         buffer: &[u8],
-        indices: impl IntoIterator<Item = usize>,
+        start: usize,
+        mask: &Mask,
         buf_index: u32,
         check_utf8: bool,
         views: &mut BufferMut<BinaryView>,
     ) -> VortexResult<bool> {
-        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
-        let mut pos = 0usize;
-        for target in indices {
-            vortex_ensure!(
-                target >= pos,
-                "append_selected_views requires strictly increasing indices (got {target} < {pos})"
-            );
-            if target > pos {
-                cursor.validate_run(cursor.offset)?;
-                for _ in pos..target {
-                    cursor.advance(false)?;
-                }
-                cursor.run_start = cursor.offset;
+        let bits = mask.to_bit_buffer();
+        let base = views.len();
+        views.reserve(mask.true_count());
+        // Equal widths break the dependency between successive offsets.
+        // Verify even skipped lengths, then gather only the selected prefixes.
+        if start == 0
+            && let Some((header, len, stride)) = Self::stride(buffer, mask.len(), check_utf8)
+            && buffer
+                .chunks_exact(stride)
+                .all(|r| r.first_chunk() == Some(header))
+            && (!check_utf8 || Self::is_valid_utf8_slice(buffer))
+        {
+            for (slot, i) in views
+                .spare_capacity_mut()
+                .iter_mut()
+                .zip(bits.set_indices())
+            {
+                let offset = i * stride + 4;
+                let prefix = &buffer[offset..];
+                slot.write(BinaryView::new_ref(
+                    len,
+                    [prefix[0], prefix[1], prefix[2], prefix[3]],
+                    buf_index,
+                    u32::try_from(offset)?,
+                ));
             }
-            views.push(cursor.next_view(buf_index)?);
-            pos = target + 1;
+            // SAFETY: set_indices yielded exactly true_count positions.
+            unsafe { views.set_len(base + mask.true_count()) };
+            return Ok(true);
         }
-        cursor.validate_run(cursor.offset)?;
-        Ok(cursor.has_non_inlined)
+        let decode = |views: &mut BufferMut<BinaryView>, include_gaps: bool| {
+            let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+            let mut pos = 0;
+            let mut advance = |target: usize, count: usize| -> VortexResult<()> {
+                if target > pos {
+                    if !include_gaps {
+                        cursor.validate_run(cursor.offset)?;
+                    }
+                    for _ in pos..target {
+                        cursor.advance(include_gaps)?;
+                    }
+                    if !include_gaps {
+                        cursor.run_start = cursor.offset;
+                    }
+                }
+                let offset = views.len();
+                for slot in &mut views.spare_capacity_mut()[..count] {
+                    slot.write(cursor.next_view(buf_index)?);
+                }
+                // SAFETY: all count slots were written before publishing.
+                unsafe { views.set_len(offset + count) };
+                pos = target + count;
+                Ok(())
+            };
+            let mut full = 0;
+            for (i, mut word) in bits.chunks().iter_padded().enumerate() {
+                if word == u64::MAX {
+                    full += 64;
+                    continue;
+                }
+                let row = start + 64 * i;
+                if full != 0 {
+                    advance(row - full, full)?;
+                    full = 0;
+                }
+                while word != 0 {
+                    advance(row + word.trailing_zeros() as usize, 1)?;
+                    word &= word - 1;
+                }
+            }
+            if full != 0 {
+                advance(start + bits.len() - full, full)?;
+            }
+            cursor.validate_run(cursor.offset)?;
+            Ok(cursor.has_non_inlined)
+        };
+        match decode(views, true) {
+            Err(_) if check_utf8 => {
+                views.truncate(base);
+                decode(views, false)
+            }
+            result => result,
+        }
     }
 
     /// Appends views and validity bits for strictly increasing logical rows of a nullable `PLAIN`

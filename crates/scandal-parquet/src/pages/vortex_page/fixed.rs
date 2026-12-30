@@ -3,7 +3,7 @@ use super::PageValues;
 use super::plain::Nulls;
 use vortex_array::dtype::NativePType;
 use vortex_buffer::filter::append_filtered;
-use vortex_buffer::{BitBuffer, BufferMut};
+use vortex_buffer::{BitBuffer, Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
@@ -74,28 +74,26 @@ impl PageValues {
                 }
                 Some(Mask::AllFalse(_)) => Ok(()),
                 Some(Mask::Values(values)) => {
-                    // SAFETY: `byte_start <= payload.len()`.
-                    let ptr = unsafe { payload.as_ptr().add(byte_start) };
-                    if (ptr as usize).is_multiple_of(std::mem::align_of::<T>()) {
-                        // SAFETY: `ptr` is aligned to `T` and covers `slice_len` initialized `T`s.
-                        let span =
-                            unsafe { std::slice::from_raw_parts(ptr.cast::<T>(), slice_len) };
-                        append_filtered(span, values.selection(), out);
-                    } else {
-                        let selected = values.true_count();
-                        out.reserve(selected);
-                        let base = out.len();
-                        let dst = out.spare_capacity_mut();
-                        let mut idx = 0usize;
-                        values.bit_buffer().for_each_set_index(|i| {
-                            // SAFETY: `i < slice_len` and `idx < selected`.
-                            let val = unsafe { ptr.add(i * N).cast::<T>().read_unaligned() };
-                            dst[idx].write(val);
-                            idx += 1;
-                        });
-                        // SAFETY: `idx == selected` elements were written.
-                        unsafe { out.set_len(base + idx) };
+                    // A Parquet header may leave words unaligned. Filter the byte
+                    // records directly, preserving the output allocation's alignment.
+                    let records = payload[byte_start..].as_chunks::<N>().0;
+                    let alignment = out.alignment();
+                    // Empty byte buffers lose their backing on conversion. Keep one
+                    // initialized slot until the allocation has changed type.
+                    let len = out.len();
+                    if len == 0 {
+                        out.push(T::default());
                     }
+                    let bytes = out.take().into_byte_buffer().freeze();
+                    let mut dst =
+                        Buffer::<[u8; N]>::from_byte_buffer_aligned(bytes, alignment).into_mut();
+                    dst.truncate(len);
+                    append_filtered(&records[..slice_len], values.selection(), &mut dst);
+                    *out = Buffer::from_byte_buffer_aligned(
+                        dst.into_byte_buffer().freeze(),
+                        alignment,
+                    )
+                    .into_mut();
                     Ok(())
                 }
             }

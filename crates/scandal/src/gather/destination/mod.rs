@@ -111,6 +111,17 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
                 let bits = mask.bit_buffer().as_view().slice(start..self.row);
                 let mut written = 0;
                 for (i, mut word) in bits.chunks().iter_padded().enumerate() {
+                    if word == u64::MAX {
+                        let first = i * 64;
+                        for (slot, &value) in slots[written..written + 64]
+                            .iter_mut()
+                            .zip(&input[first..first + 64])
+                        {
+                            slot.write(convert(value).ok_or_else(error)?);
+                        }
+                        written += 64;
+                        continue;
+                    }
                     while word != 0 {
                         let row = i * u64::BITS as usize + word.trailing_zeros() as usize;
                         slots[written].write(convert(input[row]).ok_or_else(error)?);
@@ -148,6 +159,16 @@ struct Indexed<'a, T, F> {
 }
 
 impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_, T, F> {
+    fn skip_unselected(&mut self, count: usize) -> bool {
+        let dest = &mut self.dest;
+        if count > dest.selection.len() - dest.row || selected(dest.selection, dest.row, count) != 0
+        {
+            return false;
+        }
+        dest.row += count;
+        true
+    }
+
     fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
         let dest = &mut self.dest;
         vortex_ensure!(
