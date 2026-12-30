@@ -292,7 +292,7 @@ impl Window {
                         Buffer::Shared(bytes) => Bytes::clone(&bytes),
                     }))
                     .collect::<Vec<_>>();
-                let (column, weight) = window.column(i, &slices, dictionary.clone())?;
+                let (column, weight) = window.column(i, &slices, dictionary.clone(), None)?;
                 Ok(Step::Ready(column, weight))
             });
             paths.push(path);

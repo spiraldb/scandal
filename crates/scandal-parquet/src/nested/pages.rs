@@ -10,7 +10,7 @@ use super::{Columns, Pack, Reader, Window};
 use vortex_array::dtype::DType;
 
 impl Pack {
-    pub(super) fn refine(self: &Arc<Self>, coarse: VortexResult<Columns>) -> VortexResult<Columns> {
+    pub(super) fn refine(self: &Arc<Self>) -> VortexResult<Columns> {
         let group = self.footer.metadata.row_group(self.group);
         let start = Span::trailer(self.footer.object, self.footer.len).offset;
         let histograms = self.flags == 0
@@ -25,7 +25,7 @@ impl Pack {
         let mut columns = vec![];
         for &i in &self.leaves {
             let Some(index) = self.footer.offsets(self.group, i)? else {
-                return coarse;
+                return self.whole();
             };
             offsets.push(index);
             if histograms && let Some(column) = self.footer.column_index(self.group, i)? {
@@ -41,9 +41,32 @@ impl Pack {
         });
         let pack = Arc::clone(self);
         let refine = Cell::read((indexes, columns), move |(indexes, columns)| {
-            if histograms
-                && let Some(plan) = pack.indexed(&indexes, &columns.collect::<Vec<_>>())?
-            {
+            let columns = columns.collect::<Vec<_>>();
+            // Only a row boundary can start an independent decoder. A repeated
+            // row number or a different number of root starts requires carry.
+            let aligned = indexes.iter().enumerate().all(|(i, pages)| {
+                pages.windows(2).enumerate().all(|(j, pair)| {
+                    let rows = pair[1].first_row_index - pair[0].first_row_index;
+                    rows > 0
+                        && columns
+                            .get(i)
+                            .filter(|c| c.num_pages() == pages.len() as u64)
+                            .and_then(|c| c.repetition_level_histogram(j))
+                            .and_then(|h| h.first())
+                            .is_none_or(|&n| n == rows)
+                })
+            });
+            if !aligned {
+                let (values, flags) = pack.whole()?;
+                return Ok(Step::Ready(
+                    PhysicalPath {
+                        values: Arc::new(values),
+                        flags: flags.into_iter().map(Arc::new).collect(),
+                    },
+                    0,
+                ));
+            }
+            if let Some(plan) = pack.indexed(&indexes, &columns)? {
                 return Ok(Step::Ready(
                     PhysicalPath {
                         values: Arc::new(plan),
@@ -54,7 +77,7 @@ impl Pack {
             }
             Ok(Step::Ready(pack.paged(Arc::clone(&indexes))?, 0))
         });
-        if !histograms && let Ok((values, flags)) = coarse {
+        if !histograms && let Ok((values, flags)) = self.whole() {
             let flags = flags
                 .into_iter()
                 .enumerate()

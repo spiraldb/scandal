@@ -87,6 +87,7 @@ impl PageRangePlanner {
         locations: &[PageLocation],
         chunk_range: &Range<u64>,
         rg_rows: u64,
+        repeated: bool,
     ) -> bool {
         let Some(first) = locations.first() else {
             return false;
@@ -109,7 +110,7 @@ impl PageRangePlanner {
             if sz == 0 || off < prev_end || row >= rg_rows.max(1) {
                 return false;
             }
-            if idx > 0 && row <= prev_row {
+            if row < prev_row || (!repeated && idx > 0 && row == prev_row) {
                 return false;
             }
             let Some(end) = off.checked_add(sz) else {
@@ -141,7 +142,8 @@ impl PageRangePlanner {
         let chunk_range = Self::validate_chunk_bounds(col_meta, file_len)?;
         let data_page_offset =
             u64::try_from(col_meta.data_page_offset()).unwrap_or(chunk_range.start);
-        let locations = locations.filter(|l| Self::offset_index_is_sound(l, &chunk_range, rg_rows));
+        let locations =
+            locations.filter(|l| Self::offset_index_is_sound(l, &chunk_range, rg_rows, false));
         Self::plan_validated(
             chunk_range,
             data_page_offset,

@@ -63,7 +63,10 @@ impl ParquetPageDecoder {
             ),
             DType::Decimal(..) => matches!(
                 phys,
-                PhysicalType::INT32 | PhysicalType::INT64 | PhysicalType::FIXED_LEN_BYTE_ARRAY
+                PhysicalType::INT32
+                    | PhysicalType::INT64
+                    | PhysicalType::BYTE_ARRAY
+                    | PhysicalType::FIXED_LEN_BYTE_ARRAY
             ),
             DType::Utf8(_) => phys == PhysicalType::BYTE_ARRAY,
             DType::Binary(_) => {
@@ -110,6 +113,7 @@ impl Footer {
             return Ok(None);
         };
         let span = self.need(&range)?;
+        let repeated = column.column_descr().max_rep_level() != 0;
         let (start, len) = column.byte_range();
         let rows = u64::try_from(metadata.num_rows())?;
         Ok(Some(
@@ -117,7 +121,12 @@ impl Footer {
                 let offsets = decode_offset_index(bytes).map_err(|e| vortex_err!("{e}"))?;
                 let pages = offsets.page_locations();
                 vortex_ensure!(
-                    PageRangePlanner::offset_index_is_sound(pages, &(start..start + len), rows),
+                    PageRangePlanner::offset_index_is_sound(
+                        pages,
+                        &(start..start + len),
+                        rows,
+                        repeated
+                    ),
                     "Parquet offset index contradicts its column chunk"
                 );
                 let ends = pages[1..].iter().map(|page| page.first_row_index as u64);

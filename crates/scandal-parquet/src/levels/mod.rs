@@ -69,9 +69,9 @@ impl Carry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Layer {
+pub struct Layer<T = Vec<bool>> {
     /// Effective validity, including null struct ancestors.
-    pub valid: Vec<bool>,
+    pub valid: T,
     /// Lists and maps only. The first bound counts children continuing
     /// the previous piece's last parent. Zero at a row boundary.
     pub offsets: Vec<u64>,
@@ -150,171 +150,112 @@ impl Path {
     }
 
     pub fn decode<'a>(&self, page: &'a Page, carry: Carry, keep: &RowSet) -> Result<Piece<'a>> {
-        let (mut piece, leaf) = self.decode_page(page, carry, keep, 0)?;
-        piece.layers.push(Layer {
-            valid: match leaf {
-                PageValidity::Nullable { valid, .. } => valid.iter().collect(),
-                _ => vec![true; leaf.logical_len()],
-            },
+        let mut layers = self.layers(0);
+        let mut values = Vec::new();
+        let mut carry = carry;
+        let (data, valid) = self.decode_page(
+            page,
+            &mut carry,
+            u64::MAX,
+            &mut layers,
+            Some((keep, &mut values)),
+        )?;
+        layers.push(Layer {
+            valid,
             offsets: vec![],
         });
-        Ok(piece)
+        let layers = layers
+            .into_iter()
+            .map(|l| Layer {
+                valid: match l.valid.finish() {
+                    PageValidity::Nullable { valid, .. } => valid.iter().collect(),
+                    all => vec![true; all.logical_len()],
+                },
+                offsets: l.offsets,
+            })
+            .collect();
+        Ok(Piece {
+            layers,
+            values,
+            data,
+            carry,
+        })
     }
 
-    /// Keep leaf runs compressed until a missing value requires a bitmap.
+    pub(crate) fn layers(&self, first: usize) -> Vec<Layer<Bits>> {
+        self.steps[first..self.depth()]
+            .iter()
+            .map(|step| Layer {
+                valid: Bits::default(),
+                offsets: if step.repeated { vec![0] } else { vec![] },
+            })
+            .collect()
+    }
+
+    /// Append to the same offsets across page boundaries. Only a caller
+    /// selecting parents here needs physical value ranges.
     pub(crate) fn decode_page<'a>(
         &self,
         page: &'a Page,
-        mut carry: Carry,
-        keep: &RowSet,
-        first: usize,
-    ) -> Result<(Piece<'a>, PageValidity)> {
+        carry: &mut Carry,
+        limit: u64,
+        layers: &mut [Layer<Bits>],
+        mut selection: Option<(&RowSet, &mut Vec<Range<usize>>)>,
+    ) -> Result<(&'a [u8], Bits)> {
         let max_rep = u16::try_from(self.lists.len()).map_err(|_| "level exceeds Parquet limit")?;
         let counts = Counts::page(page, max_rep != 0)?;
         let mut left = usize::try_from(counts.entries).map_err(|_| "page too large")?;
         let mut data = page.buffer().as_ref();
         let mut reps = stream(page, &mut data, max_rep, true)?;
         let mut defs = stream(page, &mut data, self.max_def, false)?;
+        let first = self.depth() - layers.len();
         let parents = &self.steps[first..self.depth()];
         let enclosing = self.steps[..first].iter().filter(|s| s.repeated).count();
         let resume = u16::try_from(enclosing).map_err(|_| "level exceeds Parquet limit")?;
-        let mut leaf = Leaf::default();
-        let mut layers: Vec<_> = parents
-            .iter()
-            .map(|s| Layer {
-                valid: Vec::new(),
-                offsets: if s.repeated { vec![0] } else { Vec::new() },
-            })
-            .collect();
-        let mut values: Vec<Range<usize>> = Vec::new();
+        let mut leaf = Bits::default();
         let start = carry.next;
         let mut physical = 0;
-        let dense = keep
-            .bounds()
-            .filter(|b| b.end - b.start == keep.len())
-            .unwrap_or(0..0);
-        let mut next = keep.first_at_or_after(start).unwrap_or(u64::MAX);
-        let bitmap = keep.is_bitmap();
-        let mut hit = start != 0 && keep.contains(start - 1);
         if counts.rows.is_some() && left != 0 {
             carry.previous = 0;
         }
-        // With one repeated level and all definitions present the root
-        // starts are the offsets themselves. Consume repetition runs once,
-        // without producing and counting a selection word per ancestor.
-        if left != 0
-            && enclosing == 0
-            && max_rep == 1
-            && dense.start == 0
-            && dense.end.saturating_sub(start) >= left as u64
-        {
-            defs.fill()?;
-            if defs.len == left && defs.ge(self.max_def).trailing_ones() as usize >= left.min(64) {
-                let depth = parents
-                    .iter()
-                    .position(|s| s.repeated)
-                    .ok_or("missing list")?;
-                let offsets = &mut layers[depth].offsets;
-                offsets.clear();
-                while left != 0 {
-                    reps.fill()?;
-                    let n = reps.len;
-                    let word = reps.ge(1);
-                    if physical == 0 && word & 1 != 0 && carry.previous <= self.lists[0] {
-                        return Err("repetition without open list");
-                    }
-                    if word == 0 {
-                        offsets.extend((physical as u64)..(physical + n) as u64);
-                    } else {
-                        let mut roots = !word & (u64::MAX >> (64 - n.min(64)));
-                        while roots != 0 {
-                            offsets.push((physical + roots.trailing_zeros() as usize) as u64);
-                            roots &= roots - 1;
-                        }
-                    }
-                    reps.advance(n);
-                    physical += n;
-                    left -= n;
-                }
-                let parents = offsets.len();
-                // The first offset is also the continuation count for the
-                // parent's tail on the previous page.
-                offsets.push(physical as u64);
-                for (i, layer) in layers.iter_mut().enumerate() {
-                    layer
-                        .valid
-                        .resize(if i <= depth { parents } else { physical }, true);
-                }
-                leaf.len = physical;
-                defs.advance(physical);
-                carry.next = start.checked_add(parents as u64).ok_or("row overflow")?;
-                carry.previous = self.max_def;
-                values.push(0..physical);
-            }
-        }
+        let end = counts
+            .rows
+            .and_then(|rows| start.checked_add(rows))
+            .unwrap_or(limit)
+            .min(limit);
         while left != 0 {
             reps.fill()?;
             defs.fill()?;
             let mut n = reps.len.min(defs.len);
             let row = carry.next;
             let continuation = reps.ge(1);
-            // Only joint repeats can exceed a word. Split at a selection
-            // boundary when the repeat represents new parents.
-            let repeat = n > 64;
-            if continuation == 0 && repeat {
-                let stop = if row < next {
-                    next
-                } else if dense.contains(&row) {
-                    dense.end
-                } else {
-                    row.saturating_add(1)
-                };
-                n = n
-                    .min(usize::try_from(stop - row).unwrap_or(usize::MAX))
-                    .max(1);
+            if selection.is_some() && continuation == 0 {
+                n = n.min(64);
             }
+            let repeat = n > 64;
             let (lanes, copies) = if repeat { (1, n) } else { (n, 1) };
             let mask = u64::MAX >> (64 - lanes);
             let roots = mask & !continuation;
             carry.next = row
                 .checked_add(roots.count_ones() as u64 * copies as u64)
-                .ok_or("row overflow")?;
-            // Bits preceding the first new parent belong to the previous one.
-            let mut selected = if hit { mask & before(roots) } else { 0 };
-            if roots != 0 && carry.next > next {
-                if row >= dense.start && carry.next <= dense.end {
-                    selected |= mask & !before(roots);
-                    next = if carry.next == dense.end {
-                        u64::MAX
-                    } else {
-                        carry.next
-                    };
+                .filter(|&next| next <= end)
+                .ok_or("too many rows in Parquet page")?;
+            let mut selected = mask;
+            if let Some((keep, _)) = &selection {
+                let mut bits = roots;
+                selected = if row > 0 && keep.contains(row - 1) {
+                    before(bits) & mask
                 } else {
-                    let mut bits = roots;
-                    let mut at = row;
-                    while bits != 0 && next < carry.next {
-                        let prior = before(bits);
-                        bits &= bits - 1;
-                        let take = if bitmap {
-                            keep.contains(at)
-                        } else {
-                            at == next
-                        };
-                        if take {
-                            selected |= mask & before(bits) & !prior;
-                            if !bitmap {
-                                next = keep.first_at_or_after(at + 1).unwrap_or(u64::MAX);
-                            }
-                        }
-                        at += 1;
-                    }
-                    if bitmap {
-                        next = keep.first_at_or_after(carry.next).unwrap_or(u64::MAX);
+                    0
+                };
+                for at in row..carry.next {
+                    let prefix = before(bits);
+                    bits &= bits - 1;
+                    if keep.contains(at) {
+                        selected |= before(bits) & !prefix & mask;
                     }
                 }
             }
-            hit = selected >> (lanes - 1) != 0;
-            // Rejected repetitions still need both neighbouring definitions.
             for (i, &threshold) in self.lists.iter().enumerate() {
                 let open = defs.ge(threshold + 1);
                 let prior = (open << 1) | u64::from(carry.previous > threshold);
@@ -334,23 +275,11 @@ impl Path {
             } else {
                 selected & !reps.ge(depth + 1) & defs.ge(self.lists[enclosing - 1] + 1)
             };
-            for (s, layer) in parents.iter().zip(&mut layers) {
+            for (s, layer) in parents.iter().zip(layers.iter_mut()) {
                 if selected == 0 {
                     break;
                 }
-                let valid = defs.ge(s.defined);
-                let size = starts.count_ones() as usize * copies;
-                if starts & !valid == 0 || repeat {
-                    layer
-                        .valid
-                        .resize(layer.valid.len() + size, starts & valid != 0);
-                } else {
-                    let mut bits = starts;
-                    while bits != 0 {
-                        layer.valid.push(valid & (bits & bits.wrapping_neg()) != 0);
-                        bits &= bits - 1;
-                    }
-                }
+                layer.valid.append(starts, defs.ge(s.defined), copies);
                 if s.repeated {
                     depth += 1;
                     let open = defs.ge(s.defined + 1);
@@ -384,21 +313,23 @@ impl Path {
             leaf.append(starts, present, copies);
             // Only rejected physical values interrupt a range. Null markers
             // do not advance the rank.
-            let mut chosen = present & selected;
-            while chosen != 0 {
-                let prefix = before(chosen);
-                let gap = present & !selected & !prefix;
-                let end = before(gap);
-                let a = physical + (present & prefix).count_ones() as usize * copies;
-                let b = physical + (present & end).count_ones() as usize * copies;
-                if let Some(last) = values.last_mut()
-                    && last.end == a
-                {
-                    last.end = b;
-                } else {
-                    values.push(a..b);
+            if let Some((_, values)) = &mut selection {
+                let mut chosen = present & selected;
+                while chosen != 0 {
+                    let prefix = before(chosen);
+                    let gap = present & !selected & !prefix;
+                    let end = before(gap);
+                    let a = physical + (present & prefix).count_ones() as usize * copies;
+                    let b = physical + (present & end).count_ones() as usize * copies;
+                    if let Some(last) = values.last_mut()
+                        && last.end == a
+                    {
+                        last.end = b;
+                    } else {
+                        values.push(a..b);
+                    }
+                    chosen &= !end;
                 }
-                chosen &= !end;
             }
             physical += present.count_ones() as usize * copies;
             carry.previous = defs.level(lanes - 1);
@@ -413,25 +344,17 @@ impl Path {
         {
             return Err("levels disagree with page header");
         }
-        Ok((
-            Piece {
-                layers,
-                values,
-                data,
-                carry,
-            },
-            leaf.finish(),
-        ))
+        Ok((data, leaf))
     }
 }
 
 #[derive(Default)]
-struct Leaf {
-    len: usize,
+pub(crate) struct Bits {
+    pub len: usize,
     bits: Option<BooleanBufferBuilder>,
 }
 
-impl Leaf {
+impl Bits {
     fn append(&mut self, mut starts: u64, present: u64, copies: usize) {
         let n = starts.count_ones() as usize * copies;
         let all = starts & !present == 0;
@@ -456,7 +379,7 @@ impl Leaf {
         self.len += n;
     }
 
-    fn finish(self) -> PageValidity {
+    pub fn finish(self) -> PageValidity {
         match self.bits {
             None => PageValidity::AllValid(self.len),
             Some(bits) => {

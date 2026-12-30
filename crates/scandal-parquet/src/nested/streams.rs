@@ -7,7 +7,7 @@ use crate::pages::{PageValidity, SparseChunkReader};
 use crate::shredded_pack::nested_pages;
 use bytes::Bytes;
 use parquet::column::page::Page;
-use scandal::kernel::RowSet;
+
 use scandal::plan::{Cell, ColumnPlan as Plan, Step};
 use vortex_array::IntoArray;
 use vortex_array::arrays::{BoolArray, ConstantArray};
@@ -19,7 +19,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{Window, values::Payload};
 use crate::dictionary::Dictionary;
-use crate::levels::{Carry, Layer};
+use crate::levels::Carry;
 
 impl Window {
     pub(super) fn column(
@@ -27,6 +27,7 @@ impl Window {
         i: usize,
         slices: &[(Range<u64>, Bytes)],
         mut dictionary: Option<Dictionary>,
+        expected: Option<(u64, &[u64])>,
     ) -> VortexResult<(Column, usize)> {
         let pack = &self.pack;
         let leaf = pack.leaves[i];
@@ -74,6 +75,7 @@ impl Window {
             let dtype = values.dtype.clone();
             for (offset, raw, count) in raw_pages {
                 let rows = u64::from(count);
+                vortex_ensure!(rows <= self.rows.end - start, "too many scalar rows");
                 let window = Window {
                     pack: Arc::clone(pack),
                     rows: start..start + rows,
@@ -86,6 +88,7 @@ impl Window {
                         i,
                         &[(offset..offset + raw.len() as u64, raw.clone())],
                         dict.clone(),
+                        None,
                     )?;
                     Ok(Step::Ready(c, w))
                 });
@@ -154,11 +157,16 @@ impl Window {
             }
         }
         let rows = self.rows.end - self.rows.start;
-        // The complete stream establishes the parent count, checked below.
-        let keep = RowSet::from_range(0..u64::MAX);
         let mut carry = Carry::default();
-        let mut layers: Vec<Layer> = vec![];
-        let mut scalar_valid = vec![];
+        let mut layers = binding.path.layers(binding.first);
+        let mut remaining = u64::try_from(
+            pack.footer
+                .metadata
+                .row_group(pack.group)
+                .column(leaf)
+                .num_values(),
+        )?;
+        let mut scalar_valid = None;
         let mut parts = Vec::new();
         let mut weight = 0;
         for (page, inflate) in pages {
@@ -174,29 +182,27 @@ impl Window {
                 ));
                 continue;
             }
-            let (piece, validity) = binding
+            let entries = u64::from(page.num_values());
+            remaining = remaining
+                .checked_sub(entries)
+                .ok_or_else(|| vortex_err!("page exceeds chunk count"))?;
+            vortex_ensure!(
+                expected.is_none_or(|(n, _)| n == entries),
+                "page disagrees with histogram"
+            );
+            let (data, bits) = binding
                 .path
-                .decode_page(&page, carry, &keep, binding.first)
+                .decode_page(&page, &mut carry, rows, &mut layers, None)
                 .map_err(|e| vortex_err!("Parquet levels: {e}"))?;
-            carry = piece.carry;
-            if layers.is_empty() {
-                layers = piece.layers;
-            } else {
-                for (layer, next) in layers.iter_mut().zip(piece.layers) {
-                    layer.append(next);
-                }
-            }
+            let validity = bits.finish();
             if !pack.dtype.is_list() && pack.dtype.is_nullable() {
-                match &validity {
-                    PageValidity::Nullable { valid, .. } => scalar_valid.extend(valid.iter()),
-                    _ => scalar_valid.resize(scalar_valid.len() + validity.logical_len(), true),
-                }
+                scalar_valid = Some(validity.clone());
             }
             if validity.logical_len() != 0 {
                 let data = if inflate.is_some() {
                     Bytes::new()
                 } else {
-                    page.buffer().slice_ref(piece.data)
+                    page.buffer().slice_ref(data)
                 };
                 parts.push(Payload {
                     encoding: page.encoding(),
@@ -208,31 +214,35 @@ impl Window {
         }
         let values = values.plan(&parts, dictionary.as_ref())?;
         vortex_ensure!(carry.next_row() == rows, "inconsistent Parquet row count");
-        let mut count = if binding.first == 0 {
-            rows
-        } else {
-            layers
-                .first()
-                .map_or(values.rows(), |layer| layer.valid.len() as u64)
-        };
         let mut parents = vec![];
         let mut offsets = vec![];
-        let valid = |bits: &[bool]| Plan::resident(validity(bits, pack.footer.session.allocator()));
-        for layer in layers {
+        let valid = |bits| Plan::resident(validity(bits, pack.footer.session.allocator()));
+        let mut promised = expected.map(|(_, counts)| counts.iter().rev());
+        let mut count = values.rows();
+        for layer in layers.into_iter().rev() {
+            if let Some(&end) = layer.offsets.last() {
+                vortex_ensure!(
+                    end == count && promised.as_mut().is_none_or(|p| p.next() == Some(&end)),
+                    "inconsistent Parquet element count"
+                );
+                count = layer.offsets.len() as u64 - 1;
+            }
             vortex_ensure!(
-                layer.valid.len() as u64 == count,
+                layer.valid.len as u64 == count,
                 "inconsistent Parquet layer"
             );
-            if let Some(&end) = layer.offsets.last() {
-                count = end;
-            }
-            weight += layer.offsets.len() * 8 + layer.valid.len().div_ceil(8);
-            parents.push(valid(&layer.valid));
+            weight += layer.offsets.len() * 8 + layer.valid.len.div_ceil(8);
+            parents.push(valid(layer.valid.finish()));
             offsets.push(layer.offsets);
         }
-        vortex_ensure!(count == values.rows(), "inconsistent Parquet levels");
-        if !pack.dtype.is_list() && pack.dtype.is_nullable() {
-            parents.push(valid(&scalar_valid));
+        vortex_ensure!(
+            promised.is_none_or(|mut p| p.next() == Some(&count)),
+            "inconsistent Parquet page count"
+        );
+        parents.reverse();
+        offsets.reverse();
+        if let Some(bits) = scalar_valid {
+            parents.push(valid(bits));
         }
         let column = Column {
             first: binding.first,
@@ -271,15 +281,16 @@ impl Column {
     }
 }
 
-fn validity(bits: &[bool], allocator: BufferAllocatorRef) -> vortex_array::ArrayRef {
-    // A reduction allows vectorization even when the entire mask is true.
-    if bits.iter().fold(true, |all, &v| all & v) {
-        ConstantArray::new(true, bits.len()).into_array()
-    } else {
-        BoolArray::new(
-            BitBuffer::collect_bool_in(bits.len(), |i| bits[i], allocator),
+fn validity(bits: PageValidity, allocator: BufferAllocatorRef) -> vortex_array::ArrayRef {
+    match bits {
+        PageValidity::Nullable { valid, .. } => BoolArray::new(
+            BitBuffer::new(
+                allocator.copy_from(valid.inner().as_slice()).freeze(),
+                valid.len(),
+            ),
             Validity::NonNullable,
         )
-        .into_array()
+        .into_array(),
+        all => ConstantArray::new(true, all.logical_len()).into_array(),
     }
 }

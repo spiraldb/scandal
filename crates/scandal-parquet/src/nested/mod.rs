@@ -134,24 +134,7 @@ pub(super) fn plan(
             reader,
             chunks,
         });
-        let whole = Window {
-            pack: Arc::clone(&pack),
-            rows: 0..rows,
-            indexes: Arc::from([]),
-        };
-        let inputs = pack
-            .chunks
-            .iter()
-            .map(|range| footer.need(range))
-            .collect::<VortexResult<Vec<_>>>();
-        let coarse = inputs.map(|inputs| {
-            whole.plan(
-                inputs.into_iter().map(Buffer::Read).collect(),
-                pack.chunks.clone(),
-                &[],
-            )
-        });
-        let (mut values, flags) = pack.refine(coarse)?;
+        let (mut values, flags) = pack.refine()?;
         if let &[leaf] = leaves
             && !field.data_type().is_nested()
             && ParquetBloom::supports(&footer.schema, field, leaf)
@@ -197,6 +180,20 @@ enum Reader {
 }
 
 impl Pack {
+    fn whole(self: &Arc<Self>) -> VortexResult<Columns> {
+        let window = Window {
+            pack: Arc::clone(self),
+            rows: 0..self.rows,
+            indexes: Arc::from([]),
+        };
+        let inputs = self
+            .chunks
+            .iter()
+            .map(|range| self.footer.need(range).map(Buffer::Read))
+            .collect::<VortexResult<_>>()?;
+        Ok(window.plan(inputs, self.chunks.clone(), &[]))
+    }
+
     fn import(&self, batch: &RecordBatch) -> VortexResult<ArrayRef> {
         import_arrow_to_vortex(
             Arc::clone(descend(batch, self.depth)),

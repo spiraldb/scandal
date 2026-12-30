@@ -131,7 +131,7 @@ fn test_decode_column(
 ) -> VortexResult<vortex_array::ArrayRef> {
     let bounds = PageRangePlanner::validate_chunk_bounds(col_meta, file_len)?;
     let locs = locations
-        .filter(|l| PageRangePlanner::offset_index_is_sound(l, &bounds, rg_rows))
+        .filter(|l| PageRangePlanner::offset_index_is_sound(l, &bounds, rg_rows, false))
         .map(Arc::from);
     super::array_reader::try_decode_flat_column_via_array_reader(
         vortex_buffer::BufferAllocatorRef::static_ref(),
@@ -1540,7 +1540,8 @@ fn offset_index_rejects_duplicate_first_row_index() {
     assert!(!PageRangePlanner::offset_index_is_sound(
         &locs,
         &(100..200),
-        2
+        2,
+        false
     ));
 }
 

@@ -113,7 +113,7 @@ pub fn indexed_rows(
     chunk: Range<u64>,
     rows: u64,
 ) -> Result<Vec<Range<u64>>> {
-    if !PageRangePlanner::offset_index_is_sound(pages, &chunk, rows) {
+    if !PageRangePlanner::offset_index_is_sound(pages, &chunk, rows, false) {
         return Err("offset index contradicts chunk");
     }
     let starts = pages.iter().map(|p| p.first_row_index as u64);

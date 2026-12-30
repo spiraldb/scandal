@@ -11,13 +11,21 @@ use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferAllocatorRef;
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{Pack, Window, list::Branch, streams::Column};
 
 struct Page {
-    counts: Vec<u64>,
+    counts: Arc<[u64]>,
     column: Cell<Column>,
+}
+
+fn sum(levels: &[i64]) -> VortexResult<u64> {
+    levels
+        .iter()
+        .try_fold(0u32, |total, &n| total.checked_add(n.try_into().ok()?))
+        .map(u64::from)
+        .ok_or_else(|| vortex_err!("invalid page histogram"))
 }
 
 impl Pack {
@@ -40,11 +48,22 @@ impl Pack {
             let dictionary = (!prefix.is_empty())
                 .then(|| self.dictionary(i, prefix))
                 .transpose()?;
+            let mut remaining = u64::try_from(
+                self.footer
+                    .metadata
+                    .row_group(self.group)
+                    .column(self.leaves[i])
+                    .num_values(),
+            )?;
             let mut parts = vec![];
             for (j, page) in pages.iter().enumerate() {
                 let Some(defs) = column.definition_level_histogram(j) else {
                     return Ok(None);
                 };
+                let entries = sum(defs)?;
+                remaining = remaining
+                    .checked_sub(entries)
+                    .ok_or_else(|| vortex_err!("page exceeds column length"))?;
                 let end = pages
                     .get(j + 1)
                     .map_or(self.rows, |p| p.first_row_index as u64);
@@ -65,9 +84,13 @@ impl Pack {
                         else {
                             return Ok(None);
                         };
-                        reps.iter().sum::<i64>()
+                        sum(reps)?
                     };
-                    counts.push(u64::try_from(entries.iter().sum::<i64>() - continued)?);
+                    counts.push(
+                        sum(entries)?
+                            .checked_sub(continued)
+                            .ok_or_else(|| vortex_err!("inconsistent level counts"))?,
+                    );
                 }
                 let start = page.offset as u64;
                 let range = start..start + page.compressed_page_size as u64;
@@ -77,14 +100,18 @@ impl Pack {
                     rows,
                     indexes: Arc::clone(indexes),
                 };
+                let counts: Arc<[u64]> = counts.into();
+                let expected = Arc::clone(&counts);
                 let dict = dictionary.clone();
                 let column = Cell::read(span, move |bytes| {
                     let slices = [(range.clone(), bytes.clone().into_bytes())];
-                    let (column, weight) = window.column(i, &slices, dict.clone())?;
+                    let (column, weight) =
+                        window.column(i, &slices, dict.clone(), Some((entries, &expected)))?;
                     Ok(Step::Ready(column, weight))
                 });
                 parts.push(Page { counts, column });
             }
+            vortex_ensure!(remaining == 0, "incomplete page histogram");
             paths.push(parts);
             dictionaries.extend(dictionary);
         }
@@ -121,15 +148,17 @@ impl Branch {
         let mut starts = vec![];
         let mut sizes = vec![];
         let mut values = vec![];
-        let mut base = 0;
+        let mut base = 0u64;
         let depth = self.depth;
-        let mut total = 0;
+        let mut total = 0u64;
         for page in &paths[self.anchor] {
             let count = page.counts[level];
             if count == 0 {
                 continue;
             }
-            total += count;
+            total = total
+                .checked_add(count)
+                .ok_or_else(|| vortex_err!("element count overflow"))?;
             let path = &page.column;
             if self.children.is_empty() {
                 let contents =
@@ -142,31 +171,25 @@ impl Branch {
             }
             if self.dtype.is_list() {
                 // Sizes avoid asking for the next page at a page boundary.
-                let alloc = allocator.clone();
-                starts.push(Arc::new(Plan::array(
-                    count,
-                    index.clone(),
-                    path.clone(),
-                    move |c| {
-                        let n = usize::try_from(count)?;
-                        let mut offsets = alloc.with_capacity(n);
-                        offsets.extend(c.offsets(depth).iter().take(n).map(|&o| base + o));
-                        Ok(PrimitiveArray::new(offsets.freeze(), Validity::NonNullable)
-                            .into_array())
-                    },
-                )));
-                let alloc = allocator.clone();
-                sizes.push(Arc::new(Plan::array(
-                    count,
-                    index.clone(),
-                    path.clone(),
-                    move |c| {
-                        let mut sizes = alloc.with_capacity(usize::try_from(count)?);
-                        sizes.extend(c.offsets(depth).windows(2).map(|w| w[1] - w[0]));
-                        Ok(PrimitiveArray::new(sizes.freeze(), Validity::NonNullable).into_array())
-                    },
-                )));
-                base += page.counts[level + 1];
+                let bounds = |sizes: bool| {
+                    let alloc = allocator.clone();
+                    Arc::new(Plan::array(count, index.clone(), path.clone(), move |c| {
+                        let offsets = c.offsets(depth);
+                        let mut out = alloc.with_capacity(offsets.len() - 1);
+                        // The checked sum bounds every validated page-local offset.
+                        out.extend(
+                            offsets
+                                .windows(2)
+                                .map(|w| if sizes { w[1] - w[0] } else { base + w[0] }),
+                        );
+                        Ok(PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array())
+                    }))
+                };
+                starts.push(bounds(false));
+                sizes.push(bounds(true));
+                base = base
+                    .checked_add(page.counts[level + 1])
+                    .ok_or_else(|| vortex_err!("offset overflow"))?;
             }
         }
         vortex_ensure!(rows == total, "inconsistent Parquet element counts");
