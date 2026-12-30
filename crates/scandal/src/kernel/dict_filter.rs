@@ -210,42 +210,45 @@ fn eval_indices<T: Copy + TryInto<usize>>(
         Mask::Values(v) => {
             let len = mask.len();
             let bits = v.bit_buffer();
-            // Never scan more entry words than we have codes to look up.
-            if len.div_ceil(64) > codes.len() {
+            // Bound the search for a single exception by the number of probes.
+            if len.div_ceil(64) <= codes.len() {
+                if mask.true_count() == 1
+                    && let Some(hit) = mask.first()
+                {
+                    return compare_values(alloc, codes, |c| index(c) == hit);
+                }
+                if mask.false_count() == 1
+                    && let Some(miss) = bits.select_unset(0)
+                {
+                    return compare_values(alloc, codes, |c| {
+                        let code = index(c);
+                        (code < len) & (code != miss)
+                    });
+                }
+            }
+            // A selection can be much smaller than its dictionary.
+            if codes.len() < len {
                 return compare_values(alloc, codes, |c| {
                     let i = index(c);
                     i < len && bits.value(i)
                 });
             }
-            if mask.true_count() == 1
-                && let Some(hit) = mask.first()
-            {
-                return compare_values(alloc, codes, |c| index(c) == hit);
-            }
-            if mask.false_count() == 1
-                && let Some(miss) = bits.select_unset(0)
-            {
-                return compare_values(alloc, codes, |c| {
-                    let code = index(c);
-                    (code < len) & (code != miss)
-                });
-            }
             #[cfg(test)]
             GATHERED.set(GATHERED.get() + codes.len());
-            // A 32-bit word is directly gatherable by SIMD. Align bit zero
-            // and clear the last word's padding for sliced entry masks.
-            let words: Vec<_> = bits
-                .chunks()
-                .iter_padded()
-                .flat_map(|w| [w as u32, (w >> 32) as u32])
-                .collect();
-            let words = words.as_slice();
-            BitBuffer::collect_bool_multiversioned_in(
+            // Expand a word at a time so each probe is a single byte load.
+            // iter_padded includes a remainder word even for an exact multiple.
+            let mut hits = Vec::with_capacity((len / 64 + 1) * 64);
+            for word in bits.chunks().iter_padded() {
+                let block: [bool; 64] = std::array::from_fn(|i| word & (1 << i) != 0);
+                hits.extend_from_slice(&block);
+            }
+            let hits = &hits[..len];
+            BitBuffer::collect_bool_in(
                 codes.len(),
-                move |row| {
+                |row| {
                     // SAFETY: the collector visits exactly 0..codes.len().
                     let i = index(unsafe { *codes.get_unchecked(row) });
-                    words.get(i / 32).copied().unwrap_or(0) & (1 << (i % 32)) != 0
+                    hits.get(i).copied().unwrap_or(false)
                 },
                 alloc.clone(),
             )
