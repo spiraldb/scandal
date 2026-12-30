@@ -55,7 +55,7 @@ pub struct Config {
     pub session: VortexSession,
     /// Maximum number of live worker handles.
     pub workers: usize,
-    /// Maximum rows in a projection handed to the host.
+    /// Maximum output rows per projection batch, including rows expanded from lists.
     pub batch_rows: usize,
     /// The most reads that the host can have under way at a time. How many there are is up to the
     /// scan ([`Scan::more_reads`]).

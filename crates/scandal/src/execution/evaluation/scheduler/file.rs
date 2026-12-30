@@ -164,16 +164,38 @@ pub(crate) struct Strip {
     gate: AtomicUsize,
 }
 
+// Price only the work still divisible at this point.
+enum Remaining {
+    Tests(u64),
+    Assembly(u64),
+    Delivery,
+}
+
 impl Scheduler {
-    // During description we can still divide row tests. At projection the
-    // survivors are exact and existing host batches need only dispatch.
-    fn shares(&self, lanes: usize, before_tests: bool, setup: u64) -> impl Fn(u64) -> usize {
+    fn shares(&self, lanes: usize, remaining: Remaining) -> impl Fn(u64) -> usize {
         let program = &self.program;
-        let groups = program.rates[&Work(Goal::Groups)].get(0);
-        let (rate, saved, _) = groups.filter();
-        let mut cpu = rate.unwrap_or(1.);
-        let mut turns = 2; // assembly and delivery
-        if before_tests {
+        let turn = self.cover().0 as f64;
+        let movement = match self.movement.load(Relaxed) {
+            0 => 1_000.,
+            ns => ns as f64,
+        };
+        // Until a batch has been made use the current setup time. A coarse
+        // clock can give every step within a turn the same timestamp.
+        let (mut cpu, mut turns, assembly, saved) = match remaining {
+            Remaining::Delivery => (0., 1, 0., 0.),
+            Remaining::Tests(setup) | Remaining::Assembly(setup) => {
+                let groups = program.rates[&Work(Goal::Groups)].get(0);
+                let (rate, saved, _) = groups.filter();
+                let setup = if setup == 0 { movement } else { setup as f64 };
+                (
+                    rate.unwrap_or(1.),
+                    2,
+                    groups.mean_ns().unwrap_or(setup),
+                    saved,
+                )
+            }
+        };
+        if let Remaining::Tests(_) = remaining {
             for c in program.query.conditions.iter() {
                 if c.page_test().is_none() {
                     cpu += program.rates[&Work(Goal::Test(c.id()))]
@@ -185,19 +207,6 @@ impl Scheduler {
                 turns += 1;
             }
         }
-        // A turn decoding a page says nothing about the fixed cost of
-        // assembling a batch. Until a batch has been made use the current
-        // setup time. Until the host returns use the same estimate for it.
-        let turn = self.cover().0 as f64;
-        let movement = match self.movement.load(Relaxed) {
-            0 => 1_000.,
-            ns => ns as f64,
-        };
-        // A coarse clock can give every step within a turn the same
-        // timestamp. Use one dispatch for unresolved setup too.
-        let assembly = groups
-            .mean_ns()
-            .unwrap_or(if setup == 0 { movement } else { setup as f64 });
         let host = match self.host.load(Relaxed) {
             0 => assembly,
             ns => ns as f64,
@@ -205,7 +214,7 @@ impl Scheduler {
         let dispatch = movement * turns as f64;
         let ready = self.scan.stock() as f64 * turn + self.output.len() as f64 * host;
         let workers = self.workers as f64;
-        let output = if before_tests {
+        let output = if let Remaining::Tests(_) = remaining {
             0.
         } else if program.query.is_aggregate() {
             1. - saved
@@ -232,6 +241,16 @@ impl Scheduler {
                 batches,
                 assembly + host,
             )
+        }
+    }
+
+    // Use complete host batches when possible. With no smaller host bound,
+    // share the output across the seats that can shorten its delivery.
+    fn batch(&self, rows: u64, lanes: usize) -> u64 {
+        if rows > self.program.batch {
+            self.program.batch
+        } else {
+            rows.div_ceil(lanes as u64).max(1)
         }
     }
 
@@ -264,7 +283,7 @@ impl Scheduler {
             {
                 Event::rows_considered.add(program.plan.rows());
                 self.scan.partition().finish();
-                self.enqueue(0., Batch::new(0, RowSet::empty(), answer), credit);
+                self.enqueue(Batch::new(0, RowSet::empty(), answer), credit);
             }
             return Ok(());
         }
@@ -493,7 +512,7 @@ impl Scheduler {
                 }) else {
                     return Ok(());
                 };
-                self.enqueue(0., Batch::new(base, RowSet::empty(), answer), credit);
+                self.enqueue(Batch::new(base, RowSet::empty(), answer), credit);
             }
         }
         if program.query.conditions.is_empty() {
@@ -505,7 +524,7 @@ impl Scheduler {
         // wave of work as if it ran alongside the first.
         let lanes = self.workers / self.spans(strips.len()).max(1);
         if lanes > 1 && rows > 0 {
-            let share = self.shares(lanes, true, elapsed());
+            let share = self.shares(lanes, Remaining::Tests(elapsed()));
             strips = strips
                 .into_iter()
                 .flat_map(|r| {
@@ -1196,7 +1215,6 @@ impl File {
                                 continue;
                             };
                             d.enqueue(
-                                0.,
                                 Batch::new(self.base, RowSet::empty(), answer.clone()),
                                 credit,
                             );
@@ -1224,6 +1242,7 @@ impl File {
                     let split = match out {
                         Output::Project(_) => true,
                         Output::Aggregate { .. } => !d.ordered,
+                        // The output ranks are known after expansion.
                         Output::Unnest(_) => false,
                     };
                     let mut lanes = if d.prefix || !split {
@@ -1234,12 +1253,13 @@ impl File {
                         d.workers.saturating_sub(d.scan.stock()).max(1)
                     };
                     if lanes > 1 {
-                        lanes = d.shares(lanes, false, now().saturating_sub(fields.at))(live.len());
+                        let work = Remaining::Assembly(now().saturating_sub(fields.at));
+                        lanes = d.shares(lanes, work)(live.len());
                     }
                     // Hand off complete host batches when they exist. Otherwise
                     // cut once by surviving rank and share those boundaries.
-                    let batch = if matches!(out, Output::Project(_)) && live.len() > program.batch {
-                        program.batch
+                    let batch = if matches!(out, Output::Project(_)) {
+                        d.batch(live.len(), lanes)
                     } else {
                         live.len().div_ceil(lanes as u64)
                     };

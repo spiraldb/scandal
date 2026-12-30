@@ -1,14 +1,15 @@
 use super::*;
 use crate::condition::{BITMAP_EVALS, ZONE_TRIALS};
-use crate::plan::Cell;
+use crate::plan::{Cell, UnnestSpec};
 use crate::scan::LinkEstimate;
 use vortex_array::aggregate_fn::{NumericalAggregateOpts, fns::sum::Sum};
 use vortex_array::arrays::{
     Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, StructArray, VarBinArray, VarBinView,
     dict::DictArraySlotsExt, listview::ListViewArraySlotsExt, struct_::StructArrayExt,
 };
+use vortex_array::dtype::FieldPath;
 use vortex_array::validity::Validity;
-use vortex_expr::{Lambda, var};
+use vortex_expr::{Lambda, col, pack, var};
 use vortex_functions::expr::list_transform;
 
 #[test]
@@ -1245,4 +1246,61 @@ fn filter_and_projection_share_one_dictionary_across_code_pages() {
         drop(values);
         assert_eq!(scan.drawn(), 0);
     }
+}
+
+#[test]
+fn one_list_can_feed_every_worker_in_order() -> VortexResult<()> {
+    let lists = ColumnPlan::list(
+        DType::List(Arc::new(DType::from(PType::I64)), NonNullable),
+        ColumnPlan::resident(PrimitiveArray::from_iter([0, 0, 4096]).into_array()),
+        ColumnPlan::resident(PrimitiveArray::from_iter(0..4096i64).into_array()),
+        None,
+    )?;
+    let plan = table(vec![Arc::new(lists)]);
+    let path = FieldPath::from_name("a");
+    let row = UnnestSpec::virtual_row_dtype(plan.dtype(), &path, Default::default())?;
+    let spec = UnnestSpec::new(path, pack([("a", col("a"))], NonNullable).bind(&row)?);
+    for (tick, cap, batches) in [(1, usize::MAX, 4), (10000, usize::MAX, 1), (10000, 1000, 5)] {
+        let query = Query {
+            rows: None,
+            filter: None,
+            ordered: true,
+            wanted: Wanted::First(4095),
+            emit: Emit::unnest(spec.clone()),
+        };
+        let session = crate::session::new_scan_session();
+        let config = Config {
+            workers: 4,
+            batch_rows: cap,
+            ..Config::new(session.clone())
+        };
+        let scan = scan::Scan::open(plan.clone(), query, config)?;
+        let mut workers = (0..4).map(|_| scan.worker()).collect::<Vec<_>>();
+        let clock = AtomicU64::new(1);
+        let mut ctx = ExecutionCtx::new(session);
+        let mut out = Vec::new();
+        let mut next = 0;
+        loop {
+            match workers[next % 4].step(|| clock.fetch_add(tick, Relaxed))? {
+                Progress::Continue => (),
+                Progress::Idle => panic!("resident list stalled"),
+                Progress::Done => break,
+                Progress::Output(batch) => {
+                    assert_eq!(batch.sequence, next as u64);
+                    assert!(batch.array.len() <= cap);
+                    assert_eq!(batch.positions(), vec![1; batch.array.len()]);
+                    let array = batch.array.execute::<StructArray>(&mut ctx)?;
+                    let a = array
+                        .unmasked_field(0)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    out.extend_from_slice(a.as_slice::<i64>());
+                    next += 1;
+                }
+            }
+        }
+        assert_eq!(next, batches);
+        assert_eq!(out, (0..4095).collect::<Vec<_>>());
+    }
+    Ok(())
 }
