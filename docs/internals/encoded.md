@@ -8,7 +8,7 @@ This is Vortex in memory, and the files needn't be Vortex files. A dictionary in
 
 ## An example
 
-Consider this query over one Parquet row group with 1,000,000 rows, stored in 50 pages of 20,000 rows each. (A *page* is the smallest piece of a column that can be decoded on its own.) The `status` column has a dictionary of five strings, and 200,000 rows pass the filter.
+Consider this query in DataFusion, with one worker thread, over one Parquet row group with 1,000,000 rows. The `status` column has a dictionary of five strings, and 200,000 rows pass the filter.
 
 ```sql
 SELECT lower(status), sum(amount)
@@ -20,18 +20,18 @@ GROUP BY lower(status)
 | Operation | On decoded values | On encoded values |
 | --- | ---: | ---: |
 | Strings tested with `LIKE` | 1,000,000 | 5 |
-| Strings converted by `lower` | 200,000 | 250 |
+| Strings converted by `lower` | 200,000 | 5 |
 | Strings hashed for grouping, in the scan | 200,000 | 0 |
-| Rows left for the host to merge | 200,000 | 100 |
+| Rows left for the host to merge | 200,000 | 2 |
 | Values of `amount` added | 200,000 | 200,000 |
 
 *Table 1. Work for one row group with 5 distinct statuses, of which 2 pass the filter.*
 
-The filter runs once per dictionary entry. So does `lower`, though once for each page, because every page is grouped on its own. Grouping uses the integer codes as positions in a small array and never looks at a string. Only the sum is the same on both sides, since `amount` is stored plainly in this example.
+The filter and `lower` each run once per dictionary entry. Every row still has its code looked up, which costs far less than a comparison of strings. Grouping uses the integer codes as positions in a small array and never looks at a string. Only the sum is the same on both sides, since the values of `amount` don't repeat in this example. When a row group is divided into several pieces, for more workers or for its pages, each piece converts its five entries and returns its own two groups, and the host merges a few more rows.
 
 The table also shows why it's worth pushing functions and aggregates into a scan. The *host*, which is the query engine that ScanDAL runs inside, could compute the same result, but usually it would first receive 200,000 decoded strings.
 
-<!-- FIGURE staying-encoded: Two horizontal tracks from file to host vector. Top track (dictionary column `status`): dictionary (5 entries) + 50 code pages -> Filter (`LIKE 'Ref%'`) tests 5 entries once into a 5-bit mask and probes codes -> Function (`lower(status)`) pushes onto the 5 entries -> Grouping indexes a 6-slot direct array by code and emits 2 partial rows per stretch -> Hand-over emits a DuckDB dictionary vector over cached entries or gathers surviving rows in one pass into Arrow. Bottom track (run-end column `amount` in a Vortex file): flat segment (`RunEnd` with r runs) -> Filter compares once per run and expands booleans -> Function pushes onto run values -> Sum multiplies each run value by its run length -> Hand-over emits a DuckDB constant vector inside one run or a dictionary vector over cached run values, and materializes surviving rows for Arrow. Caption: Columns stay encoded through filter, function, and aggregate, decoding only when a kernel lacks an encoded path or the host needs flat vectors. -->
+<!-- FIGURE staying-encoded: Two horizontal tracks from file to host vector. Top track (dictionary column `status`): dictionary (5 entries) + codes -> Filter (`LIKE 'Ref%'`) tests 5 entries once into a 5-bit mask and probes codes -> Function (`lower(status)`) pushes onto the 5 entries -> Grouping indexes a 6-slot direct array by code and emits 2 partial rows -> Hand-over emits a DuckDB dictionary vector over cached entries or gathers surviving rows in one pass into Arrow. Bottom track (run-end column `amount` in a Vortex file): flat segment (`RunEnd` with r runs) -> Filter compares once per run and expands booleans -> Function pushes onto run values -> Sum multiplies each run value by its run length -> Hand-over emits a DuckDB constant vector inside one run or a dictionary vector over cached run values, and materializes surviving rows for Arrow. Caption: Columns stay encoded through filter, function, and aggregate, decoding only when a kernel lacks an encoded path or the host needs flat vectors. -->
 
 ## Filters
 
@@ -55,7 +55,7 @@ Vortex files hold more encodings than dictionaries, and their columns arrive in 
 
 A function of one column is applied to the dictionary entries, or to the values of the runs, and the codes stay as they are. The conditions are the ones we met with filters: the function must not fail on an entry that no row uses, there should be no more entries than rows, and if the codes can be null, the function has to return null for null.
 
-In a projection the result is kept with the dictionary and shared between pages and batches of output. `SELECT lower(status)` over our row group calls `lower` five times, and its result is still a dictionary column when it leaves the scan.
+In a projection the result is kept with the dictionary and shared between *pages*, the pieces of a column that are decoded on their own, and between batches of output. `SELECT lower(status)` over our row group calls `lower` five times, and its result is still a dictionary column when it leaves the scan.
 
 ## Aggregates
 
