@@ -4,7 +4,7 @@ Most of the logic in a file format's reader isn't specific to the format. Only P
 
 ScanDAL, the scanning data access layer, is a library for that shared part of a reader. An engine adds it as a single table source and can read Parquet, Vortex, Lance, DuckDB and Arrow files, as well as Iceberg, Delta and Lance tables. If the engine already has a Parquet reader it likes, it can keep it, and use ScanDAL for the rest.
 
-Adding a format is a small job, because so little of it is left. We wrote an example format with dictionaries, lists, deletes and page indexes. Its reader is about 550 lines of Rust, decoders included, and once registered it can be filtered and aggregated from both DuckDB and DataFusion.
+Adding a format is a small job, because so little of it is left. We wrote an example format with dictionaries, lists, deletes and page indexes. Its reader is about 550 lines of Rust, decoders included, and once registered it can be queried from both DuckDB and DataFusion.
 
 The shared reader also happens to be fast. It beats the existing integration in 18 of the 19 comparisons we have run, including those written by the authors of the format.
 
@@ -53,8 +53,8 @@ Table formats are plans too. An Iceberg snapshot is a plan whose children are da
 | Arrow IPC | 700 | `arrow-ipc` |
 | Vortex | 1,450 | Vortex's array decoder |
 | Lance files | 2,850 | Lance's metadata parser and decompressors |
-| DuckDB files | 7,250 | |
-| Parquet | 13,800 | general-purpose decompressors |
+| DuckDB files | 7,250 | `zstd` |
+| Parquet | 13,800 | the `parquet` crate, for some encodings |
 | Lance tables | 650 | a registered file reader |
 | Delta Lake | 2,100 | a registered file reader |
 | Iceberg | 2,900 | a registered file reader |
