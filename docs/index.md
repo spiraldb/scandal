@@ -1,97 +1,100 @@
-# The scan as a component
+# ScanDAL
 
-Analytical database systems have been coming apart into pieces that can be shared [1]. Arrow is a common representation in memory and Parquet a common one on disk. DuckDB, DataFusion and Velox are execution engines that other systems embed. The *scan*, which turns stored files into the rows and columns that a query asked for, has not been separated in the same way. It is divided between a format's library and an engine's reader, and written again for each pair of the two.
+Most of the logic in a file format's reader isn't specific to the format. Decoding is: only Parquet needs to know how a Parquet page is laid out. But deciding which pages to decode, in which order to evaluate the filters, which reads to merge, how far to read ahead and how to divide the work between threads is the same problem for Parquet, Vortex, Lance and whatever comes next. Engines nevertheless solve it again for each format they support.
 
-ScanDAL, the scanning data access layer, is a scan engine built as a component of its own. Formats describe what is stored. Host systems supply threads, memory and I/O. ScanDAL decides what to read, in which order, and how much of the query can be answered without reading at all. The same core runs in DataFusion, DuckDB and Polars, and reads Parquet, Vortex, Lance, DuckDB and Arrow files as well as Iceberg, Delta and Lance tables.
+ScanDAL, the scanning data access layer, is that shared logic as a library. A format supplies a short description of its files and the code to decode them. An engine integrates ScanDAL once, as a table source on its own threads, memory and I/O, and reads Parquet, Vortex, Lance, DuckDB and Arrow files, along with Iceberg, Delta and Lance tables. It can sit beside the readers an engine already has, and serve only the formats they don't cover.
 
-## Where the scan belongs
+It also turns out to be faster than most of the readers written for a single format, including several maintained by the authors of the format.
 
-Take a table `orders` in Parquet on an object store, and a query for the `customer` and `amount` of every order whose `status` is `'refunded'`. A row group carries a Bloom filter on `status`. Fetching it costs a request and may eliminate the row group. Whether that is a good trade depends on the size and position of the filter, which the file records, on the columns that would otherwise be read, which the query determines, and on the latency of the store and the requests already in flight, which can be observed only while the scan runs. Most decisions in a scan have this structure.
+## What is specific to a format
 
-| Decision | The format knows | The query determines | The running scan observes |
-| --- | --- | --- | --- |
-| Fetch a Bloom filter or page index | its size and the rows it covers | the predicate, the other columns | latency, how often it has helped |
-| Order the filters | column sizes and encodings | which predicates may fail | selectivity, CPU per row |
-| Fetch a projected column early | page sizes | the projection | latency, selectivity, reads in flight |
-| Read through a gap between ranges | offsets | the columns wanted | latency and throughput |
-| Decode a page or discard it | page boundaries | bounds from joins and Top-N | rows already eliminated |
+Consider what a good Parquet reader does for a query that selects two columns and filters on a third.
 
-*Table 1. The information behind five scan decisions.*
+| Step | Depends on the format |
+| --- | :---: |
+| Parse the footer and locate each column's pages | yes |
+| Decompress and decode a page | yes |
+| Skip row groups and pages using statistics, Bloom filters and dictionaries | |
+| Decide whether that metadata is worth reading | |
+| Order the filters by cost and selectivity | |
+| Read the other columns only where rows survive | |
+| Merge nearby reads, read ahead, stay within a memory budget | |
+| Divide files and row groups between threads | |
+| Apply bounds from a join or a Top-N that is still running | |
+| Answer `count`, `min` and `max` from metadata | |
+| Apply deletes and map an evolving schema | |
 
-A format library sees the first of these columns and an engine sees the second. Neither is in a good position to act on all three, so the decisions tend to become fixed rules in a reader, or options that its caller is left to set. The effort that goes into them accrues to one format in one engine. This is a particular burden on new formats. A better encoding has to compete with Parquet, and also with ten years of work on Parquet readers.
+*Table 1. The work of a reader.*
 
-The authors of AnyBlox [2] describe the same N × M problem for decoders, and solve it by shipping WebAssembly decoders with the data. Filtering rows is deliberately outside their interface. We are concerned with that other half: given that a page can be decoded, whether it should be, and when.
+The two format-specific steps are where a format's design lives. The others are where most of the work of a good reader goes, and they need the same few facts about any file: which bytes hold a column, where it can be divided, and what its metadata says about the values. An engine will make that investment for the one or two formats that matter most to it. The rest are given a reader that decodes correctly and does little else, and a new format starts with none at all.
 
-## Formats as descriptions
+## A format as a description
 
-A format in ScanDAL lowers a file to a *plan*. The plan is a tree that records which byte ranges make up each column, which statistics and indexes are available, where a column can be divided, and how to decode a page once its bytes have arrived. In code, a page is one expression:
+In ScanDAL a format states those facts as a tree, called a plan, and leaves the remaining steps to the engine. This is the core of a reader for a file with a dictionary-encoded `status`, a plain `amount` and minimum and maximum values for each row group:
 
 ```rust
-ColumnPlan::array(rows, dtype, span, |bytes| decode(bytes))
+let status = ColumnPlan::dict(codes, entries)?;
+let amount = ColumnPlan::array(rows, f64, span, |bytes| decode_f64(bytes));
+
+let group = Plan::group(rows, schema, fields([status, amount]))?;
+let file = Plan::concat(schema, groups)?.with_zones(min_max);
 ```
 
-It names the bytes and the function that turns them into an array. It doesn't say when the page is read, or whether it is. Footers and page indexes are expressed the same way, as values computed from bytes, so a format contains no I/O, no asynchronous code, no cache and no filter evaluation.
+It names byte ranges and functions that decode them. There is no I/O in it, no filter, no thread and no cache. Table formats are plans as well: an Iceberg snapshot is a plan whose children are data files, so it can hold Parquet, Vortex or Lance without code for the combination.
 
-Because a plan is data, plans compose. A snapshot of an Iceberg table is a plan whose children are the plans of its data files, with deletes attached. The children may be Parquet or Vortex, and no code exists for the combination.
+About 40,000 lines of scan engine are shared. What remains for each format is small.
 
-The interface keeps readers small. Our example format has dictionaries, nullable strings, lists and page indexes, and its reader is about 600 lines of Rust. The Vortex reader is about 1,600 lines on top of Vortex's own decoders. Parquet takes nearly 16,000, more than half of them page decoding. Each receives the whole scan engine in return. [Add a file format](extend/file-format.md) develops the small one step by step.
+| Format | Lines of Rust | Compared with | Speedup |
+| --- | ---: | --- | ---: |
+| Example format, with dictionaries, lists and page indexes | 550 | | |
+| Vortex | 1,450 | Vortex's DataFusion and DuckDB readers | 1.4–1.7× |
+| Delta Lake | 2,100 | `delta-rs` | 2.9× |
+| Lance files | 2,850 | Lance's DataFusion reader | 3.4× |
+| | | Lance's DuckDB extension | 1.7× |
+| Iceberg | 2,900 | Iceberg Rust | 6.7–10.3× |
+| Parquet | 13,800 | DataFusion's reader | 1.3–1.7× |
+| | | DuckDB's reader | 1.1–1.3× |
+| | | Polars' reader | 0.76× |
 
-## Hosts with little in common
+*Table 2. Size of each format's reader, and its speed in the same engine as the reader it replaces. Ranges are over TPC-H and TPC-DS at scale factor 10 and ClickBench with 100 million rows, where measured, as geometric means of elapsed time on local NVMe.*
 
-ScanDAL starts no threads, performs no I/O and doesn't read a clock. The host advances a scan by calling `step` on a worker, and asks for the next read whenever it is able to start one.
+Two thirds of the Parquet reader decodes pages, which is as it should be. The Vortex and Lance readers call the decoders published by those projects, so their speedups come from the steps that aren't specific to the format. The gains are largest where the existing reader has had the least attention, and smallest against DuckDB, whose Parquet reader is excellent. Polars' is faster than ours.
 
-```mermaid
-flowchart LR
-    F["Formats and tables"] -->|"plans"| S["ScanDAL"]
-    H["Host"] -->|"threads, memory, completed reads"| S
-    S -->|"reads to perform, batches"| H
+## Adding it to an engine
+
+ScanDAL starts no threads and performs no I/O. The engine calls `step` to advance the scan, and asks for the next read when it is able to start one:
+
+```rust
+loop {
+    match worker.step(&clock)? {
+        Progress::Output(batch) => emit(batch),
+        Progress::Continue => {}
+        Progress::Idle => while let Some(read) = scan.next_read(clock()) {
+            storage.fetch(read);
+        },
+        Progress::Done => break,
+    }
+}
 ```
 
-This is enough for systems that disagree about nearly everything else. DuckDB steps its workers from the threads of a morsel-driven pipeline [3]. DataFusion polls them as streams on Tokio. Polars pulls Arrow batches from blocking threads. An engine that is being written today can adopt ScanDAL as a single table source and begin with every format above; [Embed it in an engine](extend/engine.md) shows a complete host.
+The same two calls serve DuckDB's morsel-driven pipelines, DataFusion's streams on Tokio and Polars' streaming engine. Batches can be exchanged as Arrow, and a C API makes the scan available to engines that aren't written in Rust.
 
-Nor does the interface presume SQL. A training job that draws shuffled batches from a dataset larger than memory has no joins and no optimizer, yet it faces the problems of a scan: small scattered requests, large encoded pages, and storage with latency. It also has something most queries lack, since the sampler knows which rows the next batches will need. ScanDAL's `Gather` accepts batches of row positions announced in advance, and uses them to merge reads and to decode a shared page once for all the batches that touch it. Our database adapters already depend on it, because fetching wide columns for the rows that survive a join is the same operation. A PyTorch loader built on it is a natural next host, and one we have yet to write.
+An integration can begin with a projection and a filter, and push down more as it becomes worthwhile: aggregates, Top-N, join filters, `UNNEST`. ScanDAL works with whatever it is given. [Embed it in an engine](extend/engine.md) goes through a complete host.
 
-## What accumulates
+The host needn't be a database. A training loop that reads shuffled rows has no query, but it has the same reads to merge and the same pages to avoid decoding twice, and it knows in advance which rows the next batches need. ScanDAL accepts such batches of row positions through the same interface.
 
-A technique implemented in the scan engine is available to every format in every host. Some of these are well known and rarely found together in one reader: late materialization, dictionary-aware filtering, aggregates answered from statistics. Others become possible because one component sees all three columns of Table 1.
+## Why share it
 
-- Statistics, Bloom filters, dictionaries and join bounds are all reduced to one [lattice of evidence](internals/evidence.md), a verdict of *in*, *out* or *maybe* on a range of rows. A new kind of statistic or index joins the others without a rule of its own.
-- Every optional step has a [price in time](internals/cost.md), computed from the storage and selectivities measured so far. There is no selectivity threshold at which to consult an index, and no configuration for S3.
-- [Reads are formed](internals/io.md) at the moment the host can start one, so demand that a filter has removed never becomes a request.
-- [Runtime filters](internals/runtime-filters.md) take effect on files, pages and rows of a scan that is already under way.
+Shared logic can be better logic. A technique that would be hard to justify for one format in one engine pays when every format in every engine receives it.
 
-## Results
+- All sources of pruning, from Bloom filters to the bounds of a running join, are combined in one [lattice of evidence](internals/evidence.md) about which rows can match.
+- Optional work is chosen by its [expected cost in time](internals/cost.md), using selectivities and storage speed measured during the scan. The same code reads eagerly from an object store and lazily from a local disk.
+- [Reads are formed](internals/io.md) only when the engine can start one, after filters have had their say.
 
-Table 2 compares ScanDAL with the reader that each engine otherwise uses, on local NVMe with 8 workers. Values above 1 favour ScanDAL.
+It also changes what it takes to introduce a format. A format whose author has written a decoder and a description can be queried from DuckDB, DataFusion and Polars, stored in an Iceberg table, and compared with Parquet on the merits of its encoding. We hope that leads to more of them.
 
-| Suite | Host | Parquet | Vortex |
-| --- | --- | ---: | ---: |
-| TPC-H SF10 | DataFusion | 1.29 | 1.37 |
-| | DuckDB | 1.09 | 1.48 |
-| | Polars | 0.76 | – |
-| TPC-DS SF10 | DataFusion | 1.69 | 1.40 |
-| | DuckDB | 1.17 | 1.51 |
-| ClickBench, 100M rows | DataFusion | 1.45 | 1.71 |
-| | DuckDB | 1.31 | 1.41 |
+## Status
 
-*Table 2. Speedup in elapsed time, as the geometric mean over the queries of each suite.*
+ScanDAL is young, and its interfaces still change. It reads and doesn't write. The measurements above come from one machine with files in the page cache, and we haven't yet measured a cloud object store. A few queries are slower than before, the worst being TPC-DS Q72 on DuckDB at 0.41×. [Benchmarks](reference/benchmarks.md) lists every query, and [Supported engines and formats](support.md) the gaps.
 
-DuckDB's Parquet reader is a strong baseline, and the margin over it is correspondingly small. Polars is faster with its own reader. Individual queries also lose, the worst being TPC-DS Q72 on DuckDB at 0.41. Our measurements of remote reads use a simulated object store, and we haven't yet repeated them against a real one. [Benchmarks](reference/benchmarks.md) has the method and every query.
-
-## Where this leads
-
-ScanDAL is young. It only reads, its interfaces still change, and its memory budget is a target rather than a guarantee. If the scan is a sound place to divide the stack, though, several things that are now hard should become ordinary.
-
-An index could live beside immutable files instead of inside them. The scan already accepts an index bound to a snapshot as one more source of evidence, so a text or vector index could be added to existing Parquet without rewriting it, and used by every engine. A scan also knows which statistics repaid the cost of reading them, which is what a writer would want to know when choosing a layout for the next file. Work on sharing scans between concurrent queries [4] could be taken up in one place, for engines that have never heard of each other. And with decoders that travel with the data, as in AnyBlox and F3 [5], a format invented tomorrow might be read well by a system released today.
-
-None of these exist yet. They seem to us good reasons to give the scan an interface of its own.
-
-To try it, begin with the [Quickstart](quickstart.md). To see how it works, begin with [How a scan runs](internals/overview.md).
-
----
-
-[1] P. Pedreira et al. [The Composable Data Management System Manifesto](https://doi.org/10.14778/3603581.3603604). PVLDB 16(10), 2023.<br>
-[2] M. Gienieczko et al. [AnyBlox: A Framework for Self-Decoding Datasets](https://doi.org/10.14778/3749646.3749672). PVLDB 18(11), 2025.<br>
-[3] V. Leis et al. [Morsel-Driven Parallelism](https://doi.org/10.1145/2588555.2610507). SIGMOD 2014.<br>
-[4] M. Świtakowski, P. Boncz, M. Zukowski. [From Cooperative Scans to Predictive Buffer Management](https://doi.org/10.14778/2367502.2367515). PVLDB 5(12), 2012.<br>
-[5] X. Zeng et al. [F3: The Open-Source Data File Format for the Future](https://doi.org/10.1145/3749163). Proc. ACM Manag. Data 3(4), 2025.
+The [Quickstart](quickstart.md) covers DuckDB, DataFusion and Polars. [Add a file format](extend/file-format.md) builds the 550-line example from the beginning.
