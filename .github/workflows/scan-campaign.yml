@@ -80,7 +80,7 @@ jobs:
         # The prebuilt cargo-bolero targets musl by default, which has no sanitizer support.
         run: |
           mkdir -p "$FUZZ"
-          cargo bolero test fuzzed_cases -p scandal --target x86_64-unknown-linux-gnu \
+          cargo bolero test oracle::fuzzed_cases -p scandal --target x86_64-unknown-linux-gnu \
             --rustc-bootstrap -T 20min -s leak -l 4096 \
             --corpus-dir "$FUZZ/corpus" --crashes-dir "$FUZZ/crashes" --engine-args=-len_control=0
           test -z "$(ls -A "$FUZZ/crashes")"
