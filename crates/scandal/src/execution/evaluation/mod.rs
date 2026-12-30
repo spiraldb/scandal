@@ -70,6 +70,23 @@ type Page = Slot<Decoded, User>;
 struct Seen {
     generation: u64,
     entries: bool,
+    // Only a partial accept needs a selection distinct from the live rows.
+    maybe: Option<(u64, RowSet)>,
+}
+
+impl Seen {
+    fn restrict(&mut self, live: &RowSet) {
+        if let Some((n, rows)) = &mut self.maybe
+            && *n != live.len()
+        {
+            *rows = rows.intersect(live);
+            *n = live.len();
+        }
+    }
+
+    fn needed<'a>(&'a self, live: &'a RowSet) -> &'a RowSet {
+        self.maybe.as_ref().map_or(live, |(_, rows)| rows)
+    }
 }
 
 /// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.
@@ -78,6 +95,7 @@ type Facts = (
     Vec<ConditionId>,
     Vec<Seen>,
     Option<vortex_error::VortexError>,
+    std::sync::Weak<scheduler::Answers>,
 );
 struct Decision {
     rows: Range<u64>,

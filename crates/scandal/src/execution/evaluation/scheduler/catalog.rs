@@ -16,6 +16,7 @@ pub(super) struct Catalog {
     pub(super) cold: Vec<Cold>,
     pub(super) keys: Vec<Option<Arc<ZoneTable>>>,
     facts: CatalogFacts,
+    pub(super) columns: Vec<usize>,
     runs: Vec<(Search, RowSet)>,
 }
 
@@ -30,6 +31,7 @@ impl Catalog {
             proofs: vec![],
             keys: vec![],
             facts: Default::default(),
+            columns: vec![],
             runs: vec![],
         }
     }
@@ -44,6 +46,11 @@ impl Catalog {
 
     pub(super) fn is_empty(&self) -> bool {
         self.runs.is_empty() && self.facts.is_empty()
+    }
+
+    pub(super) fn covers(&self, c: &Condition) -> bool {
+        self.ancestors()
+            .any(|cat| cat.columns.iter().any(|i| c.input.columns.contains(i)))
     }
 
     pub(super) fn add(
@@ -126,6 +133,9 @@ impl Catalog {
         search: &mut Option<Search>,
     ) -> VortexResult<()> {
         let len = rows.end - rows.start;
+        if answer.reject.len() == len {
+            return Ok(());
+        }
         for catalog in self.ancestors() {
             let rows = catalog.local(rows);
             if let Some(search) = search.as_mut()

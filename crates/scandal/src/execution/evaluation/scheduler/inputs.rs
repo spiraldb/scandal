@@ -154,9 +154,9 @@ impl File {
             let column = &self.cols[col];
             let key = column.0;
             let page = &column.2[i];
-            let slot = &self.inputs[col][i].slot;
+            let slot = &self.inputs[col][i];
             let mut guard = slot.lock();
-            let Some(input) = guard.as_ref() else {
+            let Some(input) = guard.input.as_ref() else {
                 assert!(!open);
                 continue;
             };
@@ -172,7 +172,7 @@ impl File {
                 drop(guard);
                 let live = self.live_rows(page);
                 guard = slot.lock();
-                let input = guard.as_mut().unwrap();
+                let input = guard.input.as_mut().unwrap();
                 let n = page.rows.end - page.rows.start;
                 if !live.is_empty() && live.len() < n {
                     let mut spans = vec![];
@@ -208,7 +208,7 @@ impl File {
                 &mut pending,
                 open.then_some(((self.g, goal), None)),
                 i,
-                &guard.as_ref().unwrap().args,
+                &guard.input.as_ref().unwrap().args,
             );
         }
         // Publish passive inputs with their buyer so a pull can cover
@@ -246,8 +246,8 @@ impl File {
             if !live.overlaps_range(page.clone()) {
                 continue;
             }
-            let slot = self.inputs[col][j].slot.lock();
-            let Some(input) = slot.as_ref().filter(|p| p.finer.is_none()) else {
+            let slot = self.inputs[col][j].lock();
+            let Some(input) = slot.input.as_ref().filter(|p| p.finer.is_none()) else {
                 continue;
             };
             let Shape::Dict { values, .. } = input.plan.shape() else {
@@ -374,6 +374,9 @@ impl File {
                             .ok_or_else(|| vortex_err!("unexpected index result type"))?;
                         let proof = &mut Arc::make_mut(&mut tables.answers)[id.0 as usize].0;
                         answer.apply(range, &mut proof.accept, &mut proof.reject)?;
+                        tables.excluded = tables
+                            .excluded
+                            .union(&tables.answers[id.0 as usize].0.reject);
                         Some(tables.answers.clone())
                     } else {
                         None
@@ -427,7 +430,7 @@ impl File {
                 }
             }
         }
-        self.choose(d, push, fields, false, i, None)
+        self.choose(d, push, fields, false, i)
     }
 }
 

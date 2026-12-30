@@ -261,6 +261,14 @@ impl File {
         } else {
             1.
         };
+        state.1.retain(|id| {
+            let seen = &mut state.2[id.0 as usize];
+            seen.restrict(&state.0);
+            !seen.needed(&state.0).is_empty()
+        });
+        if state.1.is_empty() {
+            return Some((0, None));
+        }
         let first = state.1[0].0;
         let required = state.1.iter().any(|&id| {
             let t = tests.get(id);
@@ -274,12 +282,7 @@ impl File {
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
         let mut owed = Order::new();
         let mut rates = SmallVec::<[History; 8]>::new();
-        let proofs = self.proofs.load();
-        let needed = |id: ConditionId| {
-            state
-                .0
-                .difference(&proofs.as_ref().unwrap()[id.0 as usize].0.accept)
-        };
+        let needed = |id: ConditionId| state.2[id.0 as usize].needed(&state.0);
         let charge = |columns: &[usize], rows: &RowSet, step: &mut Test| {
             let mut work = Trip::default();
             for &col in columns {
@@ -293,8 +296,8 @@ impl File {
                         continue;
                     }
                     decode += cpu(Goal::Open(column.0));
-                    let guard = self.inputs[col][j].slot.lock();
-                    let Some(input) = guard.as_ref() else {
+                    let guard = self.inputs[col][j].lock();
+                    let Some(input) = guard.input.as_ref() else {
                         continue;
                     };
                     for (s, arg) in input.args.iter().enumerate() {
@@ -341,7 +344,7 @@ impl File {
                 guarded: test.must_follow().contains(&first),
                 ..Default::default()
             };
-            let work = charge(&test.input.columns, &rows, &mut step);
+            let work = charge(&test.input.columns, rows, &mut step);
             if advice && priced {
                 optional.push((k, rate));
             } else if !(test.is_advice() && required && work.slots > 0) {
@@ -379,8 +382,10 @@ impl File {
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
-                let slot = self.inputs[col][j].slot.lock();
-                let Some(input) = slot.as_ref() else { continue };
+                let slot = self.inputs[col][j].lock();
+                let Some(input) = slot.input.as_ref() else {
+                    continue;
+                };
                 let page = if order.contains(&k) {
                     price.inputs(&input.args, now)
                 } else {
@@ -539,7 +544,7 @@ impl File {
                         }
                         let j = page_at(&self.cols[col], bounds.start);
                         if column[j].get().is_none()
-                            && let Some(input) = self.inputs[col][j].slot.lock().as_ref()
+                            && let Some(input) = self.inputs[col][j].lock().input.as_ref()
                         {
                             let page = price.inputs(&input.args, now);
                             if page.slots > 0 {
@@ -579,7 +584,7 @@ impl File {
                     if page.slots <= room
                         && (k != streams.len() || page.work <= payload)
                         && page.rides(survive, left)
-                        && let Some(input) = self.inputs[col][j].slot.lock().as_ref()
+                        && let Some(input) = self.inputs[col][j].lock().input.as_ref()
                         // A coarse companion risks its full size even on a hit.
                         && (input.finer.is_none() || page.work < survive * left)
                     {

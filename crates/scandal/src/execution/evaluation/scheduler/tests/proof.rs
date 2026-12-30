@@ -1129,7 +1129,7 @@ fn only_the_catalog_rejection_survives_retirement_and_tightening() -> VortexResu
         .push_at((0..2, vec![(0, zones, Kind::TreeZones)]), 1);
     let first = program.judge(&mut tables)?;
     assert_eq!(first[0].0.accept, RowSet::from_range(1..2));
-    tables.bounds.retire(&(0..2));
+    tables.bounds.retire(&(0..2), None);
     bound.store(3, Relaxed);
     let proof = program.judge(&mut tables)?;
     assert_eq!(proof[0].0.reject, RowSet::from_range(0..1));

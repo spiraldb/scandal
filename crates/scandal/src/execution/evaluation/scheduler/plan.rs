@@ -2,6 +2,7 @@
 use super::file::order;
 use super::*;
 use crate::aggregate::ZoneFold;
+use crate::condition::Condition;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Children, SortKey};
 use pages::Found;
@@ -24,6 +25,13 @@ pub(super) type Cold = Vec<(
 )>;
 
 type GroupBounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
+
+impl Condition {
+    pub(in crate::execution::evaluation) fn uses(&self, col: usize, kind: Kind) -> bool {
+        self.input.columns.contains(&col)
+            && (kind != Kind::Membership || self.membership().is_some())
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RangeEntry {
@@ -74,10 +82,27 @@ impl Bounds {
         self.next += 1;
     }
 
-    pub(super) fn retire(&mut self, range: &Range<u64>) {
-        if let Some(ids) = self.by_range.remove(&(range.start, range.end)) {
-            for id in ids.groups {
-                self.live.remove(&id);
+    pub(super) fn retire(&mut self, range: &Range<u64>, late: Option<&Program>) {
+        let key = (range.start, range.end);
+        if let Some(entry) = self.by_range.get_mut(&key) {
+            entry.groups.retain(|id| {
+                let ((_, group), _) = self.live.get_mut(id).unwrap();
+                group.retain(|(col, _, kind)| {
+                    late.is_some_and(|p| {
+                        p.query
+                            .conditions
+                            .iter()
+                            .any(|c| c.is_advice() && c.uses(*col, *kind))
+                    })
+                });
+                if group.is_empty() {
+                    self.live.remove(id);
+                    return false;
+                }
+                true
+            });
+            if entry.groups.is_empty() {
+                self.by_range.remove(&key);
             }
         }
     }
@@ -90,17 +115,25 @@ pub(in crate::execution::evaluation) struct Tables {
     pub(super) probe: Ticket,
     pub(super) indexes: Vec<(Range<u64>, Arc<crate::plan::Index>)>,
     pub(super) bounds: Bounds,
+    pub(super) through: usize,
+    // Union across conditions, also used to count each newly excluded zone once.
     pub(super) excluded: RowSet,
     pub(super) answers: Arc<Answers>,
 }
 
 impl Tables {
     pub(in crate::execution::evaluation) fn live(&self, rows: u64) -> RowSet {
-        self.answers
-            .iter()
-            .fold(RowSet::from_range(0..rows), |rows, (proof, ..)| {
-                rows.difference(&proof.reject)
-            })
+        RowSet::from_range(0..rows).difference(&self.excluded)
+    }
+
+    pub(super) fn can_judge(&self, c: &Condition) -> bool {
+        self.catalog
+            .as_ref()
+            .is_some_and(|(_, _, _, cat)| cat.covers(c))
+            || self
+                .bounds
+                .iter()
+                .any(|(_, group)| group.iter().any(|(i, _, k)| c.uses(*i, *k)))
     }
 
     pub(in crate::execution::evaluation) fn indexes(&mut self, node: &Plan, range: Range<u64>) {
@@ -114,7 +147,7 @@ impl Tables {
         rows: Range<u64>,
         key: SortKey,
     ) {
-        for (c, (_, search, _)) in program
+        for (c, (_, search)) in program
             .query
             .conditions
             .iter()
@@ -187,17 +220,16 @@ impl Program {
             .enumerate()
             .take(self.query.columns.len() - usize::from(self.query.deletes))
         {
-            if self
-                .query
-                .conditions
-                .iter()
-                .any(|c| c.input.columns.contains(&i))
-            {
-                for (kind, cell) in node.zone_cells(&column.path, true) {
+            let uses = |kind| self.query.conditions.iter().any(|c| c.uses(i, kind));
+            if uses(Kind::TreeZones) {
+                for (kind, cell) in node.zone_cells(&column.path, uses(Kind::Membership)) {
                     at.missing.borrow_mut().clear();
                     if let Some(table) = self.table(&cell, &at)
                         && table.dtype().eq_ignore_nullability(&column.dtype)
                     {
+                        if kind != Kind::Membership {
+                            catalog.columns.push(i);
+                        }
                         catalog.add(self, i, &column.path, &table)?;
                     } else if !at.missing.borrow().is_empty() {
                         catalog.cold.push((i, kind, cell, at.missing.take()));
@@ -308,8 +340,7 @@ impl Program {
                         |(test, (proof, ..))| {
                             // The bound may first become usable after the footer.
                             // Keeping its recipe does not subscribe to the bytes.
-                            test.input.columns.contains(i)
-                                && (*kind != Kind::Membership || test.membership().is_some())
+                            test.uses(*i, *kind)
                                 && (test.is_advice()
                                     || live.difference(&proof.accept).overlaps_range(range.clone()))
                         },
@@ -425,7 +456,7 @@ impl Program {
         fold.state.flush_group(names, columns).map(Some)
     }
 
-    pub(super) fn cause(&self, c: &crate::condition::Condition, kind: Kind) -> Event {
+    pub(super) fn cause(&self, c: &Condition, kind: Kind) -> Event {
         if c.is_advice() {
             return if self.query.top.is_some() {
                 Event::zones_top
@@ -455,26 +486,31 @@ impl Program {
             if first {
                 answers.push(Default::default());
             }
-            let (answer, search, through) = &mut answers[i];
+            let (answer, search) = &mut answers[i];
+            let mut through = tables.through;
             if first || answer.generation != generation {
                 answer.generation = generation;
                 answer.accept = RowSet::empty();
-                *through = 0;
+                through = 0;
                 let old = std::mem::replace(search, c.search());
                 if let (Some(old), Some(new)) = (old, search.as_mut()) {
                     new.orders = old.orders;
                 }
                 if !(self.query.deletes && i == 0)
                     && let Some((_, rows, _, catalog)) = &tables.catalog
+                    && (first || catalog.covers(c))
                 {
                     catalog.apply(self, rows, c, answer, search)?;
+                    if !answer.reject.is_empty() {
+                        tables.excluded = tables.excluded.union(&answer.reject);
+                    }
                 }
             }
-            for (_, ((range, group), offset)) in tables.bounds.live.range(*through..) {
+            for (_, ((range, group), offset)) in tables.bounds.live.range(through..) {
                 let offset = *offset;
                 let zones: Vec<_> = group
                     .iter()
-                    .filter(|(i, _, _)| c.input.columns.contains(i))
+                    .filter(|(i, _, kind)| c.uses(*i, *kind))
                     .map(|(i, table, _)| (&self.query.columns[*i].path, &**table))
                     .collect();
                 if zones.is_empty() {
@@ -505,7 +541,7 @@ impl Program {
                     // joint conclusion to its finest participating grid.
                     let (_, table, kind) = group
                         .iter()
-                        .filter(|(i, _, _)| c.input.columns.contains(i))
+                        .filter(|(i, _, kind)| c.uses(*i, *kind))
                         .max_by_key(|(_, t, _)| t.row_ends().len())
                         .unwrap();
                     let cause = self.cause(c, *kind);
@@ -527,8 +563,8 @@ impl Program {
                 );
                 answer.reject = answer.reject.union(&rejected);
             }
-            *through = tables.bounds.next;
         }
+        tables.through = tables.bounds.next;
         Ok(tables.answers.clone())
     }
 }

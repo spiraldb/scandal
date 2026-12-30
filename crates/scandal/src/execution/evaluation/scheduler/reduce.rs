@@ -247,7 +247,7 @@ impl File {
                     if let Some(value) = column.2[j].get() {
                         value.lock().take();
                     }
-                    self.inputs[col][j].slot.lock().take();
+                    self.inputs[col][j].lock().input.take();
                 }
             }
         }

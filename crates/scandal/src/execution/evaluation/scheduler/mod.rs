@@ -170,11 +170,9 @@ use std::collections::BTreeMap;
 pub(crate) type Op = ((usize, Goal), Ticket);
 type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
 type Delivery = (Batch, Vec<Backing>, f64);
-// The verdict, ordered search and next table for each condition.
-type Answers = Vec<(
+pub(super) type Answers = Vec<(
     crate::condition::Conclusion,
     Option<crate::condition::Search>,
-    usize,
 )>;
 mod catalog;
 

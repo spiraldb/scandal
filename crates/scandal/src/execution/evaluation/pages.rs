@@ -312,7 +312,7 @@ impl Program {
             self.query
                 .conditions
                 .iter()
-                .any(|c| c.input.columns.contains(&i) && c.membership().is_some())
+                .any(|c| c.uses(i, Kind::Membership))
         };
         let mut live = RowSet::from_range(0..plan.rows());
         let mut nodes = vec![];

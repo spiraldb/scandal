@@ -237,52 +237,58 @@ impl File {
     ) -> VortexResult<Arc<Answers>> {
         let tests = &d.program.query.conditions;
         tests.refresh();
+        let (live, pending, seen, _, previous) = state;
         let mut proofs = self.proofs.load_full().unwrap();
-        if late
-            && tests
-                .iter()
-                .zip(&state.2)
-                .all(|(c, seen)| c.revision() == seen.generation)
+        if previous.as_ptr() == Arc::as_ptr(&proofs)
+            && (!d.speculative
+                || tests
+                    .iter()
+                    .zip(&*seen)
+                    .all(|(c, s)| c.revision() == s.generation))
         {
             return Ok(proofs);
         }
-        if tests
-            .iter()
-            .zip(proofs.iter())
-            .any(|(c, (p, ..))| c.revision() != p.generation)
-        {
+        let stale = |p: &Answers, tables: Option<&plan::Tables>| {
+            tests.iter().zip(p).any(|(c, (a, _))| {
+                c.revision() != a.generation && tables.is_none_or(|t| t.can_judge(c))
+            })
+        };
+        if d.speculative && stale(&proofs, None) {
             let mut tables = self.tables.lock();
-            proofs = d.program.judge(&mut tables)?;
-            self.proofs.store(Some(proofs.clone()));
+            proofs = tables.answers.clone();
+            if stale(&proofs, Some(&tables)) {
+                proofs = d.program.judge(&mut tables)?;
+                self.proofs.store(Some(proofs.clone()));
+            }
         }
-        let (live, pending, seen, _) = state;
-        for (proof, ..) in proofs.iter() {
-            *live = live.difference(&proof.reject);
+        if previous.as_ptr() != Arc::as_ptr(&proofs) {
+            for (proof, _) in proofs.iter() {
+                if !proof.reject.is_empty() {
+                    *live = live.difference(&proof.reject);
+                }
+            }
+            *previous = Arc::downgrade(&proofs);
         }
-        pending.retain(|id| !live.difference(&proofs[id.0 as usize].0.accept).is_empty());
         let first = seen.is_empty();
         seen.resize(tests.len(), Seen::default());
-        for (c, (proof, ..)) in tests.iter().zip(proofs.iter()) {
-            let mark = &mut seen[c.id().0 as usize];
-            if !first && mark.generation == proof.generation {
+        for ((c, (proof, _)), mark) in tests.iter().zip(proofs.iter()).zip(seen) {
+            let generation = c.revision();
+            let changed = first || mark.generation != generation;
+            if !changed && !pending.contains(&c.id()) {
                 continue;
             }
-            let needed = live.difference(&proof.accept);
-            if !needed.is_empty() && c.is_usable() && !pending.contains(&c.id()) {
-                if late
-                    && !c.input.columns.iter().all(|&col| {
-                        self.live_pages(col, &self.strips[i].0, &needed)
-                            .all(|j| self.cols[col].2[j].get().is_some())
-                    })
-                {
-                    continue;
-                }
+            mark.generation = generation;
+            mark.maybe = (proof.generation == generation
+                && proof.accept.overlaps_range(self.strips[i].0.clone()))
+            .then(|| (live.len(), live.difference(&proof.accept)));
+            if mark.needed(live).is_empty() || !c.is_usable() {
+                pending.retain(|&id| id != c.id());
+            } else if changed && (first || !pending.contains(&c.id())) {
                 pending.push(c.id());
                 if !first && !late {
                     self.install(d, i, &[c.id()])?;
                 }
             }
-            mark.generation = proof.generation;
         }
         Ok(proofs)
     }
@@ -311,6 +317,19 @@ impl File {
         if facts.1.is_empty() && facts.0.len() == before {
             return Ok(facts);
         }
+        // A projected key can become resident later without changing the verdict.
+        let (live, pending, seen, ..) = &mut *facts;
+        let tests = &d.program.query.conditions;
+        let waiting: smallvec::SmallVec<[_; 2]> = pending
+            .extract_if(.., |id| {
+                let mark = &mut seen[id.0 as usize];
+                mark.restrict(live);
+                tests.get(*id).input.columns.iter().any(|&col| {
+                    self.live_pages(col, &strip.decision.rows, mark.needed(live))
+                        .any(|j| self.cols[col].2[j].get().is_none())
+                })
+            })
+            .collect();
         while !facts.1.is_empty() && !facts.0.is_empty() {
             let (best, ticket) = self
                 .pick(d, i, &mut facts, None)
@@ -319,22 +338,21 @@ impl File {
                 break;
             }
             let id = facts.1.remove(best);
-            let (proof, search, _) = &proofs[id.0 as usize];
-            let under = facts.0.difference(&proof.accept);
-            if under.is_empty() {
-                continue;
-            }
+            let (_, search) = &proofs[id.0 as usize];
+            let under = facts.2[id.0 as usize].needed(&facts.0);
             let hits = d.program.test_rows(
                 (id, search.as_ref(), &ticket),
                 self,
                 strip,
-                &under,
+                under,
                 seat,
                 now,
             )?;
-            facts.0 = facts.0.intersect(&hits.union(&proof.accept));
+            facts.0 = facts.0.difference(&under.difference(&hits));
+            facts.2[id.0 as usize].maybe = None;
             d.records.late(seat);
         }
+        facts.1.extend(waiting);
         d.records.late_rejections(before - facts.0.len());
         if facts.0.is_empty()
             && let Some(lost) = strip.ahead.lock().as_mut()
