@@ -234,15 +234,15 @@ impl Binding {
         self.0.prepare(request).map(|plan| Pushdown(Some(plan)))
     }
 
-    #[pyo3(signature = (columns, predicates, prefix, batch_size, joins=None))]
+    #[pyo3(signature = (columns, predicates, prefix, batch_size, joins=None, unused=None))]
     fn scan(
-        &self,
-        py: Python<'_>,
+        slf: PyRef<'_, Self>,
         columns: Option<Vec<String>>,
         predicates: Vec<Option<String>>,
         prefix: Option<u64>,
         batch_size: Option<usize>,
         joins: Option<(Links, Links)>,
+        unused: Option<Vec<String>>,
     ) -> PyResult<Stream> {
         let links = |v: Links| v.into_iter().map(|(field, keys)| (field, keys.0)).collect();
         let (probes, builds) = joins.unwrap_or_default();
@@ -250,12 +250,20 @@ impl Binding {
             probes: links(probes),
             builds: links(builds),
         };
-        py.detach(move || {
-            self.0
-                .scan_with_joins(columns, &predicates, prefix, batch_size, joins)
-        })
-        .map(Stream)
-        .map_err(error)
+        let table = &slf.0;
+        slf.py()
+            .detach(move || {
+                table.scan_with_joins(
+                    columns,
+                    &predicates,
+                    prefix,
+                    batch_size,
+                    joins,
+                    unused.as_deref().unwrap_or_default(),
+                )
+            })
+            .map(Stream)
+            .map_err(error)
     }
 }
 

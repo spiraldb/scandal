@@ -83,7 +83,7 @@ class ScanFrame(pl.LazyFrame):
     def collect(self, *, engine="auto", **options):
         # Keep custom engines, callbacks and background execution in charge.
         if (
-            (self._ranked or self._joins) and _select_engine is not None
+            (self._ranked or self._joins is not None) and _select_engine is not None
             and not options.get("background")
             and options.get("post_opt_callback") is None
             and type(_select_engine(engine)) in (
@@ -91,10 +91,9 @@ class ScanFrame(pl.LazyFrame):
             )
         ):
             optimizations = options.get("optimizations")
-            if self._joins:
+            frame = _root(self, optimizations, top_only=True) if self._ranked and not self._joins else self
+            if frame is self and self._joins is not None:
                 frame = advised(self, optimizations)
-            else:
-                frame = _root(self, optimizations, top_only=True)
             if frame is not self:
                 return frame.collect(engine=engine, **options)
         return super().collect(engine=engine, **options)
