@@ -15,7 +15,9 @@ impl Bits<'_> {
             match entries {
                 Mask::Values(v) => {
                     for (out, word) in table
-                        .chunks_exact_mut(8)
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
                         .zip(v.bit_buffer().chunks().iter_padded())
                     {
                         out.copy_from_slice(&word.to_le_bytes());
@@ -37,7 +39,7 @@ impl Bits<'_> {
             };
             let flags = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
             let deposit = 0x0101010101010101u64 * ((1 << width) - 1);
-            self.groups(bytes, width, count, |src| {
+            self.groups(bytes, width, count, |src, _| {
                 let half = |p: *const u8| {
                     // SAFETY: groups provides eight readable bytes per load.
                     let unpack = |i: usize| {
@@ -69,7 +71,7 @@ impl Bits<'_> {
         let limit = _mm256_set1_epi32(len);
         let valid = |c| _mm256_cmpgt_epi32(limit, c);
         match (entries, self.exception) {
-            (Mask::AllFalse(_), _) => self.groups(bytes, width, count, |_| 0),
+            (Mask::AllFalse(_), _) => self.groups(bytes, width, count, |_, _| 0),
             (Mask::AllTrue(_), _) => self.wide(bytes, width, count, &decoder, valid),
             (_, Some((index, hit))) => {
                 let target = _mm256_set1_epi32(index.min(1 << width) as i32);
@@ -93,8 +95,7 @@ impl Bits<'_> {
                 if bits.offset() == 0 && len == 1 << width {
                     self.wide(bytes, width, count, &decoder, |c| {
                         // SAFETY: every possible code addresses a complete bitmap word.
-                        let word =
-                            unsafe { _mm256_i32gather_epi32::<4>(ptr, _mm256_srli_epi32::<5>(c)) };
+                        let word = unsafe { gather::<4>(ptr, _mm256_srli_epi32::<5>(c)) };
                         _mm256_sllv_epi32(word, _mm256_andnot_si256(c, shift))
                     });
                 } else {
@@ -104,7 +105,7 @@ impl Bits<'_> {
                         let bit = _mm256_add_epi32(c, offset);
                         let byte = _mm256_min_epu32(_mm256_srli_epi32::<3>(bit), end);
                         // SAFETY: clamp to the last complete four-byte window, including for invalid codes.
-                        let word = unsafe { _mm256_i32gather_epi32::<1>(ptr, byte) };
+                        let word = unsafe { gather::<1>(ptr, byte) };
                         let pos = _mm256_sub_epi32(bit, _mm256_slli_epi32::<3>(byte));
                         _mm256_and_si256(
                             valid(c),
@@ -126,41 +127,84 @@ impl Bits<'_> {
         decoder: &Group,
         probe: impl Fn(__m256i) -> __m256i,
     ) {
-        self.groups(bytes, width, count, |src| {
-            let mut hits = 0;
-            for i in 0..8 {
+        // With fewer selected rows than groups, visiting just the occupied
+        // groups saves at least one vector probe.
+        let sparse = self.selection.true_count() < self.selection.len().div_ceil(8);
+        self.groups(bytes, width, count, |src, rows| {
+            let group = |i: usize| {
                 // SAFETY: groups guarantees the decoder's full load window.
                 let codes = unsafe { decoder.load(src.add(i * width)) };
                 let mask = _mm256_movemask_ps(_mm256_castsi256_ps(probe(codes)));
-                hits |= (mask as u64) << (i * 8);
+                (mask as u64) << (i * 8)
+            };
+            let mut hits = 0;
+            if sparse {
+                let mut left = rows;
+                while left != 0 {
+                    let i = left.trailing_zeros() as usize / 8;
+                    hits |= group(i);
+                    left &= !(255 << (i * 8));
+                }
+            } else {
+                for i in 0..8 {
+                    hits |= group(i);
+                }
             }
             hits
         });
     }
 
     #[target_feature(enable = "avx2,bmi2")]
+    #[inline]
     fn groups(
         &mut self,
         bytes: &[u8],
         width: usize,
         count: usize,
-        probe: impl Fn(*const u8) -> u64,
+        probe: impl Fn(*const u8, u64) -> u64,
     ) {
         let window = 7 * width + if width <= 8 { 8 } else { width.max(16) };
         self.append_words(
             count,
-            |i, _| {
+            |i, _, rows| {
                 let rest = &bytes[i / 8 * width..];
-                if rest.len() >= window {
-                    probe(rest.as_ptr())
+                let mut tail;
+                let ptr = if rest.len() >= window {
+                    rest.as_ptr()
                 } else {
                     // The last group can end in a partial byte.
-                    let mut tail = [0u8; 8 * 24];
+                    tail = [0u8; 8 * 24];
                     tail[..rest.len()].copy_from_slice(rest);
-                    probe(tail.as_ptr())
-                }
+                    tail.as_ptr()
+                };
+                probe(ptr, rows)
             },
             |hits, mask| _pext_u64(hits, mask),
+        )
+    }
+}
+
+// Independent loads avoid serializing a vector gather. Every lane must
+// address four readable bytes at its scaled offset from the bitmap.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn gather<const SCALE: usize>(ptr: *const i32, indices: __m256i) -> __m256i {
+    let mut pairs = [0u64; 4];
+    // SAFETY: pairs holds one vector. The caller bounds each window.
+    unsafe {
+        _mm256_storeu_si256(pairs.as_mut_ptr().cast(), indices);
+        let pair = |p: u64| {
+            let low = ptr
+                .byte_add((p & 0xffff_ffff) as usize * SCALE)
+                .read_unaligned();
+            let high = ptr.byte_add((p >> 32) as usize * SCALE).read_unaligned();
+            (i64::from(high) << 32) | i64::from(low as u32)
+        };
+        _mm256_setr_epi64x(
+            pair(pairs[0]),
+            pair(pairs[1]),
+            pair(pairs[2]),
+            pair(pairs[3]),
         )
     }
 }

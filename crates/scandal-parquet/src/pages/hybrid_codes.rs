@@ -182,6 +182,7 @@ impl HybridRleDecoder {
     ) -> VortexResult<()> {
         vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
         let width = usize::from(width);
+        let unpack = Self::unpacker(width);
         // Reuse the SIMD unpacker's native block group. No page-sized index array.
         let mut scratch = [MaybeUninit::<u32>::uninit(); 8 * 32];
         while count != 0 {
@@ -197,7 +198,7 @@ impl HybridRleDecoder {
                         let tail = &bytes[(take * width).div_ceil(8)..];
                         if !sink.skip_unselected(take) {
                             let block = &mut scratch[..take];
-                            Self::unpack_packed(bytes, width, block, false);
+                            unpack(bytes, block, false);
                             // SAFETY: unpack_packed initializes every slot including the tail.
                             sink.indices(unsafe { block.assume_init_ref() })?;
                         }
@@ -469,6 +470,7 @@ impl HybridRleDecoder {
         mut output: &mut [MaybeUninit<u32>],
         dict_len: Option<usize>,
     ) -> VortexResult<()> {
+        let unpack = Self::unpacker(width);
         let check_packed = dict_len.is_some_and(|len| (len as u64) < (1u64 << width));
         let mut max_code = 0u32;
         while !output.is_empty() {
@@ -491,7 +493,7 @@ impl HybridRleDecoder {
             };
             let (head, rest) = output.split_at_mut(n);
             output = rest;
-            max_code = max_code.max(Self::unpack_packed(packed, width, head, check_packed));
+            max_code = max_code.max(unpack(packed, head, check_packed));
         }
         if let Some(len) = dict_len {
             vortex_ensure!(
@@ -502,50 +504,47 @@ impl HybridRleDecoder {
         Ok(())
     }
 
-    fn unpack_packed(
-        mut packed: &[u8],
-        width: usize,
-        head: &mut [MaybeUninit<u32>],
-        check_packed: bool,
-    ) -> u32 {
-        let mut max_code = 0;
-        let block_bytes = width * 4;
+    // Resolve the CPU and code width once for the entire page.
+    fn unpacker(width: usize) -> impl Fn(&[u8], &mut [MaybeUninit<u32>], bool) -> u32 {
         #[cfg(target_arch = "x86_64")]
-        let head = if (1..=24).contains(&width)
-            && packed.len() >= 16
-            && is_x86_feature_detected!("avx2")
-        {
-            let (groups, rest) = head.as_chunks_mut::<8>();
-            // SAFETY: each full group owns width bytes. The last load
-            // can overlap the previous group within this same run.
-            max_code = unsafe { scandal::kernel::packed::unpack(packed, groups, width) };
-            packed = &packed[groups.len() * width..];
-            rest
-        } else {
-            head
-        };
-        let (blocks, tail) = head.as_chunks_mut::<32>();
-        for block in blocks {
-            let (bytes, remaining) = packed.split_at(block_bytes);
-            packed = remaining;
-            #[cfg(all(
-                target_arch = "aarch64",
-                target_endian = "little",
-                target_feature = "neon"
-            ))]
-            if let Some(max) = neon::unpack(bytes, block, width) {
-                max_code = max_code.max(max);
-                continue;
+        let vector = (1..=24).contains(&width) && is_x86_feature_detected!("avx2");
+        move |mut packed, head, check_packed| {
+            let mut max_code = 0;
+            let block_bytes = width * 4;
+            #[cfg(target_arch = "x86_64")]
+            let head = if vector && packed.len() >= 16 {
+                let (groups, rest) = head.as_chunks_mut::<8>();
+                // SAFETY: each full group owns width bytes. The last load
+                // can overlap the previous group within this same run.
+                max_code = unsafe { scandal::kernel::packed::unpack(packed, groups, width) };
+                packed = &packed[groups.len() * width..];
+                rest
+            } else {
+                head
+            };
+            let (blocks, tail) = head.as_chunks_mut::<32>();
+            for block in blocks {
+                let (bytes, remaining) = packed.split_at(block_bytes);
+                packed = remaining;
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_endian = "little",
+                    target_feature = "neon"
+                ))]
+                if let Some(max) = neon::unpack(bytes, block, width) {
+                    max_code = max_code.max(max);
+                    continue;
+                }
+                max_code = max_code.max(Self::unpack(bytes, block, width, check_packed));
             }
-            max_code = max_code.max(Self::unpack(bytes, block, width, check_packed));
+            if !tail.is_empty() {
+                let mut padded = [0u8; 128];
+                padded[..packed.len()].copy_from_slice(packed);
+                let bytes = &padded[..block_bytes];
+                max_code = max_code.max(Self::unpack(bytes, tail, width, check_packed));
+            }
+            max_code
         }
-        if !tail.is_empty() {
-            let mut padded = [0u8; 128];
-            padded[..packed.len()].copy_from_slice(packed);
-            let bytes = &padded[..block_bytes];
-            max_code = max_code.max(Self::unpack(bytes, tail, width, check_packed));
-        }
-        max_code
     }
 
     #[inline]

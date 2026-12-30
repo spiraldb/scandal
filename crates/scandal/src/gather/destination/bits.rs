@@ -103,19 +103,15 @@ impl IndexSink for Bits<'_> {
         );
         let entries = self.entries;
         let len = entries.len();
-        let out = Block {
-            sink: self,
-            indices,
-        };
         match entries {
-            Mask::AllFalse(_) => out.append(|_| false),
-            Mask::AllTrue(_) => out.append(|i| i < len),
-            Mask::Values(v) => match out.sink.exception {
-                Some((hit, true)) => out.append(|i| i == hit),
-                Some((miss, false)) => out.append(|i| (i != miss) & (i < len)),
+            Mask::AllFalse(_) => self.append_block(indices, |_| false),
+            Mask::AllTrue(_) => self.append_block(indices, |i| i < len),
+            Mask::Values(v) => match self.exception {
+                Some((hit, true)) => self.append_block(indices, |i| i == hit),
+                Some((miss, false)) => self.append_block(indices, |i| (i != miss) & (i < len)),
                 None => {
                     let bits = v.bit_buffer();
-                    out.append(|i| i < len && bits.value(i))
+                    self.append_block(indices, |i| i < len && bits.value(i))
                 }
             },
         }
@@ -123,30 +119,44 @@ impl IndexSink for Bits<'_> {
     }
 }
 
-struct Block<'a, 'b> {
-    sink: &'a mut Bits<'b>,
-    indices: &'a [u32],
-}
-impl Block<'_, '_> {
-    fn append(self, lookup: impl Fn(usize) -> bool) {
-        self.sink.append_words(
-            self.indices.len(),
-            |start, n| collect_bool_word(n, |i| lookup(self.indices[start + i] as usize)),
+impl Bits<'_> {
+    fn append_block(&mut self, indices: &[u32], lookup: impl Fn(usize) -> bool) {
+        self.append_words(
+            indices.len(),
+            |start, n, _| {
+                let block = &indices[start..start + n];
+                let test = |i| {
+                    // SAFETY: collect_bool_word visits 0..n.
+                    lookup(unsafe { *block.get_unchecked(i) } as usize)
+                };
+                if n == 64 {
+                    collect_bool_word(64, test)
+                } else {
+                    collect_bool_word(n, test)
+                }
+            },
             extract,
         )
     }
 }
 
-// Compact a word by walking the selected bits, independent of hit values.
-fn extract(hits: u64, mut rows: u64) -> u64 {
-    let mut result = 0;
-    let mut bit = 1;
-    while rows != 0 {
-        result |= ((hits >> rows.trailing_zeros()) & 1) * bit;
-        bit <<= 1;
-        rows &= rows - 1;
+// Parallel bit compression (Hacker's Delight, section 7-4). In each
+// stage move the bits with an odd number of remaining gaps to their left.
+fn extract(mut hits: u64, mut rows: u64) -> u64 {
+    hits &= rows;
+    let mut gaps = !rows << 1;
+    for shift in [1, 2, 4, 8, 16, 32] {
+        let mut odd = gaps;
+        for step in [1, 2, 4, 8, 16, 32] {
+            odd ^= odd << step;
+        }
+        let moved = odd & rows;
+        rows = (rows ^ moved) | (moved >> shift);
+        let bits = hits & moved;
+        hits = (hits ^ bits) | (bits >> shift);
+        gaps &= !odd;
     }
-    result
+    hits
 }
 
 impl Bits<'_> {
@@ -154,7 +164,7 @@ impl Bits<'_> {
     fn append_words(
         &mut self,
         count: usize,
-        hits: impl Fn(usize, usize) -> u64,
+        hits: impl Fn(usize, usize, u64) -> u64,
         compact: impl Fn(u64, u64) -> u64,
     ) {
         let start = self.row;
@@ -166,7 +176,7 @@ impl Bits<'_> {
             Mask::AllTrue(_) => {
                 for i in (0..count).step_by(64) {
                     let n = (count - i).min(64);
-                    let word = hits(i, n) & (u64::MAX >> (64 - n));
+                    let word = hits(i, n, u64::MAX) & (u64::MAX >> (64 - n));
                     splice_word_at_bit(words, written, word);
                     written += n;
                 }
@@ -175,7 +185,7 @@ impl Bits<'_> {
                 let rows = v.bit_buffer().as_view().slice(start..self.row);
                 for (i, mask) in rows.chunks().iter_padded().enumerate() {
                     if mask != 0 {
-                        let word = hits(i * 64, (count - i * 64).min(64));
+                        let word = hits(i * 64, (count - i * 64).min(64), mask);
                         splice_word_at_bit(words, written, compact(word, mask));
                         written += mask.count_ones() as usize;
                     }

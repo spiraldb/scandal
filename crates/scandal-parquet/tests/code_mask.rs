@@ -1,10 +1,33 @@
 #![cfg(test)]
 //! A scalar writer and oracle independent of the hybrid unpackers.
-use scandal::destination::IndexStream;
+use scandal::destination::{IndexSink, IndexStream};
 use scandal_parquet::HybridRleDecoder;
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
+
+// Decline the packed-run hook even on AVX2 hosts.
+#[derive(Debug)]
+struct Blocks;
+
+impl IndexStream for Blocks {
+    fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
+        HybridRleDecoder.write(page, count, &mut Forward(sink))
+    }
+}
+
+struct Forward<'a>(&'a mut dyn IndexSink);
+impl IndexSink for Forward<'_> {
+    fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
+        self.0.repeat(index, count)
+    }
+    fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
+        self.0.indices(indices)
+    }
+    fn skip_unselected(&mut self, count: usize) -> bool {
+        self.0.skip_unselected(count)
+    }
+}
 
 const RATES: [usize; 5] = [0, 1, 500, 999, 1000];
 
@@ -81,6 +104,10 @@ fn differential_code_masks() -> VortexResult<()> {
                     for fraction in RATES {
                         let rows = mask(n, fraction, usize::from(width));
                         let actual = decode(&bytes[1..], &rows, &entries)?;
+                        assert_eq!(
+                            actual,
+                            Blocks.filter_codes(&bytes[1..], &rows, &entries, alloc)?
+                        );
                         let expected = codes
                             .iter()
                             .zip(rows.iter())
@@ -109,6 +136,32 @@ fn differential_code_masks() -> VortexResult<()> {
                 .filter_codes(bytes, &Mask::AllTrue(2), &Mask::AllFalse(1), alloc)
                 .is_err()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn bitmap_loads_at_domain_edges() -> VortexResult<()> {
+    let alloc = BufferAllocatorRef::static_ref();
+    for width in [3, 7, 8, 9, 12, 17, 24] {
+        let (bytes, codes) = page(width, 257, 1)?;
+        let domain = 1usize << width;
+        for n in [3, 29, 31, 32, 33, domain - 1, domain] {
+            for offset in [0, 7] {
+                let entries = Mask::from_buffer(
+                    BitBuffer::collect_bool(n + offset, |i| i % 3 != 1).slice(offset..),
+                );
+                let rows = Mask::from_indices(codes.len(), [0, 1, 31, 63, 64, 65, 128, 191, 256]);
+                let actual = HybridRleDecoder.filter_codes(&bytes[1..], &rows, &entries, alloc)?;
+                assert!(
+                    actual.iter().eq(codes
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| rows.value(*i))
+                        .map(|(_, &code)| code < n && entries.value(code)))
+                );
+            }
+        }
     }
     Ok(())
 }
