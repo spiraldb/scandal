@@ -27,7 +27,7 @@ use scandal::fields::Path;
 use scandal::kernel::RowSet;
 use scandal::operator::scan::Cardinality;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{Cell, Evidence, NullsOrder, Plan, SortDirection};
+use scandal::plan::{Cell, Evidence, NullsOrder, Order, Plan, SortDirection};
 use scandal::scan::{Config, Query, Scan, Wanted};
 use scandal_parquet::{open, open_projected};
 use std::ops::Range;
@@ -373,14 +373,9 @@ fn logical_sort_keys_match_parquet_rs() {
         let sorted = &reader.metadata().row_group(0).sorting_columns().unwrap()[0];
         let file = common::load(&mut common::Rng(1), open, &bytes, &session).unwrap();
         let group = file.get(0).unwrap();
-        let key = group
-            .evidence()
-            .iter()
-            .find_map(|e| match e {
-                Evidence::Sorted(key) => Some(key),
-                _ => None,
-            })
-            .unwrap();
+        let [Order::Run(key)] = group.orders() else {
+            panic!("expected one sorted run")
+        };
         assert_eq!(key.field, FieldOrdinal(sorted.column_idx as usize));
         assert_eq!(
             key.direction == SortDirection::Descending,
@@ -424,16 +419,9 @@ fn projection_keeps_only_the_leading_sort_keys() {
         let root = open_projected(0, bytes.len() as u64, &session, leaves);
         let file = common::resolve(&root, &bytes, &mut rng, &session).unwrap();
         let group = file.get(0).unwrap();
-        let keys = group
-            .evidence()
-            .iter()
-            .find_map(|e| match e {
-                Evidence::Sorted(key) => Some(std::slice::from_ref(key)),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let keys = group.orders();
         assert_eq!(keys.len(), count);
-        if let Some(key) = keys.first() {
+        if let Some(Order::Run(key)) = keys.first() {
             assert_eq!(key.field, FieldOrdinal(0));
             assert_eq!(key.direction, SortDirection::Descending);
             assert_eq!(key.nulls, Some(NullsOrder::Last));
@@ -621,14 +609,7 @@ fn unsigned_legacy_order_is_not_a_sort_proof() {
     bytes[end..end + 4].copy_from_slice(&(len - 5).to_le_bytes());
     bytes.drain(end - 6..end - 1);
     let file = common::load(&mut common::Rng(1), open, &bytes.into(), &session).unwrap();
-    assert!(
-        !file
-            .get(0)
-            .unwrap()
-            .evidence()
-            .iter()
-            .any(|e| matches!(e, Evidence::Sorted(_)))
-    );
+    assert!(file.get(0).unwrap().orders().is_empty());
 }
 
 #[test]

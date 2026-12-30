@@ -1022,9 +1022,9 @@ fn rejected_catalog_groups_need_no_worker_turns() {
             &mut ExecutionCtx::new(crate::session::new_scan_session()),
         )
         .unwrap();
-        let plan = Plan::groups(root, ends, move |g| {
+        let plan = Plan::groups(root, ends, move |g, rows, schema| {
             assert_eq!(g as i64, key);
-            Ok((Children::resident(vec![ints([key], &[1], 1)]), vec![]))
+            Plan::group(rows, schema, Children::resident(vec![ints([key], &[1], 1)]))
         })
         .unwrap()
         .with_evidence(Evidence::Zones(Arc::new(move |_| {
@@ -1093,12 +1093,16 @@ fn evidence_outside_the_buyers_rows_reaches_sibling_conditions() -> VortexResult
 fn maps_retire_by_range() -> VortexResult<()> {
     let root = table(vec![ints([0], &[1], 0)]).dtype().clone();
     let n = 32;
-    let plan = Plan::groups(root.clone(), (1..=n).map(|x| 2 * x).collect(), move |g| {
-        let base = g as u64 * 100;
-        let column = Arc::try_unwrap(ints([0, 1], &[2], base)).ok().unwrap();
-        let column = zoned(column, base + 50, 1, [0, 1].into_iter());
-        Ok((Children::resident(vec![column]), vec![]))
-    })?;
+    let plan = Plan::groups(
+        root.clone(),
+        (1..=n).map(|x| 2 * x).collect(),
+        move |g, rows, schema| {
+            let base = g as u64 * 100;
+            let column = Arc::try_unwrap(ints([0, 1], &[2], base)).ok().unwrap();
+            let column = zoned(column, base + 50, 1, [0, 1].into_iter());
+            Plan::group(rows, schema, Children::resident(vec![column]))
+        },
+    )?;
     let scan = Ask {
         workers: 1,
         plan: Arc::new(Plan::unopened(n * 2, root, Cell::ready(Arc::new(plan)))),
@@ -1157,11 +1161,11 @@ fn tighter_advice_revisits_the_old_catalog_rejection() -> VortexResult<()> {
 #[test]
 fn cut_suffix_releases_unused_map_inputs() -> VortexResult<()> {
     let root = table(vec![ints([0], &[1], 0)]).dtype().clone();
-    let plan = Plan::groups(root.clone(), [2, 4, 6, 8].into(), move |g| {
+    let plan = Plan::groups(root.clone(), [2, 4, 6, 8].into(), move |g, rows, schema| {
         let base = g as u64 * 100;
         let column = Arc::try_unwrap(ints([0, 1], &[2], base)).ok().unwrap();
         let column = zoned(column, base + 50, 1, [0, 1].into_iter());
-        Ok((Children::resident(vec![column]), vec![]))
+        Plan::group(rows, schema, Children::resident(vec![column]))
     })?;
     let plan = Arc::new(Plan::unopened(8, root.clone(), Cell::ready(Arc::new(plan))));
     let query = Query {

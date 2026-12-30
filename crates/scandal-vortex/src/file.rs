@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use scandal::plan::{Cell, Evidence, FloatOrder, Plan, SortDirection, SortKey, Span, Step};
+use scandal::plan::{Cell, Evidence, FloatOrder, Order, Plan, SortDirection, SortKey, Span, Step};
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
@@ -71,7 +71,7 @@ impl File {
         let plan = Column::table(&file, root)?;
         // One zone for the whole file, from the footer.
         let order = Arc::clone(&file);
-        let plan = plan.with_evidence(Evidence::FieldOrder(Arc::new(move |field| {
+        let plan = plan.with_order(Order::ByField(Arc::new(move |field| {
             let columns = order.parsed.columns.as_ref()?;
             columns
                 .sorted(field.0, order.footer.dtype(), &order.session)

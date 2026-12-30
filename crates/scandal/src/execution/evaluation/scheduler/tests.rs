@@ -5,7 +5,7 @@ use crate::execution::evaluation::tests::{case, values};
 use crate::fields::Path;
 use crate::plan::IntegerSum;
 use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
-use crate::plan::{Cell, Children, Evidence, FloatOrder, SortDirection, SortKey, Step};
+use crate::plan::{Cell, Children, Evidence, FloatOrder, Order, SortDirection, SortKey, Step};
 use crate::scan::{self, Wanted};
 use crate::tests::work::ZONES;
 use std::sync::atomic::AtomicI64;
@@ -1318,7 +1318,7 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
             ZoneTable::from_zones(dtype.clone(), ends.clone().into(), &zones, &mut ctx).unwrap();
         let parts = table.clone();
         let schema = root.clone();
-        let plan = Plan::groups(root.clone(), ends.into(), move |g| {
+        let plan = Plan::groups(root.clone(), ends.into(), move |g, rows, schema| {
             let column = ColumnPlan::array(
                 10,
                 dtype.clone(),
@@ -1343,7 +1343,10 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
             let zones = crate::plan::Evidence::Zones(Arc::new(move |_| {
                 Some(crate::plan::Cell::ready(zone.clone()))
             }));
-            Ok((Children::resident(vec![Arc::new(column)]), vec![zones]))
+            Ok(
+                Plan::group(rows, schema, Children::resident(vec![Arc::new(column)]))?
+                    .with_evidence(zones),
+            )
         })
         .unwrap();
         let plan = if catalog {
@@ -1586,15 +1589,16 @@ fn sorted_catalog_skips_unopened_groups() {
         .collect();
     let bounds =
         Cell::ready(ZoneTable::from_zones(dtype.clone(), ends.clone(), &zones, &mut ctx).unwrap());
-    let plan = Plan::groups(root, ends, |g| {
+    let plan = Plan::groups(root, ends, |g, rows, schema| {
         assert_eq!(g, 256);
-        Ok((
+        Plan::group(
+            rows,
+            schema,
             Children::resident(vec![ints([512], &[1], 1), ints([1], &[1], 3)]),
-            vec![],
-        ))
+        )
     })
     .unwrap()
-    .with_evidence(Evidence::Sorted(SortKey {
+    .with_order(Order::Run(SortKey {
         field: FieldOrdinal(0),
         direction: SortDirection::Ascending,
         nulls: None,

@@ -10,7 +10,7 @@ use datafusion::physical_expr::{
     AcrossPartitions, ConstExpr, EquivalenceProperties, PhysicalSortExpr,
 };
 use scandal::condition::MembershipClause;
-use scandal::plan::{Evidence, FieldOrdinal, FloatOrder, NullsOrder, Plan, Shape, SortDirection};
+use scandal::plan::{FieldOrdinal, FloatOrder, NullsOrder, Order, Plan, Shape, SortDirection};
 use vortex_array::VortexSessionExecute;
 
 impl ScandalTable {
@@ -102,11 +102,10 @@ impl ScandalTable {
         if declared.is_some() && self.files().len() == 1 {
             return declared;
         }
-        for offer in plan.evidence() {
-            let key = match offer {
-                Evidence::Sorted(key) => *key,
-                Evidence::FieldOrder(get) => get(field)?,
-                _ => continue,
+        for order in plan.orders() {
+            let key = match order {
+                Order::Run(key) => *key,
+                Order::ByField(get) => get(field)?,
             };
             if key.field != field || key.comparator != FloatOrder::TotalOrder {
                 continue;

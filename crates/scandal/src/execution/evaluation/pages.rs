@@ -4,7 +4,7 @@ use super::*;
 use crate::decode::needs;
 use crate::ledger::Kind;
 use crate::plan::AggRequest;
-use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
+use crate::plan::{AnyCell, Cuts, Need, Order, Plan, SortKey};
 use crate::query::integer_storage;
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
@@ -91,10 +91,10 @@ pub(in crate::execution) fn extrema(
 
 impl Program {
     pub(super) fn each_order(&self, node: &Plan, mut declare: impl FnMut(SortKey)) {
-        for evidence in node.evidence() {
-            match evidence {
-                Evidence::Sorted(key) => declare(*key),
-                Evidence::FieldOrder(order) => {
+        for order in node.orders() {
+            match order {
+                Order::Run(key) => declare(*key),
+                Order::ByField(order) => {
                     for condition in self.query.conditions.iter() {
                         let mut fields = condition.fields();
                         if let Some([field]) = fields.next().map(|path| &path[..])
@@ -105,7 +105,6 @@ impl Program {
                         }
                     }
                 }
-                _ => {}
             }
         }
     }

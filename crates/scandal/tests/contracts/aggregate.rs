@@ -733,7 +733,7 @@ fn file_statistics_need_no_group_visits() {
     )
     .unwrap();
     let cell = Cell::ready(t);
-    let p = Plan::groups(dtype, [4, 8].into(), |_| panic!("visited a group"))
+    let p = Plan::groups(dtype, [4, 8].into(), |_, _, _| panic!("visited a group"))
         .unwrap()
         .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
     let p = Arc::new(p);

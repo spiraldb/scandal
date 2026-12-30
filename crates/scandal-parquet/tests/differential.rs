@@ -512,7 +512,7 @@ fn footer_zones_are_scan_work() {
     );
 
     // Keep the real footer proof and make opening any rejected group observable.
-    let root = Plan::groups(plan.dtype().clone(), [2].into(), |_| {
+    let root = Plan::groups(plan.dtype().clone(), [2].into(), |_, _, _| {
         panic!("opened a row group excluded by the footer")
     })
     .unwrap()

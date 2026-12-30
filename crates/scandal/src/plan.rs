@@ -780,17 +780,21 @@ pub struct SortKey {
     pub comparator: FloatOrder,
 }
 
+/// Independent orders over a node's rows.
+#[derive(Clone)]
+pub enum Order {
+    /// Only the leading key of a sorted run orders rows independently.
+    Run(SortKey),
+    /// Look up each field's own order, if known.
+    ByField(Arc<dyn Fn(FieldOrdinal) -> Option<SortKey> + Send + Sync>),
+}
+
 /// Data about the values of a field in a node's rows. What it says about a condition is not the
 /// format's business. None if there is nothing for the field. Below a nullable struct they may count
 /// the values that a child holds where the struct is null.
 #[non_exhaustive]
 #[derive(Clone)]
 pub enum Evidence {
-    /// An ordered run. Separate declarations are independent orders.
-    /// Only the leading key orders rows independently.
-    Sorted(SortKey),
-    /// Independent orders stored with each field's statistics.
-    FieldOrder(Arc<dyn Fn(FieldOrdinal) -> Option<SortKey> + Send + Sync>),
     /// Whole-column exclusion for a necessary equality or set membership.
     Membership(FieldZones),
     /// A row proof for one bound condition.
@@ -1011,6 +1015,19 @@ impl<const R: bool> Plan<R> {
         Self::new(rows_at_most, dtype, Shape::Unopened(refine))
     }
 
+    /// Declare an independent sort order over this node's rows.
+    pub fn with_order(mut self, order: Order) -> Self {
+        self.file_metadata
+            .get_or_insert_default()
+            .orders
+            .push(order);
+        self
+    }
+
+    pub fn orders(&self) -> &[Order] {
+        self.file_metadata.as_ref().map_or(&[], |m| &m.orders)
+    }
+
     pub fn with_evidence(mut self, evidence: Evidence) -> Self {
         self.evidence.push(evidence);
         self
@@ -1201,20 +1218,22 @@ impl Plan {
         Ok(Arc::new(snapshot.with_evidence(catalog)))
     }
 
-    /// A file of row groups. The provider supplies fields and evidence only,
-    /// so the row ends certify the count without constructing any groups.
+    /// A file of dense row groups. Build each [Plan::group] lazily from
+    /// its ordinal, row count and schema. The ends certify the file count.
     pub fn groups(
         dtype: DType,
         ends: Arc<[u64]>,
-        get: impl Fn(usize) -> VortexResult<(Children, Vec<Evidence>)> + Send + Sync + 'static,
+        get: impl Fn(usize, u64, DType) -> VortexResult<Self> + Send + Sync + 'static,
     ) -> VortexResult<Self> {
         let schema = dtype.clone();
         let rows = ends.clone();
         let mut plan = Self::lazy(dtype, ends, move |i| {
-            let (fields, evidence) = get(i)?;
             let n = rows[i] - i.checked_sub(1).map_or(0, |j| rows[j]);
-            let mut group = Self::group(n, schema.clone(), fields)?;
-            group.evidence = evidence;
+            let group = get(i, n, schema.clone())?;
+            vortex_ensure!(
+                matches!(group.shape, Shape::Struct { .. }),
+                "expected row group {i}"
+            );
             Ok(Arc::new(group))
         })?;
         plan.dense = true;
@@ -1461,10 +1480,7 @@ impl<const R: bool> Plan<R> {
             Evidence::Membership(get) if membership => {
                 get(path).map(|t| (Kind::Membership, t.erase()))
             }
-            Evidence::Index(_)
-            | Evidence::Membership(_)
-            | Evidence::Sorted(_)
-            | Evidence::FieldOrder(_) => None,
+            Evidence::Index(_) | Evidence::Membership(_) => None,
         })
     }
 }

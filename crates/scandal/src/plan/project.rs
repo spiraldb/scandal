@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{
     Cell, Children, ColumnPlan, Cuts, Decode, ErasedCodec, Evidence, FieldMapping, FieldOrdinal,
-    FieldPath, FieldZones, Inputs, Opened, Piece, Plan, SchemaEvolution, Shape, Step,
+    FieldPath, FieldZones, Inputs, Opened, Order, Piece, Plan, SchemaEvolution, Shape, Step,
 };
 
 type Mapping = [FieldMapping];
@@ -163,25 +163,30 @@ impl<const R: bool> Plan<R> {
                 Evidence::Membership(get) => {
                     Evidence::Membership(zones(get, self.dtype(), ty, map))
                 }
-                Evidence::Sorted(key) => {
+                Evidence::Index(_) => continue,
+            });
+        }
+        for order in self.orders() {
+            let mapped = match order {
+                Order::Run(key) => {
                     let Some(field) = map.iter().position(|m| m.source() == Some(key.field)) else {
                         continue;
                     };
                     let mut key = *key;
                     key.field = FieldOrdinal(field);
-                    Evidence::Sorted(key)
+                    Order::Run(key)
                 }
-                Evidence::FieldOrder(get) => {
+                Order::ByField(get) => {
                     let map = map.clone();
                     let get = get.clone();
-                    Evidence::FieldOrder(Arc::new(move |field| {
+                    Order::ByField(Arc::new(move |field| {
                         let mut key = get(map.get(field.0)?.source()?)?;
                         key.field = field;
                         Some(key)
                     }))
                 }
-                Evidence::Index(_) => continue,
-            });
+            };
+            result = result.with_order(mapped);
         }
         Ok(Arc::new(result))
     }
@@ -219,9 +224,11 @@ impl ColumnPlan {
                 self.project(&required, map)?
             };
             let flags = crate::fields::all_valid(child.rows());
-            let evidence = child.evidence.clone();
-            let mut widened = Self::nullable(child, flags)?;
-            widened.evidence = evidence;
+            let mut widened = Self::nullable(child.clone(), flags)?;
+            widened.evidence.clone_from(&child.evidence);
+            for order in child.orders() {
+                widened = widened.with_order(order.clone());
+            }
             return Ok(Arc::new(widened));
         }
         self.project(ty, map)

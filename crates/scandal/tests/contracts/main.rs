@@ -191,7 +191,7 @@ fn file_bloom_can_exclude_all_groups_before_describing_them() {
     .unwrap()
     .with_membership(SevenAbsent);
     let bloom = Cell::ready(table);
-    let file = Plan::groups(schema.clone(), [10, 30].into(), |_| {
+    let file = Plan::groups(schema.clone(), [10, 30].into(), |_, _, _| {
         panic!("visited an excluded group")
     })
     .unwrap()

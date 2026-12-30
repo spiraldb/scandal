@@ -814,9 +814,13 @@ fn a_taken_read_moves_bytes_from_queue_to_flight() {
 #[test]
 fn an_unopened_file_constructs_only_the_dense_prefix() {
     let root = table(vec![ints([1], &[1], 0)]).dtype().clone();
-    let groups = Plan::groups(root.clone(), [2, 4].into(), |i| {
+    let groups = Plan::groups(root.clone(), [2, 4].into(), |i, rows, schema| {
         assert_eq!(i, 0, "unneeded group");
-        Ok((Children::resident(vec![ints([1, 2], &[2], 0)]), vec![]))
+        Plan::group(
+            rows,
+            schema,
+            Children::resident(vec![ints([1, 2], &[2], 0)]),
+        )
     })
     .unwrap();
     let file = Plan::unopened(4, root, crate::plan::Cell::ready(Arc::new(groups)));

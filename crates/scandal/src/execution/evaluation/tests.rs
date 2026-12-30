@@ -3,7 +3,7 @@ use crate::condition::{Advice, InclusiveUpper, Zone};
 use crate::plan::IntegerSum;
 use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use crate::plan::{
-    Cell, Children, Codec, Cuts, Evidence, FloatOrder, NullsOrder, Opening, Plan, Run,
+    Cell, Children, Codec, Cuts, Evidence, FloatOrder, NullsOrder, Opening, Order, Plan, Run,
     SortDirection, SortKey, Span, Step,
 };
 use crate::scan::{Config, Progress, Scan};
@@ -704,7 +704,7 @@ pub(super) fn case(seed: usize, expand: bool, pick: &mut dyn FnMut(u64) -> u64) 
         let mut plan =
             Plan::group(range.len() as u64, root.clone(), Children::resident(fields)).unwrap();
         if sorted {
-            plan = plan.with_evidence(Evidence::Sorted(SortKey {
+            plan = plan.with_order(Order::Run(SortKey {
                 field: FieldOrdinal(0),
                 direction: if descending {
                     SortDirection::Descending

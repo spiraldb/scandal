@@ -14,8 +14,8 @@ use scandal::condition::MembershipClause;
 use scandal::condition::{Membership, ZoneColumns, ZoneTable};
 use scandal::plan::FieldOrdinal;
 use scandal::plan::{
-    Cell, Children, Evidence, FieldIds, FieldPath, FloatOrder, NullsOrder, Plan, SortDirection,
-    SortKey, Step,
+    Cell, Children, Evidence, FieldIds, FieldPath, FloatOrder, NullsOrder, Order, Plan,
+    SortDirection, SortKey, Step,
 };
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
@@ -204,7 +204,7 @@ impl File {
 
     pub(crate) fn plan(self: Arc<Self>) -> VortexResult<Plan> {
         let groups = Arc::clone(&self);
-        let children = move |group| groups.group(group);
+        let children = move |group, rows, dtype| groups.group(group, rows, dtype);
         let plan = Plan::groups(self.dtype.clone(), Arc::clone(&self.row_ends), children)?;
         let schema = self.metadata().file_metadata().schema_descr().root_schema();
         let fields = schema.get_fields();
@@ -316,7 +316,7 @@ impl File {
         (!schema.fields().get(i)?.data_type().is_nested()).then_some(FieldOrdinal(i))
     }
 
-    fn group(self: &Arc<Self>, group: usize) -> VortexResult<(Children, Vec<Evidence>)> {
+    fn group(self: &Arc<Self>, group: usize, rows: u64, dtype: DType) -> VortexResult<Plan> {
         let file = Arc::clone(self);
         let fields =
             Children::typed(move |field, target| file.column(group, FieldOrdinal(field), target));
@@ -327,7 +327,6 @@ impl File {
             if file.groups.len() == 1 {
                 return Some(table);
             }
-            let rows = file.row_ends[group] - group.checked_sub(1).map_or(0, |i| file.row_ends[i]);
             let session = file.footer.session.clone();
             Some(Cell::zones(table, move |zones| {
                 let mut ctx = session.create_execution_ctx();
@@ -339,7 +338,7 @@ impl File {
                 )
             }))
         }));
-        let mut evidence = vec![zones];
+        let mut plan = Plan::group(rows, dtype, fields)?.with_evidence(zones);
         let ordinal = self.groups[group];
         let order = match &self.footer.index {
             Some(index) => index.order[ordinal].as_ref(),
@@ -396,10 +395,10 @@ impl File {
                     comparator: FloatOrder::TotalOrder,
                 })
             }) {
-                evidence.push(Evidence::Sorted(key));
+                plan = plan.with_order(Order::Run(key));
             }
         }
-        Ok((fields, evidence))
+        Ok(plan)
     }
 
     /// Direct typed decoding applies to scalar chunks. The plan maps structural fields.
