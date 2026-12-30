@@ -270,15 +270,17 @@ pub(super) fn try_eval_dict_key_group_by(
         if width < active_slots.len() {
             let ids = &mut scratch.codes;
             ids.resize(group_counts.len(), 0);
+            // Sum the counts of the original slots. The row pass only
+            // translates IDs and never updates a shared counter per row.
+            let counts = &mut aliases.groups.counts;
+            counts.fill(0);
             for (&slot, &id) in active_slots.iter().zip(&aliases.groups.rows) {
                 ids[slot] = id as usize;
+                counts[id as usize] += group_counts[slot];
             }
-            group_counts.clear();
-            group_counts.resize(width, 0);
+            group_counts.clone_from(counts);
             for row in row_slots.iter_mut() {
-                let id = ids[*row as usize];
-                *row = id as u32;
-                group_counts[id] += 1;
+                *row = ids[*row as usize] as u32;
             }
             active_slots.clear();
             active_slots.extend(0..width);

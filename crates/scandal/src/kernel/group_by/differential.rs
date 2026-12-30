@@ -158,9 +158,14 @@ fn first_preserves_order_when_dictionary_codes_alias() -> VortexResult<()> {
         let k = get_item("k", root()).bind(batch.dtype())?;
         let v = get_item("v", root()).bind(batch.dtype())?;
         let req = AggRequest::expr(v, First.bind(EmptyOptions));
-        let groups = eval_group_by_chunk(&batch, &[k], std::slice::from_ref(&req), &mut ctx)?
+        let measures = [req.clone(), AggRequest::row_count()];
+        let groups = eval_group_by_chunk(&batch, &[k], &measures, &mut ctx)?
             .execute::<StructArray>(&mut ctx)?;
         assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups.unmasked_field(2).execute_scalar(0, &mut ctx)?,
+            Scalar::from(3u64)
+        );
         let mut acc = req.func().accumulator(&req.input_dtype())?;
         for row in 0..groups.len() {
             acc.combine_partials(&groups.unmasked_field(1).execute_scalar(row, &mut ctx)?)?;
