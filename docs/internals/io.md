@@ -24,7 +24,7 @@ Late materialization defers the projected columns until the filters have run, so
 p · w  >  (1 − p) · t
 ```
 
-Table 1 evaluates this for a filter on `status` that eliminates three pages in four.
+Table 1 evaluates this for a filter on `status` that eliminates three pages in four. Throughput here is that of the link as a whole. A single request to an object store achieves much less, but it also leaves the rest of the link free for others.
 
 | Projected page | Storage | *p · w* | *(1 − p) · t* | Fetched with the filter |
 | --- | --- | ---: | ---: | --- |
@@ -42,7 +42,7 @@ We model the duration of a read as latency plus size over throughput and fit bot
 
 Concurrency is harder to observe, since an overloaded link resembles a parallel one. Sixty-four requests queued on a single connection are all in flight, although they are served one after another. We instead count the requests that complete in the time taken by the fastest, which approximates a request that met no contention. On the single connection this number stays small however many requests are queued. On an object store it grows until the bandwidth is exhausted. The host's `Config::reads` bounds the result from above.
 
-Durner et al. [1] derive request sizes and concurrency for cloud object stores from a detailed study of those services. Since ScanDAL is embedded in engines that run on hardware we have never measured, we estimate the same quantities during the scan and use prior knowledge only as a starting point.
+Durner et al. [1] study cloud object stores in detail and derive from their measurements a cost-effective request size and a model of the concurrency needed to reach a given throughput. Since ScanDAL is embedded in engines that run on hardware we have never measured, we estimate the same quantities during the scan and use prior knowledge only as a starting point.
 
 ## Coalescing
 
