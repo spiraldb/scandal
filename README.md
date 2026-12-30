@@ -149,7 +149,7 @@ Elapsed wall-time speedup over each engine’s existing reader (geometric mean p
 | TPC-H SF10 | 2.92× | 4.62× |
 <!-- END:BENCHMARKS -->
 
-Slow cases include TPC-DS Q72, Q17, Q25 and Q29 on DuckDB Parquet, from join orders DuckDB picks with ScanDAL’s estimates, Q72 and Q88 on DuckDB Vortex, and Polars’ streaming engine locally, where ScanDAL is slower on average. Full per-query wall and CPU times, methodology notes, and slower queries are in [`docs/benchmarks.html`](docs/benchmarks.html).
+Slow cases include TPC-DS Q72, Q17, Q25 and Q29 on DuckDB Parquet, from join orders DuckDB picks with ScanDAL’s estimates, Q72 and Q88 on DuckDB Vortex, and Polars’ streaming engine locally, where ScanDAL is slower on average. Full per-query wall and CPU times, methodology notes, and slower queries are in [`docs/reference/benchmarks.md`](docs/reference/benchmarks.md).
 
 ### Code size
 
