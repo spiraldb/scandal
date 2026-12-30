@@ -184,6 +184,13 @@ impl ParquetPageData {
         })
     }
 
+    pub(crate) fn wide_packed(&self) -> VortexResult<bool> {
+        HybridRleDecoder::wide_packed(
+            &self.payload[self.values_offset..],
+            self.validity.present_count(),
+        )
+    }
+
     pub(super) fn values(&self, len: usize) -> VortexResult<PageValues> {
         self.clone().into_values(0..len)
     }

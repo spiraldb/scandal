@@ -50,16 +50,25 @@ fn page(width: u8, n: usize, mix: usize) -> VortexResult<(Vec<u8>, Vec<usize>)> 
             ((seed >> 9) % 1001) & domain
         }
     };
+    let mut runs = [1, 8, 16, 32, 64];
+    let mut repeated = true;
     while codes.len() < n {
         let left = n - codes.len();
-        if mix == 0 || (mix == 2 && codes.len() % 101 == 0) {
-            let len = left.min(37);
+        if mix == 0 || (mix == 2 && repeated) {
+            repeated = false;
+            let len = left.min(if mix == 0 { 37 } else { runs[0] });
+            runs.rotate_left(1);
             let code = next();
-            bytes.push(u8::try_from(len * 2)?);
+            if len == 64 {
+                bytes.extend([128, 1]);
+            } else {
+                bytes.push(u8::try_from(len * 2)?);
+            }
             bytes.extend(&code.to_le_bytes()[..width.div_ceil(8)]);
             codes.extend(std::iter::repeat_n(code, len));
         } else {
-            let len = left.min(if mix == 1 { 496 } else { 64 });
+            repeated = true;
+            let len = left.min(if mix == 1 { 496 } else { 8 });
             bytes.push(u8::try_from(len.div_ceil(8) * 2 + 1)?);
             let start = bytes.len();
             bytes.resize(start + (width * len).div_ceil(8), 0);

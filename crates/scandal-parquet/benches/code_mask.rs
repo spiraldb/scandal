@@ -113,7 +113,7 @@ fn codes(bencher: Bencher, case: Case) {
         page.extend([0x81, 0x10]);
         if width == 12 {
             for _ in 0..N / 2 {
-                let pair = next() % 2526 | ((next() % 2526) << 12);
+                let pair = (next() % 2526) | ((next() % 2526) << 12);
                 page.extend(&pair.to_le_bytes()[..3]);
             }
         } else {

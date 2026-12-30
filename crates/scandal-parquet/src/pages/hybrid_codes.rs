@@ -88,6 +88,26 @@ impl IndexStream for HybridRleDecoder {
     }
 }
 impl HybridRleDecoder {
+    /// A byte-wide code fits the register lookup table. Wider packed
+    /// streams use bulk unpacking and the ordinary selected lookup. Runs
+    /// with repeated codes can still share one lookup across many rows.
+    pub(crate) fn wide_packed(page: &[u8], mut count: usize) -> VortexResult<bool> {
+        let Some((&width, mut input)) = page.split_first() else {
+            return Ok(false);
+        };
+        if !(9..=32).contains(&width) {
+            return Ok(false);
+        }
+        while count != 0 {
+            let (run, n) = Self::read_run(&mut input, usize::from(width), count)?;
+            if matches!(run, Run::Repeated(_)) {
+                return Ok(false);
+            }
+            count -= n;
+        }
+        Ok(true)
+    }
+
     fn decode_stream(
         page: &[u8],
         count: usize,

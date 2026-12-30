@@ -740,6 +740,7 @@ impl Program {
         base: u64,
         plan: &Arc<ColumnPlan>,
         selected: RowSet,
+        shared: bool,
         at: &Arrived<'_>,
     ) -> VortexResult<Option<Decoded>> {
         let mut ctx = self.ctx.clone();
@@ -752,6 +753,14 @@ impl Program {
             )
             && self.only_validity(index, false);
         wanted.decode = self.decode.get(index).copied().unwrap_or_default();
+        // A test and its output would both walk the same selection.
+        // Resolve it once, also when several stretches share the page.
+        if matches!(wanted.decode, crate::plan::Decode::Bytes)
+            && index < self.query.projected
+            && (shared || selected.len() < plan.rows())
+        {
+            wanted.decode = crate::plan::Decode::Default;
+        }
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
         // Select after the other tests have narrowed the page. The recipe

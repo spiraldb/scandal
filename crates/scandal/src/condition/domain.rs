@@ -31,6 +31,8 @@ pub(crate) struct Domain {
     dictionaries: Vec<Arc<Dictionary>>,
 }
 
+type CachedMask = (Weak<Proofs>, Arc<EntryMask>, Truth);
+
 /// The entries cell is local to a scan. Its condition ids, masks and
 /// projection credits live as long as the pages that share it.
 pub(crate) struct Dictionary {
@@ -38,7 +40,7 @@ pub(crate) struct Dictionary {
     pub array: Arc<ArrayRef>,
     pub(crate) strings: OnceLock<ArrayRef>,
     // A snapshot identifies both the bound condition and the generation.
-    masks: Mutex<Vec<(Weak<Proofs>, Arc<EntryMask>, Truth)>>,
+    masks: Mutex<Vec<CachedMask>>,
     /// Valid entries with their positions, for looking up the bounds of a zone.
     sorted: OnceLock<Vec<(Scalar, usize)>>,
 }

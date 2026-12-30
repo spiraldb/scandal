@@ -22,9 +22,14 @@ use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
 #[test]
 fn scan_tests_the_page_once_before_projecting_small_batches() -> VortexResult<()> {
     let session = new_scan_session();
-    for (dictionary, bound) in [(true, 3), (false, 3), (true, -1i64)] {
+    for (dictionary, bound, domain) in [
+        (true, 3, 19),
+        (false, 3, 19),
+        (true, -1i64, 19),
+        (true, 255, 509),
+    ] {
         let values = (0..4097)
-            .map(|i| (bound < 0 || i % 7 != 0).then_some(i % 19))
+            .map(|i| (bound < 0 || i % 7 != 0).then_some(i % domain))
             .collect::<Vec<Option<i64>>>();
         let input = Arc::new(Int64Array::from(values.clone())) as ArrowArrayRef;
         let batch = RecordBatch::try_from_iter([("x", input)]).unwrap();
@@ -88,7 +93,10 @@ fn scan_tests_the_page_once_before_projecting_small_batches() -> VortexResult<()
             PLAIN.take()
         };
         // An all-true domain can prove the predicate before the page lands.
-        if bound >= 0 {
+        if domain > 256 {
+            assert_eq!(tested, 0);
+            assert_eq!(UNPACKED.get(), values.iter().flatten().count());
+        } else if bound >= 0 {
             assert_eq!(
                 tested,
                 values.iter().flatten().count(),

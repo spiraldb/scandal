@@ -455,8 +455,9 @@ impl Codec for Pages {
         let compression = chunk.meta().compression();
         let mut codes = CodeRun::new(selected, run.projected(), ctx.allocator());
         let mut acc = None;
-        let mut chunks = vec![];
+        let mut retained = vec![];
         let encoded = run.reads_page_bytes();
+        let mut unpack = self.codes;
         let dtype = if self.codes {
             &self.dtype
         } else {
@@ -493,12 +494,8 @@ impl Codec for Pages {
             let page = ParquetPageData::from_page(decoded, &chunk.column)?;
             let from = usize::try_from(rows.start)?;
             if encoded {
-                let array = ParquetPage::try_new(page.sliced(from), dtype.clone(), mask.len())?;
-                chunks.push(if mask.all_true() {
-                    array
-                } else {
-                    array.filter(mask)?
-                });
+                unpack = unpack && page.wide_packed()?;
+                retained.push((page, from, mask));
                 continue;
             }
             let filter = (!mask.all_true()).then_some(&mask);
@@ -517,6 +514,21 @@ impl Codec for Pages {
                 .append_page(&page, filter)?;
         }
         if encoded {
+            if unpack {
+                for (page, from, mask) in retained {
+                    codes.append(page.into_values(from..from + mask.len())?, mask)?;
+                }
+                return codes.finish(&self.dtype);
+            }
+            let mut chunks = Vec::with_capacity(retained.len());
+            for (page, from, mask) in retained {
+                let array = ParquetPage::try_new(page.sliced(from), dtype.clone(), mask.len())?;
+                chunks.push(if mask.all_true() {
+                    array
+                } else {
+                    array.filter(mask)?
+                });
+            }
             let array = if chunks.len() == 1 {
                 chunks.pop().vortex_expect("one chunk")
             } else {
