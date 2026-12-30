@@ -3,6 +3,26 @@
 use super::*;
 
 impl File {
+    pub(super) fn retire_maps(&self, strips: Range<usize>, late: Option<&Program>, delivery: bool) {
+        for j in strips {
+            for maps in self.maps(j) {
+                let left = if delivery {
+                    &maps.delivering
+                } else {
+                    &maps.left
+                };
+                if left.fetch_sub(1, AcqRel) == 1 {
+                    self.tables.lock().bounds.retire(&maps.range, late);
+                    if late.is_some() {
+                        for table in &maps.cold {
+                            table.args.lock().clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
         push(((self.g, op), None), r)
     }
@@ -42,7 +62,6 @@ impl File {
         fields: &mut Fields,
         ranked: bool,
         i: usize,
-        hits: Option<RowSet>,
     ) -> VortexResult<()> {
         let program = &d.program;
         let Strip {
@@ -54,9 +73,7 @@ impl File {
         if strip.decided().is_some() {
             return Ok(());
         }
-        if let Some(hits) = hits {
-            state.0 = state.0.intersect(&hits);
-        }
+        self.review(d, i, &mut state, false)?;
         while !state.0.is_empty() && !state.1.is_empty() {
             let Some((best, ticket)) = self.pick(d, i, &mut state, Some(fields)) else {
                 return Ok(());
@@ -67,24 +84,24 @@ impl File {
             let id = state.1[best];
             if !state.2[id.0 as usize].entries {
                 self.dictionary(d, i, id, &mut state.0)?;
+                let (live, _, seen, ..) = &mut *state;
+                seen[id.0 as usize].restrict(live);
             }
             if self.g == 0 && i == 0 {
                 d.records.order[state.1.len() - 1].store(id.0 as usize + 1, Relaxed);
             }
-            state.1.remove(best);
             let test = program.query.conditions.get(id);
             // Ranking is itself the last exact key test. Buying the keys
             // twice also conceals the last round of reads from overlap.
             if d.top.is_some()
                 && test.is_advice()
-                && (state.1.is_empty()
+                && (state.1.len() == 1
                     || id == program.query.conditions.iter().last().unwrap().id())
             {
+                state.1.remove(best);
                 continue;
             }
-            let needed = state
-                .0
-                .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+            let needed = state.2[id.0 as usize].needed(&state.0).clone();
             drop(state);
             return self.require(
                 d,
@@ -133,8 +150,8 @@ impl File {
                             || page.rows.start >= strip.rows.start
                                 && page.rows.end <= strip.rows.end
                                 && self.inputs[col][j]
-                                    .slot
                                     .lock()
+                                    .input
                                     .as_ref()
                                     .is_some_and(Inputs::resident_array)
                     })
@@ -334,14 +351,12 @@ impl File {
         drop(state);
         drop(cancelled);
         drop(replaced);
-        let end = if last { self.by_strip.len() } else { i + 1 };
-        for j in i..end {
-            for maps in self.maps(j) {
-                if maps.left.fetch_sub(1, AcqRel) == 1 {
-                    self.tables.lock().bounds.retire(&maps.range);
-                }
-            }
-        }
+        let late = (d.streaming() && d.speculative).then_some(&d.program);
+        self.retire_maps(
+            i..if last { self.by_strip.len() } else { i + 1 },
+            late,
+            false,
+        );
         for (col, run) in ready {
             for j in run {
                 let page = &cols[col].2[j];
@@ -363,7 +378,7 @@ impl File {
                 if d.program.winner_only(col) {
                     // Borrow any provisional slots before releasing the hint.
                     let input = self.page_input(col, j, Some(&self.live_rows(page)))?;
-                    let previous = self.inputs[col][j].slot.lock().replace(input);
+                    let previous = self.inputs[col][j].lock().input.replace(input);
                     drop(previous);
                 }
                 page.require(

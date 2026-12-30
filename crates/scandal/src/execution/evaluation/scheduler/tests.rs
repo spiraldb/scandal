@@ -1652,8 +1652,7 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
     };
     let program = Program::new(plan, query, crate::session::new_scan_session())?;
     let mut tables = plan::Tables::default();
-    let catalog = catalog::Catalog::new(program.plan.clone(), Scope::default(), 0, None);
-    assert!(!catalog.excludes(&program, 0..2, &mut tables)?);
+    program.judge(&mut tables)?;
     let column = |i| {
         program
             .query
@@ -1687,31 +1686,14 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
     bound.store(2, Relaxed);
     let last = program.judge(&mut tables)?;
     assert_eq!(ZONES.get() - before, 3);
-    assert!(first.1[1].2.is_empty());
-    assert_eq!(last.1[1].2.len(), 2);
+    assert!(first[1].0.reject.is_empty());
+    assert_eq!(last[1].0.reject.len(), 2);
     Ok(())
 }
 
 #[test]
 fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
-    let plan = table(vec![ints(0..100, &[100], 0)]);
-    let bound = Arc::new(AtomicI64::new(101));
-    let read = bound.clone();
-    let hint = dynamic(
-        CompareOperator::Lt,
-        move || Some(read.load(Relaxed).into()),
-        DType::Primitive(PType::I64, NonNullable),
-        true,
-        vortex_expr::col("a"),
-    );
-    let query = Query {
-        rows: None,
-        ordered: false,
-        filter: None,
-        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
-        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
-    };
-    let mut program = Program::new(plan, query, crate::session::new_scan_session())?;
+    let (mut program, bound) = moving_bound(table(vec![ints(0..100, &[100], 0)]), 102)?;
     program.prepare_rates();
     let test = program.query.conditions.get(ConditionId(0));
     let before = test.generation();
@@ -1732,10 +1714,8 @@ fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
-    let plan = table(vec![ints(0..100, &[100], 0)]);
-    let bound = Arc::new(AtomicI64::new(102));
+fn moving_bound(plan: Arc<Plan>, limit: i64) -> VortexResult<(Program, Arc<AtomicI64>)> {
+    let bound = Arc::new(AtomicI64::new(limit));
     let read = bound.clone();
     let hint = dynamic(
         CompareOperator::Lt,
@@ -1751,8 +1731,16 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
         wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let session = crate::session::new_scan_session();
-    let scan = Program::new(plan, query, session.clone())?.drive(Config::new(session), false)?;
+    Ok((
+        Program::new(plan, query, crate::session::new_scan_session())?,
+        bound,
+    ))
+}
+
+#[test]
+fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
+    let (program, bound) = moving_bound(table(vec![ints(0..100, &[100], 0)]), 102)?;
+    let scan = program.drive(Config::new(crate::session::new_scan_session()), false)?;
     let mut driver = scan.driver().unwrap();
     while !matches!(scan.step(&mut driver, &|| 1)?, Progress::Idle) {}
     let root = scan.root.load_full().unwrap();
@@ -1765,9 +1753,10 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
         vec![id],
         vec![Seen {
             generation: c.generation(),
-            entries: false,
+            ..Default::default()
         }],
         None,
+        Default::default(),
     );
     bound.store(101, Relaxed);
     let version = c.generation();
@@ -1778,7 +1767,7 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
     file.pick(d, 0, &mut state, None);
     assert!(state.1.is_empty());
     assert_eq!(d.program.rates[&Work(goal)].get(version).opportunities, 2);
-    assert_eq!(state.2[0].generation, version);
+    assert_ne!(state.2[0].generation, version, "pricing is not a verdict");
     Ok(())
 }
 

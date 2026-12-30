@@ -144,3 +144,97 @@ fn only_live_key_pages_are_needed_before_payload() -> VortexResult<()> {
     assert!(scan.next_read(2, None).is_none());
     Ok(())
 }
+
+#[test]
+fn tighten_between_any_two_turns() -> VortexResult<()> {
+    let values = [3i64, 1, 2, 0, 6, 7, 4, 5];
+    let key = Arc::try_unwrap(ints(values, &[8], 1024)).ok().unwrap();
+    let session = crate::session::new_scan_session();
+    let zones = ZoneTable::from_zones(
+        key.dtype().clone(),
+        [4, 8].into(),
+        &[0_i64, 4].map(|lo| Zone {
+            min: Some(lo.into()),
+            upper: Some(InclusiveUpper((lo + 3).into())),
+            ..Default::default()
+        }),
+        &mut ExecutionCtx::new(session.clone()),
+    )?;
+    let payload = ints(0..8, &[8], 0);
+    let child = table(vec![payload.clone(), ints(values, &[8], 1024)]);
+    let bounds = Cell::ready(zones);
+    let direct = table(vec![payload, Arc::new(key.with_zones(bounds.clone()))]);
+    let catalog = Arc::new(
+        Plan::concat(child.dtype().clone(), vec![child])?
+            .with_field_zones(move |path| (path == [FieldOrdinal(1)]).then(|| bounds.clone())),
+    );
+    for (old, new, projected) in [
+        (8, 4, false),
+        (8, 0, false),
+        (8, 2, true),
+        (6, 3, true),
+        (6, 4, true),
+        (4, 1, true),
+    ] {
+        let plan = if new < 2 { &catalog } else { &direct };
+        for change in 0.. {
+            let bound = Arc::new(AtomicI64::new(old));
+            let read = bound.clone();
+            let hint = dynamic(
+                CompareOperator::Lt,
+                move || Some(read.load(Relaxed).into()),
+                DType::Primitive(PType::I64, NonNullable),
+                true,
+                vortex_expr::col("b"),
+            );
+            let query = Query {
+                filter: None,
+                rows: None,
+                ordered: false,
+                wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+                emit: Path::project(
+                    plan.dtype(),
+                    vec![FieldOrdinal(usize::from(projected)).into()],
+                )?,
+            };
+            let scan = Program::new(plan.clone(), query, session.clone())?
+                .drive(Config::new(session.clone()), false)?;
+            let mut worker = scan.driver().unwrap();
+            let root = scan.root.load_full().unwrap();
+            let d = root.as_ref().as_ref().unwrap();
+            let test = d.program.query.conditions.get(ConditionId(0));
+            let mut rows = vec![];
+            let mut turn = 0;
+            loop {
+                if turn == change {
+                    bound.store(new, Relaxed);
+                }
+                turn += 1;
+                match scan.step(&mut worker, &|| 1)? {
+                    Progress::Idle => {
+                        let read = scan.next_read(1, None).unwrap();
+                        assert!(projected || read.span().offset == 0);
+                        read.land(1, Ok(vec![0].into()));
+                    }
+                    Progress::Continue => (),
+                    Progress::Output(batch) => rows.extend(batch.positions()),
+                    Progress::Done => break,
+                }
+            }
+            let limit = if test.revision() == 0 { old } else { new };
+            let expected: Vec<_> = (0..8).filter(|&i| values[i as usize] < limit).collect();
+            assert_eq!(rows, expected, "{old} -> {new} at {change}");
+            let stats = scan.stats();
+            if !projected {
+                assert_eq!((stats.values_tested, stats.column_work[1][0]), (0, 0));
+                let rate = d.program.rates[&Work(Goal::Test(test.id()))].get(test.revision());
+                assert_eq!(rate.trials, 0);
+            }
+            assert!(stats.values_tested <= 4 * (u64::from(old == 6) + u64::from(limit % 4 != 0)));
+            if change >= turn {
+                break;
+            }
+        }
+    }
+    Ok(())
+}

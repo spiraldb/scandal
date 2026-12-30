@@ -758,11 +758,11 @@ fn dynamic_bound_tightens() -> VortexResult<()> {
     };
     let zones = ZoneTable::try_new(field, [10, 20, 30].into(), columns, &mut ctx)?;
     let before = condition.zones(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;
-    assert!(before.proven_true.is_empty());
+    assert_eq!(before.proven_true.to_runs_vec(), [0..30]);
     assert!(before.proven_false.is_empty());
     bound.store(15, Atomic::SeqCst);
     let after = condition.zones(&[(&FieldOrdinal(0).into(), &zones)], &mut ctx)?;
-    assert!(after.proven_true.is_empty());
+    assert_eq!(after.proven_true.to_runs_vec(), [0..10]);
     assert_eq!(after.proven_false.to_runs_vec(), [20..30]);
     Ok(())
 }

@@ -1111,7 +1111,8 @@ impl RowSet {
 
     fn difference_runs(a: &[Range<u64>], b: &[Range<u64>]) -> Vec<Range<u64>> {
         let mut out = Vec::with_capacity(a.len());
-        let mut j = 0;
+        // The left side may be a single stretch near the end of a file.
+        let mut j = b.partition_point(|r| r.end <= a[0].start);
         walked!(a.len());
         for run in a {
             let mut cur = run.start;

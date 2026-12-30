@@ -169,9 +169,10 @@ pub(crate) struct Proofs {
     nulls: SmallVec<[OnceLock<Option<bool>>; 1]>,
 }
 
-/// A temporary decision over the requested range, for the reader audit.
-#[derive(Default)]
+/// Rejections are permanent. Acceptances apply only to this generation.
+#[derive(Clone, Default)]
 pub struct Conclusion {
+    pub generation: Generation,
     pub(crate) reject: RowSet,
     pub(crate) accept: RowSet,
 }
@@ -567,6 +568,7 @@ impl Condition {
             })
         {
             return Ok(Conclusion {
+                generation: p.generation,
                 reject: RowSet::from_range(rows),
                 ..Default::default()
             });
@@ -619,13 +621,14 @@ impl Condition {
                 .outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?
                 .decision()
             {
-                Some(true) if !self.is_advice => append(&mut yes, at, end),
+                Some(true) => append(&mut yes, at, end),
                 Some(false) => append(&mut no, at, end),
                 _ => {}
             }
             at = end;
         }
         Ok(Conclusion {
+            generation: p.generation,
             reject: RowSet::from_ranges(no),
             accept: RowSet::from_ranges(yes),
         })

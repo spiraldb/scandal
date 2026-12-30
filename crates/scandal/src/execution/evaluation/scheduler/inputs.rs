@@ -154,9 +154,9 @@ impl File {
             let column = &self.cols[col];
             let key = column.0;
             let page = &column.2[i];
-            let slot = &self.inputs[col][i].slot;
+            let slot = &self.inputs[col][i];
             let mut guard = slot.lock();
-            let Some(input) = guard.as_ref() else {
+            let Some(input) = guard.input.as_ref() else {
                 assert!(!open);
                 continue;
             };
@@ -172,7 +172,7 @@ impl File {
                 drop(guard);
                 let live = self.live_rows(page);
                 guard = slot.lock();
-                let input = guard.as_mut().unwrap();
+                let input = guard.input.as_mut().unwrap();
                 let n = page.rows.end - page.rows.start;
                 if !live.is_empty() && live.len() < n {
                     let mut spans = vec![];
@@ -208,7 +208,7 @@ impl File {
                 &mut pending,
                 open.then_some(((self.g, goal), None)),
                 i,
-                &guard.as_ref().unwrap().args,
+                &guard.input.as_ref().unwrap().args,
             );
         }
         // Publish passive inputs with their buyer so a pull can cover
@@ -240,14 +240,14 @@ impl File {
         let column = &self.cols[col];
         let (mut tried, mut saved) = (0, 0);
         let facts = self.proofs.load();
-        let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
+        let accepted = &facts.as_ref().unwrap()[id.0 as usize].0.accept;
         for j in covering(column, &self.strips[i].0) {
             let page = &column.2[j].rows;
             if !live.overlaps_range(page.clone()) {
                 continue;
             }
-            let slot = self.inputs[col][j].slot.lock();
-            let Some(input) = slot.as_ref().filter(|p| p.finer.is_none()) else {
+            let slot = self.inputs[col][j].lock();
+            let Some(input) = slot.input.as_ref().filter(|p| p.finer.is_none()) else {
                 continue;
             };
             let Shape::Dict { values, .. } = input.plan.shape() else {
@@ -291,15 +291,15 @@ impl File {
         Ok(saved as f64 / tried.max(1) as f64)
     }
 
-    pub(super) fn undecided(&self, range: &Range<u64>, tests: &Tests, id: ConditionId) -> RowSet {
+    pub(super) fn undecided(&self, range: &Range<u64>, tests: &Answers, id: ConditionId) -> RowSet {
         let mut before = RowSet::from_range(range.clone());
         if let Some(rows) = &self.selected {
             before = before.intersect(rows)
         }
-        for (_, _, reject) in tests {
-            before = before.difference(reject)
+        for (proof, ..) in tests {
+            before = before.difference(&proof.reject)
         }
-        before.difference(&tests[id.0 as usize].1)
+        before.difference(&tests[id.0 as usize].0.accept)
     }
 
     pub(super) fn apply_entries(
@@ -333,7 +333,6 @@ impl File {
         (index, buy): ((usize, usize), &Arc<Purchase>),
         now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
-        let strip = self.strip(i);
         let Some(maps) = self.by_strip[i][index.0].upgrade() else {
             return Ok(());
         };
@@ -361,7 +360,7 @@ impl File {
                 // stretch alone may see none of the pages it rules out.
                 let started = now();
                 let previous = self.proofs.load();
-                let tests = &previous.as_ref().unwrap().1;
+                let tests = previous.as_ref().unwrap();
                 let before = self.undecided(range, tests, id);
                 let inputs = std::mem::take(&mut *args.lock());
                 let read = |s: &Address| io::bytes(&inputs, s);
@@ -373,36 +372,22 @@ impl File {
                         let answer = value
                             .downcast_ref::<crate::plan::Candidates>()
                             .ok_or_else(|| vortex_err!("unexpected index result type"))?;
-                        let answers = &mut Arc::make_mut(&mut tables.answers).1;
-                        let (_, accept, reject) = &mut answers[id.0 as usize];
-                        answer.apply(range, accept, reject)?;
+                        let proof = &mut Arc::make_mut(&mut tables.answers)[id.0 as usize].0;
+                        answer.apply(range, &mut proof.accept, &mut proof.reject)?;
+                        tables.excluded = tables
+                            .excluded
+                            .union(&tables.answers[id.0 as usize].0.reject);
                         Some(tables.answers.clone())
                     } else {
                         None
                     }
                 } else if let Some(table) = program.table(cell, &at) {
-                    if let Some((_, offset)) = owner {
-                        // Catalog zones and membership remain in their original
-                        // coordinates, even for a file that fills only part of a zone.
-                        let test = program.query.conditions.get(id);
-                        let zones = [(&program.query.columns[*col].path, table.as_ref())];
-                        let proof = test.prove_in(
-                            0,
-                            *offset..*offset + self.rows,
-                            &zones,
-                            &mut program.ctx.clone(),
-                        )?;
-                        let (_, accept, reject) =
-                            &mut Arc::make_mut(&mut tables.answers).1[id.0 as usize];
-                        *accept = accept.union(&proof.accept.shifted_back(*offset));
-                        *reject = reject.union(&proof.reject.shifted_back(*offset));
-                        Some(tables.answers.clone())
-                    } else {
-                        tables
-                            .bounds
-                            .push((range.clone(), vec![(*col, table, *kind)]));
-                        Some(program.judge(&mut tables)?)
-                    }
+                    // Keep catalog coordinates so tighter bounds can ask the same table again.
+                    tables.bounds.push_at(
+                        (range.clone(), vec![(*col, table, *kind)]),
+                        owner.as_ref().map_or(0, |(_, offset)| *offset),
+                    );
+                    Some(program.judge(&mut tables)?)
                 } else {
                     None
                 };
@@ -417,16 +402,21 @@ impl File {
                     return Ok(());
                 }
                 if let Some(next) = next {
-                    let (_, accept, reject) = &next.1[id.0 as usize];
-                    rejected = before.intersect(reject).len();
-                    decided = before.len() - before.difference(reject).difference(accept).len();
+                    let proof = &next[id.0 as usize].0;
+                    rejected = before.intersect(&proof.reject).len();
+                    decided = before.len()
+                        - before
+                            .difference(&proof.reject)
+                            .difference(&proof.accept)
+                            .len();
                     self.proofs.store(Some(next));
                 }
                 installed.store(true, Release);
                 drop(tables);
                 let elapsed = now().saturating_sub(started);
                 Event::map_ns.add(elapsed);
-                if !before.is_empty() {
+                if !before.is_empty() && buy.version == program.query.conditions.get(id).revision()
+                {
                     let rows = before.len() as f64;
                     let age = program.rates[&Work(Goal::Test(id))]
                         .get(buy.version)
@@ -440,16 +430,7 @@ impl File {
                 }
             }
         }
-        let mut state = strip.state.lock();
-        let facts = self.proofs.load();
-        let tests = &facts.as_ref().unwrap().1;
-        for (_, _, reject) in tests {
-            state.0 = state.0.difference(reject)
-        }
-        let (live, pending, ..) = &mut *state;
-        pending.retain(|id| !live.difference(&tests[id.0 as usize].1).is_empty());
-        drop(state);
-        self.choose(d, push, fields, false, i, None)
+        self.choose(d, push, fields, false, i)
     }
 }
 
