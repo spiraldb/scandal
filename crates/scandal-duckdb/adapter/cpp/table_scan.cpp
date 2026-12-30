@@ -639,7 +639,14 @@ void TableScanPushdownComplexFilter(ClientContext &,
     const auto &bind = bind_data->Cast<TableScanBindData>();
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
+    // DuckDB can offer inferred conjuncts before their source predicates.
+    // Only the finished filter plan establishes their evaluation order.
+    const bool unordered = filters.size() > 1;
     for (auto iter = filters.begin(); iter != filters.end();) {
+        if (unordered && (*iter)->CanThrow()) {
+            ++iter;
+            continue;
+        }
         if (!bind.source->position.empty() && UsesPosition(get, **iter)) {
             if (duckdb_position_expression(ffi_bind, reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
                 iter = filters.erase(iter);

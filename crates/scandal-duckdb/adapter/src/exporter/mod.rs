@@ -9,6 +9,7 @@ mod chunked;
 mod constant;
 mod decimal;
 mod dict;
+pub(crate) mod expressions;
 mod extension;
 mod fixed_size_list;
 mod list;
@@ -50,18 +51,18 @@ use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 
-use crate::convert::opaque::{Bound, Call};
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::ReusableDict;
 use crate::duckdb::VectorRef;
 use crate::duckdb::duckdb_vector_size;
-use std::sync::Arc;
+use expressions::{Expressions, OutputExpr};
 
 pub struct ArrayExporter {
     ctx: ExecutionCtx,
     /// Columns DuckDB requested to read from file. If empty, it's a zero-column
     /// projection and should be handled accordingly, see ArrayExporter::export.
     fields: Vec<Box<dyn ColumnExporter>>,
+    expressions: Option<Expressions>,
     base_offset: usize,
     array_len: usize,
     remaining: usize,
@@ -90,7 +91,7 @@ impl ArrayExporter {
 
     pub(crate) fn project(
         mut array: ArrayRef,
-        calls: &[Option<Arc<Bound>>],
+        calls: &[OutputExpr],
         cache: &ConversionCache,
         mut ctx: ExecutionCtx,
     ) -> VortexResult<Self> {
@@ -120,7 +121,7 @@ impl ArrayExporter {
         array: &StructArray,
         base_offset: usize,
         len: usize,
-        calls: &[Option<Arc<Bound>>],
+        calls: &[OutputExpr],
         cache: &ConversionCache,
         mut ctx: ExecutionCtx,
     ) -> VortexResult<Self> {
@@ -131,23 +132,15 @@ impl ArrayExporter {
                 .execute_mask(array.len(), &mut ctx)?
                 .all_true()
         );
+        let expressions = Expressions::new(calls, array)?;
         let fields = array
             .iter_unmasked_fields()
-            .enumerate()
-            .map(|(idx, field)| {
-                if let Some(Some(call)) = calls.get(idx) {
-                    let inputs = field.clone().execute::<StructArray>(&mut ctx)?;
-                    let columns = inputs.iter_unmasked_fields().cloned().collect();
-                    return Ok(Box::new(Call::new(call, columns, cache, &mut ctx)?)
-                        as Box<dyn ColumnExporter>);
-                }
-                new_array_exporter(field.clone(), cache, &mut ctx)
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
-
+            .map(|field| new_array_exporter(field.clone(), cache, &mut ctx))
+            .collect::<VortexResult<_>>()?;
         Ok(Self {
             ctx,
             fields,
+            expressions,
             base_offset,
             array_len: len,
             remaining: len,
@@ -178,6 +171,13 @@ impl ArrayExporter {
             return Ok(false);
         }
 
+        let position = self.base_offset + (self.array_len - self.remaining);
+        let chunk_len = duckdb_vector_size().min(self.remaining);
+        self.remaining -= chunk_len;
+        if let Some(expressions) = &mut self.expressions {
+            expressions.export(&self.fields, position, chunk_len, chunk, &mut self.ctx)?;
+            return Ok(true);
+        }
         let zero_projection = self.fields.is_empty();
 
         // file_row_number column is already populated in scan construction
@@ -186,10 +186,6 @@ impl ArrayExporter {
         if !zero_projection && chunk_cols != expected_cols {
             vortex_bail!("Expected {expected_cols} columns in output chunk, got {chunk_cols}");
         }
-
-        let position = self.base_offset + (self.array_len - self.remaining);
-        let chunk_len = duckdb_vector_size().min(self.remaining);
-        self.remaining -= chunk_len;
 
         // If DuckDB requests a zero-column projection for count(*),
         // its planner tries to get any column:

@@ -32,13 +32,13 @@ use crate::duckdb::duckdb_vector_size;
 use vortex::session::VortexSession;
 
 pub(crate) use self::readers::Reader;
-use crate::convert::opaque::{Bound, DuckScalar};
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::TableInitInput;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
+use crate::exporter::expressions::OutputExpr;
 use crate::native_io::ReaderScan;
 use crate::registration::Source;
 use crate::table_function::Cardinality;
@@ -120,7 +120,7 @@ pub(crate) struct TableGlobalState {
     max_threads: u64,
     session: VortexSession,
     sums: Vec<(usize, bool)>,
-    calls: Vec<Option<Arc<Bound>>>,
+    calls: Vec<OutputExpr>,
 }
 
 impl TableGlobalState {
@@ -191,21 +191,10 @@ pub(crate) fn table_scan_init_global(
             })
         })
         .collect::<Vec<_>>();
-    let mut calls = Vec::new();
-    if !table.bind.has_reduction() && table.bind.unnest.is_none() {
-        for (idx, &slot) in output.iter().enumerate() {
-            if let Some(field) = table.bind.columns.get(usize::try_from(slot)?)
-                && let Some(expr) = &field.projection_expr
-                && let Some(call) = expr.as_opt::<DuckScalar>()
-            {
-                calls.resize(idx + 1, None);
-                calls[idx] = Some(Arc::clone(call));
-            }
-        }
-    }
+    let (inputs, calls) = OutputExpr::plan(&table.bind, output)?;
     let engine = table
         .source
-        .start(init_input, output, output_limit, ordered)?;
+        .start(init_input, output, output_limit, ordered, inputs)?;
     Ok(TableGlobalState {
         max_threads: if matches!(engine, Engine::Metadata(_)) {
             1

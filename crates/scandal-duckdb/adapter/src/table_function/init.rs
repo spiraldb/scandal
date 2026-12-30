@@ -252,6 +252,7 @@ pub(crate) fn bind_output(
     use_scandal: bool,
     output_columns: &[u64],
     projection_ids: &[u64],
+    inputs: Option<Expression>,
 ) -> VortexResult<(Filter, Option<BoundExpression>, Emit, Option<usize>)> {
     let bind_data = init_input.bind_data();
     let rows = !bind_data.has_reduction();
@@ -282,27 +283,6 @@ pub(crate) fn bind_output(
     } else {
         None
     };
-
-    // A terminal DuckDB call consumes its arguments in the exporter so
-    // the executor writes directly into the caller's output vector.
-    if rows && bind_data.pinned_reader && expansion.is_none() {
-        for &slot in output_columns {
-            let idx = usize::try_from(slot)?;
-            if let Some(field) = columns.get(idx)
-                && let Some(expr) = &field.projection_expr
-                && expr.is::<crate::convert::opaque::DuckScalar>()
-            {
-                let args = pack(
-                    expr.children()
-                        .iter()
-                        .enumerate()
-                        .map(|(i, arg)| (i.to_string(), arg.clone())),
-                    false.into(),
-                );
-                columns.to_mut()[idx].projection_expr = Some(args);
-            }
-        }
-    }
 
     // Aggregate GETs already absorbed their filters and reindexed their slots.
     let mut predicates = Cow::Borrowed(&bind_data.filters);
@@ -337,7 +317,12 @@ pub(crate) fn bind_output(
     let Projection {
         projection,
         file_row_number_column_pos,
-    } = if rows {
+    } = if let Some(projection) = inputs {
+        Projection {
+            projection,
+            file_row_number_column_pos: None,
+        }
+    } else if rows {
         Projection::new(
             ProjectionInput {
                 column_ids: output_columns,
@@ -405,6 +390,7 @@ pub fn init_scan(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         false,
         init_input.column_ids(),
         init_input.projection_ids(),
+        None,
     )?;
     let projection = match &emit {
         Emit::Project(expr) => expr.clone(),

@@ -1,6 +1,6 @@
 //! Parity and EXPLAIN checks for float arithmetic, grouped SUM(BIGINT)/SUM_NO_OVERFLOW,
 //! GROUP BY constant + column (CB-Q34 pattern), Top-K ordering,
-//! zone proofs, and intentionally unpushed ILIKE / integer arithmetic.
+//! zone proofs, ILIKE and checked integer arithmetic.
 
 use super::{Database, VortexResult, assert_same, rows, tempdir};
 
@@ -46,9 +46,7 @@ fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> 
             assert_same(&conn, &source, query)?;
         }
 
-        // Non-ASCII ILIKE must NOT be pushed (utf8proc_tolower vs Unicode simple case folding).
-        // DuckDB may still attach an advisory range bound in `Filters`, so verify `~~*` remains
-        // in DuckDB's own FILTER operator above the scan.
+        // Non-ASCII ILIKE uses DuckDB case folding inside the scan.
         for query in [
             "SELECT COUNT(*), SUM(id) FROM {t} WHERE s ILIKE 'istanbul'",
             "SELECT COUNT(*), SUM(id) FROM {t} WHERE s ILIKE 's'",
@@ -56,14 +54,13 @@ fn float_arithmetic_pushed_and_ilike_and_checked_int_arithmetic_stay_exact() -> 
             let explain = format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &source));
             let plan = format!("{:?}", rows(&conn, &explain)?);
             assert!(
-                plan.contains("~~*"),
-                "{format} unexpectedly pushed ILIKE for `{query}`: {plan}"
+                plan.contains("scandal.duckdb.scalar"),
+                "{format} did not push ILIKE for `{query}`: {plan}"
             );
             assert_same(&conn, &source, query)?;
         }
 
-        // Integer checked arithmetic must NOT be pushed so OR short-circuiting and
-        // AND guard filter ordering never trip Vortex overflow errors on INT64_MAX.
+        // Neither the OR branch nor the AND guard may overflow on INT64_MAX.
         for query in [
             "SELECT COUNT(*) FROM {t} WHERE flag = 1 OR a + 10 > 0",
             "SELECT COUNT(*) FROM {t} WHERE a < 100 AND a + 10 > 0",

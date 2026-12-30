@@ -6,6 +6,7 @@ use vortex::array::session::SessionRegisterExt;
 use vortex::error::{VortexResult, vortex_ensure};
 use vortex::session::VortexSession;
 
+use crate::convert::opaque::DuckScalar;
 use scandal::format::{Formats, Source as FormatSource};
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
@@ -80,7 +81,7 @@ impl TableScan {
 impl crate::DatabaseRef {
     /// Install all readers and their table functions in this database.
     pub fn register_formats(&self, session: VortexSession, formats: Formats) -> VortexResult<()> {
-        session.register_scalar_fn(crate::convert::opaque::DuckScalar);
+        session.register_scalar_fn(DuckScalar);
         let functions = formats.functions()?;
         for (stem, format) in &functions {
             vortex_ensure!(

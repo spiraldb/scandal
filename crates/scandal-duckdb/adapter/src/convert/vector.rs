@@ -314,13 +314,13 @@ pub fn flat_vector_to_vortex(vector: &VectorRef, len: usize) -> VortexResult<Arr
             Ok(ExtensionArray::try_new(wkb_type, wkb_values.into_array())?.into_array())
         }
         DUCKDB_TYPE::DUCKDB_TYPE_BOOLEAN => {
-            let data = vector.as_slice_with_len::<bool>(len);
-
-            Ok(BoolArray::new(
-                BitBuffer::from(data),
-                vector.validity_ref(data.len()).to_validity(),
-            )
-            .into_array())
+            let validity = vector.validity_ref(len);
+            let data = unsafe { crate::cpp::duckdb_vector_get_data(vector.as_ptr()) }.cast::<u8>();
+            let bits = BitBuffer::from_iter((0..len).map(|i| {
+                // SAFETY: only valid lanes contain initialized Boolean values.
+                validity.is_valid(i) && unsafe { data.add(i).read() != 0 }
+            }));
+            Ok(BoolArray::new(bits, validity.to_validity()).into_array())
         }
         DUCKDB_TYPE::DUCKDB_TYPE_TINYINT => Ok(vector_as_slice::<i8>(vector, len)),
         DUCKDB_TYPE::DUCKDB_TYPE_SMALLINT => Ok(vector_as_slice::<i16>(vector, len)),

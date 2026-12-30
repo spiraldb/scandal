@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A bound DuckDB scalar with one argument per distinct scan column.
 
-use std::cell::RefCell;
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
@@ -11,7 +10,7 @@ use scandal::plan::{Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId
 use vortex::array::arrays::ChunkedArray;
 use vortex::array::kernel::SupportsFn;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex::dtype::{DType, Nullability};
+use vortex::dtype::{DType, Nullability, StructFields};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::expr::Expression;
 use vortex::proto::dtype as pb;
@@ -25,7 +24,7 @@ use crate::duckdb::{
     self, DataChunk, ExpressionRef, LogicalType, Vector, VectorRef, check_vx_error,
     duckdb_vector_size,
 };
-use crate::exporter::{ColumnExporter, ConversionCache, new_array_exporter};
+use crate::exporter::{ConversionCache, new_array_exporter};
 use crate::projection::DuckdbField;
 
 #[derive(Clone, Debug)]
@@ -35,7 +34,8 @@ pub(crate) struct DuckScalar;
 pub(crate) struct Bound {
     tree: Vec<u8>,
     inputs: Vec<DType>,
-    output: DType,
+    // A terminal call exports its inputs. Only scan consumers need a Vortex result type.
+    output: Option<DType>,
     can_throw: bool,
     strict: bool,
     name: String,
@@ -55,8 +55,8 @@ struct Saved {
     tree: Vec<u8>,
     #[prost(message, repeated, tag = "2")]
     inputs: Vec<pb::DType>,
-    #[prost(message, required, tag = "3")]
-    output: pb::DType,
+    #[prost(message, optional, tag = "3")]
+    output: Option<pb::DType>,
     #[prost(bool, tag = "4")]
     can_throw: bool,
     #[prost(bool, tag = "5")]
@@ -74,9 +74,20 @@ impl Drop for Binding {
     }
 }
 
-pub(crate) fn bind(value: &ExpressionRef, fields: &[DuckdbField]) -> Option<Expression> {
-    let output = DType::from_logical_type(value.return_type(), Nullability::Nullable).ok()?;
-    LogicalType::try_from(&output).ok()?;
+pub(crate) fn bind(
+    value: &ExpressionRef,
+    fields: &[DuckdbField],
+    terminal: bool,
+) -> Option<Expression> {
+    let output = if terminal {
+        None
+    } else {
+        let dtype = DType::from_logical_type(value.return_type(), Nullability::Nullable).ok()?;
+        if !crate::table_function::duckdb_type_matches(value.return_type(), &dtype) {
+            return None;
+        }
+        Some(dtype)
+    };
     let mut raw = std::mem::MaybeUninit::uninit();
     // SAFETY: the source lives through the call. Success initializes raw and
     // returns the sole owner of the columns and serialized tree.
@@ -131,7 +142,7 @@ impl ScalarFnVTable for DuckScalar {
                     .iter()
                     .map(pb::DType::try_from)
                     .collect::<VortexResult<_>>()?,
-                output: pb::DType::try_from(&call.output)?,
+                output: call.output.as_ref().map(pb::DType::try_from).transpose()?,
                 can_throw: call.can_throw,
                 strict: call.strict,
                 name: call.name.clone(),
@@ -149,7 +160,11 @@ impl ScalarFnVTable for DuckScalar {
                 .iter()
                 .map(|ty| DType::from_proto(ty, session))
                 .collect::<VortexResult<_>>()?,
-            output: DType::from_proto(&call.output, session)?,
+            output: call
+                .output
+                .as_ref()
+                .map(|ty| DType::from_proto(ty, session))
+                .transpose()?,
             can_throw: call.can_throw,
             strict: call.strict,
             name: call.name,
@@ -173,7 +188,15 @@ impl ScalarFnVTable for DuckScalar {
                     .all(|(x, y)| x.eq_ignore_nullability(y)),
             "DuckDB scalar input type changed"
         );
-        Ok(call.output.clone())
+        Ok(call.output.clone().unwrap_or_else(|| {
+            DType::Struct(
+                StructFields::new(
+                    (0..args.len()).map(|i| i.to_string()).collect(),
+                    args.to_vec(),
+                ),
+                Nullability::NonNullable,
+            )
+        }))
     }
 
     fn supports(&self, _: SupportsFn<'_>, call: &Self::Options, args: &[DType]) -> bool {
@@ -195,70 +218,53 @@ impl ScalarFnVTable for DuckScalar {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let len = args.row_count();
+        let cache = ConversionCache::default();
         let columns = (0..call.inputs.len())
-            .map(|i| args.get(i))
+            .map(|i| new_array_exporter(args.get(i)?, &cache, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
-        let exporter = Call::new(call, columns, &ConversionCache::default(), ctx)?;
-        let ty = LogicalType::try_from(&call.output)?;
+        let mut input = call.input_chunk()?;
+        let output = call
+            .output
+            .as_ref()
+            .ok_or_else(|| vortex_err!("terminal scalar requires DuckDB export"))?;
+        let ty = LogicalType::try_from(output)?;
         let mut chunks = Vec::new();
         for start in (0..len).step_by(duckdb_vector_size()) {
             let n = (len - start).min(duckdb_vector_size());
             let mut result = Vector::with_capacity(&ty, duckdb_vector_size());
-            exporter.evaluate(start, n, &mut result, true, ctx)?;
+            input.reset();
+            for (idx, column) in columns.iter().enumerate() {
+                column.export(start, n, input.get_vector_mut(idx), ctx)?;
+            }
+            input.set_len(n);
+            call.evaluate(&input, 0, &mut result)?;
             let column = flat_vector_to_vortex(&result, n)?;
             chunks.push(scandal::session::import_array(column, ctx)?);
         }
         if chunks.len() == 1 {
             return Ok(chunks.swap_remove(0));
         }
-        Ok(ChunkedArray::try_new(chunks, call.output.clone())?.into_array())
+        Ok(ChunkedArray::try_new(chunks, output.clone())?.into_array())
     }
 }
 
-pub(crate) struct Call {
-    call: Arc<Bound>,
-    columns: Vec<Box<dyn ColumnExporter>>,
-    input: RefCell<DataChunk>,
-}
-
-impl Call {
-    pub(crate) fn new(
-        call: &Arc<Bound>,
-        columns: Vec<ArrayRef>,
-        cache: &ConversionCache,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Self> {
-        let types = call
+impl Bound {
+    pub(crate) fn input_chunk(&self) -> VortexResult<DataChunk> {
+        let types = self
             .inputs
             .iter()
             .map(LogicalType::try_from)
             .collect::<VortexResult<Vec<_>>>()?;
-        let columns = columns
-            .into_iter()
-            .map(|col| new_array_exporter(col, cache, ctx))
-            .collect::<VortexResult<_>>()?;
-        Ok(Self {
-            call: Arc::clone(call),
-            columns,
-            input: RefCell::new(DataChunk::new(types)),
-        })
+        Ok(DataChunk::new(types))
     }
 
-    fn evaluate(
+    pub(crate) fn evaluate(
         &self,
-        offset: usize,
-        len: usize,
+        input: &DataChunk,
+        slot: usize,
         result: &mut VectorRef,
-        flatten: bool,
-        ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        let mut input = self.input.borrow_mut();
-        input.reset();
-        for (idx, column) in self.columns.iter().enumerate() {
-            column.export(offset, len, input.get_vector_mut(idx), ctx)?;
-        }
-        input.set_len(len);
-        let tree = &self.call.tree;
+        let tree = &self.tree;
         let mut error = ptr::null_mut();
         // SAFETY: the executor borrows the typed chunk and destination only
         // during this call. Both have a DuckDB vector's capacity.
@@ -268,7 +274,9 @@ impl Call {
                 tree.len(),
                 input.as_ptr(),
                 result.as_ptr(),
-                flatten,
+                slot,
+                self.can_throw,
+                self.strict,
                 &raw mut error,
             )
         };
@@ -279,17 +287,5 @@ impl Call {
             "DuckDB expression execution failed"
         );
         Ok(())
-    }
-}
-
-impl ColumnExporter for Call {
-    fn export(
-        &self,
-        offset: usize,
-        len: usize,
-        result: &mut VectorRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
-        self.evaluate(offset, len, result, false, ctx)
     }
 }

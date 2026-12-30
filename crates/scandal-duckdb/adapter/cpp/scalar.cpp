@@ -8,6 +8,7 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -62,6 +63,17 @@ struct Inputs {
     }
 };
 
+void CheckInputs(const Expression &expr, const DataChunk &input) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) return;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const auto i = expr.Cast<BoundReferenceExpression>().Index();
+        if (i >= input.ColumnCount() || expr.GetReturnType() != input.data[i].GetType()) {
+            throw InvalidInputException("DuckDB scalar input changed");
+        }
+    }
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CheckInputs(child, input); });
+}
+
 } // namespace
 
 extern "C" void *duckdb_vx_scalar_bind(duckdb_vx_expr raw, duckdb_vx_scalar *out) {
@@ -88,7 +100,8 @@ extern "C" void duckdb_vx_scalar_free(void *ptr) {
 }
 
 extern "C" duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t len, duckdb_data_chunk chunk,
-                                                  duckdb_vector target, bool flatten, duckdb_vx_error *error) {
+                                                  duckdb_vector target, size_t slot, bool can_throw, bool strict,
+                                                  duckdb_vx_error *error) {
     return TryWrap(error, [&]() {
         if (!ScalarScope::active) throw InvalidInputException("DuckDB scalar outside its scan");
         auto &scope = *ScalarScope::active;
@@ -96,24 +109,32 @@ extern "C" duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t le
         auto &input = *reinterpret_cast<DataChunk *>(chunk);
         auto &output = *reinterpret_cast<Vector *>(target);
         string key(reinterpret_cast<const char *>(bytes), len);
+        // A projected result can borrow executor scratch until the whole
+        // chunk is consumed. Distinct output slots need distinct scratch.
+        key.append(reinterpret_cast<const char *>(&slot), sizeof(slot));
         auto &call = scope.worker.calls[key];
         if (!call.executor) {
             MemoryStream stream(const_cast<uint8_t *>(bytes), len);
             bound_parameter_map_t parameters;
             auto expr = BinaryDeserializer::Deserialize<Expression>(stream, scope.context, parameters);
-            if (!expr->IsConsistent() || expr->IsVolatile() || expr->GetReturnType() != output.GetType()) {
+            CheckInputs(*expr, input);
+            if (!expr->IsConsistent() || expr->IsVolatile() || expr->HasParameter()) {
                 throw InvalidInputException("DuckDB scalar binding changed");
             }
             call.expression = std::move(expr);
             call.executor = make_uniq<ExpressionExecutor>(scope.context, *call.expression);
         }
+        if (call.expression->GetReturnType() != output.GetType() || call.expression->CanThrow() != can_throw ||
+            call.expression->PropagatesNullValues() != strict) {
+            throw InvalidInputException("DuckDB scalar signature changed");
+        }
         try {
             call.executor->ExecuteExpression(input, output);
-            if (flatten) output.Flatten();
-        } catch (...) {
+            if (!slot) output.Flatten();
+        } catch (const std::exception &ex) {
             // The scan can retry a failed guarded expression on a subset.
             scope.worker.calls.erase(key);
-            throw;
+            throw std::runtime_error(ErrorData(ex).Message());
         }
     });
 }
