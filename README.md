@@ -1,4 +1,9 @@
-# ScanDAL
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/scandal-wordmark-dark.svg">
+    <img alt="ScanDAL" src="docs/assets/scandal-wordmark-light.svg" height="48">
+  </picture>
+</h1>
 
 ScanDAL, the **scan**ning **d**ata **a**ccess **l**ayer, is [Vortex](https://github.com/vortex-data/vortex)’s sans-I/O columnar scan engine.
 

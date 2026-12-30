@@ -68,7 +68,7 @@ features = [
   "toc.follow",
 ]
 favicon = "assets/favicon.svg"
-logo = "assets/favicon.svg"
+logo = "assets/scandal-wordmark-light.svg"
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme)"
