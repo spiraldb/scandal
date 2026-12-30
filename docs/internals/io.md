@@ -1,6 +1,10 @@
 # I/O scheduling
 
-ScanDAL chooses which byte ranges to read, in what order and in what sizes. The host performs the reads. When it has room for another request it calls `Scan::next_read`, which returns one read, or `None` if nothing is worth starting now.
+The same scan can be limited by the network on object storage and by the CPU on a local disk. Which bytes to fetch, and when, therefore depends on a device that ScanDAL knows nothing about when the scan opens. We use one scheduler for both cases. It estimates the latency, throughput and useful concurrency of the storage from the reads that complete, and every I/O decision is derived from those estimates: which columns to fetch before they are known to be needed, how wide a gap to read through, and how many requests to keep in flight.
+
+## Late binding
+
+ScanDAL performs no I/O of its own. Whenever the host is able to start another request it calls `next_read`, and the scheduler answers with a single contiguous range, or with nothing.
 
 ```rust
 while let Some(read) = scan.next_read(clock()) {
@@ -10,82 +14,64 @@ while let Some(read) = scan.next_read(clock()) {
 }
 ```
 
-A read is formed during that call, from everything the scan wants at that moment. Until then a wanted range is only an entry in a queue, and it can still be:
+Before that call, a range that the scan wants exists only as an entry in a queue ordered by object and offset. Demand is volatile while a scan runs. A filter evaluated by one worker removes pages that another has queued, a `LIMIT` is reached, and a range queued a moment later turns out to be adjacent to one already waiting. Because no request exists yet, each of these is a change to the queue, and nothing has to be cancelled. The arrangement also leaves threading to the host. A synchronous engine can issue reads from its worker threads and an asynchronous one from a pool of tasks, as described in [Embed it in an engine](../extend/engine.md).
 
-- dropped, because a filter or a `LIMIT` removed its rows;
-- served from a buffer that is already in memory;
-- merged with a neighbour that was queued after it.
+## Speculative column reads
 
-[Embed it in an engine](../extend/engine.md) shows the loop for asynchronous hosts.
-
-## Reading projected columns early
-
-Filter columns are read first, and projected columns only for pages where rows survive. On object storage that costs a second round trip, so ScanDAL sends a projected column together with the filter column when
+Late materialization defers the projected columns until the filters have run, so that pages without surviving rows are never fetched. Every page that does survive then pays for a dependent round trip. We treat the choice as a wager. Let *p* be the probability that a page retains at least one row, learned from the parts of the table already filtered, *w* the portion of the filter's round trip still outstanding, and *t* the transfer time of the projected page. Fetching the page alongside the filter saves *w* with probability *p* and wastes *t* otherwise, so it pays when
 
 ```text
-live × wait  >  (1 − live) × transfer
+p · w  >  (1 − p) · t
 ```
 
-`live` is the share of pages expected to keep at least one row, `wait` is what remains of the filter's round trip, and `transfer` is the time the projected page occupies the link. The left side is the wait saved on pages that survive; the right side is the transfer wasted on pages that don't.
+Table 1 evaluates this for a filter on `status` that eliminates three pages in four.
 
-With one page in four surviving:
-
-| Column page | Storage | Wait saved | Transfer wasted | Read early |
+| Projected page | Storage | *p · w* | *(1 − p) · t* | Fetched with the filter |
 | --- | --- | ---: | ---: | --- |
 | `amount`, 160 KB | 30 ms, 1 GB/s | 7.5 ms | 0.12 ms | yes |
 | `note`, 12 MB | 30 ms, 1 GB/s | 7.5 ms | 9 ms | no |
 | `amount`, 160 KB | 0.1 ms, 3 GB/s | 0.025 ms | 0.04 ms | no |
 
-Each column sent early uses up part of `wait`, so the next one has less to gain. Decoding still waits for the filter, and a page with no surviving rows is discarded undecoded.
+*Table 1. The wager for two columns and two devices, with p = 0.25.*
 
-## Measuring the link
+The answer changes with the column on one device and with the device for one column, which is why neither "always defer" nor "always prefetch" is a useful setting. Columns fetched early share the filter's round trip, so each one shortens the *w* available to the next, and the speculation limits itself. Only bandwidth is at risk: decoding waits for the filter, and an eliminated page is discarded in its encoded form.
 
-Latency, throughput and useful concurrency are measured from completed reads and updated throughout the scan. `Config::link` supplies the starting values: `LinkEstimate` has presets for local disk (100 µs, 3 GB/s) and object storage (30 ms, 1 GB/s).
+## Estimating the link
 
-- **Latency and throughput** come from fitting `duration = latency + bytes / throughput` over reads of different sizes.
-- **Concurrency** is the number of reads that complete in the time the fastest one took. Reads that merely queue behind each other on one connection don't raise it. `Config::reads` sets an upper limit.
+We model the duration of a read as latency plus size over throughput and fit both terms to completed reads. The two can be separated only if reads differ in size. Until they do, we scale the host's initial guess to the durations observed and keep its ratio of latency to throughput. Each wave of reads halves the weight of those before it, which lets the estimate follow a store that begins to throttle or a cache that warms up.
 
-Each new wave of reads halves the weight of earlier ones, so the estimates follow a store that starts to throttle or a cache that warms up.
+Concurrency is harder to observe, since an overloaded link resembles a parallel one. Sixty-four requests queued on a single connection are all in flight, although they are served one after another. We instead count the requests that complete in the time taken by the fastest, which approximates a request that met no contention. On the single connection this number stays small however many requests are queued. On an object store it grows until the bandwidth is exhausted. The host's `Config::reads` bounds the result from above.
 
-## Merging ranges
+Durner et al. [1] derive request sizes and concurrency for cloud object stores from a detailed study of those services. Since ScanDAL is embedded in engines that run on hardware we have never measured, we estimate the same quantities during the scan and use prior knowledge only as a starting point.
 
-Two ranges in the same object are merged when reading the gap between them costs less than another request:
+## Coalescing
+
+Merging two ranges spends bytes to save a request. With *d* requests in flight the latency is shared among them, and one more request costs about 1/*d* of a round trip. The widest gap worth reading is the number of bytes the link could have carried in that time:
 
 ```text
-gap  <  latency × throughput / reads in flight
+gap  =  latency · throughput / d
 ```
 
-| Storage | 1 read in flight | 10 reads in flight |
-| --- | ---: | ---: |
-| 30 ms, 1 GB/s | 30 MB | 3 MB |
-| 100 µs, 3 GB/s | 300 KB | 30 KB |
+For a lone request to the object store in Table 1 this is 30 MB, and with ten in flight it is 3 MB. On the local disk a lone request justifies 300 KB. A busy scan thus merges less eagerly than a point lookup against the same store, because its latency is already hidden. We scale the gap further by the fraction of recently fetched bytes that were wanted, so that a scan which has been reading through gaps becomes more reluctant to continue.
 
-Concurrent reads share the wait, which makes an extra request cheaper and a wide gap harder to justify. The limit also shrinks as the scan's recent reads contain more unwanted bytes.
+## Read-ahead and memory
 
-## Read-ahead
+Hiding latency requires work on several parts of the table at once. We divide each file into *stretches*, ranges of rows that are filtered and delivered together, and let several be open at a time. An unfiltered scan needs all of them eventually, so their number is limited only by memory and the link. Under a filter or a `LIMIT`, opening a stretch early is again speculation. The scan begins with one stretch per worker and doubles the allowance as stretches complete. It halves the allowance when a [runtime filter](runtime-filters.md) arrives late and eliminates a stretch that had been opened ahead of its turn.
 
-A scan filters and delivers its rows in stretches, usually one page of a filter column. Read-ahead is the number of stretches that may be open beyond the earliest unfinished one.
-
-| Scan | Read-ahead |
-| --- | --- |
-| No filter, no `LIMIT` | Not limited by count |
-| Filter, `LIMIT` or Top-N | Starts at the number of workers and doubles as stretches finish |
-| A [runtime filter](runtime-filters.md) rejects a stretch that was opened early | Halves, down to the number of workers |
-
-A `LIMIT` scan also stops opening stretches once the rows it expects from the open ones cover the limit.
-
-When memory runs short, reads for the earliest unfinished stretch go first and may exceed the budget. Everything else waits. This guarantees that the scan can always finish a batch and release its buffers; see [Memory and caching](memory.md).
+Read-ahead introduces the possibility of deadlock. If speculative reads fill the memory budget, the oldest unfinished stretch may be unable to load its last page, and no memory is released until it completes. We allow that one stretch to exceed the budget. Some stretch can then always finish, at the price of a budget that is a target and not a hard limit. [Memory and caching](memory.md) describes the accounting.
 
 ## Opening a file
 
-Parquet, Vortex and Lance keep their metadata at the end of the file. If the length of an object is unknown, `scandal-store` requests its last 64 KB. The response carries the length, the version and usually the whole footer, which saves a `HEAD` request. Stores that don't support suffix requests get the `HEAD`.
+Parquet, Vortex and Lance store their metadata at the end of the file, which ordinarily costs one request to learn the length and another to read the footer. When the length is unknown we request the last 64 KB of the object. The response carries the length, the version and, for most files, the entire footer. Stores that reject suffix requests receive the usual `HEAD`.
 
-For local files on Linux, `scandal-store` first tries a read that succeeds only if the data is in the page cache (`preadv2` with `RWF_NOWAIT`), and moves to a blocking thread if it isn't.
+On a local disk the cost to avoid is the handoff to a blocking thread, which can exceed that of the read itself when the data is in the page cache. On Linux we first attempt a read that succeeds only from the cache, and use the thread if it fails.
 
-## Limits
+## Limitations
 
-- ScanDAL doesn't retry failed reads. Retries and timeouts belong to the host's storage client.
-- A read that has started isn't cancelled or duplicated, even if a `LIMIT` is reached.
-- A scan has one link estimate. If it mixes local files and object storage, the estimate is a blend of both.
+A scan maintains a single estimate of its link. A table split between local files and object storage is therefore scheduled for a blend of the two that describes neither. Separate estimates per store would address this, but we have not built them. We also leave the tail of the latency distribution to the host: ScanDAL neither retries a failed read nor issues a duplicate for a slow one, and a request that has started runs to completion even if a `LIMIT` has been satisfied in the meantime.
 
-The scheduler is in [`reads.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/reads.rs), the measurements in [`link.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/link.rs).
+---
+
+[1] D. Durner, V. Leis, T. Neumann. [Exploiting Cloud Object Storage for High-Performance Analytics](https://doi.org/10.14778/3611479.3611486). PVLDB 16(11), 2023.
+
+Source: [`reads.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/reads.rs), [`link.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/link.rs).
