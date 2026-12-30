@@ -313,6 +313,13 @@ The post-optimization callback exposes the Python reader builder. Calling
 
 #### Join planning and synchronous pushdowns
 
+Polars has no public hook that tells a source its join keys, its parent's
+ranking or which inputs only a filter needs. ScanDAL reads the private
+optimized plan instead, for visitor version `(16, 2)` alone. Under any other
+version, automatic Top-N, key transfer and filter-only columns switch off.
+Results stay the same, but joins and ranked queries read more. A Polars
+upgrade that changes the visitor needs a matching ScanDAL release.
+
 Ordinary synchronous collection and the ScanDAL engines can transfer integer
 keys between scans. The optimized visitor traces equal, unchanged keys through
 column aliases, row-local filters, unsliced sorts, sorted hints, caches and

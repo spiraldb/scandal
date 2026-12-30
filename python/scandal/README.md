@@ -109,5 +109,6 @@ that returns the base class can still use `scandal.collect`.
   positions equal visible row numbers. Gaps, filters and invalid indices
   require Polars' own indexing semantics.
 
-The optimizer uses a private versioned visitor. Unsupported plans and visitor
-versions fall back to Polars. See the [host guide](../../docs/HOSTS.md).
+The optimizer, and the join and Top-N pushdowns of ordinary `collect()`, use a
+private versioned visitor. Unsupported plans and visitor versions fall back to
+Polars, with the same results but slower joins and ranked queries. See the [host guide](../../docs/HOSTS.md).
