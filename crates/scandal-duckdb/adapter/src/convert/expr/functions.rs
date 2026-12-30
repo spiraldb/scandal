@@ -52,7 +52,7 @@ pub(super) fn from_bound_str(value: &ExpressionRef) -> Option<String> {
     }
 }
 
-/// The constant pattern of a `contains`/`prefix`/`suffix` call over a string.
+/// The constant pattern of a `contains`/`prefix` call over a string.
 pub(super) fn string_matcher_pattern(children: &[&ExpressionRef]) -> Option<String> {
     match children {
         [value, pattern]
@@ -187,7 +187,7 @@ pub(super) fn try_from_bound_function(
             };
             Like.new_expr(opts, [string, lit(escape_like(&pattern, &['\\']))])
         }
-        matchers @ ("contains" | "prefix" | "suffix") => {
+        matchers @ ("contains" | "prefix") => {
             let children: Vec<_> = func.children().collect();
             let Some(pattern) = string_matcher_pattern(&children) else {
                 return Ok(None);
@@ -199,7 +199,6 @@ pub(super) fn try_from_bound_function(
             let pattern = match matchers {
                 "contains" => format!("%{pattern}%"),
                 "prefix" => format!("{pattern}%"),
-                "suffix" => format!("%{pattern}"),
                 _ => unreachable!(),
             };
             Like.new_expr(LikeOptions::default(), [value, lit(pattern)])
@@ -296,7 +295,7 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
                 "~~" | "!~~" => children.len() == 2 && from_bound_str(children[1]).is_some(),
                 "strlen" => true,
                 "struct_extract" => children.len() == 2 && from_bound_str(children[1]).is_some(),
-                "contains" | "prefix" | "suffix" => string_matcher_pattern(&children).is_some(),
+                "contains" | "prefix" => string_matcher_pattern(&children).is_some(),
                 "array_length" | "len" | "length" => list_length_input(&func).is_some(),
                 _ => false,
                 // Spatial functions are absent on purpose: they push only via

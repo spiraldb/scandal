@@ -10,7 +10,7 @@ use scandal::plan::{Arity, ChildName, ExecutionArgs, ScalarFnExprExt, ScalarFnId
 use vortex::array::arrays::ChunkedArray;
 use vortex::array::kernel::SupportsFn;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex::dtype::{DType, Nullability, StructFields};
+use vortex::dtype::{DType, Nullability};
 use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::expr::Expression;
 use vortex::proto::dtype as pb;
@@ -34,8 +34,7 @@ pub(crate) struct DuckScalar;
 pub(crate) struct Bound {
     tree: Vec<u8>,
     inputs: Vec<DType>,
-    // A terminal call exports its inputs. Only scan consumers need a Vortex result type.
-    output: Option<DType>,
+    output: DType,
     can_throw: bool,
     strict: bool,
     name: String,
@@ -55,8 +54,8 @@ struct Saved {
     tree: Vec<u8>,
     #[prost(message, repeated, tag = "2")]
     inputs: Vec<pb::DType>,
-    #[prost(message, optional, tag = "3")]
-    output: Option<pb::DType>,
+    #[prost(message, required, tag = "3")]
+    output: pb::DType,
     #[prost(bool, tag = "4")]
     can_throw: bool,
     #[prost(bool, tag = "5")]
@@ -74,20 +73,11 @@ impl Drop for Binding {
     }
 }
 
-pub(crate) fn bind(
-    value: &ExpressionRef,
-    fields: &[DuckdbField],
-    terminal: bool,
-) -> Option<Expression> {
-    let output = if terminal {
-        None
-    } else {
-        let dtype = DType::from_logical_type(value.return_type(), Nullability::Nullable).ok()?;
-        if !crate::table_function::duckdb_type_matches(value.return_type(), &dtype) {
-            return None;
-        }
-        Some(dtype)
-    };
+pub(crate) fn bind(value: &ExpressionRef, fields: &[DuckdbField]) -> Option<Expression> {
+    let output = DType::from_logical_type(value.return_type(), Nullability::Nullable).ok()?;
+    if !crate::table_function::duckdb_type_matches(value.return_type(), &output) {
+        return None;
+    }
     let mut raw = std::mem::MaybeUninit::uninit();
     // SAFETY: the source lives through the call. Success initializes raw and
     // returns the sole owner of the columns and serialized tree.
@@ -142,7 +132,7 @@ impl ScalarFnVTable for DuckScalar {
                     .iter()
                     .map(pb::DType::try_from)
                     .collect::<VortexResult<_>>()?,
-                output: call.output.as_ref().map(pb::DType::try_from).transpose()?,
+                output: pb::DType::try_from(&call.output)?,
                 can_throw: call.can_throw,
                 strict: call.strict,
                 name: call.name.clone(),
@@ -160,11 +150,7 @@ impl ScalarFnVTable for DuckScalar {
                 .iter()
                 .map(|ty| DType::from_proto(ty, session))
                 .collect::<VortexResult<_>>()?,
-            output: call
-                .output
-                .as_ref()
-                .map(|ty| DType::from_proto(ty, session))
-                .transpose()?,
+            output: DType::from_proto(&call.output, session)?,
             can_throw: call.can_throw,
             strict: call.strict,
             name: call.name,
@@ -188,15 +174,7 @@ impl ScalarFnVTable for DuckScalar {
                     .all(|(x, y)| x.eq_ignore_nullability(y)),
             "DuckDB scalar input type changed"
         );
-        Ok(call.output.clone().unwrap_or_else(|| {
-            DType::Struct(
-                StructFields::new(
-                    (0..args.len()).map(|i| i.to_string()).collect(),
-                    args.to_vec(),
-                ),
-                Nullability::NonNullable,
-            )
-        }))
+        Ok(call.output.clone())
     }
 
     fn supports(&self, _: SupportsFn<'_>, call: &Self::Options, args: &[DType]) -> bool {
@@ -222,12 +200,13 @@ impl ScalarFnVTable for DuckScalar {
         let columns = (0..call.inputs.len())
             .map(|i| new_array_exporter(args.get(i)?, &cache, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
-        let mut input = call.input_chunk()?;
-        let output = call
-            .output
-            .as_ref()
-            .ok_or_else(|| vortex_err!("terminal scalar requires DuckDB export"))?;
-        let ty = LogicalType::try_from(output)?;
+        let types = call
+            .inputs
+            .iter()
+            .map(LogicalType::try_from)
+            .collect::<VortexResult<Vec<_>>>()?;
+        let mut input = DataChunk::new(types);
+        let ty = LogicalType::try_from(&call.output)?;
         let mut chunks = Vec::new();
         for start in (0..len).step_by(duckdb_vector_size()) {
             let n = (len - start).min(duckdb_vector_size());
@@ -237,33 +216,19 @@ impl ScalarFnVTable for DuckScalar {
                 column.export(start, n, input.get_vector_mut(idx), ctx)?;
             }
             input.set_len(n);
-            call.evaluate(&input, 0, &mut result)?;
+            call.evaluate(&input, &mut result)?;
             let column = flat_vector_to_vortex(&result, n)?;
             chunks.push(scandal::session::import_array(column, ctx)?);
         }
         if chunks.len() == 1 {
             return Ok(chunks.swap_remove(0));
         }
-        Ok(ChunkedArray::try_new(chunks, output.clone())?.into_array())
+        Ok(ChunkedArray::try_new(chunks, call.output.clone())?.into_array())
     }
 }
 
 impl Bound {
-    pub(crate) fn input_chunk(&self) -> VortexResult<DataChunk> {
-        let types = self
-            .inputs
-            .iter()
-            .map(LogicalType::try_from)
-            .collect::<VortexResult<Vec<_>>>()?;
-        Ok(DataChunk::new(types))
-    }
-
-    pub(crate) fn evaluate(
-        &self,
-        input: &DataChunk,
-        slot: usize,
-        result: &mut VectorRef,
-    ) -> VortexResult<()> {
+    fn evaluate(&self, input: &DataChunk, result: &mut VectorRef) -> VortexResult<()> {
         let tree = &self.tree;
         let mut error = ptr::null_mut();
         // SAFETY: the executor borrows the typed chunk and destination only
@@ -274,7 +239,6 @@ impl Bound {
                 tree.len(),
                 input.as_ptr(),
                 result.as_ptr(),
-                slot,
                 self.can_throw,
                 self.strict,
                 &raw mut error,

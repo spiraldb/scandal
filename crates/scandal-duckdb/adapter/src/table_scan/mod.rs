@@ -38,7 +38,6 @@ use crate::duckdb::DataChunkRef;
 use crate::duckdb::TableInitInput;
 use crate::exporter::ArrayExporter;
 use crate::exporter::ConversionCache;
-use crate::exporter::expressions::OutputExpr;
 use crate::native_io::ReaderScan;
 use crate::registration::Source;
 use crate::table_function::Cardinality;
@@ -120,7 +119,6 @@ pub(crate) struct TableGlobalState {
     max_threads: u64,
     session: VortexSession,
     sums: Vec<(usize, bool)>,
-    calls: Vec<OutputExpr>,
 }
 
 impl TableGlobalState {
@@ -191,10 +189,9 @@ pub(crate) fn table_scan_init_global(
             })
         })
         .collect::<Vec<_>>();
-    let (inputs, calls) = OutputExpr::plan(&table.bind, output)?;
     let engine = table
         .source
-        .start(init_input, output, output_limit, ordered, inputs)?;
+        .start(init_input, output, output_limit, ordered)?;
     Ok(TableGlobalState {
         max_threads: if matches!(engine, Engine::Metadata(_)) {
             1
@@ -207,7 +204,6 @@ pub(crate) fn table_scan_init_global(
         ))),
         session: table.bind.session.clone(),
         sums,
-        calls,
     })
 }
 
@@ -337,9 +333,8 @@ impl Output {
             } else {
                 array
             };
-            self.exporter = Some(ArrayExporter::project(
+            self.exporter = Some(ArrayExporter::try_new_from_array(
                 array,
-                &global.calls,
                 &global.cache,
                 ctx,
             )?);

@@ -152,10 +152,13 @@ fn scalar_expressions_on_encoded_columns() -> VortexResult<()> {
             "SELECT {text_fn}(s), {float_fn}(x/{k}.0), x::FLOAT * -0.0::FLOAT,
                     round(x::DECIMAL(16,3)/{k}, 2)::DECIMAL(16,2),
                     date_trunc('{unit}',make_timestamp(x*{k}::BIGINT)),
-                    s COLLATE nocase = 'alpha', x+{k} FROM @"
+                    s COLLATE nocase = 'alpha', x+{k}, count(*) FROM @ GROUP BY ALL ORDER BY ALL"
         );
         let plan = rows(&conn, &format!("EXPLAIN {}", sql.replace('@', &scan)))?;
-        assert!(format!("{plan:?}").contains("expr_2"), "{sql}: {plan:?}");
+        assert!(
+            format!("{plan:?}").contains("Grouped Keys"),
+            "{sql}: {plan:?}"
+        );
         check(&sql)?;
         check(&format!(
             "SELECT lower(s),sum(x+{k}) FROM @ WHERE x%{k} > 0 AND regexp_matches(s,'[a-z]') GROUP BY lower(s) ORDER BY 1"
@@ -169,14 +172,23 @@ fn scalar_expressions_on_encoded_columns() -> VortexResult<()> {
         "{plan}"
     );
     check(grouped)?;
-    let lambda = "SELECT coalesce(lower(s),'missing'), list_sum(list_transform([x,x+1],lambda g:g+x)) FROM @";
+    let lambda = "SELECT coalesce(lower(s),'missing'), list_sum(list_transform([x,x+1],lambda g:g+x)), count(*) FROM @ GROUP BY ALL ORDER BY ALL";
     let plan = rows(
         &conn,
         &format!("EXPLAIN {}", lambda.replace('@', "encoded")),
     )?;
-    assert!(format!("{plan:?}").contains("expr_3"), "{plan:?}");
+    assert!(format!("{plan:?}").contains("list_transform"), "{plan:?}");
     check(lambda)?;
-    check("SELECT v IS NULL, v FROM (SELECT lower(s) AS v FROM @)")?;
+    let projection = "SELECT v IS NULL, v FROM (SELECT lower(s) AS v FROM @)";
+    let plan = rows(
+        &conn,
+        &format!("EXPLAIN {}", projection.replace('@', &scan)),
+    )?;
+    assert!(
+        !format!("{plan:?}").contains("scandal.duckdb.scalar"),
+        "{plan:?}"
+    );
+    check(projection)?;
     let volatile = rows(&conn, "EXPLAIN SELECT x + random() FROM encoded")?;
     assert!(!format!("{volatile:?}").contains("scandal.duckdb.scalar"));
     check(

@@ -193,22 +193,11 @@ fn try_from_expression_inner(
     let native = translate(value, ctx);
     if let ConvertCtx::Scan(fields) | ConvertCtx::Measure(fields, true) = ctx
         && !matches!(native, Ok(Some(_)))
-        && let Some(expr) = super::opaque::bind(value, fields, false)
+        && let Some(expr) = super::opaque::bind(value, fields)
     {
         return Ok(Some(expr));
     }
     native
-}
-
-pub(crate) fn scan_expression(
-    value: &ExpressionRef,
-    fields: &[DuckdbField],
-) -> VortexResult<Option<Expression>> {
-    let native = translate(value, ConvertCtx::Scan(fields));
-    if matches!(native, Ok(Some(_))) {
-        return native;
-    }
-    Ok(super::opaque::bind(value, fields, true))
 }
 
 fn translate(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<Expression>> {

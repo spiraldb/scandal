@@ -100,7 +100,7 @@ extern "C" void duckdb_vx_scalar_free(void *ptr) {
 }
 
 extern "C" duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t len, duckdb_data_chunk chunk,
-                                                  duckdb_vector target, size_t slot, bool can_throw, bool strict,
+                                                  duckdb_vector target, bool can_throw, bool strict,
                                                   duckdb_vx_error *error) {
     return TryWrap(error, [&]() {
         if (!ScalarScope::active) throw InvalidInputException("DuckDB scalar outside its scan");
@@ -109,9 +109,6 @@ extern "C" duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t le
         auto &input = *reinterpret_cast<DataChunk *>(chunk);
         auto &output = *reinterpret_cast<Vector *>(target);
         string key(reinterpret_cast<const char *>(bytes), len);
-        // A projected result can borrow executor scratch until the whole
-        // chunk is consumed. Distinct output slots need distinct scratch.
-        key.append(reinterpret_cast<const char *>(&slot), sizeof(slot));
         auto &call = scope.worker.calls[key];
         if (!call.executor) {
             MemoryStream stream(const_cast<uint8_t *>(bytes), len);
@@ -130,7 +127,7 @@ extern "C" duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t le
         }
         try {
             call.executor->ExecuteExpression(input, output);
-            if (!slot) output.Flatten();
+            output.Flatten();
         } catch (const std::exception &ex) {
             // The scan can retry a failed guarded expression on a subset.
             scope.worker.calls.erase(key);

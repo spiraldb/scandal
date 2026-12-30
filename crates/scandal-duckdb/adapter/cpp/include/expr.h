@@ -28,7 +28,7 @@ typedef struct {
 void *duckdb_vx_scalar_bind(duckdb_vx_expr raw, duckdb_vx_scalar *out);
 void duckdb_vx_scalar_free(void *ptr);
 duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t len, duckdb_data_chunk chunk,
-                                      duckdb_vector target, size_t slot, bool can_throw, bool strict,
+                                      duckdb_vector target, bool can_throw, bool strict,
                                       duckdb_vx_error *error);
 
 

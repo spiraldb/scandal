@@ -192,38 +192,6 @@ Reference implementation: [`crates/scandal-duckdb/adapter/src/table_scan/scan.rs
 - **Memory and serialization:** `DuckDbAllocator` serves Vortex buffers from `duckdb_malloc`, with Vortex aligning values inside the allocation, and local read buffers from DuckDB’s default allocator; the shared `Memory` bank (keyed by DuckDB’s buffer manager), idle buffer pool, and conversion cache count towards DuckDB’s `EXTENSION` memory. `TableScanSerialize` / `TableScanDeserialize` serialize pushed filters, projections, Top-N, reductions, and unnest state via protobuf so common-subplan elimination does not merge distinct scans.
 - **Common subplans:** DuckDB merges identical scans by their serialized bind data. ScanDAL supplies the ordered file list, arguments, the active query and every file revision observed at bind; the merged scan pins unopened files on first use. Table binds include a digest of the listings, sizes and ordered metadata names and revisions observed during opening. Missing or unstable metadata pins keep a bind private. Table URLs with userinfo, queries or fragments disable replay.
 
-#### Scalar execution
-
-ScanDAL keeps the parts of a predicate or aggregate it can use for pruning,
-layout or a specialized kernel. These include comparisons, LIKE prefixes,
-field extraction, byte and list lengths, minute keys and decimal arithmetic.
-For other scalar subtrees the adapter copies the bound DuckDB expression
-and replaces distinct column references with input slots. Lambda parameters
-stay local to DuckDB and captures use the same slots as ordinary arguments.
-DuckDB's binary representation identifies the call across bind copies and
-serialized reductions.
-
-A pipeline task owns its bound expressions and `ExpressionExecutor` instances.
-Each callback lends the task and live `ClientContext` to the bridge while the
-worker runs. Parking releases the borrow. Cancellation checks run between
-vectors and task destruction frees the executors. An exception discards the
-failed executor before a guarded retry. Output slots have separate scratch
-because a projected vector can retain a reference into it.
-
-Only consistent, unordered expressions without parameters are eligible.
-Volatile calls stay in DuckDB. DuckDB can infer extra conjuncts before filter
-ordering, so the early hook leaves throwing terms in a multi-term filter
-for the finished plan. ScanDAL uses `CanThrow` for its existing guard and
-unused-entry checks and `PropagatesNullValues` for nullable dictionary codes.
-The worker checks the replayed signature before execution.
-
-The column exporters populate the input chunk. A terminal projection passes
-those arguments through the scan and executes directly into DuckDB's output
-vector, including results such as `HUGEINT`. A filter, group key or aggregate
-input needs a scan array, so the adapter imports that result into host memory.
-Equal keys produced by different dictionary codes share a slot before an
-order-sensitive reduction.
-
 #### Entry points
 
 - `scandal_duckdb::initialize(&db)` installs the optimizer extension and the default executable bundle (`scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file`, `scandal_duckdb`, `scandal_delta`, `scandal_iceberg`, `scandal_lance`).
@@ -244,7 +212,7 @@ order-sensitive reduction.
 - **Table formats and file options:** `scandal_delta`, `scandal_lance`, and `scandal_iceberg` take a single location. File listing options (`filename`, `hive_partitioning`, `allow_empty`, `union_by_name`) apply only to file readers.
 - **Position reads and joins:** `scandal_take_*` shares one `Gather` and overlaps remote fetches on `AsyncPool`, but DuckDB’s table-in-out callback has no resumable interrupt state so a worker waits for its requested batch. Automatic position-join lowering matches an inner equality join between an explicit `position` column and a `UBIGINT` column; other join conditions stay in DuckDB. Positions identify rows within a pinned snapshot.
 - **Join filters:** DuckDB 2.0 converts legacy Bloom and prefix-range filters to expression filters before execution. Only integer keys expose a prefix-range bitmap to ScanDAL; string, date, and decimal keys probe through DuckDB’s vector lookup.
-- **Projections and reductions:** Whole-projection pushdown requires every output to bind. The executor bridge uses DuckDB 2.0.0 private interfaces and requires serializable expressions with representable scan inputs. Scan consumers also require a representable result type. Runtime hints on grouped output can prune groups by key, not individual measure contributions.
+- **Projections and reductions:** Whole-projection pushdown requires matching result types and scalar semantics for every expression; checked integer arithmetic, narrowing casts, and unsupported functions stay in DuckDB. Runtime hints on grouped output can prune groups by key, not individual measure contributions.
 - **Top-N and limits:** Top-N requires stable, infallible keys; a partial key prefix retains boundary ties for DuckDB. A `LIMIT` alongside advisory filters stays in DuckDB because only DuckDB counts final matches.
 - **Partition stats and pruning:** DuckDB receives single-value partitions for `filename` and Hive keys, while `get_partition_stats` and `set_partitions_to_scan` expect an indexed partition list. Lazy listings have no complete resident per-file list and DuckDB has no callback to fetch missing partition stats during optimization, so ScanDAL prunes files at execution.
 - **Typed bounds:** `statistics_extended` exposes typed resident bounds (including struct children). Float bounds require evidence excluding NaNs; wide decimals and unsigned 64-bit integers use their DuckDB types; Vortex has no primitive 128-bit integer for a DuckDB `HUGEINT` key.

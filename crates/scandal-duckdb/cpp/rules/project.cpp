@@ -27,38 +27,23 @@ bool BuiltinsOnly(const Expression &expr) {
 
 void plan_projections(LogicalOperator &plan) {
     for (auto &child : plan.children) plan_projections(*child);
-    if (plan.type != LogicalOperatorType::LOGICAL_PROJECTION || plan.children.size() != 1) return;
-    // Views can leave a chain of column-only projections over the scan.
-    auto *scan = &plan.children[0];
-    const LogicalProjection *projection = nullptr;
-    while ((*scan)->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-        auto &child = (*scan)->Cast<LogicalProjection>();
-        for (const auto &expr : child.expressions) {
-            if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return;
-        }
-        if (!projection) projection = &child;
-        scan = &child.children[0];
-    }
-    if ((*scan)->type != LogicalOperatorType::LOGICAL_GET) return;
-    auto &get = (*scan)->Cast<LogicalGet>();
-    if (get.has_pushed_projection || !is_table_scan(get.function) || !get.bind_data || has_ordinality(get)) return;
+    if (plan.type != LogicalOperatorType::LOGICAL_PROJECTION || plan.children.size() != 1 ||
+        plan.children[0]->type != LogicalOperatorType::LOGICAL_GET) return;
+    auto &get = plan.children[0]->Cast<LogicalGet>();
+    if (!is_table_scan(get.function) || !get.bind_data || has_ordinality(get)) return;
     vector<unique_ptr<Expression>> outputs;
     vector<const void *> expressions;
     bool computed = false;
     for (auto &expr : plan.expressions) {
         computed |= expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF;
         auto copy = expr->Copy();
-        if (!InlineProjectionRefs(copy, projection, get, true) || !BuiltinsOnly(*copy)) return;
+        if (!InlineProjectionRefs(copy, nullptr, get, true) || !BuiltinsOnly(*copy)) return;
         expressions.push_back(copy.get());
         outputs.push_back(std::move(copy));
     }
     if (!computed || !duckdb_vx_project(table_scan_ffi_bind(get.bind_data.get()), expressions.data(),
                                          outputs.size(), get.returned_types.size())) return;
 
-    if (projection) {
-        auto source = std::move(*scan);
-        plan.children[0] = std::move(source);
-    }
     // Keep filter indices in the original GET. Only the new expression slots
     // leave the scan. The parent projection preserves bindings and aliases.
     get.has_pushed_projection = true;
