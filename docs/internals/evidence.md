@@ -4,7 +4,7 @@ A scan can learn *facts* about stored values from many sources: row-group statis
 
 ## One-way verdicts
 
-For a condition fixed when the scan opens, verdicts never reverse. Once a source marks a row as `in` or `out` for a condition, no later source can move it back to `maybe` or flip it to the other side. (A filter that tightens while the scan runs keeps only its `out` verdicts for good, as described [below](#filters-that-tighten).) Because exact row evaluation decides any remaining `maybe` needed for the `WHERE` clause, optional facts can arrive in any order, arrive late while pages are already being read, or never be fetched at all without changing the result. ScanDAL therefore needs no fixed pipeline of pruning passes. It requests an optional fact only when its [cost model](cost.md) expects it to save time.
+For a condition fixed when the scan opens, verdicts never reverse. Once a source marks a row as `in` or `out` for a condition, no later source can move it back to `maybe` or flip it to the other side. (If a filter tightens while the scan runs, only its `out` verdicts are kept for good, as described [below](#filters-that-tighten).) Because exact row evaluation decides any remaining `maybe` needed for the `WHERE` clause, optional facts can arrive in any order, arrive late while pages are already being read, or never be fetched at all without changing the result. ScanDAL therefore needs no fixed pipeline of pruning passes. It requests an optional fact only when its [cost model](cost.md) expects it to save time.
 
 We split a pushed-down `WHERE` clause into conditions and track, for each condition, two disjoint sets of row positions: those marked `in` and those marked `out`. A row is `out` as soon as any condition rules it `out`, and it is `in` once every condition accepts it. Storing verdicts as row sets lets summaries at different granularities compose directly. A file-level partition constant, a row-group Bloom filter and a page index with misaligned boundaries all narrow the same sets of rows without forcing their row boundaries to line up.
 
@@ -51,7 +51,9 @@ Some sources can never prove a row `in`, and they fit the same lattice without s
 
 A [runtime filter](runtime-filters.md) from a join or a Top-N operator changes while the scan runs, so its verdicts depend on which version of the filter produced them. Each update may only tighten the condition. A row rejected by one version is therefore rejected by all later ones, and `out` is final. A row that passes has only passed the version it was tested against: with a cutoff of `amount >= 440`, a row of 600 is in, and once the cutoff reaches 950 it is out.
 
-We number the versions and record, for each *stretch* (a contiguous range of rows in a file filtered together), the version it was last tested against. While the filter stays the same, its surviving rows aren't tested again. When a newer version is found, they return to `maybe`, and the scan may test them once more before decoding the output columns. It is also free to skip that test, because the host checks every surviving row itself.
+We number the versions and store with each `in` the version it holds for. This applies to statistics as well as to tests of single rows. A page whose smallest `amount` is 600 is `in` while the cutoff is 440, and none of its rows need a test. A condition that is fixed when the scan opens is the simple case of the same rule: it has one version, so its `in` holds for good.
+
+When the cutoff rises, only the rows marked `in` under the old version are open again. We first judge them against the statistics we already have, which may move whole pages to `out` or back to `in`. The rows still at `maybe` may then be tested once more, before the output columns are decoded. The scan is free to skip that test, because the host checks every surviving row itself.
 
 ## Limitations
 
