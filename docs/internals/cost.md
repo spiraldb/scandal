@@ -34,16 +34,16 @@ When inputs are disjoint, nothing is guarded, and whole-stretch clearing equals 
 
 Take one 20,000-row page of `orders` on an assumed 30 ms, 1 GB/s object store with 10 stretches open and link depth 10 (3.0 ms of wait per fresh slot). With `day` already proved `in`, suppose the remaining filter is `status = 'refunded' AND note LIKE '%chargeback%'`, projecting `customer` and `amount`:
 
-- `status` (200 KB, 1 slot): 3.2 ms page work (0.2 ms transfer, 3.0 ms wait) and 0.1 ms row evaluation.
+- `status` (20 KB, 1 slot): 3.02 ms page work (0.02 ms transfer, 3.0 ms wait) and 0.1 ms row evaluation.
 - `note` (12 MB, 1 slot): 17.0 ms page work (12.0 ms transfer, 3.0 ms wait, 2.0 ms decode) and 3.0 ms row scan; clustered to cut 95% of rows and clear 95% of pages.
-- Delivery (`customer`, `amount`, 800 KB across 2 slots): 6.8 ms page work (0.8 ms transfer, 6.0 ms wait) and 0.2 ms row work.
+- Delivery (`customer`, `amount`, 160 KB each, 2 slots): 6.32 ms page work (0.32 ms transfer, 6.0 ms wait) and 0.2 ms row work.
 
 | `status` behaviour (assumed) | `status` then `note` | `note` then `status` | Winner |
 | --- | ---: | ---: | --- |
-| Clustered: 60% row cut, 60% page clear | 11.44 ms | 20.31 ms | `status` first |
-| Scattered: 80% row cut, 0% page clear | 21.24 ms | 20.51 ms | `note` first |
+| Clustered: 60% row cut, 60% page clear | 11.25 ms | 20.29 ms | `status` first |
+| Scattered: 80% row cut, 0% page clear | 21.04 ms | 20.47 ms | `note` first |
 
-In the clustered case, the more selective filter runs second: `status` clears 60% of pages for 3.3 ms and avoids 60% of `note`'s 20 ms cost. In the scattered case, `status` cuts more rows (80%) yet clears no pages; `note` still pays its 17 ms page read every time, so `status` saves 2.4 ms of row scan for 3.3 ms spent, and the order flips.
+In the clustered case, the more selective filter runs second: `status` clears 60% of pages for 3.1 ms and avoids 60% of `note`'s 20 ms cost. In the scattered case, `status` cuts more rows (80%) yet clears no pages; `note` still pays its 17 ms page read every time, so `status` saves 2.4 ms of row scan for 3.1 ms spent, and the order flips.
 
 ## Buying evidence and refining layouts
 

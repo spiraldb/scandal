@@ -46,7 +46,7 @@
    - A surprising result means the model is wrong somewhere. Find the false assumption before changing code.
    - Common formats and queries come first. Damaged files, exotic types and upstream changes come later. Judge a feature by the workloads that need it, including index lookups and shuffled training reads, not only by TPC-H and ClickBench.
    - Documentation describes the current state only: no history, renames or comparisons with earlier versions.
-   - Documentation is written for an experienced engineer who knows the field and is new to this system. Get to the subject at once, develop one idea per paragraph and spend words on the reasoning a reader would otherwise have to reconstruct, including tradeoffs and limits. Use code, tables and diagrams where they say it better. No marketing language, teasing, rhetorical questions, recaps or lists of keywords. Headings name the concept. Each fact lives on one page, checked against the code.
+   - Documentation states behaviour first: what ScanDAL does, then the rule or code, one example or table, and the limits. Give a reason in a sentence, only where a reader would otherwise wonder. No exposition: don't open with a problem, argue against alternatives, tell a story or sum up. Use short sentences and paragraphs, and name internal types only when the reader calls them. The reader is an experienced engineer who is new to this system. Headings name the concept. Each fact lives on one page, checked against the code.
    - Blog posts, announcements and their drafts or notes don't belong in the repository. Keep them outside the checkout.
 10. **Measure the hot path, not the suite**
     - Count first: reads, bytes, rows, evaluations, allocations. That often settles the question without timing.

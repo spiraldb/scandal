@@ -15,10 +15,10 @@ nav = [
     { "What is supported" = "support.md" },
   ] },
   { "How it works" = [
-    { "A scan from start to finish" = "internals/overview.md" },
+    { "How a scan runs" = "internals/overview.md" },
     { "Plans" = "internals/plans.md" },
     { "The evidence lattice" = "internals/evidence.md" },
-    { "The cost of a decision" = "internals/cost.md" },
+    { "One price for every decision" = "internals/cost.md" },
     { "I/O scheduling" = "internals/io.md" },
     { "Workers" = "internals/workers.md" },
     { "Decoding" = "internals/decoding.md" },
