@@ -6,7 +6,7 @@ use percent_encoding::percent_decode_str;
 use scandal::condition::ZoneTable;
 use scandal::format::Formats;
 use scandal::location::TableLocation;
-use scandal::plan::{Cell, Count, Directory, Evidence, Object, Plan, Span, Step};
+use scandal::plan::{Cell, Count, Directory, Object, Plan, Span, Step};
 use scandal::scan::LinkEstimate;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -183,9 +183,9 @@ impl Snapshot {
                 }),
             );
         }
-        Ok(Arc::new(directory.with_evidence(Evidence::Zones(
-            Arc::new(move |path| zones.get(path).cloned()),
-        ))))
+        Ok(Arc::new(
+            directory.with_field_zones(move |path| zones.get(path).cloned()),
+        ))
     }
 }
 

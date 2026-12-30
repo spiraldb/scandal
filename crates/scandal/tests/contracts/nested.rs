@@ -91,7 +91,7 @@ fn nested_zone_is_evidence_for_the_child_alone() {
     let x = Arc::try_unwrap(delayed(ints(7..11), 100))
         .ok()
         .unwrap()
-        .with_evidence(Evidence::zones(Cell::ready(z)));
+        .with_zones(Cell::ready(z));
     let p = nested(Arc::new(x));
     let emit = Path::project(p.dtype(), vec![Path::from(FieldOrdinal(0))]).unwrap();
     let filter = compare_with_mode(
@@ -178,13 +178,9 @@ fn mapped_paths_share_evidence_and_skip_unselected_siblings() -> VortexResult<()
         }],
         &mut ctx,
     )?);
-    let file = Arc::new(
-        Arc::into_inner(p)
-            .unwrap()
-            .with_evidence(Evidence::Zones(Arc::new(move |path| {
-                (path == [FieldOrdinal(0), FieldOrdinal(1)]).then(|| zones.clone())
-            }))),
-    );
+    let file = Arc::new(Arc::into_inner(p).unwrap().with_field_zones(move |path| {
+        (path == [FieldOrdinal(0), FieldOrdinal(1)]).then(|| zones.clone())
+    }));
     let same = SchemaEvolution::new(file.dtype().clone())?;
     assert!(Arc::ptr_eq(
         &file,

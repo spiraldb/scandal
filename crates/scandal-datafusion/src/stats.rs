@@ -300,7 +300,7 @@ mod tests {
     async fn resident_delete_counts_supply_exact_unfiltered_table_rows() {
         use scandal::condition::{InclusiveUpper, Zone};
         use scandal::kernel::RowSet;
-        use scandal::plan::{Cell, ColumnPlan, Evidence};
+        use scandal::plan::{Cell, ColumnPlan};
         use vortex_array::dtype::{DType, Nullability};
 
         let dir = tempdir().unwrap();
@@ -337,7 +337,7 @@ mod tests {
         )
         .unwrap();
         let flags = ColumnPlan::flags(5, Cell::ready(RowSet::from_indices(vec![1, 3]).unwrap()))
-            .with_evidence(Evidence::zones(Cell::ready(zt)));
+            .with_zones(Cell::ready(zt));
         {
             let inner = Arc::get_mut(&mut table.0).unwrap();
             inner.plan = Arc::new(Plan::deletes(Arc::clone(&inner.plan), Arc::new(flags)).unwrap());

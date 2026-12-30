@@ -52,7 +52,7 @@ impl Candidates {
 /// ```
 /// use std::sync::Arc;
 /// use scandal::kernel::RowSet;
-/// use scandal::plan::{Candidates, Cell, Evidence, Index, Object, Plan, Span, Step};
+/// use scandal::plan::{Candidates, Cell, Index, Object, Plan, Span, Step};
 /// use scandal::scan::{Config, Query, Scan};
 /// use vortex_error::VortexResult;
 ///
@@ -74,7 +74,7 @@ impl Candidates {
 ///     });
 ///     let predicate = query.filter.clone().expect("one bound equality");
 ///     let index = Index::new(0, pin, predicate, decode_ns, answer);
-///     let plan = file.with_evidence(Evidence::Index(Arc::new(index)));
+///     let plan = file.with_index(Arc::new(index));
 ///     Scan::open(Arc::new(plan), query, config)
 /// }
 /// ```

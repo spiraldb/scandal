@@ -459,10 +459,9 @@ impl Scheduler {
             .ancestors()
             .filter(|c| rows > 0 && matches!(c.plan.shape(), Shape::Concat { .. }))
             .flat_map(|c| {
-                c.plan.evidence().iter().filter_map(move |e| match e {
-                    crate::plan::Evidence::Index(index) => Some((0..rows, index.clone(), Some(c))),
-                    _ => None,
-                })
+                c.plan
+                    .indexes()
+                    .map(move |index| (0..rows, index.clone(), Some(c)))
             });
         for (range, index, parent) in tables
             .indexes

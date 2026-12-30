@@ -10,10 +10,7 @@ use vortex_expr::or;
 fn a_failed_optional_table_leaves_the_filter_to_the_rows() {
     let cell: Cell<ZoneTable> =
         Cell::read(Cell::ready(()), |_| Err(vortex_err!("optional failure")));
-    let values = Arc::try_unwrap(ints(0..8))
-        .ok()
-        .unwrap()
-        .with_evidence(Evidence::zones(cell));
+    let values = Arc::try_unwrap(ints(0..8)).ok().unwrap().with_zones(cell);
     let plan = group(vec![Arc::new(values)]);
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     let (rows, reads) = run(plan, emit, Some(lt("a", 3)), Wanted::All);
@@ -128,10 +125,7 @@ fn a_map_for_the_second_test_saves_both_inputs() {
             Ok(Step::Ready(table, 0))
         },
     );
-    let plan = group(vec![
-        Arc::new(a),
-        Arc::new(b.with_evidence(Evidence::zones(map))),
-    ]);
+    let plan = group(vec![Arc::new(a), Arc::new(b.with_zones(map))]);
     let query = Query {
         rows: None,
         ordered: false,
@@ -209,7 +203,7 @@ fn mapped_tail(base: u64) -> Arc<Plan> {
         },
     );
     let column = ColumnPlan::concat(pages[0].dtype().clone(), pages.into()).unwrap();
-    group(vec![Arc::new(column.with_evidence(Evidence::zones(map)))])
+    group(vec![Arc::new(column.with_zones(map))])
 }
 
 #[test]

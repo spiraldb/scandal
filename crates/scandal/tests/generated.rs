@@ -14,8 +14,8 @@ use vortex_array::{ExecutionCtx, IntoArray};
 
 use scandal::condition::{Advice, InclusiveUpper, Zone, ZoneTable};
 use scandal::kernel::RowSet;
+use scandal::plan::Span;
 use scandal::plan::{AggRequest, Emit};
-use scandal::plan::{Evidence, Span};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use vortex_array::aggregate_fn::{
@@ -164,10 +164,7 @@ fn one_survivor_cold_index() {
         },
         move |_| Ok(a.clone()),
     );
-    let p = group(
-        &["a"],
-        vec![Arc::new(leaf.with_evidence(Evidence::zones(map)))],
-    );
+    let p = group(&["a"], vec![Arc::new(leaf.with_zones(map))]);
     let emit = Path::project(p.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     let filter = Some(lt(col("a"), lit(3i64)).bind(p.dtype()).unwrap());
     let q = Query {
@@ -239,12 +236,7 @@ impl Random {
             return p;
         }
         let t = self.stats(&p, vals);
-        Arc::new(
-            Arc::try_unwrap(p)
-                .ok()
-                .unwrap()
-                .with_evidence(Evidence::zones(Cell::ready(t))),
-        )
+        Arc::new(Arc::try_unwrap(p).ok().unwrap().with_zones(Cell::ready(t)))
     }
 
     fn block(&mut self, rows: &mut Vec<Row>, paged: bool) -> Arc<Plan> {
@@ -376,7 +368,7 @@ impl Random {
                     &mut ExecutionCtx::new(SESSION.clone()),
                 )
                 .unwrap();
-                flags = flags.with_evidence(Evidence::zones(Cell::ready(t)));
+                flags = flags.with_zones(Cell::ready(t));
             }
             Arc::new(Plan::deletes(p, Arc::new(flags)).unwrap())
         };
@@ -791,9 +783,7 @@ fn rejected_groups_never_describe_columns() {
         )?))
     })
     .unwrap()
-    .with_evidence(Evidence::Zones(Arc::new(move |_| {
-        Some(Cell::ready(table.clone()))
-    })));
+    .with_field_zones(move |_| Some(Cell::ready(table.clone())));
     let file = Arc::new(file);
     let root = scandal::plan::Directory::lazy(dtype.clone(), 1, move |_| Cell::ready(file.clone()));
     let q = Query {

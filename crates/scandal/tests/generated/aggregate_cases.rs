@@ -65,9 +65,7 @@ fn evidence(p: Arc<Plan>, dtype: DType, vals: &[i64], path: Vec<FieldOrdinal>) -
         Arc::try_unwrap(p)
             .ok()
             .unwrap()
-            .with_evidence(Evidence::Zones(Arc::new(move |field| {
-                (field == path).then(|| Cell::ready(table.clone()))
-            }))),
+            .with_field_zones(move |field| (field == path).then(|| Cell::ready(table.clone()))),
     )
 }
 

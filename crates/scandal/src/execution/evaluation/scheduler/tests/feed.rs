@@ -1,6 +1,6 @@
 use super::*;
 use crate::condition::{BITMAP_EVALS, ZONE_TRIALS};
-use crate::plan::{Cell, Evidence};
+use crate::plan::Cell;
 use crate::scan::LinkEstimate;
 use vortex_array::aggregate_fn::{NumericalAggregateOpts, fns::sum::Sum};
 use vortex_array::arrays::{
@@ -288,10 +288,8 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
                         &mut ExecutionCtx::new(session.clone()),
                     )
                     .unwrap();
-                    group =
-                        group.with_evidence(crate::plan::Evidence::Zones(Arc::new(move |_| {
-                            Some(crate::plan::Cell::ready(table.clone()))
-                        })));
+                    group = group
+                        .with_field_zones(move |_| Some(crate::plan::Cell::ready(table.clone())));
                 }
                 let group = Arc::new(group);
                 crate::plan::Cell::read(span(0), move |_| Ok(Step::Ready(group.clone(), 0)))
@@ -548,9 +546,7 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
             &mut ExecutionCtx::new(session.clone()),
         )
         .unwrap();
-        let column = column
-            .with_evidence(Evidence::zones(Cell::ready(footer)))
-            .with_evidence(Evidence::zones(cell));
+        let column = column.with_zones(Cell::ready(footer)).with_zones(cell);
         let plan = table(vec![Arc::new(column)]);
         let query = Query {
             rows: None,

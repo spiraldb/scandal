@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use scandal::plan::{Cell, Evidence, FloatOrder, Order, Plan, SortDirection, SortKey, Span, Step};
+use scandal::plan::{Cell, FloatOrder, Order, Plan, SortDirection, SortKey, Span, Step};
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
@@ -86,7 +86,7 @@ impl File {
             return Ok(plan);
         }
         let count = root.dtype().as_struct_fields().nfields();
-        let evidence = Evidence::Zones(Arc::new(move |path| {
+        Ok(plan.with_field_zones(move |path| {
             let &[field] = path else {
                 let (values, dtype) = file.parsed.columns.as_ref()?.nested(
                     path,
@@ -129,8 +129,7 @@ impl File {
                     Some(field.0),
                 )
             }))
-        }));
-        Ok(plan.with_evidence(evidence))
+        }))
     }
 }
 

@@ -100,11 +100,8 @@ impl Tables {
     }
 
     pub(in crate::execution::evaluation) fn indexes(&mut self, node: &Plan, range: Range<u64>) {
-        for offer in node.evidence() {
-            if let crate::plan::Evidence::Index(index) = offer {
-                self.indexes.push((range.clone(), index.clone()));
-            }
-        }
+        self.indexes
+            .extend(node.indexes().map(|index| (range.clone(), index.clone())));
     }
 
     pub(in crate::execution::evaluation) fn declare(

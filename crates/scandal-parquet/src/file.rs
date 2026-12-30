@@ -14,8 +14,8 @@ use scandal::condition::MembershipClause;
 use scandal::condition::{Membership, ZoneColumns, ZoneTable};
 use scandal::plan::FieldOrdinal;
 use scandal::plan::{
-    Cell, Children, Evidence, FieldIds, FieldPath, FloatOrder, NullsOrder, Order, Plan,
-    SortDirection, SortKey, Step,
+    Cell, Children, FieldIds, FieldPath, FloatOrder, NullsOrder, Order, Plan, SortDirection,
+    SortKey, Step,
 };
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
@@ -231,7 +231,7 @@ impl File {
         } else {
             plan
         };
-        Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
+        Ok(plan.with_field_zones(move |path| {
             if self.groups.is_empty() {
                 return None;
             }
@@ -283,7 +283,7 @@ impl File {
                 .ok()?
                 .including_parent_nulls(),
             ))
-        }))))
+        }))
     }
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
@@ -322,7 +322,7 @@ impl File {
             Children::typed(move |field, target| file.column(group, FieldOrdinal(field), target));
         // A parent concat can prune, but only here is delete visibility known.
         let file = Arc::clone(self);
-        let zones = Evidence::Zones(Arc::new(move |path| {
+        let mut plan = Plan::group(rows, dtype, fields)?.with_field_zones(move |path| {
             let table = file.zones(root_field(path)?)?;
             if file.groups.len() == 1 {
                 return Some(table);
@@ -337,8 +337,7 @@ impl File {
                     &mut ctx,
                 )
             }))
-        }));
-        let mut plan = Plan::group(rows, dtype, fields)?.with_evidence(zones);
+        });
         let ordinal = self.groups[group];
         let order = match &self.footer.index {
             Some(index) => index.order[ordinal].as_ref(),
@@ -475,7 +474,7 @@ fn column_chunk(
     if ParquetBloom::leaf(&footer.schema, FieldOrdinal(field)) == Some(leaf)
         && let Some(filter) = bloom(footer, group, leaf, chunk.rows, &chunk.dtype, &chunk.output)
     {
-        plan = plan.with_evidence(filter);
+        plan = plan.with_membership(move |path| path.is_empty().then(|| filter.clone()));
     }
     let page_zones = index
         .as_ref()
@@ -486,7 +485,7 @@ fn column_chunk(
         // Both the zones and the finer layout use these offsets.
         plan = plan
             .holding(&index)
-            .with_evidence(Evidence::zones(zones.promote(&chunk.dtype, &chunk.output)));
+            .with_zones(zones.promote(&chunk.dtype, &chunk.output));
     }
     Ok(plan)
 }
@@ -511,7 +510,7 @@ pub(crate) fn bloom(
     rows: u64,
     dtype: &DType,
     output: &DType,
-) -> Option<Evidence> {
+) -> Option<Cell<ZoneTable>> {
     let column = footer.column(group, leaf).ok()?;
     let start = u64::try_from(column.bloom_filter_offset()?).ok()?;
     let end = match column.bloom_filter_length() {
@@ -539,8 +538,5 @@ pub(crate) fn bloom(
         )?;
         Ok(Step::Ready(table.with_membership(Bloom(filter)), 0))
     });
-    let cell = cell.promote(dtype, output);
-    Some(Evidence::Membership(Arc::new(move |path| {
-        path.is_empty().then(|| cell.clone())
-    })))
+    Some(cell.promote(dtype, output))
 }

@@ -1573,7 +1573,7 @@ fn an_available_key_can_spare_the_payload() -> VortexResult<()> {
         &[Zone::from_constant(&2i64.into(), 4)],
         &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )?;
-    let proven = Arc::new(key.with_evidence(Evidence::zones(Cell::ready(zones))));
+    let proven = Arc::new(key.with_zones(Cell::ready(zones)));
     // Publish after the exact test has decoded its input. The key
     // either shares that input or is known from a constant zone.
     for (key, input) in [(resident(), "a"), (proven, "c")] {

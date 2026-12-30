@@ -5,7 +5,7 @@ use crate::execution::evaluation::tests::{case, values};
 use crate::fields::Path;
 use crate::plan::IntegerSum;
 use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
-use crate::plan::{Cell, Children, Evidence, FloatOrder, Order, SortDirection, SortKey, Step};
+use crate::plan::{Cell, Children, FloatOrder, Order, SortDirection, SortKey, Step};
 use crate::scan::{self, Wanted};
 use crate::tests::work::ZONES;
 use std::sync::atomic::AtomicI64;
@@ -1340,12 +1340,9 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
                 &zones[g..g + 1],
                 &mut ExecutionCtx::new(crate::session::new_scan_session()),
             )?;
-            let zones = crate::plan::Evidence::Zones(Arc::new(move |_| {
-                Some(crate::plan::Cell::ready(zone.clone()))
-            }));
             Ok(
                 Plan::group(rows, schema, Children::resident(vec![Arc::new(column)]))?
-                    .with_evidence(zones),
+                    .with_field_zones(move |_| Some(Cell::ready(zone.clone()))),
             )
         })
         .unwrap();
@@ -1604,9 +1601,7 @@ fn sorted_catalog_skips_unopened_groups() {
         nulls: None,
         comparator: FloatOrder::TotalOrder,
     }))
-    .with_evidence(Evidence::Zones(Arc::new(move |path| {
-        (path == [FieldOrdinal(0)]).then(|| bounds.clone())
-    })));
+    .with_field_zones(move |path| (path == [FieldOrdinal(0)]).then(|| bounds.clone()));
     let keys = Scalar::list(
         Arc::new(dtype),
         [511_i64, 512, 515].map(Scalar::from).to_vec(),
@@ -1809,7 +1804,7 @@ fn crossing(mid: u64, bound: Arc<AtomicI64>) -> VortexResult<(Arc<Plan>, Query)>
     )?;
     let plan = table(vec![
         ints(0..8, &[mid, 8], 0),
-        Arc::new(b.with_evidence(Evidence::zones(Cell::ready(map)))),
+        Arc::new(b.with_zones(Cell::ready(map))),
     ]);
     let hint = dynamic(
         CompareOperator::Lt,

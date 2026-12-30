@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::{Cell, Evidence};
+use crate::plan::Cell;
 use crate::scan::LinkEstimate;
 use vortex_array::scalar::Scalar;
 use vortex_functions::expr::in_list;
@@ -32,7 +32,7 @@ fn zoned(
         },
         move |_| Ok(Step::Ready(map.clone(), 0)),
     );
-    Arc::new(column.with_evidence(Evidence::zones(cell)))
+    Arc::new(column.with_zones(cell))
 }
 
 fn pages(base: u64) -> Arc<ColumnPlan> {
@@ -228,7 +228,7 @@ fn a_descending_visit_can_save_the_physically_earlier_pages() {
         &mut ExecutionCtx::new(session.clone()),
     )
     .unwrap();
-    let keys = keys.with_evidence(Evidence::zones(Cell::ready(map)));
+    let keys = keys.with_zones(Cell::ready(map));
     let plan = table(vec![pages(0), Arc::new(keys)]);
     let query = Query {
         rows: None,
@@ -635,9 +635,7 @@ fn resident_file_rejection_needs_no_column_layout() {
         Children::new(|_| panic!("excluded file")),
     )
     .unwrap()
-    .with_evidence(Evidence::Zones(Arc::new(move |_| {
-        Some(Cell::ready(zones.clone()))
-    })));
+    .with_field_zones(move |_| Some(Cell::ready(zones.clone())));
     let other = table(vec![ints([0], &[1], 55)]);
     let plan = Plan::concat(schema, vec![Arc::new(file), other]).unwrap();
     assert_eq!(first_wave(remote(Arc::new(plan), small_keys(), 2)), [55]);
@@ -873,9 +871,7 @@ fn optional_summaries_spend_only_on_remaining_work_and_recover() {
                 }
                 Ok(Step::Ready(map.clone(), 0))
             });
-            files.push(table(vec![Arc::new(
-                data.with_evidence(Evidence::zones(cell)),
-            )]));
+            files.push(table(vec![Arc::new(data.with_zones(cell))]));
         }
         let root = files[0].dtype().clone();
         let request =
@@ -1027,9 +1023,7 @@ fn rejected_catalog_groups_need_no_worker_turns() {
             Plan::group(rows, schema, Children::resident(vec![ints([key], &[1], 1)]))
         })
         .unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |_| {
-            Some(Cell::ready(table.clone()))
-        })));
+        .with_field_zones(move |_| Some(Cell::ready(table.clone())));
         let filter = vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(key));
         let scan = remote(Arc::new(plan), filter, 1);
         let mut worker = scan.worker();
@@ -1227,9 +1221,8 @@ fn a_pruned_file_before_limit_does_not_fetch_the_suffix() -> VortexResult<()> {
         &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )?;
     let plan = Arc::new(
-        Plan::concat(root.clone(), files)?.with_evidence(Evidence::Zones(Arc::new(move |_| {
-            Some(Cell::ready(zones.clone()))
-        }))),
+        Plan::concat(root.clone(), files)?
+            .with_field_zones(move |_| Some(Cell::ready(zones.clone()))),
     );
     let query = Query {
         filter: Some(small_keys().bind(&root)?),

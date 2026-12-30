@@ -13,7 +13,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{
-    Cell, Children, ColumnPlan, Cuts, Decode, ErasedCodec, Evidence, FieldMapping, FieldOrdinal,
+    Cell, Children, ColumnPlan, Cuts, Decode, ErasedCodec, Fact, FieldMapping, FieldOrdinal,
     FieldPath, FieldZones, Inputs, Opened, Order, Piece, Plan, SchemaEvolution, Shape, Step,
 };
 
@@ -157,13 +157,11 @@ impl<const R: bool> Plan<R> {
             result.file_metadata.get_or_insert_default().counts = Some(counts);
         }
         result.finer = self.finer.as_ref().map(|c| c.project(ty, map));
-        for offer in self.evidence() {
-            result.evidence.push(match offer {
-                Evidence::Zones(get) => Evidence::Zones(zones(get, self.dtype(), ty, map)),
-                Evidence::Membership(get) => {
-                    Evidence::Membership(zones(get, self.dtype(), ty, map))
-                }
-                Evidence::Index(_) => continue,
+        for offer in &self.facts {
+            result.facts.push(match offer {
+                Fact::Zones(get) => Fact::Zones(zones(get, self.dtype(), ty, map)),
+                Fact::Membership(get) => Fact::Membership(zones(get, self.dtype(), ty, map)),
+                Fact::Index(_) => continue,
             });
         }
         for order in self.orders() {
@@ -224,10 +222,12 @@ impl ColumnPlan {
                 self.project(&required, map)?
             };
             let flags = crate::fields::all_valid(child.rows());
-            let mut widened = Self::nullable(child.clone(), flags)?;
-            widened.evidence.clone_from(&child.evidence);
-            for order in child.orders() {
-                widened = widened.with_order(order.clone());
+            let facts = child.facts.clone();
+            let orders = child.file_metadata.as_ref().map(|m| m.orders.clone());
+            let mut widened = Self::nullable(child, flags)?;
+            widened.facts = facts;
+            if let Some(orders) = orders.filter(|o| !o.is_empty()) {
+                widened.file_metadata.get_or_insert_default().orders = orders;
             }
             return Ok(Arc::new(widened));
         }

@@ -561,9 +561,7 @@ impl Toy {
                         body,
                     )?)))
                 });
-                plan = evidence(zones.collect::<VortexResult<_>>()?)
-                    .into_iter()
-                    .fold(plan, Plan::with_evidence);
+                plan = with_zones(plan, zones.collect::<VortexResult<_>>()?);
             }
             return Ok(Arc::new(plan));
         }
@@ -801,16 +799,11 @@ fn deletes(s: &Arc<Shared>, at: Placed) -> Option<Cell<RowSet>> {
     }
 }
 
-type ZoneCells = Arc<Vec<Option<Cell<ZoneTable>>>>;
-
-fn evidence(cells: Vec<Option<Cell<ZoneTable>>>) -> Vec<Evidence> {
+fn with_zones(plan: Plan, cells: Vec<Option<Cell<ZoneTable>>>) -> Plan {
     if cells.iter().all(Option::is_none) {
-        return vec![];
+        return plan;
     }
-    let cells: ZoneCells = Arc::new(cells);
-    vec![Evidence::Zones(Arc::new(move |path: &FieldPath| {
-        cells[leaf_at(path)?].clone()
-    }))]
+    plan.with_field_zones(move |path| cells[leaf_at(path)?].clone())
 }
 
 /// The dictionary of a chunk as an array.
@@ -1048,7 +1041,7 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
         }))
     };
     let mut plan = Plan::lazy(s.root.clone(), row_ends, children).unwrap();
-    plan = evidence(zones).into_iter().fold(plan, Plan::with_evidence);
+    plan = with_zones(plan, zones);
     if let Some(deletes) = &file_deletes {
         plan = plan.holding(deletes);
     }
@@ -1118,8 +1111,7 @@ fn attach<const R: bool>(
         leaf_at(&whole).filter(|_| (g % 3).min(whole.len() - 1) == above.len())
     };
     let (all, at) = (Arc::clone(groups), here.clone());
-    let zones = Evidence::Zones(Arc::new(move |path| all[g].zones[at(path)?].clone()));
-    plan.with_evidence(zones)
+    plan.with_field_zones(move |path| all[g].zones[at(path)?].clone())
 }
 
 fn page_zones(

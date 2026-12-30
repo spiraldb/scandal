@@ -7,7 +7,7 @@ use scandal::condition::{Advice, Membership, Zone, ZoneTable};
 use scandal::fields::Path;
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
-use scandal::plan::{Cell, Children, ColumnPlan, Evidence, Object, Plan};
+use scandal::plan::{Cell, Children, ColumnPlan, Object, Plan};
 use scandal::scan::{LinkEstimate, Query, Wanted};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
@@ -72,7 +72,7 @@ fn zoned() -> Arc<ColumnPlan> {
         Plan::array(8, a.dtype().clone(), Cell::ready(0u8), |_| {
             Ok(PrimitiveArray::from_iter(7i64..15).into_array())
         })
-        .with_evidence(Evidence::zones(Cell::ready(zones))),
+        .with_zones(Cell::ready(zones)),
     )
 }
 
@@ -161,9 +161,7 @@ fn catalog_facts_do_not_describe_the_delete_flag() {
     let table = Cell::ready(zones);
     let plan = Plan::concat(file.dtype().clone(), vec![file.clone(), file])
         .unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |path| {
-            (path == [FieldOrdinal(0)]).then(|| table.clone())
-        })));
+        .with_field_zones(move |path| (path == [FieldOrdinal(0)]).then(|| table.clone()));
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
     let (rows, _) = run(Arc::new(plan), emit, Some(col("a")), Wanted::All);
     assert_eq!(rows, vec![vec![10i64.into()], vec![10i64.into()]]);
@@ -205,9 +203,7 @@ fn file_bloom_can_exclude_all_groups_before_describing_them() {
     .unwrap();
     let plan = Plan::concat(schema.clone(), vec![Arc::new(file)])
         .unwrap()
-        .with_evidence(Evidence::Membership(Arc::new(move |path| {
-            (path == [FieldOrdinal(1)]).then(|| bloom.clone())
-        })));
+        .with_membership(move |path| (path == [FieldOrdinal(1)]).then(|| bloom.clone()));
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     let filter = compare_with_mode(
         CompareOperator::Eq,

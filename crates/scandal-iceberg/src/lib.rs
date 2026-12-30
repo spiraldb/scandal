@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal::condition::{Zone, ZoneTable};
 use scandal::format::Formats;
-use scandal::plan::{Cell, Count, Directory, Evidence, Object, Plan, Span};
+use scandal::plan::{Cell, Count, Directory, Object, Plan, Span};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -196,9 +196,7 @@ fn plan_at(
             )
         });
         let key = path.clone();
-        directory = directory.with_evidence(Evidence::Zones(Arc::new(move |path| {
-            (path == key).then(|| zones.clone())
-        })));
+        directory = directory.with_field_zones(move |path| (path == key).then(|| zones.clone()));
     }
     let ends = Directory::row_ends(count);
     let mut zones = BTreeMap::new();
@@ -235,9 +233,7 @@ fn plan_at(
         zones.insert(path, cell);
     }
     if !zones.is_empty() {
-        directory = directory.with_evidence(Evidence::Zones(Arc::new(move |path| {
-            zones.get(path).cloned()
-        })));
+        directory = directory.with_field_zones(move |path| zones.get(path).cloned());
     }
     Ok(Arc::new(directory))
 }

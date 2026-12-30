@@ -190,9 +190,9 @@ let zones = ZoneTable::try_new(
     &mut ExecutionCtx::new(scandal::session::new_scan_session()),
 )?;
 let zones = Cell::ready(zones);
-plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
+plan.with_field_zones(move |path| {
     matches!(path, [field] if field.0 == 0).then(|| zones.clone())
-})))
+})
 ```
 
 2. **Whole-column membership exclusion (`Evidence::Membership`)** on the `city` column, implementing `Membership::excludes` over the dictionary vocabulary and attaching it with `ZoneTable::with_membership`:

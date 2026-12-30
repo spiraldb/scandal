@@ -27,7 +27,7 @@ use scandal::fields::Path;
 use scandal::kernel::RowSet;
 use scandal::operator::scan::Cardinality;
 use scandal::plan::FieldOrdinal;
-use scandal::plan::{Cell, Evidence, NullsOrder, Order, Plan, SortDirection};
+use scandal::plan::{Cell, NullsOrder, Order, Plan, SortDirection};
 use scandal::scan::{Config, Query, Scan, Wanted};
 use scandal_parquet::{open, open_projected};
 use std::ops::Range;
@@ -529,14 +529,7 @@ fn page_zones_rebind_both_physical_indexes() {
         let session = scandal::session::new_scan_session();
         let plan = common::load(&mut common::Rng(1), open, &file, &session).unwrap();
         let x = plan.get(0).unwrap().field(0).unwrap();
-        let zones = x
-            .evidence()
-            .iter()
-            .find_map(|e| match e {
-                Evidence::Zones(zones) => zones(&[]),
-                _ => None,
-            })
-            .unwrap();
+        let zones = x.zone_sources().find_map(|get| get(&[])).unwrap();
         let mut bytes = 0;
         let objects = [scandal::plan::Object {
             name: vec![1],

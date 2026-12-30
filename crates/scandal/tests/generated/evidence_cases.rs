@@ -52,8 +52,7 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
             ))
         };
         let fields = Children::resident(vec![column(0), column(1_000_000)]);
-        Ok(Plan::group(rows, schema, fields)?
-            .with_evidence(Evidence::Zones(Arc::new(move |_| Some(map.clone())))))
+        Ok(Plan::group(rows, schema, fields)?.with_field_zones(move |_| Some(map.clone())))
     })?;
     let plan = Plan::unopened(width * n as u64, root.clone(), Cell::ready(Arc::new(file)));
     let query = Query {
@@ -129,9 +128,7 @@ fn overlong(seed: u64) -> VortexResult<()> {
                     &[Zone::from_constant(&10_i64.into(), 2 * width)],
                     &mut ExecutionCtx::new(SESSION.clone()),
                 )?);
-                return Ok(
-                    group.with_evidence(Evidence::Zones(Arc::new(move |_| Some(map.clone()))))
-                );
+                return Ok(group.with_field_zones(move |_| Some(map.clone())));
             }
             Ok(group)
         },

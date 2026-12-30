@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use scandal::format::Formats;
-use scandal::plan::{Cell, ColumnPlan, Evidence, FieldOrdinal, Plan, Shape, Span, Step};
+use scandal::plan::{Cell, ColumnPlan, FieldOrdinal, Plan, Shape, Span, Step};
 use serde_json::{Map, Value};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -141,10 +141,7 @@ impl Groups<'_> {
     // introduce a dependency before the checkpoint columns could be read.
     fn nulls(&mut self, group: usize, path: &[FieldOrdinal]) -> Option<u64> {
         let counts = self.nulls.entry(path.to_vec()).or_insert_with(|| {
-            self.file.evidence().iter().find_map(|e| {
-                let Evidence::Zones(zones) = e else {
-                    return None;
-                };
+            self.file.zone_sources().find_map(|zones| {
                 let cell = zones(path)?;
                 let table = cell.resident()?;
                 if table.row_ends().as_ref() != self.ends {

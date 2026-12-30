@@ -184,23 +184,6 @@ fn zone(min: i64, max: i64) -> Zone {
     }
 }
 
-/// Of a struct, by field.
-fn evidence(tables: Vec<(usize, Cell<ZoneTable>)>) -> Evidence {
-    let find = move |field: FieldOrdinal| {
-        tables
-            .iter()
-            .find(|(other, _)| *other == field.0)
-            .map(|(_, table)| table.clone())
-    };
-    Evidence::Zones(Arc::new(move |path| {
-        if let [field] = path {
-            find(*field)
-        } else {
-            None
-        }
-    }))
-}
-
 /// Of a column.
 /// Pages that end at `first` and then every `page` rows.
 fn staggered(
@@ -234,9 +217,7 @@ fn pages(
 ) -> ColumnPlan {
     let mut plan = staggered(codec, field, start, rows, page, page);
     if zoned {
-        plan = plan.with_evidence(Evidence::zones(Cell::ready(zones(
-            field, start, rows, page,
-        ))));
+        plan = plan.with_zones(Cell::ready(zones(field, start, rows, page)));
     }
     plan
 }
@@ -511,7 +492,10 @@ fn directory_statistics_count_records_without_changing_exclusion_coordinates() {
     let plan = Directory::lazy(root(1), 2, |_| panic!("opened a file"))
         .with_counts(vec![crate::plan::Count::new(2), crate::plan::Count::new(4)])
         .unwrap()
-        .with_evidence(evidence(vec![(0, Cell::ready(zones))]));
+        .with_field_zones({
+            let table = Cell::ready(zones);
+            move |path| (path == [FieldOrdinal(0)]).then(|| table.clone())
+        });
     let field = FieldOrdinal(0);
     let table = plan.resident_zones(field, &session).unwrap();
     let facts = table.column_facts(&dtype, &mut ctx);
