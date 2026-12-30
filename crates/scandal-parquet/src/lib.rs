@@ -42,7 +42,7 @@ pub use chunk::data_page_encodings;
 pub use file::File;
 pub use footer::{open, open_projected, open_tail, open_tail_with, open_with};
 pub use pages::vortex_page::initialize_session;
-pub use pages::{SparseChunkReader, decompress::FastPageDecompressor};
+pub use pages::{HybridRleDecoder, SparseChunkReader, decompress::FastPageDecompressor};
 pub use shredded_pack::nested_pages;
 
 use scandal::format::FileFormat;

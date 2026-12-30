@@ -6676,6 +6676,7 @@ dependencies = [
  "arrow-select 60.2.0",
  "bytes",
  "crc32fast",
+ "divan",
  "memchr",
  "parking_lot 0.12.5",
  "parquet",

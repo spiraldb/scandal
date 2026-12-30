@@ -194,10 +194,12 @@ impl HybridRleDecoder {
                     while left > 0 {
                         let take = left.min(scratch.len());
                         let tail = &bytes[(take * width).div_ceil(8)..];
-                        let block = &mut scratch[..take];
-                        Self::unpack_packed(bytes, width, block, false);
-                        // SAFETY: unpack_packed initializes every slot including the tail.
-                        sink.indices(unsafe { block.assume_init_ref() })?;
+                        if !sink.skip_unselected(take) {
+                            let block = &mut scratch[..take];
+                            Self::unpack_packed(bytes, width, block, false);
+                            // SAFETY: unpack_packed initializes every slot including the tail.
+                            sink.indices(unsafe { block.assume_init_ref() })?;
+                        }
                         bytes = tail;
                         left -= take;
                     }

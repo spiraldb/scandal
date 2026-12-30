@@ -10,10 +10,11 @@
 //!   ordinary decode for missing codes or unsupported layouts.
 use std::fmt::Debug;
 
-use vortex_buffer::{BufferMut, ByteBuffer};
+use vortex_buffer::{BitBuffer, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
+mod bits;
 mod column;
 pub(crate) use column::Column;
 mod packed;
@@ -25,12 +26,30 @@ mod tests;
 /// An ordered stream of indices. The format supplies runs or unpacked
 /// blocks. The destination decides the width, conversion and selection.
 pub trait IndexSink {
+    /// Advance past a packed block if none of its rows are needed.
+    /// Returning false leaves the cursor unchanged.
+    fn skip_unselected(&mut self, _count: usize) -> bool {
+        false
+    }
+
     fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()>;
     fn indices(&mut self, indices: &[u32]) -> VortexResult<()>;
 }
 
 pub trait IndexStream: Debug + Send + Sync + 'static {
     fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()>;
+
+    /// One bit per selected code, in source order. Use Mask::AllTrue(count)
+    /// for the whole stream. As in eval_codes_mask, invalid codes never match.
+    fn filter_codes(
+        &self,
+        page: &[u8],
+        selection: &Mask,
+        entries: &Mask,
+        alloc: &BufferAllocatorRef,
+    ) -> VortexResult<BitBuffer> {
+        bits::filter(self, page, selection, entries, alloc)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -129,13 +148,7 @@ impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_
             count <= dest.selection.len() - dest.row,
             "too many dictionary indices"
         );
-        let n = if dest.selection.all_true() {
-            count
-        } else {
-            dest.selection.values().map_or(0, |v| {
-                v.bit_buffer().count_range(dest.row, dest.row + count)
-            })
-        };
+        let n = selected(dest.selection, dest.row, count);
         dest.row += count;
         if n > 0 {
             let value = (self.lookup)(index)
@@ -147,5 +160,13 @@ impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_
 
     fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
         self.dest.append(indices, self.lookup)
+    }
+}
+
+fn selected(selection: &Mask, row: usize, count: usize) -> usize {
+    match selection {
+        Mask::AllTrue(_) => count,
+        Mask::AllFalse(_) => 0,
+        Mask::Values(v) => v.bit_buffer().count_range(row, row + count),
     }
 }
