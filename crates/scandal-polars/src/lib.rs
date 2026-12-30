@@ -1,4 +1,18 @@
 //! Bounded local and network runtimes behind Polars' ordered IO iterator.
+//!
+//! # Polars 2.2 hooks
+//!
+//! | Hook | Availability and behavior |
+//! | --- | --- |
+//! | `register_io_source` | Public, unstable. Both local engines call the generator; `_scan_python_function` exposes no parent plan, cardinality, or runtime join filter. |
+//! | `scan_external_reader` | Public, unstable. Passes projection, row index, signed pre-slice, filters, pipeline count; Top-N `dynamic_pred` is unreadable from Python. |
+//! | `LazyFrameResolver.lazy()` | Public, unstable. Resolves schema, projection, limit, filters, filter-only columns; empty projection requests height; no parent/runtime filters. |
+//! | `lazyframe_resolver.v1` / `file_reader.v1` | Private C contracts. Discards `row_estimate`; runs after join ordering; v1 filters omit arithmetic, struct fields, NaN, temporal, regex. |
+//! | `new_from_dataset_object` | Private. Runs before join ordering; `table_statistics` bounds must cover all files; calling `visit()` during expansion can deadlock on the GIL. |
+//! | `LazyFrame.set_sorted` | Public assertion on both engines when the bound input proves a leading order and null placement. |
+//! | `LazyFrame.collect(engine=...)` | Public selection, unstable API. `post_opt_callback` (`set_udf`) returns a `DataFrame` on the in-memory executor even for streaming. |
+//!
+//! `PyLazyFrame.visit()` (version `(16, 2)`) exposes neither a resolver nor its FFI scan.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

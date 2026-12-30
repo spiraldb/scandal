@@ -197,7 +197,7 @@ fn spawn_readers(scan: &Arc<Scan>, queue: &Arc<ReaderQueue>, store: &Arc<dyn Obj
 
 [`QueuedReader::next_read`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/readers.rs) decrements the queued count *before* asking the scan, so demand arriving after a miss is never hidden behind an exiting task. Buffering reads ahead defeats late pruning ([I/O scheduling](../internals/io.md)).
 
-Wire `config.notify` and `config.reader` to `tokio::sync::Notify::notify_waiters`, run a task calling `spawn_readers` when `reader_wake` fires (restarting reads after memory pauses), and yield every `STEPS_PER_YIELD` (`8`) steps so decoding does not starve network tasks.
+Wire `config.notify` and `config.reader` to `tokio::sync::Notify::notify_waiters`, run a task calling `spawn_readers` when `reader_wake` fires (restarting reads after memory pauses), and yield every `STEPS_PER_YIELD` (`8`) steps so decoding does not starve network tasks. Both `None` from `next_read` and `more_reads` arm `config.reader`, so wire it only to code that pulls reads; wiring it to an idle worker that calls `more_reads` wakes that worker on its own step.
 
 ```rust
 let mut worker = scan.worker();
@@ -337,7 +337,7 @@ if seen >= 5_000 {
 }
 ```
 
-On a live scan, `cancel` drops queued work, makes `next_read` return `None`, and wakes waiting workers with that error. Once the scan has finished or failed, `cancel` leaves that result in place. Omit `cancel` when export fails on the last batch and siblings can see `Done` instead. In-flight reads finish safely; async hosts should also abort their futures.
+On a live scan, `cancel` drops queued work, makes `next_read` return `None`, and wakes waiting workers with that error. Once the scan has finished or failed, `cancel` leaves that result in place. Omit `cancel` when export fails on the last batch and siblings can see `Done` instead. In-flight reads finish safely; async hosts should also abort their futures. Dropping `Scan` also cancels unfinished work, and if a host callback panics inside a scan call, ScanDAL cancels the scan before resuming unwinding.
 
 ```console
 $ cargo run --bin step5 -- cancel
@@ -372,6 +372,10 @@ decode_ns=2755075
 pages_decoded=12
 values_tested=20000
 ```
+
+### Opening tables
+
+Drive [`TableFormat::open`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) (and file-reader `check`) via [`Lookup::run`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/lookup.rs) or `run_async`: `list` returns immediate children and store metadata, `sizes` preserves order (`None` if missing), `whole` loads one object, and `read` runs one `Load` over all named objects (calling `Files::publish_immutable` when `immutable` is true). Probe `table.plan(None)`; if pending, call `table.plan(filter)` after binding filters.
 
 ## What a host can supply
 

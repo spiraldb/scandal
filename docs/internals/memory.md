@@ -49,6 +49,8 @@ Eviction inspects only the lowest-priority entry at the head of each shard, hold
 
 Remote footers outrank both large dictionaries and local metadata on first sight, yet a dictionary accessed ten times overtakes a once-read footer. When planning reads, ScanDAL holds references to cached hits for as long as the scan needs them so eviction cannot drop them mid-scan. A miss alone triggers no read; the [cost model](cost.md) decides whether optional metadata is worth fetching. Parsers that populate the store also receive an uncharged view of the read buffer, so a cached entry never keeps a finished scan's bytes counted.
 
+To stop one-shot scans from filling the cache with large byproducts (such as embedded dictionaries), `Store` keeps a value on first build only if it did its own read or its retained size fits within its byte range or one round trip of transfer. Larger byproducts record only their key first and admit the value on a second completed build.
+
 ## Limitations
 
 ScanDAL treats its memory budget as a soft target. Because every active scan, load, or gather may exceed the budget on its protected path, many concurrent scans under a tight cap can push live usage well past the budget, and a single oversized page can exceed capacity on its own. Where a host supplies an allocator, output buffers come from it so the host can adopt batches without copying ([Decoding](decoding.md)). DataFusion 56 has a memory pool without a value-buffer allocator, so the DataFusion adapter (the code connecting ScanDAL to DataFusion) mirrors tracked usage into a non-spillable reservation. In a finite pool, exceeding the budget takes room from sibling operators such as hash joins and sorts, which may have to spill or fail while the scan continues.

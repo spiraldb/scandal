@@ -279,7 +279,7 @@ Interrupting a query cancels the scan, drains queued remote reads, and returns a
 - SQL cannot register formats. A custom Rust extension can embed the `scandal-duckdb-adapter` crate and call `DatabaseRef::register_formats`.
 - `scandal_delta`, `scandal_iceberg`, and `scandal_lance` take one path and reject file-listing options; pass `version` to `scandal_lance` to pin a snapshot.
 - `scandal_duckdb` rejects `.duckdb` files with an uncheckpointed write-ahead log; run `CHECKPOINT` first.
-- `scandal_take_*` overlaps remote reads when the async pool is available. Waiting workers block in the table-in-out function, so keep key streams small or use a filtered scan when most rows match.
-- DuckDB lacks callbacks for sorted column output or lazy per-file partition stats during planning, so ScanDAL prunes files at execution and DuckDB still plans a sort; use `ORDER BY ... LIMIT` so Top-N skips files early.
+- `scandal_take_*` overlaps remote reads when the async pool is available. Waiting workers block because DuckDB's `in_out_function` callback has no resumable interrupt state, so keep key streams small or use a filtered scan when most rows match.
+- DuckDB's `get_partition_stats` and `set_partitions_to_scan` expect an indexed partition list with no callback to fetch missing stats during optimization, and `get_partition_data` / `set_scan_order` do not advertise general sorted column output. ScanDAL prunes files at execution and DuckDB still plans a sort; use `ORDER BY ... LIMIT` so Top-N skips files early.
 - In the TPC-DS scale factor 10 comparison, Q17, Q25, Q29, and Q72 run more slowly with ScanDAL than with DuckDB's Parquet reader. Check `EXPLAIN` or use `read_parquet` for those queries.
 - ScanDAL reports no bounds for `HUGEINT` columns or floats that may contain `NaN`, and leaves `ILIKE`, checked integer arithmetic, and division in filters to DuckDB.

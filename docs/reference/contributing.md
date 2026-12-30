@@ -95,13 +95,19 @@ The workspace lints in [`Cargo.toml`](https://github.com/spiraldb/scandal/blob/d
 
 ## Measuring performance
 
-Full procedure and glibc allocator flags are in [`docs/BENCHMARKING.md`](https://github.com/spiraldb/scandal/blob/develop/docs/BENCHMARKING.md); published results are in [Benchmarks](benchmarks.md).
+Suite reproduction, timing boundaries, and answer checks are in [`benchmarks/README.md`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/README.md); published results are in [Benchmarks](benchmarks.md).
 
-Count physical work first (reads, bytes, rows, evaluations) via `Scan::stats` and `--features counters`. Compare two builds on the smallest hot-path workload with [`benchmarks/ab.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/ab.py), which alternates `SIGSTOP`/`SIGCONT` slices on locked cores (1–2% CPU noise, ~5% multi-worker wall noise; treat differences under 3% as none):
+Count physical work first (reads, bytes, rows, evaluations) via `Scan::stats` and `--features counters`. Profile hotspots with the `samply` Cargo profile, `perf stat` or `valgrind --tool=cachegrind`.
+
+Compare two builds on the smallest hot-path workload with [`benchmarks/ab.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/ab.py), which alternates `SIGSTOP`/`SIGCONT` slices on locked cores, swapping start order each round (1–2% CPU noise, ~5% multi-worker wall noise; treat differences under 3% as none):
 
 ```sh
 benchmarks/ab.py -w 1 -r 3 -- COMMAND_A -- COMMAND_B
 ```
+
+`ab.py` reads `sample,wall_ns,cpu_ns,...` from `duckdb_native_suites` (`SCANDAL_ANSWER` set) or `compare --reps N`. Shrink `-s` (5–20 ms) when multi-worker queries near the default 100 ms slice (20 ms at 1 worker); confirm regressions over 10–15% with A/A controls and fresh processes.
+
+On Linux, pass `MALLOC_MMAP_THRESHOLD_=1000000000 MALLOC_TRIM_THRESHOLD_=100000000000` (set automatically by `run.py`) so glibc trimming does not re-fault heap pages between iterations, and check live heap with `mallinfo2` or `MALLOC_ARENA_MAX=1`. Compare multi-worker CPU at the same worker count, and separate page-cache hits from device reads via `/proc/self/io` or `POSIX_FADV_DONTNEED`.
 
 Run whole-suite comparisons once on the merged branch with [`benchmarks/run.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/run.py) on multi-file TPC-H SF10+, TPC-DS SF10+, ClickBench 100M, or Iceberg tables, from 1 worker to core count, verifying SHA-256 answer digests across readers and repetitions ([`benchmarks/polars/compare.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/polars/compare.py) compares output frames for Polars):
 

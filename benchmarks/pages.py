@@ -383,7 +383,7 @@ def counts(records):
 def reason(r):
     if r.note:
         return r.note
-    # docs/HOSTS.md, DuckDB planner interaction.
+    # docs/engines/duckdb.md and docs/internals/estimates.md, DuckDB planner interaction.
     if (r.suite, r.host, r.format) == ("tpcds-sf10", "DuckDB", "Parquet") and r.query in {
         "Q17", "Q25", "Q29", "Q72"
     }:

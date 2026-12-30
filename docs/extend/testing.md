@@ -43,7 +43,13 @@ When you change planning, filtering, or decoding, run [`crates/scandal/tests/gen
 START=0 CASES=5 cargo test --profile ci --locked -p scandal --test generated mixed -- --exact
 ```
 
-Run `SCANDAL_CASE_COUNT=2000` before finishing a core change, and set `PAGES=1` for multi-page columns. Replay a failure with `START=<seed> CASES=1`, then save a regression test calling `case(seed, paged)` or building the minimal plan.
+Run `SCANDAL_CASE_COUNT=2000` before finishing a core change, and set `PAGES=1` for multi-page columns. Replay a failure with `START=<seed> CASES=1`, then save a regression test calling `case(seed, paged)` or building the minimal plan. Also run the library's `generated_cases` suites (evaluation, multi-worker scheduler, and gather; default `64` cases):
+
+```sh
+SCANDAL_CASE_COUNT=2000 cargo test --profile ci --locked -p scandal --all-features --lib generated_cases
+```
+
+Core integration targets under [`crates/scandal/tests/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests) check invariants directly: `--test contracts` (behavioral and forbidden-read contracts for aggregates, counts using `SCANDAL_SEED`/`SCANDAL_CASE_COUNT`, custom functions, deletes, deleted lists, guards, lists, nested structs, and validity), `--test addresses` (sparse `2^40`-strided directory cost scaling with live rows), `--test positions` (physical row addresses), and `--test alloc` (allocation counts).
 
 ## The virtual-clock simulator
 

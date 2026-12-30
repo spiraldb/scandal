@@ -2,6 +2,11 @@
 //!
 //! The catalog and the row group directory become a tree of row groups and fields. The segments of a
 //! field are known once its own metadata has been read. The engine schedules and caches the reads.
+//!
+//! Format quirks:
+//! - Non-empty `.wal`, `.wal.checkpoint`, and `.wal.recovery` sidecars are rejected
+//!   (`wal::ensure_checkpointed`); ScanDAL does not replay WALs.
+//! - Row-group delete positions use `vector_idx * 2048` instead of `start` (`catalog/storage.rs`).
 
 mod blocks;
 mod catalog;

@@ -1,4 +1,13 @@
 //! Append decoded values in selection order. Each column owns its cursor.
+//!
+//! Optional direct writers avoid an intermediate array allocation and copy:
+//! - [`Destination::new`] advances across source rows under a page-local [`Mask`] and appends
+//!   selected values to `out` (`None` from conversion is an error, never a null; carry validity
+//!   separately).
+//! - For all-present dictionary code pages when `Run::projected()` is true, return
+//!   [`Packed::encode`] with a `u32` `DType` and an [`IndexStream`] emitting exactly `count`
+//!   indices (excluding padding) via [`IndexSink::repeat`] and [`IndexSink::indices`]; keep
+//!   ordinary decode for missing codes or unsupported layouts.
 use std::fmt::Debug;
 
 use vortex_buffer::{BufferMut, ByteBuffer};

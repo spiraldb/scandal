@@ -181,6 +181,21 @@ The metadata and manifests must retain their S3 URIs. The runner serves
 the mirror on loopback with 30 ms latency and 100 MiB/s per request.
 The service is only needed for preparation.
 
+## Timing and answer checks
+
+Each reader runs in a fresh process per query and repetition, rotating start
+order, with CPU affinity, worker counts, and glibc trim thresholds set.
+DataFusion times table registration through collection; DuckDB creates views
+before timing the query. Both exclude answer serialization and report process
+read counts and bytes (simulated S3 adds `heads`, `gets`, and
+`transferred_bytes`).
+
+Examples write answers to `SCANDAL_ANSWER` with 10 significant digits for
+doubles (6 for DuckDB floats) and sort rows when SQL omits `ORDER BY`.
+ClickBench uses `C0`–`C42` with tie-breakers before `LIMIT`, and TPC-DS sorts
+serialized rows preserving duplicates. `run.py` compares SHA-256 digests across
+readers and repetitions and exits nonzero on any failure or mismatch.
+
 ## Resume and publish
 
 Repeat the same command with the same output to resume. Keep inputs and
@@ -207,4 +222,4 @@ python3 benchmarks/bench.py render --check
 python3 -m unittest discover -s benchmarks
 ```
 
-See [Benchmarking](../docs/BENCHMARKING.md) for timing boundaries and interpretation.
+See [Measuring performance](../docs/reference/contributing.md#measuring-performance) for profiling, `ab.py`, and glibc allocator settings.

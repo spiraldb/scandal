@@ -341,10 +341,10 @@ Dropping one partition stream leaves the rest running. When the last active stre
 
 ## Limits
 
-- You cannot enforce a hard memory limit or spill buffers through `MemoryPool`; leave headroom in `RuntimeEnv` for active batches and downstream operators.
-- You cannot negotiate Arrow encodings per batch; call `with_arrow_schema` up front for `Utf8` over `Utf8View` or dictionary columns.
+- You cannot enforce a hard memory limit or spill buffers through `MemoryPool` (DataFusion 56's `MemoryPool` has no value-buffer allocator hook, so ScanDAL mirrors tracked usage in a non-spillable `MemoryReservation`); leave headroom in `RuntimeEnv` for active batches and downstream operators.
+- You cannot negotiate Arrow encodings per batch (Arrow `RecordBatchStream` exposes one schema per stream, with no per-batch encoding negotiation, constant/sequence array type, or batch sequence field); call `with_arrow_schema` up front for `Utf8` over `Utf8View` or dictionary columns.
 - You cannot call `scandal_<name>(...)` on a single-threaded Tokio runtime, nor pass Hive partitions, `filename`, or `position`; use a multi-threaded runtime and `CREATE EXTERNAL TABLE` or the `ScandalTable` methods above.
 - You cannot pass `WITH ORDER` or `with_sort_order` to table formats (Iceberg, Delta, Lance), nor scan in reverse; let snapshots supply order and DataFusion sort when the requested order differs.
-- With multiple scan partitions, a global order still needs a merge and a per-partition `LIMIT` cannot tighten the global scan limit. Set `target_partitions = 1` or let DataFusion keep the merge or cap.
+- With multiple scan partitions, a global order still needs a merge and a per-partition `LIMIT` cannot tighten the global scan limit (`ExecutionPlan::with_fetch` applies per partition rather than globally across a shared scan). Set `target_partitions = 1` or let DataFusion keep the merge or cap.
 - SQL `PositionJoin` fetches one batch of positions at a time and cannot push `LIMIT` into its probe side because missing or deleted positions drop rows; call `ScandalTable::take` when you know upcoming batches in advance so the scan can reuse decoded pages.
 - You cannot push a `GROUP BY` runtime join filter onto a computed key, nor skip directly past filtered rows, row-address gaps, or deleted rows; group on a plain column for join pruning and let DataFusion apply filtered offsets.

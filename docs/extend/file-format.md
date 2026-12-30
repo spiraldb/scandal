@@ -336,4 +336,10 @@ Every reader must uphold four invariants that ScanDAL trusts at query time:
 - Byte ranges, row counts, data types, and boolean polarities are exact; bounds-check every `Span` and use checked row-count arithmetic.
 - Facts are sound: `min` may round down and `InclusiveUpper` may round up, `min_exact`/`max_exact` require attainment, `sum` is exact without overflow or rounding, and `Membership::excludes` returns `true` only when no match can exist.
 
+## Going further
+
+To avoid intermediate allocations on projected leaves, a [`Codec`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) can write selected values with [`Destination`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/mod.rs) or stream all-present dictionary codes via [`IndexStream`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/mod.rs) and [`destination::Packed::encode`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/packed.rs).
+
+Under nullable structs, a child [`ZoneTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) excludes ancestor nulls unless you call `ZoneTable::including_parent_nulls` (as in Parquet). If a nullable struct's validity is repeated across descendant streams, pass those relative paths to [`ColumnPlan::struct_flags`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/file.rs) so ScanDAL reads flags from a projected child.
+
 Run `scandal::audit::file` and the shared partial-selection harness `shares::check` on your fixtures; see [Test a format or an engine](testing.md).

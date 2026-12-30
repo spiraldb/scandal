@@ -17,7 +17,7 @@
 5. **High-Signal Testing Only**:
    - Ban trivial getter tests, mock tautologies, and duplicate happy-path cases.
    - Invest in differential property tests on `kernel/` against brute-force oracles across skewed selectivities (`0%`, `0.1%`, `50%`, `99.9%`, `100%`), simulated scans with injected faults, and Loom models for concurrency changes. See the Loom job in `.github/workflows/ci.yml` for target-scoped flags and log verification.
-   - Before reporting a change to planning, scheduling, reading or decoding as clean, run the `generated` and `generated_cases` tests with `SCANDAL_CASE_COUNT=2000` (see `docs/TESTING.md`) and add any failure as a regression test.
+   - Before reporting a change to planning, scheduling, reading or decoding as clean, run the `generated` and `generated_cases` tests with `SCANDAL_CASE_COUNT=2000` (see `docs/extend/testing.md`) and add any failure as a regression test.
 6. **File Hygiene**:
    - Keep files focused (~150–400 LOC), module-level `use` imports only, and promote `foo.rs` to `foo/mod.rs` + `foo/tests.rs` as tests grow.
 7. **Declarative format lowering**
@@ -31,8 +31,8 @@
    - Recover eager performance through scheduling, coalescing and caching. Remove superseded paths. Require independent architectural review, correctness tests and paired measurements of physical work and performance. Document measured justification for exceptions.
 8. **What the engine owns and what a host owns**
    - Hosts supply CPU, perform the I/O they are asked for, lower expressions, export batches and push down everything they can. Scandal makes every decision, the same way for all hosts. An adapter holds no price, threshold or strategy. Where a host's planner doesn't push something down, add an optimizer rule that recognizes the shape and hands it over whole.
-   - Every adapter uses every Scandal feature and every host hook it can: pushdowns, runtime filters, order, statistics, cardinality, late reads by position, encoded output, memory accounting, caches, cancellation and metrics. A gap is a defect to fix, or a stated host limit in `docs/HOSTS.md` with the hook that is missing. A new engine feature is finished when every adapter that can use it does.
-   - Where a host lacks a hook, its adapter may work around that inside the adapter, private host interfaces included. Check the exact version, fall back to correct plain scans on any other, measure what it earns and name the missing hook in `docs/HOSTS.md`.
+   - Every adapter uses every Scandal feature and every host hook it can: pushdowns, runtime filters, order, statistics, cardinality, late reads by position, encoded output, memory accounting, caches, cancellation and metrics. A gap is a defect to fix, or a stated host limit in `docs/engines/` with the hook that is missing. A new engine feature is finished when every adapter that can use it does.
+   - Where a host lacks a hook, its adapter may work around that inside the adapter, private host interfaces included. Check the exact version, fall back to correct plain scans on any other, measure what it earns and name the missing hook in `docs/engines/`.
    - Scandal spawns no threads, tasks or runtimes, helper crates included. Hosts pull reads when they can start one, so joining and dropping reads happens as late as possible. Scandal still decides how many reads are outstanding, which, and how large.
    - A filter pushed into Scandal belongs to Scandal alone: it evaluates it, estimates the surviving rows and distinct keys, and reports those with true bounds. The host neither sees the filter again nor adds its own guess, so no estimate is a mixture. Label a figure as measured or inferred. A plan may differ from the one the host's own reader gets only because our figure is closer to the truth. Any other difference is a defect of our estimate, to be repaired there.
    - Float comparison, pruning, min/max and sums follow the host's float order. Tests draw the order per case.

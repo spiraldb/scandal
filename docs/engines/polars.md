@@ -283,11 +283,11 @@ Plain scans preserve file and row-group order. File scans set Polars' sorted fla
 
 ## Limits
 
-- Plan rewrites that inspect Polars' internal IR (`plan.visit()`) require visitor version `(16, 2)` and skip other versions.
-- `scandal.StreamingEngine()` rewrites whole queries only; use `scandal.InMemoryEngine()` for subtrees under joins when materializing them is acceptable.
+- Polars exposes no public hook for parent plans, join keys, ranking, or filter-only columns, so plan rewrites inspect the internal IR through `PyLazyFrame.visit()` and require visitor version `(16, 2)`, skipping other versions.
+- `scandal.StreamingEngine()` rewrites whole queries only because streaming has no callback to replace an arbitrary subtree (`post_opt_callback` / `NodeTraverser::set_udf` runs on the in-memory executor); use `scandal.InMemoryEngine()` for subtrees under joins when materializing them is acceptable.
 - Per-file schema alignment scans one file at a time without plan rewrites; unify schemas or use Iceberg, Delta, or Lance for schema evolution.
 - `pl.align_frames` rejects a mix of ScanDAL and plain Polars frames. Call `frame.as_polars()`, then `scandal.collect(plan)` for whole-plan rewrites.
-- Polars' Python IO plugin lacks row-estimate and hash-join hooks, so Polars orders joins without ScanDAL's statistics and only integer keys up to 64 bits transfer automatically; use `scandal.collect` for string or float semi-join bounds.
+- `polars.io.plugins.register_io_source` (and `LazyFrame._scan_python_function`) has no row-estimate, statistics, runtime join filter, or parallel sequenced Arrow pull hook, so Polars orders joins without ScanDAL's statistics and only integer keys up to 64 bits transfer automatically; use `scandal.collect` for string or float semi-join bounds.
 - Automatic Top-N and join key transfer skip `background=True`, `post_opt_callback`, and custom engines; collect synchronously on local engines or with `scandal.collect`.
 - ScanDAL is read-only; use Polars' `sink_*` or `write_*` methods to write output.
 - Replacing a local file after ScanDAL records its version fails the next validation. Open a new scan after updates, or use Iceberg, Delta, or Lance snapshots.
