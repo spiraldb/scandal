@@ -383,9 +383,21 @@ impl BoundQuery {
     fn decode(&self, i: usize, session: &VortexSession, direct_pack: bool) -> Decode {
         let column = &self.columns[i];
         let output = self.output();
-        if self.conditions.iter().any(|t| t.input.columns.contains(&i))
-            || matches!(output, Output::Project(e) if column.reads_byte_length(e))
-        {
+        let mut tests = self
+            .conditions
+            .iter()
+            .filter(|t| t.input.columns.contains(&i))
+            .peekable();
+        // Row tests take independent selections, possibly in several
+        // stretches. Give them addressable values from one decode.
+        if tests.peek().is_some() {
+            return if tests.all(|t| t.page_test().is_some()) {
+                Decode::Bytes
+            } else {
+                Decode::Default
+            };
+        }
+        if matches!(output, Output::Project(e) if column.reads_byte_length(e)) {
             return Decode::Bytes;
         }
         if i >= self.projected || self.top.is_some() {

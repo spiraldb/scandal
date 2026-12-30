@@ -21,6 +21,24 @@ pub fn compare_plain<T: NativePType>(
         bytes.len().is_multiple_of(width),
         "partial fixed-width value"
     );
+    // Resolve the operator before packing the bits, so the compiler can
+    // compare a vector of physical integers with one broadcast literal.
+    if T::PTYPE.is_int() && second.is_none() {
+        let bound = first.1;
+        macro_rules! test {
+            ($method:ident) => {
+                pack(bytes, alloc, |v: T| v.total_compare(bound).$method())
+            };
+        }
+        return Ok(match first.0 {
+            CompareOperator::Eq => test!(is_eq),
+            CompareOperator::NotEq => test!(is_ne),
+            CompareOperator::Lt => test!(is_lt),
+            CompareOperator::Lte => test!(is_le),
+            CompareOperator::Gt => test!(is_gt),
+            CompareOperator::Gte => test!(is_ge),
+        });
+    }
     let zeros_equal = |a: T, b: T| {
         if a == b {
             Ordering::Equal
@@ -57,7 +75,6 @@ fn collect<T: NativePType>(
     alloc: &BufferAllocatorRef,
     cmp: impl Fn(T, T) -> Option<Ordering>,
 ) -> BitBuffer {
-    let width = size_of::<T>();
     let test = |value, (op, bound)| {
         let Some(ord) = cmp(value, bound) else {
             return op == CompareOperator::NotEq;
@@ -71,12 +88,28 @@ fn collect<T: NativePType>(
             CompareOperator::Gte => ord.is_ge(),
         }
     };
-    BitBuffer::collect_bool_in(
+    pack(bytes, alloc, |value| {
+        test(value, first) && second.is_none_or(|bound| test(value, bound))
+    })
+}
+
+fn pack<T: NativePType>(
+    bytes: &[u8],
+    alloc: &BufferAllocatorRef,
+    test: impl Fn(T) -> bool,
+) -> BitBuffer {
+    let width = size_of::<T>();
+    BitBuffer::collect_bool_multiversioned_in(
         bytes.len() / width,
         |i| {
+            // SAFETY: each index names one complete word. NativePType is
+            // sealed to integers and floats, for which all bits are valid.
+            #[cfg(target_endian = "little")]
+            let value = unsafe { bytes.as_ptr().cast::<T>().add(i).read_unaligned() };
+            #[cfg(target_endian = "big")]
             let value = T::try_from_le_bytes(&bytes[i * width..(i + 1) * width])
                 .expect("one complete native value");
-            test(value, first) && second.is_none_or(|bound| test(value, bound))
+            test(value)
         },
         alloc.clone(),
     )

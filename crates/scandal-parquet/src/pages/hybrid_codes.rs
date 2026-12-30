@@ -74,6 +74,11 @@ impl PageValidity {
 #[derive(Debug, Default)]
 pub struct HybridRleDecoder;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl IndexStream for HybridRleDecoder {
     fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
         let (&width, input) = page
@@ -311,6 +316,8 @@ impl HybridRleDecoder {
         dict_len: Option<usize>,
         out: &mut BufferMut<u32>,
     ) -> VortexResult<()> {
+        #[cfg(test)]
+        UNPACKED.set(UNPACKED.get() + count);
         vortex_ensure!(
             bit_width <= 32,
             "Invalid Parquet dictionary bit_width {bit_width} (must be <= 32)"

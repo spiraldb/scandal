@@ -1045,7 +1045,9 @@ impl File {
                         &program.rates[&crate::execution::Question::Elements],
                     ));
                     at.probe.set(input.probe.take());
-                    let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
+                    let shared = self.inputs[col][i].retained.load(Relaxed) > 1;
+                    let decoded =
+                        program.decode_page(col, input.base, &input.plan, rows, shared, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
                     let edge_cells = at.edge_cells.take();
                     let Some(mut decoded) = decoded else {
@@ -1067,7 +1069,7 @@ impl File {
                         let PageData { array, held, .. } = value.as_mut().unwrap();
                         // Scalars consume the selection without splitting it into host batches.
                         if col < self.known.len()
-                            && (n > program.batch || self.inputs[col][i].retained.load(Relaxed) > 1)
+                            && (n > program.batch || shared)
                             && !matches!(program.query.output(), Output::Aggregate { keys, .. } if keys.is_empty())
                         {
                             #[cfg(test)]

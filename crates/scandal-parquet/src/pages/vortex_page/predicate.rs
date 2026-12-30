@@ -244,7 +244,9 @@ impl ParquetPage {
         };
         let page = array.data().values(array.len())?;
         match ptype {
-            PType::I32 => page.test::<i32>(array.dtype(), first, second, order, ctx),
+            PType::I8 | PType::I16 | PType::U8 | PType::U16 | PType::I32 => {
+                page.test::<i32>(array.dtype(), first, second, order, ctx)
+            }
             PType::U32 => page.test::<u32>(array.dtype(), first, second, order, ctx),
             PType::I64 => page.test::<i64>(array.dtype(), first, second, order, ctx),
             PType::U64 => page.test::<u64>(array.dtype(), first, second, order, ctx),
@@ -265,11 +267,15 @@ impl PageValues {
         ctx: &ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let literal = |(op, a): Bound<'_>| {
+            if !a.dtype().eq_ignore_nullability(dtype) {
+                return None;
+            }
             let value = a
                 .as_constant()?
                 .as_primitive_opt()?
-                .try_typed_value::<T>()
-                .ok()??;
+                .pvalue()?
+                .cast::<T>()
+                .ok()?;
             Some((op, value))
         };
         let nullable = dtype.is_nullable()
@@ -292,13 +298,24 @@ impl PageValues {
         let end = start + present.true_count();
         #[cfg(test)]
         PLAIN.set(PLAIN.get() + end - start);
-        let hits = compare_plain(
-            &self.bytes[start * width..end * width],
-            first,
-            second,
-            order,
-            ctx.allocator(),
-        )?;
+        let bytes = &self.bytes[start * width..end * width];
+        // A narrow integer still occupies an INT32. Check its declared
+        // range without allocating a second, narrowed copy of the page.
+        let limits = match dtype {
+            DType::Primitive(PType::I8, _) => Some((-128, 127)),
+            DType::Primitive(PType::U8, _) => Some((0, 255)),
+            DType::Primitive(PType::I16, _) => Some((-32768, 32767)),
+            DType::Primitive(PType::U16, _) => Some((0, 65535)),
+            _ => None,
+        };
+        if let Some((lo, hi)) = limits {
+            let mut fits = true;
+            for &chunk in bytes.as_chunks::<4>().0 {
+                fits &= (lo..=hi).contains(&i32::from_le_bytes(chunk));
+            }
+            vortex_ensure!(fits, "PLAIN integer exceeds logical range");
+        }
+        let hits = compare_plain(bytes, first, second, order, ctx.allocator())?;
         self.result(hits, present, nullable.into(), ctx).map(Some)
     }
 }

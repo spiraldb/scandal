@@ -457,6 +457,11 @@ impl Codec for Pages {
         let mut acc = None;
         let mut chunks = vec![];
         let encoded = run.reads_page_bytes();
+        let dtype = if self.codes {
+            &self.dtype
+        } else {
+            &chunk.dtype
+        };
         let direct = matches!(compression, Compression::ZSTD(_))
             && chunk.column.max_def_level() == 0
             && !encoded
@@ -488,11 +493,6 @@ impl Codec for Pages {
             let page = ParquetPageData::from_page(decoded, &chunk.column)?;
             let from = usize::try_from(rows.start)?;
             if encoded {
-                let dtype = if self.codes {
-                    &self.dtype
-                } else {
-                    &chunk.dtype
-                };
                 let array = ParquetPage::try_new(page.sliced(from), dtype.clone(), mask.len())?;
                 chunks.push(if mask.all_true() {
                     array
@@ -520,11 +520,6 @@ impl Codec for Pages {
             let array = if chunks.len() == 1 {
                 chunks.pop().vortex_expect("one chunk")
             } else {
-                let dtype = if self.codes {
-                    &self.dtype
-                } else {
-                    &chunk.dtype
-                };
                 ChunkedArray::try_new(chunks, dtype.clone())?.into_array()
             };
             return if self.codes {

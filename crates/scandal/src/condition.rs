@@ -32,7 +32,7 @@ use crate::FieldOrdinal;
 use crate::condition::membership::prepare_membership;
 use crate::fields::ScanMasks;
 use crate::kernel::RowSet;
-use crate::kernel::dict_filter::eval_codes_mask;
+use crate::kernel::dict_filter::{Codes, eval_codes_mask};
 use crate::plan::BoundFieldExt;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -708,6 +708,14 @@ impl Condition {
         })
     }
 
+    // Neighbours share the answer. Cutting a stretch cannot split this test.
+    pub(crate) fn page_test(&self) -> Option<usize> {
+        match self.input.columns[..] {
+            [col] if !self.expands && !self.is_advice() && !self.can_fail() => Some(col),
+            _ => None,
+        }
+    }
+
     /// A single input can stay encoded through the test. Unreferenced
     /// entries must never trigger a fallible expression.
     pub(crate) fn filter_column(
@@ -749,7 +757,7 @@ impl Condition {
                 .execute::<BoolArray>(ctx)?
                 .to_mask_fill_null_false(ctx)?
             } else {
-                eval_codes_mask(codes, &entries, ctx)?
+                eval_codes_mask(Codes::Dictionary(codes), &entries, ctx)?
             };
             // Null codes have no entry. Test one under the same snapshot.
             if codes.dtype().is_nullable() {

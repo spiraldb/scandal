@@ -48,6 +48,17 @@ pub(crate) fn prepare_packed(array: &mut ArrayRef, ctx: &mut ExecutionCtx) -> Vo
     Ok(())
 }
 
+/// Keep the shared domain and walk a stream of indices once before
+/// independent consumers take their slices.
+fn selected_codes(
+    dict: vortex_array::ArrayView<'_, Dict>,
+    rows: vortex_mask::Mask,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let codes = dict.codes().filter(rows)?.execute::<PrimitiveArray>(ctx)?;
+    Ok(DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array())
+}
+
 /// A page serving several vectors can retain its prepared representation.
 /// Before output is known, only compact filtered primitive test pages.
 pub(crate) fn selected(
@@ -60,12 +71,18 @@ pub(crate) fn selected(
     let compact = if let Some(batch) = batch {
         // One or more workers will export several vectors from this page.
         // Resolve encoded strings once before any worker takes a slice.
-        if wanted.len() <= batch
-            || !matches!(
-                array.dtype(),
-                DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
-            )
-            || array.is_canonical()
+        if wanted.len() <= batch {
+            return Ok(None);
+        }
+        if let Some(dict) = array.as_opt::<Dict>()
+            && !dict.codes().is_canonical()
+        {
+            return selected_codes(dict, under.subset_positional_mask(wanted), ctx).map(Some);
+        }
+        if !matches!(
+            array.dtype(),
+            DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
+        ) || array.is_canonical()
             || array.is::<Constant>()
             || array.is::<Chunked>()
         {
@@ -86,10 +103,7 @@ pub(crate) fn selected(
         if let Some(dict) = array.as_opt::<Dict>()
             && dict.values().len() as u64 <= wanted.len()
         {
-            let codes = dict.codes().filter(mask)?.execute::<PrimitiveArray>(ctx)?;
-            return Ok(Some(
-                DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array(),
-            ));
+            return selected_codes(dict, mask, ctx).map(Some);
         }
         // A contiguous filter can be a view pinning the entire page.
         // Gather that run explicitly. Otherwise pass the bitmap through.

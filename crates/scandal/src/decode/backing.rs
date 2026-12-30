@@ -2,6 +2,7 @@ use super::*;
 use crate::destination::Packed;
 use crate::kernel::project::Evaluated;
 use smallvec::SmallVec;
+use vortex_array::arrays::Filter;
 use vortex_buffer::ByteBuffer;
 
 /// A view and its share of the page maker's credit. A view of a read
@@ -27,6 +28,11 @@ fn visit(array: &ArrayRef, owned: bool, f: &mut impl FnMut(&ByteBuffer)) {
     if let Some(p) = array.as_opt::<Packed>() {
         for buf in p.data().buffers() {
             f(buf)
+        }
+    } else if let Some(filter) = array.as_opt::<Filter>() {
+        // Filter stores the selection in its metadata, outside the child slots.
+        if let Some(mask) = filter.filter_mask().values() {
+            f(mask.bit_buffer().inner());
         }
     } else {
         for buf in array.buffers() {

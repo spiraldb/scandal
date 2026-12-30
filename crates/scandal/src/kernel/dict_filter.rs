@@ -10,7 +10,7 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, Chunked, DictArray};
-use vortex_array::arrays::{Dict, Extension, Primitive, Struct};
+use vortex_array::arrays::{Dict, Extension, Primitive, PrimitiveArray, Struct};
 use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::match_each_integer_ptype;
@@ -140,13 +140,28 @@ fn compare_pairs<L: Copy, R: Copy>(
     valid.then(|| Mask::from_buffer(hits))
 }
 
-/// Evaluates a dictionary `val_mask` against `codes`, returning a `Mask` of length `codes.len()`
-/// where null or out-of-bounds codes evaluate to `false`.
-pub fn eval_codes_mask(
-    codes: &ArrayRef,
+/// A dictionary supplies the domain for encoded lookups. Arbitrary integers
+/// (including join keys) need a checked gather even for a constant bitmap.
+#[derive(Clone, Copy)]
+pub enum Codes<'a> {
+    Dictionary(&'a ArrayRef),
+    Indices(&'a ArrayRef),
+}
+
+impl<'a> From<&'a ArrayRef> for Codes<'a> {
+    fn from(array: &'a ArrayRef) -> Self {
+        Self::Indices(array)
+    }
+}
+
+/// Null and out-of-range indices never match.
+pub fn eval_codes_mask<'a>(
+    input: impl Into<Codes<'a>>,
     val_mask: &Mask,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
+    let input = input.into();
+    let (Codes::Dictionary(codes) | Codes::Indices(codes)) = input;
     let len = codes.len();
     if len == 0 || val_mask.is_empty() || matches!(val_mask, Mask::AllFalse(_)) {
         return Ok(Mask::new_false(len));
@@ -158,14 +173,18 @@ pub fn eval_codes_mask(
         return codes.validity()?.execute_mask(len, exec_ctx);
     }
 
-    if let Some(parts) = codes.as_opt::<Chunked>() {
+    if matches!(input, Codes::Dictionary(_))
+        && let Some(parts) = codes.as_opt::<Chunked>()
+    {
         let mut hits = BitBufferMut::with_capacity_in(len, exec_ctx.allocator().clone());
         for part in parts.iter_chunks() {
-            hits.append_buffer(&eval_codes_mask(part, val_mask, exec_ctx)?.into_bit_buffer());
+            hits.append_buffer(
+                &eval_codes_mask(Codes::Dictionary(part), val_mask, exec_ctx)?.into_bit_buffer(),
+            );
         }
         return Ok(Mask::from_buffer(hits.freeze()));
     }
-    let Some(prim) = codes.as_opt::<Primitive>() else {
+    if matches!(input, Codes::Dictionary(_)) && !codes.is::<Primitive>() {
         let entries = BoolArray::from(val_mask.to_bit_buffer()).into_array();
         return DictArray::try_new(codes.clone(), entries)?
             .into_array()
@@ -173,6 +192,7 @@ pub fn eval_codes_mask(
             .to_mask_fill_null_false(exec_ctx);
     };
 
+    let prim = codes.clone().execute::<PrimitiveArray>(exec_ctx)?;
     let validity_mask = prim.as_ref().validity()?.execute_mask(len, exec_ctx)?;
     if matches!(validity_mask, Mask::AllFalse(_)) {
         return Ok(Mask::new_false(len));
@@ -282,7 +302,9 @@ fn eval_indices<T: Copy + TryInto<usize>>(
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::arrays::{DictArray, ExtensionArray, PrimitiveArray, StructArray};
+    use vortex_array::arrays::{
+        ConstantArray, DictArray, ExtensionArray, PrimitiveArray, StructArray,
+    };
     use vortex_array::dtype::Nullability::{NonNullable, Nullable};
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -422,6 +444,11 @@ mod tests {
     #[test]
     fn invalid_codes_never_match_including_all_true_dictionary() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let keys = ConstantArray::new(5u32, 4).into_array();
+        assert_eq!(
+            eval_codes_mask(&keys, &Mask::AllTrue(3), &mut ctx)?,
+            Mask::AllFalse(4)
+        );
         for n in [1i32, 64, 65, 256, 257] {
             let codes =
                 PrimitiveArray::new(Buffer::from(vec![-1, 0, n - 1, n]), Validity::NonNullable)
