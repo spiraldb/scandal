@@ -758,7 +758,7 @@ impl File {
             for j in covering(column, span) {
                 let page = &self.inputs[col][j];
                 // A neighbour can install the slot to share an edge before its first use.
-                if page.charged.swap(true, Relaxed) {
+                if column.2[j].get().is_some() || page.charged.swap(true, Relaxed) {
                     continue;
                 }
                 let mut input = page.slot.lock();
