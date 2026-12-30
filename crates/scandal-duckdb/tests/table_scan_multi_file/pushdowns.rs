@@ -246,6 +246,17 @@ fn aliases_preserve_column_bindings() -> VortexResult<()> {
             );
         }
     }
+    let physical = dir.path().join("physical.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i AS id, 7-i AS file_row_number FROM range(8) t(i)) TO '{}' (FORMAT PARQUET)",
+        physical.display()
+    ))?;
+    let sql = format!(
+        "SELECT id FROM scandal_parquet('{}') WHERE file_row_number=1",
+        physical.display()
+    );
+    let expected = rows(&conn, &sql.replace("scandal_parquet", "read_parquet"))?;
+    assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
     let plan = rows(
         &conn,
         &format!(

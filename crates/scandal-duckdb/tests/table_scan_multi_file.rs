@@ -273,7 +273,12 @@ fn aggregate_pushdown_resolves_table_columns_and_preserves_fallbacks() -> Vortex
             "MAX(id), SUM(cat) FILTER (WHERE id > 12)",
             true,
         )?;
-        for projection in ["COUNT(DISTINCT id)", "SUM(id % 3)", "MAX(id), MEDIAN(cat)"] {
+        check_reduction(&conn, &source, "SUM(id % 3)", true)?;
+        for projection in [
+            "COUNT(DISTINCT id)",
+            "SUM(id % 3 + floor(random())::BIGINT)",
+            "MAX(id), MEDIAN(cat)",
+        ] {
             check_reduction(&conn, &source, projection, false)?;
         }
     }
@@ -1231,12 +1236,12 @@ fn deferred_fetch_preserves_ties_filters_and_file_positions() -> VortexResult<()
                 &conn,
                 &source,
                 "SELECT COUNT(*) FROM {t} WHERE id % 3 = 1",
-                false,
+                true,
             )?;
-            let top = "SELECT s, val, id FROM {t} WHERE id >= 45000 AND id % 3 = 1 ORDER BY cat, id DESC LIMIT 10 OFFSET 3";
+            let top = "SELECT s, val, id FROM {t} WHERE id >= 45000 AND (id % 3)::TINYINT = 1 ORDER BY abs(cat), id DESC LIMIT 10 OFFSET 3";
             let sql = top.replace("{t}", &source);
             let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {sql}"))?;
-            // DuckDB ranks rows after evaluating the residual modulo predicate.
+            // The narrowing cast leaves a residual. DuckDB ranks the computed key.
             let plan = format!("{plan:?}");
             assert!(plan.contains("HASH_JOIN"), "{sql}: {plan}");
             assert!(
@@ -2014,8 +2019,19 @@ fn computed_outputs_respect_nulls_guards_and_storage_filters() -> VortexResult<(
         &conn,
         &format!("EXPLAIN (FORMAT JSON) {}", sql.replace("{t}", &source)),
     )?;
-    assert!(format!("{plan:?}").contains("expr_3"), "{plan:?}");
+    let plan = format!("{plan:?}");
+    assert!(
+        plan.contains("Filters") && !plan.contains("scandal.duckdb.scalar"),
+        "{plan}"
+    );
     assert_same(&conn, &source, &format!("{sql} ORDER BY x,flag"))?;
+    let native = "SELECT a>b AS flag, b IS NULL AS missing FROM {t} WHERE a>3";
+    let plan = rows(
+        &conn,
+        &format!("EXPLAIN (FORMAT JSON) {}", native.replace("{t}", &source)),
+    )?;
+    assert!(format!("{plan:?}").contains("expr_3"), "{plan:?}");
+    assert_same(&conn, &source, &format!("{native} ORDER BY ALL"))?;
     assert_same(
         &conn,
         &source,

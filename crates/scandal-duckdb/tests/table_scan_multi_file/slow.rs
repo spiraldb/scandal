@@ -206,7 +206,7 @@ fn an_early_sink_drains_the_async_readers() -> VortexResult<()> {
     slow.server.gate.delay_ms.store(10, SeqCst);
     // DuckDB keeps the residual and can abandon the scan with reads outstanding.
     let sql = format!(
-        "SELECT id FROM {} WHERE md5(id::VARCHAR) LIKE 'a%' LIMIT 1",
+        "SELECT id FROM {} WHERE md5(id::VARCHAR) LIKE 'a%' AND random() >= 0 LIMIT 1",
         slow.table
     );
     let before = IO.open_files.load(Relaxed);

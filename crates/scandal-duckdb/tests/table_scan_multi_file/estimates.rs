@@ -400,7 +400,7 @@ fn nullable_join_keys_after_exact_and_residual_filters() -> Result<(), Box<dyn s
     }
     // A host expression can accept a null from either side of the join.
     let residual = "SELECT k, fk FROM keys JOIN @ ON k IS NOT DISTINCT FROM fk
-                    WHERE coalesce(fk % 2, 1)=1 ORDER BY ALL";
+                    WHERE coalesce(fk % 2, 1) + floor(random())=1 ORDER BY ALL";
     let plan = explain(residual)?;
     assert!(plan.contains("FILTER"), "{plan}");
     compare(residual)?;

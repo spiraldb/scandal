@@ -173,7 +173,9 @@ fn scalar_expressions_on_encoded_columns() -> VortexResult<()> {
         "{plan}"
     );
     check(grouped)?;
-    let lambda = "SELECT coalesce(lower(s),'missing'), list_sum(list_transform([x,x+1],lambda g:g+x)), count(*) FROM @ GROUP BY ALL ORDER BY ALL";
+    // The integer list sum is HUGEINT. Keep it inside DuckDB's tree and
+    // pass the exactly representable BIGINT result across the boundary.
+    let lambda = "SELECT coalesce(lower(s),'missing'), list_sum(list_transform([x,x+1],lambda g:g+x))::BIGINT, count(*) FROM @ GROUP BY ALL ORDER BY ALL";
     let plan = rows(
         &conn,
         &format!("EXPLAIN {}", lambda.replace('@', "encoded")),
