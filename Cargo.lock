@@ -6410,6 +6410,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-c"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "memchr",
+ "parquet",
+ "scandal",
+ "scandal-parquet",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-session",
+ "vortex-temporal",
+]
+
+[[package]]
 name = "scandal-core"
 version = "0.1.0"
 dependencies = [
