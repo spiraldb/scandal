@@ -247,7 +247,13 @@ pub unsafe extern "C-unwind" fn duckdb_reader_scan(
         Ok(false) => cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED,
         Err(err) => {
             let msg = err.to_string();
-            unsafe { error.write(cpp::duckdb_vx_error_create(msg.as_ptr().cast(), msg.len())) };
+            unsafe {
+                error.write(cpp::duckdb_vx_error_create(
+                    msg.as_ptr().cast(),
+                    msg.len(),
+                    0,
+                ))
+            };
             cpp::duckdb_vx_scan_status::DUCKDB_VX_SCAN_FINISHED
         }
     }

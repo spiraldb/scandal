@@ -152,7 +152,7 @@ fn scalar_expressions_on_encoded_columns() -> VortexResult<()> {
             "SELECT {text_fn}(s), {float_fn}(x/{k}.0), x::FLOAT * -0.0::FLOAT,
                     round(x::DECIMAL(16,3)/{k}, 2)::DECIMAL(16,2),
                     date_trunc('{unit}',make_timestamp(x*{k}::BIGINT)),
-                    s COLLATE nocase = 'alpha', x+{k}, count(*) FROM @ GROUP BY ALL ORDER BY ALL"
+                    x+{k}, count(*) FROM @ GROUP BY ALL ORDER BY ALL"
         );
         let plan = rows(&conn, &format!("EXPLAIN {}", sql.replace('@', &scan)))?;
         assert!(
@@ -164,6 +164,7 @@ fn scalar_expressions_on_encoded_columns() -> VortexResult<()> {
             "SELECT lower(s),sum(x+{k}) FROM @ WHERE x%{k} > 0 AND regexp_matches(s,'[a-z]') GROUP BY lower(s) ORDER BY 1"
         ))?;
     }
+    check("SELECT s COLLATE nocase = 'alpha',count(*) FROM @ GROUP BY 1 ORDER BY 1")?;
     let grouped = "SELECT lower(s), sum(abs(x)) FROM @ WHERE regexp_matches(s,'[a-z]') GROUP BY lower(s) ORDER BY 1";
     let plan = rows(&conn, &format!("EXPLAIN {}", grouped.replace('@', &scan)))?;
     let plan = format!("{plan:?}");
@@ -177,7 +178,11 @@ fn scalar_expressions_on_encoded_columns() -> VortexResult<()> {
         &conn,
         &format!("EXPLAIN {}", lambda.replace('@', "encoded")),
     )?;
-    assert!(format!("{plan:?}").contains("list_transform"), "{plan:?}");
+    let plan = format!("{plan:?}");
+    assert!(
+        plan.contains("Grouped Keys") && plan.contains("list_transform"),
+        "{plan}"
+    );
     check(lambda)?;
     let projection = "SELECT v IS NULL, v FROM (SELECT lower(s) AS v FROM @)";
     let plan = rows(
@@ -189,10 +194,57 @@ fn scalar_expressions_on_encoded_columns() -> VortexResult<()> {
         "{plan:?}"
     );
     check(projection)?;
-    let volatile = rows(&conn, "EXPLAIN SELECT x + random() FROM encoded")?;
+    let volatile = rows(
+        &conn,
+        "EXPLAIN SELECT count(*) FROM encoded WHERE x + random() > 0",
+    )?;
     assert!(!format!("{volatile:?}").contains("scandal.duckdb.scalar"));
     check(
         "SELECT lower(s), count(*) FROM @ WHERE x < 128 AND x >= -128 AND abs(x::TINYINT::INT) < 32 GROUP BY lower(s) ORDER BY 1",
     )?;
+    Ok(())
+}
+
+#[test]
+fn scalar_boundaries_preserve_types_and_errors() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("scalar.parquet");
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query(&format!(
+        "COPY (SELECT i AS x FROM range(4) t(i)) TO '{}' (FORMAT PARQUET)",
+        file.display()
+    ))?;
+    for sql in [
+        "SELECT to_json(x),count(*) FROM @ GROUP BY 1 ORDER BY 1",
+        "SELECT min(to_json(x)) FROM @",
+        "SELECT count(*) FROM @ WHERE [to_json(x)] IS NOT NULL",
+        "SELECT count(*) FROM @ WHERE struct_pack(a := to_json(x)) IS NOT NULL",
+        "SELECT count(*) FROM @ WHERE (CASE WHEN x>0 THEN NULL ELSE NULL END) IS NULL",
+        "SELECT count(*) FROM @ WHERE struct_pack(a := NULL,b := x) IS NOT NULL",
+        "SELECT count(*) FROM @ WHERE (CASE WHEN x>0 THEN [NULL] ELSE [] END) IS NOT NULL",
+    ] {
+        let input = |reader| sql.replace('@', &format!("{reader}('{}')", file.display()));
+        let native = rows(&conn, &input("read_parquet"))?;
+        let scan = rows(&conn, &input("scandal_parquet"))?;
+        assert_eq!(format!("{native:?}"), format!("{scan:?}"), "{sql}");
+    }
+    let sql = format!(
+        "SELECT count(*) FROM scandal_parquet('{}') WHERE (x+200)::TINYINT=0",
+        file.display()
+    );
+    let plan = rows(&conn, &format!("EXPLAIN {sql}"))?;
+    assert!(
+        format!("{plan:?}").contains("scandal.duckdb.scalar"),
+        "{plan:?}"
+    );
+    let error = rows(&conn, &sql).unwrap_err().to_string();
+    assert!(
+        error.contains("Conversion Error")
+            && !error.contains("Invalid Input Error")
+            && !error.contains("exception_type"),
+        "{error}"
+    );
     Ok(())
 }

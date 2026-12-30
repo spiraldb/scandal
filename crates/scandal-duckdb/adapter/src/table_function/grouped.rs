@@ -171,14 +171,8 @@ pub(crate) fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType)
     let Ok(expected) = LogicalType::try_from(vortex_ty) else {
         return false;
     };
-    if duckdb_ty.as_type_id() != expected.as_type_id() {
-        return false;
-    }
-    if let DType::Decimal(dec, _) = vortex_ty {
-        let (width, scale) = duckdb_ty.as_decimal();
-        return width == dec.precision() && scale as i8 == dec.scale();
-    }
-    true
+    // SAFETY: both logical types are live for the duration of the comparison.
+    unsafe { crate::cpp::duckdb_vx_type_matches(duckdb_ty.as_ptr(), expected.as_ptr()) }
 }
 
 /// Configures a scan to emit streaming partial grouped aggregates / DISTINCT batches

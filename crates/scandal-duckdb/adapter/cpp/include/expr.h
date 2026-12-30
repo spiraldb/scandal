@@ -25,6 +25,7 @@ typedef struct {
     bool strict;
 } duckdb_vx_scalar;
 
+bool duckdb_vx_type_matches(duckdb_logical_type actual, duckdb_logical_type expected);
 void *duckdb_vx_scalar_bind(duckdb_vx_expr raw, duckdb_vx_scalar *out);
 void duckdb_vx_scalar_free(void *ptr);
 duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t len, duckdb_data_chunk chunk,

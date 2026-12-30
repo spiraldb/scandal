@@ -97,11 +97,10 @@ pub(crate) fn bind(value: &ExpressionRef, fields: &[DuckdbField]) -> Option<Expr
             return None;
         };
         let field = fields.get(usize::try_from(input.index).ok()?)?;
-        let dtype = DType::from_logical_type(col.return_type(), Nullability::Nullable).ok()?;
-        if !dtype.eq_ignore_nullability(&field.dtype) {
+        if !crate::table_function::duckdb_type_matches(col.return_type(), &field.dtype) {
             return None;
         }
-        inputs.push(dtype);
+        inputs.push(field.dtype.clone());
         args.push(field.expression());
     }
     let bound = Bound {
