@@ -911,53 +911,21 @@ impl RawBitWriter {
     }
 }
 
-/// Scatters `present` values into `out` according to `valid` using 64-bit word loops:
-/// - `!0u64`: bulk copy 64 elements
-/// - `0u64`: bulk fill 64 `T::default()`
-/// - mixed word: unboxed `spare_capacity_mut` bit-loop with branchless present-cursor increment
+/// Initialize null slots in bulk and consume one physical value per set bit.
+/// The bitmap iterator visits full words in order without testing each bit.
 pub(crate) fn scatter_slice_into<T: Copy + Default + 'static>(
     valid: &BitBuffer,
     present: &[T],
     out: &mut BufferMut<T>,
 ) {
-    let total = valid.len();
-    out.reserve(total);
-    let mut p = 0usize;
-    let chunks = valid.chunks();
-    for word in chunks.iter() {
-        if word == !0u64 {
-            out.extend_from_slice(&present[p..p + 64]);
-            p += 64;
-        } else if word == 0 {
-            out.push_n(T::default(), 64);
-        } else {
-            let base = out.len();
-            let dst = &mut out.spare_capacity_mut()[..64];
-            let mut w = word;
-            for slot in dst.iter_mut() {
-                let is_v = (w & 1) != 0;
-                slot.write(if is_v { present[p] } else { T::default() });
-                p += usize::from(is_v);
-                w >>= 1;
-            }
-            // SAFETY: all 64 slots in `dst` were initialized above.
-            unsafe { out.set_len(base + 64) };
-        }
-    }
-    let rem_len = chunks.remainder_len();
-    if rem_len > 0 {
-        let mut w = chunks.remainder_bits();
-        let base = out.len();
-        let dst = &mut out.spare_capacity_mut()[..rem_len];
-        for slot in dst.iter_mut() {
-            let is_v = (w & 1) != 0;
-            slot.write(if is_v { present[p] } else { T::default() });
-            p += usize::from(is_v);
-            w >>= 1;
-        }
-        // SAFETY: all `rem_len` slots in `dst` were initialized above.
-        unsafe { out.set_len(base + rem_len) };
-    }
+    let base = out.len();
+    out.push_n(T::default(), valid.len());
+    let dst = &mut out.as_mut_slice()[base..];
+    let mut p = 0;
+    valid.for_each_set_index(|i| {
+        dst[i] = present[p];
+        p += 1;
+    });
 }
 
 /// Scatters values produced by `next_present(p)` into `out` according to `valid` using 64-bit word

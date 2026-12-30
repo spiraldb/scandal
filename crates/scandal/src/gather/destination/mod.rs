@@ -98,40 +98,50 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
         let len = out.len();
         let error = || vortex_err!("invalid selected value or dictionary index");
         let slots = out.spare_capacity_mut();
-        let written = match self.selection {
-            Mask::AllFalse(_) => 0,
+        let mut written = 0;
+        let append_span = |values: &[U],
+                           slots: &mut [std::mem::MaybeUninit<T>],
+                           offset: usize|
+         -> VortexResult<()> {
+            let dst = &mut slots[offset..offset + values.len()];
+            for (slot, &value) in dst.iter_mut().zip(values) {
+                slot.write(convert(value).ok_or_else(error)?);
+            }
+            Ok(())
+        };
+        match self.selection {
+            Mask::AllFalse(_) => (),
             Mask::AllTrue(_) => {
-                let slots = &mut slots[..input.len()];
-                for i in 0..input.len() {
-                    slots[i].write(convert(input[i]).ok_or_else(error)?);
-                }
-                input.len()
+                append_span(input, slots, 0)?;
+                written = input.len();
             }
             Mask::Values(mask) => {
                 let bits = mask.bit_buffer().as_view().slice(start..self.row);
-                let mut written = 0;
+                let mut full = 0;
                 for (i, mut word) in bits.chunks().iter_padded().enumerate() {
                     if word == u64::MAX {
-                        let first = i * 64;
-                        for (slot, &value) in slots[written..written + 64]
-                            .iter_mut()
-                            .zip(&input[first..first + 64])
-                        {
-                            slot.write(convert(value).ok_or_else(error)?);
-                        }
-                        written += 64;
+                        full += 64;
                         continue;
                     }
+                    let first = i * 64;
+                    if full != 0 {
+                        append_span(&input[first - full..first], slots, written)?;
+                        written += full;
+                        full = 0;
+                    }
                     while word != 0 {
-                        let row = i * u64::BITS as usize + word.trailing_zeros() as usize;
+                        let row = first + word.trailing_zeros() as usize;
                         slots[written].write(convert(input[row]).ok_or_else(error)?);
                         written += 1;
                         word &= word - 1;
                     }
                 }
-                written
+                if full != 0 {
+                    append_span(&input[input.len() - full..], slots, written)?;
+                    written += full;
+                }
             }
-        };
+        }
         // SAFETY: only initialized slots are published, in selection order.
         unsafe { out.set_len(len + written) };
         Ok(())
