@@ -3,8 +3,9 @@ use std::sync::Arc;
 use arrow_array::builder::{Int32Builder, ListBuilder, MapBuilder, StructBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
-use arrow_array::{ArrayRef, BooleanArray, Int32Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
 use arrow_array::{ListArray, StringArray, StructArray};
+use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field};
 use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
@@ -114,7 +115,7 @@ fn check_nested(seeds: std::ops::Range<u64>) -> usize {
         let rows = rng.pick(&[1, 47, 193]);
         let batch = table(&mut rng, rows);
         // As in COPY exports, every vector has the same length, with
-        // ordinary Parquet LIST levels. Keep long strings below a struct.
+        // ordinary Parquet LIST levels. Also nest lists beside a dictionary leaf.
         let extended = seed % 2 == 0;
         let batch = if extended {
             let text = StringArray::from_iter(
@@ -127,6 +128,26 @@ fn check_nested(seeds: std::ops::Range<u64>) -> usize {
             let vectors = ListArray::from_iter_primitive::<Float32Type, _, _>(
                 (0..rows).map(|i| Some((0..128).map(move |j| Some((i + j) as f32)))),
             );
+            let deep = batch.column(3).as_list::<i32>();
+            let lines = deep.values();
+            let names = StringArray::from_iter_values(
+                (0..lines.len()).map(|i| format!("location {}", i % 7)),
+            );
+            let locations = StructArray::new(
+                vec![
+                    Field::new("name", DataType::Utf8, false),
+                    Field::new("lines", lines.data_type().clone(), true),
+                ]
+                .into(),
+                vec![Arc::new(names), Arc::clone(lines)],
+                Some(NullBuffer::from_iter((0..lines.len()).map(|i| i % 5 != 0))),
+            );
+            let trace = ListArray::new(
+                Arc::new(Field::new_list_field(locations.data_type().clone(), true)),
+                deep.offsets().clone(),
+                Arc::new(locations),
+                deep.nulls().cloned(),
+            );
             let mut fields = batch
                 .schema()
                 .fields()
@@ -136,15 +157,20 @@ fn check_nested(seeds: std::ops::Range<u64>) -> usize {
                 .collect::<Vec<_>>();
             fields.push(("event".into(), Arc::new(event)));
             fields.push(("vector".into(), Arc::new(vectors)));
+            fields.push(("trace".into(), Arc::new(trace)));
             RecordBatch::try_from_iter(fields).unwrap()
         } else {
             batch
         };
+        let mut layout = Rng(seed);
         let props = WriterProperties::builder()
             .set_dictionary_enabled(rng.below(2) == 0)
             .set_compression(rng.pick(&[Compression::SNAPPY, Compression::UNCOMPRESSED]))
             .set_writer_version(rng.pick(&[WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0]))
-            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_dictionary_page_size_limit(layout.pick(&[64, 1 << 20]))
+            .set_statistics_enabled(
+                layout.pick(&[EnabledStatistics::Page, EnabledStatistics::Chunk]),
+            )
             .set_offset_index_disabled(rng.below(2) == 0)
             .set_max_row_group_row_count(Some(rng.pick(&[31, 250])))
             .set_data_page_row_count_limit(11)
@@ -171,6 +197,10 @@ fn check_nested(seeds: std::ops::Range<u64>) -> usize {
         }
         if extended {
             leaves.extend([8, 9]);
+            if layout.below(3) != 0 {
+                leaves.push(10);
+            }
+            leaves.push(11);
         }
         let builder = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();
         let mask = ProjectionMask::leaves(builder.parquet_schema(), leaves.iter().copied());

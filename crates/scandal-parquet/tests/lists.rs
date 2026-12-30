@@ -21,13 +21,13 @@ mod on_seam;
 use std::sync::Arc;
 
 use crate::on_seam::{Counts, image};
-use arrow_array::{ArrayRef, Int32Array, ListArray, RecordBatch, StringArray};
+use arrow_array::{Int32Array, ListArray, RecordBatch, UInt64Array};
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
-use parquet::file::properties::{WriterProperties, WriterVersion};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use scandal::kernel::RowSet;
 use scandal::plan::{AggRequest, Emit};
 use scandal::plan::{Cell, Children, Plan, Shape};
@@ -45,14 +45,13 @@ use vortex_session::VortexSession;
 
 use crate::common::{Rng, concat, expected, resolve, same_rows};
 
-/// The rows' numbers as `id`, and a list `l` of integers or strings for each. `nulls` says whether
-/// lists, and whether elements, may be null.
+/// Each row has an id and a list of values from the flat column generator.
 fn table(
     rng: &mut Rng,
     rows: usize,
     longest: usize,
     nulls: [bool; 2],
-    strings: bool,
+    dtype: &DataType,
 ) -> RecordBatch {
     let valid: Vec<bool> = (0..rows).map(|_| !nulls[0] || rng.below(5) > 0).collect();
     let offsets = OffsetBuffer::<i32>::from_lengths(
@@ -61,30 +60,15 @@ fn table(
             .map(|&valid| if valid { rng.below(longest + 1) } else { 0 }),
     );
     let count = usize::try_from(offsets[offsets.len() - 1]).unwrap();
-    let present: Vec<bool> = (0..count).map(|_| !nulls[1] || rng.below(6) > 0).collect();
-    let values: ArrayRef = match strings {
-        true => Arc::new(StringArray::from_iter(
-            present
-                .iter()
-                .map(|&present| present.then(|| format!("v{}", rng.below(50)))),
-        )),
-        false => Arc::new(Int32Array::from_iter(
-            present
-                .iter()
-                .map(|&present| present.then(|| rng.below(1000) as i32)),
-        )),
-    };
-    let values: ArrayRef = if nulls[1] {
-        values
+    let values = if dtype.is_unsigned_integer() {
+        // Exercise the sign bit of the physical integer, including on delta pages.
+        let shift = 64 - 8 * dtype.primitive_width().unwrap();
+        let values = UInt64Array::from_iter(
+            (0..count).map(|_| (!nulls[1] || rng.below(6) > 0).then(|| rng.next() >> shift)),
+        );
+        arrow_cast::cast(&values, dtype).unwrap()
     } else {
-        match strings {
-            true => Arc::new(StringArray::from_iter_values(
-                present.iter().map(|_| format!("v{}", rng.below(50))),
-            )),
-            false => Arc::new(Int32Array::from_iter_values(
-                present.iter().map(|_| rng.below(1000) as i32),
-            )),
-        }
+        common::column(rng, dtype, count, nulls[1])
     };
     let item = Arc::new(Field::new("item", values.data_type().clone(), nulls[1]));
     let lists = ListArray::new(
@@ -166,26 +150,44 @@ fn lists_in_parts_are_the_lists_of_arrow() {
     };
     let session = scandal::session::new_scan_session();
     let (mut total, mut queries, mut by_page) = (Counts::default(), 0, 0);
+    let mut types = common::types();
+    types.extend([DataType::UInt8, DataType::UInt32]);
     for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 60) {
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 40, 300, 3000]);
-        let (longest, nulls, strings) = (
-            rng.pick(&[0, 1, 3, 20]),
-            [rng.below(2) == 0, rng.below(2) == 0],
-            rng.below(3) == 0,
-        );
-        let batch = table(&mut rng, rows, longest, nulls, strings);
+        let longest = if rows <= 40 && rng.below(5) == 0 {
+            4151
+        } else {
+            rng.pick(&[0, 1, 3, 20])
+        };
+        let nulls = [rng.below(2) == 0, rng.below(2) == 0];
+        let dtype = rng.pick(&types);
+        let batch = table(&mut rng, rows, longest, nulls, &dtype);
         let properties = WriterProperties::builder()
             .set_max_row_group_row_count(Some(rng.pick(&[97, 1000, 5000])))
             .set_data_page_row_count_limit(rng.pick(&[13, 200, 1500]))
             .set_write_batch_size(rng.pick(&[7, 64]))
             .set_dictionary_enabled(rng.below(2) > 0)
+            .set_dictionary_page_size_limit(rng.pick(&[40, 2000, 1 << 20]))
+            .set_statistics_enabled(rng.pick(&[EnabledStatistics::Chunk, EnabledStatistics::Page]))
             .set_compression(rng.pick(&[Compression::UNCOMPRESSED, Compression::SNAPPY]))
             .set_writer_version(rng.pick(&[WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0]))
             .set_offset_index_disabled(rng.below(3) == 0)
             .build();
         let file = write(&batch, properties);
         let pages = paged(&file, &mut rng, &session);
+        // ScanDAL exposes unannotated fixed-size binary as binary.
+        let batch = if matches!(dtype, DataType::FixedSizeBinary(_)) {
+            let ty = DataType::new_list(DataType::Binary, nulls[1]);
+            let lists = arrow_cast::cast(batch.column(1), &ty).unwrap();
+            RecordBatch::try_from_iter_with_nullable([
+                ("id", batch.column(0).clone(), false),
+                ("l", lists, nulls[0]),
+            ])
+            .unwrap()
+        } else {
+            batch
+        };
         for _ in 0..5 {
             let cutoff = rng.below(rows + 1) as i32;
             let filter = match rng.below(5) {
@@ -252,7 +254,7 @@ fn lists_in_parts_are_the_lists_of_arrow() {
 fn a_query_reads_the_pages_and_decodes_the_parts_it_needs() {
     let session = scandal::session::new_scan_session();
     let mut rng = Rng(7);
-    let batch = table(&mut rng, 40_000, 8, [true, false], false);
+    let batch = table(&mut rng, 40_000, 8, [true, false], &DataType::UInt64);
     let properties = WriterProperties::builder()
         .set_max_row_group_row_count(Some(40_000))
         .set_data_page_row_count_limit(1000)
@@ -339,7 +341,7 @@ fn arrow_list_queries() {
 #[test]
 fn one_survivor_limit_crosses_groups_and_workers() {
     let session = scandal::session::new_scan_session();
-    let batch = table(&mut Rng(15), 500, 7, [true, true], false);
+    let batch = table(&mut Rng(15), 500, 7, [true, true], &DataType::Int32);
     let file = write(
         &batch,
         WriterProperties::builder()
