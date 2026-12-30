@@ -1,4 +1,4 @@
-//! Evidence belongs to the concat that declared it.
+//! Catalog tables belong to the concat that declared them.
 use super::*;
 use crate::condition::{Facts as CatalogFacts, Runs, Search};
 use crate::fields::Path as FieldPath;

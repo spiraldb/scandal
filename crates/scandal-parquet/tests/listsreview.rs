@@ -608,7 +608,7 @@ fn work() {
 
 use scandal::condition::{Zone, ZoneTable};
 use scandal::kernel::RowSet;
-use scandal::plan::{Cell, Evidence};
+use scandal::plan::Cell;
 #[test]
 fn sparse_delete() {
     let p = group(&["id"], vec![ints([10, 11])]);
@@ -633,12 +633,7 @@ fn masked_element_proof() {
         &mut ExecutionCtx::new(S.clone()),
     )
     .unwrap();
-    let x = Arc::new(
-        Arc::try_unwrap(x)
-            .ok()
-            .unwrap()
-            .with_evidence(Evidence::zones(Cell::ready(t))),
-    );
+    let x = Arc::new(Arc::try_unwrap(x).ok().unwrap().with_zones(Cell::ready(t)));
     let s = structure(&["x"], vec![x], Some(bools([false, true])));
     let p = group(&["l"], vec![list(s, [0, 1, 2])]);
     let test = gt(get_item("x", var("v")), lit(0i64));

@@ -76,8 +76,7 @@ impl Bounds {
     }
 }
 
-/// Every new table adds independent evidence. Keep the prefix already
-/// considered by each conjunct, including inconclusive answers.
+/// Track how many tables each conjunct has judged, including inconclusive answers.
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
     pub(super) probe: Ticket,
@@ -100,11 +99,8 @@ impl Tables {
     }
 
     pub(in crate::execution::evaluation) fn indexes(&mut self, node: &Plan, range: Range<u64>) {
-        for offer in node.evidence() {
-            if let crate::plan::Evidence::Index(index) = offer {
-                self.indexes.push((range.clone(), index.clone()));
-            }
-        }
+        self.indexes
+            .extend(node.indexes().map(|index| (range.clone(), index.clone())));
     }
 
     pub(in crate::execution::evaluation) fn declare(
@@ -244,7 +240,7 @@ impl Program {
         Ok(())
     }
 
-    /// Tables at hand and optional evidence for tests still undecided. None if no row can
+    /// Resident and optional tables for undecided conditions. None if no row can
     /// pass, which is asked before layouts are read and before any of those tables is.
     pub(in crate::execution::evaluation) fn zone_inputs(
         &self,

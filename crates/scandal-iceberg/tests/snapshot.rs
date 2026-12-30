@@ -330,7 +330,7 @@ fn shared_positions_and_empty_projection() -> VortexResult<()> {
     assert_eq!(out.count, 21);
     assert_eq!(out.reads[shared].len(), 1);
     assert!(out.reads[2].is_empty() && out.reads[excluded].is_empty());
-    // Read by name, and with no evidence: the positions are still one read for two files.
+    // Reading by name without statistics still shares one position read across both files.
     let (_, count, reads) = by_name(&table, Some(eq(col("part"), lit(1_i32))), false)?;
     assert_eq!((count, reads[shared]), (21, 1));
     eprintln!("shared position reads {:?}, bytes {}", out.reads, out.bytes);

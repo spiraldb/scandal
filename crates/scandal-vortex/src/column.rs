@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use scandal::plan::{Children, Codec, ColumnPlan as Plan, Evidence};
+use scandal::plan::{Children, Codec, ColumnPlan as Plan};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_layout::LayoutRef;
@@ -79,7 +79,7 @@ impl Column {
             let Some(zones) = stats::zones(&self.file, layout)? else {
                 return Ok(plan);
             };
-            return Ok(plan.with_evidence(Evidence::zones(zones)));
+            return Ok(plan.with_zones(zones));
         }
         if layout.is::<Struct>() {
             return Self::structure(&self.file, layout);

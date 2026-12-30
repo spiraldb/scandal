@@ -17,8 +17,7 @@ impl ColumnPlan {
     /// `i` is the elements from offset `i` to offset `i + 1`. With `sizes`, both have a row for
     /// each list, which is the elements from its offset on for its size. Offsets and sizes are
     /// integers without nulls and count the rows of `elements`, which has exactly as many rows
-    /// as it says and the type of an element. What a format knows of the elements, such as their
-    /// least and greatest by page, is the ordinary evidence of `elements`, in its rows.
+    /// as it says and the type of an element. Declare page bounds on `elements` in element rows.
     #[track_caller]
     pub fn list(
         dtype: DType,

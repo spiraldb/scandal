@@ -3,8 +3,8 @@ use crate::condition::{Advice, InclusiveUpper, Zone};
 use crate::plan::IntegerSum;
 use crate::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use crate::plan::{
-    Cell, Children, Codec, Cuts, Evidence, FloatOrder, NullsOrder, Opening, Plan, Run,
-    SortDirection, SortKey, Span, Step,
+    Cell, Children, Codec, Cuts, FloatOrder, NullsOrder, Opening, Order, Plan, Run, SortDirection,
+    SortKey, Span, Step,
 };
 use crate::scan::{Config, Progress, Scan};
 use crate::scan::{Query, Wanted};
@@ -92,7 +92,7 @@ fn staggered_pages() {
         &mut ctx,
     )
     .unwrap();
-    let a = column(0, vec![11, 24, 37]).with_evidence(Evidence::zones(Cell::ready(table)));
+    let a = column(0, vec![11, 24, 37]).with_zones(Cell::ready(table));
     let b = column(1, vec![7, 17, 27, 37]);
     let plan = Arc::new(
         Plan::group(
@@ -704,7 +704,7 @@ pub(super) fn case(seed: usize, expand: bool, pick: &mut dyn FnMut(u64) -> u64) 
         let mut plan =
             Plan::group(range.len() as u64, root.clone(), Children::resident(fields)).unwrap();
         if sorted {
-            plan = plan.with_evidence(Evidence::Sorted(SortKey {
+            plan = plan.with_order(Order::Run(SortKey {
                 field: FieldOrdinal(0),
                 direction: if descending {
                     SortDirection::Descending
@@ -1491,7 +1491,7 @@ fn only_a_whole_proven_page_skips_its_input() {
     let cell = Cell::ready(table);
     let plan = Plan::group(6, root.clone(), Children::resident(vec![column]))
         .unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
+        .with_field_zones(move |_| Some(cell.clone()));
     let sum =
         AggRequest::top_field(&root, FieldOrdinal(0), IntegerSum.bind(SumWidth::Wide)).unwrap();
     let query = Query {
@@ -1555,10 +1555,10 @@ fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
         },
         |_| panic!("page"),
     )
-    .with_evidence(Evidence::zones(map));
+    .with_zones(map);
     let plan = Plan::group(3, root.clone(), Children::resident(vec![Arc::new(column)]))
         .unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
+        .with_field_zones(move |_| Some(cell.clone()));
     let advice = Advice::new(lt(col("x"), lit(7i64)).bind(&root).unwrap()).unwrap();
     let query = Query {
         rows: None,

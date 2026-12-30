@@ -4,8 +4,7 @@ use futures::future::try_join_all;
 use object_store::ObjectMeta;
 use scandal::format::{Options, Source, Table as Snapshot};
 use scandal::plan::{
-    Cell, Directory, Evidence, FieldOrdinal, FloatOrder, Names, NullsOrder, Plan, SortDirection,
-    Step,
+    Cell, Directory, FieldOrdinal, FloatOrder, Names, NullsOrder, Order, Plan, SortDirection, Step,
 };
 use scandal::scan::{Config, LinkEstimate};
 use scandal::values::Store;
@@ -261,16 +260,15 @@ impl Table {
         let Bound::Files(_, plan, _) = &self.bound else {
             return None;
         };
-        for offer in plan.evidence() {
+        for order in plan.orders() {
             for (i, field) in self.schema.fields.iter().enumerate() {
-                let key = match offer {
-                    Evidence::Sorted(key) if key.field.0 == i => *key,
-                    Evidence::FieldOrder(get) => match get(FieldOrdinal(i)) {
+                let key = match order {
+                    Order::Run(key) if key.field.0 == i => *key,
+                    Order::ByField(get) => match get(FieldOrdinal(i)) {
                         Some(key) => key,
                         None => continue,
                     },
-                    Evidence::Sorted(_) => continue,
-                    _ => break,
+                    Order::Run(_) => continue,
                 };
                 let ty = field.data_type();
                 if ty.is_nested() || ty.is_floating() && key.comparator != FloatOrder::Canonical {

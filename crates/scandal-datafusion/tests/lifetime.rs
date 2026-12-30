@@ -28,7 +28,7 @@ use tokio::runtime::{Builder, Runtime};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// One plain column `b`, without evidence of any kind.
+/// One plain column `b`, without statistics.
 fn write(dir: &Path, values: Vec<i64>, group: usize) -> PathBuf {
     let path = dir.join("t.parquet");
     let batch = RecordBatch::try_from_iter([("b", Arc::new(Int64Array::from(values)) as ArrayRef)])

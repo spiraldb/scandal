@@ -160,7 +160,7 @@ pub(super) fn plan(
             && ParquetBloom::supports(&footer.schema, field, leaf)
             && let Some(bloom) = crate::file::bloom(footer, group, leaf, rows, dtype, dtype)
         {
-            values = values.with_evidence(bloom);
+            values = values.with_membership(move |path| path.is_empty().then(|| bloom.clone()));
         }
         let mut streams = flags.into_iter();
         let flags = parents

@@ -597,7 +597,7 @@ impl File {
         fields
             .unwrap()
             .wants
-            .push(Want::Evidence(i, goal, args, ticket.unwrap()));
+            .push(Want::Metadata(i, goal, args, ticket.unwrap()));
         None
     }
 }

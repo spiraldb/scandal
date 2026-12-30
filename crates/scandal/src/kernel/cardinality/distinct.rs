@@ -59,7 +59,7 @@ impl ColumnFacts {
     }
 
     /// Non-null keys before selection. Only a measured count on an
-    /// exact input is exact. A sparse span is not evidence of uniqueness.
+    /// exact input is exact. A sparse span does not prove uniqueness.
     #[must_use]
     pub fn distinct(&self, input: Cardinality) -> Option<Cardinality> {
         let rows = input.rows();

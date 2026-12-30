@@ -12,15 +12,15 @@ mod decide;
 #[path = "reduce.rs"]
 mod reduce;
 
-#[path = "evidence.rs"]
-mod evidence;
 #[path = "finish.rs"]
 mod finish;
+#[path = "inputs.rs"]
+mod inputs;
 #[path = "price.rs"]
 pub(super) mod price;
 #[path = "winners.rs"]
 pub(super) mod winners;
-pub(super) use evidence::Inputs;
+pub(super) use inputs::Inputs;
 
 #[path = "order.rs"]
 pub(super) mod order;
@@ -459,10 +459,9 @@ impl Scheduler {
             .ancestors()
             .filter(|c| rows > 0 && matches!(c.plan.shape(), Shape::Concat { .. }))
             .flat_map(|c| {
-                c.plan.evidence().iter().filter_map(move |e| match e {
-                    crate::plan::Evidence::Index(index) => Some((0..rows, index.clone(), Some(c))),
-                    _ => None,
-                })
+                c.plan
+                    .indexes()
+                    .map(move |index| (0..rows, index.clone(), Some(c)))
             });
         for (range, index, parent) in tables
             .indexes
@@ -809,7 +808,7 @@ impl File {
 
             tests.refresh();
             let version = d.proof_version();
-            // The same resident evidence can exclude a different set of pages after a delivery.
+            // A new filter generation can rule out different pages using the same tables.
             let mut proofs = self.proofs.load_full().unwrap();
             if proofs.0 != version {
                 let mut tables = self.tables.lock();

@@ -26,7 +26,7 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
     let markers = Arc::new(Mutex::new(vec![]));
     let created = markers.clone();
     let ends = (1..=n as u64).map(|i| i * width).collect();
-    let file = Plan::groups(root.clone(), ends, move |i| {
+    let file = Plan::groups(root.clone(), ends, move |i, rows, schema| {
         let ends: Arc<[u64]> = [width].into();
         created.lock().push((i, Arc::downgrade(&ends)));
         let map = Cell::ready(ZoneTable::from_zones(
@@ -51,10 +51,8 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
                 move |_| Ok(PrimitiveArray::from_iter(0..width as i64).into_array()),
             ))
         };
-        Ok((
-            Children::resident(vec![column(0), column(1_000_000)]),
-            vec![Evidence::Zones(Arc::new(move |_| Some(map.clone())))],
-        ))
+        let fields = Children::resident(vec![column(0), column(1_000_000)]);
+        Ok(Plan::group(rows, schema, fields)?.with_field_zones(move |_| Some(map.clone())))
     })?;
     let plan = Plan::unopened(width * n as u64, root.clone(), Cell::ready(Arc::new(file)));
     let query = Query {
@@ -115,23 +113,26 @@ fn overlong(seed: u64) -> VortexResult<()> {
         StructFields::new(["x"].into(), vec![ty.clone()]),
         Nullability::NonNullable,
     );
-    let file = Plan::groups(root.clone(), [width, 2 * width].into(), move |i| {
-        let evidence = if i == 0 {
-            let map = Cell::ready(ZoneTable::from_zones(
-                ty.clone(),
-                [width * 2].into(),
-                &[Zone::from_constant(&10_i64.into(), 2 * width)],
-                &mut ExecutionCtx::new(SESSION.clone()),
-            )?);
-            vec![Evidence::Zones(Arc::new(move |_| Some(map.clone())))]
-        } else {
-            vec![]
-        };
-        let column = ColumnPlan::resident(
-            PrimitiveArray::from_iter((0..width).map(move |_| 10_i64 + i as i64)).into_array(),
-        );
-        Ok((Children::resident(vec![column]), evidence))
-    })?;
+    let file = Plan::groups(
+        root.clone(),
+        [width, 2 * width].into(),
+        move |i, rows, schema| {
+            let column = ColumnPlan::resident(
+                PrimitiveArray::from_iter((0..width).map(move |_| 10_i64 + i as i64)).into_array(),
+            );
+            let group = Plan::group(rows, schema, Children::resident(vec![column]))?;
+            if i == 0 {
+                let map = Cell::ready(ZoneTable::from_zones(
+                    ty.clone(),
+                    [width * 2].into(),
+                    &[Zone::from_constant(&10_i64.into(), 2 * width)],
+                    &mut ExecutionCtx::new(SESSION.clone()),
+                )?);
+                return Ok(group.with_field_zones(move |_| Some(map.clone())));
+            }
+            Ok(group)
+        },
+    )?;
     let plan = Plan::unopened(2 * width, root.clone(), Cell::ready(Arc::new(file)));
     let query = Query {
         rows: None,

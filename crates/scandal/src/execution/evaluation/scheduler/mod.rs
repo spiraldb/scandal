@@ -175,7 +175,7 @@ type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
 mod catalog;
 
-use crate::execution::Question::Evidence as ProofRate;
+use crate::execution::Question::ProofRate;
 use crate::ledger::{History, Kind, Ledger, Purchase};
 use scandal_core::work::Input;
 mod file;
@@ -199,7 +199,7 @@ type SendWork<'a> = Push<'a, Op>;
 #[derive(Clone)]
 enum Want {
     Page(usize, usize, bool),
-    Evidence(usize, Goal, Args, Arc<Purchase>),
+    Metadata(usize, Goal, Args, Arc<Purchase>),
 }
 #[derive(Default)]
 struct Fields {
@@ -513,7 +513,7 @@ impl Scheduler {
         if !self.io.memory.available_or_wait(&self.io.wake) {
             return false;
         }
-        // Without catalog evidence a heap still needs the descriptions
+        // Without catalog bounds a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
         if lead > 0 && self.heap() && !self.has_catalog {
             return lead <= self.reads && !self.io.blocked.load(Acquire);

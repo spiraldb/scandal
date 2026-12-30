@@ -7,7 +7,7 @@ use arrow_data::layout;
 use arrow_ipc::{Block, BodyCompressionMethod, RecordBatch, convert::MessageBuffer};
 use arrow_schema::{DataType, Field, FieldRef, Fields};
 use scandal::condition::{ZoneColumns, ZoneTable};
-use scandal::plan::{Cell, Children, ColumnPlan as Plan, Evidence, Span};
+use scandal::plan::{Cell, Children, ColumnPlan as Plan, Span};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, StructFields};
@@ -361,6 +361,6 @@ impl Batch {
                 &mut session.create_execution_ctx(),
             )
         });
-        Ok(Arc::new(plan.with_evidence(Evidence::zones(table))))
+        Ok(Arc::new(plan.with_zones(table)))
     }
 }

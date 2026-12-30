@@ -11,7 +11,7 @@ use scandal::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal::plan::{
-    Cell as Shared, Children, Codec, Directory, Evidence, Opening, Plan, Run as Pieces, Span, Step,
+    Cell as Shared, Children, Codec, Directory, Opening, Plan, Run as Pieces, Span, Step,
 };
 use scandal::scan::{Config, Progress, Query, Scan, Wanted};
 use vortex_array::arrays::PrimitiveArray;
@@ -268,7 +268,7 @@ fn directory(
         let table = Shared::ready(
             ZoneTable::from_zones(int, Directory::row_ends(files), &zones, &mut ctx).unwrap(),
         );
-        plan = plan.with_evidence(Evidence::Zones(Arc::new(move |_| Some(table.clone()))));
+        plan = plan.with_field_zones(move |_| Some(table.clone()));
     }
     let (resident, high) = LIVE.get();
     LIVE.set((resident, resident));

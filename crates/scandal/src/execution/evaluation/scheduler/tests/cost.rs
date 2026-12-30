@@ -2,7 +2,7 @@ use super::*;
 use crate::condition::Advice;
 use crate::execution::evaluation::scheduler::tests::{ints, table};
 use crate::plan::FieldOrdinal;
-use crate::plan::{Cell, Children, Evidence};
+use crate::plan::{Cell, Children};
 use crate::scan::LinkEstimate;
 use crate::scan::Wanted;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
@@ -40,12 +40,7 @@ fn twenty_conditions() {
                     },
                     |_| unreachable!(),
                 );
-                return Arc::new(
-                    Arc::try_unwrap(plan)
-                        .ok()
-                        .unwrap()
-                        .with_evidence(Evidence::zones(map)),
-                );
+                return Arc::new(Arc::try_unwrap(plan).ok().unwrap().with_zones(map));
             }
             plan
         })

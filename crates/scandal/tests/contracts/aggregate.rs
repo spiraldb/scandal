@@ -79,9 +79,7 @@ fn buy_only_a_profitable_table_and_emit_exact_states() {
             },
             move |_| Ok(Step::Ready(stats.clone(), 0)),
         );
-        let p = group(vec![Arc::new(
-            data(0, 1).with_evidence(Evidence::zones(cell)),
-        )]);
+        let p = group(vec![Arc::new(data(0, 1).with_zones(cell))]);
         let (rows, reads) = run_on(p.clone(), measures(&p), None, Wanted::All, NO_WAIT);
         // Even a small map risks a second trip for just 4 KiB of data.
         let (disk_rows, disk_reads) = run(p.clone(), measures(&p), None, Wanted::All);
@@ -98,13 +96,11 @@ fn buy_only_a_profitable_table_and_emit_exact_states() {
 
 #[test]
 fn partial_filter_or_deletes_invalidate_whole_answers() {
-    let a = Arc::new(
-        data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(Zone {
-            min_exact: true,
-            max_exact: true,
-            ..claim(1)
-        })))),
-    );
+    let a = Arc::new(data(0, 1).with_zones(Cell::ready(table(Zone {
+        min_exact: true,
+        max_exact: true,
+        ..claim(1)
+    }))));
     let p = group(vec![a.clone(), ints([1, 2, 3, 4])]);
     for deletes in [false, true] {
         let p = if deletes {
@@ -126,7 +122,7 @@ fn partial_filter_or_deletes_invalidate_whole_answers() {
 
 #[test]
 fn scalar_measure_union_skips_payload_and_preserves_empty_state() {
-    let a = data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(claim(1)))));
+    let a = data(0, 1).with_zones(Cell::ready(table(claim(1))));
     let p = group(vec![Arc::new(a), Arc::new(data(5000, 10))]);
     let count = |n| {
         AggRequest::expr(
@@ -184,7 +180,7 @@ fn measure_conditions_do_not_request_zone_tables() {
         },
         |_| Ok(Step::Ready(table(claim(1)), 0)),
     );
-    let a = data(0, 1).with_evidence(Evidence::zones(zones));
+    let a = data(0, 1).with_zones(zones);
     // Dropping an unused sibling changes the root dtype of the reduced batch.
     let p = group(vec![
         Arc::new(a),
@@ -223,7 +219,7 @@ fn each_measure_uses_only_its_unanswered_pages() {
             vec![Arc::new(data(0, 1)), Arc::new(data(5000, 10))],
         )
         .unwrap()
-        .with_evidence(Evidence::zones(Cell::ready(
+        .with_zones(Cell::ready(
             ZoneTable::from_zones(
                 ints([0]).dtype().clone(),
                 vec![4, 8].into(),
@@ -237,7 +233,7 @@ fn each_measure_uses_only_its_unanswered_pages() {
                 &mut ExecutionCtx::new(SESSION.clone()),
             )
             .unwrap(),
-        ))),
+        )),
     );
     for max in [false, true] {
         let p = group(vec![pages.clone()]);
@@ -269,7 +265,7 @@ fn a_row_extremum_can_rule_out_a_later_group() {
         let base = if max { -10 } else { 10 };
         let a = group(vec![Arc::new(data(0, 1))]);
         let b = group(vec![Arc::new(
-            data(5000, base).with_evidence(Evidence::zones(Cell::ready(table(claim(base))))),
+            data(5000, base).with_zones(Cell::ready(table(claim(base)))),
         )]);
         let p = Arc::new(Plan::concat(a.dtype().clone(), vec![a, b]).unwrap());
         let f = if max {
@@ -289,11 +285,11 @@ fn a_row_extremum_can_rule_out_a_later_group() {
 
 #[test]
 fn a_constant_key_and_an_exact_measure_make_one_group() {
-    let a = data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(Zone {
+    let a = data(0, 1).with_zones(Cell::ready(table(Zone {
         min_exact: true,
         max_exact: true,
         ..claim(1)
-    }))));
+    })));
     let z = Zone {
         min: Some(7i64.into()),
         upper: Some(InclusiveUpper(7i64.into())),
@@ -310,7 +306,7 @@ fn a_constant_key_and_an_exact_measure_make_one_group() {
         },
         |_| Ok(PrimitiveArray::from_iter([7i64; 4]).into_array()),
     )
-    .with_evidence(Evidence::zones(Cell::ready(table(z))));
+    .with_zones(Cell::ready(table(z)));
     let p = group(vec![Arc::new(a), Arc::new(b)]);
     let req =
         AggRequest::top_field(p.dtype(), FieldOrdinal(0), Max.bind(Default::default())).unwrap();
@@ -347,7 +343,7 @@ fn distinct_needs_proof_that_every_entry_occurs() {
         });
         let d = ColumnPlan::dict(Arc::new(codes), ints([2, 6]))
             .unwrap()
-            .with_evidence(Evidence::zones(Cell::ready(z)));
+            .with_zones(Cell::ready(z));
         let p = group(vec![Arc::new(d)]);
         let emit =
             Emit::grouped_aggregate(vec![col("a").bind(p.dtype()).unwrap()], vec![]).unwrap();
@@ -406,10 +402,10 @@ fn unnest_limits_elements_after_the_element_filter() {
 
 #[test]
 fn whole_sum_survives_another_columns_shorter_zones() {
-    let a = data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(Zone {
+    let a = data(0, 1).with_zones(Cell::ready(table(Zone {
         sum: Some(10i64.into()),
         ..claim(1)
-    }))));
+    })));
     let zones = ZoneTable::from_zones(
         ints([0]).dtype().clone(),
         vec![2, 4].into(),
@@ -428,7 +424,7 @@ fn whole_sum_survives_another_columns_shorter_zones() {
         &mut ExecutionCtx::new(SESSION.clone()),
     )
     .unwrap();
-    let b = data(5000, 1).with_evidence(Evidence::zones(Cell::ready(zones)));
+    let b = data(5000, 1).with_zones(Cell::ready(zones));
     let p = group(vec![Arc::new(a), Arc::new(b)]);
     let sum =
         AggRequest::top_field(p.dtype(), FieldOrdinal(0), Sum.bind(Default::default())).unwrap();
@@ -460,9 +456,7 @@ fn no_map_for_counts_already_proved_by_the_schema() {
         },
         move |_| Ok(Step::Ready(table(claim(1)), 0)),
     );
-    let p = group(vec![Arc::new(
-        data(0, 1).with_evidence(Evidence::zones(cell)),
-    )]);
+    let p = group(vec![Arc::new(data(0, 1).with_zones(cell))]);
     let count =
         AggRequest::top_field(p.dtype(), FieldOrdinal(0), Count.bind(Default::default())).unwrap();
     let nulls =
@@ -509,7 +503,7 @@ fn a_computed_measure_does_not_open_an_already_settled_field() {
             |_| Ok(Step::Ready(ints(1..5), 0)),
         ),
     )
-    .with_evidence(Evidence::zones(Cell::ready(map)));
+    .with_zones(Cell::ready(map));
     let p = group(vec![Arc::new(a), ints(2..6)]);
     let x =
         AggRequest::top_field(p.dtype(), FieldOrdinal(0), Min.bind(Default::default())).unwrap();
@@ -535,9 +529,7 @@ fn checked_sum_needs_a_safe_prefix_and_float_sums_need_rows() {
         sum: Some(10i64.into()),
         ..z
     });
-    let p = group(vec![Arc::new(
-        data(0, 1).with_evidence(Evidence::zones(Cell::ready(t))),
-    )]);
+    let p = group(vec![Arc::new(data(0, 1).with_zones(Cell::ready(t)))]);
     let req =
         AggRequest::top_field(p.dtype(), FieldOrdinal(0), Sum.bind(Default::default())).unwrap();
     let (rows, reads) = run(p, Emit::scalar_aggregate(vec![req]), None, Wanted::All);
@@ -593,7 +585,7 @@ fn decimal_sum_and_nullable_text_extrema_preserve_the_partial_types() {
                 },
                 |_| panic!("unnecessary decode"),
             )
-            .with_evidence(Evidence::zones(Cell::ready(table))),
+            .with_zones(Cell::ready(table)),
         )
     };
     let p = group(vec![
@@ -630,9 +622,7 @@ fn a_computed_argument_cannot_spend_on_an_unusable_map() {
         },
         move |_| Ok(Step::Ready(table(claim(1)), 0)),
     );
-    let p = group(vec![Arc::new(
-        data(0, 1).with_evidence(Evidence::zones(map)),
-    )]);
+    let p = group(vec![Arc::new(data(0, 1).with_zones(map))]);
     let arg = binary(NumericOperator::Add, col("a"), lit(1i64))
         .bind(p.dtype())
         .unwrap();
@@ -672,7 +662,7 @@ fn grouped_reduction_keeps_varying_zones_together() {
         Arc::try_unwrap(ints([1, 2, 1, 2]))
             .ok()
             .unwrap()
-            .with_evidence(Evidence::zones(Cell::ready(zones))),
+            .with_zones(Cell::ready(zones)),
     );
     let p = group(vec![key, Arc::new(data(0, 1))]);
     let req =
@@ -733,9 +723,9 @@ fn file_statistics_need_no_group_visits() {
     )
     .unwrap();
     let cell = Cell::ready(t);
-    let p = Plan::groups(dtype, [4, 8].into(), |_| panic!("visited a group"))
+    let p = Plan::groups(dtype, [4, 8].into(), |_, _, _| panic!("visited a group"))
         .unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))));
+        .with_field_zones(move |_| Some(cell.clone()));
     let p = Arc::new(p);
     let max =
         AggRequest::top_field(p.dtype(), FieldOrdinal(0), Max.bind(Default::default())).unwrap();
@@ -783,9 +773,7 @@ fn an_unpriced_second_wave_cannot_answer_a_measure() {
             Some(_) => Step::Ready(stats.clone(), 0),
         })
     });
-    let p = group(vec![Arc::new(
-        data(0, 1).with_evidence(Evidence::zones(map)),
-    )]);
+    let p = group(vec![Arc::new(data(0, 1).with_zones(map))]);
     let max =
         AggRequest::top_field(p.dtype(), FieldOrdinal(0), Max.bind(Default::default())).unwrap();
     let (rows, reads) = run(p, Emit::scalar_aggregate(vec![max]), None, Wanted::All);
@@ -863,9 +851,7 @@ fn a_failed_optional_map_falls_back_to_the_measure() {
         },
         |_| Ok(Step::Ready(table(claim(1)), 0)),
     );
-    let p = group(vec![Arc::new(
-        data(0, 1).with_evidence(Evidence::zones(map)),
-    )]);
+    let p = group(vec![Arc::new(data(0, 1).with_zones(map))]);
     let query = Query {
         rows: None,
         filter: None,
@@ -933,13 +919,11 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
     // Build a 4-row data group with required int `a` (1..5, exact zone) and nullable int `b` ([Some(10), None, Some(30), Some(40)]).
     let nullable_int = DType::Primitive(vortex_array::dtype::PType::I64, Nullability::Nullable);
     let make_base = || {
-        let a = Arc::new(
-            data(0, 1).with_evidence(Evidence::zones(Cell::ready(table(Zone {
-                min_exact: true,
-                max_exact: true,
-                ..claim(1)
-            })))),
-        );
+        let a = Arc::new(data(0, 1).with_zones(Cell::ready(table(Zone {
+            min_exact: true,
+            max_exact: true,
+            ..claim(1)
+        }))));
         let b = Arc::new(Plan::array(
             4,
             nullable_int.clone(),
@@ -960,12 +944,14 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
 
     // 1. Partial deletes with exact sum: COUNT(*) and COUNT(non_null_col) read zero bytes and match decoded scan.
     let partial_set = RowSet::from_indices(vec![0, 2]).unwrap();
-    let partial_flags =
-        Arc::new(
-            flags_at(10_000, 4, partial_set.clone()).with_evidence(Evidence::zones(Cell::ready(
-                make_del_zone(4, Some(2u64.into()), false, true),
-            ))),
-        );
+    let partial_flags = Arc::new(
+        flags_at(10_000, 4, partial_set.clone()).with_zones(Cell::ready(make_del_zone(
+            4,
+            Some(2u64.into()),
+            false,
+            true,
+        ))),
+    );
     let p_partial = Arc::new(Plan::deletes(make_base(), partial_flags).unwrap());
     let count_non_null = AggRequest::top_field(
         p_partial.dtype(),
@@ -1003,14 +989,9 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
     // 2. Stacked overlapping delete sources (same row 2 deleted in both): sum is NOT exact (2 + 2 != 3),
     // must read both delete sources and return 1 live row, never 0!
     let second_flags = Arc::new(
-        flags_at(12_000, 4, RowSet::from_indices(vec![2, 3]).unwrap()).with_evidence(
-            Evidence::zones(Cell::ready(make_del_zone(
-                4,
-                Some(2u64.into()),
-                false,
-                true,
-            ))),
-        ),
+        flags_at(12_000, 4, RowSet::from_indices(vec![2, 3]).unwrap()).with_zones(Cell::ready(
+            make_del_zone(4, Some(2u64.into()), false, true),
+        )),
     );
     let p_two_deletes = Arc::new(Plan::deletes(p_partial.clone(), second_flags).unwrap());
     assert_eq!(p_two_deletes.count(&SESSION).exact(), None);
@@ -1096,10 +1077,7 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
     let p_part_zone = Arc::new(
         Plan::deletes(
             make_base(),
-            Arc::new(
-                flags_at(10_000, 4, partial_set.clone())
-                    .with_evidence(Evidence::zones(Cell::ready(short_zone))),
-            ),
+            Arc::new(flags_at(10_000, 4, partial_set.clone()).with_zones(Cell::ready(short_zone))),
         )
         .unwrap(),
     );
@@ -1115,9 +1093,14 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
 
     // 7. Invalid recorded sums (negative `-1` or larger than row count `5 > 4`) are ignored, never producing a wrong answer.
     for bad_sum in [Scalar::from(-1i64), Scalar::from(5u64)] {
-        let bad_flags = Arc::new(flags_at(10_000, 4, partial_set.clone()).with_evidence(
-            Evidence::zones(Cell::ready(make_del_zone(4, Some(bad_sum), false, true))),
-        ));
+        let bad_flags = Arc::new(
+            flags_at(10_000, 4, partial_set.clone()).with_zones(Cell::ready(make_del_zone(
+                4,
+                Some(bad_sum),
+                false,
+                true,
+            ))),
+        );
         let p_bad = Arc::new(Plan::deletes(make_base(), bad_flags).unwrap());
         assert_eq!(p_bad.count(&SESSION).exact(), None);
         let (rows, reads) = run(

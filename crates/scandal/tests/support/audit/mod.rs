@@ -18,9 +18,9 @@ use vortex_session::VortexSession;
 
 use crate::plan::{AnyCell, Cell, Input, Inputs, Need, Piece, Plan, Retained, Shape, Step, Value};
 
-mod evidence;
 #[cfg(test)]
 mod tests;
+mod zones;
 
 /// Check a plan over revision-bound objects. Returns all visible rows for
 /// comparison with an independent reader, in physical order without gaps.
@@ -225,8 +225,8 @@ impl<'a> Audit<'a> {
             rows.array.dtype(),
             plan.dtype()
         );
-        if !plan.evidence().is_empty() {
-            self.evidence(plan, &rows, &rows.array, &mut vec![])?;
+        if plan.zone_sources().next().is_some() {
+            self.check_zones(plan, &rows, &rows.array, &mut vec![])?;
         }
         if let Some(cell) = plan.refinement()
             && !matches!(plan.shape(), Shape::Unopened(_))

@@ -146,7 +146,7 @@ impl Query {
 
 impl Plan {
     /// Fold one unfiltered file before opening a scan. Missing or inexact
-    /// evidence leaves the original row plan untouched, including deletes.
+    /// statistics leave the original row plan untouched, including deletes.
     pub fn scalar_partial(
         &self,
         requests: &[AggRequest],

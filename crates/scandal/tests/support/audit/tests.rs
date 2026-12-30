@@ -9,7 +9,7 @@ use vortex_session::VortexSession;
 
 use super::{Audit, audit};
 use crate::condition::{InclusiveUpper, Zone, ZoneTable};
-use crate::plan::{Cell, Children, ColumnPlan, Directory, Evidence, Plan, Span, Step};
+use crate::plan::{Cell, Children, ColumnPlan, Directory, Plan, Span, Step};
 
 #[test]
 fn false_claims_need_no_lucky_predicate() {
@@ -23,7 +23,7 @@ fn false_claims_need_no_lucky_predicate() {
             &mut session.create_execution_ctx(),
         )
         .unwrap();
-        Evidence::zones(Cell::ready(table))
+        Cell::ready(table)
     };
     for (claim, reason) in [
         (
@@ -60,7 +60,7 @@ fn false_claims_need_no_lucky_predicate() {
         let plan = Plan::array(3, data.dtype().clone(), Vec::<Span>::new(), move |_| {
             Ok(values.clone())
         });
-        let error = audit(&plan.with_evidence(claim), &[], &session).unwrap_err();
+        let error = audit(&plan.with_zones(claim), &[], &session).unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
     }
     let codes = ColumnPlan::resident(PrimitiveArray::from_iter([0u32, 3]).into_array());

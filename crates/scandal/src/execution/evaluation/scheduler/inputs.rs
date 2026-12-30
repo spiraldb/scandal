@@ -138,7 +138,7 @@ impl File {
         for want in fields.wants {
             let (col, i, open) = match want {
                 Want::Page(col, i, open) => (col, i, open),
-                Want::Evidence(i, goal, args, buy) => {
+                Want::Metadata(i, goal, args, buy) => {
                     io::fetch(
                         d,
                         self.position(i),
@@ -413,7 +413,7 @@ impl File {
                     *args.lock() = wave.clone();
                     fields
                         .wants
-                        .push(Want::Evidence(i, Goal::Map(index), wave, buy.clone()));
+                        .push(Want::Metadata(i, Goal::Map(index), wave, buy.clone()));
                     return Ok(());
                 }
                 if let Some(next) = next {

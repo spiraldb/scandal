@@ -43,9 +43,7 @@ use scandal::fields::Path;
 use scandal::plan::AggRequest;
 use scandal::plan::FieldOrdinal;
 use scandal::plan::RowSet;
-use scandal::plan::{
-    ColumnPlan, Directory, Evidence, Inputs, Need, Object, Piece, Plan, Shape, Step,
-};
+use scandal::plan::{ColumnPlan, Directory, Inputs, Need, Object, Piece, Plan, Shape, Step};
 use scandal::scan::{Config, Query, Scan, Wanted};
 use scandal::values::Store;
 use scandal_parquet::open_with;
@@ -498,9 +496,7 @@ fn footer_zones_are_scan_work() {
     writer.close().unwrap();
     let root = open(0, bytes.len() as u64, &session);
     let plan = common::resolve(&root, &bytes.into(), &mut Rng(1), &session).unwrap();
-    let Evidence::Zones(get) = &plan.evidence()[0] else {
-        panic!()
-    };
+    let get = Arc::clone(plan.zone_sources().next().unwrap());
     let zones = get(&[FieldOrdinal(0)]).unwrap();
     assert!(
         zones.resident().is_none(),
@@ -512,11 +508,11 @@ fn footer_zones_are_scan_work() {
     );
 
     // Keep the real footer proof and make opening any rejected group observable.
-    let root = Plan::groups(plan.dtype().clone(), [2].into(), |_| {
+    let root = Plan::groups(plan.dtype().clone(), [2].into(), |_, _, _| {
         panic!("opened a row group excluded by the footer")
     })
     .unwrap()
-    .with_evidence(Evidence::Zones(Arc::clone(get)));
+    .with_field_zones(move |path| get(path));
     let root = Plan::unopened(
         2,
         root.dtype().clone(),
@@ -559,10 +555,7 @@ fn independent_indexes_and_shared_dictionary() {
     let [Need::Value(offset)] = recipe.inputs() else {
         panic!("refinement needs only offsets")
     };
-    let Evidence::Zones(get) = &chunk.evidence()[0] else {
-        panic!()
-    };
-    let zones = get(&[]).unwrap().erase();
+    let zones = chunk.zone_sources().next().unwrap()(&[]).unwrap().erase();
     let [Need::Value(shared), Need::Value(column)] = zones.inputs() else {
         panic!("indexes not independent")
     };

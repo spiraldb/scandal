@@ -111,9 +111,7 @@ fn scan(shape: Shape, pages: u64) -> [usize; 7] {
                         codec: codec.clone(),
                     },
                 );
-                Ok(Arc::new(page.with_evidence(Evidence::zones(Cell::ready(
-                    table.clone(),
-                )))))
+                Ok(Arc::new(page.with_zones(Cell::ready(table.clone()))))
             };
             Arc::new(
                 Plan::lazy(ty.clone(), (1..=pages).map(|i| 4 * i).collect(), children).unwrap(),
@@ -138,7 +136,9 @@ fn scan(shape: Shape, pages: u64) -> [usize; 7] {
             })
             .collect();
         let bounds = ZoneTable::from_zones(ty, (1..=n).collect(), &zones, &mut ctx).unwrap();
-        plan = plan.with_evidence(evidence(vec![(0, Cell::ready(bounds))]));
+        let table = Cell::ready(bounds);
+        plan =
+            plan.with_field_zones(move |path| (path == [FieldOrdinal(0)]).then(|| table.clone()));
         plan = deleting(
             plan,
             Cell::ready(RowSet::from_ranges(

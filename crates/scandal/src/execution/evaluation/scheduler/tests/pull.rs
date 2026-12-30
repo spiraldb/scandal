@@ -814,9 +814,10 @@ fn a_taken_read_moves_bytes_from_queue_to_flight() {
 #[test]
 fn an_unopened_file_constructs_only_the_dense_prefix() {
     let root = table(vec![ints([1], &[1], 0)]).dtype().clone();
-    let groups = Plan::groups(root.clone(), [2, 4].into(), |i| {
+    let groups = Plan::groups(root.clone(), [2, 4].into(), |i, rows, schema| {
         assert_eq!(i, 0, "unneeded group");
-        Ok((Children::resident(vec![ints([1, 2], &[2], 0)]), vec![]))
+        let fields = Children::resident(vec![ints([1, 2], &[2], 0)]);
+        Plan::group(rows, schema, fields)
     })
     .unwrap();
     let file = Plan::unopened(4, root, crate::plan::Cell::ready(Arc::new(groups)));
@@ -1569,7 +1570,7 @@ fn an_available_key_can_spare_the_payload() -> VortexResult<()> {
         &[Zone::from_constant(&2i64.into(), 4)],
         &mut ExecutionCtx::new(crate::session::new_scan_session()),
     )?;
-    let proven = Arc::new(key.with_evidence(Evidence::zones(Cell::ready(zones))));
+    let proven = Arc::new(key.with_zones(Cell::ready(zones)));
     // Publish after the exact test has decoded its input. The key
     // either shares that input or is known from a constant zone.
     for (key, input) in [(resident(), "a"), (proven, "c")] {

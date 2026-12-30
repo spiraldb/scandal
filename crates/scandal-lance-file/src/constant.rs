@@ -12,7 +12,7 @@ use lance_encoding::data::{
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::ConstantLayout;
 use scandal::condition::{InclusiveUpper, Zone, ZoneTable};
-use scandal::plan::{Cell, ColumnPlan as Plan, Evidence, Span, Step};
+use scandal::plan::{Cell, ColumnPlan as Plan, Span, Step};
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
@@ -137,7 +137,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
                     &pages.session,
                 )
             })
-            .with_evidence(Evidence::zones(table)),
+            .with_zones(table),
         );
     };
     let nullable = pages.dtype.is_nullable() && definitions.is_some();
@@ -192,7 +192,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
         };
         ZoneTable::from_zones(dtype.clone(), [rows].into(), &[zone], &mut ctx)
     });
-    Ok(plan.with_evidence(Evidence::zones(table)))
+    Ok(plan.with_zones(table))
 }
 
 fn scalar(

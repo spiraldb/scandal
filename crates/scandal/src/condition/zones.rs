@@ -187,7 +187,7 @@ impl ZoneTable {
     }
 
     /// Resolve each column's encoding once for a walk over consecutive regions.
-    /// A predicate needs neither sums nor evidence that a bound was attained.
+    /// A predicate needs neither sums nor exactness flags.
     pub(super) fn regions<'a>(
         &'a self,
         indices: std::ops::Range<usize>,

@@ -10,13 +10,13 @@ use datafusion::physical_expr::{
     AcrossPartitions, ConstExpr, EquivalenceProperties, PhysicalSortExpr,
 };
 use scandal::condition::MembershipClause;
-use scandal::plan::{Evidence, FieldOrdinal, FloatOrder, NullsOrder, Plan, Shape, SortDirection};
+use scandal::plan::{FieldOrdinal, FloatOrder, NullsOrder, Order, Plan, Shape, SortDirection};
 use vortex_array::VortexSessionExecute;
 
 impl ScandalTable {
     /// Assert a leading key within each file in DataFusion's order, including
     /// null placement. Only available for file readers. Table snapshots supply
-    /// their own order evidence. File boundaries still require resident bounds.
+    /// their own sort order. File boundaries still require resident bounds.
     ///
     /// ScanDAL also infers independent orders from resident metadata. Parquet
     /// supplies the leading scalar key of a row group for integer, UTF-8,
@@ -102,11 +102,10 @@ impl ScandalTable {
         if declared.is_some() && self.files().len() == 1 {
             return declared;
         }
-        for offer in plan.evidence() {
-            let key = match offer {
-                Evidence::Sorted(key) => *key,
-                Evidence::FieldOrder(get) => get(field)?,
-                _ => continue,
+        for order in plan.orders() {
+            let key = match order {
+                Order::Run(key) => *key,
+                Order::ByField(get) => get(field)?,
             };
             if key.field != field || key.comparator != FloatOrder::TotalOrder {
                 continue;

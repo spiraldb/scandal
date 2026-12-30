@@ -318,7 +318,7 @@ impl State {
     }
 
     // Decode independent domains directly and use ordinary take, without
-    // the engine's lowering, evidence or dictionary mask cache.
+    // the engine's lowering, zone pruning or dictionary mask cache.
     fn array(
         &mut self,
         plan: &ColumnPlan,
@@ -389,12 +389,8 @@ impl State {
                 None => out.complete = false,
             }
         }
-        for evidence in plan.evidence() {
+        for zones in plan.zone_sources() {
             let paths = paths.clone();
-            let zones = match evidence {
-                Evidence::Zones(zones) => zones,
-                _ => panic!("unknown evidence"),
-            };
             let mut tables = vec![];
             for (f, path) in paths {
                 let Some(cell) = zones(&path) else { continue };

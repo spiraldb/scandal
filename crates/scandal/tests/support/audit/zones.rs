@@ -7,22 +7,19 @@ use vortex_error::{VortexResult, vortex_ensure};
 
 use super::{Audit, Rows};
 use crate::condition::ZoneTable;
-use crate::plan::{Evidence, Plan};
+use crate::plan::Plan;
 
 impl Audit<'_> {
     // Ask even about the empty path and intermediate structs. Statistics
     // can include hidden physical payloads, so don't mask by parent validity.
-    pub(super) fn evidence<const R: bool>(
+    pub(super) fn check_zones<const R: bool>(
         &mut self,
         plan: &Plan<R>,
         rows: &Rows,
         array: &ArrayRef,
         path: &mut Vec<FieldOrdinal>,
     ) -> VortexResult<()> {
-        for offer in plan.evidence() {
-            let Evidence::Zones(get) = offer else {
-                continue;
-            };
+        for get in plan.zone_sources() {
             if let Some(cell) = get(path) {
                 let table = self.get(&cell)?;
                 self.zones(&table, array, rows, plan.rows())
@@ -33,7 +30,7 @@ impl Audit<'_> {
             let columns = array.clone().execute::<StructArray>(&mut self.ctx)?;
             for i in 0..fields.names().len() {
                 path.push(FieldOrdinal(i));
-                self.evidence(plan, rows, columns.unmasked_field(i), path)?;
+                self.check_zones(plan, rows, columns.unmasked_field(i), path)?;
                 path.pop();
             }
         }

@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use scandal::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal::fields::all_valid;
-use scandal::plan::{Cell, Children, ColumnPlan, Evidence, Plan, Span, Step};
+use scandal::plan::{Cell, Children, ColumnPlan, Plan, Span, Step};
 use serde::{Deserialize, Serialize};
 use vortex_array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{
@@ -279,14 +279,14 @@ impl Chunk {
                 stats: self.stats,
             }],
         )?;
-        let mut column = ColumnPlan::nullable(Arc::new(values), valid)?
-            .with_evidence(Evidence::zones(Cell::ready(table)));
+        let mut column =
+            ColumnPlan::nullable(Arc::new(values), valid)?.with_zones(Cell::ready(table));
         if let Some(index) = index {
             column = column
                 .holding(&index)
-                .with_evidence(Evidence::zones(Cell::zones(index, move |index| {
+                .with_zones(Cell::zones(index, move |index| {
                     zones(ty.clone(), &index.pages)
-                })));
+                }));
         }
         Ok(Arc::new(column))
     }
