@@ -55,6 +55,8 @@ A filter on the elements makes the two spaces more useful still. With separately
 
 Two kinds of element filter have to wait until the lists are expanded: one that can fail, and a [runtime filter](runtime-filters.md), which arrives from a join or a Top-N while the scan runs. The same holds for a filter that accepts `NULL` when the query keeps a row for each null or empty list. Even these filters run before the parent columns are repeated.
 
+Expansion also changes how the work is divided. A stretch of 10,000 orders is a small task for a filter on `customer`, but it can expand to forty million items. Once the offsets are decoded, the number of output rows is known exactly, so we price the remaining work by those rows and divide the output into batches of the host's size. Several workers can then expand and deliver a single stretch, and a long list may be split between batches.
+
 A `LIMIT` counts expanded rows. When the only filter is on the elements and the query drops null and empty lists, the scan can stop after the page of elements that satisfies the limit, even in the middle of a list. This needs a list at the top level of the table, with ordinary offsets.
 
 ## Limitations

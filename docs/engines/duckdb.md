@@ -27,6 +27,7 @@ Programs using DuckDB's C API call [`initialize_extension_from_raw`](https://git
 | [Grouped aggregates](#grouped-aggregates) | Per-batch `GROUP BY` and `count(DISTINCT ...)` |
 | [Distinct](#distinct) | Per-batch `SELECT DISTINCT` deduplication |
 | [UNNEST](#unnest) | Single-column `UNNEST(list)` with element filters and struct pruning |
+| [Scalar functions](#scalar-functions) | DuckDB functions in filters, grouping keys and measures |
 | [Residual filter guards](#residual-filter-guards) | Throwing conditions separated above a safe guard |
 | [Top-N](#top-n) | Leading `ORDER BY ... LIMIT` keys and cutoffs |
 | [Limits](#limits) | Constant `LIMIT` row caps |
@@ -162,6 +163,22 @@ Declines when:
 - The list column is also projected or referenced elsewhere, or feeds `UNION`, `EXCEPT`, `INTERSECT`, or `PIVOT`.
 - The scan selects the virtual row number or has a table filter on the list column other than a simple `IS NOT NULL`.
 
+### Scalar functions
+
+Filters, grouping keys and measures can contain any deterministic DuckDB scalar function. The adapter translates the functions that ScanDAL can use for pruning or run faster on encoded data, such as comparisons, prefixes and list lengths. For the others it hands over DuckDB's own bound expression, and ScanDAL's workers evaluate it with DuckDB's executor ([`opaque.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/convert/opaque.rs)). The results are therefore DuckDB's, collations and error messages included. On a dictionary column the function runs once per entry when it can't fail:
+
+```sql
+SELECT lower(status), sum(amount) FROM scandal_parquet('orders/*.parquet') GROUP BY 1;
+```
+
+Filters keep the order in which DuckDB would have run them, so a cast that can fail never sees a row that an earlier condition removed.
+
+Declines when:
+
+- The function is volatile (`random()`), depends on row order, or refers to an outer query.
+- An input or the result has the type `NULL`, or a type such as `JSON` that adds a name to another type.
+- The expression appears only in the final `SELECT` list. DuckDB computes it from the vectors that the scan returns.
+
 ### Residual filter guards
 
 Matches a `FILTER` left above a scan that mixes a throwing condition with a safe guard ([`unnest.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/unnest.cpp)). Stacking the guard underneath stops DuckDB from running the cast on excluded rows:
@@ -282,4 +299,4 @@ Interrupting a query cancels the scan, drains queued remote reads, and returns a
 - `scandal_take_*` overlaps remote reads when the async pool is available. Waiting workers block because DuckDB's `in_out_function` callback has no resumable interrupt state, so keep key streams small or use a filtered scan when most rows match.
 - DuckDB's `get_partition_stats` and `set_partitions_to_scan` expect an indexed partition list with no callback to fetch missing stats during optimization, and `get_partition_data` / `set_scan_order` do not advertise general sorted column output. ScanDAL prunes files at execution and DuckDB still plans a sort; use `ORDER BY ... LIMIT` so Top-N skips files early.
 - In the TPC-DS scale factor 10 comparison, Q17, Q25, Q29, and Q72 run more slowly with ScanDAL than with DuckDB's Parquet reader. Check `EXPLAIN` or use `read_parquet` for those queries.
-- ScanDAL reports no bounds for `HUGEINT` columns or floats that may contain `NaN`, and leaves `ILIKE`, checked integer arithmetic, and division in filters to DuckDB.
+- ScanDAL reports no bounds for `HUGEINT` columns or floats that may contain `NaN`. Filters that run as DuckDB functions, such as `ILIKE` or a division, can't use minimum and maximum statistics, though they do skip data that is entirely null.
