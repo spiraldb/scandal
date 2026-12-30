@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use memchr::memmem::Finder;
-use parquet::basic::{Encoding, Type as PhysicalType};
+use parquet::basic::Type as PhysicalType;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::decimal::check_precision;
 use vortex_array::arrays::varbinview::BinaryView;
@@ -14,7 +14,8 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use super::hybrid_codes::PageValidity;
-use super::vortex_page::decode::{PageAccumulator, PageLayout, try_decode_single_plain_zero_copy};
+use super::vortex_page::PageValues;
+use super::vortex_page::decode::{PageAccumulator, PageLayout};
 
 /// Physical values only. Null slots consume no bytes.
 struct PlainByteArrays<'a> {
@@ -135,15 +136,13 @@ impl PlainDecoder {
         }
         let layout = layout
             .ok_or_else(|| vortex_err!("Unsupported Parquet dictionary ({phys:?}, {dtype})"))?;
-        let valid = PageValidity::NonNullable(n);
-        if let Some(array) = try_decode_single_plain_zero_copy(
-            allocator, layout, values, n, &valid, dtype, 0, n, None,
-        )? {
+        let page = PageValues::required(values.clone(), n);
+        if let Some(array) = page.try_borrow(allocator, layout, dtype)? {
             return Ok(array);
         }
         let mut output = PageAccumulator::new(layout, n, allocator);
-        output.append_page(values, Encoding::PLAIN, n, &valid, None, 0, n, None)?;
-        output.finish(dtype, None)
+        output.append_page(&page, None)?;
+        output.finish(dtype)
     }
 
     #[inline]
@@ -395,57 +394,67 @@ impl PlainDecoder {
         Ok(cursor.has_non_inlined)
     }
 
-    /// Read only the lengths, with the same bounds and UTF-8 checks as view construction.
-    pub(super) fn plain_lengths(
-        buffer: &[u8],
+    /// Visit one length-prefixed value per present row. Nulls consume no bytes.
+    fn visit_bytes(
+        page: &PageValues,
         check_utf8: bool,
-        start: usize,
-        count: usize,
-        out: &mut BufferMut<u64>,
+        mut visit: impl FnMut(Option<(usize, usize)>),
     ) -> VortexResult<()> {
-        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+        let mut cursor = PlainByteArrays::new(&page.bytes, check_utf8);
+        let valid = match &page.validity {
+            PageValidity::Nullable { valid, .. } => Some(valid),
+            _ => None,
+        };
+        let start = valid.map_or(page.rows.start, |v| v.count_range(0, page.rows.start));
         for _ in 0..start {
             cursor.advance(false)?;
         }
         cursor.run_start = cursor.offset;
-        for _ in 0..count {
-            out.push(u64::from(cursor.advance(true)?.1));
+        for i in page.rows.clone() {
+            if valid.is_some_and(|bits| !bits.value(i)) {
+                visit(None);
+            } else {
+                let (at, _) = cursor.advance(true)?;
+                visit(Some((at, cursor.offset)));
+            }
         }
         cursor.validate_run(cursor.offset)
     }
 
-    /// Search across the payload in one stream. A candidate must lie
-    /// entirely inside one value, clear of every length prefix. Resume
-    /// at the next value even if a rejected hit overlaps its first bytes.
+    pub(super) fn plain_lengths(
+        page: &PageValues,
+        check_utf8: bool,
+        out: &mut BufferMut<u64>,
+    ) -> VortexResult<()> {
+        Self::visit_bytes(page, check_utf8, |span| {
+            out.push(span.map_or(0, |(start, end)| (end - start) as u64))
+        })
+    }
+
+    /// A hit must lie inside one value, clear of every length prefix.
     pub(super) fn contains(
-        buffer: &[u8],
-        start: usize,
-        count: usize,
+        page: &PageValues,
         needle: &[u8],
         negated: bool,
         allocator: &BufferAllocatorRef,
     ) -> VortexResult<BitBuffer> {
-        let mut cursor = PlainByteArrays::new(buffer, true);
-        for _ in 0..start {
-            cursor.advance(false)?;
-        }
-        cursor.run_start = cursor.offset;
         let finder = Finder::new(needle);
         let mut next = 0;
-        let mut result = BitBufferMut::with_capacity_in(count, allocator.clone());
-        for _ in 0..count {
-            let (at, _) = cursor.advance(true)?;
-            if next < at {
-                next = finder
-                    .find(&buffer[at..])
-                    .map_or(usize::MAX, |pos| at + pos);
-            }
-            result.append(negated ^ (next.saturating_add(needle.len()) <= cursor.offset));
-        }
-        cursor.validate_run(cursor.offset)?;
+        let mut result = BitBufferMut::with_capacity_in(page.rows.len(), allocator.clone());
+        Self::visit_bytes(page, true, |span| {
+            result.append(span.is_some_and(|(at, end)| {
+                if next < at {
+                    next = finder
+                        .find(&page.bytes[at..])
+                        .map_or(usize::MAX, |pos| at + pos);
+                }
+                negated ^ (next.saturating_add(needle.len()) <= end)
+            }));
+        })?;
         Ok(result.freeze())
     }
 
+    #[cfg(test)]
     /// Validates UTF-8 across `present_count` `PLAIN`-encoded `BYTE_ARRAY` items in `buffer`.
     pub fn validate_plain_utf8(buffer: &[u8], present_count: usize) -> VortexResult<()> {
         let mut cursor = PlainByteArrays::new(buffer, true);

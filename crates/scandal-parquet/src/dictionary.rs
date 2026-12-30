@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::pages::array_reader::decode_payload;
 use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
+use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageLayout, finalize_validity};
 use crate::pages::vortex_page::dict_array::{append_dict_codes, dense_codes};
 use crate::pages::{HybridRleDecoder, PageValidity, ParquetDictDecoder};
@@ -196,21 +197,15 @@ impl<'a> CodeRun<'a> {
         }
     }
 
-    pub fn append(
-        &mut self,
-        values: Bytes,
-        validity: &PageValidity,
-        from: usize,
-        mask: Mask,
-    ) -> VortexResult<()> {
+    pub fn append(&mut self, page: PageValues, mask: Mask) -> VortexResult<()> {
         if self.projected
             && self.codes.is_none()
-            && validity.is_all_present()
-            && from == 0
+            && page.validity.is_all_present()
+            && page.rows.start == 0
             && dense_codes(mask.true_count(), mask.len())
         {
             self.packed.push(EncodedPage {
-                bytes: ByteBuffer::from(values),
+                bytes: ByteBuffer::from(page.bytes),
                 selection: mask,
             });
             return Ok(());
@@ -220,21 +215,10 @@ impl<'a> CodeRun<'a> {
             .get_or_insert_with(|| Codes::new(self.selected, self.allocator));
         for p in self.packed.drain(..) {
             let m = &p.selection;
-            out.append(
-                &p.bytes,
-                &PageValidity::AllValid(m.len()),
-                0,
-                m.len(),
-                (!m.all_true()).then_some(m),
-            )?;
+            let page = PageValues::required(p.bytes.into_bytes(), m.len());
+            out.append(&page, (!m.all_true()).then_some(m))?;
         }
-        out.append(
-            &values,
-            validity,
-            from,
-            mask.len(),
-            (!mask.all_true()).then_some(&mask),
-        )
+        out.append(&page, (!mask.all_true()).then_some(&mask))
     }
 
     pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
@@ -274,20 +258,9 @@ impl Codes {
         }
     }
 
-    pub fn append(
-        &mut self,
-        page: &[u8],
-        valid: &PageValidity,
-        from: usize,
-        len: usize,
-        mask: Option<&Mask>,
-    ) -> VortexResult<()> {
+    pub fn append(&mut self, page: &PageValues, mask: Option<&Mask>) -> VortexResult<()> {
         append_dict_codes(
             page,
-            valid.logical_len(),
-            valid,
-            from,
-            len,
             mask,
             self.expected,
             &self.allocator,
@@ -328,12 +301,12 @@ mod tests {
     fn filtered_tail_keeps_the_first_pages_codes_in_place() {
         let ctx = ExecutionCtx::new(scandal::session::new_scan_session());
         let mut out = Codes::new(192, ctx.allocator());
-        let valid = PageValidity::NonNullable(128);
+        let page = |bytes| PageValues::required(Bytes::from_static(bytes), 128);
         // Hybrid RLE, width one. A full page of zeros, then two runs of 64.
-        out.append(&[1, 128, 2, 0], &valid, 0, 128, None).unwrap();
+        out.append(&page(&[1, 128, 2, 0]), None).unwrap();
         let first = out.codes.as_ptr();
         let mask = Mask::from_iter((0..128).map(|i| i % 2 == 0));
-        out.append(&[1, 128, 1, 0, 128, 1, 1], &valid, 0, 128, Some(&mask))
+        out.append(&page(&[1, 128, 1, 0, 128, 1, 1]), Some(&mask))
             .unwrap();
         assert_eq!(first, out.codes.as_ptr());
         assert_eq!(

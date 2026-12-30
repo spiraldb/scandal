@@ -8,10 +8,12 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::basic::{Compression, Encoding, Type as PhysicalType};
+use parquet::column::page::Page;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use scandal::plan::RowSet;
+use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type};
+use scandal::plan::{Children, ColumnPlan, Plan, RowSet};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -21,6 +23,7 @@ use vortex_array::arrays::{
     BoolArray, ConstantArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
 };
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::StructFields;
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::stats::{Precision, Stat, StatsProviderExt};
@@ -34,9 +37,10 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::decode::{PageAccumulator, PageLayout};
-use super::{PageValidity, ParquetPage, ParquetPageData, ParquetPageDict, initialize_session};
+use super::{PageValues, ParquetPage, ParquetPageData, initialize_session};
 use crate::metadata::ParquetSchemaMap;
-use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
+use crate::pages::PlainDecoder;
+use crate::pages::tests::read_pages;
 use scandal::session::new_scan_session;
 
 fn test_session() -> VortexSession {
@@ -73,17 +77,14 @@ fn sparse_views_rebase_only_selected_external_strings() -> VortexResult<()> {
     let last = b"second external string";
     for _ in 0..2 {
         out.append_page(
-            &plain_byte_array_bytes(&[&[0xff; 256], first, b"a", &[0; 256], last]),
-            Encoding::PLAIN,
-            5,
-            &PageValidity::NonNullable(5),
-            None,
-            0,
-            5,
+            &PageValues::required(
+                plain_byte_array_bytes(&[&[0xff; 256], first, b"a", &[0; 256], last]),
+                5,
+            ),
             Some(&Mask::from_iter([false, true, true, false, true])),
         )?;
     }
-    let array = out.finish(&DType::Utf8(Nullability::NonNullable), None)?;
+    let array = out.finish(&DType::Utf8(Nullability::NonNullable))?;
     let views = array.execute::<VarBinViewArray>(&mut ExecutionCtx::new(test_session()))?;
     for (i, page) in views.views().as_chunks::<3>().0.iter().enumerate() {
         assert_eq!(views.buffer(i).len(), first.len() + last.len());
@@ -115,17 +116,11 @@ fn byte_order_proof_must_cross_pages_and_resolve_prefixes() -> VortexResult<()> 
         );
         for values in [&[a, b][..], &[last][..]] {
             out.append_page(
-                &plain_byte_array_bytes(values),
-                Encoding::PLAIN,
-                values.len(),
-                &PageValidity::NonNullable(values.len()),
-                None,
-                0,
-                values.len(),
+                &PageValues::required(plain_byte_array_bytes(values), values.len()),
                 None,
             )?;
         }
-        let array = out.finish(&DType::Utf8(Nullability::NonNullable), None)?;
+        let array = out.finish(&DType::Utf8(Nullability::NonNullable))?;
         assert_eq!(
             matches!(
                 array.statistics().get_as::<bool>(Stat::IsSorted),
@@ -146,16 +141,10 @@ fn byte_order_checks_each_length_and_utf8() -> VortexResult<()> {
             BufferAllocatorRef::static_ref(),
         );
         out.append_page(
-            &plain_byte_array_bytes(values),
-            Encoding::PLAIN,
-            values.len(),
-            &PageValidity::NonNullable(values.len()),
-            None,
-            0,
-            values.len(),
+            &PageValues::required(plain_byte_array_bytes(values), values.len()),
             None,
         )?;
-        out.finish(&DType::Utf8(Nullability::NonNullable), None)
+        out.finish(&DType::Utf8(Nullability::NonNullable))
     };
     // The first record has the mean length, but the next two differ.
     let array = append(&[&[b'a'; 16], &[b'b'; 15], &[b'c'; 17]])?;
@@ -238,7 +227,6 @@ fn plain_like_keeps_matches_inside_values() -> VortexResult<()> {
         PhysicalType::BYTE_ARRAY,
         0,
         rows.len(),
-        None,
     );
     data.slice_offset = 1;
     let selected = &rows[1..rows.len() - 1];
@@ -278,8 +266,7 @@ fn plain_lengths_respect_slices_and_validate_selected_strings() -> VortexResult<
     let mut ctx = ExecutionCtx::new(test_session());
     let bytes = plain_byte_array_bytes(&[b"skip", b"", "é".as_bytes(), &[b'x'; 128], &[0xff]]);
     let page = |bytes, ty, start, len| {
-        let mut data =
-            ParquetPageData::new(bytes, Encoding::PLAIN, PhysicalType::BYTE_ARRAY, 0, 5, None);
+        let mut data = ParquetPageData::new(bytes, Encoding::PLAIN, PhysicalType::BYTE_ARRAY, 0, 5);
         data.slice_offset = start;
         ParquetPage::try_new(data, ty, len)
     };
@@ -307,6 +294,94 @@ fn plain_lengths_respect_slices_and_validate_selected_strings() -> VortexResult<
 }
 
 #[test]
+fn optional_string_kernels_rank_the_slice_in_the_page() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(test_session());
+    let field = Type::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+        .build()
+        .unwrap();
+    let column = Arc::new(ColumnDescriptor::new(
+        Arc::new(field),
+        1,
+        0,
+        ColumnPath::from("s"),
+    ));
+    let ty = DType::Utf8(Nullability::Nullable);
+    for v2 in [false, true] {
+        // Logical rows: skip, null, x, null, xy, skip. The slice starts on a null.
+        let mut buf = if v2 { vec![] } else { vec![2, 0, 0, 0] };
+        buf.extend([3, 0b0011_0101]);
+        buf.extend(plain_byte_array_bytes(&[b"skip", b"x", b"xy", b"skip"]));
+        let page = if v2 {
+            Page::DataPageV2 {
+                buf: buf.into(),
+                num_values: 6,
+                encoding: Encoding::PLAIN,
+                num_rows: 6,
+                num_nulls: 2,
+                def_levels_byte_len: 2,
+                rep_levels_byte_len: 0,
+                is_compressed: false,
+                statistics: None,
+            }
+        } else {
+            Page::DataPage {
+                buf: buf.into(),
+                num_values: 6,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            }
+        };
+        let data = ParquetPageData::from_page(page, &column)?;
+        let array = ParquetPage::try_new(data, ty.clone(), 6)?
+            .slice(1..5)?
+            .optimize_ctx(&ctx)?;
+        let page = array.as_opt::<ParquetPage>().unwrap();
+        let pattern = ConstantArray::new("%y%", 4).into_array();
+        let like = ParquetPage::like(
+            page,
+            &pattern,
+            LikeOptions {
+                negated: true,
+                case_insensitive: false,
+            },
+            &mut ctx,
+        )?
+        .unwrap();
+        let lengths = ParquetPage::byte_length(page, &mut ctx)?.unwrap();
+        for a in [&array, &like, &lengths] {
+            assert_eq!(
+                a.validity()?.execute_mask(4, &mut ctx)?,
+                Mask::from_iter([false, true, false, true])
+            );
+        }
+        assert_eq!(
+            lengths
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<u64>(),
+            &[0, 1, 0, 2]
+        );
+        assert_eq!(
+            like.execute::<BoolArray>(&mut ctx)?
+                .to_mask_fill_null_false(&mut ctx)?,
+            Mask::from_iter([false, true, false, false])
+        );
+        assert!(array.execute_scalar(0, &mut ctx)?.is_null());
+        assert_eq!(
+            array
+                .execute_scalar(3, &mut ctx)?
+                .as_utf8()
+                .value()
+                .unwrap()
+                .as_str(),
+            "xy"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn plain_i32_execute_filter_take_slice() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(test_session());
     let src = [10_i32, 20, 30, 40, 50, 60];
@@ -317,7 +392,6 @@ fn plain_i32_execute_filter_take_slice() -> VortexResult<()> {
         PhysicalType::INT32,
         0,
         src.len(),
-        None,
     );
     let page = ParquetPage::try_new(data, dtype.clone(), src.len())?;
 
@@ -373,84 +447,59 @@ fn plain_i32_execute_filter_take_slice() -> VortexResult<()> {
 }
 
 #[test]
-fn dict_byte_array_lazy_utf8_validation() -> VortexResult<()> {
+fn filtered_codes_and_separate_dictionary() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(test_session());
-    // Entry 1 is invalid UTF-8; entry 0 and entry 2 are valid.
-    let dict_bytes = plain_byte_array_bytes(&[b"hello", &[0xFF, 0xFE], b"world_is_longer_than_12"]);
-    let dtype = DType::Utf8(Nullability::NonNullable);
-    let dict = Arc::new(ParquetPageDict::try_decode(
-        dict_bytes,
-        3,
-        PhysicalType::BYTE_ARRAY,
-        0,
-        &dtype,
-    )?);
-    let codes = bit_packed_codes(2, &[0, 1, 2, 0]);
-    let data = ParquetPageData::new(
-        codes,
-        Encoding::RLE_DICTIONARY,
-        PhysicalType::BYTE_ARRAY,
-        0,
-        4,
-        Some(dict),
-    );
-    let page = ParquetPage::try_new(data, dtype, 4)?;
-
-    // Filtering out index 1 (invalid UTF-8) must succeed!
-    let mask = Mask::from_buffer(BitBuffer::from_iter([true, false, true, true]));
-    let out: VarBinViewArray = FilterArray::try_new(page.clone(), mask)?
+    let ty = DType::Primitive(PType::U32, Nullability::NonNullable);
+    let codes = |bytes, n| {
+        ParquetPage::try_new(
+            ParquetPageData::new(
+                bytes,
+                Encoding::RLE_DICTIONARY,
+                PhysicalType::BYTE_ARRAY,
+                0,
+                n,
+            ),
+            ty.clone(),
+            n,
+        )
+    };
+    let page = codes(bit_packed_codes(2, &[0, 1, 2, 0]), 4)?;
+    let mask = Mask::from_iter([true, false, true, true]);
+    let filtered = FilterArray::try_new(page.clone(), mask)?.into_array();
+    let strings = |items: &[&[u8]]| {
+        PlainDecoder::decode_present_values(
+            ctx.allocator(),
+            PhysicalType::BYTE_ARRAY,
+            0,
+            &plain_byte_array_bytes(items),
+            items.len(),
+            &DType::Utf8(Nullability::NonNullable),
+        )
+    };
+    assert!(strings(&[b"hello", &[0xff], b"world_is_longer_than_12"]).is_err());
+    let values = strings(&[b"hello", b"skip", b"world_is_longer_than_12"])?;
+    let out = DictArray::try_new(filtered, values.clone())?
         .into_array()
-        .execute::<Canonical>(&mut ctx)?
-        .into_varbinview();
-    let vals: Vec<String> = (0..out.len())
-        .map(|i| {
-            String::from_utf8(out.bytes_at(i).to_vec())
-                .map_err(|e| vortex_error::vortex_err!("{e}"))
-        })
-        .collect::<VortexResult<_>>()?;
-    assert_eq!(vals, vec!["hello", "world_is_longer_than_12", "hello"]);
-
-    // Dense execute touches index 1 -> must fail UTF-8 validation.
-    let err = page.execute::<Canonical>(&mut ctx);
-    assert!(err.is_err(), "expected invalid UTF-8 error");
-    Ok(())
-}
-
-#[test]
-fn dict_i32_oob_and_zero_row_page() -> VortexResult<()> {
-    let mut ctx = ExecutionCtx::new(test_session());
-    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let dict = Arc::new(ParquetPageDict::try_decode(
-        plain_i32_bytes(&[100, 200]),
-        2,
-        PhysicalType::INT32,
-        0,
-        &dtype,
-    )?);
-
-    // Zero-row page succeeds cleanly without decoding codes.
-    let zero_data = ParquetPageData::new(
-        Bytes::new(),
-        Encoding::RLE_DICTIONARY,
-        PhysicalType::INT32,
-        0,
-        0,
-        Some(Arc::clone(&dict)),
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    assert_eq!(out.bytes_at(0).as_slice(), b"hello");
+    assert_eq!(out.bytes_at(1).as_slice(), b"world_is_longer_than_12");
+    assert_eq!(out.bytes_at(2).as_slice(), b"hello");
+    assert_eq!(
+        codes(Bytes::new(), 0)?
+            .execute::<Canonical>(&mut ctx)?
+            .len(),
+        0
     );
-    let zero_page = ParquetPage::try_new(zero_data, dtype.clone(), 0)?;
-    assert_eq!(zero_page.execute::<Canonical>(&mut ctx)?.len(), 0);
-
-    // Out-of-bounds dictionary code (5 >= 2) must fail.
-    let oob_data = ParquetPageData::new(
-        rle_single_run(3, 5, 4),
-        Encoding::RLE_DICTIONARY,
-        PhysicalType::INT32,
-        0,
-        4,
-        Some(dict),
+    let invalid = codes(rle_single_run(3, 5, 4), 4)?;
+    // The plan owns bounds checking when it binds the codes to the values.
+    let dict = ColumnPlan::dict(ColumnPlan::resident(invalid), ColumnPlan::resident(values))?;
+    let dtype = DType::Struct(
+        StructFields::from_iter([("x", dict.dtype().clone())]),
+        Nullability::NonNullable,
     );
-    let oob_page = ParquetPage::try_new(oob_data, dtype, 4)?;
-    assert!(oob_page.execute::<Canonical>(&mut ctx).is_err());
+    let plan = Plan::group(4, dtype, Children::resident(vec![Arc::new(dict)]))?;
+    let error = scandal::audit::audit(&plan, &[], &test_session()).unwrap_err();
+    assert!(error.to_string().contains("outside 3 entries"), "{error}");
     Ok(())
 }
 
@@ -473,7 +522,6 @@ fn flba_decimal128_negative_and_overflow_rejection() -> VortexResult<()> {
         PhysicalType::FIXED_LEN_BYTE_ARRAY,
         10,
         2,
-        None,
     );
     let page = ParquetPage::try_new(data, dtype, 2)?;
     let dec: DecimalArray = page.execute::<Canonical>(&mut ctx)?.into_decimal();
@@ -487,7 +535,6 @@ fn flba_decimal128_negative_and_overflow_rejection() -> VortexResult<()> {
         PhysicalType::INT32,
         0,
         2,
-        None,
     );
     let bad_page = ParquetPage::try_new(bad_data, tight_dt, 2)?;
     assert!(bad_page.execute::<Canonical>(&mut ctx).is_err());
@@ -507,7 +554,6 @@ fn nullable_take_and_unsorted_duplicate_take() -> VortexResult<()> {
             PhysicalType::INT32,
             0,
             3,
-            None,
         ),
         dec_dt,
         3,
@@ -550,7 +596,6 @@ fn nullable_take_and_unsorted_duplicate_take() -> VortexResult<()> {
             PhysicalType::BYTE_ARRAY,
             0,
             3,
-            None,
         ),
         utf8_dt.clone(),
         3,
@@ -571,113 +616,51 @@ fn nullable_take_and_unsorted_duplicate_take() -> VortexResult<()> {
         vec!["cc_longer_than_12", "aa", "cc_longer_than_12", "aa"]
     );
 
-    // 4. ParquetPage::validate rejects mismatched dict variant / dtype
-    let i32_dict = Arc::new(ParquetPageDict::try_decode(
-        plain_i32_bytes(&[1, 2]),
-        2,
-        PhysicalType::INT32,
-        0,
-        &DType::Primitive(PType::I32, Nullability::NonNullable),
-    )?);
-    let mismatched = ParquetPage::try_new(
-        ParquetPageData::new(
-            rle_single_run(1, 0, 2),
-            Encoding::RLE_DICTIONARY,
-            PhysicalType::INT64,
-            0,
-            2,
-            Some(Arc::clone(&i32_dict)),
-        ),
-        DType::Primitive(PType::I64, Nullability::NonNullable),
-        2,
-    );
-    assert!(mismatched.is_err());
-
-    let bin_dict = Arc::new(ParquetPageDict::try_decode(
-        plain_byte_array_bytes(&[&[0xFF, 0xFE]]),
-        1,
-        PhysicalType::BYTE_ARRAY,
-        0,
-        &DType::Binary(Nullability::NonNullable),
-    )?);
-    let utf8_with_bin_dict = ParquetPage::try_new(
-        ParquetPageData::new(
-            rle_single_run(0, 0, 1),
-            Encoding::RLE_DICTIONARY,
-            PhysicalType::BYTE_ARRAY,
-            0,
-            1,
-            Some(bin_dict),
-        ),
-        utf8_dt,
-        1,
-    );
-    assert!(utf8_with_bin_dict.is_err());
     Ok(())
 }
 
 #[test]
-fn decimal_dict_precision_checked_once_at_dict_decode() -> VortexResult<()> {
-    // Out-of-precision Decimal32 dictionary entry (precision 6 max is 999_999) must be rejected
-    // immediately by `ParquetPageDict::try_decode` instead of per expanded row.
-    let tight = DType::Decimal(DecimalDType::new(6, 0), Nullability::NonNullable);
-    let bad = ParquetPageDict::try_decode(
-        plain_i32_bytes(&[10, 1_000_000]),
-        2,
-        PhysicalType::INT32,
-        0,
-        &tight,
-    );
-    assert!(bad.is_err());
-
-    // Valid Decimal32 dictionary decodes and expands cleanly.
-    let good = Arc::new(ParquetPageDict::try_decode(
-        plain_i32_bytes(&[-999_999, 0, 999_999]),
-        3,
-        PhysicalType::INT32,
-        0,
-        &tight,
-    )?);
+fn decimal_precision_is_checked_on_the_values_page() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(test_session());
-    let codes = bit_packed_codes(2, &[0, 1, 2, 2, 0]);
-    let page = ParquetPage::try_new(
-        ParquetPageData::new(
-            codes,
-            Encoding::RLE_DICTIONARY,
+    let values = |numbers: &[i32], precision| {
+        PlainDecoder::decode_present_values(
+            ctx.allocator(),
             PhysicalType::INT32,
             0,
-            5,
-            Some(Arc::clone(&good)),
-        ),
-        tight,
+            &plain_i32_bytes(numbers),
+            numbers.len(),
+            &DType::Decimal(DecimalDType::new(precision, 0), Nullability::NonNullable),
+        )
+    };
+    assert!(values(&[10, 1_000_000], 6).is_err());
+    let numbers = [-999_999, 0, 999_999];
+    assert!(values(&numbers, 5).is_err());
+    let good = values(&numbers, 6)?;
+    let data = ParquetPageData::new(
+        bit_packed_codes(2, &[0, 1, 2, 2, 0]),
+        Encoding::RLE_DICTIONARY,
+        PhysicalType::INT32,
+        0,
+        5,
+    );
+    assert!(ParquetPage::try_new(data.clone(), good.dtype().clone(), 5).is_err());
+    let codes = ParquetPage::try_new(
+        data,
+        DType::Primitive(PType::U32, Nullability::NonNullable),
         5,
     )?;
-    let dec = page.execute::<Canonical>(&mut ctx)?.into_decimal();
+    let dec = DictArray::try_new(codes, good)?
+        .into_array()
+        .execute::<DecimalArray>(&mut ctx)?;
     assert_eq!(
         dec.buffer::<i32>().as_slice(),
         &[-999_999, 0, 999_999, 999_999, -999_999]
     );
-
-    // A dict validated for Decimal(6, 0) must be rejected if attached to Decimal(5, 0).
-    let tighter = DType::Decimal(DecimalDType::new(5, 0), Nullability::NonNullable);
-    let mismatched = ParquetPage::try_new(
-        ParquetPageData::new(
-            rle_single_run(2, 0, 2),
-            Encoding::RLE_DICTIONARY,
-            PhysicalType::INT32,
-            0,
-            2,
-            Some(good),
-        ),
-        tighter,
-        2,
-    );
-    assert!(mismatched.is_err());
     Ok(())
 }
 
 #[test]
-fn multi_page_decode_vortex_pages_and_max_def_level_one_fast_and_nullable() -> VortexResult<()> {
+fn multi_page_required_and_optional_selections() -> VortexResult<()> {
     let n = 1024usize;
     // 1. Single-present-run `max_def_level == 1` PLAIN Int64 (DuckDB ClickBench `UserID` style!)
     let userid_vals: Vec<i64> = (0..n).map(|i| (i as i64) * 1_000_003 - 9_999).collect();
@@ -813,7 +796,7 @@ fn multi_page_decode_vortex_pages_and_max_def_level_one_fast_and_nullable() -> V
     );
     assert!(locs1.len() >= 4, "expected multi-page utf8_dict_opt");
 
-    let full_utf8 = try_decode_flat_column_via_array_reader(
+    let full_utf8 = read_pages(
         BufferAllocatorRef::static_ref(),
         &col1,
         &descr1,
@@ -862,7 +845,7 @@ fn multi_page_decode_vortex_pages_and_max_def_level_one_fast_and_nullable() -> V
                     .flat_map(|r| r.start..r.end)
                     .map(|r| usize::try_from(r).unwrap_or(0))
                     .collect();
-                let decoded = try_decode_flat_column_via_array_reader(
+                let decoded = read_pages(
                     BufferAllocatorRef::static_ref(),
                     &col_meta,
                     &descr,
@@ -1009,7 +992,7 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
     let utf8_descr = meta.file_metadata().schema_descr().column(0);
     let non_null_utf8 = DType::Utf8(Nullability::NonNullable);
     {
-        let arr = try_decode_flat_column_via_array_reader(
+        let arr = read_pages(
             BufferAllocatorRef::static_ref(),
             &utf8_col,
             &utf8_descr,
@@ -1028,7 +1011,7 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
         assert_eq!(vbv.len(), n / 2);
 
         // Selecting actual nulls into a `NonNullable` target MUST return Err (never UB!).
-        let err = try_decode_flat_column_via_array_reader(
+        let err = read_pages(
             BufferAllocatorRef::static_ref(),
             &utf8_col,
             &utf8_descr,
@@ -1050,7 +1033,7 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
     let i64_col = Arc::new(meta.row_group(0).column(1).clone());
     let i64_descr = meta.file_metadata().schema_descr().column(1);
     let non_null_i64 = DType::Primitive(PType::I64, Nullability::NonNullable);
-    let arr = try_decode_flat_column_via_array_reader(
+    let arr = read_pages(
         BufferAllocatorRef::static_ref(),
         &i64_col,
         &i64_descr,
@@ -1067,7 +1050,7 @@ fn max_def_level_one_with_non_nullable_dtype_preserves_validity_invariant() -> V
     assert!(matches!(arr.validity()?, Validity::NonNullable));
     assert_eq!(arr.len(), n / 2);
 
-    let err = try_decode_flat_column_via_array_reader(
+    let err = read_pages(
         BufferAllocatorRef::static_ref(),
         &i64_col,
         &i64_descr,
@@ -1096,8 +1079,6 @@ fn narrow_int_bool_flba_i64_decimal_and_dict_codes_disjoint_range() -> VortexRes
     use vortex_array::arrays::bool::BoolArrayExt;
     use vortex_array::dtype::DecimalDType;
 
-    use crate::pages::PlainDecoder;
-    use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
     use scandal::session::new_scan_session;
 
     let n = 400usize;
@@ -1203,7 +1184,7 @@ fn narrow_int_bool_flba_i64_decimal_and_dict_codes_disjoint_range() -> VortexRes
             for (col_idx, dt) in target_dtypes.iter().enumerate() {
                 let col_meta = Arc::new(meta.row_group(0).column(col_idx).clone());
                 let descr = meta.file_metadata().schema_descr().column(col_idx);
-                let arr = try_decode_flat_column_via_array_reader(
+                let arr = read_pages(
                     BufferAllocatorRef::static_ref(),
                     &col_meta,
                     &descr,
@@ -1332,7 +1313,6 @@ fn plain_narrow_checks_only_selected_words() -> VortexResult<()> {
                 PhysicalType::INT32,
                 0,
                 src.len(),
-                None,
             );
             let page = ParquetPage::try_new(
                 data,
@@ -1371,10 +1351,7 @@ fn inflate_rejects_partial_words_without_publishing_them() -> VortexResult<()> {
     assert!(out.inflate_plain(&short, 8, 2).is_err());
     assert!(out.inflate_plain(&encoded, 8, 1).is_err());
     out.inflate_plain(&encoded, 8, 2)?;
-    let array = out.finish(
-        &DType::Primitive(PType::I32, Nullability::NonNullable),
-        None,
-    )?;
+    let array = out.finish(&DType::Primitive(PType::I32, Nullability::NonNullable))?;
     let words = array.execute::<PrimitiveArray>(&mut ExecutionCtx::new(test_session()))?;
     assert_eq!(words.as_slice::<i32>(), &[42, -7, 42, -7]);
     Ok(())

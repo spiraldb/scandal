@@ -16,7 +16,7 @@ mod tests;
 
 pub use decompress::{PageRangePlanner, SparseChunkReader};
 pub use dict::ParquetDictDecoder;
-pub use hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
+pub use hybrid_codes::{HybridRleDecoder, PageValidity};
 pub use plain::PlainDecoder;
 
 use crate::chunk::Chunk;

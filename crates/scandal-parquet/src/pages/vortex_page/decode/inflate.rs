@@ -111,7 +111,6 @@ impl PageAccumulator {
             }
             _ => vortex_bail!("incompatible PLAIN output layout"),
         }
-        self.needs_decimal_check = true;
         self.rows += rows;
         Ok(())
     }

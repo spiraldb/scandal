@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::chunk::uses_dictionary;
 use crate::pages::PageValidity;
 use crate::pages::array_reader::decode_payload;
+use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout};
 use bytes::Bytes;
 use parquet::basic::Encoding;
@@ -176,32 +177,27 @@ impl Codec for Selected {
         } else {
             self.dtype.clone()
         };
+        let page = |opened: &Self::Opened, start: u64, len: usize| -> VortexResult<PageValues> {
+            let from = usize::try_from(start)?;
+            Ok(PageValues {
+                bytes: opened.1.clone(),
+                validity: self.pages[opened.0].validity.clone(),
+                rows: from..from + len,
+            })
+        };
         let array = if let Some(layout) = self.layout {
             let mut out = PageAccumulator::new(layout, n, ctx.allocator());
             for p in run.iter() {
-                let v = &self.pages[p.opened.0];
                 out.append_page(
-                    &p.opened.1,
-                    v.encoding,
-                    v.validity.logical_len(),
-                    &v.validity,
-                    None,
-                    usize::try_from(p.rows.start)?,
-                    p.mask.len(),
+                    &page(p.opened, p.rows.start, p.mask.len())?,
                     (!p.mask.all_true()).then_some(&p.mask),
                 )?;
             }
-            out.finish(&dtype, None)?
+            out.finish(&dtype)?
         } else {
             let mut out = CodeRun::new(n, run.projected() && !hidden, ctx.allocator());
             for p in run.iter() {
-                let v = &self.pages[p.opened.0];
-                out.append(
-                    p.opened.1.clone(),
-                    &v.validity,
-                    usize::try_from(p.rows.start)?,
-                    p.mask,
-                )?;
+                out.append(page(p.opened, p.rows.start, p.mask.len())?, p.mask)?;
             }
             out.finish(&dtype)?
         };
