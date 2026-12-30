@@ -537,50 +537,49 @@ impl Scheduler {
         if lead > 0 && self.heap() && !self.has_catalog {
             return lead <= self.reads && !self.io.blocked.load(Acquire);
         }
-        if self.prefix {
+        // Before the first delivery a stretch can already supply a
+        // batch to every worker. For this trial only observed whole
+        // page rejections reduce the work, since every live page opens.
+        let rows = if self.prefix {
+            self.needed.load(Acquire)
+        } else if self.speculative
+            && self.streaming()
+            && file.is_none()
+            && self.sequence.load(Relaxed) == 0
+            && matches!(self.program.query.output(), Output::Project(_))
+        {
+            self.program.batch.saturating_mul(self.workers as u64)
+        } else {
+            u64::MAX
+        };
+        if rows != u64::MAX {
             let from = first.unwrap_or(self.groups[row_file].2);
-            let book = &self.program.rates;
-            let survive = self
-                .program
-                .query
-                .conditions
-                .iter()
-                .map(|c| book[&Work(Goal::Test(c.id()))].get(c.revision()).filter())
-                .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
-                .map(|(_, cut, _)| 1. - cut)
-                .product::<f64>();
-            if start.saturating_sub(from) as f64 * survive >= self.needed.load(Acquire) as f64 {
-                return false;
+            let distance = start.saturating_sub(from);
+            if distance >= rows {
+                let survive = tests
+                    .iter()
+                    .map(|c| {
+                        let rate = self.program.rates[&Work(Goal::Test(c.id()))].get(c.revision());
+                        if !self.prefix {
+                            return 1. - rate.observed().1;
+                        }
+                        let (_, cut, seen) = rate.filter();
+                        if self.program.query.deletes && seen.is_none() {
+                            1.
+                        } else {
+                            1. - cut
+                        }
+                    })
+                    .product::<f64>();
+                if distance as f64 * survive >= rows as f64 {
+                    return false;
+                }
             }
-        }
-        let mut width = self.width.load(Acquire);
-        if self.streaming() && self.speculative {
-            // A stretch may supply an entire worker refill. Learn the
-            // first delivery or page rejection before repeating that bet.
-            if file.is_none()
-                && self.sequence.load(Relaxed) == 0
-                && first.is_some_and(|from| {
-                    start.saturating_sub(from)
-                        >= self.program.batch.saturating_mul(self.workers as u64)
-                })
-                && !self.program.query.is_aggregate()
-                && tests.iter().all(|t| {
-                    self.program.rates[&Work(Goal::Test(t.id()))]
-                        .get(t.revision())
-                        .observed()
-                        .1
-                        == 0.
-                })
-            {
-                return false;
-            }
-            // Beyond the workers, cover one measured service interval.
-            width = width.min(self.workers.saturating_add(self.io.link.parallel()));
         }
         // File descriptions supply reads too. A worker can cover the
         // measured wait with independent files before their rows run.
         (lead < self.workers || lead < self.need())
-            && ahead.saturating_add(lead) < width
+            && ahead.saturating_add(lead) < self.width.load(Acquire)
             && !self.io.blocked.load(Acquire)
     }
     // Worker ns per completed turn and per landed read.
