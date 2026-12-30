@@ -316,6 +316,12 @@ fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
                 assert!(plan.as_str().contains(metric), "{sql}: {}", plan.as_str());
             }
         }
+        // DuckDB evaluates the first argument before the second can supply NULL.
+        for table in ["native", &source] {
+            let sql = format!("SELECT id FROM {table} WHERE CAST(number AS TINYINT) + x = 1");
+            let error = rows(&conn, &sql).unwrap_err().to_string();
+            assert!(error.contains("Conversion Error"), "{sql}: {error}");
+        }
         for filter in [
             "x IS NULL",
             "x IS DISTINCT FROM 1",

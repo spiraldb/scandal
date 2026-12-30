@@ -83,6 +83,15 @@ struct Inputs {
     }
 };
 
+// The serialized tree is one scalar to ScanDAL. A NULL result does not
+// protect a throwing child evaluated before DuckDB calls the parent.
+bool Strict(const Expression &expr) {
+    if (!expr.PropagatesNullValues()) return false;
+    bool safe = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { safe = safe && !child.CanThrow(); });
+    return safe;
+}
+
 void CheckInputs(const Expression &expr, const DataChunk &input) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) return;
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
@@ -113,7 +122,7 @@ extern "C" void *duckdb_vx_scalar_bind(duckdb_vx_expr raw, duckdb_vx_scalar *out
         if (!inputs->Remap(expr) || inputs->columns.empty()) return nullptr;
         BinarySerializer::Serialize(*expr, inputs->bytes);
         *out = {inputs->refs.data(), inputs->refs.size(), inputs->bytes.GetData(),
-                inputs->bytes.GetPosition(), expr->CanThrow(), expr->PropagatesNullValues()};
+                inputs->bytes.GetPosition(), expr->CanThrow(), Strict(*expr)};
         return inputs.release();
     } catch (...) {
         // Non-serializable expressions must stay in the original DuckDB plan.
@@ -149,7 +158,7 @@ extern "C" duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t le
                 call.executor = make_uniq<ExpressionExecutor>(scope.context, *call.expression);
             }
             if (call.expression->GetReturnType() != output.GetType() || call.expression->CanThrow() != can_throw ||
-                call.expression->PropagatesNullValues() != strict) {
+                Strict(*call.expression) != strict) {
                 throw InvalidInputException("DuckDB scalar signature changed");
             }
             call.executor->ExecuteExpression(input, output);
