@@ -2,7 +2,7 @@
 
 A *host* is the program ScanDAL runs inside, whether a query engine like DuckDB or a standalone loader. ScanDAL opens no files, spawns no threads, and owns no sockets; you supply threads, byte-range reads, a monotonic nanosecond clock, and a memory budget, while ScanDAL owns pruning, read scheduling, and decoding ([How a scan runs](../internals/overview.md)).
 
-You will build a host in five steps against `orders.parquet`: 40,000 rows in eight 5,000-row groups (four for `2026-03-13`, four for `2026-03-14`), with `day`, dictionary-encoded `status`, `customer`, `amount`, and a 120-byte `note`.
+You will build a host in five steps against `orders.parquet`: 40,000 rows in eight Parquet row groups of 5,000 rows each (four for `2026-03-13`, four for `2026-03-14`), with a string `day`, dictionary-encoded `status`, `customer`, `amount`, and a 120-byte `note`.
 
 ## Step 1: One thread over a local file
 
@@ -20,7 +20,7 @@ let plan = load(&reader.open(tail, &session), &session, |s| pread(&file, s))?;
 let plan = Arc::clone(plan.as_ref());
 ```
 
-ScanDAL uses Vortex arrays and expressions for in-memory columns; [`new_scan_session`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/session.rs) builds the `VortexSession` holding functions, kernels, and allocator hooks. A [`Span`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/inputs.rs) is a byte range `(object, offset, len)` in a numbered file; `Span::trailer` names the last 65,535 bytes of object `0`, and `pread` reads it via `FileExt::read_exact_at` into a `ByteBuffer`. `reader.open` returns a lazy footer description, and `load` drives it synchronously to `Arc<Arc<Plan>>` (unwrapped with `Arc::clone(plan.as_ref())`). Skip `Formats` and you hard-code Parquet instead of accepting any registered reader; join multiple same-schema files with `Plan::concat`.
+ScanDAL uses Vortex arrays and expressions for in-memory columns; [`new_scan_session`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/session.rs) builds the `VortexSession` holding functions, kernels, and allocator hooks. A [`Span`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/inputs.rs) is a byte range `(object, offset, len)` in a numbered file; `Span::trailer` names the last 65,535 bytes of object `0` here, and `pread` reads it via `FileExt::read_exact_at` into a `ByteBuffer`. `reader.open` returns a lazy footer description, and `load` drives it synchronously to `Arc<Arc<Plan>>` (unwrapped with `Arc::clone(plan.as_ref())`). Skip `Formats` and you hard-code Parquet instead of choosing a reader by extension; join multiple same-schema files with `Plan::concat`.
 
 Next, open a [`Scan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) and drive it from one [`Worker`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), the handle that runs scan turns on your thread.
 
@@ -36,26 +36,30 @@ let mut config = Config::new(session);
 config.clock = now;
 let scan = Scan::open(plan, query, config)?;
 let mut worker = scan.worker();
+let mut total = 0;
 
 loop {
     match worker.step(now)? {
         Progress::Output(batch) => {
+            total += batch.array.len();
             let cols = batch.array.dtype().as_struct_fields().nfields();
             println!("batch {}: {} rows, {} cols", batch.sequence, batch.array.len(), cols);
         }
         Progress::Continue => {}
         Progress::Idle => while let Some(read) = scan.next_read(now()) {
             let sent = now();
-            read.complete_timed(sent, now, pread(&file, read.span()));
+            let bytes = pread(&file, read.span());
+            read.complete_timed(sent, now, bytes);
         },
         Progress::Done => break,
     }
 }
+println!("total: {total} rows");
 ```
 
-[`Query`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) describes what to return: [`Emit::Project`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/emit.rs) with `root()` keeps every column, `ordered: true` numbers `batch.sequence` in row order, and [`Wanted::All`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) asks for every surviving row. [`Config::new`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) defaults to one worker, a 1 GiB private memory budget, and local-disk settings; `config.clock = now` supplies a monotonic nanosecond clock (`Instant::now()`). Leave `clock` at `|| 0` and ScanDAL cannot time decoding or reads, leaving cost choices on initial guesses.
+[`Query`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) describes what to return: [`Emit::Project`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/emit.rs) with `root()` keeps every column, `ordered: true` numbers `batch.sequence` in row order, and [`Wanted::All`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) asks for every surviving row. [`Config::new`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) defaults to one worker, a 1 GiB private memory budget, and local-disk settings; `config.clock = now` supplies a monotonic nanosecond clock based on elapsed time since a fixed `Instant`. ScanDAL uses `config.clock` to time metadata work. Decoding and reads use the times you supply to `step`, `next_read` and `complete_timed`.
 
-Each `worker.step(now)` runs one bounded CPU turn and returns [`Progress`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs): `Output` yields a [`Batch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/batch.rs) whose `array` is a Vortex struct array (Arrow hosts export it via [`ScanArrowExt::export_struct`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/arrow.rs)), `Continue` means step again, `Idle` means bytes are needed, and `Done` ends the scan. On `Idle`, `scan.next_read(now())` returns a [`Read`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) for one merged byte range; `complete_timed` delivers the bytes and separates transfer time from host setup. Dropping a `Read` puts its ranges back in the queue.
+Each `worker.step(now)` runs one bounded CPU turn and returns [`Progress`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs): `Output` yields a [`Batch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/batch.rs) of rows handed to the host at once. Its `array` is a Vortex struct array (Arrow hosts export it via [`ScanArrowExt::export_struct`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/arrow.rs)). `Continue` means step again, `Idle` means this worker has no work ready, and `Done` ends the scan. On `Idle`, call `scan.next_read(now())` until it returns `None`. Each [`Read`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) covers one byte range. `complete_timed` delivers the bytes and separates transfer time from host setup. Dropping a `Read` requeues the ranges still needed.
 
 ```console
 $ cargo run --bin step1
@@ -86,7 +90,7 @@ let query = Query {
 };
 ```
 
-Bind expressions against `plan.dtype()` before `Scan::open`; for column ordinals, [`Path::project`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/fields.rs) builds the same `Emit::Project`. Any condition in `Query::filter` belongs to ScanDAL alone: it skips the four `2026-03-13` row groups from footer statistics, checks `status` against its dictionary, and never reads `note`. Leave an unsupported condition (such as a host UDF) out of `filter`, evaluate it above the scan, and keep its columns in `emit`.
+Bind expressions against `plan.dtype()` before `Scan::open`; for column ordinals, [`Path::project`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/fields.rs) builds the same `Emit::Project`. Each condition (a part of the filter joined by `AND`) in `Query::filter` belongs to ScanDAL alone. ScanDAL skips the four `2026-03-13` row groups from footer statistics, checks `status` against its dictionary, and never decodes `note`. Leave an unsupported condition (such as a host UDF) out of `filter`, evaluate it above the scan, and keep its columns in `emit`.
 
 ```console
 $ cargo run --bin step2
@@ -122,7 +126,8 @@ let reader_handles: Vec<_> = (0..readers).map(|_| scope.spawn(|| loop {
     let seen = read_bell.count();
     if let Some(read) = scan.next_read(now()) {
         let sent = now();
-        read.complete_timed(sent, now, pread(&file, read.span()));
+        let bytes = pread(&file, read.span());
+        read.complete_timed(sent, now, bytes);
     } else if done.load(Ordering::Acquire) {
         return;
     } else {
@@ -132,6 +137,7 @@ let reader_handles: Vec<_> = (0..readers).map(|_| scope.spawn(|| loop {
 
 let worker_handles: Vec<_> = (0..workers).map(|id| {
     let mut worker = scan.worker();
+    let (work_bell, out) = (&work_bell, &out);
     scope.spawn(move || -> VortexResult<()> { loop {
         let seen = work_bell.count();
         match worker.step(now)? {
@@ -144,7 +150,7 @@ let worker_handles: Vec<_> = (0..workers).map(|id| {
 }).collect();
 ```
 
-`Scan::open` allocates `config.workers` slots, called *seats* ([Workers](../internals/workers.md)); each `scan.worker()` claims one and frees it on drop, and exceeding `config.workers` fails on `step`. Latch `bell.count()` *before* `worker.step` or `scan.next_read`: reading it afterward lets a wake land before `wait` and hang the thread. Never call back into `Scan` from `notify` or `reader`, as ScanDAL runs them under internal state. Once all workers return `Done`, set `done` and wake `read_bell`. For row order across workers, keep `ordered: true` and reorder on `batch.sequence` (`0, 1, 2, ...`, gap-free) in your sink.
+`Scan::open` allocates `config.workers` slots, called *seats* ([Workers](../internals/workers.md)); each `scan.worker()` tries to claim one and frees it on drop. If no seat was free, `step` tries again and fails if all are still taken. Latch `bell.count()` *before* `worker.step` or `scan.next_read`: reading it afterward lets a wake land before `wait` and hang the thread. Never call back into `Scan` from `notify` or `reader`, as ScanDAL runs them under internal state. When all workers return `Done` or a worker returns an error, set `done` and ring `read_bell`. For row order across workers, keep `ordered: true` and reorder on `batch.sequence` (`0, 1, 2, ...`, gap-free) in your sink.
 
 ```console
 $ cargo run --bin step3
@@ -157,7 +163,7 @@ total: 1000 rows in 4 batches
 
 ## Step 4: An async host over an object store
 
-Against object storage, round-trip latency is tens of milliseconds and reads run as async tasks on Tokio. Open the footer with [`Load::run_async`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/seam/load.rs) over any `object_store::ObjectStore` where `fetch` wraps `get_range` into a `ByteBuffer` (the sample preloads `orders.parquet` into `InMemory`; S3 or GCS drop straight in).
+For a store with a round-trip latency of tens of milliseconds, run reads as async tasks on Tokio. Open the footer with [`Load::run_async`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/seam/load.rs) over any `object_store::ObjectStore` where `fetch` wraps `get_range` into a `ByteBuffer` (the sample preloads `orders.parquet` into `InMemory`; S3 or GCS drop straight in).
 
 ```rust
 let tail = Span::trailer(0, file_len);
@@ -167,7 +173,7 @@ let plan = Load::new(&reader.open(tail, &session), &session, &[])
 let plan = Arc::clone(plan.as_ref());
 ```
 
-`Load::new` takes `&[]` when files are unnamed for caching and uses an unbounded budget, so `|| async {}` never waits. Set `config.link = LinkEstimate::OBJECT_STORE` ([`LinkEstimate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/link.rs) seeds latency and throughput until live reads replace it) and `config.reads = 32`. [`ReaderQueue`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/readers.rs) spawns only as many tasks as `scan.more_reads()` requests above tasks already queued.
+`Load::new` takes `&[]` when files are unnamed for caching and uses an unbounded budget, so `|| async {}` never waits. Set `config.link = LinkEstimate::OBJECT_STORE` ([`LinkEstimate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/link.rs) seeds latency and throughput until live reads replace it) and `config.reads = 32`. [`ReaderQueue`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/readers.rs) tells the host how many tasks to spawn by subtracting queued tasks from `scan.more_reads()`.
 
 ```rust
 fn spawn_readers(scan: &Arc<Scan>, queue: &Arc<ReaderQueue>, store: &Arc<dyn ObjectStore>, key: &Arc<ObjPath>) {
@@ -177,7 +183,8 @@ fn spawn_readers(scan: &Arc<Scan>, queue: &Arc<ReaderQueue>, store: &Arc<dyn Obj
             let Some(mut read) = slot.next_read(&scan, now()) else { return };
             loop {
                 let sent = now();
-                read.complete_timed(sent, now, fetch(store.as_ref(), &key, read.span()).await);
+                let bytes = fetch(store.as_ref(), &key, read.span()).await;
+                read.complete_timed(sent, now, bytes);
                 let next = scan.next_read(now());
                 spawn_readers(&scan, &queue, &store, &key);
                 let Some(next) = next else { break };
@@ -210,7 +217,7 @@ loop {
 }
 ```
 
-`progress.notified()` before `worker.step` captures Tokio's waiter generation so wakes before `Idle` are never lost; `worker.handoff(None)` keeps async downstream waits out of decode timing. Omit `yield_now` and tight decoding starves I/O; omit `LinkEstimate::OBJECT_STORE` and initial reads merge as if on local disk.
+`progress.notified()` before `worker.step` captures Tokio's waiter generation so wakes before `Idle` are never lost; `worker.handoff(None)` keeps the wait out of the host's cost per row. Omit `LinkEstimate::OBJECT_STORE` and ScanDAL starts with local disk estimates.
 
 ```console
 $ cargo run --bin step4
@@ -223,7 +230,7 @@ A host's *adapter* (the code connecting ScanDAL to one query engine) hands over 
 
 ### A runtime filter from a join
 
-A *runtime filter* is a condition a join builds while the scan runs ([Runtime filters](../internals/runtime-filters.md)). Wrap an integer [`JoinFilter`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/join.rs) in [`Advice`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs) under `Wanted::Candidates`, then publish build keys once exhausted (passing estimated build rows and memory budget in bytes to `join.build`).
+A *runtime filter* is a filter a join or Top-N builds while the scan runs ([Runtime filters](../internals/runtime-filters.md)). Wrap an integer [`JoinFilter`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/join.rs) in [`Advice`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs) under `Wanted::Candidates`, then publish build keys once exhausted (passing estimated build rows and memory budget in bytes to `join.build`).
 
 ```rust
 let join = JoinFilter::default();
@@ -235,6 +242,7 @@ let query = Query {
     ordered: false,
     wanted: Wanted::Candidates(vec![advice]),
 };
+let build_keys = [1i64, 21, 41];
 let mut keys = join.build(build_keys.len() as u64, 1 << 20);
 keys.extend(build_keys.iter().copied());
 keys.finish();
@@ -262,7 +270,7 @@ let wanted = if key.supported() {
 };
 ```
 
-`FloatOrder` matches your engine's `NaN` and `-0.0` rules. Never pass `Wanted::First` beneath an unpushed filter or join check, because ScanDAL counts rows before your host rejects them and stops short. `Wanted::TopN` visits promising files first and tightens its cutoff, yet your engine still sorts and trims candidates (set `complete: false` to keep boundary ties when another sort key stays in the host).
+Choose a `FloatOrder` that matches your engine's `NaN` and `-0.0` rules. Never pass `Wanted::First` or `Wanted::TopN` beneath a filter or join check that the host still has to apply. Rows the host rejects would count toward the limit. `Wanted::TopN` uses available bounds to prefer promising files. Your engine still sorts and trims candidates (set `complete: false` to keep boundary ties when another sort key stays in the host).
 
 ```console
 $ cargo run --bin step5 -- topn
@@ -282,7 +290,7 @@ let measures = vec![
 let emit = Emit::grouped_aggregate(keys, measures)?;
 ```
 
-Grouped scans emit keys `k0..` and partial states `a0..` (keys repeat across batches and workers), so merge partials before finalizing. For an unfiltered scalar aggregate (`rows: None`, `Wanted::All`), check [`Query::metadata_partial`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/aggregate.rs) before `Scan::open` and finalize via [`PartialMerger`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/group_by.rs) for a zero-read answer.
+For this run, filter on `day = '2026-03-14'` alone. Grouped scans emit keys `k0..` and partial states `a0..` (keys repeat across batches and workers), so merge partials before finalizing. For an unfiltered scalar aggregate (`rows: None`, `Wanted::All`), check [`Query::metadata_partial`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/aggregate.rs) before `Scan::open`. If it returns a partial state, finalize via [`PartialMerger`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/group_by.rs) without further reads.
 
 ```console
 $ cargo run --bin step5 -- agg
@@ -294,7 +302,7 @@ metadata COUNT(*): 40000u64 (0 reads, 12 grouped partials)
 
 ### Custom buffer allocator and memory budget
 
-Install your `allocator_api2::alloc::Allocator` via `MemorySessionExt::with_allocator` so decoded buffers live in your engine's heap. Share one [`Memory`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/memory.rs) budget keyed by a stable pool address (`pool_id`) with a [`MemoryAccount`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/memory.rs) mirror, and share a metadata [`Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs) keyed by file name and revision (`Sources` and `Object`).
+Install your `allocator_api2::alloc::Allocator` via `MemorySessionExt::with_allocator` so decoded buffers live in your engine's heap. Share one [`Memory`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/memory.rs) budget keyed by a stable pool address (`pool_id`) with a [`MemoryAccount`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/memory.rs) mirror, and share a metadata [`Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs) keyed by file name and revision (`Sources` and `Object`), byte range, parser, result type and part.
 
 ```rust
 let session = new_scan_session().with_allocator(BufferAllocatorRef::new(alloc.clone()));
@@ -302,12 +310,14 @@ let bank = Memory::shared_accounted(pool_id, 64 << 20, PoolAccount(Arc::clone(&r
 let store = Store::with_workers(32 << 20, 4);
 let objects = Sources::from(vec![Object { name: b"orders.parquet".to_vec().into(), revision: b"v1".to_vec().into() }]);
 
+let mut config = Config::new(session.clone());
+config.clock = now;
 config.bank = Some(Arc::clone(&bank));
 config.store = Some(Arc::clone(&store));
-config.objects = objects;
+config.objects = objects.clone();
 ```
 
-`Memory` is a soft cap: each scan's earliest unfinished batch can borrow past capacity to avoid deadlock ([Memory, caching and cancellation](../internals/memory.md)). `MemoryAccount` methods must never fail, block, or re-enter `Memory`. Leave `Object::revision` empty for weak ETags or local files modified in the last second so `Store` never serves stale entries.
+`Memory` is a soft cap: work needed for the next batch can borrow past capacity to avoid deadlock ([Memory, caching and cancellation](../internals/memory.md)). `MemoryAccount` methods must never fail, block, or re-enter `Memory`. Leave `Object::revision` empty unless the name and revision always identify the same bytes. This rules out a weak ETag alone and local files whose data or metadata changed in the last second.
 
 ```console
 $ cargo run --bin step5 -- memory
@@ -327,7 +337,7 @@ if seen >= 5_000 {
 }
 ```
 
-`cancel` drops queued work, makes `next_read` return `None`, and wakes waiting workers with that error (first error stands). Omit `cancel` when export fails on the last batch and siblings can see `Done` instead. In-flight reads finish safely; async hosts should also abort their futures.
+On a live scan, `cancel` drops queued work, makes `next_read` return `None`, and wakes waiting workers with that error. Once the scan has finished or failed, `cancel` leaves that result in place. Omit `cancel` when export fails on the last batch and siblings can see `Done` instead. In-flight reads finish safely; async hosts should also abort their futures.
 
 ```console
 $ cargo run --bin step5 -- cancel
@@ -365,23 +375,23 @@ values_tested=20000
 
 ## What a host can supply
 
-Every capability below is optional; start with defaults and wire each one as your host needs it.
+Start with the defaults in `Config::new`. Supply every field of `Query` when you open the scan.
 
 | Host input | Default if omitted | DataFusion adapter | DuckDB adapter | Polars adapter |
 | --- | --- | --- | --- | --- |
-| Monotonic clock (`Config::clock`) | `\|\| 0` (no live timing) | [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
+| Monotonic clock (`Config::clock`) | `\|\| 0` (no metadata timing) | [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
 | Worker count (`Config::workers`) | `1` seat | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
 | Read concurrency (`Config::reads`, `ReaderQueue`) | `usize::MAX`, inline pulls | `ReaderQueue` in [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs) | Async pool in [`readers.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/readers.rs) | Remote `ReaderQueue` in [`driver.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/driver.rs) |
 | Storage profile (`Config::link`) | `LinkEstimate::LOCAL_DISK` | [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
 | Worker wake (`Config::notify`, per-seat `Config::ring` + `Worker::seat`) | No-op; broadcast without `ring` | `notify` in [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs) (`ring` unsafe with unpolled streams) | `notify` + `ring` in [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | `notify` in [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
 | Reader wake (`Config::reader`) | No-op (poll after steps) | Polls `keep_reading` in [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs) | Local wake in [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | Polls `ReaderQueue` in [`driver.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/driver.rs) |
-| Batch row cap (`Config::batch_rows`) | `usize::MAX` (full filtered range) | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
+| Projection batch row cap (`Config::batch_rows`) | `usize::MAX` (full filtered range) | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
 | Shared memory (`Config::bank`, `MemoryAccount`) | Private 1 GiB `Memory` | [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs) | [`allocator.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/allocator.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
 | Buffer allocator (`with_allocator`) | Global allocator | Default | [`allocator.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/allocator.rs) | [`python/scandal/src/lib.rs`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/src/lib.rs) |
 | Metadata cache (`Config::store`, `Config::objects`) | No cross-scan cache | [`table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/table.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`source.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/source.rs) |
 | Output order (`Query::ordered`) | Host chooses | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`ffi.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/ffi.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |
-| Filter, projection, `UNNEST`, aggregates (`Query`) | Full scan | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs) |
-| Limit, Top-N, join filters (`Wanted`) | `Wanted::All` | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs), [`join.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/join.rs) |
-| Planner estimates (`Plan::cardinality`, [`Cardinality::estimate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/estimate.rs)) | Host guesses ([Planner estimates](../internals/estimates.md)) | [`stats.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/stats.rs) | [`statistics.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/statistics.rs) | [`join.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/join.rs) |
+| Filter, projection, `UNNEST`, aggregates (`Query`) | Host chooses | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs) |
+| Limit, Top-N, join filters (`Wanted`) | Host chooses | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs) | [`pushdown.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/pushdown.rs), [`join.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/join.rs) |
+| Planner estimates (`Plan::cardinality`, [`Cardinality::estimate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/estimate.rs)) | Host guesses ([Planner estimates](../internals/estimates.md)) | [`stats.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/stats.rs) | [`statistics.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/statistics.rs) | [Join filter sizing only](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/join.rs) |
 | Position lookups ([`Gather`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/mod.rs), `Query::rows`) | Full scan ([Row positions and Gather](../internals/positions.md)) | [`take.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/take.rs) | [`take.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan/take.rs) | [`driver.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/driver.rs) |
 | Profile counters (`Scan::stats`, `Stats::metrics`) | Unused unless queried | [`exec.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) | [`ffi.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/ffi.rs) | [`lib.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/lib.rs) |

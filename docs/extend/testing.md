@@ -4,7 +4,7 @@ A reader that passes on one file can still fail under sparse filters, wrong stat
 
 ## Shared checks for a format
 
-Add `scandal` with `features = ["audit"]` to `[dev-dependencies]` and pass your opening [`Cell`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) (the deferred loader that requests a file's footer and builds its [`Plan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)) and file bytes to [`scandal::audit::file`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/audit/mod.rs) (or an already-built `Plan` to `scandal::audit::audit`):
+Add `scandal` with `features = ["audit"]` to `[dev-dependencies]` and pass your opening [`Cell`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) (the deferred loader that requests the bytes needed to build a file's [`Plan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)) and file bytes to [`scandal::audit::file`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/audit/mod.rs) (or an already-built `Plan` to `scandal::audit::audit`):
 
 ```rust
 let cell = open(0, bytes.len() as u64, session.clone())?;
@@ -22,7 +22,7 @@ mod shares;
 shares::check(|| Arc::new(file(bytes.len() as u64).unwrap()), &files, &session, "id", &[0, 1], expected);
 ```
 
-`shares::check` crosses threshold filters targeting 0%, 0.1%, 50%, 99.9%, and 100% selectivity with four caller-supplied row subsets (all, empty, every thousandth address below `2^20`, and its complement among visible rows), verifying values and physical row addresses. For list columns, call `shares::lists` with null and empty parent lists. Mid-range tests alone can miss off-by-one masks and page-boundary shifts.
+`shares::check` crosses threshold filters targeting 0%, 0.1%, 50%, 99.9%, and 100% selectivity with four row subsets it builds (all, empty, every thousandth address below `2^20`, and its complement among visible rows), verifying values and physical row addresses. For list columns, call `shares::lists` with null and empty parent lists. Mid-range tests alone can miss off-by-one masks and page-boundary shifts.
 
 If your test suite can write Arrow batches into your format, include [`aggregate.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/aggregate.rs) and [`extremes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/extremes.rs) and call `extremes::check(&session, write)`. It tests 150-byte strings, `-0.0` with positive and negative `NaN`, wrapping `u64::MAX`, 38-digit `Decimal128`, `i64::MAX` prefix overflow, and the same file listed twice with a partial row subset. The checks catch truncated string results and a lost sign on `-0.0`.
 
@@ -61,7 +61,7 @@ Each seed varies:
 - filters with guarded division, tightening runtime filters, `LIMIT`, ordered or unordered output, and 1 to 8 workers
 - memory budgets from 1 byte to 1 GiB, right or wrong [`LinkEstimate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) storage-speed hints, four storage profiles (`resident`, `nvme`, `object`, `slow`), latency and CPU jitter, injected read failures, mid-scan cancellation, and already-resident byte ranges with the `audit` feature
 
-The harness checks every output row, forbids new reads after cancellation, catches stalls and missed wakes, and matches read and byte counts from `Scan::stats()` against device counters. Run `oracle::oracle_on_threads` on real OS threads (with departing workers and dedicated reader threads), and `oracle::same_seed_same_run` for repeatability of the simulator against its reference naive driver. Negative controls like `oracle::reject_read_after_cancel` verify that broken invariants fail.
+The harness checks every output row, forbids new reads after cancellation, catches stalls and missed wakes, and matches read and byte counts from `Scan::stats()` against device counters. Run `oracle::oracle_on_threads` on real OS threads (with departing workers and dedicated reader threads), and `oracle::same_seed_same_run` to check that two runs with the naive reader agree. Negative controls like `oracle::reject_read_after_cancel` verify that broken invariants fail.
 
 Replay raw Bolero fuzzer crash files (`oracle::fuzzed_cases`) with `SCANDAL_REPLAY`:
 
@@ -111,7 +111,7 @@ SCANDAL_SEED=100 SCANDAL_CASE_COUNT=1 \
   cargo test --profile ci --locked -p scandal-datafusion --test aggregate_review generated_aggregates::
 ```
 
-Install your optimizer rules and assert both the `EXPLAIN` plan output and reduced work: fewer partial rows than input rows ([`crates/scandal-datafusion/tests/aggregate_review.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/tests/aggregate_review.rs)) or exact `pages_decoded` counts on Top-N ([`crates/scandal-datafusion/tests/pushdown/payload.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/tests/pushdown/payload.rs)).
+Install your optimizer rules and assert both the pushdown in the physical plan and reduced work: fewer partial rows than input rows ([`crates/scandal-datafusion/tests/aggregate_review.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/tests/aggregate_review.rs)) or exact `pages_decoded` counts on Top-N ([`crates/scandal-datafusion/tests/pushdown/payload.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/tests/pushdown/payload.rs)).
 
 ## Loom for core concurrency changes
 

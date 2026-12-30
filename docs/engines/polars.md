@@ -156,7 +156,7 @@ After:  Scan(orders, take positions: [42, 7, 42])
 
 When it doesn't apply:
 - Negative offsets (`.slice(-100, 20)`) require an unfiltered file scan with a known row count and no row-address gaps or deleted rows.
-- `gather` stays in Polars on table formats (Iceberg, Delta, Lance), filtered scans, columns gathered with different index lists, or positions past files with known gap- and delete-free row counts. Negative indices require a known row count and no row-address gaps or deleted rows.
+- `gather` stays in Polars on table formats (Iceberg, Delta, Lance), filtered scans, columns gathered with different index lists, or positions outside the initial range of rows known to have no gaps or deletes. Negative indices require a known row count and no row-address gaps or deleted rows.
 
 ### Explode
 
@@ -230,7 +230,8 @@ After:  InnerJoin(customer == cust_id) -> [Scan(orders, publish customer at EOF,
 When it doesn't apply:
 - `validate != "m:m"`, `full`, `cross`, `join_asof`, or `join_where`.
 - Slices, `with_row_index`, windows, `with_columns`, `pl.concat`, or schema callbacks.
-- Shared scans, `n_rows`, unpushed filters, or `as_polars()`.
+- A shared scan cannot publish keys. It can use a runtime filter that applies to every use of that scan.
+- `n_rows`, unpushed filters, or `as_polars()`.
 
 ### Semi-join build bounds
 
@@ -274,11 +275,11 @@ When it doesn't apply:
 
 ScanDAL keeps separate worker pools for local files and remote storage. Each pool uses `min(pl.thread_pool_size(), available CPUs)` threads (`POLARS_MAX_THREADS` caps it). Polars pulls batches from one Python iterator per scan, releasing the GIL while it waits for I/O and decoding.
 
-Local-only scans run positional reads up to the worker count; remote URLs merge nearby byte ranges and tune concurrency from measured storage latency and throughput ([I/O scheduling](../internals/io.md)). Local scans share a 1 GiB metadata cache for footers, indexes, and dictionaries, while each remote scan keeps its own 1 GiB cache so credentials and endpoints stay isolated.
+Local-only scans run positional reads up to the worker count; remote URLs merge nearby byte ranges and tune concurrency from measured storage latency and throughput ([I/O scheduling](../internals/io.md)). Local scans share a 1 GiB metadata cache for footers, indexes, and dictionaries, while each remote source opened by `scandal.scan_*` keeps its own 1 GiB cache so credentials and endpoints stay isolated.
 
 Scans share a soft 1 GiB working memory budget ([memory and caching](../internals/memory.md)). ScanDAL allocates decoded values with Polars' allocator and shares compatible Arrow buffers without copying.
 
-Plain scans preserve file and row-group order. File scans set Polars' sorted flag for a compatible global order. Local scans check that local files have not changed since opening, both before reading and at EOF. Closing the iterator cancels the scan, aborts worker tasks and drops buffered batches.
+Plain scans preserve file and row-group order. File scans set Polars' sorted flag for a compatible global order. Before reading and at EOF, ScanDAL checks local files whose versions it has recorded. Closing the iterator cancels the scan, aborts worker tasks and drops buffered batches.
 
 ## Limits
 
@@ -289,4 +290,4 @@ Plain scans preserve file and row-group order. File scans set Polars' sorted fla
 - Polars' Python IO plugin lacks row-estimate and hash-join hooks, so Polars orders joins without ScanDAL's statistics and only integer keys up to 64 bits transfer automatically; use `scandal.collect` for string or float semi-join bounds.
 - Automatic Top-N and join key transfer skip `background=True`, `post_opt_callback`, and custom engines; collect synchronously on local engines or with `scandal.collect`.
 - ScanDAL is read-only; use Polars' `sink_*` or `write_*` methods to write output.
-- Replacing a local file after a scan opens fails the next validation. Open a new scan after updates, or use Iceberg, Delta, or Lance snapshots.
+- Replacing a local file after ScanDAL records its version fails the next validation. Open a new scan after updates, or use Iceberg, Delta, or Lance snapshots.

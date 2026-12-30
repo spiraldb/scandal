@@ -35,12 +35,12 @@ Each engine's adapter connects that host to ScanDAL and pushes supported operato
 
 | Capability | DataFusion | DuckDB | Polars |
 | --- | --- | --- | --- |
-| Versions | 56.0 | 2.0 | >= 2.2 (plan rewrites need Polars' internal visitor version `(16, 2)`) |
+| Versions | 56.0 | 2.0 | >= 2.2 (rewrites that inspect the plan need Polars' internal visitor version `(16, 2)`) |
 | Remote stores | Any `object_store` on `RuntimeEnv` | DuckDB `FileSystem`, optional async threads | `s3://`, `gs://`, `az://`, `http(s)://` via `object_store` |
 | Filters | Exact, inexact pushdown; rest in DataFusion | Static, complex pushdown; rest in DuckDB | Top-level per-row `AND` conditions; rest in Polars |
 | [Runtime filters](internals/runtime-filters.md) | Dynamic join filters, deferred multi-partition probe open | Integer prefix-range; string, date, decimal vector lookup | Cross-scan integer key transfer, semi-join bounds under visitor `(16, 2)` |
 | Aggregates | Scalar, grouped, `FILTER`, `DISTINCT`, left-join count preaggregation | Scalar, grouped, `FILTER`, single-branch `CASE`, metadata-only | Partial `len`, `count`, wrapping int `sum`, `min`/`max`, conditional measures via opt-in engines |
-| Top-N | `ORDER BY ... LIMIT` with expression keys | Stable infallible keys; partial prefixes keep ties for DuckDB | `sort` with a nonnegative slice offset, `top_k`/`bottom_k` on `ScanFrame` (returned by `scandal.scan_*`) and opt-in engines; Polars sorts winners |
+| Top-N | `ORDER BY ... LIMIT` with expression keys | Stable infallible keys; partial prefixes keep ties for DuckDB | `sort` with a nonnegative slice offset, `top_k`/`bottom_k` on `ScanFrame` (returned by `scandal.scan_*` without per-file schema alignment) and opt-in engines; Polars sorts winners |
 | `UNNEST` | Single-column depth-1 list | Single-column `UNNEST` | Single-column `explode` (except `empty_as_null=True, keep_nulls=False`) via opt-in engines |
 | Positions | `ScandalTable::take` (row-position lookup), inner equality join on `UInt64` row position | `file_row_number` / `position`, `scandal_take_*`, inner equality join on `UBIGINT` row position | Literal-index `gather` on unfiltered gap-free prefixes via opt-in engines |
 | Custom formats | Rust `Formats` ([file](extend/file-format.md), [table](extend/table-format.md)) | Rust `register_formats`; none in SQL | Rust `scandal_polars::Host::new`; Python bundles `defaults()` |

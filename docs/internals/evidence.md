@@ -1,6 +1,6 @@
 # The evidence lattice
 
-A scan can learn *facts* about stored values from many sources: row-group statistics, page indexes, dictionaries, Bloom filters and bounds published by a running join. These sources can arrive at different times and cover different ranges of rows. In ScanDAL (a scanning library embedded in a query engine or other *host*), *evidence* means one thing: a verdict on rows for one *condition* (one part of a `WHERE` filter joined by `AND`), taken from three values (`maybe`, `in` or `out`). They form a three-value lattice: every row starts at `maybe`, and a source can move it downward to `in` or `out`.
+A scan can learn *facts* about stored values from many sources: row-group statistics, page indexes, dictionaries and Bloom filters. These sources can arrive at different times and cover different ranges of rows. In ScanDAL (a scanning library embedded in a query engine or other *host*), *evidence* means one thing: a verdict on rows for one *condition* (one part of a `WHERE` filter joined by `AND`), taken from three values (`maybe`, `in` or `out`). Every row starts at `maybe`, and a source can move it to `in` or `out`.
 
 ## One-way verdicts
 

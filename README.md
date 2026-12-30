@@ -22,7 +22,7 @@ The engine lives in `crates/scandal` and `crates/scandal-core`, with format read
 
 ## Results
 
-Speedup of whole queries over the reader that each engine already has, as the geometric mean over a suite. Files are in the local page cache, with 8 workers, and all answers were compared. Iceberg Rust, Lance and delta-rs run on the DataFusion versions they support, which are older than ours.
+Speedup of whole queries over the reader that each engine already has, as the geometric mean over a suite. Files are in the local page cache, with 8 workers, and all reported answers were compared. Iceberg Rust, Lance and delta-rs run on the DataFusion versions they support, which are older than ours.
 
 <!-- BEGIN:BENCHMARKS -->
 | Existing reader | TPC-H SF10 | TPC-DS SF10 | ClickBench |
@@ -38,11 +38,11 @@ Speedup of whole queries over the reader that each engine already has, as the ge
 | Delta, DataFusion (delta-rs) | 2.92× | – | – |
 <!-- END:BENCHMARKS -->
 
-Polars' own Parquet reader is still faster than ours, and a few queries on DuckDB are slower with ScanDAL because it picks another join order. We have measured remote storage only in simulation. [Benchmarks](docs/reference/benchmarks.md) has every query, including the slow ones, and the method.
+Polars' own Parquet reader is still faster than ours, and a few queries on DuckDB are slower with ScanDAL because DuckDB picks another join order. We have measured remote storage only in simulation. [Benchmarks](docs/reference/benchmarks.md) has every reported query, including the slow ones, and the method.
 
 ## Try it
 
-ScanDAL reads Parquet, Vortex, Lance, DuckDB and Arrow IPC files, and Iceberg, Delta Lake and Lance tables, from DuckDB, DataFusion and Polars. In DataFusion:
+ScanDAL reads Parquet, Vortex, Lance, DuckDB and Arrow IPC files, and Iceberg, Delta Lake and Lance tables, from DuckDB, DataFusion and Polars. In DataFusion, on a multi-threaded Tokio runtime:
 
 ```rust
 let state = register_rules(SessionStateBuilder::new().with_default_features()).build();

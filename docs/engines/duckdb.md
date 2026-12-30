@@ -73,7 +73,7 @@ Look for these labels and operators in the plan.
 
 Filter pushdown handles comparisons, `IN` with literal values, `BETWEEN`, `LIKE`, `contains`, `prefix` and `suffix` with constant patterns, `IS [NOT] NULL`, struct extracts, and floating-point `+`, `-`, `*`. Hash joins also push runtime filters (DuckDB's dynamic filters): prefix-range filters on integer keys and Bloom or key lookups on `VARCHAR`, `DATE`, and `DECIMAL` keys, with DuckDB confirming matches. DuckDB evaluates remaining conditions such as `ILIKE`, checked integer arithmetic, division, and volatile calls.
 
-Unless metadata alone answers the query, `EXPLAIN ANALYZE` adds scan counters including `files_opened`, `files_excluded`, `rows_considered`, `rows_delivered`, `reads`, `bytes_read`, `bytes_decoded`, `read_ns`, `decode_ns`, and connection metadata cache hits (`store_hits`). When non-zero, it also reports counts of row groups or pages skipped by statistics, page indexes, Bloom filters, dictionaries, join runtime filters, and Top-N cutoffs (`zones_stats`, `zones_index`, `zones_bloom`, `zones_dict`, `zones_join`, `zones_top`).
+Unless metadata alone answers the query, `EXPLAIN ANALYZE` adds scan counters including `files_opened`, `files_excluded`, `rows_considered`, `rows_delivered`, `reads`, `bytes_read`, `bytes_decoded`, `read_ns`, `decode_ns`, and connection metadata cache hits (`store_hits`). When non-zero, it also reports counts of whole ranges of rows ruled out by statistics, page indexes, Bloom filters, dictionaries, join runtime filters, and Top-N cutoffs (`zones_stats`, `zones_index`, `zones_bloom`, `zones_dict`, `zones_join`, `zones_top`).
 
 ## Settings
 
@@ -91,7 +91,7 @@ The default bundle registers these functions.
 | `scandal_revision_<name>(...)` | same as `scandal_<name>` | source options only; returns `VARCHAR` `revision` |
 | `scandal_take_<name>(..., input)` | source, relation | `position` (`UBIGINT` column in `input`), `revision`, source options |
 
-Passing `position='col'` adds a virtual `UBIGINT` row-address column. Pair it with `scandal_revision_<name>` and `revision` to pin a snapshot so addresses remain valid, and pass those addresses to `scandal_take_<name>` to fetch matching rows directly. `revision` requires `position`, and a stale revision fails at bind time. Delta and Iceberg accept at most one snapshot selector.
+On `scandal_<name>`, passing `position='col'` adds a virtual `UBIGINT` row-address column. Save the result of `scandal_revision_<name>` with the addresses. When you pass the addresses to `scandal_take_<name>`, use `revision` to check that they still refer to the same snapshot. `revision` requires `position`, and a stale revision fails at bind time. Delta and Iceberg accept at most one snapshot selector.
 
 ## Optimizer rules
 
@@ -227,7 +227,7 @@ Declines when:
 
 ### Position joins
 
-Matches an `INNER JOIN` on equality between a scan's named `position` column and a `UBIGINT` column, with no extra conditions ([`table_scan.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/table_scan.cpp)). `SCANDAL_TAKE` fetches only the requested rows and shares page decodes across batches ([Row positions](../internals/positions.md)):
+Matches an `INNER JOIN` on equality between a scan's named `position` column and a `UBIGINT` column, with no extra conditions ([`table_scan.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/table_scan.cpp)). `SCANDAL_TAKE` looks up rows by position and shares page decodes across batches ([Row positions](../internals/positions.md)):
 
 ```sql
 SELECT o.customer, o.note

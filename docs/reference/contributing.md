@@ -4,14 +4,14 @@ The ScanDAL crates use two Cargo workspaces: the root workspace ([`Cargo.toml`](
 
 ## Repository layout
 
-Crates fall into four layers: ScanDAL's I/O-free library crates, format readers that describe files or tables as trees (plans), host adapters that connect ScanDAL to a query engine (a host), and bundles or extensions that wire them together.
+The main layers are ScanDAL's I/O-free scan library, format readers that describe files or tables as trees (plans), host adapters that connect ScanDAL to a query engine (a host), and bundles or extensions that wire them together.
 
 | Crate | Layer | Role |
 | --- | --- | --- |
 | `scandal-core` | Library | Row sets, work queues, memory budget, storage speed estimator. |
 | `scandal-list` | Library | Row-number selection and list-element resolution. |
 | `scandal` | Library | I/O-free (sans-IO) scan core: file plans, filter evidence, scheduler, decoders. |
-| `scandal-store` | Library | Async `object_store` and local range reads. |
+| `scandal-store` | Host I/O | Async `object_store` and local range reads. |
 | `scandal-parquet` | File format | Parquet reader and page decoders. |
 | `scandal-vortex` | File format | Vortex file reader. |
 | `scandal-lance-file` | File format | Lance file reader. |
@@ -89,7 +89,7 @@ scripts/check-loom-log.sh /tmp/loom-adapter.log native_io::waiter::tests
 
 ## Coding rules
 
-Full standards are in [`AGENTS.md`](https://github.com/spiraldb/scandal/blob/develop/AGENTS.md). Planning, scheduling, and decoding are sans-IO: no futures, syscalls, runtime spawns, or clocks in the library crates, and value buffers allocate via the host's allocator (`ctx.allocator()`). Plans are concrete trees (`Plan`, `ColumnPlan`) with plain Rust traits, no manual vtables, and no tuned constants.
+Full standards are in [`AGENTS.md`](https://github.com/spiraldb/scandal/blob/develop/AGENTS.md). Planning, scheduling, and decoding are sans-IO: no futures, syscalls, runtime spawns, or clocks in the scan library, and value buffers allocate via the host's allocator (`ctx.allocator()`). Plans are concrete trees (`Plan`, `ColumnPlan`) with plain Rust traits, no manual vtables, and no tuned constants.
 
 The workspace lints in [`Cargo.toml`](https://github.com/spiraldb/scandal/blob/develop/Cargo.toml) deny `unwrap_used`, `expect_used`, `panic`, `clone_on_ref_ptr`, `redundant_clone`, `cast_possible_truncation`, and `tests_outside_test_module`. [`clippy.toml`](https://github.com/spiraldb/scandal/blob/develop/clippy.toml) lists disallowed types and methods including `std::collections::{HashMap, HashSet}` (use `hashbrown` or `rustc_hash`), `std::sync::{Mutex, RwLock}` (use `parking_lot`), `Result::and`, and `std::thread::available_parallelism`. Changes to planning, scheduling, reading, or decoding must pass the `generated` and `generated_cases` test suites with `SCANDAL_CASE_COUNT=2000`.
 
