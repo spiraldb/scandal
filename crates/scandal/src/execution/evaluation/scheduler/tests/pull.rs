@@ -1598,3 +1598,27 @@ fn an_available_key_can_spare_the_payload() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn an_ordered_aggregate_has_no_independent_projection_batches() -> VortexResult<()> {
+    let plan = table(vec![ints(0..16, &[4, 8, 12, 16], 0)]);
+    let filter = JoinFilter::default();
+    let key = vortex_expr::col("a").bind(plan.dtype())?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: true,
+        wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+        emit: Emit::grouped_aggregate(vec![key], vec![AggRequest::row_count()])?,
+    };
+    let cfg = Config {
+        workers: 2,
+        batch_rows: 2,
+        ..config()
+    };
+    let scan = scan::Scan::open(plan, query, cfg)?;
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker)?, Progress::Idle));
+    assert!(reads(&scan).len() >= 2);
+    Ok(())
+}

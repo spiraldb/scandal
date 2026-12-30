@@ -314,8 +314,12 @@ impl File {
         // An undecided test occupies one worker. A settled projection
         // can already give independent batches to several workers.
         let end = self.position(i) + (required - strip.rows.start);
-        let batches = (state.0.len() / d.program.batch).min(d.workers as u64);
-        self.strip(i).mark.set((end, batches as usize)).unwrap();
+        let batches = if d.streaming() && matches!(d.program.query.output(), Output::Project(_)) {
+            (state.0.len() / d.program.batch).min(d.workers as u64) as usize
+        } else {
+            0
+        };
+        self.strip(i).mark.set((end, batches)).unwrap();
         if !self.ranked && !state.0.is_empty() {
             for (col, c) in cols[..projected].iter().enumerate() {
                 for j in covering(c, &strip.rows) {
