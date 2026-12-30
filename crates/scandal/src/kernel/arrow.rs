@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
 use arrow_schema::{DataType, Field};
+use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{Chunked, Dict, Struct};
+use vortex_array::arrays::{Chunked, ChunkedArray, Dict, Struct};
 use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
@@ -56,7 +57,14 @@ impl ScanArrowExt for ArrayRef {
         for (array, field) in inputs.into_iter().zip(fields) {
             let column = match direct(&array, field, ctx.allocator()) {
                 Some(values) => values?,
-                None => array.execute_arrow_with_options(Some(field), options, ctx)?,
+                None => {
+                    let array = if matches!(field.data_type(), DataType::Dictionary(..)) {
+                        dictionaries(array, ctx)?
+                    } else {
+                        array
+                    };
+                    array.execute_arrow_with_options(Some(field), options, ctx)?
+                }
             };
             vortex_ensure!(
                 field.is_nullable() || column.null_count() == 0,
@@ -72,6 +80,26 @@ impl ScanArrowExt for ArrayRef {
             len,
         )?))
     }
+}
+
+/// Expose checked codes to Arrow's dictionary exporter. Executing a
+/// packed leaf as values would expand it before Arrow joins the tables.
+fn dictionaries(array: ArrayRef, ctx: &ExecutionCtx) -> VortexResult<ArrayRef> {
+    if let Some(dict) = Packed::dictionary(&array, ctx)? {
+        return Ok(dict.into_array());
+    }
+    if let Some(chunks) = array.as_opt::<Chunked>()
+        && chunks
+            .iter_chunks()
+            .any(|c| c.is::<Packed>() || c.is::<Chunked>())
+    {
+        let parts = chunks
+            .iter_chunks()
+            .map(|c| dictionaries(c.clone(), ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
+        return Ok(ChunkedArray::try_new(parts, array.dtype().clone())?.into_array());
+    }
+    Ok(array)
 }
 
 /// Join plain and dictionary pages at the output width. Check every page
@@ -144,7 +172,7 @@ mod tests {
     use crate::session::new_scan_session;
     use vortex_array::IntoArray;
     use vortex_array::arrays::{
-        ChunkedArray, DecimalArray, DictArray, ExtensionArray, PrimitiveArray, StructArray as Rows,
+        DecimalArray, DictArray, ExtensionArray, PrimitiveArray, StructArray as Rows,
     };
     use vortex_array::dtype::{DecimalDType, Nullability};
     use vortex_arrow::ArrowSessionExt;
