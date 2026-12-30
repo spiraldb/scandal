@@ -15,6 +15,8 @@ pub mod group_by;
 pub(crate) mod integer;
 pub mod minute;
 pub(crate) mod output;
+#[cfg(target_arch = "x86_64")]
+pub mod packed;
 pub mod plain;
 pub(crate) mod project;
 pub mod wrapping_math;

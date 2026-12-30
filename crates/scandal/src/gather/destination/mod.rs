@@ -26,6 +26,12 @@ mod tests;
 /// An ordered stream of indices. The format supplies runs or unpacked
 /// blocks. The destination decides the width, conversion and selection.
 pub trait IndexSink {
+    /// Consume a complete run of LSB-first fixed-width codes, or return
+    /// false without advancing to request decoded blocks instead.
+    fn packed(&mut self, _bytes: &[u8], _width: usize, _count: usize) -> VortexResult<bool> {
+        Ok(false)
+    }
+
     /// Advance past a packed block if none of its rows are needed.
     /// Returning false leaves the cursor unchanged.
     fn skip_unselected(&mut self, _count: usize) -> bool {
