@@ -109,11 +109,16 @@ Table 3 compares whole queries in the same host, with the existing integration a
 
 These are times for queries, and include the work that ScanDAL takes over from the engine, such as aggregates. Of the 829 individual comparisons behind these and one further Iceberg layout, 736 favour ScanDAL by more than 3% and 55 the existing reader. Polars' own Parquet reader won all 22 of its queries. TPC-DS Q72 on DuckDB takes 2.4 times as long with ScanDAL as without. [Benchmarks](reference/benchmarks.md) has every query and the method.
 
-## How it decides
+## What is shared
 
-- Statistics, dictionaries, Bloom filters and the bounds of a running join are judged together in one [lattice of evidence](internals/evidence.md), which records for each row whether it is in, out or undecided.
-- Optional work is chosen by its [expected cost in time](internals/cost.md), from selectivities and storage speed measured during the scan.
+Because this work is done once, we can afford to take it further than one would for a single format.
+
+- Statistics, dictionaries, Bloom filters and the bounds of a running join are judged together in one [lattice of evidence](internals/evidence.md), which records for each row whether it is in, out or undecided. Aggregates use the same verdicts: `count` and `max` come from metadata wherever that settles them, and only the remainder of the table is read.
+- Optional work is chosen by its [expected cost in time](internals/cost.md), from selectivities and storage speed measured during the scan. A filter that may fail, such as a division, stays behind the condition that guards it however cheap it appears.
 - [Reads are formed](internals/io.md) only when the engine can start one, so that rows already eliminated are never requested.
+- Joins and Top-N [feed a scan that is already running](internals/runtime-filters.md). The keys of a join exclude pages that fall in a gap between them, as well as those outside their range. A Top-N visits the most promising files first, and can then often drop the others from their footers alone.
+- Columns whose pages don't line up are still [decoded](internals/decoding.md) only once, for the union of the rows that any part of the scan needs, and where the types allow it straight into memory that the engine allocated.
+- A filter on the elements of a list is applied inside the list, where late materialization happens a second time.
 
 An improvement to any of these reaches every format in every engine. That is the main reason to share them.
 
