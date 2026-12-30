@@ -1,6 +1,6 @@
 # Decoding
 
-Once bytes reach memory, turning them into values takes CPU time and memory bandwidth. Decompression, decoding, filtering, dictionary expansion and layout conversion can each copy values on their way to the *host*, the query engine or program ScanDAL runs inside. ScanDAL decodes columns in *pages*, the smallest pieces a format decodes alone (Parquet's term; other formats have their own). We wait for filters across misaligned pages before decoding projected columns, stay in dictionary codes while they pay, write selected values straight into host memory, and repeat late materialization inside nested lists.
+Once bytes reach memory, turning them into values takes CPU time and memory bandwidth. Decompression, decoding, filtering, dictionary expansion and layout conversion can each copy values on their way to the *host*, the query engine or program ScanDAL runs inside. ScanDAL decodes columns in *pages*, the smallest pieces a format decodes alone (Parquet's term; other formats have their own). We wait for filters across misaligned pages before decoding projected columns, write selected values straight into host memory, and repeat late materialization inside nested lists. Decoding here means producing an array in memory, which can still be compressed: [Staying encoded](encoded.md) describes how filters, functions and aggregates work on dictionaries and runs.
 
 ## Misaligned pages
 
@@ -11,28 +11,6 @@ We divide each file into *stretches*, ranges of rows filtered together, aligned 
 If each stretch decoded every page it touched, a straddling page would decode once per stretch. Instead, each page needed only for projection counts its rows in stretches still filtering. Each stretch subtracts its overlap on completion, and the last to finish decides whether to decode. If no overlapping stretch kept a row, we skip the page; otherwise they share one decode over the union of surviving rows and slice their own shares into output.
 
 <!-- FIGURE misaligned-pages: Three row tracks over 0..40,000: status stretches [0..20,000) and [20,000..40,000) with surviving rows marked; customer pages [0..14,000), [14,000..28,000), and [28,000..40,000) showing page 1 waiting for both stretches before a single union decode; amount pages [0..30,000) and [30,000..40,000). Caption: A page needed only for projection waits for every overlapping stretch to finish filtering, then supplies one decoded result for the union of surviving rows. -->
-
-## Staying in dictionary codes
-
-A dictionary column stores distinct values in an entry table and each row as an integer code. For a single-column filter that cannot fail, such as `status = 'refunded'`, we test the entry table once and cache the matching entries as a bitset across pages sharing the dictionary. ScanDAL tracks filter verdicts per row and condition in an [evidence lattice](evidence.md): `in` (passes), `out` (fails) or `maybe` (undecided). When all non-null entries and any possible nulls agree, judging the dictionary yields `in` or `out`; an `out` verdict before requesting codes skips those pages.
-
-When the dictionary leaves a page undecided, we test its codes. For *c* codes (or surviving rows) and *e* entries, `c = e` is where a code-indexed table has one entry per row; below it, keeping the dictionary pins unused entries.
-
-| Operation | When `c >= e` | When `c < e` |
-| --- | --- | --- |
-| Probe a matching-entry bitset | expand to a byte table | probe the packed bitset |
-| Group by code | index a direct array | use a hash table sized to surviving rows |
-| Narrow a filtered primitive page | keep the dictionary and filter codes | gather plain values and drop the dictionary |
-
-*Table 1. Dictionary paths for a slice of c codes (or surviving rows) and e entries.*
-
-Table 1 applies that crossover to three operations. When one entry passes or one fails, we compare codes directly against its index. Otherwise, expanding the bitset into one byte per entry pays off once enough codes probe it. Grouping by code uses a direct array while the dictionary is no larger than the slice being grouped. When narrowing a filtered primitive page, we keep the dictionary only while at least one surviving row remains per entry. Before returning a sparse dictionary or slice to the host, we materialize or copy it only if doing so shrinks retained memory.
-
-## Unused dictionary entries
-
-A row-group dictionary can span many pages, and an earlier filter may leave few rows alive. Evaluating an expression on an unreferenced entry must never raise an error or change the result: if a dictionary holds `0` alongside positive integers, `12 / x > 2` on the entry table would divide by zero even when no live row holds `0`. We therefore skip entry-table evaluation whenever a filter can fail. Likewise, we evaluate a projected expression on the entry table instead of per row only when every operation cannot fail and, if codes can be null, maps null to null.
-
-Unused entries restrict pruning and grouping the same way. One unreferenced entry that disagrees with the rest leaves the verdict as `maybe`. That answer is safe, and where a page carries min/max statistics we tighten it by checking only entries inside those bounds. To binary-search those bounds, we sort eligible dictionaries when sorting costs at most probing the page's codes. Likewise, a single-key `DISTINCT` or `GROUP BY` without aggregates can emit the entry table directly as groups only when every entry is proven referenced and the codes are non-null and in bounds.
 
 ## Writing into host memory
 

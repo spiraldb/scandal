@@ -45,6 +45,8 @@ groups.push(Arc::new(Plan::group(rows, schema.clone(), columns)?));
 
 `span` is a range of bytes and `decode_f64` a function from those bytes to an array. The reader performs no I/O, starts no threads and never sees the query. Statistics, indexes and finer layouts are attached to the same tree.
 
+The array needn't be decoded all the way. It is a [Vortex](https://github.com/vortex-data/vortex) array, which can hold a dictionary, runs or packed integers as they were in the file, whatever the format of the file. Filters, functions and aggregates [work on that form](internals/encoded.md): a string comparison runs once for each dictionary entry, and a run is summed with one multiplication. Values are decoded at the end, for the rows that are left, directly into the engine's own vectors. DuckDB has dictionary vectors too, so there a dictionary column may never be decoded at all.
+
 Table formats are plans too. An Iceberg snapshot is a plan whose children are data files, so a Parquet file in it can be replaced with a Vortex file, and filters, renamed fields and position deletes continue to work without code for that pair.
 
 | Reader | Lines of Rust | Built on |

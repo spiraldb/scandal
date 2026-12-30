@@ -438,40 +438,21 @@ def suite_page(suite, spec, data, grouped):
 
 
 def _render_readme_block(data: BenchmarkData, grouped: GroupedRecords) -> str:
-    def cells(host, fmt, group, suites):
-        values = []
-        for suite in suites:
-            key = suite, host, fmt
-            if key not in grouped and key not in data.not_applicable and (host, fmt) in SUITE_BY_ID[suite].pairs:
-                values.append("pending")
-            elif records := grouped.get(key, {}).get(group):
-                values.append(mean_speedup(records, lambda r: r.wall_speedup))
-            else:
-                values.append("not measured")
-        return values
+    suites = "tpch-sf10", "tpcds-sf10", "clickbench"
 
-    suites = ["tpch-sf10", "clickbench", "tpcds-sf10"]
-    rows = [[f"{h} {f}", *cells(h, f, "", suites)] for h, f in SQL_PAIRS]
-    sections = [table(["Engine & Format", "TPC-H SF10", "ClickBench", "TPC-DS SF10"], rows, range(1, 4))]
+    def mean(suite: str, host: str, fmt: str, group: str = "") -> str:
+        key = suite, host, fmt
+        if records := grouped.get(key, {}).get(group):
+            return mean_speedup(records, lambda r: r.wall_speedup)
+        is_due = key not in data.not_applicable and (host, fmt) in SUITE_BY_ID[suite].pairs
+        return "pending" if is_due and key not in grouped else "–"
 
-    sections.append("#### Polars (Parquet)")
-    suites.insert(1, "tpch-object-store")
-    headers = ["Engine", "TPC-H SF10 (local)", "TPC-H SF10 (simulated object store)", "ClickBench", "TPC-DS SF10"]
-    rows = []
-    for group in groups(grouped, "Polars", "Parquet") or [""]:
-        label = f"Polars Parquet ({group})" if group else "Polars Parquet"
-        rows.append([label, *cells("Polars", "Parquet", group, suites)])
-    sections.append(table(headers, rows, range(1, 5)))
-
+    rows = [[f"{fmt}, {host}", *(mean(suite, host, fmt) for suite in suites)] for host, fmt in SUITE_BY_ID["tpch-sf10"].pairs]
     for fmt in ("Iceberg", "Delta"):
-        sections.append(f"#### {fmt} (DataFusion vs {DEFAULT_BASELINES['DataFusion', fmt]})")
-        suites = [f"{fmt.lower()}-local", f"{fmt.lower()}-object-store"]
-        rows = [
-            [group or f"DataFusion {fmt}", *cells("DataFusion", fmt, group, suites)]
-            for group in groups(grouped, "DataFusion", fmt) or [""]
-        ]
-        sections.append(table(["Table", "Local", "Simulated object store"], rows, [1, 2]))
-    return "\n\n".join(sections)
+        suite = f"{fmt.lower()}-local"
+        means = [mean(suite, "DataFusion", fmt, group) for group in ("TPC-H SF10", "ClickBench, 100M rows")]
+        rows.append([f"{fmt}, DataFusion ({DEFAULT_BASELINES['DataFusion', fmt]})", means[0], "–", means[1]])
+    return table(["Existing reader", "TPC-H SF10", "TPC-DS SF10", "ClickBench"], rows, range(1, 4))
 
 
 def _replace_marked(text: str, replacement: str, label: str) -> str | None:

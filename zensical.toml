@@ -22,6 +22,7 @@ nav = [
     { "I/O scheduling" = "internals/io.md" },
     { "Workers" = "internals/workers.md" },
     { "Decoding" = "internals/decoding.md" },
+    { "Staying encoded" = "internals/encoded.md" },
     { "Runtime filters" = "internals/runtime-filters.md" },
     { "Aggregates and UNNEST" = "internals/aggregates.md" },
     { "Estimates" = "internals/estimates.md" },

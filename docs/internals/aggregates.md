@@ -2,6 +2,8 @@
 
 A query engine that aggregates rows after a scan only sees them once they are decoded. Running the reduction inside ScanDAL keeps file statistics and the [evidence lattice](evidence.md) in view until partial aggregate states are formed. The lattice tracks whether each row passes (`in`), fails (`out`) or is undecided (`maybe`) per condition. Files wholly accepted by a filter can answer from metadata alone when their statistics determine the aggregate; the rest contribute decoded rows. Pushing `UNNEST` into ScanDAL uses the same idea, filtering list elements before sibling columns or other element fields decode.
 
+There is a second reason to aggregate in the scan: the values are still compressed there. A sum can multiply the value of a run by its length, and grouping can use the codes of a dictionary without touching a string ([Staying encoded](encoded.md)).
+
 ## Answering from metadata
 
 Consider `SELECT COUNT(*), MAX(amount) FROM orders WHERE day >= DATE '2026-03-01' AND day < DATE '2026-04-01'` on daily Parquet files of `orders`. With exact file bounds on non-null `day` and files ordered by date (one straddling each boundary), the [evidence lattice](evidence.md) marks interior March files `in`, outside files `out`, and boundary files `maybe`. The `out` files are skipped. An `in` file with a known row count and exact maximum emits a partial state without reading a data *page* (the smallest piece of a column a format decodes alone). Remaining files contribute surviving rows.

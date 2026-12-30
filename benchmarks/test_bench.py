@@ -321,8 +321,7 @@ class RenderingAndStaleCheck(unittest.TestCase):
             self.assertIn("| Q18 | 200.0 | 250.0 | 0.80× | 1,400 | 1,600 | 0.88× |", rendered[tpch])
             self.assertIn("Not measured in this run.", rendered[suites / "tpcds-sf10.md"])
             self.assertIn("Pending measurement.", rendered[suites / "delta-local.md"])
-            self.assertIn("| TPC-H SF10 | pending | 2.00× |", rendered[readme])
-            self.assertIn("| TPC-H SF10, partitioned by month | pending | 16.00× |", rendered[readme])
+            self.assertIn("| Delta, DataFusion (delta-rs) | pending | – | pending |", rendered[readme])
             self.assertTrue(rendered[readme].startswith("Intro\n"))
             self.assertTrue(rendered[readme].endswith("\nEnd\n"))
 
