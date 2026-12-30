@@ -85,7 +85,7 @@ impl Publishers {
                     let column = batch.as_struct().column_by_name(name)?;
                     let key = session
                         .arrow()
-                        .from_arrow_array(column.clone(), true)
+                        .from_arrow_array(ArrayRef::clone(column), true)
                         .ok()?;
                     let rows = StructArray::from_fields(&[(name, key)]).ok()?.into_array();
                     let hint = filter.advice(name, rows.dtype()).ok()?;
@@ -120,6 +120,7 @@ impl Publishers {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "A failed step fails the test.")]
 mod tests {
     use std::sync::Arc;
 
