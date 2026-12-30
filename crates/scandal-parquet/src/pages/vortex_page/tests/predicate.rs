@@ -245,9 +245,7 @@ fn plain_predicates_follow_vortex_on_slices_and_selections() -> VortexResult<()>
                 test(page.clone(), &mut ctx)?,
                 test(reference.clone(), &mut ctx)?
             );
-            if stride == 1 {
-                assert_eq!(PLAIN.take(), page.len());
-            }
+            assert_eq!(PLAIN.take(), 131);
         }
         let range = |array: ArrayRef, ctx: &mut ExecutionCtx| {
             Between::try_new(

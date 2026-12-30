@@ -30,6 +30,7 @@ pub(super) fn register(session: &VortexSession) {
     kernels.register_execute_parent_kernel(Dict.id(), ParquetPage, Codes);
     kernels.register_execute_parent_kernel(Dict.id(), Filter, Codes);
     kernels.register_execute_parent_kernel(Compare.id(), ParquetPage, Comparison);
+    kernels.register_execute_parent_kernel(Compare.id(), Filter, Comparison);
     kernels.register_execute_parent_kernel(
         Between.id(),
         ParquetPage,
@@ -189,6 +190,37 @@ impl ExecuteParentKernel<ParquetPage> for Comparison {
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        Self::evaluate(page, parent, child_idx, ctx)
+    }
+}
+
+impl ExecuteParentKernel<Filter> for Comparison {
+    type Parent = ExactScalarFn<Compare>;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Filter>,
+        parent: ScalarFnArrayView<'_, Compare>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let Some(page) = array.child().as_opt::<ParquetPage>() else {
+            return Ok(None);
+        };
+        // Compact the result bits instead of copying the selected integers.
+        Self::evaluate(page, parent, child_idx, ctx)?
+            .map(|hits| hits.filter(array.data().filter_mask().clone()))
+            .transpose()
+    }
+}
+
+impl Comparison {
+    fn evaluate(
+        page: ArrayView<'_, ParquetPage>,
+        parent: ScalarFnArrayView<'_, Compare>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
         let Some(expr) = parent.as_opt::<ScalarFn>() else {
             return Ok(None);
         };
@@ -313,7 +345,10 @@ impl PageValues {
             for &chunk in bytes.as_chunks::<4>().0 {
                 fits &= (lo..=hi).contains(&i32::from_le_bytes(chunk));
             }
-            vortex_ensure!(fits, "PLAIN integer exceeds logical range");
+            if !fits {
+                // The ordinary decoder checks only the selected values.
+                return Ok(None);
+            }
         }
         let hits = compare_plain(bytes, first, second, order, ctx.allocator())?;
         self.result(hits, present, nullable.into(), ctx).map(Some)

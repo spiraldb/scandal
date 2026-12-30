@@ -1,4 +1,6 @@
 //! Compare unaligned little-endian values in their physical type.
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
 use std::cmp::Ordering;
 
 use vortex_array::dtype::NativePType;
@@ -27,6 +29,14 @@ pub fn compare_plain<T: NativePType>(
     // compare a vector of physical integers with one broadcast literal.
     if T::PTYPE.is_int() && second.is_none() {
         let bound = first.1;
+        #[cfg(target_arch = "x86_64")]
+        if matches!(first.0, CompareOperator::Eq | CompareOperator::NotEq)
+            && matches!(width, 4 | 8)
+            && is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: AVX2 is available and each integer is a full 32- or 64-bit lane.
+            return Ok(unsafe { equality(bytes, bound, first.0 == CompareOperator::NotEq, alloc) });
+        }
         macro_rules! test {
             ($method:ident) => {
                 pack(bytes, alloc, |v: T| v.total_compare(bound).$method())
@@ -68,6 +78,55 @@ pub fn compare_plain<T: NativePType>(
         _ => vortex_bail!("unsupported float order"),
     };
     Ok(hits)
+}
+
+// Extract one sign bit per lane directly. Packing through byte booleans
+// would narrow each comparison result and then shuffle it into lane order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn equality<T: NativePType>(
+    bytes: &[u8],
+    bound: T,
+    invert: bool,
+    alloc: &BufferAllocatorRef,
+) -> BitBuffer {
+    let width = size_of::<T>();
+    let len = bytes.len() / width;
+    let mut out = BufferMut::<u8>::with_capacity_in(len.div_ceil(8), alloc.clone());
+    let mut groups = bytes.chunks_exact(8 * width);
+    let ptr = std::ptr::from_ref(&bound);
+    // SAFETY: T is a physical integer. Each group holds eight lanes,
+    // so the second vector load is needed only for 64-bit integers.
+    unsafe {
+        let mask = if invert { u8::MAX } else { 0 };
+        if width == 8 {
+            let literal = _mm256_set1_epi64x(ptr.cast::<i64>().read_unaligned());
+            let compare = |p| {
+                let eq = _mm256_cmpeq_epi64(_mm256_loadu_si256(p), literal);
+                _mm256_movemask_pd(_mm256_castsi256_pd(eq)).to_le_bytes()[0]
+            };
+            for group in groups.by_ref() {
+                let p = group.as_ptr().cast::<__m256i>();
+                out.push((compare(p) | (compare(p.add(1)) << 4)) ^ mask);
+            }
+        } else {
+            let literal = _mm256_set1_epi32(ptr.cast::<i32>().read_unaligned());
+            for group in groups.by_ref() {
+                let eq = _mm256_cmpeq_epi32(_mm256_loadu_si256(group.as_ptr().cast()), literal);
+                out.push(_mm256_movemask_ps(_mm256_castsi256_ps(eq)).to_le_bytes()[0] ^ mask);
+            }
+        }
+    }
+    if !groups.remainder().is_empty() {
+        let mut last = 0;
+        for (i, value) in groups.remainder().chunks_exact(width).enumerate() {
+            // SAFETY: the last group still contains only complete integers.
+            let v = unsafe { value.as_ptr().cast::<T>().read_unaligned() };
+            last |= u8::from((v == bound) ^ invert) << i;
+        }
+        out.push(last);
+    }
+    BitBuffer::new(out.freeze(), len)
 }
 
 fn collect<T: NativePType>(
@@ -163,6 +222,20 @@ mod tests {
                             alloc,
                         )?;
                         let pred = op.to_predicate::<$t>();
+                        let single = compare_plain(
+                            slice,
+                            (op, 1 as $t),
+                            None,
+                            FloatOrder::TotalOrder,
+                            alloc,
+                        )?;
+                        assert!(
+                            single.iter().eq(values
+                                .into_iter()
+                                .cycle()
+                                .take(n)
+                                .map(|v| pred(v, 1)))
+                        );
                         assert!(
                             got.iter().eq(values
                                 .into_iter()
