@@ -66,7 +66,7 @@ Parquet is the largest because it has the most encodings, and we decode most of 
 
 ## Adding it to an engine
 
-ScanDAL leaves threads, memory and I/O to the engine. The smallest host is a loop:
+ScanDAL leaves threads, memory and I/O to the program it runs inside, which we call the host. The smallest host is a loop:
 
 ```rust
 loop {

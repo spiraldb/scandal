@@ -1,54 +1,54 @@
 # Planner estimates
 
-Before a scan runs, the host's optimizer asks two questions that shape the plan: how many rows the scan will return, and how many distinct values each column holds. Those numbers decide join order and aggregation strategy. ScanDAL answers from metadata already in memory, without extra I/O, and distinguishes what is exact from what is estimated.
+Before a scan runs, the optimizer in the *host* (the query engine or program ScanDAL runs inside) asks two questions that shape the query plan: how many rows the scan will return, and how many distinct values each column holds. Those numbers decide join order and aggregation strategy. ScanDAL answers from metadata already in memory, without extra I/O, and marks what is exact versus estimated.
 
 ## Planning without extra I/O
 
-Planning sits on the critical path before execution begins. Opening every file in a table or fetching optional structures such as page indexes and dictionaries would add round trips on object storage and turn optimization into a scan. We therefore read only facts already resident in the [plan](plans.md) tree: opened footers, manifest summaries, partition constants, and resident delete masks.
+Planning sits on the critical path before execution. Opening every file or fetching optional structures such as page indexes and dictionaries would add round trips on object storage and turn optimization into a scan. We read only *facts* (known properties of stored values) already in memory in ScanDAL's [plan](plans.md) tree, the description of a file or table built by its format reader: opened footers, manifest summaries, partition constants, and loaded delete masks.
 
-Two common sources hold only partial metadata at plan time. On a sampled directory of *f* files, opening every footer upfront would make planning scale with file count. Binding opens only the first and last files together and extrapolates the row count as `max(1, ceil((first + last) · f / 2))`. We clear their column bounds before publishing facts, so two endpoints never lead the planner to prune unseen middle files.
+Two common sources hold only partial metadata at plan time. On a directory of *f* files, opening every footer would make planning scale with file count. Instead, ScanDAL opens only the first and last files together and extrapolates the row count as `max(1, ceil((first + last) · f / 2))`. We clear their column bounds before reporting statistics so two endpoints never lead the optimizer to prune unseen middle files.
 
-The second is a deferred table snapshot, such as an Iceberg table whose manifest list has not yet been read. When the snapshot summary gives a record count, ScanDAL subtracts the reported position deletes, flooring the result at zero. Because summary deletes can repeat or name stale files, that count is always an estimate.
+The second is a deferred table snapshot, such as an Iceberg table whose manifest list has not yet been read. When the snapshot summary gives a record count, ScanDAL subtracts reported position deletes, flooring at zero. Because summary deletes can repeat or name stale files, that count is always an estimate.
 
 ## Exact counts and estimates
 
-An optimizer relies on an exact count in ways it cannot rely on an estimate. An exact live row count also serves as an upper bound: the host can answer `COUNT(*)` from metadata alone, size a hash table, or drop a join when one side is empty. Every row count and distinct count ScanDAL reports is therefore marked as exact, estimated, or unknown.
+An optimizer relies on an exact count in ways it cannot rely on an estimate. An exact surviving row count also bounds output from above: the host can answer `COUNT(*)` from metadata alone, size a hash table, or drop a join when one side is empty. Every row count and distinct count ScanDAL reports is marked exact, estimated, or unknown.
 
-A scan's row count stays exact only while every live row is accounted for. Each plan node bounds the physical row count and gives lower and upper bounds on surviving rows. When the live bounds meet, the count is exact, even for an unread delete mask of known size on a dense file. Unresolved overlap can leave the count estimated or unknown. Column statistics are stricter. Because footers describe physical row groups before deletes apply, any delete that lowers the live bound below physical rows turns distinct counts into estimates and drops non-zero null counts. Only a zero null count survives, since deleting rows cannot create nulls.
+A scan's row count stays exact only while every surviving row is accounted for. Each node in ScanDAL's plan tree bounds physical rows and gives lower and upper bounds on surviving rows. When those surviving-row bounds meet, the count is exact, even for an unread delete mask of known size on a file with no row gaps of its own. When multiple delete files could remove the same row twice, that overlap leaves the count estimated or unknown. Column statistics are stricter. Because footers describe physical row groups before deletes apply, any delete lowering the surviving-row bound below physical rows turns distinct counts into estimates and drops non-zero null counts. Only a zero null count survives, since deleting rows cannot create nulls.
 
-Extrapolating a sampled directory or pricing a pushed filter on a nonempty input also turns an exact count into an estimate. However small an estimate becomes, it never authorizes skipping files or pages. Pruning requires a proof that no row can match, which belongs to the [evidence lattice](evidence.md).
+Extrapolating a directory from two files or estimating a pushed filter on a nonempty input also turns an exact count into an estimate. However small an estimate becomes, it never authorizes skipping files or pages. Pruning requires an `out` verdict (guaranteed not to match) in ScanDAL's [evidence lattice](evidence.md), which tracks whether each row is `in`, `out` or `maybe`.
 
 ## Correlation across columns
 
-When a query pushes a static filter into the scan, we estimate surviving rows from per-column footer facts. Conditions on one column combine first so overlapping predicates are not discounted twice. For a counted equality or `IN` lookup, *k* is the number of distinct in-range keys, capped at the recorded distinct count *d*. We take *k*/*d* of the non-null rows, rounded up. We interpolate ranges uniformly across known integer, date, timestamp or decimal bounds.
+When a query pushes a plan-time filter into the scan, we estimate surviving rows from per-column footer facts. Filter *conditions* (parts joined by `AND`) on one column combine first so overlapping conditions are not discounted twice. For an equality or `IN` condition on a column with recorded distinct count *d*, let *k* be the distinct in-range keys, capped at *d*; we take *k*/*d* of non-null rows, rounded up. We interpolate ranges uniformly across known integer, date, timestamp or decimal bounds.
 
-Combining filters across columns is harder because footers carry per-column statistics and no joint histograms. Multiplying selectivities assumes independence and severely underestimates correlated filters such as a date and a fiscal quarter. Taking the smallest marginal assumes complete correlation and overestimates independent filters. For ranges and general Boolean expressions we keep the conservative choice: the smallest marginal for `AND` and the largest for `OR`.
+Combining conditions across columns is harder because footers carry no joint histograms. Multiplying selectivities assumes independence and severely underestimates correlated filters such as date and fiscal quarter; taking the smallest single-column estimate assumes complete correlation and overestimates independent filters. For ranges and general Boolean expressions we keep the conservative choice: the smallest single-column estimate for `AND` and the largest for `OR`.
 
-For the counted equality or `IN` lookups in a top-level conjunction, we split the difference. Let *I* be the row count from multiplying their selectivities independently and rounding up at each step, and let *C* be the smallest marginal among those lookups. We take their geometric mean, capped by any tighter remaining predicate.
+For top-level `AND`-ed equality and `IN` conditions with distinct counts, we split the difference. Let *I* be the row count from multiplying selectivities independently and rounding up at each step, and *C* the smallest single-column estimate among those lookups. We take their geometric mean, capped by any tighter remaining condition:
 
 ```text
 lookup rows = floor(sqrt(I · C))
 ```
 
-Before rounding, the geometric mean sits halfway between positive estimates of independence and full correlation on a multiplicative scale. Table 1 evaluates it on a 1,000,000-row `orders` row group with no nulls, recorded distinct counts of 100 for `day`, 5 for `status` and 1,000 for `customer`, and integer `amount` spanning `[0, 999]`.
+Before rounding, the geometric mean sits halfway between independence and full correlation on a multiplicative scale. Table 1 evaluates it on a 1,000,000-row group of a Parquet table `orders` with no nulls, distinct counts of 100 for `day`, 5 for `status` and 1,000 for `customer`, and integer `amount` in `[0, 999]`.
 
-| Predicate on `orders` | *I* | *C* | Estimate |
+| Filter on `orders` | *I* | *C* | Estimate |
 | --- | ---: | ---: | ---: |
 | `day = DATE '2026-03-14' AND status = 'refunded'` | 2,000 | 10,000 | 4,472 |
 | `day = DATE '2026-03-14' AND customer = 42` | 10 | 1,000 | 100 |
 | `day = DATE '2026-03-14' AND amount >= 995` | 10,000 | 10,000 | 5,000 |
 
-*Table 1. Conjunction estimates on 1,000,000 rows. In the third row, only `day` contributes to *I* and *C*.*
+*Table 1. Filter estimates on 1,000,000 rows. In the third row, only `day` contributes to *I* and *C*.*
 
-On `day` and `customer`, independence predicts 10 rows and full correlation predicts 1,000, so either extreme can be off by a factor of a hundred; the geometric mean is a factor of ten from each prediction. In the third row, `amount >= 995` is a range, so the estimate keeps the tightest marginal.
+On `day` and `customer`, independence predicts 10 rows and full correlation predicts 1,000, so either extreme can be off by a factor of a hundred; the geometric mean is within a factor of ten of each. In the third row, `amount >= 995` is a range, so the estimate keeps the tightest single-column estimate.
 
 ## Pricing each filter once
 
-Pushing filters into ScanDAL splits a query's predicates between the scan and the host. If ScanDAL lowers its estimate for a predicate that the host also costs, the filter is discounted twice; if ScanDAL removes a predicate from the host's plan without adjusting its estimate, downstream joins see the full table. Every filter must therefore be priced on one side alone: ScanDAL prices only predicates removed from the host's plan, and the host prices everything it retains.
+Pushing filters splits a query's conditions between ScanDAL and the host. If ScanDAL lowers its estimate for a condition the host also estimates, the filter is discounted twice; if ScanDAL removes a condition from the host's query plan without adjusting its estimate, downstream joins see the full table. Every condition must be estimated on one side alone: ScanDAL estimates only conditions removed from the host's plan, and the host estimates everything it retains.
 
-Each adapter enforces that boundary through its own hooks. In DataFusion, ScanDAL prices only pushed predicates that leave no residual expression above the scan, and marks a known row count inexact when a residual or a [runtime filter](runtime-filters.md) remains, except on an exactly empty input. DuckDB costs ordinary table filters itself, while ScanDAL prices only predicates removed from DuckDB's tree during pushdown.
+Each host's *adapter* (connecting ScanDAL to DuckDB, DataFusion or Polars) enforces that boundary through its own hooks. In DataFusion, ScanDAL estimates only pushed conditions leaving no residual filter above the scan. Unless the input is empty, it marks the row count inexact whenever a residual filter or a [runtime filter](runtime-filters.md) (fed in during the scan by a join or Top-N) remains. DuckDB estimates ordinary table filters itself, while ScanDAL estimates only conditions removed from DuckDB's query plan during pushdown.
 
-When ScanDAL prices an absorbed filter, it also applies known key restrictions to distinct counts and caps them at the surviving rows. DataFusion also caps distinct counts at any pushed `LIMIT`. A selective filter on a dimension table can thus shrink both its row count and its advertised join key domain.
+When ScanDAL estimates a removed condition, it also narrows distinct counts using the keys allowed (for instance, capping distinct count to the values in an equality or `IN` list) and caps them at surviving rows. DataFusion also caps distinct counts at any pushed `LIMIT`. A selective filter on a dimension table thus shrinks both its row count and its advertised join key domain.
 
 ## When better estimates hurt
 

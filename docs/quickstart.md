@@ -11,7 +11,7 @@ These examples build ScanDAL from source on the `develop` branch of [`spiraldb/s
     cd scandal
     ```
 
-    Save this program as `crates/scandal-duckdb/examples/quickstart.rs`. It calls [`initialize`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/src/lib.rs), writes `orders.parquet`, and queries it through `scandal_parquet`:
+    Save this program as `crates/scandal-duckdb/examples/quickstart.rs`. It registers ScanDAL's table functions with [`initialize`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/src/lib.rs), writes `orders.parquet`, and queries it through `scandal_parquet`:
 
     ```rust
     use std::error::Error;
@@ -67,7 +67,7 @@ These examples build ScanDAL from source on the `develop` branch of [`spiraldb/s
     scandal-parquet = { git = "https://github.com/spiraldb/scandal", branch = "develop" }
     ```
 
-    Put this in `src/main.rs`. It installs [`register_rules`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs) and [`register_table_functions`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/sources.rs), writes `orders.parquet`, and queries it:
+    Put this in `src/main.rs`. It installs ScanDAL's optimizer rules with [`register_rules`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs), registers table functions such as `scandal_parquet` with [`register_table_functions`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/sources.rs), writes `orders.parquet`, and queries it:
 
     ```rust
     use datafusion::execution::SessionStateBuilder;
@@ -175,4 +175,4 @@ These examples build ScanDAL from source on the `develop` branch of [`spiraldb/s
     └──────────┴────────┘
     ```
 
-    Pass `s3://`, `gs://`, `az://`, or `http(s)://` URLs with `storage_options` to any `scan_*` call, or switch formats with `scan_vortex`, `scan_arrow`, `scan_iceberg`, `scan_delta`, `scan_lance`, or `scan_duckdb`. Use `scandal.collect(lf, engine="streaming")` to push aggregates, `explode`, slices, and literal `gather` into the scan. See [ScanDAL in Polars](engines/polars.md).
+    Pass `s3://`, `gs://`, `az://`, or `http(s)://` URLs with `storage_options` to any `scan_*` call, or switch formats with `scan_vortex`, `scan_arrow`, `scan_iceberg`, `scan_delta`, `scan_lance`, or `scan_duckdb`. Use `scandal.collect(lazy_frame, engine="streaming")` instead of `.collect(...)` to push aggregates, `explode`, slices, and `gather` with literal row indices into the scan. See [ScanDAL in Polars](engines/polars.md).

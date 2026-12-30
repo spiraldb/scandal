@@ -14,7 +14,7 @@ ScanDAL makes the decisions between the two: which files and row groups to skip,
 
 ## From open to batch
 
-To trace a scan from start to finish, consider a table `orders` stored as daily Parquet files on object storage, with 1,000,000-row groups, 20,000-row pages and columns `day`, `status` (entirely dictionary-encoded), `customer`, `amount` and a wide `note`:
+To trace a scan from start to finish, consider a table `orders` stored as daily Parquet files on object storage, with row groups of 1,000,000 rows, data pages of 20,000 rows, and columns `day`, `status` (entirely dictionary-encoded), `customer`, `amount` and a wide `note`:
 
 ```sql
 SELECT customer, amount
@@ -22,49 +22,49 @@ FROM orders
 WHERE day = DATE '2026-03-14' AND status = 'refunded'
 ```
 
-When the host calls `Scan::open`, the host already has a plan for `orders` in the form of a directory with partition values or catalog statistics. Because the query ignores `note`, that column is never bound. Each file gets a fixed address slot so row addresses stay stable while footers stay unread ([Plans](plans.md)). Every row starts undecided (`maybe`) per condition, and judging a condition against facts yields *evidence*: `in`, `out` or `maybe` ([The evidence lattice](evidence.md)). On an unbounded scan, `Scan::open` checks those resident directory facts and settles files whose bounds exclude `2026-03-14` as `out` before any worker steps.
+When the host opens the scan, it passes a plan listing the files in `orders` and any facts already in memory, such as partition values or catalog statistics. Because the query ignores `note`, ScanDAL never includes it. Each file receives a fixed range of row numbers so row positions stay stable while footers remain unread ([Plans](plans.md)). We split the `WHERE` filter into *conditions* joined by `AND`. Every row starts at `maybe`, and judging a condition against known facts yields *evidence*: a verdict of `in`, `out` or `maybe` on those rows ([The evidence lattice](evidence.md)). With no `LIMIT`, opening the scan checks those file-level facts and marks files whose bounds exclude `2026-03-14` as `out` before any thread runs.
 
-Workers open surviving files lazily as they admit them. For each unread footer, the host supplies the tail bytes Parquet requests and the format parses the footer synchronously. We check row-group statistics from the footer before decoding data pages. Row groups whose `status` bounds exclude `'refunded'` drop at once, and those whose `day` bounds equal `2026-03-14` with no nulls settle `day` as `in`, so we need no read for `day`.
+The host's threads run the scan as *workers*, opening surviving files on demand. For each unread footer, the host fetches the tail bytes Parquet requests and the Parquet reader parses the footer synchronously. We check row-group statistics before reading data pages. Row groups whose `status` bounds exclude `'refunded'` drop at once, and those whose `day` bounds equal `2026-03-14` with no nulls prove `day` is `in`, so `day` needs no read.
 
-Inside each surviving row group, Parquet exposes the data chunks alongside the `status` dictionary and any Bloom filter, page statistics and offset index. We price optional reads in nanoseconds against the work they could save, using the storage speed observed so far ([One price for every decision](cost.md)). Here the dictionary and codes are adjacent, so we request them together. The format parses the entries, and we test `'refunded'` once per entry, then filter on integer codes.
+Inside a surviving row group, Parquet exposes the column chunks alongside the `status` dictionary and any Bloom filter, page statistics and offset index. We price optional reads in expected nanoseconds against the work they could save, using observed storage speed ([One price for every decision](cost.md)). Here the `status` dictionary and its integer codes are adjacent, so we request them together. The Parquet reader parses the entries, and ScanDAL tests `'refunded'` once per entry before filtering on integer codes.
 
-When scheduling the `status` read, we decide whether `customer` and `amount` should ride along ([I/O scheduling](io.md)). With spare read capacity, we can queue projected pages passively when the expected wait saving outweighs the wasted work. Their bytes land without waking a decoder, and pages with no survivors need no decoding.
+While scheduling `status`, we decide whether to fetch `customer` and `amount` alongside it ([I/O scheduling](io.md)). When read capacity is spare and the wait we expect to save outweighs the time wasted on empty pages, we queue those output columns without waking a decoder when their bytes arrive. Pages with no surviving rows are discarded undecoded.
 
-Inside a file, we divide rows into *stretches*, contiguous ranges whose filters settle independently, while columns decode in their own *pages*. Stretches follow the page boundaries of one column, so other columns' pages can cross them. Each page needed only for projection waits until every stretch touching it has settled, then decodes for the union of their surviving rows, or skips decoding if none survive ([Decoding](decoding.md)). Format codecs write directly into host-allocated buffers. Once a stretch's projected pages land, we slice surviving rows into output *batches* and release each page when its last stretch retires ([Memory and caching](memory.md)).
+Inside a file, we divide rows into *stretches*, contiguous ranges whose filters are evaluated independently, while each column decodes in its own *pages* (Parquet's word for the smallest piece decoded on its own; other formats have their own). Stretches follow one column's page boundaries, so other columns' pages can cross them. Each output-only page waits until every stretch touching it finishes filtering, then decodes for the union of their surviving rows, or skips decoding if none survive ([Decoding](decoding.md)). Decoders write directly into host-allocated buffers. Once a stretch's output pages arrive, we slice surviving rows into *batches* (rows handed to the host at once) and release each page when its last stretch finishes ([Memory and caching](memory.md)).
 
 ## Concurrency and price
 
-After `Scan::open`, this query needs no barrier across the table. Opening file 5, testing `status` on file 2 and decoding `customer` for file 1 share one lock-free work queue ([Dividing work between workers](workers.md)). Each `Worker::step` pops a ready batch if one is waiting, admits a file or stretch when the scan needs more work, or claims a unit from the queue. Workers can advance other files while one waits for bytes.
+Once open, this query needs no barrier across the table. Opening file 5, testing `status` on file 2 and decoding `customer` for file 1 share one lock-free work queue ([Dividing work between workers](workers.md)). Each time a worker calls `Worker::step`, ScanDAL returns a ready batch if one is waiting, starts a file or stretch when the scan needs more work, or claims a task from the queue. Workers advance other files while one waits for bytes.
 
-A task that needs unread bytes or an undecoded page does not block its worker. It attaches a continuation to each missing input and returns so the worker can take other work, or report `Progress::Idle` if nothing else is ready. Only the first subscriber to an empty byte slot registers a read. Tasks sharing a dictionary or page reuse its result while the slot is live. When the host calls `Scan::next_read`, we can merge nearby waiting ranges into one read. Completing it wakes continuations whose last input has arrived.
+A task needing unread bytes or an undecoded page never blocks its worker. It leaves a note on each missing input and returns so the worker takes other work or reports idle (`Progress::Idle`). Only the first task needing a byte range queues a read; later ones share it, and tasks sharing a dictionary or page reuse its result while it stays in memory. When ready for I/O, the host pulls the next read via `Scan::next_read`, merging nearby waiting byte ranges into one request. Completing it with `Read::complete_timed` stores the bytes and wakes tasks whose last missing input has arrived.
 
 ```mermaid
 sequenceDiagram
     participant W as Host worker
     participant S as ScanDAL
-    participant R as Host reader
+    participant R as Host I/O
     W->>S: worker.step(clock)
     alt Ready batch
         S-->>W: Ok(Progress::Output(batch))
     else Missing input
-        Note over S: Attach continuation to missing slots
+        Note over S: Record waiting task on missing inputs
         S-->>W: Ok(Progress::Continue)
     end
     R->>S: scan.next_read(now)
-    Note over S: Merge waiting spans into one read
+    Note over S: Merge waiting byte ranges into one read
     S-->>R: Some(read)
     R->>S: read.complete_timed(sent, clock, bytes)
-    Note over S: Update link, fill slots, wake ready work
+    Note over S: Update storage estimate, store bytes, wake ready tasks
 ```
 
-The same live link model governs planning and I/O together. From completed reads, ScanDAL estimates storage latency, throughput and useful concurrency, and prices optional work in expected nanoseconds ([One price for every decision](cost.md), [I/O scheduling](io.md)). Buying optional metadata, ordering filters, fetching projected columns early and coalescing gaps all share that single currency. As the estimate adapts, the same scan can bridge wide gaps on object storage and stay selective on a local disk, with no format-specific rules or tuned constants.
+One running estimate of the storage's latency, throughput and useful concurrency governs both planning and I/O. ScanDAL updates this estimate from completed reads and uses it to price every optional step in expected nanoseconds ([One price for every decision](cost.md), [I/O scheduling](io.md)). Fetching optional metadata, ordering filters, reading output columns early and merging nearby byte ranges across gaps all share that single currency. As the estimate adapts, the same scan bridges wide gaps on object storage and stays selective on a local disk, with no format-specific rules or tuned constants.
 
-## Why the core is sans-I/O
+## Why ScanDAL is sans-I/O
 
-Keeping I/O, threads and clocks out of the core lets one engine run unchanged inside hosts with incompatible execution models. DataFusion drives it from Tokio streams over `object_store`. DuckDB drives it from its pipeline threads, running local reads inline and using an async pool for remote reads when available. Polars runs it behind its streaming engine. Because ScanDAL owns no threads or runtime, it never competes for host cores or forces an async runtime onto a synchronous engine.
+A *sans-I/O* library performs no network or disk calls itself. Keeping I/O, threads and clocks out of ScanDAL lets one library run unchanged inside hosts with incompatible execution models. DataFusion drives it from Tokio streams over an object store. DuckDB drives it from its pipeline threads, running local reads inline and using an async pool for remote reads when available. Polars runs it behind its streaming engine. Because ScanDAL owns no threads or runtime, it never competes for host cores or forces an async runtime onto a synchronous engine.
 
-The same boundary makes the scheduler testable as a pure state machine. Our tests drive real scans in a single-threaded simulator with a virtual clock, varying worker interleavings, read completion order, memory limits and injected failures ([Testing](../extend/testing.md)). With the same setup, one seed replays a simulated schedule deterministically.
+The same boundary makes scheduling testable as a pure state machine. Our tests drive real scans in a single-threaded simulator with a virtual clock, varying worker interleavings, read completion order, memory limits and injected failures ([Testing](../extend/testing.md)). One seed replays a simulated schedule deterministically.
 
-The cost of a sans-I/O core sits in each host adapter. The core exposes no stream of batches to await. The host must manage worker seats, latch wake notifications without calling back into the scan, pull reads with `Scan::next_read`, report timings with `complete` or `complete_timed` and export batches into its own format ([Embed it in an engine](../extend/engine.md)). Transport retries and cancelling reads already under way stay with the host as well; after `Scan::cancel` or drop, queued work is discarded and late bytes are dropped on arrival. We pay that wiring once per host so every format and scheduling decision above it is shared.
+The cost of a sans-I/O design sits in each host's adapter. ScanDAL exposes no stream of batches to await. The host must manage its worker threads, record wake-up notifications without calling back into ScanDAL, pull reads with `Scan::next_read`, report each completed read with its timing and export batches into its own format ([Embed it in an engine](../extend/engine.md)). Transport retries and cancelling in-flight reads stay with the host too; after a scan is cancelled or dropped, ScanDAL discards queued work and drops late bytes. We pay that wiring once per host so every format and scheduling decision above it is shared.
 
 Source: [`format.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs), [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), [`scheduler/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/mod.rs), [`work/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/mod.rs).
