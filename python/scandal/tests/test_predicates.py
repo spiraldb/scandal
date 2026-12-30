@@ -1,10 +1,12 @@
 """Check that exact Polars predicates filter inside the scan and match the host."""
 
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -30,6 +32,7 @@ class Predicates(unittest.TestCase):
         ]
         cls.frame = pl.DataFrame({
             "id": range(6),
+            "s": ["αβz", "βz", "a\nz", "a.z", "α\nβz", None],
             "small": pl.Series([32767, -32768, -1, 0, 1, None], dtype=pl.Int16),
             "f": [0.0, -0.0, 2.0, float("nan"), None, 1.0],
             "nested": [None, {"x": 0}, {"x": 1}, {"x": 1}, None, {"x": None}],
@@ -109,6 +112,23 @@ class Predicates(unittest.TestCase):
             predicate = day < date(2020, 1, 1)
             assert_frame_equal(scandal.scan_parquet(path).filter(predicate).collect(),
                                pl.scan_parquet(path).filter(predicate).collect())
+
+    def test_regex_contains(self):
+        for pattern in ["[αa].*z", "α.*z|βz", "a.*z", "(?s)a.*z", "^(?:α|β)+z$"]:
+            expr = col("s").str.contains(pattern)
+            self.check(expr)
+            self.check(~expr)
+
+    def test_host_regex_limit(self):
+        expr = col("s").str.contains("a.*z")
+        query = scandal.scan_parquet(self.path).filter(expr).select("id")
+        with patch.dict(os.environ, POLARS_REGEX_SIZE_LIMIT="1000000"):
+            assert_frame_equal(query.collect(), self.frame.filter(expr).select("id"))
+        terms = [col("id") == lit(99, pl.Int64), col("s").str.contains("a{1000}")]
+        with patch.dict(os.environ, POLARS_REGEX_SIZE_LIMIT="1000"):
+            stream = self.table.scan(["s"], list(map(scandal._encode, terms)), None, None)
+            self.assertEqual(stream.residual, [1])
+            self.assertIsNotNone(stream.mask)
 
     def test_oversized_regex(self):
         path = self.path.parent / "regex.parquet"

@@ -26,6 +26,7 @@ def _chain(method, *, ranks=False):
     def apply(self, *args, **kwargs):
         frame = method(self, *args, **kwargs)
         frame._joins = self._joins
+        frame._filtered = self._filtered or method is pl.LazyFrame.filter
         if self._ranked is not None:
             frame._ranked = self._ranked or ranks
         return frame
@@ -37,6 +38,7 @@ class _Groups(LazyGroupBy):
     def agg(self, *args, **kwargs):
         frame = ScanFrame._from_pyldf(super().agg(*args, **kwargs)._ldf)
         frame._joins = self._joins
+        frame._filtered = self._filtered
         return frame
 
 
@@ -46,6 +48,7 @@ class ScanFrame(pl.LazyFrame):
     _source_schema = None
     _inner = None
     _ranked = None
+    _filtered = False
     # The visitor omits validation. Only a chain of known operations, all of
     # whose joins requested m:m, can prove we cannot hide a uniqueness error.
     _joins = None
@@ -64,6 +67,7 @@ class ScanFrame(pl.LazyFrame):
     def group_by(self, *args, **kwargs):
         groups = _Groups(super().group_by(*args, **kwargs).lgb)
         groups._joins = self._joins
+        groups._filtered = self._filtered
         return groups
 
     @classmethod
@@ -83,18 +87,17 @@ class ScanFrame(pl.LazyFrame):
     def collect(self, *, engine="auto", **options):
         # Keep custom engines, callbacks and background execution in charge.
         if (
-            (self._ranked or self._joins) and _select_engine is not None
+            (self._ranked or self._joins or self._filtered) and _select_engine is not None
             and not options.get("background")
             and options.get("post_opt_callback") is None
-            and type(_select_engine(engine)) in (
+            and (kind := type(_select_engine(engine))) in (
                 _AutoEngine, pl.StreamingEngine, pl.InMemoryEngine, StreamingEngine, InMemoryEngine
             )
         ):
             optimizations = options.get("optimizations")
-            if self._joins:
-                frame = advised(self, optimizations)
-            else:
-                frame = _root(self, optimizations, top_only=True)
+            frame = _root(self, optimizations, top_only=True) if self._ranked and not self._joins else self
+            if frame is self and self._joins is not None:
+                frame = advised(self, optimizations, kind not in (pl.InMemoryEngine, InMemoryEngine))
             if frame is not self:
                 return frame.collect(engine=engine, **options)
         return super().collect(engine=engine, **options)

@@ -254,6 +254,8 @@ a predicate, a prefix length and a batch size hint. The package splits top-level
 row-local conjunctions and retains the original Polars expressions for residuals.
 ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
 intervals, literal Series membership and string tests representable by LIKE.
+With the default Polars size limit, workers evaluate fixed, valid Rust regexes.
+They can reject rows missing a required literal before running the full regex.
 It binds struct fields, total numeric casts, same-type arithmetic, timezone
 conversions and calendar parts. Decimal thresholds preserve the unscaled
 integer through precision 38 and compare at the stored scale. Float comparisons use canonical NaNs and equal
@@ -274,6 +276,12 @@ For a height-only query Polars keeps the first field in the source schema. A
 private Null field occupies that position and is dropped from the public frame.
 This lets `select(pl.len())` request an empty physical projection. A request for
 the first data column still reads its values.
+
+On a private single-use scan, a simple projection immediately above the scan
+can discard predicate inputs. With matching requested columns, a fully bound
+predicate and no prefix, ScanDAL checks those fields against file schemas but
+omits them from Arrow. Typed nulls fill their slots until Polars drops them.
+A residual keeps all requested fields.
 
 #### Choosing a Polars hook
 

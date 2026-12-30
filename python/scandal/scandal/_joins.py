@@ -25,6 +25,8 @@ class Source:
         self.probes = []
         self.builds = []
         self.shared = False
+        self.unused = set()
+        self.columns = None
 
     def links(self):
         builds = [(k, keys) for k, get in self.builds if (keys := get()) is not None]
@@ -51,7 +53,7 @@ class Source:
                 predicate = pl.Expr.deserialize(predicate)
             except Exception:  # Polars retains the undecoded expression.
                 predicate, parsed = None, False
-        read = self._run if parsed and (self.probes or self.builds) else self.io_source
+        read = self._run if parsed and (self.probes or self.builds or self.unused) else self.io_source
         return read(with_columns, predicate, n_rows, batch_size), parsed
 
 
@@ -119,20 +121,23 @@ class _Graph:
         self.sources = []
         self.uses = defaultdict(list)
         self.inputs = defaultdict(set)
+        self.unused = {}
 
-    def visit(self, v, index):
+    def visit(self, v, index, kept=None):
         v.set_node(index)
         node = v.view_current_node()
         schema = v.get_schema()
         for expr in v.get_exprs():
             _inspect(v, expr.node)
         if isinstance(node, ir.PythonScan):
-            source, _, kind, _, prefix = node.options
+            source, columns, kind, predicate, prefix = node.options
             if type(source) is not Source or kind != "io_plugin" or prefix is not None:
                 raise Unsupported
             i = len(self.sources)
             self.sources.append(source)
             self.uses[source].append(i)
+            if kept is not None and predicate is not None and columns:
+                self.unused[source] = columns, schema.keys() - kept
             return {
                 k: (i, k, t) for k, t in schema.items()
                 if t.is_integer() and t not in (pl.Int128, pl.UInt128)
@@ -142,7 +147,7 @@ class _Graph:
         if not isinstance(node, (ir.Filter, ir.SimpleProjection, ir.Cache, ir.Select,
                                  ir.GroupBy, ir.Sort, ir.HStack, ir.MapFunction, ir.Slice)):
             raise Unsupported
-        fields = self.visit(v, node.input)
+        fields = self.visit(v, node.input, schema.keys() if isinstance(node, ir.SimpleProjection) else None)
         v.set_node(index)
         if isinstance(node, ir.SimpleProjection):
             return {k: fields[k] for k in schema if k in fields}
@@ -226,7 +231,10 @@ class _Graph:
                     incoming[i].add((source, name, col))
         filters = {}
         for probe, indices in self.uses.items():
-            copies[id(probe)].shared = len(indices) > 1
+            copy = copies[id(probe)]
+            copy.shared = len(indices) > 1
+            if not copy.shared and probe in self.unused:
+                copy.columns, copy.unused = self.unused[probe]
             for source, name, col in set.intersection(*(incoming[i] for i in indices)):
                 build = copies[id(source)]
                 keys = filters.get((source, name))
@@ -236,25 +244,33 @@ class _Graph:
                 copies[id(probe)].probes.append((col, keys))
 
 
-def advised(lf, optimizations):
+def advised(lf, optimizations, streaming=True):
     if ir is None:
         return lf
     try:
-        plan = lf._ldf
-        if optimizations is not None:
-            plan = plan.with_optimizations(optimizations._pyoptflags)
-        v = plan.visit()
+        # Match the execution engine's predicate and common subplan passes.
+        flags = (optimizations or pl.QueryOptFlags())._pyoptflags.copy()
+        flags.streaming = streaming and not flags.eager
+        v = lf._ldf.with_optimizations(flags).visit()
         if v.version() != (16, 2):
             return lf
         graph = _Graph()
         graph.visit(v, v.get_node())
         copies = {id(s): Source(s.io_source) for s in graph.uses}
         graph.connect(copies)
-        if not any(s.builds for s in copies.values()):
+        if not any(s.builds or s.unused for s in copies.values()):
             return lf
         token = _copy.set(copies)
         try:
-            return pl.LazyFrame.deserialize(lf.serialize())
+            plan = lf.serialize()
+            # Expansion callbacks disappear from the visitor and could pick
+            # different columns when Polars plans the copy. Its named MessagePack
+            # variants survive in the DSL. A literal matching one only opts out.
+            if any(tag in plan for tag in (
+                b"PipeWithDtype", b"PipeWithSchema", b"RenameAlias", b"MapFieldNames",
+            )):
+                return lf
+            return pl.LazyFrame.deserialize(plan)
         finally:
             _copy.reset(token)
     except (Unsupported, NotImplementedError, KeyError, TypeError, ValueError, pl.exceptions.PolarsError):

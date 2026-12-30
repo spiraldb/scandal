@@ -107,3 +107,5 @@ class FileOptions(unittest.TestCase):
             for scan in (pl.scan_parquet, scandal.scan_parquet):
                 with self.assertRaises(error):
                     scan(paths).collect()
+            with self.assertRaises(error):
+                scandal.scan_parquet(paths).filter(pl.col("s").str.contains("a")).select("id").collect()

@@ -129,7 +129,14 @@ impl Table {
         prefix: Option<u64>,
         batch_rows: Option<usize>,
     ) -> VortexResult<Batches> {
-        self.scan_with_joins(columns, predicates, prefix, batch_rows, Joins::default())
+        self.scan_with_joins(
+            columns,
+            predicates,
+            prefix,
+            batch_rows,
+            Joins::default(),
+            &[],
+        )
     }
 
     /// Bind runtime advice only to an unrestricted, fully pushed scan.
@@ -140,11 +147,19 @@ impl Table {
         prefix: Option<u64>,
         batch_rows: Option<usize>,
         joins: Joins,
+        unused: &[String],
     ) -> VortexResult<Batches> {
+        let dtype = self.bound.dtype();
+        let (mut filter, residual, fallible) =
+            predicate::bind_split(predicates, dtype, &self.host.session, self.host.decode_list);
+        // Keep the full request for lazy file schema checks. Only the
+        // emitted fields shrink, and a residual keeps all of its inputs.
+        let omit = prefix.is_none() && filter.is_some() && residual.is_empty();
         let indices: Vec<_> = match &columns {
             None => (0..self.schema.fields.len()).collect(),
             Some(names) => names
                 .iter()
+                .filter(|n| !omit || !unused.contains(n))
                 .map(|n| self.schema.index_of(n).map_err(|e| vortex_err!("{e}")))
                 .collect::<VortexResult<_>>()?,
         };
@@ -156,9 +171,6 @@ impl Table {
             .into_iter()
             .map(|i| FieldOrdinal(i).into())
             .collect();
-        let dtype = self.bound.dtype();
-        let (mut filter, residual, fallible) =
-            predicate::bind_split(predicates, dtype, &self.host.session, self.host.decode_list);
         let rows = match (&self.bound, prefix) {
             (source::Bound::Files(_, plan, _), Some(n))
                 if filter.is_some()

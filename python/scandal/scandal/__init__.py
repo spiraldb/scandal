@@ -40,6 +40,11 @@ def _encode(expr):
         return None
 
 
+def _insert(frames, index, placeholder):
+    for frame in frames:
+        yield frame.insert_column(index, placeholder.new_from_index(0, frame.height))
+
+
 def _scan(name, paths, storage=None, constants=None, **options):
     options = {k: str(v) for k, v in options.items() if v is not None}
     args = () if storage is None else (storage,)
@@ -55,12 +60,10 @@ def _scan(name, paths, storage=None, constants=None, **options):
     height = "__scandal_height"
     while height in data_schema:
         height += "_"
-    placeholder = pl.Series(height, [None], dtype=pl.Null)
 
     schema = pl.Schema({height: pl.Null, **data_schema})
 
     def batches(columns, predicate, n_rows, joins, batch_size):
-        include_height = columns is None or height in columns
         if columns is not None:
             physical = [c for c in columns if c != height]
         else:
@@ -73,16 +76,20 @@ def _scan(name, paths, storage=None, constants=None, **options):
             else:
                 terms = [predicate]
         encoded = [_encode(term) for term in terms]
-        stream = table.scan(physical, encoded, n_rows, None, joins.links() if joins else None)
+        unused = set()
+        if joins and joins.unused and columns == joins.columns and predicate is not None and n_rows is None:
+            unused = joins.unused.intersection(predicate.meta.root_names())
+        stream = table.scan(physical, encoded, n_rows, None, joins.links() if joins else None, list(unused))
         chunks = iter(lambda: stream.next_batch(batch_size), None) if batch_size else stream
         frames = (pl.DataFrame(batch) for batch in chunks)
-        if include_height:
-            index = 0 if columns is None else columns.index(height)
-            frames = (
-                frame.insert_column(index, placeholder.new_from_index(0, frame.height))
-                for frame in frames
-            )
         residual = [terms[i] for i in stream.residual]
+        if residual:
+            unused.clear()
+        unused.add(height)
+        for index, name in enumerate(schema if columns is None else columns):
+            if name in unused:
+                placeholder = pl.Series(name, [None], dtype=schema[name])
+                frames = _insert(frames, index, placeholder)
         if (mask := stream.mask) is not None:
             # Evaluate fallible terms before applying the scan's Boolean mask.
             for frame in frames:
