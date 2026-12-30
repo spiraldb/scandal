@@ -66,6 +66,7 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.sort("k", "id").head(23).select("s", "id"))
 
     def test_group_top(self):
+        self.compare(lambda q: q.group_by("k", "s").len().sort("k", "s").head(10))
         for last in (False, True):
             self.compare(lambda q: q.filter(col("id") > 10).group_by("k", "s").agg(
                 pl.len(), col("id").sum()

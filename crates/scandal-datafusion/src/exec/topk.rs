@@ -169,6 +169,11 @@ fn attach(
         {
             return Ok(None);
         }
+        // A trailing expression still runs in the host. Omitting a group
+        // could otherwise suppress its error.
+        if keys.iter().any(|key| !key.expr.is::<Column>()) {
+            return Ok(None);
+        }
         merged = true;
     } else if !plan.is::<CoalescePartitionsExec>()
         && !plan.is::<RepartitionExec>()

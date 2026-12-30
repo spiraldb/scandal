@@ -27,7 +27,7 @@ use vortex_functions::expr::{bound_dynamic_expression, is_null};
 use vortex_row::{RowEncoder, RowSortField};
 
 use crate::condition::Advice;
-use crate::plan::FloatOrder;
+use crate::plan::{BoundFieldExt, FloatOrder};
 use crate::scan::TopN;
 
 #[derive(Debug)]
@@ -117,13 +117,9 @@ impl Order {
     fn publish_key(
         &self,
         key: &[u8],
-        values: impl FnOnce() -> VortexResult<Vec<Scalar>>,
+        mut values: impl FnMut() -> VortexResult<Vec<Scalar>>,
     ) -> VortexResult<()> {
         let mut old = self.bound.load();
-        if old.as_ref().is_some_and(|c| c.key.as_slice() <= key) {
-            return Ok(());
-        }
-        let values = values()?;
         loop {
             if old.as_ref().is_some_and(|c| c.key.as_slice() <= key) {
                 return Ok(());
@@ -131,7 +127,7 @@ impl Order {
             let next = Cut {
                 generation: old.as_ref().map_or(1, |c| c.generation + 1),
                 key: key.to_vec(),
-                values: values.clone(),
+                values: values()?,
             };
             let prev = self.bound.compare_and_swap(&old, Some(Arc::new(next)));
             if old.as_ref().map(Arc::as_ptr) == prev.as_ref().map(Arc::as_ptr) {
@@ -146,11 +142,45 @@ impl Order {
 /// groups. A repeated partial or retried batch therefore cannot fill a seat.
 pub(crate) struct GroupOrder {
     pub order: Arc<Order>,
-    pub indices: Vec<usize>,
-    pub best: Mutex<BTreeMap<Vec<u8>, Vec<Scalar>>>,
+    indices: Vec<usize>,
+    best: Mutex<BTreeMap<Vec<u8>, Vec<Scalar>>>,
 }
 
 impl GroupOrder {
+    pub fn bind(
+        mut request: TopN,
+        root: &DType,
+        keys: &[BoundExpression],
+    ) -> VortexResult<(Option<Arc<Self>>, Vec<Advice>)> {
+        let indices = request
+            .keys
+            .iter()
+            .map_while(|order| {
+                // The host's grouping equivalence may collapse distinct float
+                // encodings, even when its sort distinguishes them.
+                if order.expr.dtype().is_float() || !order.supported() {
+                    return None;
+                }
+                let path = order.expr.pure_field_path()?;
+                keys.iter()
+                    .position(|key| key.pure_field_path().as_ref() == Some(&path))
+            })
+            .collect::<Vec<_>>();
+        if indices.is_empty() {
+            return Ok((None, vec![]));
+        }
+        request.keys.truncate(indices.len());
+        let (order, cut) = Order::bind(request, root, true)?;
+        Ok((
+            Some(Arc::new(Self {
+                order,
+                indices,
+                best: Default::default(),
+            })),
+            cut,
+        ))
+    }
+
     pub fn observe(&self, partials: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let k = self.order.k();
         if k == 0 || partials.is_empty() {

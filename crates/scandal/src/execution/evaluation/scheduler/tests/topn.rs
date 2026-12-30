@@ -358,58 +358,79 @@ fn catalog_order_and_pruning_use_the_seat_bound() {
             }))
         })
         .unwrap();
-    let query = Query {
-        rows: None,
-        filter: None,
-        ordered: false,
-        wanted: Wanted::TopN(TopN {
-            keys: ["a", "b"]
-                .map(|name| OrderKey {
-                    expr: col(name).bind(&dtype).unwrap(),
-                    descending: false,
-                    nulls_first: false,
-                })
+    for grouped in [false, true] {
+        let query = Query {
+            rows: None,
+            filter: None,
+            ordered: false,
+            wanted: Wanted::TopN(TopN {
+                keys: ["a", "b"]
+                    .map(|name| OrderKey {
+                        expr: col(name).bind(&dtype).unwrap(),
+                        descending: false,
+                        nulls_first: false,
+                    })
+                    .into(),
+                limit: 1,
+                offset: 0,
+                complete: true,
+                float_order: FloatOrder::TotalOrder,
+            }),
+            emit: if grouped {
+                Emit::grouped_aggregate(
+                    ["b", "a"]
+                        .map(|name| col(name).bind(&dtype).unwrap())
+                        .into(),
+                    vec![AggRequest::row_count()],
+                )
+                .unwrap()
+            } else {
+                Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap()
+            },
+        };
+        let scan = scan::Scan::open(
+            plan.clone(),
+            query,
+            Config {
+                workers: 1,
+                reads: 1,
+                objects: vec![Object {
+                    name: vec![1],
+                    revision: vec![],
+                }]
                 .into(),
-            limit: 1,
-            offset: 0,
-            complete: true,
-            float_order: FloatOrder::TotalOrder,
-        }),
-        emit: Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap(),
-    };
-    let scan = scan::Scan::open(
-        plan,
-        query,
-        Config {
-            workers: 1,
-            reads: 1,
-            objects: vec![Object {
-                name: vec![1],
-                revision: vec![],
-            }]
-            .into(),
-            ..Config::new(crate::session::new_scan_session())
-        },
-    )
-    .unwrap();
-    let mut worker = scan.worker();
-    let mut seen = vec![];
-    let mut positions = vec![];
-    for i in 0..1000 {
-        match worker.step(|| i).unwrap() {
-            Progress::Done => break,
-            Progress::Output(b) => positions.extend(b.positions()),
-            _ => {}
+                ..Config::new(crate::session::new_scan_session())
+            },
+        )
+        .unwrap();
+        let mut worker = scan.worker();
+        let mut seen = vec![];
+        let mut positions = vec![];
+        let mut partials = vec![];
+        for i in 0..1000 {
+            match worker.step(|| i).unwrap() {
+                Progress::Done => break,
+                Progress::Output(b) if grouped => partials.extend(values(
+                    &b.array,
+                    &mut ExecutionCtx::new(crate::session::new_scan_session()),
+                )),
+                Progress::Output(b) => positions.extend(b.positions()),
+                _ => {}
+            }
+            for read in reads(&scan) {
+                seen.push(read.span().offset);
+                let len = read.span().len;
+                read.complete(i, Ok(vec![0; len as usize].into()));
+            }
         }
-        for read in reads(&scan) {
-            seen.push(read.span().offset);
-            let len = read.span().len;
-            read.complete(i, Ok(vec![0; len as usize].into()));
+        if grouped {
+            assert_eq!(partials, [[Some(0), Some(7), Some(1)]]);
+        } else {
+            assert_eq!(positions, [7]);
         }
+        assert_eq!(seen, [700]);
+        assert_eq!(scan.stats().zones_top, 7);
     }
-    assert_eq!(positions, [7]);
-    assert_eq!(seen, [700]);
-    assert_eq!(scan.stats().zones_top, 7);
 }
 
 #[test]
@@ -992,5 +1013,66 @@ fn grouped_prefix_counts_distinct_survivors_and_keeps_late_ties() {
         }
         assert_eq!(counts, [[6, 9], [6, 3]]);
         assert!(reads.len() < 95, "{reads:?}");
+    }
+}
+
+#[test]
+fn grouped_mixed_order_matches_final_merge_with_nulls() {
+    let files = (0..32)
+        .map(|i| {
+            let a = (i % 3 != 0).then_some(i % 3);
+            let b = (i % 4 != 0).then_some(i % 4);
+            table(
+                [a, b]
+                    .map(|x: Option<i64>| {
+                        ColumnPlan::resident(PrimitiveArray::from_option_iter([x; 2]).into_array())
+                    })
+                    .to_vec(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files).unwrap());
+    for first in [true, false] {
+        let key = |name, descending, nulls_first| OrderKey {
+            expr: col(name).bind(plan.dtype()).unwrap(),
+            descending,
+            nulls_first,
+        };
+        let keys = vec![key("b", true, first), key("a", false, !first)];
+        let run = |wanted| {
+            let rows = Ask {
+                workers: 2,
+                plan: plan.clone(),
+                rows: None,
+                filter: None,
+                wanted,
+                emit: Some(
+                    Emit::grouped_aggregate(
+                        vec![keys[1].expr.clone(), keys[0].expr.clone()],
+                        vec![AggRequest::row_count()],
+                    )
+                    .unwrap(),
+                ),
+            }
+            .output()
+            .unwrap();
+            let mut merged = std::collections::BTreeMap::new();
+            for row in rows {
+                let rank = (
+                    (row[1].is_some() == first, std::cmp::Reverse(row[1])),
+                    (row[0].is_some() != first, row[0]),
+                );
+                *merged.entry(rank).or_insert(0) += row[2].unwrap();
+            }
+            merged.into_iter().skip(2).take(4).collect::<Vec<_>>()
+        };
+        let actual = run(Wanted::TopN(TopN {
+            keys: keys.clone(),
+            float_order: FloatOrder::Canonical,
+            limit: 4,
+            offset: 2,
+            complete: true,
+        }));
+        assert_eq!(actual, run(Wanted::All));
     }
 }

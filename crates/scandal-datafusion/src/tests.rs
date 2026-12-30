@@ -352,6 +352,11 @@ async fn a_limit_on_final_groups_allows_local_reduction() {
             text.contains("emit=group_by") && text.contains("FinalPartitioned"),
             "{text}"
         );
+        assert_eq!(
+            text.contains("top_n=3, keys=2"),
+            !order.is_empty(),
+            "{text}"
+        );
         let result = collect(plan, ctx.task_ctx()).await.unwrap();
         assert_eq!(result.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
         for batch in result {

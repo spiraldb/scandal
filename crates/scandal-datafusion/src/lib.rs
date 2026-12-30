@@ -118,6 +118,7 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
             rule.name(),
             "scandal_unnest_pushdown"
                 | "scandal_topn"
+                | "scandal_group_topn"
                 | "scandal_defer_probe"
                 | "scandal_position_join"
                 | "scandal_restore_fetch"

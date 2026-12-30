@@ -198,22 +198,8 @@ impl BoundQuery {
         let mut top = None;
         let mut groups = None;
         let (limit, mut advice) = match query.wanted {
-            Wanted::TopN(mut request) if let Emit::Aggregate { keys, measures } = &query.emit => {
-                let indices = request
-                    .keys
-                    .iter()
-                    .map_while(|order| {
-                        let path = order.expr.pure_field_path()?;
-                        if order.expr.dtype().is_float() || !order.supported() {
-                            return None;
-                        }
-                        keys.iter()
-                            .position(|key| key.pure_field_path().as_ref() == Some(&path))
-                    })
-                    .collect::<Vec<_>>();
-                request.keys.truncate(indices.len());
-                if indices.is_empty()
-                    || !measures.iter().all(AggRequest::permits_reordered_partials)
+            Wanted::TopN(request) if let Emit::Aggregate { keys, measures } = &query.emit => {
+                if !measures.iter().all(AggRequest::permits_reordered_partials)
                     || query
                         .filter
                         .iter()
@@ -223,12 +209,9 @@ impl BoundQuery {
                 {
                     (u64::MAX, vec![])
                 } else {
-                    let (order, cut) = crate::execution::topn::Order::bind(request, root, true)?;
-                    groups = Some(Arc::new(crate::execution::topn::GroupOrder {
-                        order,
-                        indices,
-                        best: Default::default(),
-                    }));
+                    let (group_order, cut) =
+                        crate::execution::topn::GroupOrder::bind(request, root, keys)?;
+                    groups = group_order;
                     (u64::MAX, cut)
                 }
             }

@@ -175,6 +175,11 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
         assert_same(
             &conn,
             &source,
+            "SELECT id, other, count(*) FROM {t} GROUP BY id, other ORDER BY 1, 2 LIMIT 10",
+        )?;
+        assert_same(
+            &conn,
+            &source,
             "SELECT other, count(*) FROM {t} GROUP BY other HAVING count(*) < 4286 ORDER BY other LIMIT 2",
         )?;
 

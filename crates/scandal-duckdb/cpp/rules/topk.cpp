@@ -35,6 +35,9 @@ bool GroupOrder(LogicalAggregate &agg, const vector<LogicalProjection *> &projec
         (!agg.grouping_sets.empty() && agg.grouping_sets[0].size() != agg.groups.size())) return false;
     auto &get = agg.children[0]->Cast<LogicalGet>();
     if (!is_table_scan(get.function) || !get.bind_data || get.extra_info.sample_options || has_ordinality(get)) return false;
+    for (auto &key : keys) {
+        if (key.expression->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) return false;
+    }
     for (auto *proj : projections) {
         for (auto &expr : proj->expressions) {
             if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) return false;
@@ -43,8 +46,7 @@ bool GroupOrder(LogicalAggregate &agg, const vector<LogicalProjection *> &projec
     auto bind = table_scan_ffi_bind(get.bind_data.get());
     idx_t n = 0;
     for (auto &key : keys) {
-        if (key.expression->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
-            (key.type != OrderType::ASCENDING && key.type != OrderType::DESCENDING) ||
+        if ((key.type != OrderType::ASCENDING && key.type != OrderType::DESCENDING) ||
             (key.null_order != OrderByNullType::NULLS_FIRST && key.null_order != OrderByNullType::NULLS_LAST)) break;
         auto binding = key.expression->Cast<BoundColumnRefExpression>().Binding();
         for (auto *proj : projections) {
