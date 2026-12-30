@@ -26,7 +26,8 @@ fn main() {
 #[derive(Clone, Copy)]
 struct Case {
     width: u8,
-    packed: bool,
+    run: usize,
+    mixed: bool,
     percent: u32,
     direct: bool,
     exception: Option<bool>,
@@ -34,7 +35,11 @@ struct Case {
 
 impl Display for Case {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = if self.packed { "packed" } else { "runs" };
+        let kind = match (self.run, self.mixed) {
+            (0, _) => "packed".to_owned(),
+            (n, true) => format!("mixed{n}"),
+            (n, false) => format!("runs{n}"),
+        };
         let route = if self.direct { "new" } else { "old" };
         match self.exception {
             Some(true) => write!(f, "hit_")?,
@@ -48,12 +53,13 @@ impl Display for Case {
 fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for width in [1, 4, 8, 12, 17] {
-        for packed in [false, true] {
+        for run in [512, 0] {
             for percent in [100, 1, 50] {
                 for direct in [false, true] {
                     cases.push(Case {
                         width,
-                        packed,
+                        run,
+                        mixed: false,
                         percent,
                         direct,
                         exception: None,
@@ -66,11 +72,28 @@ fn cases() -> Vec<Case> {
         for direct in [false, true] {
             cases.push(Case {
                 width: 8,
-                packed: true,
+                run: 0,
+                mixed: false,
                 percent: 100,
                 direct,
                 exception,
             });
+        }
+    }
+    // SearchPhrase has a modal width of 13 and mostly single-row runs.
+    // Also exercise transitions between those runs and packed groups.
+    for run in [1, 8, 16, 32, 64] {
+        for direct in [false, true] {
+            for mixed in [false, true] {
+                cases.push(Case {
+                    width: 13,
+                    run,
+                    mixed,
+                    percent: 100,
+                    direct,
+                    exception: Some(false),
+                });
+            }
         }
     }
     cases
@@ -85,19 +108,41 @@ fn codes(bencher: Bencher, case: Case) {
     };
     let width = usize::from(case.width);
     let mut page = vec![case.width];
-    if case.packed {
+    if case.run == 0 {
         // One packed run of 1024 groups.
         page.extend([0x81, 0x10]);
-        page.extend((0..N / 8 * width).map(|_| next().to_le_bytes()[0]));
+        if width == 12 {
+            for _ in 0..N / 2 {
+                let pair = next() % 2526 | ((next() % 2526) << 12);
+                page.extend(&pair.to_le_bytes()[..3]);
+            }
+        } else {
+            page.extend((0..N / 8 * width).map(|_| next().to_le_bytes()[0]));
+        }
     } else {
-        for _ in 0..N / 512 {
-            page.extend([0x80, 8]);
+        let mut remaining = N;
+        while remaining != 0 {
+            let n = case.run.min(remaining);
+            let mut header = n << 1;
+            while header >= 128 {
+                page.push(header.to_le_bytes()[0] | 128);
+                header >>= 7;
+            }
+            page.push(header.to_le_bytes()[0]);
             let code = next() % (1 << width);
             page.extend(&code.to_le_bytes()[..width.div_ceil(8)]);
+            remaining -= n;
+            if case.mixed && remaining >= 8 {
+                page.push(3);
+                page.extend((0..width).map(|_| next().to_le_bytes()[0]));
+                remaining -= 8;
+            }
         }
     }
     let selection: Mask = (0..N).map(|_| next() % 100 < case.percent).collect();
-    let entries: Mask = (0..1 << width)
+    // A non-power-of-two domain leaves unused bit patterns.
+    let domain = if width == 12 { 2526 } else { 1 << width };
+    let entries: Mask = (0..domain)
         .map(|i| case.exception.map_or(i % 2 == 0, |hit| (i == 131) == hit))
         .collect();
     let mut ctx = ExecutionCtx::new(VortexSession::empty());

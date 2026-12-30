@@ -81,6 +81,18 @@ thread_local! {
 
 impl IndexStream for HybridRleDecoder {
     fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
+        Self::decode_stream(page, count, sink)
+    }
+    fn write_to(&self, page: &[u8], count: usize, sink: &mut impl IndexSink) -> VortexResult<()> {
+        Self::decode_stream(page, count, sink)
+    }
+}
+impl HybridRleDecoder {
+    fn decode_stream(
+        page: &[u8],
+        count: usize,
+        sink: &mut (impl IndexSink + ?Sized),
+    ) -> VortexResult<()> {
         let (&width, input) = page
             .split_first()
             .ok_or_else(|| vortex_err!("Missing dictionary bit width"))?;
@@ -96,7 +108,7 @@ impl HybridRleDecoder {
         mut input: &[u8],
         width: u8,
         mut count: usize,
-        sink: &mut dyn IndexSink,
+        sink: &mut (impl IndexSink + ?Sized),
     ) -> VortexResult<()> {
         vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
         let width = usize::from(width);

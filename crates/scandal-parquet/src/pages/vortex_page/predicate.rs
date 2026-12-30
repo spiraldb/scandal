@@ -115,10 +115,10 @@ impl Codes {
             };
             #[cfg(test)]
             CODES.set(CODES.get() + selection.true_count());
-            HybridRleDecoder.filter_codes(
+            HybridRleDecoder.filter_bits(
                 &page.bytes,
                 &selection,
-                &Mask::from_buffer(entries.to_bit_buffer()),
+                entries.bit_buffer_view(),
                 ctx.allocator(),
             )?
         };

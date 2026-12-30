@@ -208,7 +208,7 @@ impl ScalarFnVTable for Contains {
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let hits = eval_codes_mask(&args.get(0)?, &keys.0, ctx)?;
+        let hits = eval_codes_mask(&args.get(0)?, keys.0.as_ref(), ctx)?;
         Ok(BoolArray::from(hits.into_bit_buffer()).into_array())
     }
 }

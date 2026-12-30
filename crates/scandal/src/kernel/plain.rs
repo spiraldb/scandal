@@ -3,6 +3,8 @@ use std::cmp::Ordering;
 
 use vortex_array::dtype::NativePType;
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
+#[cfg(target_arch = "x86_64")]
+use vortex_buffer::{BufferMut, collect_bool_words_avx2};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use crate::plan::{CompareOperator, FloatOrder};
@@ -31,8 +33,8 @@ pub fn compare_plain<T: NativePType>(
             };
         }
         return Ok(match first.0 {
-            CompareOperator::Eq => test!(is_eq),
-            CompareOperator::NotEq => test!(is_ne),
+            CompareOperator::Eq => pack(bytes, alloc, |v: T| v == bound),
+            CompareOperator::NotEq => pack(bytes, alloc, |v: T| v != bound),
             CompareOperator::Lt => test!(is_lt),
             CompareOperator::Lte => test!(is_le),
             CompareOperator::Gt => test!(is_gt),
@@ -99,20 +101,27 @@ fn pack<T: NativePType>(
     test: impl Fn(T) -> bool,
 ) -> BitBuffer {
     let width = size_of::<T>();
-    BitBuffer::collect_bool_multiversioned_in(
-        bytes.len() / width,
-        |i| {
-            // SAFETY: each index names one complete word. NativePType is
-            // sealed to integers and floats, for which all bits are valid.
-            #[cfg(target_endian = "little")]
-            let value = unsafe { bytes.as_ptr().cast::<T>().add(i).read_unaligned() };
-            #[cfg(target_endian = "big")]
-            let value = T::try_from_le_bytes(&bytes[i * width..(i + 1) * width])
-                .expect("one complete native value");
-            test(value)
-        },
-        alloc.clone(),
-    )
+    let len = bytes.len() / width;
+    let compare = |i: usize| {
+        // SAFETY: each index names one complete word. NativePType is
+        // sealed to integers and floats, for which all bits are valid.
+        #[cfg(target_endian = "little")]
+        let value = unsafe { bytes.as_ptr().cast::<T>().add(i).read_unaligned() };
+        #[cfg(target_endian = "big")]
+        let value = T::try_from_le_bytes(&bytes[i * width..(i + 1) * width])
+            .expect("one complete native value");
+        test(value)
+    };
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        let mut words = BufferMut::<u64>::zeroed_in(len.div_ceil(64), alloc.clone());
+        // SAFETY: AVX2 is available and the output holds every packed word.
+        unsafe { collect_bool_words_avx2(&mut words, len, compare) };
+        let mut bytes = words.into_byte_buffer();
+        bytes.truncate(len.div_ceil(8));
+        return BitBuffer::new(bytes.freeze(), len);
+    }
+    BitBuffer::collect_bool_in(len, compare, alloc.clone())
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ use vortex_mask::Mask;
 
 use super::truth::Truth;
 use super::{Condition, Path, Proofs, Zone, ZoneTable};
+use crate::kernel::dict_filter::EntryMask;
 
 pub(super) const VALUE: u8 = 1;
 pub(super) const NAN: u8 = 2;
@@ -37,7 +38,7 @@ pub(crate) struct Dictionary {
     pub array: Arc<ArrayRef>,
     pub(crate) strings: OnceLock<ArrayRef>,
     // A snapshot identifies both the bound condition and the generation.
-    masks: Mutex<Vec<(Weak<Proofs>, Mask, Truth)>>,
+    masks: Mutex<Vec<(Weak<Proofs>, Arc<EntryMask>, Truth)>>,
     /// Valid entries with their positions, for looking up the bounds of a zone.
     sorted: OnceLock<Vec<(Scalar, usize)>>,
 }
@@ -133,13 +134,13 @@ impl Dictionary {
         c: &Condition,
         p: &Arc<Proofs>,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(Mask, Truth)>> {
+    ) -> VortexResult<Option<(Arc<EntryMask>, Truth)>> {
         let mut masks = self.masks.lock();
         if let Some((_, hits, truth)) = masks
             .iter()
             .find(|(key, ..)| key.as_ptr() == Arc::as_ptr(p))
         {
-            return Ok(Some((hits.clone(), *truth)));
+            return Ok(Some((Arc::clone(hits), *truth)));
         }
         if self.array.is::<ScalarFn>() {
             return Ok(None);
@@ -202,7 +203,8 @@ impl Dictionary {
         };
         let truth = Self::summary(&self.array, &hits, ctx)?;
         masks.retain(|(key, ..)| key.strong_count() != 0);
-        masks.push((Arc::downgrade(p), hits.clone(), truth));
+        let hits = Arc::new(EntryMask::from(hits));
+        masks.push((Arc::downgrade(p), Arc::clone(&hits), truth));
         Ok(Some((hits, truth)))
     }
 }
@@ -367,7 +369,7 @@ impl Domain {
                 && let Some(entries) = d.between(self.lo.as_ref(), self.hi.as_ref(), rows, ctx)?
             {
                 truth = entries.iter().fold(Truth::EMPTY, |t, &(_, i)| {
-                    t.union(Truth::boolean(hits.value(i)))
+                    t.union(Truth::boolean(hits.mask.value(i)))
                 });
             }
             result = result.meet(truth);

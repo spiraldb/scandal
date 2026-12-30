@@ -1,34 +1,22 @@
 //! Each load group goes directly from packed bytes to lane sign bits.
 use std::arch::x86_64::*;
 
-use vortex_mask::Mask;
-
 use super::Bits;
 use crate::kernel::packed::Group;
 
-impl Bits<'_> {
+impl<const FULL: bool> Bits<'_, FULL> {
     #[target_feature(enable = "avx2,bmi2")]
     pub(super) unsafe fn vector_run(&mut self, bytes: &[u8], width: usize, count: usize) -> bool {
         let entries = self.entries;
         if width <= 8 {
             let mut table = [0u8; 32];
-            match entries {
-                Mask::Values(v) => {
-                    for (out, word) in table
-                        .as_chunks_mut::<8>()
-                        .0
-                        .iter_mut()
-                        .zip(v.bit_buffer().chunks().iter_padded())
-                    {
-                        out.copy_from_slice(&word.to_le_bytes());
-                    }
-                }
-                Mask::AllTrue(n) => {
-                    for i in 0..(*n).min(256) {
-                        table[i / 8] |= 1 << (i % 8);
-                    }
-                }
-                Mask::AllFalse(_) => (),
+            for (out, word) in table
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(entries.chunks().iter_padded())
+            {
+                out.copy_from_slice(&word.to_le_bytes());
             }
             // SAFETY: each load reads one half of the local table.
             let (lo, hi) = unsafe {
@@ -66,55 +54,36 @@ impl Bits<'_> {
             });
             return true;
         }
-        let decoder = Group::new(width);
-        let len = entries.len().min(1 << width) as i32;
-        let limit = _mm256_set1_epi32(len);
-        let valid = |c| _mm256_cmpgt_epi32(limit, c);
-        match (entries, self.exception) {
-            (Mask::AllFalse(_), _) => self.groups(bytes, width, count, |_, _| 0),
-            (Mask::AllTrue(_), _) => self.wide(bytes, width, count, &decoder, valid),
-            (_, Some((index, hit))) => {
-                let target = _mm256_set1_epi32(index.min(1 << width) as i32);
-                self.wide(bytes, width, count, &decoder, |c| {
-                    let eq = _mm256_cmpeq_epi32(c, target);
-                    if hit {
-                        eq
-                    } else {
-                        _mm256_andnot_si256(eq, valid(c))
-                    }
-                });
-            }
-            (Mask::Values(v), None) => {
-                let bits = v.bit_buffer().as_view();
-                let data = bits.inner();
-                if data.len() < 4 {
-                    return false;
-                }
-                let ptr = data.as_ptr().cast::<i32>();
-                let shift = _mm256_set1_epi32(31);
-                if bits.offset() == 0 && len == 1 << width {
-                    self.wide(bytes, width, count, &decoder, |c| {
-                        // SAFETY: every possible code addresses a complete bitmap word.
-                        let word = unsafe { gather::<4>(ptr, _mm256_srli_epi32::<5>(c)) };
-                        _mm256_sllv_epi32(word, _mm256_andnot_si256(c, shift))
-                    });
-                } else {
-                    let end = _mm256_set1_epi32((data.len() - 4).min(i32::MAX as usize) as i32);
-                    let offset = _mm256_set1_epi32(bits.offset() as i32);
-                    self.wide(bytes, width, count, &decoder, |c| {
-                        let bit = _mm256_add_epi32(c, offset);
-                        let byte = _mm256_min_epu32(_mm256_srli_epi32::<3>(bit), end);
-                        // SAFETY: clamp to the last complete four-byte window, including for invalid codes.
-                        let word = unsafe { gather::<1>(ptr, byte) };
-                        let pos = _mm256_sub_epi32(bit, _mm256_slli_epi32::<3>(byte));
-                        _mm256_and_si256(
-                            valid(c),
-                            _mm256_sllv_epi32(word, _mm256_sub_epi32(shift, pos)),
-                        )
-                    });
-                }
-            }
+        if count < 8 {
+            return false;
         }
+        let decoder = Group::new(width);
+        let domain = 1usize << width;
+        if entries.len() < domain / 2 || entries.offset() != 0 {
+            return false;
+        }
+        // A partial final word and unused code points must read as zero.
+        // Bound padding by the size of the original bitmap.
+        let data = entries.inner();
+
+        let ptr = if entries.len() >= domain {
+            data.as_ptr()
+        } else {
+            let padded = &mut self.padded;
+            if padded.len() != domain / 8 {
+                padded.resize(domain / 8, 0);
+                let n = entries.len().div_ceil(8);
+                padded[..n].copy_from_slice(&data[..n]);
+                padded[n - 1] &= u8::MAX >> (n * 8 - entries.len());
+            }
+            padded.as_ptr()
+        };
+        let shift = _mm256_set1_epi32(31);
+        self.wide(bytes, width, count, &decoder, |c| {
+            // SAFETY: every possible code addresses a complete bitmap word.
+            let word = unsafe { gather::<4>(ptr.cast(), _mm256_srli_epi32::<5>(c)) };
+            _mm256_sllv_epi32(word, _mm256_andnot_si256(c, shift))
+        });
         true
     }
 
@@ -129,7 +98,7 @@ impl Bits<'_> {
     ) {
         // With fewer selected rows than groups, visiting just the occupied
         // groups saves at least one vector probe.
-        let sparse = self.selection.true_count() < self.selection.len().div_ceil(8);
+        let sparse = count < 64 || self.selection.true_count() < self.selection.len().div_ceil(8);
         self.groups(bytes, width, count, |src, rows| {
             let group = |i: usize| {
                 // SAFETY: groups guarantees the decoder's full load window.

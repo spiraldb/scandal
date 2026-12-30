@@ -1,35 +1,52 @@
 //! Write dictionary predicates directly into the compacted output words.
 use vortex_buffer::{
-    BitBuffer, BufferAllocatorRef, BufferMut, collect_bool_word, splice_word_at_bit,
+    BitBuffer, BitBufferView, BufferAllocatorRef, BufferMut, collect_bool_word, splice_word_at_bit,
 };
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
 use super::{IndexSink, IndexStream, selected};
-use crate::kernel::dict_filter::single_exception;
 
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
 pub(super) fn filter(
-    stream: &(impl IndexStream + ?Sized),
+    stream: &impl IndexStream,
     page: &[u8],
     selection: &Mask,
-    entries: &Mask,
+    entries: BitBufferView<'_>,
+    alloc: &BufferAllocatorRef,
+) -> VortexResult<BitBuffer> {
+    if selection.all_true() {
+        collect::<true>(stream, page, selection, entries, alloc)
+    } else {
+        collect::<false>(stream, page, selection, entries, alloc)
+    }
+}
+
+fn collect<const FULL: bool>(
+    stream: &impl IndexStream,
+    page: &[u8],
+    selection: &Mask,
+    entries: BitBufferView<'_>,
     alloc: &BufferAllocatorRef,
 ) -> VortexResult<BitBuffer> {
     let len = selection.true_count();
-    let mut sink = Bits {
+    let mut sink = Bits::<FULL> {
         selection,
         entries,
-        exception: single_exception(entries, len),
+        pending: 0,
+        open: 0,
+        #[cfg(target_arch = "x86_64")]
+        padded: Vec::new(),
         #[cfg(target_arch = "x86_64")]
         vector: is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2"),
         row: 0,
         written: 0,
         words: BufferMut::zeroed_in(len.div_ceil(64), alloc.clone()),
     };
-    stream.write(page, selection.len(), &mut sink)?;
+    stream.write_to(page, selection.len(), &mut sink)?;
+    sink.flush();
     vortex_ensure!(
         sink.row == selection.len() && sink.written == len,
         "wrong decoded page length"
@@ -39,10 +56,13 @@ pub(super) fn filter(
     Ok(BitBuffer::new(bytes.freeze(), len))
 }
 
-struct Bits<'a> {
+struct Bits<'a, const FULL: bool> {
     selection: &'a Mask,
-    entries: &'a Mask,
-    exception: Option<(usize, bool)>,
+    entries: BitBufferView<'a>,
+    pending: u64,
+    open: usize,
+    #[cfg(target_arch = "x86_64")]
+    padded: Vec<u8>,
     #[cfg(target_arch = "x86_64")]
     vector: bool,
     row: usize,
@@ -50,9 +70,10 @@ struct Bits<'a> {
     words: BufferMut<u64>,
 }
 
-impl IndexSink for Bits<'_> {
+impl<const FULL: bool> IndexSink for Bits<'_, FULL> {
     fn skip_unselected(&mut self, count: usize) -> bool {
-        if count <= self.selection.len() - self.row
+        if !FULL
+            && count <= self.selection.len() - self.row
             && selected(self.selection, self.row, count) == 0
         {
             self.row += count;
@@ -61,22 +82,25 @@ impl IndexSink for Bits<'_> {
         false
     }
 
+    #[inline(always)]
     fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
         vortex_ensure!(
             count <= self.selection.len() - self.row,
             "too many dictionary indices"
         );
-        let n = selected(self.selection, self.row, count);
+        let n = if FULL {
+            count
+        } else {
+            selected(self.selection, self.row, count)
+        };
         self.row += count;
-        let end = self.written + n;
-        if n != 0 && (index as usize) < self.entries.len() && self.entries.value(index as usize) {
-            let start = self.written / 64;
-            let last = (end - 1) / 64;
-            self.words[start] |= u64::MAX << (self.written % 64);
-            self.words[start + 1..=last].fill(u64::MAX);
-            self.words[last] &= u64::MAX >> (63 - (end - 1) % 64);
+        let i = index as usize;
+        let start = if FULL { self.row - count } else { self.written };
+        self.written = start + n;
+        // SAFETY: the index was checked against the logical domain.
+        if i < self.entries.len() && unsafe { self.entries.value_unchecked(i) } && n != 0 {
+            self.set_run(start, n);
         }
-        self.written = end;
         Ok(())
     }
 
@@ -102,24 +126,45 @@ impl IndexSink for Bits<'_> {
             "too many dictionary indices"
         );
         let entries = self.entries;
-        let len = entries.len();
-        match entries {
-            Mask::AllFalse(_) => self.append_block(indices, |_| false),
-            Mask::AllTrue(_) => self.append_block(indices, |i| i < len),
-            Mask::Values(v) => match self.exception {
-                Some((hit, true)) => self.append_block(indices, |i| i == hit),
-                Some((miss, false)) => self.append_block(indices, |i| (i != miss) & (i < len)),
-                None => {
-                    let bits = v.bit_buffer();
-                    self.append_block(indices, |i| i < len && bits.value(i))
-                }
-            },
-        }
+        self.append_block(indices, |i| i < entries.len() && entries.value(i));
         Ok(())
     }
 }
 
-impl Bits<'_> {
+impl<const FULL: bool> Bits<'_, FULL> {
+    // Zero words are implicit. Hold the last nonempty word across short
+    // runs, including arbitrarily many misses, until a later hit needs it.
+    #[inline(always)]
+    fn flush(&mut self) {
+        if self.pending != 0 {
+            self.words[self.open] |= self.pending;
+            self.pending = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn set_run(&mut self, start: usize, n: usize) {
+        let word = start / 64;
+        if word != self.open {
+            self.flush();
+            self.open = word;
+        }
+        let offset = start % 64;
+        if n <= 64 - offset {
+            self.pending |= (u64::MAX >> (64 - n)) << offset;
+            return;
+        }
+        self.extend_run(word, offset, start + n);
+    }
+
+    fn extend_run(&mut self, word: usize, offset: usize, end: usize) {
+        self.pending |= u64::MAX << offset;
+        self.flush();
+        self.open = end / 64;
+        self.words[word + 1..self.open].fill(u64::MAX);
+        self.pending = (1u64 << (end % 64)) - 1;
+    }
+
     fn append_block(&mut self, indices: &[u32], lookup: impl Fn(usize) -> bool) {
         self.append_words(
             indices.len(),
@@ -159,7 +204,7 @@ fn extract(mut hits: u64, mut rows: u64) -> u64 {
     hits
 }
 
-impl Bits<'_> {
+impl<const FULL: bool> Bits<'_, FULL> {
     #[inline(always)]
     fn append_words(
         &mut self,
@@ -167,28 +212,26 @@ impl Bits<'_> {
         hits: impl Fn(usize, usize, u64) -> u64,
         compact: impl Fn(u64, u64) -> u64,
     ) {
+        self.flush();
         let start = self.row;
         self.row += count;
         let words = &mut self.words[..];
         let mut written = self.written;
-        match self.selection {
-            Mask::AllFalse(_) => (),
-            Mask::AllTrue(_) => {
-                for i in (0..count).step_by(64) {
-                    let n = (count - i).min(64);
-                    let word = hits(i, n, u64::MAX) & (u64::MAX >> (64 - n));
-                    splice_word_at_bit(words, written, word);
-                    written += n;
-                }
+        if FULL {
+            for i in (0..count).step_by(64) {
+                let n = (count - i).min(64);
+                let rows = u64::MAX >> (64 - n);
+                let word = hits(i, n, rows) & rows;
+                splice_word_at_bit(words, written, word);
+                written += n;
             }
-            Mask::Values(v) => {
-                let rows = v.bit_buffer().as_view().slice(start..self.row);
-                for (i, mask) in rows.chunks().iter_padded().enumerate() {
-                    if mask != 0 {
-                        let word = hits(i * 64, (count - i * 64).min(64), mask);
-                        splice_word_at_bit(words, written, compact(word, mask));
-                        written += mask.count_ones() as usize;
-                    }
+        } else if let Mask::Values(v) = self.selection {
+            let rows = v.bit_buffer().as_view().slice(start..self.row);
+            for (i, mask) in rows.chunks().iter_padded().enumerate() {
+                if mask != 0 {
+                    let word = hits(i * 64, (count - i * 64).min(64), mask);
+                    splice_word_at_bit(words, written, compact(word, mask));
+                    written += mask.count_ones() as usize;
                 }
             }
         }

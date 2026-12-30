@@ -45,6 +45,14 @@ pub trait IndexSink {
 pub trait IndexStream: Debug + Send + Sync + 'static {
     fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()>;
 
+    /// A concrete decoder can inline the sink for the whole stream.
+    fn write_to(&self, page: &[u8], count: usize, sink: &mut impl IndexSink) -> VortexResult<()>
+    where
+        Self: Sized,
+    {
+        self.write(page, count, sink)
+    }
+
     /// One bit per selected code, in source order. Use Mask::AllTrue(count)
     /// for the whole stream. As in eval_codes_mask, invalid codes never match.
     fn filter_codes(
@@ -53,7 +61,24 @@ pub trait IndexStream: Debug + Send + Sync + 'static {
         selection: &Mask,
         entries: &Mask,
         alloc: &BufferAllocatorRef,
-    ) -> VortexResult<BitBuffer> {
+    ) -> VortexResult<BitBuffer>
+    where
+        Self: Sized,
+    {
+        self.filter_bits(page, selection, entries.to_bit_buffer().as_view(), alloc)
+    }
+
+    /// Borrow the dictionary's Boolean array without recounting its bits.
+    fn filter_bits(
+        &self,
+        page: &[u8],
+        selection: &Mask,
+        entries: vortex_buffer::BitBufferView<'_>,
+        alloc: &BufferAllocatorRef,
+    ) -> VortexResult<BitBuffer>
+    where
+        Self: Sized,
+    {
         bits::filter(self, page, selection, entries, alloc)
     }
 }

@@ -32,7 +32,7 @@ use crate::FieldOrdinal;
 use crate::condition::membership::prepare_membership;
 use crate::fields::ScanMasks;
 use crate::kernel::RowSet;
-use crate::kernel::dict_filter::{Codes, eval_codes_mask};
+use crate::kernel::dict_filter::{Entries, EntryMask, eval_codes_mask};
 use crate::plan::BoundFieldExt;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -742,11 +742,11 @@ impl Condition {
             } else {
                 #[cfg(test)]
                 BITMAP_EVALS.set(BITMAP_EVALS.get() + 1);
-                p.filter(&batch(dict.values())?, ctx)?
+                Arc::new(EntryMask::from(p.filter(&batch(dict.values())?, ctx)?))
             };
             let codes = dict.codes();
             let hits = if let Some(runs) = codes.as_opt::<RunEnd>() {
-                let keep = eval_codes_mask(runs.values(), &entries, ctx)?;
+                let keep = eval_codes_mask(runs.values(), &entries.mask, ctx)?;
                 runend_decode_bools(
                     runs.ends().clone().execute::<PrimitiveArray>(ctx)?,
                     BoolArray::from(keep.to_bit_buffer()),
@@ -757,7 +757,7 @@ impl Condition {
                 .execute::<BoolArray>(ctx)?
                 .to_mask_fill_null_false(ctx)?
             } else {
-                eval_codes_mask(Codes::Dictionary(codes), &entries, ctx)?
+                eval_codes_mask(codes, Entries::Dictionary(&entries), ctx)?
             };
             // Null codes have no entry. Test one under the same snapshot.
             if codes.dtype().is_nullable() {

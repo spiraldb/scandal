@@ -4,6 +4,7 @@
 //! Pure synchronous zero-I/O bitset gather kernel for dictionary-encoded filter codes.
 
 use crate::plan::BoundFieldExt;
+use std::sync::OnceLock;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -140,28 +141,45 @@ fn compare_pairs<L: Copy, R: Copy>(
     valid.then(|| Mask::from_buffer(hits))
 }
 
-/// A dictionary supplies the domain for encoded lookups. Arbitrary integers
-/// (including join keys) need a checked gather even for a constant bitmap.
-#[derive(Clone, Copy)]
-pub enum Codes<'a> {
-    Dictionary(&'a ArrayRef),
-    Indices(&'a ArrayRef),
+/// The entry predicate belongs to the dictionary and its snapshot. Raw
+/// integer probes use the mask directly. Encoded codes share one Bool array.
+pub struct EntryMask {
+    pub(crate) mask: Mask,
+    array: OnceLock<ArrayRef>,
 }
 
-impl<'a> From<&'a ArrayRef> for Codes<'a> {
-    fn from(array: &'a ArrayRef) -> Self {
-        Self::Indices(array)
+impl From<Mask> for EntryMask {
+    fn from(mask: Mask) -> Self {
+        Self {
+            mask,
+            array: OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Entries<'a> {
+    Dictionary(&'a EntryMask),
+    Probes(&'a Mask),
+}
+
+impl<'a> From<&'a Mask> for Entries<'a> {
+    fn from(mask: &'a Mask) -> Self {
+        Self::Probes(mask)
     }
 }
 
 /// Null and out-of-range indices never match.
 pub fn eval_codes_mask<'a>(
-    input: impl Into<Codes<'a>>,
-    val_mask: &Mask,
+    codes: &ArrayRef,
+    entries: impl Into<Entries<'a>>,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
-    let input = input.into();
-    let (Codes::Dictionary(codes) | Codes::Indices(codes)) = input;
+    let entries = entries.into();
+    let val_mask = match entries {
+        Entries::Dictionary(e) => &e.mask,
+        Entries::Probes(mask) => mask,
+    };
     let len = codes.len();
     if len == 0 || val_mask.is_empty() || matches!(val_mask, Mask::AllFalse(_)) {
         return Ok(Mask::new_false(len));
@@ -173,20 +191,22 @@ pub fn eval_codes_mask<'a>(
         return codes.validity()?.execute_mask(len, exec_ctx);
     }
 
-    if matches!(input, Codes::Dictionary(_))
+    if matches!(entries, Entries::Dictionary(_))
         && let Some(parts) = codes.as_opt::<Chunked>()
     {
         let mut hits = BitBufferMut::with_capacity_in(len, exec_ctx.allocator().clone());
         for part in parts.iter_chunks() {
-            hits.append_buffer(
-                &eval_codes_mask(Codes::Dictionary(part), val_mask, exec_ctx)?.into_bit_buffer(),
-            );
+            hits.append_buffer(&eval_codes_mask(part, entries, exec_ctx)?.into_bit_buffer());
         }
         return Ok(Mask::from_buffer(hits.freeze()));
     }
-    if matches!(input, Codes::Dictionary(_)) && !codes.is::<Primitive>() {
-        let entries = BoolArray::from(val_mask.to_bit_buffer()).into_array();
-        return DictArray::try_new(codes.clone(), entries)?
+    if let Entries::Dictionary(domain) = entries
+        && !codes.is::<Primitive>()
+    {
+        let values = domain
+            .array
+            .get_or_init(|| BoolArray::from(val_mask.to_bit_buffer()).into_array());
+        return DictArray::try_new(codes.clone(), values.clone())?
             .into_array()
             .execute::<BoolArray>(exec_ctx)?
             .to_mask_fill_null_false(exec_ctx);
