@@ -224,9 +224,25 @@ pub(super) trait Reader {
         } else {
             Truth::ANY
         };
-        let truth = if invert { raw.not() } else { raw };
+        let truth = if raw == Truth::ANY && self.always_null(expr) {
+            Truth::NULL
+        } else if invert {
+            raw.not()
+        } else {
+            raw
+        };
         self.record(group, union, truth, term);
         truth
+    }
+
+    // A strict function returns NULL if any argument is NULL. Keep that
+    // result distinct from false through enclosing NOT, AND and OR.
+    fn always_null(&mut self, expr: &BoundExpression) -> bool {
+        if let Some(i) = self.column(expr) {
+            return self.domain(i).kinds == NULL;
+        }
+        expr.as_scalar().is_some_and(|f| f.signature().is_strict())
+            && expr.children().iter().any(|child| self.always_null(child))
     }
 
     fn operand(&mut self, e: &BoundExpression) -> Option<Domain> {
