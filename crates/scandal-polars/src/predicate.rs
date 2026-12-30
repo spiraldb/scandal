@@ -1,6 +1,7 @@
 //! Bind row-local conjuncts independently. Nested OR and NOT stay atomic.
 mod decimal;
 mod pattern;
+mod search;
 mod temporal;
 
 use crate::DecodeList;
@@ -295,7 +296,14 @@ impl Binder<'_> {
             }
             ("StringExpr", [arg, literal]) => {
                 let s = literal.pointer("/Literal/Scalar/String")?.as_str()?;
-                Some(like(self.lower(arg)?, lit(pattern::pattern(fun, s)?)))
+                let input = self.lower(arg)?;
+                if let Some(pattern) = pattern::pattern(fun, s) {
+                    Some(like(input, lit(pattern)))
+                } else if fun.pointer("/Contains/literal")?.as_bool()? {
+                    None
+                } else {
+                    search::contains(input, s)
+                }
             }
             _ => None,
         }

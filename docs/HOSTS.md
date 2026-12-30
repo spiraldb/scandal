@@ -253,7 +253,7 @@ Polars' Python IO plugin supplies projected names (including predicate inputs),
 a predicate, a prefix length and a batch size hint. The package splits top-level
 row-local conjunctions and retains the original Polars expressions for residuals.
 ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
-intervals, literal Series membership and string tests representable by LIKE.
+intervals, literal Series membership and string tests representable by LIKE. Fixed, valid Rust regex searches run on scan workers. A mandatory literal in a concatenation can rule out a non-match before the full regex runs.
 It binds struct fields, total numeric casts, same-type arithmetic, timezone
 conversions and calendar parts. Decimal thresholds preserve the unscaled
 integer through precision 38 and compare at the stored scale. Float comparisons use canonical NaNs and equal

@@ -180,7 +180,7 @@ class Scan(unittest.TestCase):
         )
         terms = [
             col("x") < Decimal("2.3"),
-            col("s").str.contains("a.*b"),
+            col("s").str.len_bytes() > 0,
             col("s").is_in(["a_b", "a\nb", "xyz", None]),
             col("x").cast(pl.Decimal(38, 2)).is_between(Decimal("-2"), Decimal("3")),
             col("s").str.contains("(?s)a.*b"),

@@ -30,6 +30,7 @@ class Predicates(unittest.TestCase):
         ]
         cls.frame = pl.DataFrame({
             "id": range(6),
+            "s": ["αβz", "βz", "a\nz", "a.z", "α\nβz", None],
             "small": pl.Series([32767, -32768, -1, 0, 1, None], dtype=pl.Int16),
             "f": [0.0, -0.0, 2.0, float("nan"), None, 1.0],
             "nested": [None, {"x": 0}, {"x": 1}, {"x": 1}, None, {"x": None}],
@@ -109,6 +110,12 @@ class Predicates(unittest.TestCase):
             predicate = day < date(2020, 1, 1)
             assert_frame_equal(scandal.scan_parquet(path).filter(predicate).collect(),
                                pl.scan_parquet(path).filter(predicate).collect())
+
+    def test_regex_contains(self):
+        for pattern in ["[αa].*z", "α.*z|βz", "a.*z", "(?s)a.*z", "^(?:α|β)+z$"]:
+            expr = col("s").str.contains(pattern)
+            self.check(expr)
+            self.check(~expr)
 
     def test_oversized_regex(self):
         path = self.path.parent / "regex.parquet"
