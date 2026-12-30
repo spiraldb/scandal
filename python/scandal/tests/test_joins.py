@@ -194,6 +194,23 @@ class Joins(unittest.TestCase):
                 self.assertEqual({source for source, _ in probes}, {a._io_source, b._io_source})
                 self.assertEqual(len({key for _, key in probes}), 2)
 
+    def test_producer_chunks(self):
+        path = self.root / "chunks.parquet"
+        frame = pl.DataFrame({
+            "k": range(29),
+            "s": [None if i % 3 == 0 else f"out of line value {i}" for i in range(29)],
+            "d": [Decimal(i).scaleb(-2) for i in range(29)],
+        })
+        frame.write_parquet(path, row_group_size=5)
+        table = scandal.scan_parquet(path)._io_source._scandal_table
+        keys = scandal._native.Keys()
+        stream = table.scan(None, [], None, 3, ([], [("k", keys)]))
+        batches = list(iter(lambda: stream.next_batch(10), None))
+        del stream
+        frames = [pl.DataFrame(batch) for batch in batches]
+        self.assertTrue(all(df.height >= 10 for df in frames[:-1]))
+        assert_frame_equal(pl.concat(frames), frame)
+
     def test_publication(self):
         # Drive real IO iterators in a known order to exercise EOF and drop,
         # independent of which input the join samples first.

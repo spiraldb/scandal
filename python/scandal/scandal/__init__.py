@@ -59,7 +59,7 @@ def _scan(name, paths, storage=None, constants=None, **options):
 
     schema = pl.Schema({height: pl.Null, **data_schema})
 
-    def batches(columns, predicate, n_rows, joins):
+    def batches(columns, predicate, n_rows, joins, batch_size):
         include_height = columns is None or height in columns
         if columns is not None:
             physical = [c for c in columns if c != height]
@@ -74,7 +74,10 @@ def _scan(name, paths, storage=None, constants=None, **options):
                 terms = [predicate]
         encoded = [_encode(term) for term in terms]
         stream = table.scan(physical, encoded, n_rows, None, joins.links() if joins else None)
-        frames = (pl.DataFrame(batch) for batch in stream)
+        chunks = stream
+        if batch_size and joins and joins.builds and not stream.residual:
+            chunks = iter(lambda: stream.next_batch(batch_size), None)
+        frames = (pl.DataFrame(batch) for batch in chunks)
         if include_height:
             index = 0 if columns is None else columns.index(height)
             frames = (
@@ -104,7 +107,7 @@ def _scan(name, paths, storage=None, constants=None, **options):
             yield pl.concat([empty, *frames], rechunk=False).filter(predicate)
 
     def source(columns, predicate, n_rows, batch_size, joins=None):
-        for batch in batches(columns, predicate, n_rows, joins):
+        for batch in batches(columns, predicate, n_rows, joins, batch_size):
             yield from _options.slices(batch, batch_size)
 
     source._scandal_table = table

@@ -1,9 +1,11 @@
 //! Polars owns the Python Expr and consumes the Arrow C Data Interface.
 use std::sync::{Arc, OnceLock};
 
-use arrow::array::ArrayRef;
+use arrow::array::{ArrayRef, AsArray};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
+use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::ipc::reader::StreamReader;
+use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -16,6 +18,7 @@ use scandal_polars::{
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
+use vortex::error::VortexResult;
 use vortex_session::VortexSession;
 
 mod allocator;
@@ -90,6 +93,20 @@ impl Batch {
     }
 }
 
+/// A Polars batch can span several independently decoded Arrow chunks.
+#[pyclass(frozen)]
+struct Chunks(Vec<RecordBatch>);
+
+#[pymethods]
+impl Chunks {
+    fn __arrow_c_stream__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        let reader =
+            RecordBatchIterator::new(self.0.clone().into_iter().map(Ok), self.0[0].schema());
+        let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+        PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
+    }
+}
+
 #[pyclass]
 struct Stream(Batches);
 
@@ -117,6 +134,24 @@ impl Stream {
         py.detach(|| self.0.take_next())
             .map(|batch| batch.map(Batch))
             .map_err(scan_error)
+    }
+
+    /// Drain a producer up to the requested morsel size without reacquiring
+    /// the GIL or asking the join to consume each fragment first.
+    fn next_batch(&mut self, py: Python<'_>, rows: usize) -> PyResult<Option<Chunks>> {
+        py.detach(|| -> VortexResult<_> {
+            let mut chunks = Vec::new();
+            let mut remaining = rows;
+            while let Some(array) = self.0.take_next()? {
+                chunks.push(RecordBatch::from(array.as_struct()));
+                remaining = remaining.saturating_sub(array.len());
+                if remaining == 0 {
+                    break;
+                }
+            }
+            Ok((!chunks.is_empty()).then_some(Chunks(chunks)))
+        })
+        .map_err(scan_error)
     }
 
     fn stats(&self) -> (u64, u64, u64, u64, u64) {
