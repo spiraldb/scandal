@@ -274,7 +274,13 @@ impl File {
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
         let mut owed = Order::new();
         let mut rates = SmallVec::<[History; 8]>::new();
-        let charge = |columns: &[usize], step: &mut Test| {
+        let proofs = self.proofs.load();
+        let needed = |id: ConditionId| {
+            state
+                .0
+                .difference(&proofs.as_ref().unwrap()[id.0 as usize].0.accept)
+        };
+        let charge = |columns: &[usize], rows: &RowSet, step: &mut Test| {
             let mut work = Trip::default();
             for &col in columns {
                 let column = &self.cols[col];
@@ -283,7 +289,7 @@ impl File {
                 let mut decode = 0.;
                 for offset in unopened(&column.2[first..=last]) {
                     let j = first + offset;
-                    if !state.0.overlaps_range(column.2[j].rows.clone()) {
+                    if !rows.overlaps_range(column.2[j].rows.clone()) {
                         continue;
                     }
                     decode += cpu(Goal::Open(column.0));
@@ -314,11 +320,9 @@ impl File {
             work
         };
         let span = &self.strips[i].0;
-        let full = state.0.len() == span.end - span.start;
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
             let rate = book[&Work(Goal::Test(id))].get(test.revision());
-            state.2[id.0 as usize].generation = rate.version;
             // Until both sides have a price, keep trying the test.
             // A measured zero cut cannot save even an unknown host cost.
             let priced = rate.trials > 0 && (host.is_some() || rate.observed().0 == 0.);
@@ -328,14 +332,16 @@ impl File {
             } else {
                 rate.rejection()
             };
+            let rows = needed(id);
             let mut step = Test {
-                cpu: rate.test_ns(full) / workers * state.0.len() as f64,
+                cpu: rate.test_ns(rows.len() == span.end - span.start) / workers
+                    * rows.len() as f64,
                 cut,
                 reject,
                 guarded: test.must_follow().contains(&first),
                 ..Default::default()
             };
-            let work = charge(&test.input.columns, &mut step);
+            let work = charge(&test.input.columns, &rows, &mut step);
             if advice && priced {
                 optional.push((k, rate));
             } else if !(test.is_advice() && required && work.slots > 0) {
@@ -350,7 +356,7 @@ impl File {
             ..Test::default()
         };
         let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();
-        charge(&columns, &mut delivery);
+        charge(&columns, &state.0, &mut delivery);
         steps.push(delivery);
         let mut order = rank(&steps, owed);
         advise(&mut steps, &mut order, &mut optional);
@@ -367,6 +373,9 @@ impl File {
             {
                 continue;
             }
+            let Some(bounds) = needed(id).bounds() else {
+                continue;
+            };
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
@@ -384,8 +393,7 @@ impl File {
                 }
                 let mut offer = |map: Option<(usize, usize)>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
-                    let history =
-                        d.program.rates[&ProofRate(key)].get(state.2[id.0 as usize].generation);
+                    let history = d.program.rates[&ProofRate(key)].get(rates[k].version);
                     let joined =
                         map.is_some_and(|(j, k)| maps[j].cold[k].buyer.lock().strong_count() != 0);
                     let mut trip = price.inputs(args, now);
@@ -464,8 +472,8 @@ impl File {
                 head = order[0];
             }
             if head == state.1.len() {
-                for &id in &state.1 {
-                    book[&Work(Goal::Test(id))].skip(state.2[id.0 as usize].generation);
+                for (&id, rate) in state.1.iter().zip(&rates) {
+                    book[&Work(Goal::Test(id))].skip(rate.version);
                 }
                 state.1.clear();
                 return Some((head, ticket));

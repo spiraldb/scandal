@@ -1079,7 +1079,7 @@ fn zones_outside_the_buyers_rows_reach_sibling_conditions() -> VortexResult<()> 
         .bounds
         .push((0..2, vec![(0, zones, Kind::TreeZones)]));
     let proof = program.judge(&mut tables)?;
-    assert_eq!(proof.1[1].2.len(), 1);
+    assert_eq!(proof[1].0.reject.len(), 1);
     Ok(())
 }
 
@@ -1110,42 +1110,30 @@ fn maps_retire_by_range() -> VortexResult<()> {
 }
 
 #[test]
-fn tighter_advice_revisits_the_old_catalog_rejection() -> VortexResult<()> {
-    let plan = table(vec![ints([2, 4], &[2], 1)]);
-    let bound = Arc::new(AtomicI64::new(2));
-    let source = bound.clone();
-    let hint = dynamic(
-        CompareOperator::Gt,
-        move || Some(source.load(Relaxed).into()),
-        DType::Primitive(PType::I64, NonNullable),
-        true,
-        vortex_expr::col("a"),
-    );
-    let query = Query {
-        filter: None,
-        rows: None,
-        ordered: false,
-        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
-        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
-    };
-    let program = Program::new(plan, query, crate::session::new_scan_session())?;
+fn only_the_catalog_rejection_survives_retirement_and_tightening() -> VortexResult<()> {
+    let (program, bound) = moving_bound(table(vec![ints([4, 2], &[2], 1)]), 4)?;
     let mut tables = plan::Tables::default();
     let ty = DType::Primitive(PType::I64, NonNullable);
-    program.judge(&mut tables)?;
-    // Catalog bytes stay in the catalog scope. Only the conclusion is installed locally.
-    Arc::make_mut(&mut tables.answers).1[0].2 = RowSet::from_range(0..1);
-    bound.store(3, Relaxed);
+    // A catalog zone starts before this file. Once it retires, only the verdict remains.
     let zones = Arc::new(ZoneTable::from_zones(
         ty,
-        [1, 2].into(),
-        &[2_i64, 4].map(|v| Zone::from_constant(&v.into(), 1)),
+        [2, 3].into(),
+        &[
+            Zone::from_constant(&4_i64.into(), 2),
+            Zone::from_constant(&2_i64.into(), 1),
+        ],
         &mut program.ctx.clone(),
     )?);
     tables
         .bounds
-        .push((0..2, vec![(0, zones, Kind::TreeZones)]));
+        .push_at((0..2, vec![(0, zones, Kind::TreeZones)]), 1);
+    let first = program.judge(&mut tables)?;
+    assert_eq!(first[0].0.accept, RowSet::from_range(1..2));
+    tables.bounds.retire(&(0..2));
+    bound.store(3, Relaxed);
     let proof = program.judge(&mut tables)?;
-    assert_eq!(proof.1[0].2.len(), 1);
+    assert_eq!(proof[0].0.reject, RowSet::from_range(0..1));
+    assert!(proof[0].0.accept.is_empty());
     Ok(())
 }
 

@@ -71,7 +71,6 @@ pub(super) struct File {
     remaining: AtomicUsize,
     inputs: Vec<Vec<PlanInputs>>,
     selected: Option<RowSet>,
-    conditions: usize,
     ranked: bool,
     pub(super) scope: Scope,
 }
@@ -232,10 +231,19 @@ impl Scheduler {
         let opening = self.opening[g].lock().take();
         let (opening, mut tables) = match opening {
             Some((root, args, scope, t)) => (Some((root, args, scope)), *t),
-            None => (None, plan::Tables::default()),
+            None => (
+                None,
+                plan::Tables {
+                    catalog: Some(self.groups[g].clone()),
+                    ..Default::default()
+                },
+            ),
         };
         let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty)
-            || catalog.excludes(program, base..end, &mut tables)?;
+            || program
+                .judge(&mut tables)?
+                .iter()
+                .any(|(proof, ..)| proof.reject.len() == end - base);
         if !skip {
             for key in catalog.scope.orders() {
                 tables.declare(program, 0..end - base, key);
@@ -617,7 +625,6 @@ impl Scheduler {
             strips,
             proofs,
             selected: selected_rows,
-            conditions: program.query.conditions.iter().count(),
             ranked: self.top.is_some(),
             scope,
         });
@@ -671,7 +678,7 @@ impl File {
                     rows: range,
                     claim: OnceLock::new(),
                 },
-                state: Mutex::new((live, vec![], vec![Seen::default(); self.conditions], None)),
+                state: Mutex::new((live, vec![], vec![], None)),
                 // The final selection is one more input to the projection.
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
@@ -788,8 +795,7 @@ impl File {
         push: &SendWork<'_>,
         fields: &mut Fields,
     ) -> VortexResult<()> {
-        let (program, goal) = (&d.program, Goal::Visible);
-        let tests = &program.query.conditions;
+        let goal = Goal::Visible;
         // A hint can shrink a selection, but the ordinary admission
         // window already bounds that risk. Only an ordered cutoff
         // can make the next stretch unnecessary by position alone.
@@ -806,25 +812,8 @@ impl File {
                 return Ok(());
             }
 
-            tests.refresh();
-            let version = d.proof_version();
-            // A new filter generation can rule out different pages using the same tables.
-            let mut proofs = self.proofs.load_full().unwrap();
-            if proofs.0 != version {
-                let mut tables = self.tables.lock();
-                proofs = program.judge(&mut tables)?;
-                self.proofs.store(Some(proofs.clone()));
-            }
             let mut state = self.strip(i).state.lock();
-            for (id, accept, reject) in &proofs.1 {
-                state.2[id.0 as usize].generation = tests.get(*id).revision();
-                state.0 = state.0.difference(reject);
-                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
-                    state.1.push(*id)
-                }
-            }
-
-            // A prediction can shorten this refill. Only host pulls and makers spend.
+            let proofs = self.review(d, i, &mut state, false)?;
             room = room.saturating_sub(self.install(d, i, &state.1)?);
             drop(state);
             // Planning walks each stretch once, including on a reordered visit.
@@ -857,7 +846,7 @@ impl File {
                 d.advance(self.g + 1, expose)
             }
 
-            self.choose(d, push, fields, goal == Goal::Rank, i, None)?;
+            self.choose(d, push, fields, false, i, Some(proofs))?;
             if self.visits.get().is_some() {
                 break;
             }
@@ -1077,34 +1066,31 @@ impl File {
                         continue;
                     }
                     let state = &self.strip(i).state;
+                    let c = tests.get(id);
+                    if c.is_advice() {
+                        tests.refresh();
+                    }
                     let facts = self.proofs.load();
-                    let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
-                    let live = state.lock().0.clone();
-                    let under = live.difference(accepted);
-                    if under.is_empty() {
-                        self.choose(
-                            d,
-                            push,
-                            fields,
-                            goal == Goal::Rank,
-                            i,
-                            Some(accepted.clone()),
-                        )?;
+                    let (proof, search, _) = &facts.as_ref().unwrap()[id.0 as usize];
+                    let mut guard = state.lock();
+                    // A tighter bound may need pages omitted by the old proof.
+                    if guard.2[id.0 as usize].generation != c.revision() {
+                        drop(guard);
+                        self.choose(d, push, fields, false, i, None)?;
                         continue;
                     }
-                    let c = tests.get(id);
-                    let version = c.revision();
-                    let before =
-                        std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
+                    guard.0 = guard.0.difference(&proof.reject);
+                    let under = guard.0.difference(&proof.accept);
+                    drop(guard);
+                    if under.is_empty() {
+                        self.choose(d, push, fields, false, i, None)?;
+                        continue;
+                    }
                     let hits = match program.test_rows(
-                        (
-                            id,
-                            facts.as_ref().unwrap().2[id.0 as usize].as_ref(),
-                            ticket,
-                        ),
+                        (id, search.as_ref(), ticket),
                         self,
                         self.strip(i),
-                        (&under, version > before && under.len() == live.len()),
+                        &under,
                         seat,
                         now,
                     ) {
@@ -1123,14 +1109,10 @@ impl File {
                     if c.is_advice() {
                         program.publish_samples(&mut seat.2);
                     }
-                    self.choose(
-                        d,
-                        push,
-                        fields,
-                        goal == Goal::Rank,
-                        i,
-                        Some(hits.union(accepted)),
-                    )?
+                    let mut guard = state.lock();
+                    guard.0 = guard.0.intersect(&hits.union(&proof.accept));
+                    drop(guard);
+                    self.choose(d, push, fields, false, i, None)?
                 }
                 Goal::Advice => {
                     let state = self.current(d, goal, i, seat, now)?;
@@ -1167,6 +1149,9 @@ impl File {
                         &mut self.current(d, goal, i, seat, now)?.0,
                         RowSet::empty(),
                     );
+                    if d.streaming() && d.speculative {
+                        self.retire_maps(i, i + 1);
+                    }
                     if !self.ranked && self.requested(&self.strip(i).decision.rows) {
                         let lost = self.strip(i).ahead.lock().take() == Some(true);
                         d.resize_window(lost);

@@ -148,7 +148,7 @@ impl Program {
         (id, search, ticket): (ConditionId, Option<&crate::condition::Search>, &Ticket),
         file: &File,
         strip: &Strip,
-        (under, late): (&RowSet, bool),
+        under: &RowSet,
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
     ) -> VortexResult<RowSet> {
@@ -210,13 +210,6 @@ impl Program {
             evaluated = batch.len() as u64;
             under.try_intersect_by_rank(&self.test_batch(id, file, strip, under, batch)?)?
         };
-        if c.is_advice()
-            && late
-            && hits.is_empty()
-            && let Some(lost) = strip.ahead.lock().as_mut()
-        {
-            *lost = true;
-        }
         Event::values_tested.add(evaluated);
         let (n, cut, full, ns) = (
             under.len(),
@@ -234,6 +227,66 @@ impl Program {
     }
 }
 impl File {
+    /// Apply exclusions before deciding which surviving rows still need a test.
+    pub(super) fn review(
+        &self,
+        d: &Scheduler,
+        i: usize,
+        state: &mut Facts,
+        late: bool,
+    ) -> VortexResult<Arc<Answers>> {
+        let tests = &d.program.query.conditions;
+        tests.refresh();
+        let mut proofs = self.proofs.load_full().unwrap();
+        if late
+            && tests
+                .iter()
+                .zip(&state.2)
+                .all(|(c, seen)| c.revision() == seen.generation)
+        {
+            return Ok(proofs);
+        }
+        if tests
+            .iter()
+            .zip(proofs.iter())
+            .any(|(c, (p, ..))| c.revision() != p.generation)
+        {
+            let mut tables = self.tables.lock();
+            proofs = d.program.judge(&mut tables)?;
+            self.proofs.store(Some(proofs.clone()));
+        }
+        let (live, pending, seen, _) = state;
+        for (proof, ..) in proofs.iter() {
+            *live = live.difference(&proof.reject);
+        }
+        pending.retain(|id| !live.difference(&proofs[id.0 as usize].0.accept).is_empty());
+        let first = seen.is_empty();
+        seen.resize(tests.len(), Seen::default());
+        for (c, (proof, ..)) in tests.iter().zip(proofs.iter()) {
+            let mark = &mut seen[c.id().0 as usize];
+            if !first && mark.generation == proof.generation {
+                continue;
+            }
+            let needed = live.difference(&proof.accept);
+            if !needed.is_empty() && c.is_usable() && !pending.contains(&c.id()) {
+                if late
+                    && !c.input.columns.iter().all(|&col| {
+                        self.live_pages(col, &self.strips[i].0, &needed)
+                            .all(|j| self.cols[col].2[j].get().is_some())
+                    })
+                {
+                    continue;
+                }
+                pending.push(c.id());
+                if !first && !late {
+                    self.install(d, i, &[c.id()])?;
+                }
+            }
+            mark.generation = proof.generation;
+        }
+        Ok(proofs)
+    }
+
     pub(super) fn current(
         &self,
         d: &Scheduler,
@@ -244,35 +297,18 @@ impl File {
     ) -> VortexResult<parking_lot::MutexGuard<'_, Facts>> {
         // Payload pages can race to apply the same update. The version
         // and its survivors change together, under this stretch alone.
-        let cols = &self.cols;
         let strip = self.strip(i);
         let mut facts = strip.state.lock();
-        if d.top.is_some()
+        if !d.speculative
+            || d.top.is_some()
             || (goal != Goal::Advice && strip.decision.decided().is_none())
             || facts.0.is_empty()
         {
             return Ok(facts);
         }
-        let rows = &strip.decision.rows;
-        d.program.query.conditions.refresh();
-        for c in d.program.query.conditions.iter().filter(|c| c.is_advice()) {
-            let index = c.id().0 as usize;
-            let version = c.revision();
-            if version <= facts.2[index].generation || !c.is_usable() {
-                continue;
-            }
-            if c.input.columns.iter().all(|&i| {
-                self.live_pages(i, rows, &facts.0)
-                    .all(|j| cols[i].2[j].get().is_some())
-            }) {
-                facts.2[index] = Seen {
-                    generation: version,
-                    ..Default::default()
-                };
-                facts.1.push(c.id());
-            }
-        }
-        if facts.1.is_empty() {
+        let before = facts.0.len();
+        let proofs = self.review(d, i, &mut facts, true)?;
+        if facts.1.is_empty() && facts.0.len() == before {
             return Ok(facts);
         }
         while !facts.1.is_empty() && !facts.0.is_empty() {
@@ -283,19 +319,27 @@ impl File {
                 break;
             }
             let id = facts.1.remove(best);
-            facts.0 = d.program.test_rows(
-                (
-                    id,
-                    d.program.query.conditions.get(id).search().as_ref(),
-                    &ticket,
-                ),
+            let (proof, search, _) = &proofs[id.0 as usize];
+            let under = facts.0.difference(&proof.accept);
+            if under.is_empty() {
+                continue;
+            }
+            let hits = d.program.test_rows(
+                (id, search.as_ref(), &ticket),
                 self,
                 strip,
-                (&facts.0, true),
+                &under,
                 seat,
                 now,
             )?;
+            facts.0 = facts.0.intersect(&hits.union(&proof.accept));
             d.records.late(seat);
+        }
+        d.records.late_rejections(before - facts.0.len());
+        if facts.0.is_empty()
+            && let Some(lost) = strip.ahead.lock().as_mut()
+        {
+            *lost = true;
         }
         // Other stretches can use the observed selectivity while this
         // one waits for its payload.

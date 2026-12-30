@@ -3,6 +3,16 @@
 use super::*;
 
 impl File {
+    pub(super) fn retire_maps(&self, start: usize, end: usize) {
+        for j in start..end {
+            for maps in self.maps(j) {
+                if maps.left.fetch_sub(1, AcqRel) == 1 {
+                    self.tables.lock().bounds.retire(&maps.range);
+                }
+            }
+        }
+    }
+
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
         push(((self.g, op), None), r)
     }
@@ -42,7 +52,7 @@ impl File {
         fields: &mut Fields,
         ranked: bool,
         i: usize,
-        hits: Option<RowSet>,
+        proofs: Option<Arc<Answers>>,
     ) -> VortexResult<()> {
         let program = &d.program;
         let Strip {
@@ -54,9 +64,10 @@ impl File {
         if strip.decided().is_some() {
             return Ok(());
         }
-        if let Some(hits) = hits {
-            state.0 = state.0.intersect(&hits);
-        }
+        let proofs = match proofs {
+            Some(proofs) => proofs,
+            None => self.review(d, i, &mut state, false)?,
+        };
         while !state.0.is_empty() && !state.1.is_empty() {
             let Some((best, ticket)) = self.pick(d, i, &mut state, Some(fields)) else {
                 return Ok(());
@@ -82,9 +93,7 @@ impl File {
             {
                 continue;
             }
-            let needed = state
-                .0
-                .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+            let needed = state.0.difference(&proofs[id.0 as usize].0.accept);
             drop(state);
             return self.require(
                 d,
@@ -334,13 +343,8 @@ impl File {
         drop(state);
         drop(cancelled);
         drop(replaced);
-        let end = if last { self.by_strip.len() } else { i + 1 };
-        for j in i..end {
-            for maps in self.maps(j) {
-                if maps.left.fetch_sub(1, AcqRel) == 1 {
-                    self.tables.lock().bounds.retire(&maps.range);
-                }
-            }
+        if !d.streaming() || !d.speculative {
+            self.retire_maps(i, if last { self.by_strip.len() } else { i + 1 });
         }
         for (col, run) in ready {
             for j in run {

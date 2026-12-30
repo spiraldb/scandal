@@ -170,9 +170,12 @@ use std::collections::BTreeMap;
 pub(crate) type Op = ((usize, Goal), Ticket);
 type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
 type Delivery = (Batch, Vec<Backing>, f64);
-type Tests = Vec<(ConditionId, RowSet, RowSet)>;
-
-type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
+// The verdict, ordered search and next table for each condition.
+type Answers = Vec<(
+    crate::condition::Conclusion,
+    Option<crate::condition::Search>,
+    usize,
+)>;
 mod catalog;
 
 use crate::execution::Question::ProofRate;
@@ -467,15 +470,6 @@ impl Drop for Scheduler {
 }
 
 impl Scheduler {
-    fn proof_version(&self) -> u64 {
-        self.program
-            .query
-            .conditions
-            .iter()
-            .map(|c| c.revision())
-            .sum()
-    }
-
     fn spans(&self, per_file: usize) -> usize {
         if self.until.load(Acquire) != u64::MAX {
             return self.ranked_prefix.load(Relaxed);
