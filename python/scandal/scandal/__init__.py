@@ -124,12 +124,9 @@ def _scan(name, paths, storage=None, constants=None, **options):
         if (order := table.sorted) is not None:
             key, descending, last = order
             frame = frame.set_sorted(key, descending=descending, nulls_last=last)
-        return ScanFrame.source(frame, data_schema)
+        return frame
 
-    result = fresh()
-    result._io_source = source
-    result._fresh = fresh
-    return result
+    return ScanFrame.source(fresh, data_schema, source)
 
 
 def _auto_provider(paths, settings):

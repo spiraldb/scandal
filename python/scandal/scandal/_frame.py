@@ -67,8 +67,10 @@ class ScanFrame(pl.LazyFrame):
         return groups
 
     @classmethod
-    def source(cls, frame, schema):
-        result = cls._from_pyldf(frame._ldf)
+    def source(cls, fresh, schema, source):
+        result = cls._from_pyldf(fresh()._ldf)
+        result._fresh = fresh
+        result._io_source = source
         result._source_schema = schema
         result._ranked = False
         result._joins = False
@@ -101,13 +103,15 @@ class ScanFrame(pl.LazyFrame):
         # Two bare leaves can have independent predicates in each join.
         # Reuse their bound snapshots, giving each occurrence a callback.
         # A derived input can share an entire subplan, including its scan.
-        if (self._source_schema is not None and isinstance(other, ScanFrame)
-                and other._source_schema is not None):
-            result = pl.LazyFrame.join(self._fresh(), other._fresh(), on, how, **options)
+        eligible = (self._joins is not None and isinstance(other, ScanFrame)
+                    and other._joins is not None and options.get("validate", "m:m") == "m:m")
+        if (eligible and self is not other and how in ("inner", "semi", "anti", "left", "right")
+                and self._source_schema is not None and other._source_schema is not None):
+            joined = self._fresh().join(other._fresh(), on, how, **options)
+            result = ScanFrame._from_pyldf(joined._ldf)
         else:
             result = super().join(other, on, how, **options)
-        if (self._joins is not None and isinstance(other, ScanFrame)
-                and other._joins is not None and options.get("validate", "m:m") == "m:m"):
+        if eligible:
             result._joins = True
         left = options.get("left_on", on)
         right = options.get("right_on", on)

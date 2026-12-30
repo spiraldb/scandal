@@ -2,6 +2,7 @@
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::{ArrayRef, AsArray};
+use arrow::datatypes::Schema;
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::ipc::reader::StreamReader;
@@ -94,13 +95,27 @@ impl Batch {
 
 /// A Polars batch can span several independently decoded Arrow chunks.
 #[pyclass(frozen)]
-struct Chunks(Vec<RecordBatch>);
+struct Chunks(Vec<ArrayRef>);
 
 #[pymethods]
 impl Chunks {
-    fn __arrow_c_stream__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
-        let reader =
-            RecordBatchIterator::new(self.0.clone().into_iter().map(Ok), self.0[0].schema());
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        if requested_schema.is_some() {
+            return Err(PyValueError::new_err("schema conversion unsupported"));
+        }
+        // Let the Arrow reader construct each record as Polars pulls it.
+        let schema = Schema::new(self.0[0].as_struct().fields().clone());
+        let batches = self
+            .0
+            .clone()
+            .into_iter()
+            .map(|a| Ok(RecordBatch::from(a.as_struct())));
+        let reader = RecordBatchIterator::new(batches, Arc::new(schema));
         let stream = FFI_ArrowArrayStream::new(Box::new(reader));
         PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
     }
@@ -139,14 +154,7 @@ impl Stream {
     /// the GIL or asking the join to consume each fragment first.
     fn next_batch(&mut self, py: Python<'_>, rows: usize) -> PyResult<Option<Chunks>> {
         let arrays = py.detach(|| self.0.take_group(rows)).map_err(scan_error)?;
-        Ok((!arrays.is_empty()).then(|| {
-            Chunks(
-                arrays
-                    .iter()
-                    .map(|a| RecordBatch::from(a.as_struct()))
-                    .collect(),
-            )
-        }))
+        Ok((!arrays.is_empty()).then_some(Chunks(arrays)))
     }
 
     fn stats(&self) -> (u64, u64, u64, u64, u64) {

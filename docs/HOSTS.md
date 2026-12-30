@@ -234,7 +234,11 @@ Retained reads and output buffers use the session allocator supplied by Polars. 
 a read only when ready to perform it. Polars calls one generator serially per scan.
 Workers can scan and export concurrently, with one pending batch per seat.
 The iterator restores sequence order and cancels the scan on drop. Binding,
-starting a scan and waiting for batches release the GIL.
+starting a scan and waiting for batches release the GIL. For join producers
+without residuals, one pull groups complete Arrow chunks until the batch
+hint is reached or the scan ends. The group can exceed the hint by part of
+one chunk. Polars imports the chunks through the Arrow C Stream Interface.
+The plugin slices the result to the requested size without copying values.
 
 DataFusion and Polars use [scandal-store](../crates/scandal-store) for range
 reads, version checks and asynchronous table lookups. Local Polars scans
@@ -261,8 +265,10 @@ evaluates residuals on all required rows before applying that mask.
 
 The plugin slices oversized output batches after Arrow export and residual
 evaluation. This preserves the scan's page boundaries. Polars 2.2 has no row
-estimate slot on the Python source. Its external readers can supply exact
-file heights for slicing and counting.
+estimate slot or runtime join filter input on the Python source. Its external
+readers can supply exact file heights for slicing and counting. The streaming
+batch reader consumes one Python iterator per source through a serial port.
+It has no interface for independent, sequenced Arrow pulls by pipeline.
 
 For a height-only query Polars keeps the first field in the source schema. A
 private Null field occupies that position and is dropped from the public frame.
@@ -311,16 +317,20 @@ every join uses `validate="m:m"`. Row indices, unions and unknown provenance
 disable the rule.
 
 The IO plugin uses `LazyFrame._scan_python_function` with a callable that
-Polars can copy through its binary plan codec. Each collection gets a private
-callback per binding. The callback retains the bound table. Shared scans can
-use advice valid for every occurrence and never publish a branch's subset.
-A prefix or residual predicate disables transfer on that scan.
+Polars can copy through its binary plan codec. When two distinct direct
+scans join with transferable semantics, each occurrence gets its own callback
+on the original bound table. This lets Polars push separate predicates into
+different joins on the same table. The collection keeps its advice private.
+Shared scans use advice valid for every occurrence and never publish a
+branch's subset. A prefix or residual predicate disables transfer on that scan.
 
 After successful exhaustion a scan publishes a bit set or conservative range
 as `Wanted::Candidates`. Projected keys and payload can travel together while
 a partner runs. ScanDAL prices published advice on the remaining work and
-can recheck decoded keys before delivery. Null probes always survive.
-Polars owns the join, tuple equality and requested order.
+can recheck decoded keys before delivery. Advice arriving during a pull also
+narrows the keys that group contributes to outgoing sets. Earlier groups stay
+in the set. No scan waits for advice. Null probes always survive. Polars owns
+the join, tuple equality and requested order.
 
 - **Automatic on `ScanFrame`:**
   - Ordinary `lf.collect()` on Polars’ built-in local engines (`auto`, `streaming`, `in-memory`) inspects direct ranking chains (`sort(...).head(n)`, `top_k`, `bottom_k`, optionally under simple projection) and pushes them to ScanDAL Top-N. Background collection, custom engines, callbacks, and functions returning the base `pl.LazyFrame` bypass this check; no Polars class is modified. Use `lf.as_polars()` for APIs such as `pl.align_frames` that require the exact Polars class.
