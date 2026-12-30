@@ -267,3 +267,66 @@ fn aliases_preserve_column_bindings() -> VortexResult<()> {
     assert!(format!("{plan:?}").contains("Grouped Keys"), "{plan:?}");
     Ok(())
 }
+
+#[test]
+fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    conn.query(
+        "CREATE TABLE native AS SELECT i AS id, NULL::INTEGER AS x, NULL::VARCHAR AS method, \
+         1000::INTEGER AS number FROM range(4096) t(i)",
+    )?;
+    let path = dir.path().display();
+    for format in ["parquet", "vortex"] {
+        for i in 0..2 {
+            conn.query(&format!(
+                "COPY (SELECT * FROM native WHERE id % 2 = {i}) TO '{path}/{i}.{format}' (FORMAT {format})"
+            ))?;
+        }
+        let source = format!("scandal_{format}('{path}/*.{format}')");
+        for filter in [
+            "x = 1",
+            "x <> 1",
+            "x < 1",
+            "x <= 1",
+            "x > 1",
+            "x >= 1",
+            "x BETWEEN 1 AND 2",
+            "x IN (1, 3, 5)",
+            "method LIKE 'G%T'",
+            "method ILIKE 'g%t'",
+            "NOT (method ILIKE 'g%t')",
+            "NOT (x IS NULL)",
+            "x = 1 OR method ILIKE 'g%t'",
+            "id % 3 = 1 AND x = 1",
+            "CAST(number AS TINYINT) < 0 AND method = 'GET'",
+        ] {
+            let sql = format!("EXPLAIN ANALYZE SELECT id FROM {source} WHERE {filter}");
+            let result = rows(&conn, &sql)?;
+            let super::ExtractedValue::Varchar(plan) = &result[0][1] else {
+                return Err(super::vortex_err!("missing analyzed plan"));
+            };
+            // Zero reads alone also permits evaluating a synthesized null column.
+            for metric in ["files_excluded: 2 ", "reads: 0 ", "rows_delivered: 0 "] {
+                assert!(plan.as_str().contains(metric), "{sql}: {}", plan.as_str());
+            }
+        }
+        for filter in [
+            "x IS NULL",
+            "x IS DISTINCT FROM 1",
+            "COALESCE(x, 1) = 1",
+            "COALESCE(method, 'GET') ILIKE 'g%t'",
+            "method ILIKE 'g%t' OR id % 3 = 1",
+        ] {
+            assert_same(
+                &conn,
+                &source,
+                &format!("SELECT id FROM {{t}} WHERE {filter} ORDER BY id"),
+            )?;
+        }
+    }
+    Ok(())
+}

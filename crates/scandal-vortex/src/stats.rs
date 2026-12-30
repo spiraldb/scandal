@@ -30,7 +30,9 @@ pub(crate) fn file(
     dtype: &DType,
     field: Option<usize>,
 ) -> VortexResult<ZoneTable> {
-    let Some(bounds) = extract::zone_stats_from_aggregate_stats(stats, dtype) else {
+    let Some(bounds) =
+        extract::zone_stats_from_aggregate_stats(stats, dtype, file.footer.row_count())
+    else {
         vortex_error::vortex_bail!("missing column statistics");
     };
     let estimated_distinct = field.and_then(|i| {
