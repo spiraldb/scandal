@@ -600,12 +600,11 @@ pub enum Decode {
     Default,
     Bytes,
     Projected,
-    Values,
 }
 pub struct Run<'a, T>(&'a [Piece<Opened, RowSet>], PhantomData<T>, Decode);
 
 impl<'a, T: 'static> Run<'a, T> {
-    /// A byte length or pattern test can use page bytes. A codec may retain its
+    /// A test or byte length can use page bytes. A codec may retain its
     /// original bytes to answer that expression, but must still support all reads.
     pub fn reads_page_bytes(&self) -> bool {
         matches!(self.2, Decode::Bytes)
@@ -613,7 +612,7 @@ impl<'a, T: 'static> Run<'a, T> {
 
     /// The consumer accepts deferred output until it supplies a destination.
     pub fn projected(&self) -> bool {
-        matches!(self.2, Decode::Projected | Decode::Values)
+        matches!(self.2, Decode::Projected)
     }
 
     pub fn selected(&self) -> usize {

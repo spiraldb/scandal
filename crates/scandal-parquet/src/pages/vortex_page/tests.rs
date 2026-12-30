@@ -1,3 +1,4 @@
+mod predicate;
 mod selections;
 mod strings;
 mod types;

@@ -768,7 +768,8 @@ impl Program {
             .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
-        if matches!(wanted.decode, crate::plan::Decode::Values)
+        if self.query.is_aggregate()
+            && matches!(wanted.decode, crate::plan::Decode::Projected)
             && let Some(a) = &mut array
         {
             crate::decode::prepare::prepare_packed(a, &mut ctx)?;

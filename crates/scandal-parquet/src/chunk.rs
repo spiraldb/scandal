@@ -456,13 +456,10 @@ impl Codec for Pages {
         let mut codes = CodeRun::new(selected, run.projected(), ctx.allocator());
         let mut acc = None;
         let mut chunks = vec![];
-        let byte_kernel = run.reads_page_bytes()
-            && !self.codes
-            && self.dtype == chunk.dtype
-            && matches!(layout, PageLayout::ByteArray { .. });
+        let encoded = run.reads_page_bytes();
         let direct = matches!(compression, Compression::ZSTD(_))
             && chunk.column.max_def_level() == 0
-            && !byte_kernel
+            && !encoded
             && (matches!(layout, PageLayout::ByteArray { .. })
                 || (cfg!(target_endian = "little")
                     && matches!(layout, PageLayout::Fixed4 | PageLayout::Fixed8)));
@@ -490,15 +487,21 @@ impl Codec for Pages {
                 .decode(&opened.raw, chunk.data_start, compression)?;
             let page = ParquetPageData::from_page(decoded, &chunk.column)?;
             let from = usize::try_from(rows.start)?;
-            let filter = (!mask.all_true()).then_some(&mask);
-            if byte_kernel && mask.all_true() {
-                chunks.push(ParquetPage::try_new(
-                    page.sliced(from),
-                    self.dtype.clone(),
-                    mask.len(),
-                )?);
+            if encoded {
+                let dtype = if self.codes {
+                    &self.dtype
+                } else {
+                    &chunk.dtype
+                };
+                let array = ParquetPage::try_new(page.sliced(from), dtype.clone(), mask.len())?;
+                chunks.push(if mask.all_true() {
+                    array
+                } else {
+                    array.filter(mask)?
+                });
                 continue;
             }
+            let filter = (!mask.all_true()).then_some(&mask);
             let page = page.into_values(from..from + mask.len())?;
             if self.codes {
                 codes.append(page, mask)?;
@@ -510,34 +513,28 @@ impl Codec for Pages {
             {
                 return chunk.promote(a);
             }
-            let out = acc.get_or_insert_with(|| {
-                PageAccumulator::new(
-                    layout,
-                    if byte_kernel {
-                        mask.true_count()
-                    } else {
-                        selected
-                    },
-                    ctx.allocator(),
-                )
-            });
-            out.append_page(&page, filter)?;
-            if byte_kernel {
-                chunks.push(
-                    acc.take()
-                        .vortex_expect("initialized accumulator")
-                        .finish(&chunk.dtype)?,
-                );
-            }
+            acc.get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()))
+                .append_page(&page, filter)?;
+        }
+        if encoded {
+            let array = if chunks.len() == 1 {
+                chunks.pop().vortex_expect("one chunk")
+            } else {
+                let dtype = if self.codes {
+                    &self.dtype
+                } else {
+                    &chunk.dtype
+                };
+                ChunkedArray::try_new(chunks, dtype.clone())?.into_array()
+            };
+            return if self.codes {
+                Ok(array)
+            } else {
+                chunk.promote(array)
+            };
         }
         if self.codes {
             return codes.finish(&self.dtype);
-        }
-        if byte_kernel {
-            if chunks.len() == 1 {
-                return Ok(chunks.pop().vortex_expect("one chunk"));
-            }
-            return Ok(ChunkedArray::try_new(chunks, self.dtype.clone())?.into_array());
         }
         let out = acc.unwrap_or_else(|| PageAccumulator::new(layout, selected, ctx.allocator()));
         chunk.promote(out.finish(&chunk.dtype)?)

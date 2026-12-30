@@ -4,6 +4,7 @@ pub mod decode;
 pub mod dict_array;
 mod fixed;
 mod plain;
+mod predicate;
 #[cfg(test)]
 mod tests;
 
@@ -22,13 +23,11 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::cast::{Cast, CastReduce, CastReduceAdaptor};
 use vortex_array::validity::Validity;
-use vortex_array::vtable::{
-    ArrayVTable, OperationsVTable, ValidityVTable, unsupported_buffer_replacement,
-};
+use vortex_array::vtable::{ArrayVTable, OperationsVTable, ValidityVTable};
 use vortex_array::{
     Array, ArrayId, ArrayParts, ArrayRef, ArrayView, ExecutionCtx, ExecutionResult, IntoArray,
 };
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{BitBuffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_functions::byte_length::{ByteLength, ByteLengthExecuteAdaptor, ByteLengthKernel};
 use vortex_functions::like::{Like, LikeExecuteAdaptor, LikeKernel, LikeOptions};
@@ -37,7 +36,7 @@ use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 use self::decode::PageLayout;
 use crate::chunk::uses_dictionary;
-use crate::pages::PlainDecoder;
+use crate::pages::{PageValidity, PlainDecoder};
 pub(crate) use data::PageValues;
 pub use data::ParquetPageData;
 
@@ -58,7 +57,7 @@ impl SessionVar for ParquetSession {
     }
 }
 
-/// A decompressed data page, with definition levels still encoded.
+/// A decompressed data page with shared definition levels.
 #[derive(Clone, Debug, Default)]
 pub struct ParquetPage;
 
@@ -76,6 +75,7 @@ pub fn initialize_session(session: &VortexSession) {
     marker.initialized.call_once(|| {
         vortex_parquet_variant::initialize(session);
         vortex_uuid::initialize(session);
+        predicate::register(session);
         let kernels = session.kernels();
         kernels.register_execute_parent_kernel(
             Filter.id(),
@@ -154,25 +154,44 @@ impl ArrayVTable for ParquetPage {
         Ok(())
     }
 
-    fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
-        1
+    fn nbuffers(array: ArrayView<'_, Self>) -> usize {
+        1 + usize::from(!array.data().validity.is_all_present())
     }
 
     fn buffer(array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
-        assert_eq!(idx, 0, "ParquetPage has 1 buffer");
-        BufferHandle::new_host(ByteBuffer::from(array.data().payload.clone()))
+        let data = array.data();
+        BufferHandle::new_host(match (idx, &data.validity) {
+            (0, _) => ByteBuffer::from(data.payload.clone()),
+            (1, PageValidity::Nullable { valid, .. }) => valid.inner().clone(),
+            _ => unreachable!("invalid page buffer"),
+        })
     }
 
     fn buffer_name(_array: ArrayView<'_, Self>, idx: usize) -> Option<String> {
-        (idx == 0).then(|| "payload".to_string())
+        ["payload", "validity"].get(idx).map(|s| s.to_string())
     }
 
     fn with_buffers(
         &self,
         array: ArrayView<'_, Self>,
-        _buffers: &[BufferHandle],
+        buffers: &[BufferHandle],
     ) -> VortexResult<ArrayParts<Self>> {
-        unsupported_buffer_replacement(array, _buffers)
+        let mut data = array.data().clone();
+        data.payload = buffers[0].as_host().clone().into_bytes();
+        if let PageValidity::Nullable { valid, .. } = &mut data.validity {
+            *valid = BitBuffer::new_with_offset(
+                buffers[1].as_host().clone(),
+                valid.len(),
+                valid.offset(),
+            );
+        }
+        Ok(ArrayParts::new(
+            Self,
+            array.dtype().clone(),
+            array.len(),
+            data,
+            Default::default(),
+        ))
     }
 
     fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {

@@ -35,6 +35,8 @@ pub struct ParquetPageData {
     pub(crate) page_rows: usize,
     pub(crate) slice_offset: usize,
     levels: Levels,
+    pub(super) validity: PageValidity,
+    values_offset: usize,
 }
 
 impl ParquetPageData {
@@ -63,6 +65,8 @@ impl ParquetPageData {
             page_rows,
             slice_offset: 0,
             levels: Levels::Required,
+            validity: PageValidity::NonNullable(page_rows),
+            values_offset: 0,
         }
     }
 
@@ -166,7 +170,11 @@ impl ParquetPageData {
                 (buf, levels)
             }
         };
+        let mut bytes = payload.clone();
+        let validity = levels.decode(&mut bytes, page_rows)?;
         Ok(Self {
+            values_offset: payload.len() - bytes.len(),
+            validity,
             payload,
             encoding,
             column: Arc::clone(column),
@@ -190,11 +198,9 @@ impl ParquetPageData {
             "Invalid Parquet page slice"
         );
         let rows = self.slice_offset + rows.start..self.slice_offset + rows.end;
-        let mut bytes = self.payload;
-        let validity = self.levels.decode(&mut bytes, self.page_rows)?;
         Ok(PageValues {
-            bytes,
-            validity,
+            bytes: self.payload.slice(self.values_offset..),
+            validity: self.validity,
             rows,
         })
     }

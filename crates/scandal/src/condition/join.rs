@@ -4,7 +4,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock, Weak};
 
-use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
@@ -208,7 +208,10 @@ impl ScalarFnVTable for Contains {
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let hits = eval_codes_mask(&args.get(0)?, &keys.0, ctx)?;
+        // Probe keys can be negative or outside the build domain. They
+        // require a checked gather even when the build mask is all true.
+        let probes = args.get(0)?.execute::<PrimitiveArray>(ctx)?;
+        let hits = eval_codes_mask(probes.as_ref(), &keys.0, ctx)?;
         Ok(BoolArray::from(hits.into_bit_buffer()).into_array())
     }
 }

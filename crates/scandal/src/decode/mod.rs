@@ -660,7 +660,12 @@ impl<'a, W> Arrived<'a, W> {
                 if let Some(array) = crate::destination::Packed::bind(&codes, &dict.array)? {
                     Some(array)
                 } else {
-                    let selected = dict.select(dict.checked(codes, ctx)?)?;
+                    // A test looks up bits with bounds checks in the lookup itself.
+                    // Keep its indices encoded until the consumer is known.
+                    if !matches!(wanted.decode, plan::Decode::Bytes) {
+                        codes = dict.checked(codes, ctx)?;
+                    }
+                    let selected = dict.select(codes)?;
                     self.dictionary.set(Some(dict));
                     Some(selected)
                 }

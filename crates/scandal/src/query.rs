@@ -9,7 +9,6 @@ use crate::plan::{AggRequest, BoundFieldExt, Decode, Emit, UnnestSpec};
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::pack::Pack;
-use vortex_functions::like::Like;
 use vortex_session::VortexSession;
 
 use vortex_array::aggregate_fn::fns::count::Count;
@@ -380,58 +379,25 @@ impl BoundQuery {
             .collect()
     }
 
-    /// Bind once per column. A domain predicate needs codes, a row comparison
-    /// shares values across lanes, and a projection can wait for export.
+    /// Tests consume pages. A direct projection can defer work to its destination.
     fn decode(&self, i: usize, session: &VortexSession, direct_pack: bool) -> Decode {
         let column = &self.columns[i];
-        let tests = self
-            .conditions
-            .iter()
-            .filter(|t| t.input.columns.contains(&i));
         let output = self.output();
-        if matches!(column.dtype, DType::Utf8(_) | DType::Binary(_))
-            && (matches!(output, Output::Project(e) if column.reads_byte_length(e))
-                || tests.clone().any(|test| {
-                    let expr = test.expr();
-                    expr.as_opt::<Like>().is_some_and(|options| {
-                        column.matches(expr.child(0))
-                            && expr
-                                .child(1)
-                                .as_opt::<Literal>()
-                                .and_then(|lit| lit.as_utf8().value())
-                                .is_some_and(|text| {
-                                    crate::expr::like_substring(*options, text.as_str()).is_some()
-                                })
-                    })
-                }))
+        if self.conditions.iter().any(|t| t.input.columns.contains(&i))
+            || matches!(output, Output::Project(e) if column.reads_byte_length(e))
         {
             return Decode::Bytes;
         }
         if i >= self.projected || self.top.is_some() {
             return Decode::Default;
         }
-        let mut direct = Decode::Projected;
-        for t in tests {
-            let expr = t.expr();
-            if !expr.is::<Compare>()
-                || t.input.columns.len() != 2
-                || !expr
-                    .children()
-                    .iter()
-                    .all(|e| e.pure_field_path().is_some())
-                || !integer_storage(&column.dtype)
-            {
-                return Decode::Default;
-            }
-            direct = Decode::Values;
-        }
         match output {
-            Output::Project(e) if e.is_root() => direct,
+            Output::Project(e) if e.is_root() => Decode::Projected,
             Output::Project(e)
                 if direct_pack
                     && e.children().iter().filter(|f| column.matches(f)).count() == 1 =>
             {
-                direct
+                Decode::Projected
             }
             Output::Aggregate { keys, requests }
                 if keys.is_empty()
@@ -443,7 +409,7 @@ impl BoundQuery {
                     .iter()
                     .filter(|r| r.input().is_some_and(|e| column.matches(e)));
                 match (uses.next(), uses.next()) {
-                    (Some(r), None) if r.consumes_values(session) => Decode::Values,
+                    (Some(r), None) if r.consumes_values(session) => Decode::Projected,
                     _ => Decode::Default,
                 }
             }
