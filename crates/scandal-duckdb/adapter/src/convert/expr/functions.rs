@@ -19,7 +19,6 @@ use vortex::expr::lit;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::scalar::NumericOperator;
-use vortex::scalar_fn::builtin::numeric::Numeric;
 
 use crate::convert::dtype::FromLogicalType;
 use crate::convert::table_filter::dynamic_filter_expr;
@@ -53,7 +52,7 @@ pub(super) fn from_bound_str(value: &ExpressionRef) -> Option<String> {
     }
 }
 
-/// The constant pattern of a `contains`/`prefix`/`suffix` call over a string.
+/// The constant pattern of a `contains`/`prefix` call over a string.
 pub(super) fn string_matcher_pattern(children: &[&ExpressionRef]) -> Option<String> {
     match children {
         [value, pattern]
@@ -120,41 +119,6 @@ pub(super) fn integer_cast(cast: &duckdb::BoundCast<'_>, target: &duckdb::Logica
     target.is_primitive_integer() && cast.child.return_type().is_primitive_integer()
 }
 
-/// Returns the Vortex [`NumericOperator`] when a DuckDB `+`/`-`/`*` call matches Vortex's
-/// `Numeric` semantics.
-///
-/// Only infallible IEEE-754 floating-point operations (`FLOAT`/`DOUBLE`) are pushed:
-/// - Integer `Numeric` uses checked arithmetic that errors on overflow, which breaks DuckDB
-///   `OR` short-circuiting (`WHERE flag = 1 OR a + 10 > 0`) and `AND` guard filter ordering
-///   (`WHERE a < 100 AND a + 10 > 0`) when rows hold `INT64_MAX`.
-/// - `/` is omitted because DuckDB returns `NULL` on division by zero by default.
-fn numeric_op_for_function(
-    name: &str,
-    children: &[&ExpressionRef],
-    return_type: &duckdb::LogicalTypeRef,
-) -> Option<NumericOperator> {
-    let op = match name {
-        "+" => NumericOperator::Add,
-        "-" => NumericOperator::Sub,
-        "*" => NumericOperator::Mul,
-        _ => return None,
-    };
-    let [lhs, rhs] = children else {
-        return None;
-    };
-    let lhs_ty = lhs.return_type().as_type_id();
-    let rhs_ty = rhs.return_type().as_type_id();
-    let ret_ty = return_type.as_type_id();
-    if lhs_ty != rhs_ty || lhs_ty != ret_ty {
-        return None;
-    }
-    matches!(
-        lhs_ty,
-        DUCKDB_TYPE::DUCKDB_TYPE_FLOAT | DUCKDB_TYPE::DUCKDB_TYPE_DOUBLE
-    )
-    .then_some(op)
-}
-
 #[expect(
     clippy::cognitive_complexity,
     reason = "Keep the fallbacks for the bound function dispatch together."
@@ -197,15 +161,17 @@ pub(super) fn try_from_bound_function(
             let Some(child) = try_from_expression_inner(children[0], ctx)? else {
                 return Ok(None);
             };
-            let Some(field) = from_bound_str(children[1]) else {
-                return unsupported_struct_access(ctx, "struct_extract with a non-string key");
-            };
-            get_item(field, child)
+            let ty = children[0].return_type();
+            let index = func.struct_index();
+            if ty.as_type_id() != DUCKDB_TYPE::DUCKDB_TYPE_STRUCT
+                || index >= ty.struct_type_child_count()
+            {
+                return unsupported_struct_access(ctx, "unbound struct field");
+            }
+            get_item(ty.struct_child_name(index), child)
         }
         "struct_extract_at" => return unsupported_struct_access(ctx, "struct_extract_at"),
-        // Note: `ILIKE` (`~~*`/`!~~*`) is intentionally NOT pushed because DuckDB uses
-        // `utf8proc_tolower`, whereas Vortex `Like` uses Unicode simple case folding on non-ASCII
-        // batches (e.g. `'İstanbul' ILIKE 'istanbul'` drops rows; `'ſ' ILIKE 's'` adds rows).
+        // Case-insensitive matches require DuckDB's Unicode semantics.
         like @ ("~~" | "!~~") => {
             let children: Vec<_> = func.children().collect();
             vortex_ensure_eq!(children.len(), 2);
@@ -221,7 +187,7 @@ pub(super) fn try_from_bound_function(
             };
             Like.new_expr(opts, [string, lit(escape_like(&pattern, &['\\']))])
         }
-        matchers @ ("contains" | "prefix" | "suffix") => {
+        matchers @ ("contains" | "prefix") => {
             let children: Vec<_> = func.children().collect();
             let Some(pattern) = string_matcher_pattern(&children) else {
                 return Ok(None);
@@ -233,7 +199,6 @@ pub(super) fn try_from_bound_function(
             let pattern = match matchers {
                 "contains" => format!("%{pattern}%"),
                 "prefix" => format!("{pattern}%"),
-                "suffix" => format!("%{pattern}"),
                 _ => unreachable!(),
             };
             Like.new_expr(LikeOptions::default(), [value, lit(pattern)])
@@ -249,7 +214,7 @@ pub(super) fn try_from_bound_function(
         }
         name => {
             let children: Vec<_> = func.children().collect();
-            if matches!(ctx, ConvertCtx::Measure(_)) {
+            if matches!(ctx, ConvertCtx::Measure(_, _)) {
                 let minute = match (name, children.as_slice()) {
                     ("minute", [t]) => Some((MinuteOp::Extract, *t)),
                     ("date_trunc", [unit, t])
@@ -264,28 +229,6 @@ pub(super) fn try_from_bound_function(
                     return Ok(
                         try_from_expression_inner(t, ctx)?.map(|arg| Minute.new_expr(op, [arg]))
                     );
-                }
-                // A measure sees only admitted rows. Checked arithmetic here
-                // cannot bypass a WHERE guard as it could in a filter.
-                if let [l, r] = children.as_slice()
-                    && return_type.is_primitive_integer()
-                    && [l, r]
-                        .iter()
-                        .all(|e| e.return_type().as_type_id() == return_type.as_type_id())
-                    && let Some(op) = match name {
-                        "+" => Some(NumericOperator::Add),
-                        "-" => Some(NumericOperator::Sub),
-                        "*" => Some(NumericOperator::Mul),
-                        _ => None,
-                    }
-                {
-                    let (Some(lhs), Some(rhs)) = (
-                        try_from_expression_inner(l, ctx)?,
-                        try_from_expression_inner(r, ctx)?,
-                    ) else {
-                        return Ok(None);
-                    };
-                    return Ok(Some(Numeric.new_expr(op, [lhs, rhs])));
                 }
                 if let [l, r] = children.as_slice()
                     && return_type.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL
@@ -312,15 +255,6 @@ pub(super) fn try_from_bound_function(
                     };
                     return Ok(decimal::arithmetic(op, a, b, out, [lhs, rhs]));
                 }
-            }
-            if let Some(op) = numeric_op_for_function(name, &children, return_type) {
-                let Some(lhs) = try_from_expression_inner(children[0], ctx)? else {
-                    return Ok(None);
-                };
-                let Some(rhs) = try_from_expression_inner(children[1], ctx)? else {
-                    return Ok(None);
-                };
-                return Ok(Some(Numeric.new_expr(op, [lhs, rhs])));
             }
             return try_from_spatial_function(name, func, ctx);
         }
@@ -361,9 +295,9 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
                 "~~" | "!~~" => children.len() == 2 && from_bound_str(children[1]).is_some(),
                 "strlen" => true,
                 "struct_extract" => children.len() == 2 && from_bound_str(children[1]).is_some(),
-                "contains" | "prefix" | "suffix" => string_matcher_pattern(&children).is_some(),
+                "contains" | "prefix" => string_matcher_pattern(&children).is_some(),
                 "array_length" | "len" | "length" => list_length_input(&func).is_some(),
-                name => numeric_op_for_function(name, &children, value.return_type()).is_some(),
+                _ => false,
                 // Spatial functions are absent on purpose: they push only via
                 // `pushdown_complex_filter`, which has the scan's fields to verify the geometry
                 // columns are native.

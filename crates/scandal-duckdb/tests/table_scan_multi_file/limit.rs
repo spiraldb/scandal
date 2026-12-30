@@ -48,7 +48,7 @@ fn limit_counts_matches_across_files_and_leaves_offset_to_duckdb() -> VortexResu
             "SELECT id FROM {t} ORDER BY id DESC LIMIT 3 OFFSET 1",
             "SELECT COUNT(*) FROM (SELECT id FROM {t} LIMIT 25%)",
             "SELECT COUNT(*) FROM \
-             (SELECT id FROM {t} WHERE md5(id::VARCHAR) LIKE 'a%' LIMIT 1024)",
+             (SELECT id FROM {t} WHERE md5(id::VARCHAR) LIKE 'a%' AND random() >= 0 LIMIT 1024)",
         ] {
             let explain = format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &source));
             let plan = format!("{:?}", rows(&conn, &explain)?);

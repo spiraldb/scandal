@@ -1084,6 +1084,37 @@ fn zones_outside_the_buyers_rows_reach_sibling_conditions() -> VortexResult<()> 
 }
 
 #[test]
+fn a_joint_proof_is_independent_of_map_arrival_order() -> VortexResult<()> {
+    let plan = table(vec![ints([2, 4], &[2], 1), ints([2, 4], &[2], 2)]);
+    let test = |name| vortex_expr::eq(vortex_expr::col(name), vortex_expr::lit(4_i64));
+    let query = Query {
+        filter: Some(vortex_expr::or(test("a"), test("b")).bind(plan.dtype())?),
+        rows: None,
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let program = Program::new(plan, query, crate::session::new_scan_session())?;
+    let zones = Arc::new(ZoneTable::from_zones(
+        DType::Primitive(PType::I64, NonNullable),
+        [1, 2].into(),
+        &[2_i64, 4].map(|v| Zone::from_constant(&v.into(), 1)),
+        &mut program.ctx.clone(),
+    )?);
+    for [first, second] in [[0, 1], [1, 0]] {
+        let mut tables = plan::Tables::default();
+        let map = |col| (0..2, vec![(col, zones.clone(), Kind::TreeZones)]);
+        tables.bounds.push(map(first));
+        assert!(program.judge(&mut tables)?[0].0.reject.is_empty());
+        tables.bounds.push(map(second));
+        let proof = program.judge(&mut tables)?;
+        assert_eq!(proof[0].0.reject, RowSet::from_range(0..1));
+        assert_eq!(proof[0].0.accept, RowSet::from_range(1..2));
+    }
+    Ok(())
+}
+
+#[test]
 fn maps_retire_by_range() -> VortexResult<()> {
     let root = table(vec![ints([0], &[1], 0)]).dtype().clone();
     let n = 32;

@@ -10,7 +10,6 @@ use crate::cpp;
 use crate::cpp::duckdb_vx_expr_class;
 use crate::duckdb::AggregateFunction;
 use crate::duckdb::AggregateFunctionRef;
-use crate::duckdb::DDBString;
 use crate::duckdb::DynamicFilter;
 use crate::duckdb::DynamicFilterData;
 use crate::duckdb::LogicalType;
@@ -62,12 +61,8 @@ impl ExpressionRef {
         Some(
             match unsafe { cpp::duckdb_vx_expr_get_class(self.as_ptr()) } {
                 cpp::DUCKDB_VX_EXPR_CLASS::DUCKDB_VX_EXPR_CLASS_BOUND_COLUMN_REF => {
-                    let name = unsafe {
-                        let ptr = cpp::duckdb_vx_expr_get_bound_column_ref_get_name(self.as_ptr());
-                        DDBString::own(ptr.cast_mut())
-                    };
-
-                    ExpressionClass::BoundColumnRef(BoundColumnRef { name })
+                    let index = unsafe { cpp::duckdb_vx_expr_scan_column(self.as_ptr()) };
+                    ExpressionClass::BoundColumnRef(BoundColumnRef { index })
                 }
                 cpp::DUCKDB_VX_EXPR_CLASS::DUCKDB_VX_EXPR_CLASS_BOUND_CONSTANT => {
                     let value = unsafe {
@@ -225,7 +220,7 @@ pub struct BoundCast<'a> {
 }
 
 pub struct BoundColumnRef {
-    pub name: DDBString,
+    pub index: u64,
 }
 
 pub struct BoundAggregate<'a> {
@@ -285,6 +280,11 @@ pub struct BoundFunction<'a> {
 }
 
 impl<'a> BoundFunction<'a> {
+    pub fn struct_index(&self) -> usize {
+        // SAFETY: this wrapper borrows a live BoundFunctionExpression.
+        unsafe { cpp::duckdb_vx_struct_index(self.expr.as_ptr()) }
+    }
+
     /// Returns the children expressions of the bound function.
     pub fn children(&self) -> impl Iterator<Item = &'a ExpressionRef> + 'a {
         self.children

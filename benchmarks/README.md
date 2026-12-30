@@ -104,6 +104,23 @@ DuckDB using the loop above with `parts = 100` and `file_row_number` from
 `read_parquet('hits.parquet', file_row_number=true)` in place of `rowid`.
 Exclude that extra column from the output.
 
+### Long and nested lists
+
+[lists.sql](sql/lists.sql) is a standalone development suite. Generate both
+tables with [Vortex Bench](https://github.com/vortex-data/vortex/tree/7b5dc3a/vortex-bench)
+and register the same files with each reader. Use the DuckDB SQL dialect
+in DataFusion for the list lambdas.
+
+| Queries | Table | Input |
+| --- | --- | --- |
+| S0–S10 | `statpopgen` | Vortex contributors’ [StatPopGen queries](https://github.com/vortex-data/vortex/blob/7b5dc3a/vortex-bench/sql/statpopgen.sql) on the first 100,000 gnomAD chr21 variants |
+| U1–U5 | `statpopgen` | The same variants, including nullable `GT` and `DP` lists |
+| U6 | `stacktraces` | PolarSignals SF1, one million samples with `locations[].lines[]` |
+
+Compare unordered rows with multiplicity, preserving list order and null
+positions. U1 and U5 each return 415,100,000 rows. The DuckDB checker used by
+`run.py` rejects list cells, so use a consumer that handles nested results.
+
 ### Convert the same files
 
 For Vortex, keep the Parquet and Vortex files side by side under the same

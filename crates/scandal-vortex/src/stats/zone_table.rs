@@ -3,7 +3,7 @@ use scandal::condition::{InclusiveUpper, ZoneColumns, ZoneTable};
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::fns::bounded_max::{BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN};
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ConstantArray, StructArray};
+use vortex_array::arrays::{BoolArray, ConstantArray, PrimitiveArray, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
@@ -15,7 +15,8 @@ use vortex_error::VortexResult;
 use vortex_layout::layouts::zoned::{MAX_IS_TRUNCATED, MIN_IS_TRUNCATED};
 
 use crate::stats::extract::{
-    align_stat_dtype, canonical_bounded_col, canonical_field_col, canonical_stat_col,
+    Count, NANS, NULLS, align_stat_dtype, canonical_bounded_col, canonical_field_col,
+    canonical_stat_col, exact_column, flagged_count,
 };
 
 /// The caller checks that the physical map covers exactly the file.
@@ -61,19 +62,58 @@ pub(super) fn decode(
         }
         (max, _) => max,
     };
-    let mut count = |stat, possible: bool| {
+    let mut count = |kind: &Count, possible: bool| -> VortexResult<Option<ArrayRef>> {
         if !possible {
             return Ok(Some(ConstantArray::new(0u64, zones).into_array()));
         }
-        canonical_stat_col(stats, aggregates, stat, ctx)?
+        let counts = canonical_stat_col(stats, aggregates, kind.stat, ctx)?
             .map(|c| align_stat_dtype(c, &DType::Primitive(PType::U64, Nullability::Nullable)))
-            .transpose()
+            .transpose()?;
+        if let Some(c) = &counts
+            && c.all_valid(ctx)?
+        {
+            return Ok(counts);
+        }
+        let mut flag = |f| {
+            exact_column(stats, aggregates, f)
+                .map(|c| {
+                    c.clone()
+                        .execute::<BoolArray>(ctx)?
+                        .to_mask_fill_null_false(ctx)
+                })
+                .transpose()
+        };
+        let all = flag(&kind.all)?;
+        let none = flag(&kind.none)?;
+        if all.is_none() && none.is_none() {
+            return Ok(counts);
+        }
+        let counts = counts
+            .map(|c| c.execute::<PrimitiveArray>(ctx))
+            .transpose()?;
+        let valid = counts
+            .as_ref()
+            .map(|c| c.validity()?.execute_mask(zones, ctx))
+            .transpose()?;
+        let counts = PrimitiveArray::from_option_iter((0..zones).map(|i| {
+            if let Some(c) = &counts
+                && valid.as_ref().is_some_and(|v| v.value(i))
+            {
+                return Some(c.as_slice::<u64>()[i]);
+            }
+            flagged_count(
+                len.min(rows - i as u64 * len),
+                all.as_ref().is_some_and(|m| m.value(i)),
+                none.as_ref().is_some_and(|m| m.value(i)),
+            )
+        }));
+        Ok(Some(counts.into_array()))
     };
     let columns = ZoneColumns {
         min,
         upper: max.map(InclusiveUpper),
-        null_count: count(Stat::NullCount, dtype.is_nullable())?,
-        nan_count: count(Stat::NaNCount, dtype.is_float())?,
+        null_count: count(&NULLS, dtype.is_nullable())?,
+        nan_count: count(&NANS, dtype.is_float())?,
         min_exact: Some(min_exact.into()),
         max_exact: Some(max_exact.into()),
         sum: super::sums(stats, aggregates, &dtype, ctx)?,

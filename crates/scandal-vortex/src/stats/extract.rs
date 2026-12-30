@@ -2,9 +2,14 @@
 
 use scandal::condition::{InclusiveUpper, Zone};
 use std::num::NonZeroUsize;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use std::sync::LazyLock;
+use vortex_array::aggregate_fn::fns::all_nan::AllNan;
+use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
+use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
+use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
+use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, EmptyOptions};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
@@ -116,9 +121,32 @@ pub(crate) fn resolve_exact_stat_col(
     exact_column(st, aggregate_fns, &stat.aggregate_fn()?).cloned()
 }
 
+/// A true flag proves an endpoint of the count. A false flag gives no count.
+pub(super) struct Count {
+    pub stat: Stat,
+    pub all: AggregateFnRef,
+    pub none: AggregateFnRef,
+}
+
+pub(super) static NULLS: LazyLock<Count> = LazyLock::new(|| Count {
+    stat: Stat::NullCount,
+    all: AllNull.bind(EmptyOptions),
+    none: AllNonNull.bind(EmptyOptions),
+});
+pub(super) static NANS: LazyLock<Count> = LazyLock::new(|| Count {
+    stat: Stat::NaNCount,
+    all: AllNan.bind(EmptyOptions),
+    none: AllNonNan.bind(EmptyOptions),
+});
+
+pub(super) fn flagged_count(rows: u64, all: bool, none: bool) -> Option<u64> {
+    all.then_some(rows).or(none.then_some(0))
+}
+
 pub(super) fn zone_stats_from_aggregate_stats(
     agg_st: &AggregateStats,
     col_dtype: &DType,
+    rows: u64,
 ) -> Option<Zone> {
     let min_fn = Stat::Min.aggregate_fn()?;
     let max_fn = Stat::Max.aggregate_fn()?;
@@ -128,27 +156,24 @@ pub(super) fn zone_stats_from_aggregate_stats(
         Precision::Exact(s) | Precision::Inexact(s) => Some(s),
         Precision::Absent => None,
     };
-    let null_count = Stat::NullCount
-        .aggregate_fn()
-        .and_then(|f| agg_st.get(&f).as_exact().and_then(|s| scalar_as_u64(&s)));
-    let nan_count = if !col_dtype.is_float() {
-        Some(0)
-    } else {
-        Stat::NaNCount
-            .aggregate_fn()
-            .and_then(|f| agg_st.get(&f).as_exact().and_then(|s| scalar_as_u64(&s)))
+    let count = |kind: &Count, possible: bool| {
+        if !possible {
+            return Some(0);
+        }
+        let flag = |f| agg_st.get(f).as_exact().and_then(|s| s.as_bool().value()) == Some(true);
+        agg_st
+            .get(&kind.stat.aggregate_fn()?)
+            .as_exact()
+            .and_then(|s| scalar_as_u64(&s))
+            .or_else(|| flagged_count(rows, flag(&kind.all), flag(&kind.none)))
     };
     Some(Zone {
         min_exact: matches!(min, Precision::Exact(_)),
         max_exact: matches!(max, Precision::Exact(_)),
         min: value(min),
         upper: value(max).map(InclusiveUpper),
-        null_count: if col_dtype.is_nullable() {
-            null_count
-        } else {
-            Some(0)
-        },
-        nan_count,
+        null_count: count(&NULLS, col_dtype.is_nullable()),
+        nan_count: count(&NANS, col_dtype.is_float()),
         ..Zone::default()
     })
 }

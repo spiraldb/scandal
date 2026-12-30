@@ -99,7 +99,7 @@ impl Ledger {
         self.update(version, |h| h.sample(rows, cut, full, units, ns));
     }
 
-    // Discount elapsed time and contributing input rows together.
+    // Discount elapsed time and delivered rows together.
     pub fn returned(&self, rows: f64, ns: u64) {
         if rows <= 0. || ns == 0 {
             return;
@@ -108,6 +108,13 @@ impl Ledger {
         h.units = h.units * 0.5 + rows;
         h.elapsed = h.elapsed * 0.5 + ns as f64;
         h.full = Some(h.elapsed / h.units);
+    }
+
+    // Assembly costs work per input even when it emits no rows.
+    pub(crate) fn assembled(&self, rows: u64, emitted: u64, ns: u64) {
+        let mut h = self.0.lock();
+        h.sample(rows, rows.saturating_sub(emitted), rows, rows, ns);
+        h.emitted += emitted;
     }
 
     pub fn record_width(&self, width: u64) {
@@ -127,6 +134,7 @@ pub(crate) struct History {
     pub opportunities: u64,
     cleared: f64,
     rows: u64,
+    emitted: u64,
     rejected: u64,
     empty: u64,
     full: Option<f64>,
@@ -203,6 +211,15 @@ impl History {
 
     pub(crate) fn mean_ns(&self) -> Option<f64> {
         (self.trials > 0).then(|| self.elapsed / self.trials as f64)
+    }
+
+    /// Output rows per input row across completed assemblies.
+    pub(crate) fn output_per_row(&self) -> f64 {
+        if self.rows == 0 {
+            1.
+        } else {
+            self.emitted as f64 / self.rows as f64
+        }
     }
 
     pub(crate) fn recipe(&self) -> f64 {

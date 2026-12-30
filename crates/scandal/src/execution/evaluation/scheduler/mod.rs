@@ -169,7 +169,7 @@ use std::collections::BTreeMap;
 
 pub(crate) type Op = ((usize, Goal), Ticket);
 type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
-type Delivery = (Batch, Vec<Backing>, f64);
+type Delivery = (Batch, Vec<Backing>);
 pub(super) type Answers = Vec<(
     crate::condition::Conclusion,
     Option<crate::condition::Search>,
@@ -702,9 +702,9 @@ impl Scheduler {
         self.ordered && matches!(self.program.query.output(), Output::Project(_))
     }
 
-    fn enqueue(&self, inputs: f64, mut batch: Batch, credit: Vec<Backing>) {
+    fn enqueue(&self, mut batch: Batch, credit: Vec<Backing>) {
         batch.sequence = self.sequence.fetch_add(1, Relaxed);
-        self.output.push((batch, credit, inputs));
+        self.output.push((batch, credit));
         // The producer can leave after this turn. A parked peer must be
         // able to take the batch and return its memory grant.
         self.scan.nudge()
@@ -752,8 +752,8 @@ impl Scheduler {
                 self.program.rates[&Work(Goal::Host)].returned(rows, ns);
             }
         }
-        if let Some((out, _, inputs)) = self.output.pop() {
-            *left = Some((now(), inputs));
+        if let Some((out, _)) = self.output.pop() {
+            *left = Some((now(), out.array.len() as f64));
             return Ok(Progress::Output(out));
         }
         if self.schedule(!self.scan.available(), *last) {

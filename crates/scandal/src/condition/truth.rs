@@ -112,15 +112,20 @@ pub(super) trait Reader {
         let mut term = None;
         let mut invert = negated;
         let op = |op: Op| if negated { op.inverse() } else { op };
-        let raw = if (expr.is::<IsNull>() || expr.is::<IsNotNull>())
-            && let Some(i) = self.column(expr.child(0))
-        {
+        let raw = if expr.is::<IsNull>() || expr.is::<IsNotNull>() {
             let null = expr.is::<IsNull>();
-            term = Some((i, Restriction::Validity(null ^ negated)));
-            match self.domain(i).kinds {
-                NULL => Truth::boolean(null),
-                k if k & NULL == 0 => Truth::boolean(!null),
-                _ => Truth::BOTH,
+            let arg = expr.child(0);
+            if let Some(i) = self.column(arg) {
+                term = Some((i, Restriction::Validity(null ^ negated)));
+                match self.domain(i).kinds {
+                    NULL => Truth::boolean(null),
+                    k if k & NULL == 0 => Truth::boolean(!null),
+                    _ => Truth::BOTH,
+                }
+            } else if self.always_null(arg) == Some(true) {
+                Truth::boolean(null)
+            } else {
+                Truth::BOTH
             }
         } else if let Some(b) = expr.as_opt::<Between>()
             && let Some(i) = self.column(expr.child(0))
@@ -224,9 +229,35 @@ pub(super) trait Reader {
         } else {
             Truth::ANY
         };
-        let truth = if invert { raw.not() } else { raw };
+        let truth = if raw == Truth::ANY && self.always_null(expr) == Some(true) {
+            Truth::NULL
+        } else if invert {
+            raw.not()
+        } else {
+            raw
+        };
         self.record(group, union, truth, term);
         truth
+    }
+
+    // None means an argument or the call itself may fail. A strict call on
+    // NULL cannot fail, but its other arguments must still be safe to evaluate.
+    fn always_null(&mut self, expr: &BoundExpression) -> Option<bool> {
+        if let Some(i) = self.column(expr) {
+            return Some(self.domain(i).kinds == NULL);
+        }
+        if let Some(value) = expr.as_opt::<Literal>() {
+            return Some(value.is_null());
+        }
+        let mut null = false;
+        for child in expr.children() {
+            null |= self.always_null(child)?;
+        }
+        if null && expr.as_scalar().is_some_and(|f| f.signature().is_strict()) {
+            Some(true)
+        } else {
+            crate::expr::is_infallible_node(expr).then_some(false)
+        }
     }
 
     fn operand(&mut self, e: &BoundExpression) -> Option<Domain> {
@@ -265,11 +296,18 @@ impl Reader for Region<'_> {
 
 impl Condition {
     pub(super) fn truth(&self, p: &Proofs, expr: &BoundExpression, inputs: &[Domain]) -> Truth {
-        Region {
+        let mut region = Region {
             condition: self,
             inputs,
+        };
+        if self.fallible {
+            match region.always_null(expr) {
+                None => return Truth::ANY,
+                Some(true) => return Truth::NULL,
+                Some(false) => {}
+            }
         }
-        .read(expr, Some(&p.sets), false, false, &mut ())
+        region.read(expr, Some(&p.sets), false, false, &mut ())
     }
 }
 pub(super) fn compare(a: &Domain, op: Op, mode: FloatOrder, b: &Domain) -> Truth {

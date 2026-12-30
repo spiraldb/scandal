@@ -138,6 +138,9 @@ void VortexReaderInterface::BindReader(ClientContext &context,
 
     bind.ffi_bind_data = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_bind_data));
     initial_reader.ffi_bind = bind.ffi_bind_data->DataPtr();
+    for (idx_t i = 0; i < names.size(); ++i) {
+        initial_reader.columns.push_back(MultiFileColumnDefinition::CreateFromNameAndType(names[i], types[i]));
+    }
 
     // Fills bind_data.file_options which are used for hive partitioning and
     // "filename" column.
@@ -606,11 +609,11 @@ unique_ptr<BaseStatistics> to_duckdb_statistics(duckdb_column_statistics &statis
 unique_ptr<BaseStatistics> VortexBaseReader::GetStatistics(ClientContext &, const Identifier &name) {
     D_ASSERT(ffi_bind);
     duckdb_column_statistics statistics = {};
-    if (!duckdb_reader_get_statistics(ffi_file->DataPtr(),
-                                      ffi_bind,
-                                      name.c_str(),
-                                      name.size(),
-                                      &statistics)) {
+    // This DuckDB hook supplies a physical file field, not a SQL binding.
+    idx_t index = 0;
+    while (index < columns.size() && columns[index].name != name) ++index;
+    if (index == columns.size() ||
+        !duckdb_reader_get_statistics(ffi_file->DataPtr(), ffi_bind, index, &statistics)) {
         return {};
     }
 

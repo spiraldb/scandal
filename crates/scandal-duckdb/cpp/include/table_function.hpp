@@ -28,10 +28,9 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
 bool unnest_pushdown(LogicalGet &get,
                      idx_t col_ids_idx,
                      idx_t storage_idx,
-                     const char *list_col_name,
                      const LogicalType &elem_type);
 bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr);
-void unnest_set_projected_subfields(const LogicalGet &get, const vector<string> &subfields);
+void unnest_set_projected_subfields(const LogicalGet &get, const vector<size_t> &subfields);
 
 /*
  * DuckDB uses partition row groups for two purposes:

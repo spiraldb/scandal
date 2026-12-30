@@ -68,23 +68,24 @@ pub(crate) enum ConvertCtx<'a> {
     Stored(&'a Expression),
     References(&'a [Expression]),
     Output(&'a [DuckdbField]),
-    Measure(&'a [DuckdbField]),
+    Scan(&'a [DuckdbField]),
+    Measure(&'a [DuckdbField], bool),
 }
 
 impl<'a> ConvertCtx<'a> {
     fn fields(self) -> Option<&'a [DuckdbField]> {
         match self {
             Self::Stored(_) | Self::References(_) => None,
-            Self::Output(fields) | Self::Measure(fields) => Some(fields),
+            Self::Output(fields) | Self::Scan(fields) | Self::Measure(fields, _) => Some(fields),
         }
     }
 
-    fn output(self, name: &str) -> Option<Expression> {
-        match self.fields()?.iter().find(|field| field.name == name) {
-            Some(field) => Some(field.expression()),
-            None if name == "file_row_number" => Some(row_idx()),
-            None => None,
+    fn output(self, index: u64) -> Option<Expression> {
+        let fields = self.fields()?;
+        if index == crate::projection::FILE_ROW_NUMBER_COLUMN_IDX {
+            return Some(row_idx());
         }
+        Some(fields.get(usize::try_from(index).ok()?)?.expression())
     }
 }
 
@@ -97,21 +98,22 @@ pub fn try_from_bound_expression(
 
 /// Converts a grouped aggregate key or measure expression, forwarding any
 /// `projection_expr` previously pushed onto the referenced scan column.
-pub fn try_from_grouped_expression(
+pub(crate) fn grouped(
     value: &ExpressionRef,
     fields: &[DuckdbField],
+    scan: bool,
 ) -> VortexResult<Option<Expression>> {
     if let Some([condition, yes, no]) = value.single_case() {
         let (Some(test), Some(a), Some(b)) = (
-            try_from_grouped_expression(condition, fields)?,
-            try_from_grouped_expression(yes, fields)?,
-            try_from_grouped_expression(no, fields)?,
+            grouped(condition, fields, scan)?,
+            grouped(yes, fields, scan)?,
+            grouped(no, fields, scan)?,
         ) else {
             return Ok(None);
         };
         return Ok(Some(vortex::expr::case_when(test, a, b)));
     }
-    try_from_expression_inner(value, ConvertCtx::Measure(fields))
+    try_from_expression_inner(value, ConvertCtx::Measure(fields, scan))
 }
 
 pub(super) fn try_from_bound_expression_with_col_sub(
@@ -181,6 +183,17 @@ fn try_from_expression_inner(
     value: &ExpressionRef,
     ctx: ConvertCtx<'_>,
 ) -> VortexResult<Option<Expression>> {
+    let native = translate(value, ctx);
+    if let ConvertCtx::Scan(fields) | ConvertCtx::Measure(fields, true) = ctx
+        && !matches!(native, Ok(Some(_)))
+        && let Some(expr) = super::opaque::bind(value, fields)
+    {
+        return Ok(Some(expr));
+    }
+    native
+}
+
+fn translate(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<Expression>> {
     let Some(class) = value.as_class() else {
         debug!(
             class_id = ?value.as_class_id(),
@@ -200,7 +213,7 @@ fn try_from_expression_inner(
                 _ => return Ok(None),
             }
         }
-        BoundColumnRef(col_ref) => return Ok(ctx.output(col_ref.name.as_ref())),
+        BoundColumnRef(col_ref) => return Ok(ctx.output(col_ref.index)),
         BoundConstant(const_) => lit(Scalar::try_from(const_.value)?),
         BoundComparison(comparison) => {
             let dtype = operand_dtype(comparison.left);
@@ -267,7 +280,7 @@ fn try_from_expression_inner(
             // Group keys and measures are computed only after the filters.
             // A checked cast there (including DuckDB's key compression)
             // cannot run ahead of a guard. Filters must be infallible.
-            if (cast_inner.can_throw && !matches!(ctx, ConvertCtx::Measure(_)))
+            if (cast_inner.can_throw && !matches!(ctx, ConvertCtx::Measure(_, _)))
                 || !integer_cast(&cast_inner, target)
             {
                 return Ok(None);

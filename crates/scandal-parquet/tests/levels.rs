@@ -9,10 +9,20 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
+use std::sync::Arc;
+
 use bytes::Bytes;
-use parquet::basic::Encoding;
-use parquet::column::page::Page;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::{Encoding, Type};
+use parquet::column::page::{CompressedPage, Page, PageWriter};
+use parquet::column::writer::ColumnCloseResult;
+use parquet::file::metadata::{
+    ColumnChunkMetaData, ColumnIndexBuilder, LevelHistogram, OffsetIndexBuilder,
+};
 use parquet::file::page_index::offset_index::PageLocation;
+use parquet::file::writer::{SerializedFileWriter, SerializedPageWriter, TrackedWrite};
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::SchemaDescriptor;
 use scandal::kernel::RowSet;
 use scandal_parquet::levels::{Carry, Counts, Node::*, Path, indexed_rows};
 
@@ -211,6 +221,91 @@ fn header_prefix_stops_at_unindexed_v1() {
     assert_eq!(v1.row_span(Some(0)).unwrap(), None);
 }
 
+// ArrowWriter cuts at record boundaries. Serialize these pages directly so
+// a V1 page can start inside either repeated group.
+fn v1_file(pairs: &[(u8, u8)], page_size: usize, indexed: bool, excess: i64) -> Bytes {
+    let schema = Arc::new(parse_message_type(
+        "message root {
+            optional group xs (LIST) { repeated group list { optional group element {
+                optional group ys (LIST) { repeated group list { optional int64 element (UINT_64); } }
+            } } }
+        }",
+    ).unwrap());
+    let mut out = TrackedWrite::new(Vec::new());
+    let mut value = u64::MAX;
+    let mut offsets = OffsetIndexBuilder::new();
+    let mut index = ColumnIndexBuilder::new(Type::INT64);
+    for (i, entries) in pairs.chunks(page_size).enumerate() {
+        let mut reps = LevelHistogram::try_new(2).unwrap();
+        let mut defs = LevelHistogram::try_new(6).unwrap();
+        let max = value;
+        let mut page = v1(entries);
+        let Page::DataPage { buf, .. } = &mut page else {
+            unreachable!()
+        };
+        let mut bytes = buf.to_vec();
+        for &(rep, def) in entries {
+            reps.increment_by(rep.into(), 1);
+            defs.increment_by(def.into(), 1);
+            if def == 6 {
+                bytes.extend(value.to_le_bytes());
+                value -= 1;
+            }
+        }
+        let len = bytes.len();
+        *buf = bytes.into();
+        let spec = SerializedPageWriter::new(&mut out)
+            .write_page(CompressedPage::new(page, len))
+            .unwrap();
+        offsets.append_offset_and_size(spec.offset as i64, spec.bytes_written as i32);
+        let next = pairs.get((i + 1) * page_size).is_some_and(|p| p.0 != 0);
+        offsets.append_row_count(
+            reps.get(0).unwrap() + i64::from(entries[0].0 != 0) - i64::from(next),
+        );
+        if i == 0 {
+            defs.increment_by(0, excess);
+            if excess == 1 {
+                defs.increment_by(6, -1);
+            }
+        }
+        let nulls = entries.len() as i64 - (max - value) as i64;
+        index.append(
+            max == value,
+            value.wrapping_add(1).to_le_bytes().to_vec(),
+            max.to_le_bytes().to_vec(),
+            nulls,
+            None,
+        );
+        index.append_histograms(&Some(reps), &Some(defs));
+    }
+    let data = Bytes::from(out.into_inner().unwrap());
+    let column = SchemaDescriptor::new(schema.clone()).column(0);
+    let metadata = ColumnChunkMetaData::builder(column)
+        .set_encodings(vec![Encoding::RLE, Encoding::PLAIN])
+        .set_num_values(pairs.len() as i64)
+        .set_total_compressed_size(data.len() as i64)
+        .set_total_uncompressed_size(data.len() as i64)
+        .build()
+        .unwrap();
+    let mut writer = SerializedFileWriter::new(Vec::new(), schema, Default::default()).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    group
+        .append_column(
+            &data,
+            ColumnCloseResult {
+                metadata,
+                bytes_written: data.len() as u64,
+                rows_written: pairs.iter().filter(|p| p.0 == 0).count() as u64,
+                bloom_filter: None,
+                column_index: indexed.then(|| index.build().unwrap()),
+                offset_index: indexed.then(|| offsets.build()),
+            },
+        )
+        .unwrap();
+    group.close().unwrap();
+    writer.into_inner().unwrap().into()
+}
+
 #[test]
 fn every_v1_cut_preserves_selected_ancestors() {
     let path = Path::new(&[List(true), Struct(true), List(true), Leaf(true)]).unwrap();
@@ -227,6 +322,41 @@ fn every_v1_cut_preserves_selected_ancestors() {
         (0, 6),
         (2, 6),
     ];
+    let session = scandal::session::new_scan_session();
+    let reference =
+        ParquetRecordBatchReaderBuilder::try_new(v1_file(&pairs, pairs.len(), false, 0))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+    let want = common::expected(&reference, None, &[0], &session);
+    let scan = |file: Bytes| {
+        common::scan(
+            &mut common::Rng(0),
+            scandal_parquet::open,
+            &file,
+            None,
+            &[0],
+            &session,
+        )
+    };
+    for indexed in [false, true] {
+        for size in 1..=pairs.len() {
+            let file = v1_file(&pairs, size, indexed, 0);
+            let (out, _) = scan(file).unwrap();
+            let got = common::concat(out, &want, &session);
+            assert_eq!(
+                got.as_ref(),
+                want.as_ref(),
+                "page size {size}, indexed {indexed}"
+            );
+        }
+    }
+    for extra in [1, 1_000_000_000_000_000, i64::MAX - 3] {
+        assert!(scan(v1_file(&pairs, pairs.len(), true, extra)).is_err());
+    }
     for mask in 0..16 {
         let keep = RowSet::from_indices((0..4).filter(|i| mask & (1 << i) != 0).collect()).unwrap();
         let page = v1(&pairs);

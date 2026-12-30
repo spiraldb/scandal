@@ -558,7 +558,7 @@ impl Condition {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Conclusion> {
         let p = self.proofs();
-        if self.fallible || self.expands || !p.is_usable {
+        if self.expands || !p.is_usable {
             return Ok(Conclusion::default());
         }
         if let [field] = &self.fields[..]
@@ -602,6 +602,7 @@ impl Condition {
             }
         };
         let mut inputs_at = facts.inputs(self, rows.start, valid);
+        let mut all_null = None;
         let mut at = rows.start;
         while at < rows.end {
             let mut end = rows.end;
@@ -617,10 +618,16 @@ impl Condition {
                 at = end;
                 continue;
             }
-            match self
-                .outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?
-                .decision()
+            // With only NULL inputs the proof is identical across zones.
+            let truth = if inputs
+                .iter()
+                .all(|d| d.kinds == NULL && !d.has_dictionary())
             {
+                *all_null.get_or_insert_with(|| self.truth(&p, &p.expr, &inputs))
+            } else {
+                self.outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?
+            };
+            match truth.decision() {
                 Some(true) => append(&mut yes, at, end),
                 Some(false) => append(&mut no, at, end),
                 _ => {}
@@ -652,9 +659,11 @@ impl Condition {
         rows: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Truth> {
-        let [d] = inputs else {
+        // A fallible expression can use a proof, never a trial on unused entries.
+        if self.fallible || inputs.len() != 1 {
             return Ok(self.truth(p, &p.expr, inputs));
-        };
+        }
+        let d = &mut inputs[0];
         // For a single input, all mentions see the same validity. In
         // particular, x IS NULL OR x >= n passes under a lower bound of n.
         let kinds = d.kinds;

@@ -354,8 +354,12 @@ impl File {
             streams.push(work);
             steps.push(step);
         }
+        // Tests save input rows. The host charges for the rows they would emit.
+        let groups = book[&Work(Goal::Groups)].get(0);
         let mut delivery = Test {
-            cpu: (cpu(Goal::Groups) + host.unwrap_or_default() / workers) * state.0.len() as f64,
+            cpu: (groups.recipe() + host.unwrap_or_default() * groups.output_per_row())
+                * state.0.len() as f64
+                / workers,
             ..Test::default()
         };
         let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();

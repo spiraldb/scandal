@@ -5,12 +5,16 @@
 
 #include "data.hpp"
 #include "duckdb.h"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/function/table_function.hpp"
 
 #include <limits>
 
 using namespace duckdb;
+
+bool bind_scan_column(const LogicalGet &get, BoundColumnRefExpression &column, bool allow_struct, bool allow_position = false);
+unique_ptr<Expression> scan_filter(const LogicalGet &get, const Expression &filter);
 
 static_assert(sizeof(idx_t) == 8);
 

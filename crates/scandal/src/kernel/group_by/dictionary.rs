@@ -252,7 +252,7 @@ pub(super) fn try_eval_dict_key_group_by(
         return singleton_groups(batch, vec![key], aggs, ctx).map(Some);
     }
     let saw_null = null_slot.is_some();
-    let key_col =
+    let mut key_col =
         materialize_dict_hit_keys(&values, hit_codes, saw_null, key_dtype, ctx.allocator())?;
     // Codes need not be unique by logical value. For example a null code
     // and a code pointing at a null value belong to one group. Splitting a
@@ -261,9 +261,32 @@ pub(super) fn try_eval_dict_key_group_by(
         && !unique_non_null(raw_values, ctx)?
         && !distinct_keys(&key_col, ctx)?
     {
-        // Integer keys can be grouped by decoded value. Other keys retain
-        // the original row order through the streaming singleton path.
-        return Ok(None);
+        // A scalar can map several dictionary entries to the same key.
+        // Unify the representatives before reducing, keeping row order.
+        let mut aliases = GroupScratch::default();
+        let Some(width) = hashed::unify(&key_col, &mut aliases, ctx)? else {
+            return Ok(None);
+        };
+        if width < active_slots.len() {
+            let ids = &mut scratch.codes;
+            ids.resize(group_counts.len(), 0);
+            // Sum the counts of the original slots. The row pass only
+            // translates IDs and never updates a shared counter per row.
+            let counts = &mut aliases.groups.counts;
+            counts.fill(0);
+            for (&slot, &id) in active_slots.iter().zip(&aliases.groups.rows) {
+                ids[slot] = id as usize;
+                counts[id as usize] += group_counts[slot];
+            }
+            group_counts.clone_from(counts);
+            for row in row_slots.iter_mut() {
+                *row = ids[*row as usize] as u32;
+            }
+            active_slots.clear();
+            active_slots.extend(0..width);
+            key_col = key_col
+                .take(output::primitive(ctx.allocator(), aliases.groups.first).into_array())?;
+        }
     }
     Slots {
         alloc: ctx.allocator().clone(),
