@@ -244,14 +244,14 @@ class _Graph:
                 copies[id(probe)].probes.append((col, keys))
 
 
-def advised(lf, optimizations):
+def advised(lf, optimizations, streaming=True):
     if ir is None:
         return lf
     try:
-        plan = lf._ldf
-        if optimizations is not None:
-            plan = plan.with_optimizations(optimizations._pyoptflags)
-        v = plan.visit()
+        # Match the execution engine's predicate and common subplan passes.
+        flags = (optimizations or pl.QueryOptFlags())._pyoptflags.copy()
+        flags.streaming = streaming and not flags.eager
+        v = lf._ldf.with_optimizations(flags).visit()
         if v.version() != (16, 2):
             return lf
         graph = _Graph()

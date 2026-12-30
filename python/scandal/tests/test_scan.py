@@ -113,10 +113,12 @@ class Scan(unittest.TestCase):
         for i in range(int(os.environ.get("SCANDAL_CASE_COUNT", "100"))):
             expr = atoms[i] if i < len(atoms) else generate(3)
             engine = ["in-memory", "streaming"][i % 2]
-            with self.subTest(case=i, expr=str(expr), engine=engine):
+            names = list(self.native.collect_schema())
+            projection = rng.sample(names, rng.randint(1, len(names)))
+            with self.subTest(case=i, expr=str(expr), engine=engine, projection=projection):
 
                 def run(source, expr=expr, engine=engine):
-                    return source.filter(expr).select("s", "id", "f").collect(engine=engine)
+                    return source.filter(expr).select(projection).collect(engine=engine)
 
                 assert_frame_equal(run(self.ours), run(self.native), check_exact=True)
 
@@ -132,6 +134,10 @@ class Scan(unittest.TestCase):
                 lambda q: q.filter(col("id") < 0),
                 lambda q: q.filter(col("i") > col("i").mean()),
                 lambda q: q.select("id").head(0),
+                lambda q: q.filter(col("i") > 0).with_row_index().select("index", "id"),
+                lambda q: q.filter(col("i") > 0).select(col("id").sum().over("b")),
+                lambda q: q.filter(col("i") > 0).cache().select("id"),
+                lambda q: q.filter((col("i") > 0) & (col("s").str.len_bytes() > 1)).select("id"),
             ):
                 expected = plan(self.native).collect(engine=engine)
                 for source in (self.ours, scandal.scan_arrow(self.arrow)):
@@ -160,16 +166,20 @@ class Scan(unittest.TestCase):
                 return self.table.__arrow_c_schema__()
 
             def scan(self, columns, *params):
-                projections.append(columns)
+                projections.append((columns, set(params[-1])))
                 return self.table.scan(columns, *params)
 
         with patch.object(scandal._native, "bind", Observe):
             source = scandal.scan_parquet(self.path)
         for engine in ("streaming", "in-memory"):
             self.assertEqual(source.select(pl.len()).collect(engine=engine).item(), 333)
-            self.assertEqual(projections.pop(), [])
+            self.assertEqual(projections.pop(), ([], set()))
             self.assertEqual(source.select("id").collect(engine=engine)["id"].to_list(), list(range(333)))
-            self.assertEqual(projections.pop(), ["id"])
+            self.assertEqual(projections.pop(), (["id"], set()))
+            predicate = (col("i") > 0) & col("s").is_not_null()
+            actual = source.filter(predicate).select("id").collect(engine=engine)
+            assert_frame_equal(actual, self.native.filter(predicate).select("id").collect())
+            self.assertEqual(projections.pop(), (["id", "i", "s"], {"i", "s"}))
 
     def test_partial_filter(self):
         table = scandal._native.bind(

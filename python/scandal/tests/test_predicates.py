@@ -120,6 +120,10 @@ class Predicates(unittest.TestCase):
             self.check(~expr)
 
     def test_host_regex_limit(self):
+        expr = col("s").str.contains("a.*z")
+        query = scandal.scan_parquet(self.path).filter(expr).select("id")
+        with patch.dict(os.environ, POLARS_REGEX_SIZE_LIMIT="1000000"):
+            assert_frame_equal(query.collect(), self.frame.filter(expr).select("id"))
         terms = [col("id") == lit(99, pl.Int64), col("s").str.contains("a{1000}")]
         with patch.dict(os.environ, POLARS_REGEX_SIZE_LIMIT="1000"):
             stream = self.table.scan(["s"], list(map(scandal._encode, terms)), None, None)
