@@ -2,9 +2,10 @@
 
 use scandal::condition::{InclusiveUpper, Zone};
 use std::num::NonZeroUsize;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::bounded_max::BoundedMax;
 use vortex_array::aggregate_fn::fns::bounded_min::BoundedMin;
+use vortex_array::aggregate_fn::{AggregateFnRef, AggregateFnVTableExt, EmptyOptions};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
@@ -119,6 +120,7 @@ pub(crate) fn resolve_exact_stat_col(
 pub(super) fn zone_stats_from_aggregate_stats(
     agg_st: &AggregateStats,
     col_dtype: &DType,
+    rows: u64,
 ) -> Option<Zone> {
     let min_fn = Stat::Min.aggregate_fn()?;
     let max_fn = Stat::Max.aggregate_fn()?;
@@ -130,7 +132,11 @@ pub(super) fn zone_stats_from_aggregate_stats(
     };
     let null_count = Stat::NullCount
         .aggregate_fn()
-        .and_then(|f| agg_st.get(&f).as_exact().and_then(|s| scalar_as_u64(&s)));
+        .and_then(|f| agg_st.get(&f).as_exact().and_then(|s| scalar_as_u64(&s)))
+        .or_else(|| {
+            let flag = agg_st.get(&AllNull.bind(EmptyOptions)).as_exact()?;
+            flag.as_bool().value()?.then_some(rows)
+        });
     let nan_count = if !col_dtype.is_float() {
         Some(0)
     } else {

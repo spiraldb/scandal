@@ -7,6 +7,7 @@
 use std::num::NonZeroUsize;
 
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::bounded_max::{
     BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN, BoundedMax, BoundedMaxOptions,
 };
@@ -111,11 +112,28 @@ fn zone_stats_from_aggregate_stats_sets_zero_nan_count_for_non_floats() {
         ),
     ]);
 
-    let zs = zone_stats_from_aggregate_stats(&agg_stats, &col_dt).expect("zone stats");
+    let zs = zone_stats_from_aggregate_stats(&agg_stats, &col_dt, 1).expect("zone stats");
     assert_eq!(zs.nan_count, Some(0));
 
     assert_eq!(zs.min, zs.upper.map(|u| u.0));
     assert_eq!(zs.null_count, Some(0));
+}
+
+#[test]
+fn only_an_exact_positive_all_null_flag_supplies_a_count() {
+    for (flag, count) in [
+        (Precision::Exact(Scalar::from(true)), Some(7)),
+        (Precision::Exact(Scalar::from(false)), None),
+        (Precision::Inexact(Scalar::from(true)), None),
+    ] {
+        let stats = AggregateStats::new(vec![AggregateStat::from_value(
+            AllNull.bind(EmptyOptions),
+            flag,
+        )]);
+        let dtype = DType::Utf8(Nullability::Nullable);
+        let zone = zone_stats_from_aggregate_stats(&stats, &dtype, 7).unwrap();
+        assert_eq!(zone.null_count, count);
+    }
 }
 
 #[test]

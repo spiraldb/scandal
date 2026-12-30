@@ -318,6 +318,7 @@ fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
             "x IS NULL",
             "x IS DISTINCT FROM 1",
             "COALESCE(x, 1) = 1",
+            "COALESCE(method, 'GET') ILIKE 'g%t'",
             "method ILIKE 'g%t' OR id % 3 = 1",
         ] {
             assert_same(
