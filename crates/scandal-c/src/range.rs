@@ -74,7 +74,7 @@ pub extern "C" fn scandal_range(
         if !matches!(h.state, State::Opening(_)) || i >= h.names.len() {
             vortex_bail!("invalid range condition")
         }
-        h.ranges.push((
+        h.filters.push(super::Filter::Range(
             i,
             Range {
                 lo,

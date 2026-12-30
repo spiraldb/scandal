@@ -9,12 +9,16 @@
 )]
 //! Single-owner, host-polled Parquet scan. See scandal.h for the ABI contract.
 mod contains;
+mod cutoff;
 mod export;
+mod filter;
+mod proto;
 mod range;
 mod session;
 mod totals;
 use contains::Literal;
 use export::Values;
+use filter::Filter;
 use scandal::fields::Path;
 use scandal::plan::{FieldOrdinal, FloatOrder, Plan};
 use scandal::scan::{Memory, OrderKey, Progress, Query, Read, Scan, TopN, Wanted, Worker};
@@ -49,12 +53,7 @@ pub struct Stats {
 enum Request {
     All,
     Totals,
-    TopN {
-        index: usize,
-        descending: bool,
-        nulls_first: bool,
-        want: u64,
-    },
+    TopN { keys: Vec<proto::Order>, want: u64 },
 }
 
 pub struct Handle {
@@ -66,8 +65,8 @@ pub struct Handle {
     request: Request,
     count_only: Vec<bool>,
     sums: Vec<i128>,
-    ranges: Vec<(usize, range::Range)>,
-    literals: Vec<(usize, Literal)>,
+    filters: Vec<Filter>,
+    cutoff: Option<cutoff::Cutoff>,
     state: State,
     pending: Option<Read>,
     batch: Vec<Values>,
@@ -107,28 +106,28 @@ impl Handle {
         -1
     }
 
-    fn wanted(request: &Request, names: &[String], plan: &Plan) -> VortexResult<Wanted> {
-        let Request::TopN {
-            index,
-            descending,
-            nulls_first,
-            want,
-        } = *request
-        else {
+    fn wanted(request: &Request, plan: &Plan) -> VortexResult<Wanted> {
+        let Request::TopN { keys, want } = request else {
             return Ok(Wanted::All);
         };
-        let key = OrderKey {
-            expr: col(names[index].clone()).bind(plan.dtype())?,
-            descending,
-            nulls_first,
-        };
-        if !key.expr.dtype().is_signed_int() || !key.supported() {
-            return Ok(Wanted::All);
-        }
+        let keys = keys
+            .iter()
+            .map(|order| {
+                let key = OrderKey {
+                    expr: order.expr.bind(plan.dtype())?,
+                    descending: order.descending,
+                    nulls_first: order.nulls_first,
+                };
+                if !key.supported() {
+                    vortex_bail!("unsupported TopN key {}", order.expr)
+                }
+                Ok(key)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
         Ok(Wanted::TopN(TopN {
-            keys: vec![key],
+            keys,
             float_order: FloatOrder::TotalOrder,
-            limit: want,
+            limit: *want,
             offset: 0,
             complete: false,
         }))
@@ -146,12 +145,10 @@ impl Handle {
                         vortex_bail!("empty projection")
                     }
                     let fields = plan.dtype().as_struct_fields();
-                    let mut filters = Vec::new();
                     let paths = self
                         .names
                         .iter()
-                        .enumerate()
-                        .map(|(index, name)| {
+                        .map(|name| {
                             let names = fields.names();
                             let mut matches = names
                                 .iter()
@@ -163,19 +160,10 @@ impl Handle {
                             if matches.next().is_some() {
                                 vortex_bail!("ambiguous field {name}")
                             }
-                            let dtype = fields
-                                .field_by_index(i)
-                                .ok_or_else(|| vortex_err!("missing column"))?;
-
-                            for (_, range) in self.ranges.iter().filter(|(c, _)| *c == index) {
-                                filters.push(range.predicate(name, &dtype)?);
-                            }
-                            for (_, literal) in self.literals.iter().filter(|(c, _)| *c == index) {
-                                filters.push(literal.predicate(name, &dtype));
-                            }
                             Ok(FieldOrdinal(i))
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
+                    let filters = self.bind_filters(&plan, &paths)?;
                     let query = Query {
                         rows: None,
                         filter: and_collect(filters)
@@ -186,7 +174,7 @@ impl Handle {
                             paths.iter().copied().map(Path::from).collect(),
                         )?,
                         ordered: false,
-                        wanted: Self::wanted(&self.request, &self.names, &plan)?,
+                        wanted: Self::wanted(&self.request, &plan)?,
                     };
                     let plan = Arc::clone(plan.as_ref());
                     if query.filter.is_none()
@@ -272,8 +260,8 @@ impl Handle {
             request: Request::All,
             count_only: vec![],
             sums: vec![],
-            ranges: vec![],
-            literals: vec![],
+            filters: vec![],
+            cutoff: None,
             state: State::Opening(Box::new(load)),
             pending: None,
             batch: vec![],
@@ -302,9 +290,11 @@ pub extern "C" fn scandal_request_topn(
             return Ok(0);
         }
         h.request = Request::TopN {
-            index,
-            descending: descending != 0,
-            nulls_first: nulls_first != 0,
+            keys: vec![proto::Order {
+                expr: col(h.names[index].clone()),
+                descending: descending != 0,
+                nulls_first: nulls_first != 0,
+            }],
             want,
         };
         Ok(1)
@@ -455,7 +445,7 @@ pub unsafe extern "C" fn scandal_contains(
         }
         // SAFETY: the caller supplies a readable literal until the copy finishes.
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-        h.literals.push((i, Literal(bytes.to_vec())));
+        h.filters.push(Filter::Contains(i, Literal(bytes.to_vec())));
         Ok(0)
     })
 }

@@ -1,4 +1,5 @@
 //! Vortex encoding of selected dictionary runs.
+mod translate;
 use super::{Destination, EncodedPage, IndexStream};
 use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};

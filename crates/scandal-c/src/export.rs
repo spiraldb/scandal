@@ -10,7 +10,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::{TimeUnit, Timestamp};
 
 pub(super) enum Values {
-    Dictionary(ByteBuffer, Buffer<i32>, Buffer<u32>),
+    Dictionary(ByteBuffer, Buffer<i32>, dictionary::Codes),
     Int(Buffer<i64>),
     Bytes(ByteBuffer, Buffer<i32>),
 }

@@ -44,13 +44,39 @@ offsets. At `DONE` it checks observed rows, batches, reads and bytes against
 `scandal_stats`. On error, inspect `scandal_error` before closing. Close each
 handle once.
 
+## Expressions and ordered limits
+
+Pass a serialized Vortex `Expr` to `scandal_filter_expr` before stepping.
+Use the protobuf schema from the Vortex revision pinned by this workspace.
+The session resolves registered scalar functions when the call copies the
+expression. The file schema binds the names at the first scan steps. A filter
+must return a boolean. Filters can refer to columns outside the projection.
+Register a guard before any expression it protects, including when mixing
+range, substring and protobuf calls.
+
+For an ordered limit, pass the keys in significance order to
+`scandal_request_topn_exprs`. Each key has its own direction and null placement.
+Use `scandal_request_topn` for a single projected column. An unsupported key
+fails during binding. Request enough rows for the limit plus offset only when
+all filters are in the scan and no subsequent step can remove a candidate.
+Keep the final sort and limit in the host. All ties at the cutoff survive.
+
+A host that filters after export can publish an inclusive bytewise cutoff
+from rows that have passed those filters. Register `scandal_text_bound` before
+stepping and update it between calls. A null pointer with length zero registers
+the column without a cutoff. A non-null pointer with length zero denotes an
+empty key. Each update must tighten or preserve the previous bound. Use this
+hook only when nulls cannot beat the bound. In-flight batches can still
+contain rows allowed by an earlier bound.
+
 ## Dictionary IDs
 
 Call `scandal_request_dictionaries` before stepping. For a kind 3 column,
 `scandal_codes` returns borrowed row indices and the dictionary size.
+Pass `NULL` for the indices to obtain just the size and keep packed codes encoded.
 Build one table of host IDs in dictionary order. Pass it to
 `scandal_translate_codes` with a row offset and count to write directly into
-the host’s output buffer. Reuse the table for each slice of the same batch.
+the host’s output buffer. A full batch call unpacks each page once. Separate slices may revisit a page.
 The output belongs to the host and remains valid after batch release.
 Check the column kind on every batch because flat output is also possible.
 

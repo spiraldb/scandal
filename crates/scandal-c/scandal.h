@@ -6,8 +6,9 @@
 extern "C" {
 #endif
 /* One local Parquet object per handle. Serialize calls on each handle,
- * including cancellation. All pointers must be valid and non-null except
- * failed read data and NULL passed to scandal_close or scandal_session_free.
+ * including cancellation. Pointers must be valid and non-null unless the
+ * function allows NULL. A null read buffer reports failure. Both close and
+ * session_free accept NULL.
  * Output records must be writable, aligned and non-overlapping. They may be
  * uninitialized. All times use the same monotonic clock in nanoseconds.
  * Constructors return NULL on recoverable initialization errors. Allocation
@@ -35,6 +36,13 @@ enum { SCANDAL_ERROR=-1, SCANDAL_DONE, SCANDAL_MORE, SCANDAL_READ, SCANDAL_BATCH
 scandal_handle *scandal_open(uint64_t size);
 /* Add at least one exact UTF-8 name before stepping. Names are copied in order. */
 int32_t scandal_project(scandal_handle *, const uint8_t *, size_t);
+/* Before stepping, add a boolean vortex.expr.Expr protobuf. Expressions
+ * bind to the file schema, including unprojected fields. Inputs are copied.
+ * Filters are combined with AND in registration order. Binding errors
+ * surface at step. */
+int32_t scandal_filter_expr(scandal_handle *, const uint8_t *, size_t);
+/* Require non-null, nonempty text or binary in projection i before stepping. */
+int32_t scandal_nonempty(scandal_handle *, size_t i);
 /* Require a non-null value containing these exact nonempty bytes in projection i.
  * Call before stepping. Literals are copied and combined with AND. */
 int32_t scandal_contains(scandal_handle *, size_t i, const uint8_t *, size_t);
@@ -45,17 +53,35 @@ int32_t scandal_contains(scandal_handle *, size_t i, const uint8_t *, size_t);
  * All conditions on projected columns are combined with AND. */
 int32_t scandal_range(scandal_handle *, size_t i, int64_t lo, int64_t hi,
     int32_t has_exclusion, int64_t excluded);
-/* Before stepping, request candidates for the first want rows by signed
- * integer projection index i. Nonzero flags mean descending and NULLs first.
+/* Register one dynamic text or binary order key before stepping. NULL,0
+ * registers without a cutoff. A non-null pointer supplies a copied byte
+ * string, including the empty string. Further calls may tighten the same
+ * bound. Ascending keeps <=, descending keeps >=, in byte order. A cutoff
+ * rejects nulls. Already scheduled rows may pass an older bound, so the
+ * host must still perform the final ordering and limit. */
+int32_t scandal_text_bound(scandal_handle *, size_t i, int32_t descending,
+    const uint8_t *bytes, size_t len);
+/* Before stepping, request candidates for the first want rows by
+ * projection index i. Nonzero flags mean descending and NULLs first.
  * Set want to LIMIT + OFFSET, using checked arithmetic. All filters must
  * be pushed down. The host pipeline up to the sort must preserve rows
  * and allow evaluations to be skipped. Totals are mutually exclusive.
  * Output still requires non-null values. All cutoff ties survive.
  * Keep the final sort, offset and limit in the host.
- * Returns 1 on acceptance (unsupported file types fall back to a plain scan
- * at binding), 0 for a plain scan when want is zero, or -1 on error. */
+ * Returns 1 on acceptance (unsupported keys fail at step), 0 for a plain
+ * scan when want is zero, or -1 on error. */
 int32_t scandal_request_topn(scandal_handle *, size_t i, int32_t descending,
                              int32_t nulls_first, uint64_t want);
+/* Same contract for n > 0 lexicographic keys, most significant first.
+ * Each expr is a vortex.expr.Expr protobuf, as in scandal_filter_expr.
+ * Keys and bytes are copied during the call. Floats use total order. */
+typedef struct {
+    const uint8_t *expr;
+    size_t len;
+    int32_t descending, nulls_first;
+} scandal_order_key;
+int32_t scandal_request_topn_exprs(scandal_handle *, const scandal_order_key *,
+                                   size_t n, uint64_t want);
 /* MORE asks for another step. READ gives offset and length in bytes.
  * BATCH gives length in rows. Complete or release before stepping again.
  * DONE and ERROR are terminal. Other int32_t calls return 0 or ERROR.
@@ -69,13 +95,14 @@ int32_t scandal_column(scandal_handle *, size_t, scandal_view *);
 /* Before stepping, allow kind 3 on any binary column. Ordinary columns
  * remain possible in every batch. For kind 3, scandal_codes returns one
  * zero-based index per row, borrowed until release, and the entry count.
+ * Pass NULL for codes to query only the count without unpacking indices.
  * The view contains the concatenated entries in index order. */
 int32_t scandal_request_dictionaries(scandal_handle *);
 int32_t scandal_codes(scandal_handle *, size_t i, const uint32_t **codes, size_t *entries);
 /* For kind 3 in the current batch, write out[j] = map[codes[start+j]]
  * for 0 <= j < n. The range must fit the batch and entries must equal
  * the dictionary size. Supply entries readable IDs and n writable IDs
- * in separate buffers. Neither pointer is retained. */
+ * in separate buffers. Neither pointer is retained. Discard output on error. */
 int32_t scandal_translate_codes(scandal_handle *, size_t i, size_t start,
     const uint32_t *map, size_t entries, uint32_t *out, size_t n);
 /* Before stepping, request an optional whole-file reduction on unfiltered

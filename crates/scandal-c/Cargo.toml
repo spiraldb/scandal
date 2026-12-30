@@ -10,6 +10,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 memchr = "2"
+parking_lot.workspace = true
+prost.workspace = true
 vortex-expr.workspace = true
 vortex-functions.workspace = true
 allocator-api2 = "0.2.21"
