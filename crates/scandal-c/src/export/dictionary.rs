@@ -87,11 +87,118 @@ pub unsafe extern "C" fn scandal_codes(
     })
 }
 
+/// # Safety
+/// Supply aligned, non-overlapping buffers for `entries` readable IDs and
+/// `n` writable IDs. Output may be uninitialized and must not alias the batch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scandal_translate_codes(
+    h: &mut Handle,
+    i: usize,
+    start: usize,
+    map: *const u32,
+    entries: usize,
+    out: *mut u32,
+    n: usize,
+) -> i32 {
+    h.call(|h| {
+        let Some(Values::Dictionary(_, offsets, indices)) = h.batch.get(i) else {
+            vortex_bail!("expected dictionary column")
+        };
+        if entries != offsets.len() - 1 {
+            vortex_bail!("dictionary size mismatch")
+        }
+        let Some(codes) = indices.get(start..).and_then(|tail| tail.get(..n)) else {
+            vortex_bail!("dictionary row range out of bounds")
+        };
+        if map.is_null() || out.is_null() {
+            vortex_bail!("null dictionary translation buffer")
+        }
+        // SAFETY: the caller supplies the map. Its length fits because the
+        // batch already holds entries + 1 offsets of the same element size.
+        let map = unsafe { std::slice::from_raw_parts(map, entries) };
+        for (row, &code) in codes.iter().enumerate() {
+            // SAFETY: row < n and the caller supplies writable storage.
+            unsafe { out.add(row).write(map[code as usize]) };
+        }
+        Ok(0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Values;
+    use super::{Values, scandal_translate_codes};
+    use crate::{Handle, scandal_error, scandal_open, scandal_release};
+    use std::mem::MaybeUninit;
     use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
     use vortex_array::{IntoArray, VortexSessionExecute};
+    use vortex_buffer::buffer;
+
+    fn dictionary_batch() -> Box<Handle> {
+        let h = scandal_open(1000);
+        assert!(!h.is_null());
+        // SAFETY: take sole ownership of the freshly boxed handle.
+        let mut h = unsafe { Box::from_raw(h) };
+        h.batch.push(Values::Dictionary(
+            buffer![1u8, 2, 3],
+            buffer![0i32, 1, 2, 3],
+            buffer![2u32, 1, 0, 1, 2],
+        ));
+        h
+    }
+
+    #[test]
+    fn translated_slice_survives_batch_release() {
+        let mut h = dictionary_batch();
+        let map = [99, u32::MAX, 7];
+        let mut out = MaybeUninit::<[u32; 3]>::uninit();
+        // SAFETY: separate buffers hold three IDs each. Success initializes out.
+        unsafe {
+            let dst = out.as_mut_ptr().cast();
+            assert_eq!(
+                scandal_translate_codes(&mut h, 0, 5, map.as_ptr(), 3, dst, 0),
+                0
+            );
+            assert_eq!(
+                scandal_translate_codes(&mut h, 0, 1, map.as_ptr(), 3, dst, 3),
+                0
+            );
+            scandal_release(&mut h);
+            assert_eq!(
+                scandal_translate_codes(&mut h, 0, 0, map.as_ptr(), 3, dst, 1),
+                -1
+            );
+            assert_eq!(out.assume_init(), [u32::MAX, 99, u32::MAX]);
+        }
+    }
+
+    #[test]
+    fn invalid_translation_is_terminal_and_leaves_output_untouched() {
+        let map = [5, 6, 7, 8];
+        for (i, start, entries) in [
+            (1, 0, 3),
+            (0, 0, 2),
+            (0, 0, 4),
+            (0, 4, 3),
+            (0, usize::MAX, 3),
+        ] {
+            let mut h = dictionary_batch();
+            let mut out = [0; 2];
+            // SAFETY: the map covers every declared size and out has two slots.
+            unsafe {
+                let dst = out.as_mut_ptr();
+                assert_eq!(
+                    scandal_translate_codes(&mut h, i, start, map.as_ptr(), entries, dst, 2),
+                    -1
+                );
+                assert!(!scandal_error(&h).is_null());
+                assert_eq!(
+                    scandal_translate_codes(&mut h, 0, 0, map.as_ptr(), 3, dst, 2),
+                    -1
+                );
+            }
+            assert_eq!(out, [0, 0]);
+        }
+    }
 
     #[test]
     fn sliced_codes_reconstruct_flat_binary_including_duplicate_entries() {

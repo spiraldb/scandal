@@ -72,6 +72,12 @@ int32_t scandal_column(scandal_handle *, size_t, scandal_view *);
  * The view contains the concatenated entries in index order. */
 int32_t scandal_request_dictionaries(scandal_handle *);
 int32_t scandal_codes(scandal_handle *, size_t i, const uint32_t **codes, size_t *entries);
+/* For kind 3 in the current batch, write out[j] = map[codes[start+j]]
+ * for 0 <= j < n. The range must fit the batch and entries must equal
+ * the dictionary size. Supply entries readable IDs and n writable IDs
+ * in separate buffers. Neither pointer is retained. */
+int32_t scandal_translate_codes(scandal_handle *, size_t i, size_t start,
+    const uint32_t *map, size_t entries, uint32_t *out, size_t n);
 /* Before stepping, request an optional whole-file reduction on unfiltered
  * signed integer projections. Mark count-only slots before binding. Their
  * sum words are zero and the input value type need not be a signed integer.
