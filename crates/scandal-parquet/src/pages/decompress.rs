@@ -864,6 +864,20 @@ struct ParsedPageHeader {
 }
 
 impl ParsedPageHeader {
+    fn body(self, raw: &Bytes, offset: u64) -> VortexResult<Option<Bytes>> {
+        if self.page_len() != Some(raw.len()) {
+            return Ok(None);
+        }
+        let body = raw.slice(self.header_len..);
+        if let Some(expected) = self.crc {
+            vortex_ensure!(
+                crc32fast::hash(&body) == expected,
+                "Parquet page CRC mismatch at offset {offset}"
+            );
+        }
+        Ok(Some(body))
+    }
+
     #[inline]
     fn page_len(&self) -> Option<usize> {
         self.header_len.checked_add(self.comp_len)
@@ -892,6 +906,29 @@ pub struct PageHead {
 }
 
 impl PageHead {
+    /// The entire body is compressed values when a required column
+    /// has no levels and the page is compressed.
+    pub(crate) fn compressed_values(
+        &self,
+        raw: &Bytes,
+        offset: u64,
+    ) -> VortexResult<Option<Bytes>> {
+        match self.header.sub {
+            ParsedSubHeader::DataV1 { .. } => {}
+            ParsedSubHeader::DataV2 {
+                num_values,
+                num_rows,
+                num_nulls: 0,
+                def_levels_byte_len: 0,
+                rep_levels_byte_len: 0,
+                is_compressed: true,
+                ..
+            } if num_values == num_rows => {}
+            _ => return Ok(None),
+        }
+        self.header.body(raw, offset)
+    }
+
     pub(crate) fn decode(
         &self,
         raw: &Bytes,
@@ -1254,24 +1291,12 @@ impl FastPageDecompressor {
         compression: Compression,
         hdr: ParsedPageHeader,
     ) -> VortexResult<Option<Page>> {
-        let ParsedPageHeader {
-            header_len,
-            uncomp_len,
-            comp_len,
-            sub,
-            crc,
-        } = hdr;
-        if header_len.checked_add(comp_len) != Some(raw.len()) {
+        let Some(body) = hdr.body(raw, offset)? else {
             return Ok(None);
-        }
-
-        let body = raw.slice(header_len..header_len + comp_len);
-        if let Some(expected) = crc {
-            vortex_ensure!(
-                crc32fast::hash(&body) == expected,
-                "Parquet page CRC mismatch at offset {offset}"
-            );
-        }
+        };
+        let ParsedPageHeader {
+            uncomp_len, sub, ..
+        } = hdr;
         let (prefix_len, can_decompress) = match &sub {
             ParsedSubHeader::DataV2 {
                 def_levels_byte_len,

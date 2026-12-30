@@ -6691,6 +6691,7 @@ dependencies = [
  "vortex-session",
  "vortex-temporal",
  "vortex-uuid",
+ "zstd 0.14.5",
 ]
 
 [[package]]

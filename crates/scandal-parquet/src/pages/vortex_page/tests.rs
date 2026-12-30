@@ -1360,3 +1360,22 @@ fn plain_narrow_checks_only_selected_words() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+#[cfg(target_endian = "little")]
+fn inflate_rejects_partial_words_without_publishing_them() -> VortexResult<()> {
+    let mut out = PageAccumulator::new(PageLayout::Fixed4, 4, BufferAllocatorRef::static_ref());
+    let encoded = zstd::bulk::compress(&plain_i32_bytes(&[42, -7]), 1).unwrap();
+    let short = zstd::bulk::compress(&[0; 7], 1).unwrap();
+    assert!(out.inflate_plain(&encoded, 8, 2)?);
+    assert!(out.inflate_plain(&short, 8, 2).is_err());
+    assert!(out.inflate_plain(&encoded, 8, 1).is_err());
+    assert!(out.inflate_plain(&encoded, 8, 2)?);
+    let array = out.finish(
+        &DType::Primitive(PType::I32, Nullability::NonNullable),
+        None,
+    )?;
+    let words = array.execute::<PrimitiveArray>(&mut ExecutionCtx::new(test_session()))?;
+    assert_eq!(words.as_slice::<i32>(), &[42, -7, 42, -7]);
+    Ok(())
+}

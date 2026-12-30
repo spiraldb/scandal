@@ -1,6 +1,8 @@
 //! Single-pass [`PageAccumulator`] and single-page zero-copy fast path for
 //! [`super::ParquetPageData`] and [`super::stream`].
 
+mod inflate;
+
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as PhysicalType};
 use scandal::kernel::FILTER_SLACK_BYTES;

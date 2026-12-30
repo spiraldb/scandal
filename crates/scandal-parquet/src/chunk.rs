@@ -13,7 +13,7 @@ use crate::pages::vortex_page::dict_array::dense_codes;
 use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
 use crate::pages::{DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder};
 use bytes::Bytes;
-use parquet::basic::{Encoding, PageType, Type as PhysicalType};
+use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::destination::{EncodedPage, Packed};
@@ -478,6 +478,20 @@ impl Codec for Pages {
                 chunk.column.path(),
                 encoding
             );
+            if encoding == Encoding::PLAIN
+                && matches!(compression, Compression::ZSTD(_))
+                && chunk.column.max_def_level() == 0
+                && !byte_kernel
+                && mask.true_count() as u64 == opened.rows()
+                && let Some(body) = opened
+                    .head
+                    .compressed_values(&opened.raw, chunk.data_start)?
+                && acc
+                    .get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()))
+                    .inflate_plain(&body, opened.head.uncompressed_len, mask.len())?
+            {
+                continue;
+            }
             let decoded = opened
                 .head
                 .decode(&opened.raw, chunk.data_start, compression)?;
