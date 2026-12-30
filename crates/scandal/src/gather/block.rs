@@ -580,8 +580,10 @@ impl Work {
         !g.ended.load(Acquire) && hits.first().map(|h| h.batch) != hits.last().map(|h| h.batch)
     }
 
-    // Union in units the codec can skip. Neither distant endpoints
-    // nor repeated visits justify decoding the blocks in a hole.
+    /// Expands a decode only to codec blocks (`Codec::block_end`) wanted by announced users,
+    /// within available memory credit (`Self::fits`). Takes the whole leaf for `Cuts::Whole`,
+    /// and for freely selectable rows (`Cuts::Anywhere`) only when announced demand covers every
+    /// row, limiting retained decoded memory.
     fn cover(
         &self,
         g: &Gather,

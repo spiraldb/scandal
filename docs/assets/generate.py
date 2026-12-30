@@ -273,7 +273,7 @@ def render_architecture(t: Theme) -> str:
     p.append(txt(cx + 16, cy + 46, "scandal · scandal-core", size=10.5, fill=t.core_muted, mono=True, max_width=cw - 32))
 
     core_items = [
-        ("Evidence lattice", "Zones, Bloom, dicts, sort, advice"),
+        ("Evidence lattice", "Rows in, out or maybe, per condition"),
         ("Time-based cost model", "Live Link, predicate order, read-ahead"),
         ("Pull-read scheduler", "Coalescing, cancel, steady roles"),
         ("Soft Memory & Store", "Shared budget + metadata cache"),
@@ -390,128 +390,131 @@ def render_architecture(t: Theme) -> str:
     return "\n".join(p) + "\n"
 
 
-def render_evidence_lattice(t: Theme) -> str:
-    w, h = 1140, 404
-    p: list[str] = [
+def figure(w: int, h: int, title: str, desc: str, t: Theme) -> list[str]:
+    """Open a figure with a transparent background and one arrow marker."""
+    return [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
         f'viewBox="0 0 {w} {h}" role="img" aria-labelledby="t d">',
-        '<title id="t">Evidence lattice and time-based cost model</title>',
-        '<desc id="d">Flow showing zone maps, Bloom filters, dictionaries, sort order, '
-        "and dynamic advice narrowing one evidence lattice priced in nanoseconds against "
-        "live link measurements to drop rows, skip filters, or decode only unresolved work.</desc>",
-        "<defs>",
-        f'<marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" '
-        f'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
-        f'<path d="M 1 1 L 9 5 L 1 9 z" fill="{t.accent}"/></marker>',
-        f'<marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" '
-        f'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
-        f'<path d="M 1 1 L 9 5 L 1 9 z" fill="{t.green}"/></marker>',
-        f'<marker id="arr-w" viewBox="0 0 10 10" refX="8" refY="5" '
-        f'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
-        f'<path d="M 1 1 L 9 5 L 1 9 z" fill="{t.warn}"/></marker>',
-        "</defs>",
-        f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="14" '
-        f'fill="{t.bg}" stroke="{t.border}"/>',
-        txt(28, 36, "EVIDENCE LATTICE & TIME-BASED COST MODEL", size=11, weight=700,
-            fill=t.accent, mono=True, letter_spacing=1.1),
-        txt(28, 63, "Evidence arrives in any order, narrows what is possible, and prices what to read next",
-            size=18.5, weight=700, fill=t.ink, max_width=1080),
+        f'<title id="t">{esc(title)}</title>',
+        f'<desc id="d">{esc(desc)}</desc>',
+        '<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" '
+        'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
+        f'<path d="M 1 1 L 9 5 L 1 9 z" fill="{t.line}"/></marker></defs>',
     ]
 
-    # Left: Evidence sources
-    lx, lw = 28, 304
-    p.append(txt(lx, 96, "1. Evidence sources (any order)", size=13, weight=700, fill=t.ink))
-    sources = [
-        ("Zone maps & page indexes", "min / max, null & NaN counts, exact sum"),
-        ("Membership proofs", "Bloom filters, Murmur3 hash buckets"),
-        ("Shared dictionaries", "ColumnPlan::dict entry tables & codes"),
-        ("Sort order & indexes", "FieldOrder / Sorted, candidate sets"),
-        ("Dynamic advice", "Join filter bounds, Top-N cutoffs"),
+
+def box(x: float, y: float, w: float, h: float, fill: str, stroke: str, dash: str = "") -> str:
+    extra = f' stroke-dasharray="{dash}"' if dash else ""
+    return (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="4" '
+        f'fill="{fill}" stroke="{stroke}"{extra}/>'
+    )
+
+
+def arrow(x1: float, y1: float, x2: float, y2: float, t: Theme) -> str:
+    return (
+        f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+        f'stroke="{t.line}" stroke-width="1.6" marker-end="url(#arr)"/>'
+    )
+
+
+def render_misaligned_pages(t: Theme) -> str:
+    w, h = 760, 270
+    p = figure(
+        w, h, "Pages that cross stretches",
+        "Rows 0 to 40,000 of three columns. The filter on status keeps rows near 5,000, 17,000 "
+        "and 23,000. The customer page of rows 14,000 to 28,000 crosses both stretches and is decoded "
+        "once for rows of both. The last customer page and the last amount page hold no surviving rows "
+        "and are not decoded.", t,
+    )
+    left, width = 110, 620
+
+    def x(row: int) -> float:
+        return left + width * row / 40_000
+
+    for row in (0, 14_000, 20_000, 28_000, 30_000, 40_000):
+        shift = -12 if row == 28_000 else 12 if row == 30_000 else 0
+        p.append(txt(x(row) + shift, 14, f"{row:,}", size=10.5, fill=t.muted, anchor="middle", mono=True))
+    kept = [(4_600, 1_000), (16_600, 1_000), (22_600, 1_000)]
+    for start, count in kept:
+        p.append(
+            f'<rect x="{x(start):.1f}" y="24" width="{x(count) - left:.1f}" height="206" '
+            f'fill="{t.accent}" fill-opacity="0.16"/>'
+        )
+    tracks = [
+        ("status", 30, [(0, 20_000, "stretch 1", 1), (20_000, 40_000, "stretch 2", 1)]),
+        ("customer", 100, [
+            (0, 14_000, "decoded", 1), (14_000, 28_000, "decoded once for both", 2),
+            (28_000, 40_000, "skipped", 0),
+        ]),
+        ("amount", 170, [(0, 30_000, "decoded once for both", 2), (30_000, 40_000, "skipped", 0)]),
     ]
-    cx, cy, cw, ch = 378, 108, 384, 268
-    for i, (title, sub) in enumerate(sources):
-        sy = 110 + i * 54
-        p.append(
-            f'<rect x="{lx}" y="{sy}" width="{lw}" height="46" rx="8" '
-            f'fill="{t.card}" stroke="{t.card_border}"/>'
-        )
-        p.append(txt(lx + 12, sy + 19, title, size=12, weight=600, fill=t.ink, max_width=lw - 24))
-        p.append(txt(lx + 12, sy + 36, sub, size=10.5, fill=t.muted, max_width=lw - 24))
-        mid = sy + 23
-        p.append(
-            f'<path d="M {lx + lw} {mid} C {lx + lw + 20} {mid}, {cx - 22} 242, {cx - 2} 242" '
-            f'fill="none" stroke="{t.accent}" stroke-width="1.5" marker-end="url(#arr-a)"/>'
-        )
+    for name, y, pages in tracks:
+        p.append(txt(left - 14, y + 27, name, size=13, weight=600, fill=t.ink, anchor="end", mono=True))
+        for start, end, label, kind in pages:
+            fill, stroke, ink, dash = [
+                ("none", t.line, t.muted, "4 3"),
+                (t.card, t.card_border, t.ink, ""),
+                (t.accent_soft, t.accent_border, t.accent, ""),
+            ][kind]
+            px, pw = x(start) + 1.5, x(end) - x(start) - 3
+            p.append(box(px, y, pw, 44, fill, stroke, dash).replace("/>", ' fill-opacity="0.75"/>'))
+            p.append(txt(px + pw / 2, y + 27, label, size=12, fill=ink, anchor="middle", max_width=pw))
+    p.append(f'<rect x="{left}" y="246" width="16" height="12" fill="{t.accent}" fill-opacity="0.16"/>')
+    p.append(txt(left + 24, 256, "rows that pass the filter on status", size=11.5, fill=t.muted))
+    p.append("</svg>")
+    return "\n".join(p) + "\n"
 
-    # Center: Lattice + Cost Model
-    p.append(
-        f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="12" '
-        f'fill="{t.core_bg}" stroke="{t.core_border}" stroke-width="1.5"/>'
+
+def render_staying_encoded(t: Theme) -> str:
+    w, h = 760, 312
+    p = figure(
+        w, h, "A query on the codes of a dictionary",
+        "The dictionary of status has five entries. LIKE and lower run once per entry. The codes of the "
+        "rows select the two matching entries, amounts are added into one sum per code, and two rows "
+        "leave the scan.", t,
     )
-    p.append(txt(cx + 16, cy + 28, "2. One lattice + one unit: time", size=14, weight=700, fill=t.core_ink, max_width=cw - 32))
-
-    # Top inner box: Evidence lattice
+    # The dictionary with what is computed for each entry
+    p.append(txt(20, 20, "Once per entry", size=13, weight=700, fill=t.ink))
+    columns = [("code", 20, 50), ("entry", 70, 100), ("LIKE 'Ref%'", 170, 100), ("lower", 270, 100)]
+    for label, cx, cw in columns:
+        p.append(txt(cx + 8, 46, label, size=11.5, fill=t.muted, mono=label != "entry" and label != "code", max_width=cw + 4))
+    entries = ["Paid", "Refunded", "Pending", "Refused", "Shipped"]
+    for i, entry in enumerate(entries):
+        y, hit = 54 + i * 26, entry.startswith("Ref")
+        p.append(box(20, y, 350, 24, t.accent_soft if hit else t.card, t.accent_border if hit else t.card_border))
+        ink = t.accent if hit else t.muted
+        for value, cx in ((str(i), 28), (entry, 78), ("yes" if hit else "no", 178), (entry.lower() if hit else "", 278)):
+            p.append(txt(cx, y + 16.5, value, size=12, fill=ink, mono=True))
+    # The rows
+    p.append(txt(20, 220, "Once per row", size=13, weight=700, fill=t.ink))
+    codes = [0, 1, 0, 4, 3, 1, 2, 0, 1]
+    for name, y, values in (("status", 232, codes), ("amount", 262, [70, 20, 15, 40, 35, 10, 90, 25, 60])):
+        p.append(txt(72, y + 17, name, size=11.5, fill=t.muted, anchor="end", mono=True))
+        for i, value in enumerate(values):
+            hit = codes[i] in (1, 3)
+            p.append(box(80 + i * 32, y, 30, 24, t.accent_soft if hit else t.card, t.accent_border if hit else t.card_border))
+            p.append(txt(95 + i * 32, y + 16.5, str(value), size=12, fill=t.accent if hit else t.muted, anchor="middle", mono=True))
+    # One sum per code
+    p.append(txt(450, 20, "One sum per code", size=13, weight=700, fill=t.ink))
+    for i, total in enumerate(["", "90", "", "35", ""]):
+        y = 54 + i * 26
+        fill, stroke = (t.accent_soft, t.accent_border) if total else (t.card, t.card_border)
+        p.append(txt(446, y + 16.5, str(i), size=12, fill=t.muted, anchor="end", mono=True))
+        p.append(box(454, y, 76, 24, fill, stroke))
+        p.append(txt(520, y + 16.5, total, size=12, fill=t.accent, anchor="end", mono=True))
+    # What leaves the scan
+    p.append(txt(600, 20, "Two rows leave", size=13, weight=700, fill=t.ink))
+    for y, name, total in ((80, "refunded", "90"), (132, "refused", "35")):
+        p.append(box(600, y, 140, 24, t.accent_soft, t.accent_border))
+        p.append(txt(608, y + 16.5, name, size=12, fill=t.accent, mono=True))
+        p.append(txt(732, y + 16.5, total, size=12, fill=t.accent, anchor="end", mono=True))
+        p.append(arrow(534, y + 12, 594, y + 12, t))
     p.append(
-        f'<rect x="{cx + 14}" y="{cy + 44}" width="{cw - 28}" height="100" rx="8" '
-        f'fill="{t.core_item_bg}" stroke="{t.core_item_border}"/>'
+        f'<path d="M 372 254 C 430 254, 492 250, 492 192" fill="none" stroke="{t.line}" '
+        'stroke-width="1.6" marker-end="url(#arr)"/>'
     )
-    p.append(txt(cx + 24, cy + 64, "Per-column Domain runs & 3-valued Truth", size=12, weight=600, fill=t.core_ink, max_width=cw - 48))
-    for j, line in enumerate([
-        "• Tracks bounds, NULL/NaN flags, and dicts",
-        "• Meet only narrows remaining possibilities",
-        "• Preserves SQL 3VL, validity, and deletes",
-    ]):
-        p.append(txt(cx + 24, cy + 84 + j * 18, line, size=11, fill=t.core_muted, max_width=cw - 48))
-
-    # Bottom inner box: Cost model
-    p.append(
-        f'<rect x="{cx + 14}" y="{cy + 156}" width="{cw - 28}" height="98" rx="8" '
-        f'fill="{t.core_item_bg}" stroke="{t.core_item_border}"/>'
-    )
-    p.append(txt(cx + 24, cy + 176, "Cost model (nanoseconds)", size=12, weight=600, fill=t.core_ink, max_width=cw - 48))
-    for j, line in enumerate([
-        "• Live Link fits latency & bandwidth online",
-        "• Orders conjuncts; guards fallible tests",
-        "• Prices evidence, refinement, & read-ahead",
-    ]):
-        p.append(txt(cx + 24, cy + 196 + j * 18, line, size=11, fill=t.core_muted, max_width=cw - 48))
-
-    # Right: Outcomes per segment
-    rx, rw = cx + cw + 46, 304
-    p.append(txt(rx, 96, "3. Per-segment decision", size=13, weight=700, fill=t.ink))
-
-    outcomes = [
-        (
-            "Proven FALSE (cannot pass)",
-            ["Drop rows immediately.", "Withdraw pending reads; skip decode."],
-            t.warn_soft, t.warn_border, t.warn, "arr-w", 110,
-        ),
-        (
-            "Proven TRUE (must pass)",
-            ["Skip exact filter evaluation.", "Start projection or fold exact stats."],
-            t.green_soft, t.green_border, t.green, "arr-g", 204,
-        ),
-        (
-            "Unresolved (still undecided)",
-            ["Run cheapest next proof or exact test.", "Read-ahead if slack; decode after decision."],
-            t.accent_soft, t.accent_border, t.accent, "arr-a", 298,
-        ),
-    ]
-    for title, lines, bg, bd, fg, marker, oy in outcomes:
-        oh = 78
-        p.append(
-            f'<rect x="{rx}" y="{oy}" width="{rw}" height="{oh}" rx="9" '
-            f'fill="{bg}" stroke="{bd}" stroke-width="1.2"/>'
-        )
-        p.append(txt(rx + 12, oy + 24, title, size=12.5, weight=700, fill=fg, max_width=rw - 24))
-        for k, line in enumerate(lines):
-            p.append(txt(rx + 12, oy + 44 + k * 18, line, size=11, fill=t.ink, max_width=rw - 24))
-        mid = oy + oh / 2
-        p.append(
-            f'<path d="M {cx + cw} 242 C {cx + cw + 22} 242, {rx - 22} {mid:.1f}, {rx - 2} {mid:.1f}" '
-            f'fill="none" stroke="{fg}" stroke-width="1.8" marker-end="url(#{marker})"/>'
-        )
-
+    p.append(txt(20, 304, "Shaded: entries and rows that pass the filter", size=11.5, fill=t.muted))
     p.append("</svg>")
     return "\n".join(p) + "\n"
 
@@ -521,8 +524,10 @@ def main() -> None:
     outputs = [
         ("architecture-light.svg", render_architecture(LIGHT)),
         ("architecture-dark.svg", render_architecture(DARK)),
-        ("evidence-lattice-light.svg", render_evidence_lattice(LIGHT)),
-        ("evidence-lattice-dark.svg", render_evidence_lattice(DARK)),
+        ("misaligned-pages-light.svg", render_misaligned_pages(LIGHT)),
+        ("misaligned-pages-dark.svg", render_misaligned_pages(DARK)),
+        ("staying-encoded-light.svg", render_staying_encoded(LIGHT)),
+        ("staying-encoded-dark.svg", render_staying_encoded(DARK)),
     ]
     for filename, svg in outputs:
         # Validate XML well-formedness

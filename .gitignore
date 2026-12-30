@@ -9,3 +9,4 @@ crates/scandal-duckdb/duckdb
 .history
 
 __pycache__/
+/site/

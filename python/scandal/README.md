@@ -111,4 +111,4 @@ that returns the base class can still use `scandal.collect`.
 
 The optimizer, and the join and Top-N pushdowns of ordinary `collect()`, use a
 private versioned visitor. Unsupported plans and visitor versions fall back to
-Polars, with the same results but slower joins and ranked queries. See the [host guide](../../docs/HOSTS.md).
+Polars, with the same results but slower joins and ranked queries. See [ScanDAL in Polars](../../docs/engines/polars.md).

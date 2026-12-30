@@ -2,6 +2,12 @@
 //!
 //! The layout tree becomes a plan node by node, when the scan visits it. Nothing here reads,
 //! schedules or caches.
+//!
+//! Format quirks:
+//! - Lazy layouts retain their `VortexSession`, so cached footers use a stripped registry-only
+//!   session (`file::metadata_session`) to avoid retaining a host runtime or allocator.
+//! - Nullable Vortex structs leave children unmasked, so nested stats qualify only along chains of
+//!   non-nullable structs (`footer::Columns::nested`).
 
 mod column;
 mod file;

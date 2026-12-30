@@ -1,0 +1,28 @@
+/* Site styles beyond the theme. */
+
+/* The wordmark names the site, in the header and in the drawer on small screens. */
+.md-header__button.md-logo {
+  display: block;
+}
+
+.md-header__button.md-logo img,
+.md-nav--primary .md-nav__title[for="__drawer"] .md-logo img {
+  height: 1.2rem;
+  width: auto;
+}
+
+[data-md-color-scheme="slate"] .md-logo img {
+  content: url("scandal-wordmark-dark.svg");
+}
+
+.md-header__topic:first-child {
+  visibility: hidden;
+}
+
+.md-nav--primary .md-nav__title[for="__drawer"] {
+  font-size: 0;
+}
+
+.md-nav--primary .md-nav__title[for="__drawer"] .md-logo {
+  width: auto;
+}

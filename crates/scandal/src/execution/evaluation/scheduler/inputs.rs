@@ -435,7 +435,9 @@ impl File {
 }
 
 impl Inputs {
-    /// Entries packed together with the codes are not a separate choice.
+    /// Offers dictionary entries as a separate read only when the byte gap to every unread code
+    /// span on the same source exceeds `Scheduler::gap_limit()`; otherwise fetching entries first
+    /// would split a coalescable read and add a round trip.
     pub(super) fn entries(&self, d: &Scheduler) -> Option<&[io::Arg]> {
         let entries = &self.args[self.direct..];
         if self.finer.is_some()

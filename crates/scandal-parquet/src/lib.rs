@@ -11,6 +11,16 @@
 //!
 //! The footer becomes a tree of row groups, fields and chunks. A chunk with an offset index can be
 //! refined into pages. Nothing here reads, schedules or caches.
+//!
+//! Format quirks:
+//! - `ColumnPlan::dict` requires `page_encoding_stats` (or `encodings` on non-booleans) proving
+//!   100% dictionary data pages (`chunk::is_all_dictionary_encoded`).
+//! - `parquet-rs` 60.2 drops explicit `false` exactness flags on numeric stats, so row groups are
+//!   decoded directly from Thrift bytes (`footer/groups.rs`).
+//! - Old Arrow C++ (`parquet-cpp* <= 3.x.x`, PARQUET-1655) `BYTE_ARRAY`/`FIXED_LEN_BYTE_ARRAY`
+//!   decimal bounds are ignored while keeping null counts (`metadata.rs`, `stats.rs`).
+//! - Without `distinct_count`, string dictionary cardinality declines ambiguous sizes
+//!   (`dictionary::Dictionary::estimated_distinct`).
 
 mod bloom;
 mod chunk;

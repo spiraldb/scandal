@@ -1,53 +1,16 @@
-"""Tests for benchmark results validation, HTML/README rendering, links, and stale-output checks."""
+"""Tests for benchmark results validation, Markdown rendering, links, and stale-output checks."""
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pages
-
-
-class _Document(HTMLParser):
-    def __init__(self, text: str) -> None:
-        super().__init__()
-        self.links: list[str] = []
-        self.ids: set[str] = set()
-        self.tables_outside_scroll: int = 0
-        self._scroll_depth: int = 0
-        self._stack: list[tuple[str, bool]] = []
-        self.feed(text)
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = dict(attrs)
-        ident = attr_map.get("id")
-        if ident:
-            if ident in self.ids:
-                raise ValueError(f"duplicate id {ident!r}")
-            self.ids.add(ident)
-        if tag == "a" and attr_map.get("href"):
-            self.links.append(attr_map["href"])
-        classes = set((attr_map.get("class") or "").split())
-        is_scroll = bool(classes & {"study-scroll", "scroll", "tbl-scroll"})
-        if tag == "table" and self._scroll_depth == 0:
-            self.tables_outside_scroll += 1
-        if tag not in {"meta", "link", "br", "hr", "img", "input"}:
-            self._stack.append((tag, is_scroll))
-            if is_scroll:
-                self._scroll_depth += 1
-
-    def handle_endtag(self, tag: str) -> None:
-        while self._stack:
-            open_tag, was_scroll = self._stack.pop()
-            if was_scroll:
-                self._scroll_depth -= 1
-            if open_tag == tag:
-                break
 
 
 def _sample_payload(*, include_delta: bool = False, include_polars: bool = False) -> dict:
@@ -216,19 +179,6 @@ def _sample_payload(*, include_delta: bool = False, include_polars: bool = False
     }
 
 
-def _seed_marked_files(out: Path) -> Path:
-    (out / "index.html").write_text(
-        f'<!doctype html><html><body><div class="scroll"><table><tbody>\n{pages.BENCH_START}\nold\n{pages.BENCH_END}\n</tbody></table></div></body></html>\n',
-        encoding="utf-8",
-    )
-    readme = out / "README.md"
-    readme.write_text(
-        f"### Benchmarks\n\n{pages.BENCH_START}\nold\n{pages.BENCH_END}\n",
-        encoding="utf-8",
-    )
-    return readme
-
-
 class SchemaValidation(unittest.TestCase):
     def test_shipped_results_json_is_valid(self) -> None:
         data = pages.load(pages.DEFAULT_DATA)
@@ -355,141 +305,69 @@ class SchemaValidation(unittest.TestCase):
 
 
 class RenderingAndStaleCheck(unittest.TestCase):
-    def _assert_internal_links(self, rendered: dict[Path, str]) -> None:
-        html_docs = {
-            path.name: _Document(text)
-            for path, text in rendered.items()
-            if path.suffix == ".html"
-        }
-        for name, doc in html_docs.items():
-            self.assertEqual(doc.tables_outside_scroll, 0, f"{name} has table outside scroll container")
-            for href in doc.links:
-                parsed = urlsplit(href)
-                if parsed.scheme:
-                    continue
-                target_name = parsed.path or name
-                if target_name in html_docs:
-                    if parsed.fragment:
-                        self.assertIn(parsed.fragment, html_docs[target_name].ids, (name, href))
-
-    def test_render_without_delta_and_polars_keeps_groups_separate_and_shows_pending(self) -> None:
-        data = pages.validate(_sample_payload(include_delta=False, include_polars=False))
+    def test_markdown_tables_and_stale_outputs(self) -> None:
+        data = pages.validate(_sample_payload())
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            readme = _seed_marked_files(out)
+            readme = out / "README.md"
+            readme.write_text(f"Intro\n{pages.BENCH_START}\nold\n{pages.BENCH_END}\nEnd\n")
             rendered = pages.render(out, data, readme=readme)
-            pages.update(rendered, check=False)
+            index = out / "reference/benchmarks.md"
+            suites = index.with_suffix("")
+            tpch = suites / "tpch-sf10.md"
+            self.assertIn("Simulated S3 note from run.notes.", rendered[index])
+            self.assertIn("| TPC-H SF10 | 1 | 1 | 1 |", rendered[index])
+            self.assertIn("| Q18 | 0.80× | Join-heavy query with extra decode overhead |", rendered[index])
+            self.assertIn("| Q18 | 200.0 | 250.0 | 0.80× | 1,400 | 1,600 | 0.88× |", rendered[tpch])
+            self.assertIn("Not measured in this run.", rendered[suites / "tpcds-sf10.md"])
+            self.assertIn("Pending measurement.", rendered[suites / "delta-local.md"])
+            self.assertIn("| Delta, DataFusion (delta-rs) | pending | – | pending |", rendered[readme])
+            self.assertTrue(rendered[readme].startswith("Intro\n"))
+            self.assertTrue(rendered[readme].endswith("\nEnd\n"))
 
-            index_html = (out / "benchmarks.html").read_text(encoding="utf-8")
-            tpch_html = (out / "benchmark-tpch.html").read_text(encoding="utf-8")
-            ice_html = (out / "benchmark-iceberg.html").read_text(encoding="utf-8")
-            delta_html = (out / "benchmark-delta.html").read_text(encoding="utf-8")
-            tpcds_html = (out / "benchmark-tpcds.html").read_text(encoding="utf-8")
-            site_index = (out / "index.html").read_text(encoding="utf-8")
-            readme_md = readme.read_text(encoding="utf-8")
-
-            # Pending banner is gone when records exist; methodology comes from run.notes.
-            self.assertNotIn("Measurements pending", index_html)
-            self.assertIn("Simulated S3 note from run.notes.", index_html)
-
-            # Losses are surfaced explicitly alongside wins.
-            self.assertIn('class="is-loss">1</span>', index_html)
-            self.assertIn("Q18", index_html)
-            self.assertIn("0.80×", index_html)
-            self.assertIn("is-loss", tpch_html)
-            self.assertIn("Join-heavy query with extra decode overhead", tpch_html)
-
-            # Iceberg groups stay separate: 2.00x and 16.00x appear, never their 5.66x cross-table geomean.
-            self.assertIn("2.00×", index_html)
-            self.assertIn("16.00×", index_html)
-            self.assertNotIn("5.66×", index_html)
-            self.assertNotIn("5.66×", ice_html)
-            self.assertIn('data-bound="1"', ice_html)
-            self.assertIn('data-bound="4"', ice_html)
-
-            # Pending Delta and Polars, and unmeasured combinations.
-            self.assertIn("Pending measurement against <strong>delta-rs</strong>", delta_html)
-            self.assertIn("Pending measurement against <strong>Polars Parquet</strong>", tpch_html)
-            self.assertIn("Not measured in this run.", tpcds_html)
-            self.assertIn("| DataFusion Delta | pending | pending |", readme_md)
-            self.assertIn("| Polars Parquet | pending | pending | not measured | not measured |", readme_md)
-            self.assertIn("| TPC-H SF10 | pending | 2.00× |", readme_md)
-            self.assertIn("| TPC-H SF10, partitioned by month | pending | 16.00× |", readme_md)
-            self.assertIn("benchmark-delta.html", site_index)
-            self.assertIn(">pending<", site_index)
-
-            # Stale check catches drift in pages, index.html, and README.md.
-            pages.update(rendered, check=True)
-            for target in (out / "benchmark-tpch.html", out / "index.html", readme):
-                original = target.read_text(encoding="utf-8")
-                target.write_text("stale", encoding="utf-8")
+            pages.update(rendered)
+            for target in (index, tpch, readme):
+                target.write_text("stale")
                 with self.assertRaisesRegex(ValueError, "stale files"):
                     pages.update(rendered, check=True)
-                target.write_text(original, encoding="utf-8")
+                self.assertEqual(target.read_text(), "stale")
+                self.assertEqual(pages.update(rendered), [target])
 
-            self._assert_internal_links(rendered)
-
-    def test_render_with_delta_and_polars_populated(self) -> None:
+    def test_layouts_and_polars_modes_keep_separate_means(self) -> None:
         data = pages.validate(_sample_payload(include_delta=True, include_polars=True))
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp)
-            readme = _seed_marked_files(out)
-            rendered = pages.render(out, data, readme=readme)
-            pages.update(rendered, check=False)
+        files = pages.render(Path("docs"), data)
+        index = files[Path("docs/reference/benchmarks.md")]
+        wall, cpu = index.split("## CPU time speedup")
+        self.assertIn("| DataFusion Parquet | 1.17× |", wall)
+        self.assertIn("| DataFusion Parquet | 1.21× |", cpu)
+        self.assertIn("| Polars Parquet · Streaming | 0.80× |", wall)
+        self.assertIn("| Polars Parquet · In-memory | 1.50× |", wall)
+        self.assertIn("| DataFusion Delta · TPC-H SF10 | — | — | — | — | — | — | 2.00× | 4.00× |", wall)
+        self.assertNotIn("5.66×", wall)
+        delta = files[Path("docs/reference/benchmarks/delta-local.md")]
+        self.assertEqual(delta.count("| Query |"), 1)
+        self.assertIn("delta-rs", delta)
+        self.assertIn("| ClickBench, 100M rows · Q1 |", delta)
+        self.assertIn("| TPC-H SF10 · Q1 |", delta)
 
-            index_html = (out / "benchmarks.html").read_text(encoding="utf-8")
-            tpch_html = (out / "benchmark-tpch.html").read_text(encoding="utf-8")
-            delta_html = (out / "benchmark-delta.html").read_text(encoding="utf-8")
-            readme_md = readme.read_text(encoding="utf-8")
-
-            # Delta tables appear per table with delta-rs baseline, never averaged together.
-            self.assertIn("DataFusion · Delta · TPC-H SF10", index_html)
-            self.assertIn("DataFusion · Delta · ClickBench, 100M rows", index_html)
-            self.assertIn("Baseline: delta-rs", delta_html)
-            self.assertIn("| TPC-H SF10 | 2.00× | 4.00× |", readme_md)
-            self.assertIn("| ClickBench, 100M rows | 3.00× | not measured |", readme_md)
-
-            # Polars groups stay separate, showing Streaming loss (0.80x) and In-memory win (1.50x).
-            self.assertIn("Polars · Parquet<small>Streaming</small>", index_html)
-            self.assertIn("Polars · Parquet<small>In-memory</small>", index_html)
-            self.assertIn("0.80×", tpch_html)
-            self.assertIn("1.50×", tpch_html)
-            self.assertIn("| Polars Parquet (Streaming) | 0.80× | 2.00× | not measured | not measured |", readme_md)
-            self.assertIn("| Polars Parquet (In-memory) | 1.50× | not measured | not measured | not measured |", readme_md)
-
-            self._assert_internal_links(rendered)
-
-    def test_committed_site_pages_are_up_to_date_and_links_resolve(self) -> None:
-        rendered = pages.render(pages.DOCS, pages.load(pages.DEFAULT_DATA))
-        self.assertIn(pages.DOCS / "index.html", rendered)
-        self.assertIn(pages.DOCS / "explainer" / "evidence.html", rendered)
-        self.assertIn(pages.ROOT / "README.md", rendered)
-        pages.update(rendered, check=True)
-
-        site_pages = [
-            pages.DOCS / "index.html",
-            pages.DOCS / "docs.html",
-            pages.DOCS / "explainer" / "evidence.html",
-            *[p for p in sorted(rendered.keys()) if p.suffix == ".html" and p.parent == pages.DOCS],
-        ]
-        parsed_docs: dict[Path, _Document] = {}
-        for p in dict.fromkeys(site_pages):
-            doc = _Document(p.read_text(encoding="utf-8"))
-            self.assertEqual(doc.tables_outside_scroll, 0, f"{p} has table outside scroll container")
-            parsed_docs[p] = doc
-
-        for path, doc in parsed_docs.items():
-            for href in doc.links:
+    def test_committed_pages_and_links(self) -> None:
+        files = pages.render()
+        pages.update(files, check=True)
+        self.assertIn(pages.ROOT / "README.md", files)
+        index = pages.DOCS / "reference/benchmarks.md"
+        suites = {index.with_suffix("") / f"{key}.md" for key in pages.SUITE_BY_ID}
+        for source in suites | {index}:
+            targets = set()
+            for href in re.findall(r"\]\(([^)]+)\)", files[source]):
                 url = urlsplit(href)
-                if url.scheme:
-                    continue
-                target_path = (path.parent / url.path).resolve() if url.path else path.resolve()
-                self.assertTrue(target_path.is_file(), f"{path.name} -> {href} missing")
-                if url.fragment and not (target_path.name == "glossary.html" and url.fragment.startswith("g-")):
-                    target_doc = parsed_docs.get(target_path) or _Document(
-                        target_path.read_text(encoding="utf-8")
-                    )
-                    self.assertIn(url.fragment, target_doc.ids, f"{path.name} -> {href} missing anchor")
+                if not url.scheme:
+                    self.assertFalse(url.fragment, href)
+                    targets.add((source.parent / url.path).resolve())
+            self.assertEqual(targets, suites if source == index else {index})
+        slow = files[index].split("## Ten lowest")[1].split("## Method")[0]
+        self.assertEqual(slow.count("× |"), 10)
+        self.assertEqual(slow.count("join order"), 4)
+        self.assertIn("| DuckDB | Vortex | Q72 | 0.41× | — |", slow)
 
     def test_cli_render_check_and_validate(self) -> None:
         bench_py = Path(__file__).resolve().parent / "bench.py"
