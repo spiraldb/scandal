@@ -41,15 +41,14 @@ fn from_bound_f64(value: &ExpressionRef) -> VortexResult<Option<f64>> {
     }
 }
 
-/// Whether `name` is a non-nullable native geometry column of the scan. The pushed spatial kernels
+/// Whether `index` is a non-nullable native geometry column of the scan. The pushed spatial kernels
 /// reject nullable operands and cannot evaluate `vortex.st.wkb` columns, which also surface to
 /// DuckDB as `GEOMETRY`.
-fn is_native_spatial_column(fields: Option<&[DuckdbField]>, name: &str) -> bool {
+fn is_native_spatial_column(fields: Option<&[DuckdbField]>, index: u64) -> bool {
     fields
-        .into_iter()
-        .flatten()
-        .filter(|field| field.name == name && !field.dtype.is_nullable())
-        .any(|field| match field.dtype.as_extension_opt() {
+        .and_then(|fields| fields.get(usize::try_from(index).ok()?))
+        .filter(|field| !field.dtype.is_nullable())
+        .is_some_and(|field| match field.dtype.as_extension_opt() {
             Some(ext) => {
                 ext.is::<Point>()
                     || ext.is::<LineString>()
@@ -80,9 +79,7 @@ fn spatial_operand(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<O
             let bytes = value.as_binary().as_slice();
             Ok(native_geometry_scalar_from_wkb(bytes, wkb_metadata.get_crs(), &SESSION)?.map(lit))
         }
-        Some(BoundColumnRef(col_ref))
-            if is_native_spatial_column(ctx.fields(), col_ref.name.as_ref()) =>
-        {
+        Some(BoundColumnRef(col_ref)) if is_native_spatial_column(ctx.fields(), col_ref.index) => {
             try_from_expression_inner(value, ctx)
         }
         _ => Ok(None),

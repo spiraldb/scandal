@@ -25,10 +25,11 @@ typedef struct {
     bool strict;
 } duckdb_vx_scalar;
 
+bool duckdb_vx_type_matches(duckdb_logical_type actual, duckdb_logical_type expected);
 void *duckdb_vx_scalar_bind(duckdb_vx_expr raw, duckdb_vx_scalar *out);
 void duckdb_vx_scalar_free(void *ptr);
 duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t len, duckdb_data_chunk chunk,
-                                      duckdb_vector target, size_t slot, bool can_throw, bool strict,
+                                      duckdb_vector target, bool can_throw, bool strict,
                                       duckdb_vx_error *error);
 
 
@@ -247,7 +248,8 @@ duckdb_vx_expr_class duckdb_vx_expr_get_class(duckdb_vx_expr expr);
 /// expression and must not be freed.
 duckdb_logical_type duckdb_vx_expr_get_return_type(duckdb_vx_expr expr);
 
-const char *duckdb_vx_expr_get_bound_column_ref_get_name(duckdb_vx_expr expr);
+size_t duckdb_vx_struct_index(duckdb_vx_expr expr);
+uint64_t duckdb_vx_expr_scan_column(duckdb_vx_expr expr);
 
 duckdb_value duckdb_vx_expr_bound_constant_get_value(duckdb_vx_expr expr);
 

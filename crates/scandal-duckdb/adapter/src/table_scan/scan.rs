@@ -343,14 +343,13 @@ impl Bound {
         output: &[u64],
         limit: Option<u64>,
         ordered: bool,
-        inputs: Option<vortex::expr::Expression>,
     ) -> VortexResult<Engine> {
         let bind = input.bind_data();
         #[cfg(feature = "_test-harness")]
         if let Some(edit) = crate::native_io::BEFORE_SCAN.take() {
             edit(self.files.list.locations.first().map_or("", String::as_str));
         }
-        let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[], inputs)?;
+        let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
         let context = input.client_context();
         // DuckDB may fetch payloads with a second GET that has different
         // predicates. Both must number files in the same complete snapshot.

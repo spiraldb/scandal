@@ -27,7 +27,7 @@ use crate::duckdb::TableFilterSetRef;
 
 use super::BindState;
 use super::COUNT_STAR_KIND;
-use super::filter::convert_table_filters;
+use super::filter::{convert_table_filters, pushdown_complex_filter};
 use super::optimize_and_bind;
 
 #[derive(Clone, Debug)]
@@ -171,24 +171,19 @@ pub(crate) fn duckdb_type_matches(duckdb_ty: &LogicalTypeRef, vortex_ty: &DType)
     let Ok(expected) = LogicalType::try_from(vortex_ty) else {
         return false;
     };
-    if duckdb_ty.as_type_id() != expected.as_type_id() {
-        return false;
-    }
-    if let DType::Decimal(dec, _) = vortex_ty {
-        let (width, scale) = duckdb_ty.as_decimal();
-        return width == dec.precision() && scale as i8 == dec.scale();
-    }
-    true
+    // SAFETY: both logical types are live for the duration of the comparison.
+    unsafe { crate::cpp::duckdb_vx_type_matches(duckdb_ty.as_ptr(), expected.as_ptr()) }
 }
 
 /// Configures a scan to emit streaming partial grouped aggregates / DISTINCT batches
 /// `[k0..k(K-1), a0..a(M-1)]` via `Emit::grouped_aggregate`.
-pub fn pushdown_grouped_aggregates(
+pub fn pushdown_grouped_aggregates<'a>(
     bind_data: &mut BindState,
     key_exprs: &[&ExpressionRef],
     measures_in: &[(&str, Option<&ExpressionRef>)],
     table_filters: &TableFilterSetRef,
     column_ids: &[u64],
+    predicates: impl Iterator<Item = &'a ExpressionRef>,
     rows: Option<std::ops::Range<u64>>,
 ) -> VortexResult<bool> {
     if bind_data.unnest.is_some()
@@ -257,7 +252,14 @@ pub fn pushdown_grouped_aggregates(
         return Ok(false);
     };
 
+    // Append in execution order: GET filters first, then the logical
+    // filters above the GET, from the innermost to the outermost.
     bind_data.required_mut().extend(filters);
+    for predicate in predicates {
+        if !bind_data.pinned_reader || !pushdown_complex_filter(bind_data, predicate)? {
+            return Ok(false);
+        }
+    }
     let accepted = Reduction::new(bind_data, keys, measures, rows)?.bind(bind_data)?;
     if accepted && let Some(reduction) = &mut bind_data.reduction {
         reduction.input_slots.extend_from_slice(column_ids);

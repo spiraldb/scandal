@@ -183,20 +183,17 @@ fn build_unnest_elem_projection_expr(
     let projected = unnest.projected_subfields.as_ref()?;
     let struct_fields = elem_dtype.as_struct_fields_opt()?;
     if projected.len() >= struct_fields.nfields()
-        && struct_fields.names().iter().all(|fname| {
-            projected
-                .iter()
-                .any(|u| u.eq_ignore_ascii_case(fname.as_ref()))
-        })
+        && struct_fields
+            .names()
+            .iter()
+            .all(|fname| projected.iter().any(|u| u == fname.as_ref()))
     {
         return None;
     }
     let list_col_expr = get_item(unnest.list_col.as_str(), root());
     let mut packed_fields = Vec::with_capacity(struct_fields.nfields());
     for (fname, fdtype) in struct_fields.names().iter().zip(struct_fields.fields()) {
-        let is_used = projected
-            .iter()
-            .any(|u| u.eq_ignore_ascii_case(fname.as_ref()));
+        let is_used = projected.iter().any(|u| u == fname.as_ref());
         let expr = if is_used {
             get_item(fname.clone(), list_col_expr.clone())
         } else {
@@ -252,7 +249,6 @@ pub(crate) fn bind_output(
     use_scandal: bool,
     output_columns: &[u64],
     projection_ids: &[u64],
-    inputs: Option<Expression>,
 ) -> VortexResult<(Filter, Option<BoundExpression>, Emit, Option<usize>)> {
     let bind_data = init_input.bind_data();
     let rows = !bind_data.has_reduction();
@@ -317,12 +313,7 @@ pub(crate) fn bind_output(
     let Projection {
         projection,
         file_row_number_column_pos,
-    } = if let Some(projection) = inputs {
-        Projection {
-            projection,
-            file_row_number_column_pos: None,
-        }
-    } else if rows {
+    } = if rows {
         Projection::new(
             ProjectionInput {
                 column_ids: output_columns,
@@ -390,7 +381,6 @@ pub fn init_scan(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         false,
         init_input.column_ids(),
         init_input.projection_ids(),
-        None,
     )?;
     let projection = match &emit {
         Emit::Project(expr) => expr.clone(),

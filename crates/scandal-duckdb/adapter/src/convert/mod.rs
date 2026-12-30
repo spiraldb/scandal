@@ -19,7 +19,7 @@ pub use expr::try_from_bound_expression;
 pub use expr::try_from_grouped_expression;
 pub use expr::try_from_projection_aggregate;
 pub use expr::try_from_projection_expression;
-pub(crate) use expr::{ConvertCtx, grouped, scan_expression};
+pub(crate) use expr::{ConvertCtx, grouped};
 pub use scalar::*;
 pub use table_filter::FilterConjuncts;
 pub use table_filter::try_from_table_filter;

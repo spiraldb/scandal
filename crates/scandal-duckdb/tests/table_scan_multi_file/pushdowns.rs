@@ -183,3 +183,87 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn aliases_preserve_column_bindings() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("bindings.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i AS a, i%5 AS b, [i,i+1] AS xs, [i+10] AS ys,
+                      {{'key':i%3}} AS details
+               FROM range(25) t(i)) TO '{}' (FORMAT PARQUET)",
+        path.display()
+    ))?;
+    for (reader, view) in [("read_parquet", "native"), ("scandal_parquet", "scanned")] {
+        conn.query(&format!(
+            "CREATE VIEW {view} AS SELECT a AS b,b AS a,xs AS ys,ys AS xs,details
+             FROM {reader}('{}')",
+            path.display()
+        ))?;
+    }
+    for (source, id, key, list, details) in [
+        ("@ AS t(b,a,ys,xs,details)", "b", "a", "ys", "details"),
+        ("@ AS t(uid,k,items,other,d)", "uid", "k", "items", "d"),
+        (
+            "@ AS t(uid,file_row_number,items,other,d)",
+            "uid",
+            "file_row_number",
+            "items",
+            "d",
+        ),
+        (
+            "(SELECT a AS b,b AS a,xs AS ys,ys AS xs,details FROM @)",
+            "b",
+            "a",
+            "ys",
+            "details",
+        ),
+        ("#", "b", "a", "ys", "details"),
+    ] {
+        let query = |sql: &str, reader: &str, view: &str| {
+            let file = format!("{reader}('{}')", path.display());
+            let from = source.replace('@', &file).replace('#', view);
+            sql.replace('$', &from)
+        };
+        for sql in [
+            format!("SELECT count(*) FROM $ WHERE {key}=1"),
+            format!("SELECT {id}, {key}*2, {details}.KEY FROM $ ORDER BY 1"),
+            format!("SELECT {key},sum({id}) FROM $ GROUP BY 1 ORDER BY 1"),
+            format!("SELECT sum({key}*2) FROM $"),
+            format!("SELECT {id} FROM $ JOIN (VALUES (1),(2)) v(j) ON {key}=j ORDER BY 1"),
+            format!("SELECT {id} FROM $ ORDER BY {key} DESC,{id} LIMIT 4"),
+            format!("SELECT {key},unnest({list}) AS item FROM $ ORDER BY 1,2"),
+        ] {
+            let actual = query(&sql, "scandal_parquet", "scanned");
+            let expected = query(&sql, "read_parquet", "native");
+            assert_eq!(
+                format!("{:?}", rows(&conn, &actual)?),
+                format!("{:?}", rows(&conn, &expected)?),
+                "{actual}"
+            );
+        }
+    }
+    let physical = dir.path().join("physical.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i AS id, 7-i AS file_row_number FROM range(8) t(i)) TO '{}' (FORMAT PARQUET)",
+        physical.display()
+    ))?;
+    let sql = format!(
+        "SELECT id FROM scandal_parquet('{}') WHERE file_row_number=1",
+        physical.display()
+    );
+    let expected = rows(&conn, &sql.replace("scandal_parquet", "read_parquet"))?;
+    assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
+    let plan = rows(
+        &conn,
+        &format!(
+            "EXPLAIN SELECT k,sum(uid) FROM scandal_parquet('{}') AS t(uid,k,items,other,d) GROUP BY k",
+            path.display()
+        ),
+    )?;
+    assert!(format!("{plan:?}").contains("Grouped Keys"), "{plan:?}");
+    Ok(())
+}
