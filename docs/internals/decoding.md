@@ -10,7 +10,10 @@ We divide each file into *stretches*, ranges of rows filtered together, aligned 
 
 If each stretch decoded every page it touched, a straddling page would decode once per stretch. Instead, each page needed only for projection counts its rows in stretches still filtering. Each stretch subtracts its overlap on completion, and the last to finish decides whether to decode. If no overlapping stretch kept a row on that page, we skip the page; otherwise they share one decode over the union of surviving rows and slice their own shares into output.
 
-<!-- FIGURE misaligned-pages: Three row tracks over 0..40,000: status stretches [0..20,000) and [20,000..40,000) with surviving rows marked; customer pages [0..14,000), [14,000..28,000), and [28,000..40,000) showing page 1 waiting for both stretches before a single union decode; amount pages [0..30,000) and [30,000..40,000). Caption: A page needed only for projection waits for every overlapping stretch to finish filtering, then supplies one decoded result for the union of surviving rows. -->
+![Pages of three columns over 40,000 rows, with the rows that pass the filter](../assets/misaligned-pages-light.svg#only-light)
+![Pages of three columns over 40,000 rows, with the rows that pass the filter](../assets/misaligned-pages-dark.svg#only-dark)
+
+*Figure 1. The filter on `status` keeps three groups of rows. The second page of `customer` waits for both stretches and is decoded once, for the rows that either of them kept. The last page of `customer` and the last page of `amount` are never decoded.*
 
 ## Writing into host memory
 

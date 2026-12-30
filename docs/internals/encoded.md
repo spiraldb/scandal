@@ -31,7 +31,10 @@ The filter and `lower` each run once per dictionary entry. Every row still has i
 
 The table also shows why it's worth pushing functions and aggregates into a scan. The *host*, which is the query engine that ScanDAL runs inside, could compute the same result, but usually it would first receive 200,000 decoded strings.
 
-<!-- FIGURE staying-encoded: Two horizontal tracks from file to host vector. Top track (dictionary column `status`): dictionary (5 entries) + codes -> Filter (`LIKE 'Ref%'`) tests 5 entries once into a 5-bit mask and probes codes -> Function (`lower(status)`) pushes onto the 5 entries -> Grouping indexes a 6-slot direct array by code and emits 2 partial rows -> DataFusion merges the partial results. For projection alone, DuckDB can use a dictionary vector over cached entries. Bottom track (run-end column `amount` in a Vortex file): flat segment with r runs -> Filter compares once per run and expands booleans -> Function pushes onto run values -> Integer sum multiplies each run value by its run length. For projection alone, the DuckDB adapter can emit a DuckDB constant vector inside one run or a dictionary vector over cached run values, while Arrow export materializes surviving rows. Caption: Columns stay encoded through filter, function, and aggregate, decoding only when a kernel lacks an encoded path or the host needs flat vectors. -->
+![The example query on a dictionary of five entries and its codes](../assets/staying-encoded-light.svg#only-light)
+![The example query on a dictionary of five entries and its codes](../assets/staying-encoded-dark.svg#only-dark)
+
+*Figure 1. The query on nine rows. Each row costs a lookup of its code, and an addition if it passes.*
 
 ## Filters
 
