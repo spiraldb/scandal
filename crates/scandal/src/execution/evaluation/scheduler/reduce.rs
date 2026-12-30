@@ -255,11 +255,7 @@ impl File {
 
     // Release inputs after the last host batch.
     pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) {
-        let Strip {
-            decision: strip,
-            projection,
-            ..
-        } = self.strip(i);
+        let strip = &self.strip(i).decision;
         if d.program.query.live() {
             *self.strip(i).reading.lock() = Vec::new();
         }
@@ -277,12 +273,7 @@ impl File {
         if self.ranked {
             d.retry();
         } else {
-            let ahead = self.strip(i).ahead.lock().take();
             d.retired(self.position(i));
-            // A stretch pruned without making a bet says nothing about a wider window.
-            if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
-                d.resize_window(ahead.is_some() && projection.get().is_none());
-            }
         }
         if self.requested(&strip.rows) {
             d.open_spans.fetch_sub(1, Relaxed);

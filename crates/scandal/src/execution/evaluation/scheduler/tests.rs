@@ -1047,7 +1047,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         }]
         .into(),
         memory: 4096,
-        reads: 3,
+        reads: 2,
         ..Config::new(crate::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -1057,10 +1057,9 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
     let mut rows = vec![];
     for (turn, limit, expected) in [
         (None, -1, vec![0]),
-        // A bound that kept every page leaves all three readers busy.
-        // Tightening it wastes page three. Do not refill its slot.
-        (Some(0), 8, vec![1, 2, 3]),
-        (Some(3), 2, vec![1, 2]),
+        // The first useful turn doubles the window. Tightening the
+        // bound wastes the second bet. Do not refill its slot.
+        (Some(0), 8, vec![1, 2]),
         (Some(2), 2, vec![1]),
     ] {
         bound.store(limit, Relaxed);
@@ -1557,18 +1556,16 @@ mod feed;
 
 #[test]
 fn delayed_delivery_only_exempts_its_page_dependencies() {
-    let mut path: super::Path = (0..10_000)
-        .map(|i| (i, Arc::new(AtomicU64::new(0))))
-        .collect();
-    assert_eq!(Scheduler::exposure(&path, 10_000), (false, 10_000));
+    let mut path: super::Path = (0..10_000).map(|i| (i, Arc::default())).collect();
+    assert_eq!(Scheduler::exposure(&path, 10_000), (false, 10_000, 0));
     // The second projection cannot extend the first delivery's path.
-    path[&0].store(2, Release);
-    path[&1].store(3, Release);
+    path[&0].set((2, 1)).unwrap();
+    path[&1].set((3, 2)).unwrap();
     path.remove(&2);
-    assert_eq!(Scheduler::exposure(&path, 1), (true, 9997));
-    assert_eq!(Scheduler::exposure(&path, 2), (false, 9997));
+    assert_eq!(Scheduler::exposure(&path, 1), (true, 9997, 1));
+    assert_eq!(Scheduler::exposure(&path, 2), (false, 9997, 1));
     path.remove(&0);
-    assert_eq!(Scheduler::exposure(&path, 2), (true, 9997));
+    assert_eq!(Scheduler::exposure(&path, 2), (true, 9997, 2));
 }
 
 #[test]

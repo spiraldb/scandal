@@ -121,7 +121,7 @@ impl File {
         }
         // An already resident projected key can settle a late bound without
         // a trip. Otherwise request all projection pages together.
-        if !state.0.is_empty() && !d.prefix {
+        if !state.0.is_empty() && !d.projected_keys.is_empty() {
             let keys = d
                 .projected_keys
                 .iter()
@@ -129,13 +129,14 @@ impl File {
                 .filter(|&col| {
                     self.live_pages(col, &strip.rows, &state.0).all(|j| {
                         let page = &self.cols[col].2[j];
-                        page.rows.start >= strip.rows.start
-                            && page.rows.end <= strip.rows.end
-                            && self.inputs[col][j]
-                                .slot
-                                .lock()
-                                .as_ref()
-                                .is_some_and(Inputs::resident_array)
+                        page.get().is_some()
+                            || page.rows.start >= strip.rows.start
+                                && page.rows.end <= strip.rows.end
+                                && self.inputs[col][j]
+                                    .slot
+                                    .lock()
+                                    .as_ref()
+                                    .is_some_and(Inputs::resident_array)
                     })
                 })
                 .collect::<smallvec::SmallVec<[_; 2]>>();
@@ -310,9 +311,15 @@ impl File {
             .map(|p| p.rows.end)
             .max()
             .unwrap_or(strip.rows.end);
-        self.strip(i)
-            .mark
-            .store(self.position(i) + (required - strip.rows.start), Release);
+        // An undecided test occupies one worker. A settled projection
+        // can already give independent batches to several workers.
+        let end = self.position(i) + (required - strip.rows.start);
+        let batches = if d.streaming() && matches!(d.program.query.output(), Output::Project(_)) {
+            (state.0.len() / d.program.batch).min(d.workers as u64) as usize
+        } else {
+            0
+        };
+        self.strip(i).mark.set((end, batches)).unwrap();
         if !self.ranked && !state.0.is_empty() {
             for (col, c) in cols[..projected].iter().enumerate() {
                 for j in covering(c, &strip.rows) {

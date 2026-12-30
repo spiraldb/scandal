@@ -64,7 +64,9 @@ impl Scheduler {
         if matches!(goal, Goal::Describe) {
             return false;
         }
-        let end = mark.load(Acquire).max(at.saturating_add(1));
+        let end = mark.get().map_or(at.saturating_add(1), |&(end, _)| {
+            end.max(at.saturating_add(1))
+        });
         let Some(file) = self.active[g].load_full() else {
             return false;
         };
