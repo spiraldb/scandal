@@ -186,6 +186,18 @@ async fn topn_preserves_winner_order_across_files() {
     )
     .unwrap();
     for (query, pushed) in [
+        (
+            "SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC LIMIT 3 OFFSET 2",
+            true,
+        ),
+        (
+            "SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k LIMIT 3",
+            false,
+        ),
+        (
+            "SELECT k, count(*) FROM t GROUP BY k ORDER BY count(*) DESC LIMIT 3",
+            false,
+        ),
         ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", true),
         ("SELECT * FROM t ORDER BY k DESC LIMIT 1025", true),
         ("SELECT * FROM t WHERE a > 10 ORDER BY k DESC LIMIT 1", true),

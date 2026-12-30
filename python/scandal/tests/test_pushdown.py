@@ -65,6 +65,12 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.filter(col("k") > 4).sort("s").head(7))
         self.compare(lambda q: q.sort("k", "id").head(23).select("s", "id"))
 
+    def test_group_top(self):
+        for last in (False, True):
+            self.compare(lambda q: q.filter(col("id") > 10).group_by("k", "s").agg(
+                pl.len(), col("id").sum()
+            ).sort("k", "len", "s", descending=[True, False, True], nulls_last=last).slice(2, 4))
+
     def test_ordinary_top(self):
         def plan(frame):
             return frame.filter(col("k") > 0).sort(

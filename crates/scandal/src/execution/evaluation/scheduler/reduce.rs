@@ -109,6 +109,9 @@ impl File {
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
                 };
+                if let Some(groups) = &program.query.groups {
+                    groups.observe(&array, &mut ctx)?;
+                }
                 d.records.group(array.len(), elapsed);
                 saved = rows.len().saturating_sub(array.len() as u64);
                 d.enqueue(

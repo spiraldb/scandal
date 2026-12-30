@@ -177,6 +177,8 @@ When it doesn't apply:
 
 ### Top-N
 
+A sliced sort directly over an unordered `group_by` can pass leading grouping column names to the scan. An intervening filter on aggregate results or a computed sort expression prevents this rewrite. The [grouped cutoff](../internals/runtime-filters.md#grouped-top-n) keeps boundary ties for the final merge, sort and slice.
+
 Matches `.sort(...).head(n)`, `.sort(...).slice(offset, n)`, `.top_k(...)`, and `.bottom_k(...)` over a scan, with an optional simple column selection above ([`_optimizer.py`](https://github.com/spiraldb/scandal/blob/develop/python/scandal/scandal/_optimizer.py)). Runs on `.collect()` without joins and under ScanDAL engines; ScanDAL skips files, row groups, and pages outside the top-N cutoff while Polars runs the final sort and slice (`maintain_order=True` preserves tie order).
 
 ```python

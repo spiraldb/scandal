@@ -8,7 +8,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use vortex_array::arrays::StructArray;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
 use vortex_array::dtype::DType;
@@ -103,7 +105,25 @@ impl Order {
         if !self.prune {
             return Ok(());
         }
+        self.publish_key(key, || {
+            row.batch
+                .columns
+                .iter()
+                .map(|a| a.execute_scalar(row.index, ctx))
+                .collect()
+        })
+    }
+
+    fn publish_key(
+        &self,
+        key: &[u8],
+        values: impl FnOnce() -> VortexResult<Vec<Scalar>>,
+    ) -> VortexResult<()> {
         let mut old = self.bound.load();
+        if old.as_ref().is_some_and(|c| c.key.as_slice() <= key) {
+            return Ok(());
+        }
+        let values = values()?;
         loop {
             if old.as_ref().is_some_and(|c| c.key.as_slice() <= key) {
                 return Ok(());
@@ -111,12 +131,7 @@ impl Order {
             let next = Cut {
                 generation: old.as_ref().map_or(1, |c| c.generation + 1),
                 key: key.to_vec(),
-                values: row
-                    .batch
-                    .columns
-                    .iter()
-                    .map(|a| a.execute_scalar(row.index, ctx))
-                    .collect::<VortexResult<_>>()?,
+                values: values.clone(),
             };
             let prev = self.bound.compare_and_swap(&old, Some(Arc::new(next)));
             if old.as_ref().map(Arc::as_ptr) == prev.as_ref().map(Arc::as_ptr) {
@@ -124,6 +139,71 @@ impl Order {
             }
             old = prev;
         }
+    }
+}
+
+/// Distinct order prefixes are a lower bound on the number of qualifying
+/// groups. A repeated partial or retried batch therefore cannot fill a seat.
+pub(crate) struct GroupOrder {
+    pub order: Arc<Order>,
+    pub indices: Vec<usize>,
+    pub best: Mutex<BTreeMap<Vec<u8>, Vec<Scalar>>>,
+}
+
+impl GroupOrder {
+    pub fn observe(&self, partials: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let k = self.order.k();
+        if k == 0 || partials.is_empty() {
+            return Ok(());
+        }
+        let batch = partials.clone().execute::<StructArray>(ctx)?;
+        let columns = self
+            .indices
+            .iter()
+            .map(|&i| {
+                batch
+                    .unmasked_field(i)
+                    .clone()
+                    .execute::<Canonical>(ctx)
+                    .map(IntoArray::into_array)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let normalized = columns
+            .iter()
+            .map(|a| normalize(a, self.order.request.float_order, ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let encoded = self.order.spec.encode(&normalized, ctx)?;
+        let offsets = encoded.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+        let sizes = encoded.sizes().clone().execute::<PrimitiveArray>(ctx)?;
+        let bytes = encoded.elements().clone().execute::<PrimitiveArray>(ctx)?;
+        // Missing a busy worker's batch only weakens the proof. Never wait
+        // for another worker or retain the backing arrays of partial states.
+        let Some(mut best) = self.best.try_lock() else {
+            return Ok(());
+        };
+        for i in 0..partials.len() {
+            let start = offsets.as_slice::<u32>()[i] as usize;
+            let size = sizes.as_slice::<u32>()[i] as usize;
+            let key = &bytes.as_slice::<u8>()[start..start + size];
+            if best.len() as u64 == k && key >= best.last_key_value().unwrap().0.as_slice()
+                || best.contains_key(key)
+            {
+                continue;
+            }
+            let values = columns
+                .iter()
+                .map(|a| a.execute_scalar(i, ctx))
+                .collect::<VortexResult<_>>()?;
+            best.insert(key.to_vec(), values);
+            if best.len() as u64 > k {
+                best.pop_last();
+            }
+        }
+        if best.len() as u64 == k {
+            let (key, values) = best.last_key_value().unwrap();
+            self.order.publish_key(key, || Ok(values.clone()))?;
+        }
+        Ok(())
     }
 }
 

@@ -86,6 +86,7 @@ pub(crate) enum Template {
 }
 
 pub(crate) struct BoundQuery {
+    pub groups: Option<Arc<crate::execution::topn::GroupOrder>>,
     pub top: Option<Arc<crate::execution::topn::Order>>,
     pub(crate) rows: Option<RowSet>,
     pub(crate) conditions: Conditions,
@@ -102,6 +103,12 @@ pub(crate) struct BoundQuery {
 }
 
 impl BoundQuery {
+    pub(crate) fn order(&self) -> Option<&crate::execution::topn::Order> {
+        self.top
+            .as_deref()
+            .or_else(|| self.groups.as_ref().map(|g| g.order.as_ref()))
+    }
+
     pub(crate) fn freeze(&self) -> Arc<Frozen> {
         let mut snapshot = Snapshot::default();
         let tests = self
@@ -189,7 +196,42 @@ impl BoundQuery {
             "a scan needs a non-nullable struct root"
         );
         let mut top = None;
+        let mut groups = None;
         let (limit, mut advice) = match query.wanted {
+            Wanted::TopN(mut request) if let Emit::Aggregate { keys, measures } = &query.emit => {
+                let indices = request
+                    .keys
+                    .iter()
+                    .map_while(|order| {
+                        let path = order.expr.pure_field_path()?;
+                        if order.expr.dtype().is_float() || !order.supported() {
+                            return None;
+                        }
+                        keys.iter()
+                            .position(|key| key.pure_field_path().as_ref() == Some(&path))
+                    })
+                    .collect::<Vec<_>>();
+                request.keys.truncate(indices.len());
+                if indices.is_empty()
+                    || !measures.iter().all(AggRequest::permits_reordered_partials)
+                    || query
+                        .filter
+                        .iter()
+                        .chain(keys)
+                        .chain(measures.iter().filter_map(AggRequest::input))
+                        .any(may_fail)
+                {
+                    (u64::MAX, vec![])
+                } else {
+                    let (order, cut) = crate::execution::topn::Order::bind(request, root, true)?;
+                    groups = Some(Arc::new(crate::execution::topn::GroupOrder {
+                        order,
+                        indices,
+                        best: Default::default(),
+                    }));
+                    (u64::MAX, cut)
+                }
+            }
             Wanted::TopN(request) => {
                 vortex_ensure!(
                     matches!(query.emit, Emit::Project(_)),
@@ -314,6 +356,7 @@ impl BoundQuery {
         Ok((
             Self {
                 top,
+                groups,
                 rows,
                 conditions,
                 input,

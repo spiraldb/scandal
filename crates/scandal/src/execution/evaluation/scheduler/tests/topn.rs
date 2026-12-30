@@ -941,3 +941,56 @@ fn only_winning_groups_describe_lazy_payload() {
     assert_eq!(calls.load(Relaxed), 1);
     assert_eq!(reads, [0, 2, 4, 6, 106]);
 }
+
+#[test]
+fn grouped_prefix_counts_distinct_survivors_and_keeps_late_ties() {
+    for workers in [1, 4] {
+        let files = (0..96)
+            .map(|i| {
+                let a = match i {
+                    0 => -1,
+                    1..=5 => 0,
+                    6 | 94 | 95 => 1,
+                    _ => i,
+                };
+                table(vec![
+                    ColumnPlan::resident(PrimitiveArray::from_iter([a; 3]).into_array()),
+                    ints([i % 2; 3], &[3], i as u64 * 16),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files).unwrap());
+        let a = col("a").bind(plan.dtype()).unwrap();
+        let b = col("b").bind(plan.dtype()).unwrap();
+        let ask = Ask {
+            workers,
+            plan,
+            rows: None,
+            filter: Some(vortex_expr::gt(col("a"), vortex_expr::lit(-1i64))),
+            emit: Some(
+                Emit::grouped_aggregate(vec![a.clone(), b], vec![AggRequest::row_count()]).unwrap(),
+            ),
+            wanted: Wanted::TopN(TopN {
+                keys: vec![OrderKey {
+                    expr: a,
+                    descending: false,
+                    nulls_first: false,
+                }],
+                float_order: FloatOrder::TotalOrder,
+                limit: 1,
+                offset: 1,
+                complete: false,
+            }),
+        };
+        let (rows, reads) = ask.reads(None).unwrap();
+        let mut counts = [[0; 2]; 2];
+        for row in rows {
+            let a = row[0].unwrap() as usize;
+            if a < 2 {
+                counts[a][row[1].unwrap() as usize] += row[2].unwrap();
+            }
+        }
+        assert_eq!(counts, [[6, 9], [6, 3]]);
+        assert!(reads.len() < 95, "{reads:?}");
+    }
+}

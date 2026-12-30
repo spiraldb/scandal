@@ -167,6 +167,17 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
         }
         let source = format!("scandal_{format}('{path}/tk_*.{format}')");
 
+        let grouped = "SELECT other, count(*) FROM {t} WHERE id > 10 GROUP BY other ORDER BY other DESC LIMIT 2 OFFSET 1";
+        let explain = format!("EXPLAIN (FORMAT JSON) {}", grouped.replace("{t}", &source));
+        let plan = format!("{:?}", rows(&conn, &explain)?);
+        assert!(plan.contains("2 + 1, 1 keys"), "{plan}");
+        assert_same(&conn, &source, grouped)?;
+        assert_same(
+            &conn,
+            &source,
+            "SELECT other, count(*) FROM {t} GROUP BY other HAVING count(*) < 4286 ORDER BY other LIMIT 2",
+        )?;
+
         for query in [
             "SELECT id, val FROM {t} ORDER BY val ASC NULLS FIRST, id ASC LIMIT 5",
             "SELECT id, val FROM {t} ORDER BY val ASC NULLS LAST, id ASC LIMIT 5",

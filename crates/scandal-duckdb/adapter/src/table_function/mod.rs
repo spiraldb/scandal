@@ -306,6 +306,12 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         }
     }
 
+    if let Some(top) = &bind_data.top_n {
+        map.push(
+            "Top N",
+            &format!("{} + {}, {} keys", top.limit, top.offset, top.keys.len()),
+        );
+    }
     if let Some(grouped) = bind_data.grouped_agg() {
         let keys = grouped.keys.iter().map(|k| format!("{k}")).join(", ");
         map.push("Grouped Keys", &keys);
@@ -348,12 +354,6 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         return;
     }
 
-    if let Some(top) = &bind_data.top_n {
-        map.push(
-            "Top N",
-            &format!("{} + {}, {} keys", top.limit, top.offset, top.keys.len()),
-        );
-    }
     let projections = bind_data
         .columns
         .iter()

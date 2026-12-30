@@ -458,7 +458,7 @@ impl Program {
 
     pub(super) fn cause(&self, c: &Condition, kind: Kind) -> Event {
         if c.is_advice() {
-            return if self.query.top.is_some() {
+            return if self.query.order().is_some() {
                 Event::zones_top
             } else {
                 Event::zones_join

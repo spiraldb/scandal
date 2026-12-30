@@ -36,6 +36,10 @@ pub struct Query {
 
 /// Which of the rows that pass the filter the host needs.
 pub enum Wanted {
+    /// For grouped partials the host guarantees every qualifying group
+    /// reaches the final sort (no residual predicate or HAVING) and that
+    /// dropping worse groups cannot hide aggregate or host errors. The scan
+    /// uses an inclusive grouping-key prefix and may return extra groups.
     TopN(TopN),
     All,
     /// Any so many, or the first ones of ordered output. Program applies

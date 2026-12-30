@@ -72,7 +72,7 @@ pub(in super::super) fn bounds(
 /// Even overlapping zones can distinguish a short ranking. When there
 /// are more known extremes than places, try the most promising ones first.
 pub(in super::super) fn sort<T>(program: &Program, runs: &mut [(Option<Bounds>, T)]) {
-    let places = program.query.top.as_ref().map_or(u64::MAX, |top| top.k());
+    let places = program.query.order().map_or(u64::MAX, |top| top.k());
     for known in runs.split_mut(|r| r.0.is_none()) {
         let Some(best_end) = known.iter().map(|r| &r.0.as_ref().unwrap().1).min() else {
             continue;

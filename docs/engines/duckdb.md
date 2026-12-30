@@ -95,7 +95,7 @@ On `scandal_<name>`, passing `position='col'` adds a virtual `UBIGINT` row-addre
 
 ## Optimizer rules
 
-`scandal-duckdb` runs passes before and after DuckDB's optimizer. The first pass rewrites eligible subplans before DuckDB builds row-id joins or shared CTEs. Scan rewrites skip `WITH ORDINALITY`. Top-N, limits, and projections skip scans with an aggregate or `UNNEST`. Aggregates, `DISTINCT`, Top-N, limits, and position joins cannot push through a `SAMPLE` operator. `scandal_aggregate_pushdown = false` disables aggregates and `DISTINCT`.
+`scandal-duckdb` runs passes before and after DuckDB's optimizer. The first pass rewrites eligible subplans before DuckDB builds row-id joins or shared CTEs. Scan rewrites skip `WITH ORDINALITY`. Limits and projections skip scans with an aggregate or `UNNEST`. Top-N skips `UNNEST`. Aggregates, `DISTINCT`, Top-N, limits, and position joins cannot push through a `SAMPLE` operator. `scandal_aggregate_pushdown = false` disables aggregates and `DISTINCT`.
 
 ### Ungrouped aggregates
 
@@ -182,6 +182,8 @@ Declines when:
 - Any condition is volatile.
 
 ### Top-N
+
+DuckDB can pass leading grouping columns through column aliases to the final aggregate over a rewritten scan. A remaining `HAVING`, a computed projection, or a slice below the aggregate prevents this rewrite. The [grouped cutoff](../internals/runtime-filters.md#grouped-top-n) keeps boundary ties for the final merge, sort and slice.
 
 Matches `ORDER BY ... LIMIT k` with optional `OFFSET` over a scan, including computed sort keys ([`topk.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/topk.cpp)). ScanDAL uses min/max statistics to prioritize files and row groups and tightens a cutoff as rows arrive when the filter cannot fail ([Runtime filters](../internals/runtime-filters.md)). DuckDB completes the sort with `TOP_N` or `ORDER BY` and `LIMIT`.
 

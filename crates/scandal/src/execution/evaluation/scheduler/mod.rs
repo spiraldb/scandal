@@ -262,7 +262,7 @@ impl Program {
         let (bank, link) = config.resources();
         let mut program = self;
         let scope = Scope::execution(&mut config, &program.plan, link.clone());
-        if let Some(top) = &program.query.top {
+        if let Some(top) = program.query.order() {
             for key in &top.request.keys {
                 let Some(col) = program
                     .query
