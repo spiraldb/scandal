@@ -150,8 +150,8 @@ impl Stream {
             .map_err(scan_error)
     }
 
-    /// Drain a producer up to the requested morsel size without reacquiring
-    /// the GIL or asking the join to consume each fragment first.
+    /// Drain several fragments without reacquiring the GIL or asking the
+    /// host to consume each one first.
     fn next_batch(&mut self, py: Python<'_>, rows: usize) -> PyResult<Option<Chunks>> {
         let arrays = py.detach(|| self.0.take_group(rows)).map_err(scan_error)?;
         Ok((!arrays.is_empty()).then_some(Chunks(arrays)))

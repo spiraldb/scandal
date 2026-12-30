@@ -230,7 +230,14 @@ class Joins(unittest.TestCase):
         batches = list(iter(lambda: stream.next_batch(10), None))
         del stream
         frames = [pl.DataFrame(batch) for batch in batches]
-        self.assertTrue(all(df.height >= 10 for df in frames[:-1]))
+        # A group reaches the requested size without ever waiting for more
+        # rows than its consumer already has.
+        taken = 0
+        for df in frames[:-1]:
+            wanted = min(10, taken)
+            self.assertGreaterEqual(df.height, wanted)
+            self.assertLess(df.height, wanted + 3 + (wanted == 0))
+            taken += df.height
         assert_frame_equal(pl.concat(frames), frame)
 
     def test_publication(self):

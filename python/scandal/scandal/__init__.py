@@ -74,9 +74,7 @@ def _scan(name, paths, storage=None, constants=None, **options):
                 terms = [predicate]
         encoded = [_encode(term) for term in terms]
         stream = table.scan(physical, encoded, n_rows, None, joins.links() if joins else None)
-        chunks = stream
-        if batch_size and joins and joins.builds and not stream.residual:
-            chunks = iter(lambda: stream.next_batch(batch_size), None)
+        chunks = iter(lambda: stream.next_batch(batch_size), None) if batch_size else stream
         frames = (pl.DataFrame(batch) for batch in chunks)
         if include_height:
             index = 0 if columns is None else columns.index(height)
