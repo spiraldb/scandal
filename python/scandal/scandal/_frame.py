@@ -39,6 +39,7 @@ class _Groups(LazyGroupBy):
         frame = ScanFrame._from_pyldf(super().agg(*args, **kwargs)._ldf)
         frame._joins = self._joins
         frame._filtered = self._filtered
+        frame._ranked = self._ranked
         return frame
 
 
@@ -68,6 +69,7 @@ class ScanFrame(pl.LazyFrame):
         groups = _Groups(super().group_by(*args, **kwargs).lgb)
         groups._joins = self._joins
         groups._filtered = self._filtered
+        groups._ranked = self._ranked
         return groups
 
     @classmethod

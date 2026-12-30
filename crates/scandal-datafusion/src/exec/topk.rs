@@ -213,7 +213,10 @@ fn push(plan: &Plan, global: Option<usize>, rule: &PushTopN) -> Result<Option<Pl
         )?
     } else if global.is_some()
         && plan.fetch().is_none()
-        && (plan.is::<ProjectionExec>() || matches!(plan.name(), "CooperativeExec" | "BufferExec"))
+        && (plan
+            .downcast_ref::<ProjectionExec>()
+            .is_some_and(|projection| projection.expr().iter().all(|e| e.expr.is::<Column>()))
+            || matches!(plan.name(), "CooperativeExec" | "BufferExec"))
     {
         push(plan.children()[0], global, rule)?
     } else {

@@ -138,6 +138,9 @@ void ApplyLimit(LogicalLimit &op, bool before) {
     }
     auto *child = op.children[0].get();
     while (child->type == LogicalOperatorType::LOGICAL_PROJECTION && child->children.size() == 1) {
+        for (auto &expr : child->Cast<LogicalProjection>().expressions) {
+            if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) return;
+        }
         child = child->children[0].get();
     }
     if (child->type == LogicalOperatorType::LOGICAL_ORDER_BY) {

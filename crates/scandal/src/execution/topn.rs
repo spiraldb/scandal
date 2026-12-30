@@ -186,6 +186,11 @@ impl GroupOrder {
         if k == 0 || partials.is_empty() {
             return Ok(());
         }
+        // Missing a busy worker's batch only weakens the proof. Never wait
+        // for another worker or retain the backing arrays of partial states.
+        let Some(mut best) = self.best.try_lock() else {
+            return Ok(());
+        };
         let batch = partials.clone().execute::<StructArray>(ctx)?;
         let columns = self
             .indices
@@ -198,20 +203,54 @@ impl GroupOrder {
                     .map(IntoArray::into_array)
             })
             .collect::<VortexResult<Vec<_>>>()?;
-        let normalized = columns
+        let mut normalized = columns
             .iter()
             .map(|a| normalize(a, self.order.request.float_order, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
-        let encoded = self.order.spec.encode(&normalized, ctx)?;
+        // Dictionary values may repeat enough to exceed the encoder's u32
+        // offsets. Observe just the prefix whose variable bytes fit in the
+        // input footprint. Missing witnesses only delays pruning.
+        let mut n = partials.len();
+        if normalized
+            .iter()
+            .any(|a| matches!(a.dtype(), DType::Binary(_) | DType::Utf8(_)))
+        {
+            let Ok(sizes) = self.order.spec.row_sizes(&normalized, ctx) else {
+                return Ok(());
+            };
+            let sizes = sizes.execute::<StructArray>(ctx)?;
+            let variable = sizes
+                .unmasked_field(1)
+                .clone()
+                .execute::<PrimitiveArray>(ctx)?;
+            let mut remaining = partials.nbytes();
+            n = variable
+                .as_slice::<u32>()
+                .iter()
+                .take_while(|&&size| {
+                    let Some(left) = remaining.checked_sub(u64::from(size)) else {
+                        return false;
+                    };
+                    remaining = left;
+                    true
+                })
+                .count();
+            if n == 0 {
+                return Ok(());
+            }
+            if n < partials.len() {
+                for column in &mut normalized {
+                    *column = column.slice(0..n)?;
+                }
+            }
+        }
+        let Ok(encoded) = self.order.spec.encode(&normalized, ctx) else {
+            return Ok(());
+        };
         let offsets = encoded.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let sizes = encoded.sizes().clone().execute::<PrimitiveArray>(ctx)?;
         let bytes = encoded.elements().clone().execute::<PrimitiveArray>(ctx)?;
-        // Missing a busy worker's batch only weakens the proof. Never wait
-        // for another worker or retain the backing arrays of partial states.
-        let Some(mut best) = self.best.try_lock() else {
-            return Ok(());
-        };
-        for i in 0..partials.len() {
+        for i in 0..n {
             let start = offsets.as_slice::<u32>()[i] as usize;
             let size = sizes.as_slice::<u32>()[i] as usize;
             let key = &bytes.as_slice::<u8>()[start..start + size];
@@ -222,7 +261,18 @@ impl GroupOrder {
             }
             let values = columns
                 .iter()
-                .map(|a| a.execute_scalar(i, ctx))
+                .map(|a| {
+                    let v = a.execute_scalar(i, ctx)?;
+                    Ok(match v.dtype() {
+                        DType::Utf8(nulls) if !v.is_null() => {
+                            Scalar::utf8(v.as_utf8().value().unwrap().to_string(), *nulls)
+                        }
+                        DType::Binary(nulls) if !v.is_null() => {
+                            Scalar::binary(v.as_binary().value().unwrap().to_vec(), *nulls)
+                        }
+                        _ => v,
+                    })
+                })
                 .collect::<VortexResult<_>>()?;
             best.insert(key.to_vec(), values);
             if best.len() as u64 > k {
@@ -697,5 +747,61 @@ mod bench {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod grouped_tests {
+    use super::*;
+    use crate::scan::OrderKey;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::validity::Validity;
+
+    #[test]
+    fn repeated_dictionary_witnesses_share_one_detached_cut() {
+        // Expanding these codes into row keys would exceed u32 offsets.
+        let text = "z".repeat(1 << 16);
+        let entries = VarBinViewArray::from_iter_str([text.as_str()]).into_array();
+        let codes = PrimitiveArray::from_iter(std::iter::repeat_n(0u8, 1 << 16)).into_array();
+        let dict = DictArray::try_new(codes, entries.clone())
+            .unwrap()
+            .into_array();
+        let batch = StructArray::try_new(["s"].into(), vec![dict], 1 << 16, Validity::NonNullable)
+            .unwrap()
+            .into_array();
+        let key = col("s").bind(batch.dtype()).unwrap();
+        let (groups, _) = GroupOrder::bind(
+            TopN {
+                keys: vec![OrderKey {
+                    expr: key.clone(),
+                    descending: false,
+                    nulls_first: false,
+                }],
+                limit: 1,
+                offset: 0,
+                complete: true,
+                float_order: FloatOrder::Canonical,
+            },
+            batch.dtype(),
+            &[key],
+        )
+        .unwrap();
+        let groups = groups.unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+                    start.wait();
+                    groups.observe(&batch, &mut ctx).unwrap();
+                });
+            }
+        });
+        let cut = groups.order.bound.load_full().unwrap();
+        let value = cut.values[0].as_utf8().value().unwrap();
+        assert_eq!(value.as_str(), text);
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let original = entries.execute_scalar(0, &mut ctx).unwrap();
+        assert_ne!(value.as_ptr(), original.as_utf8().value().unwrap().as_ptr());
     }
 }

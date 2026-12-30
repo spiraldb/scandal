@@ -49,7 +49,7 @@ Cutoffs stay inclusive (`>=` for descending, `<=` for ascending) to preserve tie
 
 For a grouped query, we observe the leading direct grouping fields of the sort in partial results after the scan filter. We keep the best *K* distinct tuples in that order across workers. Each tuple proves at least one qualifying group, even when many partials describe the same group. For example, with `LIMIT 2 OFFSET 1`, the ascending keys 1, 1, 2 give no cutoff. Seeing 4 permits us to reject keys above 4. Seeing 3 tightens the cutoff to 3.
 
-We include equality so that every later contribution to a winning group survives. If the order continues with a measure, the host can still break ties after merging the groups. Workers that find the shared set busy may skip a batch of observations, which can only delay pruning. We decline the cutoff for a fallible filter or input expression, a reduction that requires ordered partials, or a floating-point leading field whose grouping equivalence may differ from its sort order.
+We include equality so that every later contribution to a winning group survives. If the order continues with a measure, the host can still break ties after merging the groups. Workers that find the shared set busy skip encoding that batch. For variable-width fields we observe only the prefix whose encoded variable bytes fit within the partial batch’s storage footprint. This bounds the expansion of repeated dictionary values. We copy retained key values so the set can release the batch. Missing observations can only delay pruning. We decline the cutoff for a fallible filter or input expression, a reduction that requires ordered partials, or a floating-point leading field whose grouping equivalence may differ from its sort order.
 
 ## Limitations
 

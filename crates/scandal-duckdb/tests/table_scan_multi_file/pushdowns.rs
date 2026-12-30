@@ -154,6 +154,7 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
         "CREATE TABLE native AS \
          SELECT i::BIGINT AS id, \
                 (i % 7)::INTEGER AS other, \
+                ('long search phrase ' || (i % 23)::VARCHAR) AS phrase, \
                 CASE WHEN i % 100 = 0 THEN NULL ELSE (i * 0.5)::DOUBLE END AS val \
          FROM range(30000) t(i)",
     )?;
@@ -172,11 +173,11 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
         let plan = format!("{:?}", rows(&conn, &explain)?);
         assert!(plan.contains("2 + 1, 1 keys"), "{plan}");
         assert_same(&conn, &source, grouped)?;
-        assert_same(
-            &conn,
-            &source,
-            "SELECT id, other, count(*) FROM {t} GROUP BY id, other ORDER BY 1, 2 LIMIT 10",
-        )?;
+        let c17 = "SELECT id, phrase, count(*) FROM {t} GROUP BY id, phrase ORDER BY 1, 2 LIMIT 10";
+        let explain = format!("EXPLAIN (FORMAT JSON) {}", c17.replace("{t}", &source));
+        let plan = format!("{:?}", rows(&conn, &explain)?);
+        assert!(plan.contains("10 + 0, 2 keys"), "{plan}");
+        assert_same(&conn, &source, c17)?;
         assert_same(
             &conn,
             &source,

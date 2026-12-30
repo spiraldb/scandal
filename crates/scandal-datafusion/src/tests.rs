@@ -338,7 +338,7 @@ async fn a_limit_on_final_groups_allows_local_reduction() {
         ),
     )
     .unwrap();
-    for order in ["", "ORDER BY k, s"] {
+    for order in ["", "ORDER BY 1, 2"] {
         let sql = format!("SELECT k, s, count(*) FROM t GROUP BY k, s {order} LIMIT 3");
         let plan = ctx
             .sql(&sql)
