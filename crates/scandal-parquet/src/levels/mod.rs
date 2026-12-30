@@ -219,10 +219,8 @@ impl Path {
             carry.previous = 0;
         }
         let end = counts
-            .rows
-            .and_then(|rows| start.checked_add(rows))
-            .unwrap_or(limit)
-            .min(limit);
+            .row_span(Some(start))?
+            .map_or(limit, |span| span.end.min(limit));
         while left != 0 {
             reps.fill()?;
             defs.fill()?;
@@ -284,27 +282,16 @@ impl Path {
                     depth += 1;
                     let open = defs.ge(s.defined + 1);
                     let child = selected & !reps.ge(depth + 1) & open;
-                    let last = *layer.offsets.last().vortex_expect("offsets start at zero");
+                    let offsets = &mut layer.offsets;
+                    let last = offsets.pop().vortex_expect("offsets start at zero");
                     if repeat && starts != 0 {
-                        layer
-                            .offsets
-                            .extend((1..=n as u64).map(|i| last + i * child));
+                        offsets.extend((0..=n as u64).map(|i| last + i * child));
                     } else {
                         while starts != 0 {
-                            let prefix = before(starts);
-                            *layer
-                                .offsets
-                                .last_mut()
-                                .vortex_expect("offsets start at zero") =
-                                last + (child & prefix).count_ones() as u64;
-                            layer.offsets.push(last);
+                            offsets.push(last + (child & before(starts)).count_ones() as u64);
                             starts &= starts - 1;
                         }
-                        *layer
-                            .offsets
-                            .last_mut()
-                            .vortex_expect("offsets start at zero") =
-                            last + child.count_ones() as u64 * copies as u64;
+                        offsets.push(last + child.count_ones() as u64 * copies as u64);
                     }
                     starts = child;
                 }

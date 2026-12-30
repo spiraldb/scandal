@@ -13,7 +13,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::{Pack, Window, list::Branch, streams::Column};
+use super::{Dictionary, Pack, Window, list::Branch, streams::Column};
 
 struct Page {
     counts: Arc<[u64]>,
@@ -33,28 +33,19 @@ impl Pack {
         self: &Arc<Self>,
         indexes: &Arc<[Arc<[PageLocation]>]>,
         columns: &[Arc<ColumnIndexMetaData>],
+        dictionaries: &[Option<Dictionary>],
     ) -> VortexResult<Option<Plan>> {
         if !self.dtype.is_list() || columns.len() != indexes.len() {
             return Ok(None);
         }
         let mut paths = vec![];
-        let mut dictionaries = vec![];
         for (i, (pages, column)) in indexes.iter().zip(columns).enumerate() {
             if column.num_pages() != pages.len() as u64 {
                 return Ok(None);
             }
             let thresholds = self.path(i).path.thresholds();
-            let prefix = self.chunks[i].start..pages[0].offset as u64;
-            let dictionary = (!prefix.is_empty())
-                .then(|| self.dictionary(i, prefix))
-                .transpose()?;
-            let mut remaining = u64::try_from(
-                self.footer
-                    .metadata
-                    .row_group(self.group)
-                    .column(self.leaves[i])
-                    .num_values(),
-            )?;
+            let group = self.footer.metadata.row_group(self.group);
+            let mut remaining = u64::try_from(group.column(self.leaves[i]).num_values())?;
             let mut parts = vec![];
             for (j, page) in pages.iter().enumerate() {
                 let Some(defs) = column.definition_level_histogram(j) else {
@@ -102,7 +93,7 @@ impl Pack {
                 };
                 let counts: Arc<[u64]> = counts.into();
                 let expected = Arc::clone(&counts);
-                let dict = dictionary.clone();
+                let dict = dictionaries[i].clone();
                 let column = Cell::read(span, move |bytes| {
                     let slices = [(range.clone(), bytes.clone().into_bytes())];
                     let (column, weight) =
@@ -113,7 +104,6 @@ impl Pack {
             }
             vortex_ensure!(remaining == 0, "incomplete page histogram");
             paths.push(parts);
-            dictionaries.extend(dictionary);
         }
         let mut plan =
             self.split()
@@ -128,7 +118,7 @@ impl Pack {
                 plan = plan.holding(&page.column);
             }
         }
-        for dict in dictionaries {
+        for dict in dictionaries.iter().flatten() {
             plan = plan.holding_column(&dict.values)?;
         }
         Ok(Some(plan))
@@ -161,9 +151,11 @@ impl Branch {
                 .ok_or_else(|| vortex_err!("element count overflow"))?;
             let path = &page.column;
             if self.children.is_empty() {
-                let contents =
-                    Cell::read(path.clone(), |c| Ok(Step::Ready(Arc::clone(&c.values), 0)));
-                values.push(Arc::new(Plan::packed(count, self.dtype.clone(), contents)));
+                values.push(Arc::new(Column::values(
+                    path.clone(),
+                    count,
+                    self.dtype.clone(),
+                )));
                 continue;
             }
             if self.dtype.is_nullable() {

@@ -52,8 +52,8 @@ pub(crate) struct Chunk {
 /// One directory per dependency. A separately read page has the same
 /// representation once its header has arrived.
 pub(crate) struct Data {
-    raw: Bytes,
-    head: PageHead,
+    pub raw: Bytes,
+    pub head: PageHead,
 }
 
 pub(crate) enum Input {
@@ -226,23 +226,20 @@ impl Chunk {
     /// A switch between indices and values changes the dependencies.
     /// Preserve the page boundaries within each such extent.
     fn split(self: &Arc<Self>, raw: &ByteBuffer, offset: u64, coded: bool) -> VortexResult<Plan> {
-        let bytes = raw.clone().into_bytes();
+        let mut bytes = raw.clone().into_bytes();
         let mut dict = None;
         let mut pages: Vec<Data> = vec![];
         let mut parts = vec![];
-        let (mut at, mut rows) = (0, 0);
+        let mut rows = 0;
         while rows < self.rows {
-            let head = FastPageDecompressor::page_head(&raw[at..])
-                .filter(|h| h.len <= raw.len() - at && h.len > 0)
-                .ok_or_else(|| vortex_err!("malformed Parquet page at {}", offset + at as u64))?;
-            let start = at;
-            at += head.len;
+            let start = offset + (raw.len() - bytes.len()) as u64;
+            let Data { head, raw } = Data::take(&mut bytes)
+                .ok_or_else(|| vortex_err!("malformed Parquet page at {start}"))?;
             let Some(count) = head.values else {
                 vortex_ensure!(dict.is_none() && rows == 0, "unexpected dictionary page");
                 dict = Some(Dictionary::new(
-                    self.footer
-                        .need(&(offset + start as u64..offset + at as u64))?,
-                    Some(Cell::ready((head, bytes.slice(start..at)))),
+                    self.footer.need(&(start..start + raw.len() as u64))?,
+                    Some(Cell::ready((head, raw))),
                     self.ordinal(),
                     self.meta(),
                     &self.dtype,
@@ -266,10 +263,7 @@ impl Chunk {
                     coded,
                 )?));
             }
-            pages.push(Data {
-                raw: bytes.slice(start..at),
-                head,
-            });
+            pages.push(Data { raw, head });
             rows += u64::from(count);
         }
         vortex_ensure!(rows == self.rows, "wrong Parquet chunk length");
@@ -413,6 +407,15 @@ fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
 }
 
 impl Data {
+    /// Consume exactly one page, including its header.
+    pub fn take(bytes: &mut Bytes) -> Option<Self> {
+        let head = FastPageDecompressor::page_head(bytes)?;
+        (head.len > 0 && head.len <= bytes.len()).then(|| Self {
+            raw: bytes.split_to(head.len),
+            head,
+        })
+    }
+
     fn indexed(raw: &ByteBuffer, rows: u32) -> VortexResult<Self> {
         let head = FastPageDecompressor::page_head(raw)
             .ok_or_else(|| vortex_err!("malformed Parquet page"))?;

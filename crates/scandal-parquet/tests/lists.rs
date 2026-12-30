@@ -163,14 +163,11 @@ fn null(list: bool) -> Expression {
     }
 }
 
-#[test]
-fn lists_in_parts_are_the_lists_of_arrow() {
-    let env = |name: &str, or: u64| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(or)
-    };
+#[path = "../../scandal/tests/support/shards.rs"]
+mod shards;
+shards::tests!(lists_in_parts_are_the_lists_of_arrow, 60);
+
+fn lists_in_parts_are_the_lists_of_arrow(seeds: std::ops::Range<u64>) {
     let session = scandal::session::new_scan_session();
     let (mut total, mut queries, mut by_page) = (Counts::default(), 0, 0);
     let mut types = common::types();
@@ -184,7 +181,7 @@ fn lists_in_parts_are_the_lists_of_arrow() {
         DataType::LargeBinary,
     ]);
     let mut mixed = 0;
-    for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 60) {
+    for seed in seeds {
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 40, 300, 3000]);
         let longest = if rows <= 40 && rng.below(5) == 0 {

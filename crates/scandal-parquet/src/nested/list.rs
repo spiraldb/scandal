@@ -20,6 +20,7 @@ use super::{Footer, Pack, Reader, Window, streams::Column, values::Values};
 use crate::dictionary::Dictionary;
 use crate::levels::{Node, Path};
 use crate::pages::ParquetPageDecoder;
+use crate::pages::decompress::PageHead;
 
 pub(super) struct Split {
     pub root: Arc<Branch>,
@@ -245,12 +246,17 @@ impl Pack {
         &self.split().paths[i]
     }
 
-    pub(super) fn dictionary(&self, i: usize, range: Range<u64>) -> VortexResult<Dictionary> {
+    pub(super) fn dictionary(
+        &self,
+        i: usize,
+        range: Range<u64>,
+        embedded: Option<(PageHead, Bytes)>,
+    ) -> VortexResult<Dictionary> {
         let values = &self.path(i).values;
         let leaf = self.leaves[i];
         Ok(Dictionary::new(
             self.footer.need(&range)?,
-            None,
+            embedded.map(Cell::ready),
             self.footer.ordinal(self.group, leaf),
             self.footer.metadata.row_group(self.group).column(leaf),
             &values.dtype,
@@ -300,10 +306,7 @@ impl Window {
         let root = &pack.split().root;
         let anchor = paths[root.anchor].clone();
         if !pack.dtype.is_list() {
-            let values = Cell::read(anchor.clone(), |column| {
-                Ok(Step::Ready(Arc::clone(&column.values), 0))
-            });
-            let child = Plan::packed(rows, pack.dtype.as_nonnullable(), values);
+            let child = Column::values(anchor.clone(), rows, pack.dtype.as_nonnullable());
             let plan = if pack.dtype.is_nullable() {
                 let valid = Column::flags(anchor.clone(), pack.depth, rows);
                 Plan::nullable(Arc::new(child), Arc::new(valid))
