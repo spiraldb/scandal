@@ -208,7 +208,7 @@ impl File {
                         return Ok(false);
                     };
                     emitted = len as u64;
-                    let lanes = if emitted > program.batch || d.workers == 1 {
+                    let lanes = if emitted / program.batch >= d.workers as u64 || d.workers == 1 {
                         1
                     } else {
                         d.shares(d.workers, Remaining::Delivery)(emitted)

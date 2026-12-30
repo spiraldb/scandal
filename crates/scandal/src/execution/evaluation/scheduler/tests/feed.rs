@@ -1260,12 +1260,23 @@ fn one_list_can_feed_every_worker_in_order() -> VortexResult<()> {
     let path = FieldPath::from_name("a");
     let row = UnnestSpec::virtual_row_dtype(plan.dtype(), &path, Default::default())?;
     let spec = UnnestSpec::new(path, pack([("a", col("a"))], NonNullable).bind(&row)?);
-    for (tick, cap, batches) in [(1, usize::MAX, 4), (10000, usize::MAX, 1), (10000, 1000, 5)] {
+    let plan = Arc::new(Plan::concat(
+        plan.dtype().clone(),
+        vec![plan.clone(), plan],
+    )?);
+    // The second list follows measured host returns. The cap alone would
+    // leave one worker with all but the last element.
+    for (tick, cap, wanted, batches, total) in [
+        (1, 4095, Wanted::All, 8, 8192),
+        (1, usize::MAX, Wanted::First(4095), 4, 4095),
+        (10000, usize::MAX, Wanted::First(4095), 1, 4095),
+        (10000, 1000, Wanted::First(4095), 5, 4095),
+    ] {
         let query = Query {
             rows: None,
             filter: None,
             ordered: true,
-            wanted: Wanted::First(4095),
+            wanted,
             emit: Emit::unnest(spec.clone()),
         };
         let session = crate::session::new_scan_session();
@@ -1288,7 +1299,9 @@ fn one_list_can_feed_every_worker_in_order() -> VortexResult<()> {
                 Progress::Output(batch) => {
                     assert_eq!(batch.sequence, next as u64);
                     assert!(batch.array.len() <= cap);
-                    assert_eq!(batch.positions(), vec![1; batch.array.len()]);
+                    let parent = if out.len() < 4096 { 1 } else { 3 };
+                    assert_eq!(batch.positions(), vec![parent; batch.array.len()]);
+                    clock.fetch_add(batch.array.len() as u64, Relaxed);
                     let array = batch.array.execute::<StructArray>(&mut ctx)?;
                     let a = array
                         .unmasked_field(0)
@@ -1300,7 +1313,7 @@ fn one_list_can_feed_every_worker_in_order() -> VortexResult<()> {
             }
         }
         assert_eq!(next, batches);
-        assert_eq!(out, (0..4095).collect::<Vec<_>>());
+        assert_eq!(out, (0..4096).cycle().take(total).collect::<Vec<_>>());
     }
     Ok(())
 }

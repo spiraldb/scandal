@@ -214,21 +214,23 @@ impl Scheduler {
         let dispatch = movement * turns as f64;
         let ready = self.scan.stock() as f64 * turn + self.output.len() as f64 * host;
         let workers = self.workers as f64;
-        let output = if let Remaining::Tests(_) = remaining {
-            0.
+        let (output, extra) = if let Remaining::Tests(_) = remaining {
+            (0., assembly + host)
         } else if program.query.is_aggregate() {
-            1. - saved
+            (1. - saved, assembly + host)
         } else {
-            // A projection also divides the host's row work. Its elapsed
-            // return still charges the extra batch in full. Start at one
-            // operation per projected column.
-            let input = &program.query.input;
-            cpu += program.rates[&Work(Goal::Host)]
-                .get(0)
-                .filter()
-                .0
-                .unwrap_or(input.columns.len() as f64);
-            1.
+            // Once measured per row, drain time is divisible work. Charging
+            // it again per new batch would penalize splitting a slow return.
+            let rate = program.rates[&Work(Goal::Host)].get(0).filter().0;
+            cpu += rate.unwrap_or(program.query.input.columns.len() as f64);
+            (
+                1.,
+                if rate.is_some() {
+                    assembly
+                } else {
+                    assembly + host
+                },
+            )
         };
         move |rows| {
             let work = rows as f64 * cpu;
@@ -239,19 +241,14 @@ impl Scheduler {
                 (ready + work) / workers,
                 dispatch,
                 batches,
-                assembly + host,
+                extra,
             )
         }
     }
 
-    // Use complete host batches when possible. With no smaller host bound,
-    // share the output across the seats that can shorten its delivery.
+    // Bound a worker's share by the host's maximum output rows.
     fn batch(&self, rows: u64, lanes: usize) -> u64 {
-        if rows > self.program.batch {
-            self.program.batch
-        } else {
-            rows.div_ceil(lanes as u64).max(1)
-        }
+        rows.div_ceil(lanes as u64).clamp(1, self.program.batch)
     }
 
     #[expect(
@@ -1256,8 +1253,6 @@ impl File {
                         let work = Remaining::Assembly(now().saturating_sub(fields.at));
                         lanes = d.shares(lanes, work)(live.len());
                     }
-                    // Hand off complete host batches when they exist. Otherwise
-                    // cut once by surviving rank and share those boundaries.
                     let batch = if matches!(out, Output::Project(_)) {
                         d.batch(live.len(), lanes)
                     } else {
