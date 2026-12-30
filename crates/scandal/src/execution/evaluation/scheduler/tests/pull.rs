@@ -1496,3 +1496,31 @@ fn one_stretch_can_supply_the_first_batch_to_every_worker() -> VortexResult<()> 
     assert_eq!(rows, (0..16).collect::<Vec<_>>());
     Ok(())
 }
+
+#[test]
+fn a_key_decoded_for_an_exact_test_can_spare_the_payload() -> VortexResult<()> {
+    let key = ColumnPlan::resident(PrimitiveArray::from_iter(0..4i64).into_array());
+    let plan = table(vec![key, ints(0..4, &[4], 100)]);
+    let filter = JoinFilter::default();
+    let exact = vortex_expr::gt_eq(vortex_expr::col("a"), vortex_expr::lit(0i64));
+    let query = Query {
+        rows: None,
+        filter: Some(exact.bind(plan.dtype())?),
+        ordered: false,
+        wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )?,
+    };
+    let scan = scan::Scan::open(plan, query, config())?;
+    let mut worker = scan.worker();
+    while scan.stats().pages_decoded == 0 {
+        assert!(matches!(worker.step(|| 1)?, Progress::Continue));
+    }
+    filter.build(4, 1024).finish();
+    assert!(matches!(advance(&mut worker)?, Progress::Done));
+    assert_eq!(scan.stats().late_rejections, 4);
+    assert!(reads(&scan).is_empty());
+    Ok(())
+}

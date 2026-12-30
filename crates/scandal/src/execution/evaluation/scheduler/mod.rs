@@ -295,15 +295,16 @@ impl Program {
             .collect();
         program.prepare_rates();
         let tests = &program.query.conditions;
+        let prefix = program.limit != u64::MAX;
         let projected_keys = (0..program.query.projected)
             .filter(|col| {
-                program.query.top.is_none()
+                !prefix
+                    && program.query.top.is_none()
                     && tests
                         .iter()
                         .any(|c| c.is_advice() && c.input.columns.contains(col))
             })
             .collect();
-        let prefix = program.limit != u64::MAX;
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
         // A cutoff can strand the suffix by position alone. A streaming
         // scan limits exposure only after a tightening has wasted work.
