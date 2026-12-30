@@ -132,6 +132,7 @@ impl File {
                         page.rows.start >= strip.rows.start
                             && page.rows.end <= strip.rows.end
                             && self.inputs[col][j]
+                                .slot
                                 .lock()
                                 .as_ref()
                                 .is_some_and(Inputs::resident_array)
@@ -355,7 +356,7 @@ impl File {
                 if d.program.winner_only(col) {
                     // Borrow any provisional slots before releasing the hint.
                     let input = self.page_input(col, j, Some(&self.live_rows(page)))?;
-                    let previous = self.inputs[col][j].lock().replace(input);
+                    let previous = self.inputs[col][j].slot.lock().replace(input);
                     drop(previous);
                 }
                 page.require(

@@ -61,7 +61,7 @@ impl Ranking {
                     if !rows.overlaps_range(c.2[j].rows.clone()) {
                         continue;
                     }
-                    let slot = &file.inputs[col][j];
+                    let slot = &file.inputs[col][j].slot;
                     if d.program.winner_only(col) && slot.lock().is_none() {
                         // A provisional winner never makes a layout error mandatory.
                         let Ok(input) = file.page_input(col, j, Some(&rows)) else {

@@ -65,6 +65,36 @@ fn a_published_key_counts_on_its_first_use() -> VortexResult<()> {
     Ok(())
 }
 
+#[test]
+fn a_shared_edge_does_not_pay_for_the_next_page() -> VortexResult<()> {
+    let filter = JoinFilter::default();
+    let plan = table(vec![
+        ints(0..16, &[4, 8, 12, 16], 1024),
+        ints(0..16, &[4, 13, 14, 15, 16], 0),
+    ]);
+    let rows = RowSet::from_range(1..4).union(&RowSet::from_range(8..12));
+    let scan = candidates(plan, &filter, false, Some(rows), 1)?;
+    let mut keys = filter.build(16, 1024);
+    keys.extend([1i64, 9].into_iter());
+    keys.finish();
+    let mut worker = scan.driver().unwrap();
+    let root = scan.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    while !d.history.lock().contains_key(&8) {
+        if let Some(read) = scan.next_read(1, None) {
+            let len = read.span().len;
+            read.land(1, Ok(vec![0; len as usize].into()));
+        }
+        assert!(matches!(
+            scan.step(&mut worker, &|| 1)?,
+            Progress::Continue | Progress::Output(_)
+        ));
+    }
+    // The first page shares its boundary with a page unused until row 8.
+    assert_eq!(d.extent.load(Relaxed), 1040 - 8 + 1);
+    Ok(())
+}
+
 fn resident_keys() -> Arc<ColumnPlan> {
     let pages =
         [0, 2].map(|i| ColumnPlan::resident(PrimitiveArray::from_iter(i..i + 2i64).into_array()));
