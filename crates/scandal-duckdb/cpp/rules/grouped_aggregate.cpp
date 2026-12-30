@@ -62,6 +62,8 @@ LogicalGet *AggregateInput::Find(const LogicalOperator &parent) {
         get.extra_info.sample_options || get.row_group_order_options) {
         return nullptr;
     }
+    // A filter consumes its child's survivors. Preserve order within each level.
+    std::reverse(filters.begin(), filters.end());
     for (auto *filter : filters) {
         const auto *input = filter->children[0].get();
         while (input->type == LOGICAL_FILTER) { input = input->children[0].get(); }
@@ -369,6 +371,9 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             // A rejected row contributes NULL, including to DISTINCT.
             auto predicate = a.GetFilter()->Copy();
             if (!InlineProjectionRefs(predicate, proj, *get, true)) return false;
+            // DuckDB projects FILTER and the argument independently. CASE
+            // short-circuits, so this rewrite may only combine total values.
+            if (predicate->CanThrow() || child->CanThrow()) return false;
             child = make_uniq<BoundCaseExpression>(std::move(predicate), std::move(child),
                                                   make_uniq<BoundConstantExpression>(Value(input_type)));
         }

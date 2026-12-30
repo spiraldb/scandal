@@ -169,16 +169,11 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
 
         // An unconverted predicate must leave the original GET untouched.
         let mut candidate = bind.clone();
-        if predicates_len != 0 {
-            if !candidate.pinned_reader {
-                return Ok(false);
-            }
-            for &expr in unsafe { std::slice::from_raw_parts(predicates, predicates_len) } {
-                if !pushdown_complex_filter(&mut candidate, unsafe { Expression::borrow(expr) })? {
-                    return Ok(false);
-                }
-            }
-        }
+        let predicates = if predicates_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(predicates, predicates_len) }
+        };
         let rows = (offset != 0 || limit != u64::MAX).then_some(offset..limit);
         if !pushdown_grouped_aggregates(
             &mut candidate,
@@ -186,6 +181,9 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
             &measures,
             table_filters,
             col_ids,
+            predicates
+                .iter()
+                .map(|&expr| unsafe { Expression::borrow(expr) }),
             rows,
         )? {
             return Ok(false);

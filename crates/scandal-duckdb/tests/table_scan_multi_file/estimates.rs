@@ -467,3 +467,31 @@ fn partitioned_aggregate_uses_each_files_key() -> Result<(), Box<dyn std::error:
     assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
     Ok(())
 }
+
+#[test]
+fn mixed_distinct_preserves_filter_order() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("guard.parquet");
+    conn.query(&format!(
+        "COPY (SELECT * FROM (VALUES (1,10,'a'),(0,200,'b')) t(flag,x,s)) TO '{}' (FORMAT PARQUET)",
+        file.display()
+    ))?;
+    for query in [
+        "SELECT count(DISTINCT s),count(*) FROM (SELECT * FROM @ WHERE flag=1) WHERE x::TINYINT>0",
+        "SELECT lower(s),count(DISTINCT flag),count(*) FROM (SELECT * FROM @ WHERE flag=1) WHERE x::TINYINT>0 GROUP BY 1",
+        "SELECT count(DISTINCT s),count(*) FROM @ WHERE flag=1 AND x::TINYINT>0",
+        "SELECT s,count(*) FROM (SELECT * FROM @ WHERE flag=1) WHERE x::TINYINT>0 GROUP BY 1",
+    ] {
+        let sql = query.replace('@', &format!("scandal_parquet('{}')", file.display()));
+        let expected = rows(&conn, &sql.replace("scandal_parquet", "read_parquet"))?;
+        assert_eq!(
+            format!("{:?}", rows(&conn, &sql)?),
+            format!("{expected:?}"),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
