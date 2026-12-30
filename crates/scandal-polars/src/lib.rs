@@ -340,14 +340,25 @@ impl Batches {
     }
 
     pub fn take_next(&mut self) -> VortexResult<Option<ArrayRef>> {
+        self.take_group(0).map(|mut group| group.pop())
+    }
+
+    /// Group complete exports up to the host's requested row count. Only
+    /// successful EOF, including file validation, completes a key set.
+    pub fn take_group(&mut self, mut rows: usize) -> VortexResult<Vec<ArrayRef>> {
         let host = Arc::clone(&self.host);
-        host.pools.for_input(self.remote).block_on(async {
+        let mut chunks = Vec::new();
+        let end = host.pools.for_input(self.remote).block_on(async {
             loop {
                 if let Some((frame, consumed)) = self.pending.remove(&self.sequence) {
                     let _ = consumed.send(());
                     self.sequence += 1;
-                    self.publishers.observe(&frame);
-                    return Ok(Some(frame));
+                    rows = rows.saturating_sub(frame.len());
+                    chunks.push(frame);
+                    if rows == 0 {
+                        return Ok(false);
+                    }
+                    continue;
                 }
                 tokio::select! {
                     Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => {
@@ -361,12 +372,16 @@ impl Batches {
                             return Err(vortex_err!("missing output batch {}", self.sequence));
                         }
                         self.validate()?;
-                        self.publishers.finish();
-                        return Ok(None);
+                        return Ok(true);
                     }
                 }
             }
-        })
+        })?;
+        self.publishers.observe(&chunks, &host.session);
+        if end {
+            self.publishers.finish();
+        }
+        Ok(chunks)
     }
 }
 

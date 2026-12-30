@@ -18,7 +18,6 @@ use scandal_polars::{
 use vortex::VortexSessionDefault;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
-use vortex::error::VortexResult;
 use vortex_session::VortexSession;
 
 mod allocator;
@@ -139,19 +138,15 @@ impl Stream {
     /// Drain a producer up to the requested morsel size without reacquiring
     /// the GIL or asking the join to consume each fragment first.
     fn next_batch(&mut self, py: Python<'_>, rows: usize) -> PyResult<Option<Chunks>> {
-        py.detach(|| -> VortexResult<_> {
-            let mut chunks = Vec::new();
-            let mut remaining = rows;
-            while let Some(array) = self.0.take_next()? {
-                chunks.push(RecordBatch::from(array.as_struct()));
-                remaining = remaining.saturating_sub(array.len());
-                if remaining == 0 {
-                    break;
-                }
-            }
-            Ok((!chunks.is_empty()).then_some(Chunks(chunks)))
-        })
-        .map_err(scan_error)
+        let arrays = py.detach(|| self.0.take_group(rows)).map_err(scan_error)?;
+        Ok((!arrays.is_empty()).then(|| {
+            Chunks(
+                arrays
+                    .iter()
+                    .map(|a| RecordBatch::from(a.as_struct()))
+                    .collect(),
+            )
+        }))
     }
 
     fn stats(&self) -> (u64, u64, u64, u64, u64) {
