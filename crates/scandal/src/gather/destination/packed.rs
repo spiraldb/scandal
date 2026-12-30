@@ -89,7 +89,8 @@ impl Packed {
         DictArray::try_new(codes.into_array(), entries.clone()).map(Some)
     }
 
-    pub(crate) fn bind(codes: &ArrayRef, values: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
+    #[doc(hidden)]
+    pub fn bind(codes: &ArrayRef, values: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
         let Some(indices) = codes.as_opt::<Self>() else {
             return Ok(None);
         };

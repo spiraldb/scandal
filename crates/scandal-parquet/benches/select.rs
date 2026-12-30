@@ -21,13 +21,14 @@ use parquet::arrow::arrow_reader::{
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterProperties;
 use parquet::file::serialized_reader::SerializedPageReader;
+use scandal::destination::Packed;
 use scandal::session::new_scan_session;
 use scandal_parquet::bench::{ParquetDictDecoder, ParquetPage, ParquetPageData};
 use scandal_parquet::initialize_session;
 use vortex_array::arrays::DictArray;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::{Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
-use vortex_arrow::ExecuteArrowExt;
+use vortex_arrow::{ArrowExportOptions, CompactBuffers, ExecuteArrowExt};
 use vortex_mask::Mask;
 
 const PAGE: usize = 20_000;
@@ -109,7 +110,13 @@ impl Column {
         }
     }
 
-    fn ours(&self, masks: &[Mask], ctx: &mut ExecutionCtx) -> (u128, Vec<ArrayRef>) {
+    fn ours(
+        &self,
+        projected: bool,
+        compact: bool,
+        masks: &[Mask],
+        ctx: &mut ExecutionCtx,
+    ) -> (u128, Vec<ArrayRef>) {
         let column = self.metadata.metadata().row_group(0).column(0);
         let descr = column.column_descr_ptr();
         let reader =
@@ -118,6 +125,7 @@ impl Column {
         let start = Instant::now();
         let mut dictionary = None;
         let mut output = Vec::new();
+        let mut pages = Vec::new();
         for page in reader {
             let page = page.unwrap();
             if page.is_dictionary_page() {
@@ -142,6 +150,10 @@ impl Column {
                 DType::Primitive(PType::U32, self.dtype.nullability())
             };
             let data = ParquetPageData::from_page(page, &descr).unwrap();
+            if projected {
+                pages.push((data, masks[pages.len()].clone()));
+                continue;
+            }
             let selected = ParquetPage::try_new(data, ty, PAGE)
                 .unwrap()
                 .filter(masks[output.len()].clone())
@@ -160,6 +172,23 @@ impl Column {
                 selected
             };
             output.push(values.execute_arrow(Some(field), ctx).unwrap());
+        }
+        if projected {
+            let ty = DType::Primitive(PType::U32, self.dtype.nullability());
+            let codes = scandal_parquet::bench::projected_codes(pages, &ty, ctx).unwrap();
+            let entries = dictionary.unwrap();
+            let values = Packed::bind(&codes, &entries)
+                .unwrap()
+                .unwrap_or_else(|| DictArray::try_new(codes, entries).unwrap().into_array());
+            let options = ArrowExportOptions::default().with(CompactBuffers(compact));
+            output.push(
+                values
+                    .execute::<Canonical>(ctx)
+                    .unwrap()
+                    .into_array()
+                    .execute_arrow_with_options(Some(field), &options, ctx)
+                    .unwrap(),
+            );
         }
         (start.elapsed().as_nanos(), output)
     }
@@ -195,13 +224,15 @@ impl Column {
         let filter_bits = BooleanArray::from(bits.to_vec());
         let selection = RowSelection::from_filters(std::slice::from_ref(&filter_bits));
         let expected = filter(&self.input, &filter_bits).unwrap();
-        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+        let mut samples = [const { Vec::new() }; 5];
+        let methods = if self.entries == 0 { 3 } else { 5 };
         for round in 0..22 {
-            for step in 0..3 {
-                let method = (round + step) % 3;
+            for step in 0..methods {
+                let method = (round + step) % methods;
                 let (ns, values) = match method {
-                    0 => self.ours(&masks, ctx),
+                    0 => self.ours(false, true, &masks, ctx),
                     1 => self.parquet(&selection, RowSelectionPolicy::Mask),
+                    3 | 4 => self.ours(true, method == 3, &masks, ctx),
                     _ => self.parquet(&selection, RowSelectionPolicy::Selectors),
                 };
                 if round == 0 {
@@ -213,11 +244,14 @@ impl Column {
                 black_box(values);
             }
         }
-        let [ours, mask, selectors] = samples.map(|mut times| {
+        let [ours, mask, selectors, scan, views] = samples.map(|mut times| {
+            if times.is_empty() {
+                return f64::NAN;
+            }
             times.sort_unstable();
             times[times.len() / 2] as f64 / N as f64
         });
-        println!("{label:18} {ours:8.3} {mask:8.3} {selectors:8.3}");
+        println!("{label:18} {ours:8.3} {mask:8.3} {selectors:8.3} {scan:8.3} {views:8.3}");
     }
 }
 
@@ -225,7 +259,7 @@ fn main() {
     let session = new_scan_session();
     initialize_session(&session);
     let mut ctx = session.create_execution_ctx();
-    println!("column selection       ScanDAL     Mask Selectors (ns/input row)");
+    println!("column selection       ScanDAL     Mask Selectors Scan Views (ns/input row)");
     for (name, strings, entries, nullable) in [
         ("i64", false, 0, false),
         ("i64d200", false, 200, false),
