@@ -42,6 +42,11 @@ pub use chunk::data_page_encodings;
 pub use file::File;
 pub use footer::{open, open_projected, open_tail, open_tail_with, open_with};
 pub use pages::vortex_page::initialize_session;
+#[doc(hidden)]
+pub mod bench {
+    pub use crate::pages::ParquetDictDecoder;
+    pub use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
+}
 pub use pages::{HybridRleDecoder, SparseChunkReader, decompress::FastPageDecompressor};
 pub use shredded_pack::nested_pages;
 

@@ -111,7 +111,7 @@ impl ArrayEq for ParquetPageData {
 }
 
 impl ParquetPageData {
-    pub(crate) fn from_page(page: Page, column: &ColumnDescPtr) -> VortexResult<Self> {
+    pub fn from_page(page: Page, column: &ColumnDescPtr) -> VortexResult<Self> {
         let page_rows = usize::try_from(page.num_values())?;
         let encoding = page.encoding();
         let required = column.max_def_level() == 0;
