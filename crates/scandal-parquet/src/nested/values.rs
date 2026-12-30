@@ -1,7 +1,6 @@
 //! A data page after the level streams. Parquet stores only present values.
 //! Expand them into the element positions (including null struct slots) once.
 use std::sync::Arc;
-use vortex_error::VortexExpect;
 
 use crate::chunk::uses_dictionary;
 use crate::pages::PageValidity;
@@ -65,19 +64,17 @@ impl Values {
                 layout.is_some() && p.encoding == Encoding::PLAIN,
             )
         };
+        let concat = |dtype, parts: Vec<Arc<Plan>>| match parts.as_slice() {
+            [only] => Ok(Arc::clone(only)),
+            _ => Plan::concat(dtype, parts).map(Arc::new),
+        };
         for run in pages.chunk_by(|a, b| kind(a) == kind(b)) {
-            let rows = run.iter().map(|p| p.validity.logical_len()).sum::<usize>();
-            let count = run
-                .iter()
-                .map(|p| p.validity.present_count())
-                .sum::<usize>();
-            if count == 0 {
-                parts.push(Plan::resident(
-                    ConstantArray::new(Scalar::default_value(&self.dtype), rows).into_array(),
-                ));
+            let (codes, plain) = kind(&run[0]);
+            if run.iter().all(|p| p.validity.present_count() == 0) {
+                let rows = run.iter().map(|p| p.validity.logical_len()).sum();
+                parts.push(Plan::resident(self.empty(rows)));
                 continue;
             }
-            let (codes, plain) = kind(&run[0]);
             if !codes && !plain {
                 for page in run {
                     let values = Arc::clone(self);
@@ -101,21 +98,15 @@ impl Values {
                 dtype: dtype.clone(),
                 layout: if codes { None } else { layout },
             });
-            let leaves = run
-                .iter()
-                .enumerate()
-                .map(|(i, page)| {
-                    Ok(Arc::new(Plan::leaf(
-                        page.validity.logical_len() as u64,
-                        codec.leaf(u32::try_from(i)?, vec![]),
-                    )))
-                })
-                .collect::<VortexResult<Vec<_>>>()?;
-            let values = if leaves.len() == 1 {
-                Arc::clone(&leaves[0])
-            } else {
-                Arc::new(Plan::concat(dtype, leaves)?)
-            };
+            let mut leaves = Vec::with_capacity(run.len());
+            for (i, page) in run.iter().enumerate() {
+                let leaf = codec.leaf(u32::try_from(i)?, vec![]);
+                leaves.push(Arc::new(Plan::leaf(
+                    page.validity.logical_len() as u64,
+                    leaf,
+                )));
+            }
+            let values = concat(dtype, leaves)?;
             parts.push(if codes {
                 let dict = dict.ok_or_else(|| vortex_err!("missing element dictionary"))?;
                 Arc::new(Plan::dict(values, Arc::clone(&dict.values))?)
@@ -123,19 +114,16 @@ impl Values {
                 values
             });
         }
-        if parts.len() == 1 {
-            return Ok(parts.pop().vortex_expect("one part"));
-        }
-        Ok(Arc::new(Plan::concat(self.dtype.clone(), parts)?))
+        concat(self.dtype.clone(), parts)
+    }
+
+    fn empty(&self, rows: usize) -> vortex_array::ArrayRef {
+        ConstantArray::new(Scalar::default_value(&self.dtype), rows).into_array()
     }
 
     fn fallback(&self, page: &Payload) -> VortexResult<vortex_array::ArrayRef> {
         if page.validity.present_count() == 0 {
-            return Ok(ConstantArray::new(
-                Scalar::default_value(&self.dtype),
-                page.validity.logical_len(),
-            )
-            .into_array());
+            return Ok(self.empty(page.validity.logical_len()));
         }
         let array = decode_payload(
             &self.column,
