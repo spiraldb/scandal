@@ -5,37 +5,25 @@ use vortex_error::VortexExpect;
 
 use crate::chunk::uses_dictionary;
 use crate::pages::PageValidity;
+use crate::pages::array_reader::decode_payload;
 use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout};
-use crate::shredded_pack::import_arrow_to_vortex;
-use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    UInt32Array,
-};
-use arrow_cast::cast;
-use arrow_schema::FieldRef;
-use arrow_select::take::take;
 use bytes::Bytes;
-use parquet::basic::{Encoding, Type};
-use parquet::data_type::{
-    BoolType, ByteArrayType, DataType, DoubleType, FloatType, Int32Type, Int64Type,
-};
-use parquet::decoding::get_decoder;
+use parquet::basic::Encoding;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
-use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::arrays::{ChunkedArray, ConstantArray};
+use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_array::{ExecutionCtx, VortexSessionExecute};
+use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::dictionary::{Codes, Dictionary};
+use crate::dictionary::{CodeRun, Dictionary};
 
 pub(super) struct Values {
     pub column: ColumnDescPtr,
-    pub field: FieldRef,
     pub dtype: DType,
     pub session: VortexSession,
 }
@@ -59,15 +47,25 @@ impl Payload {
 
 impl Values {
     /// A window without an index can span many consecutive data pages.
-    /// Dictionary fallback is the only boundary that changes the shape.
+    /// Each change of decoder starts an independently readable extent.
     pub fn plan(
         self: &Arc<Self>,
         pages: &[Payload],
         dict: Option<&Dictionary>,
     ) -> VortexResult<Arc<Plan>> {
         let mut parts = vec![];
-        for run in pages.chunk_by(|a, b| uses_dictionary(a.encoding) == uses_dictionary(b.encoding))
-        {
+        let layout = PageLayout::classify(
+            self.column.physical_type(),
+            self.column.type_length(),
+            &self.dtype,
+        );
+        let kind = |p: &Payload| {
+            (
+                uses_dictionary(p.encoding),
+                layout.is_some() && p.encoding == Encoding::PLAIN,
+            )
+        };
+        for run in pages.chunk_by(|a, b| kind(a) == kind(b)) {
             let rows = run.iter().map(|p| p.validity.logical_len()).sum::<usize>();
             let count = run
                 .iter()
@@ -79,21 +77,18 @@ impl Values {
                 ));
                 continue;
             }
-            let codes = uses_dictionary(run[0].encoding);
-            let layout = PageLayout::classify(
-                self.column.physical_type(),
-                self.column.type_length(),
-                &self.dtype,
-            );
-            if !codes && (layout.is_none() || run.iter().any(|p| p.encoding != Encoding::PLAIN)) {
-                let values = Arc::clone(self);
-                let pages = run.to_vec();
-                parts.push(Arc::new(Plan::array(
-                    rows as u64,
-                    self.dtype.clone(),
-                    Vec::<Span>::new(),
-                    move |_| values.fallback(&pages),
-                )));
+            let (codes, plain) = kind(&run[0]);
+            if !codes && !plain {
+                for page in run {
+                    let values = Arc::clone(self);
+                    let page = page.clone();
+                    parts.push(Arc::new(Plan::array(
+                        page.validity.logical_len() as u64,
+                        self.dtype.clone(),
+                        Vec::<Span>::new(),
+                        move |_| values.fallback(&page),
+                    )));
+                }
                 continue;
             }
             let dtype = if codes {
@@ -134,88 +129,22 @@ impl Values {
         Ok(Arc::new(Plan::concat(self.dtype.clone(), parts)?))
     }
 
-    fn fallback(&self, pages: &[Payload]) -> VortexResult<vortex_array::ArrayRef> {
-        let mut arrays = vec![];
-        for p in pages {
-            let n = p.validity.present_count();
-            if n == 0 {
-                arrays.push(
-                    ConstantArray::new(
-                        Scalar::default_value(&self.dtype),
-                        p.validity.logical_len(),
-                    )
-                    .into_array(),
-                );
-                continue;
-            }
-            let dense = self.decode(p.encoding, p.data()?, n)?;
-            let dense = cast(&dense, self.field.data_type())?;
-            let array = if let PageValidity::Nullable { valid, .. } = &p.validity {
-                let mut at = 0;
-                let indices = UInt32Array::from_iter(valid.iter().map(|present| {
-                    if present {
-                        at += 1;
-                        Some(at - 1)
-                    } else {
-                        (!self.dtype.is_nullable()).then_some(0)
-                    }
-                }));
-                take(&dense, &indices, None)?
-            } else {
-                dense
-            };
-            arrays.push(import_arrow_to_vortex(
-                array,
-                &self.field,
-                &self.dtype,
-                &self.session,
-            )?);
+    fn fallback(&self, page: &Payload) -> VortexResult<vortex_array::ArrayRef> {
+        if page.validity.present_count() == 0 {
+            return Ok(ConstantArray::new(
+                Scalar::default_value(&self.dtype),
+                page.validity.logical_len(),
+            )
+            .into_array());
         }
-        Ok(ChunkedArray::try_new(arrays, self.dtype.clone())?.into_array())
-    }
-
-    fn decode(&self, encoding: Encoding, bytes: Bytes, count: usize) -> VortexResult<ArrayRef> {
-        fn dense<T: DataType>(
-            col: &ColumnDescPtr,
-            encoding: Encoding,
-            bytes: Bytes,
-            n: usize,
-        ) -> VortexResult<Vec<T::T>> {
-            let mut decoder =
-                get_decoder::<T>(Arc::clone(col), encoding).map_err(|e| vortex_err!("{e}"))?;
-            decoder.set_data(bytes, n).map_err(|e| vortex_err!("{e}"))?;
-            let mut out = vec![T::T::default(); n];
-            vortex_ensure!(
-                decoder.get(&mut out).map_err(|e| vortex_err!("{e}"))? == n,
-                "short nested payload"
-            );
-            Ok(out)
-        }
-        let col = &self.column;
-        Ok(match col.physical_type() {
-            Type::INT32 => Arc::new(Int32Array::from(dense::<Int32Type>(
-                col, encoding, bytes, count,
-            )?)),
-            Type::INT64 => Arc::new(Int64Array::from(dense::<Int64Type>(
-                col, encoding, bytes, count,
-            )?)),
-            Type::FLOAT => Arc::new(Float32Array::from(dense::<FloatType>(
-                col, encoding, bytes, count,
-            )?)),
-            Type::DOUBLE => Arc::new(Float64Array::from(dense::<DoubleType>(
-                col, encoding, bytes, count,
-            )?)),
-            Type::BOOLEAN => Arc::new(BooleanArray::from(dense::<BoolType>(
-                col, encoding, bytes, count,
-            )?)),
-            Type::BYTE_ARRAY => {
-                let values = dense::<ByteArrayType>(col, encoding, bytes, count)?;
-                Arc::new(BinaryArray::from_iter_values(
-                    values.iter().map(|v| v.data()),
-                ))
-            }
-            ty => vortex_bail!("unsupported nested payload {ty}"),
-        })
+        let array = decode_payload(
+            &self.column,
+            &self.dtype,
+            page.encoding,
+            page.data()?,
+            &page.validity,
+        )?;
+        scandal::session::import_array(array, &self.session.create_execution_ctx())
     }
 }
 
@@ -248,7 +177,7 @@ impl Codec for Selected {
         run: Run<'_, Self::Opened>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<vortex_array::ArrayRef> {
-        let n = run.iter().map(|p| p.mask.true_count()).sum();
+        let n = run.selected();
         // A required child under a null ancestor needs a legal placeholder.
         let hidden = !self.dtype.is_nullable()
             && run
@@ -276,15 +205,14 @@ impl Codec for Selected {
             }
             out.finish(&dtype, None)?
         } else {
-            let mut out = Codes::new(n, ctx.allocator());
+            let mut out = CodeRun::new(n, run.projected() && !hidden, ctx.allocator());
             for p in run.iter() {
                 let v = &self.pages[p.opened.0];
                 out.append(
-                    &p.opened.1,
+                    p.opened.1.clone(),
                     &v.validity,
                     usize::try_from(p.rows.start)?,
-                    p.mask.len(),
-                    (!p.mask.all_true()).then_some(&p.mask),
+                    p.mask,
                 )?;
             }
             out.finish(&dtype)?

@@ -3,6 +3,8 @@ use std::borrow::Borrow;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::PageValidity;
+use crate::metadata::pq_err;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray};
 use arrow_buffer::BooleanBuffer;
@@ -19,7 +21,7 @@ use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::serialized_reader::SerializedPageReader;
-use parquet::schema::types::ColumnDescPtr;
+use parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, VarBinArray};
 use vortex_array::dtype::{DType, DecimalType, Nullability, PType};
 use vortex_array::validity::Validity;
@@ -908,7 +910,15 @@ fn build_leaf_array_reader(
     let page_iter = single_rg
         .page_iterator()
         .map_err(|e| vortex_err!("SingleColumnRowGroup::page_iterator: {e}"))?;
-    let col_desc = Arc::clone(descr);
+    leaf_reader(page_iter, Arc::clone(descr), arrow_target, batch_size)
+}
+
+fn leaf_reader(
+    page_iter: Box<dyn PageIterator>,
+    col_desc: ColumnDescPtr,
+    arrow_target: ArrowDataType,
+    batch_size: usize,
+) -> VortexResult<Box<dyn ArrayReader>> {
     let arrow_opt = Some(arrow_target);
 
     let reader: Box<dyn ArrayReader> = match col_desc.physical_type() {
@@ -956,4 +966,84 @@ fn build_leaf_array_reader(
         }
     };
     Ok(reader)
+}
+
+/// A payload whose levels have already been consumed. The flat reader sees
+/// only the physical values, including for DELTA and BYTE_STREAM_SPLIT.
+struct Payload(Option<Page>);
+
+impl Iterator for Payload {
+    type Item = ParquetResult<Page>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.take().map(Ok)
+    }
+}
+
+impl PageReader for Payload {
+    fn get_next_page(&mut self) -> ParquetResult<Option<Page>> {
+        Ok(self.0.take())
+    }
+
+    fn peek_next_page(&mut self) -> ParquetResult<Option<PageMetadata>> {
+        Ok(self.0.as_ref().map(|p| PageMetadata {
+            num_rows: Some(p.num_values() as usize),
+            num_levels: Some(p.num_values() as usize),
+            is_dict: false,
+        }))
+    }
+
+    fn skip_next_page(&mut self) -> ParquetResult<()> {
+        self.0 = None;
+        Ok(())
+    }
+}
+
+pub(crate) fn decode_payload(
+    descr: &ColumnDescPtr,
+    dtype: &DType,
+    encoding: Encoding,
+    bytes: Bytes,
+    validity: &PageValidity,
+) -> VortexResult<ArrayRef> {
+    let n = validity.present_count();
+    let target = target_arrow_type_for_flat_column(descr, dtype)
+        .ok_or_else(|| vortex_err!("unsupported Parquet leaf {dtype}"))?;
+    let column = Arc::new(ColumnDescriptor::new(
+        descr.self_type_ptr(),
+        0,
+        0,
+        descr.path().clone(),
+    ));
+    let page = Page::DataPage {
+        buf: bytes,
+        num_values: u32::try_from(n)?,
+        encoding,
+        def_level_encoding: Encoding::RLE,
+        rep_level_encoding: Encoding::RLE,
+        statistics: None,
+    };
+    let pages = SingleChunkPageIterator {
+        reader: Some(Box::new(Payload(Some(page)))),
+    };
+    let mut reader = leaf_reader(Box::new(pages), column, target, n.max(1))?;
+    vortex_ensure!(
+        reader.read_records(n).map_err(pq_err)? == n,
+        "short Parquet payload"
+    );
+    let mut array = reader.consume_batch().map_err(pq_err)?;
+    if let PageValidity::Nullable { valid, .. } = validity {
+        // A required child still occupies a slot beneath a null struct.
+        let mut at = 0;
+        let indices = arrow_array::UInt32Array::from_iter(valid.iter().map(|present| {
+            if present {
+                at += 1;
+                Some(at - 1)
+            } else {
+                (!dtype.is_nullable()).then_some(0)
+            }
+        }));
+        array = arrow_select::take::take(&array, &indices, None)?;
+    }
+    convert_arrow_to_vortex(array, descr, dtype)
 }

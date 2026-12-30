@@ -9,10 +9,18 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
+use std::sync::Arc;
+
 use bytes::Bytes;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
-use parquet::column::page::Page;
+use parquet::column::page::{CompressedPage, Page, PageWriter};
+use parquet::column::writer::ColumnCloseResult;
+use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
+use parquet::file::writer::{SerializedFileWriter, SerializedPageWriter, TrackedWrite};
+use parquet::schema::parser::parse_message_type;
+use parquet::schema::types::SchemaDescriptor;
 use scandal::kernel::RowSet;
 use scandal_parquet::levels::{Carry, Counts, Node::*, Path, indexed_rows};
 
@@ -211,6 +219,64 @@ fn header_prefix_stops_at_unindexed_v1() {
     assert_eq!(v1.row_span(Some(0)).unwrap(), None);
 }
 
+// ArrowWriter cuts at record boundaries. Serialize these pages directly so
+// an unindexed V1 page can start inside either repeated group.
+fn v1_file(pairs: &[(u8, u8)], page_size: usize) -> Bytes {
+    let schema = Arc::new(parse_message_type(
+        "message root {
+            optional group xs (LIST) { repeated group list { optional group element {
+                optional group ys (LIST) { repeated group list { optional int64 element (UINT_64); } }
+            } } }
+        }",
+    ).unwrap());
+    let mut out = TrackedWrite::new(Vec::new());
+    let mut value = u64::MAX;
+    for entries in pairs.chunks(page_size) {
+        let mut page = v1(entries);
+        let Page::DataPage { buf, .. } = &mut page else {
+            unreachable!()
+        };
+        let mut bytes = buf.to_vec();
+        for &(_, def) in entries {
+            if def == 6 {
+                bytes.extend(value.to_le_bytes());
+                value -= 1;
+            }
+        }
+        let len = bytes.len();
+        *buf = bytes.into();
+        SerializedPageWriter::new(&mut out)
+            .write_page(CompressedPage::new(page, len))
+            .unwrap();
+    }
+    let data = Bytes::from(out.into_inner().unwrap());
+    let column = SchemaDescriptor::new(schema.clone()).column(0);
+    let metadata = ColumnChunkMetaData::builder(column)
+        .set_encodings(vec![Encoding::RLE, Encoding::PLAIN])
+        .set_num_values(pairs.len() as i64)
+        .set_total_compressed_size(data.len() as i64)
+        .set_total_uncompressed_size(data.len() as i64)
+        .build()
+        .unwrap();
+    let mut writer = SerializedFileWriter::new(Vec::new(), schema, Default::default()).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    group
+        .append_column(
+            &data,
+            ColumnCloseResult {
+                metadata,
+                bytes_written: data.len() as u64,
+                rows_written: pairs.iter().filter(|p| p.0 == 0).count() as u64,
+                bloom_filter: None,
+                column_index: None,
+                offset_index: None,
+            },
+        )
+        .unwrap();
+    group.close().unwrap();
+    writer.into_inner().unwrap().into()
+}
+
 #[test]
 fn every_v1_cut_preserves_selected_ancestors() {
     let path = Path::new(&[List(true), Struct(true), List(true), Leaf(true)]).unwrap();
@@ -227,6 +293,29 @@ fn every_v1_cut_preserves_selected_ancestors() {
         (0, 6),
         (2, 6),
     ];
+    let session = scandal::session::new_scan_session();
+    let reference = ParquetRecordBatchReaderBuilder::try_new(v1_file(&pairs, pairs.len()))
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let want = common::expected(&reference, None, &[0], &session);
+    for size in 1..pairs.len() {
+        let file = v1_file(&pairs, size);
+        let (out, _) = common::scan(
+            &mut common::Rng(0),
+            scandal_parquet::open,
+            &file,
+            None,
+            &[0],
+            &session,
+        )
+        .unwrap();
+        let got = common::concat(out, &want, &session);
+        assert_eq!(got.as_ref(), want.as_ref(), "page size {size}");
+    }
     for mask in 0..16 {
         let keep = RowSet::from_indices((0..4).filter(|i| mask & (1 << i) != 0).collect()).unwrap();
         let page = v1(&pairs);

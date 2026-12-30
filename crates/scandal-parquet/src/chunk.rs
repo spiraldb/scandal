@@ -3,20 +3,17 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::pages::HybridRleDecoder;
 use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
 use crate::pages::vortex_page::decode::{
     PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
 };
-use crate::pages::vortex_page::dict_array::dense_codes;
 use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
-use crate::pages::{DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder};
+use crate::pages::{DefLevelSplitter, PageRangePlanner, ParquetPageDecoder};
 use bytes::Bytes;
 use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
-use scandal::destination::{EncodedPage, Packed};
 use scandal::plan::RowSet;
 use scandal::plan::{
     Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Shape, Span, Step,
@@ -29,7 +26,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
-use crate::dictionary::{Codes, Dictionary};
+use crate::dictionary::{CodeRun, Dictionary};
 use crate::footer::Footer;
 
 #[derive(Clone)]
@@ -160,7 +157,7 @@ impl Chunk {
                 self.meta(),
                 &self.dtype,
                 &self.output,
-                self.footer.session.allocator(),
+                &self.footer.session,
             );
             Self {
                 dictionary: Some(dictionary),
@@ -250,7 +247,7 @@ impl Chunk {
                     self.meta(),
                     &self.dtype,
                     &self.output,
-                    self.footer.session.allocator(),
+                    &self.footer.session,
                 ));
                 continue;
             };
@@ -462,8 +459,7 @@ impl Codec for Pages {
         let chunk = &self.chunk;
         let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
         let compression = chunk.meta().compression();
-        let mut packed = Vec::<EncodedPage>::new();
-        let mut codes = None;
+        let mut codes = CodeRun::new(selected, run.projected(), ctx.allocator());
         let mut acc = None;
         let mut chunks = vec![];
         let byte_kernel = run.reads_page_bytes()
@@ -504,32 +500,7 @@ impl Codec for Pages {
             let from = usize::try_from(rows.start)?;
             let filter = (!mask.all_true()).then_some(&mask);
             if self.codes {
-                // Sparse masks can skip entire unpack blocks via SelectedCodes.
-                if run.projected()
-                    && codes.is_none()
-                    && validity.is_all_present()
-                    && from == 0
-                    && dense_codes(mask.true_count(), mask.len())
-                {
-                    packed.push(EncodedPage {
-                        bytes: ByteBuffer::from(values),
-                        selection: mask,
-                    });
-                    continue;
-                }
-                let out = codes.get_or_insert_with(|| Codes::new(selected, ctx.allocator()));
-                // Once a piece needs addressable codes, finish the run in that form.
-                for p in packed.drain(..) {
-                    let m = &p.selection;
-                    out.append(
-                        &p.bytes,
-                        &PageValidity::AllValid(m.len()),
-                        0,
-                        m.len(),
-                        (!m.all_true()).then_some(m),
-                    )?;
-                }
-                out.append(&values, &validity, from, mask.len(), filter)?;
+                codes.append(values, &validity, from, mask)?;
                 continue;
             }
             if byte_kernel
@@ -588,10 +559,7 @@ impl Codec for Pages {
             }
         }
         if self.codes {
-            return match codes {
-                Some(out) => out.finish(&self.dtype),
-                None => Packed::encode(HybridRleDecoder, packed, self.dtype.clone()),
-            };
+            return codes.finish(&self.dtype);
         }
         if byte_kernel {
             if chunks.len() == 1 {
