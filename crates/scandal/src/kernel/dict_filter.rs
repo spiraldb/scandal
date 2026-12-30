@@ -195,7 +195,9 @@ fn compare_values<T: Copy>(
     values: &[T],
     matches: impl Fn(T) -> bool,
 ) -> BitBuffer {
-    BitBuffer::collect_bool_in(values.len(), |i| matches(values[i]), alloc.clone())
+    // SAFETY: the collector visits exactly 0..values.len().
+    let test = |i: usize| matches(unsafe { *values.get_unchecked(i) });
+    BitBuffer::collect_bool_in(values.len(), test, alloc.clone())
 }
 
 fn eval_indices<T: Copy + TryInto<usize>>(
@@ -243,15 +245,9 @@ fn eval_indices<T: Copy + TryInto<usize>>(
                 hits.extend_from_slice(&block);
             }
             let hits = &hits[..len];
-            BitBuffer::collect_bool_in(
-                codes.len(),
-                |row| {
-                    // SAFETY: the collector visits exactly 0..codes.len().
-                    let i = index(unsafe { *codes.get_unchecked(row) });
-                    hits.get(i).copied().unwrap_or(false)
-                },
-                alloc.clone(),
-            )
+            compare_values(alloc, codes, |c| {
+                hits.get(index(c)).copied().unwrap_or(false)
+            })
         }
     }
 }
