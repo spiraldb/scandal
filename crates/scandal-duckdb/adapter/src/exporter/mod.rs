@@ -26,7 +26,6 @@ mod varbinview;
 mod vector;
 
 pub use cache::ConversionCache;
-#[cfg(feature = "_extension")]
 pub use decimal::precision_to_duckdb_storage_size;
 use scandal::destination::Packed;
 use vortex::array::ArrayRef;

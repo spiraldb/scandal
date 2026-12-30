@@ -98,13 +98,6 @@ pub fn try_from_bound_expression(
 
 /// Converts a grouped aggregate key or measure expression, forwarding any
 /// `projection_expr` previously pushed onto the referenced scan column.
-pub fn try_from_grouped_expression(
-    value: &ExpressionRef,
-    fields: &[DuckdbField],
-) -> VortexResult<Option<Expression>> {
-    grouped(value, fields, false)
-}
-
 pub(crate) fn grouped(
     value: &ExpressionRef,
     fields: &[DuckdbField],
