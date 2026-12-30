@@ -292,7 +292,7 @@ fn scan_with(
                 output.count = stats.rows_delivered as usize;
                 output.bytes = stats.bytes_read;
                 assert_eq!(opened.len(), output.reads.len());
-                // The naive frontier reads no evidence, so it may fail on a file that this engine
+                // The naive frontier skips statistics, so it may fail on a file that this engine
                 // never read, and only then.
                 match named {
                     Ok(named) => assert_eq!(named, (output.columns.clone(), output.count)),

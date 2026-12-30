@@ -140,7 +140,7 @@ pub(crate) enum Reading {
 }
 
 pub struct Condition {
-    // Match host evidence against the bound conjunct before preparing IN sets.
+    // Match the index predicate against the bound conjunct before preparing IN sets.
     predicate: BoundExpression,
     id: ConditionId,
     expr: BoundExpression,

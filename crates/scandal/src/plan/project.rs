@@ -223,10 +223,10 @@ impl ColumnPlan {
             };
             let flags = crate::fields::all_valid(child.rows());
             let facts = child.facts.clone();
-            let orders = child.file_metadata.as_ref().map(|m| m.orders.clone());
+            let orders = child.orders().iter().cloned().collect::<SmallVec<[_; 1]>>();
             let mut widened = Self::nullable(child, flags)?;
             widened.facts = facts;
-            if let Some(orders) = orders.filter(|o| !o.is_empty()) {
+            if !orders.is_empty() {
                 widened.file_metadata.get_or_insert_default().orders = orders;
             }
             return Ok(Arc::new(widened));

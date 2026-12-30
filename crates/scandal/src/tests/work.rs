@@ -136,10 +136,9 @@ fn scan(shape: Shape, pages: u64) -> [usize; 7] {
             })
             .collect();
         let bounds = ZoneTable::from_zones(ty, (1..=n).collect(), &zones, &mut ctx).unwrap();
-        plan = plan.with_field_zones({
-            let table = Cell::ready(bounds);
-            move |path| (path == [FieldOrdinal(0)]).then(|| table.clone())
-        });
+        let table = Cell::ready(bounds);
+        plan =
+            plan.with_field_zones(move |path| (path == [FieldOrdinal(0)]).then(|| table.clone()));
         plan = deleting(
             plan,
             Cell::ready(RowSet::from_ranges(

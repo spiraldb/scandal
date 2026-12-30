@@ -489,13 +489,11 @@ fn directory_statistics_count_records_without_changing_exclusion_coordinates() {
     )
     .unwrap();
 
+    let zones = Cell::ready(zones);
     let plan = Directory::lazy(root(1), 2, |_| panic!("opened a file"))
         .with_counts(vec![crate::plan::Count::new(2), crate::plan::Count::new(4)])
         .unwrap()
-        .with_field_zones({
-            let table = Cell::ready(zones);
-            move |path| (path == [FieldOrdinal(0)]).then(|| table.clone())
-        });
+        .with_field_zones(move |path| (path == [FieldOrdinal(0)]).then(|| zones.clone()));
     let field = FieldOrdinal(0);
     let table = plan.resident_zones(field, &session).unwrap();
     let facts = table.column_facts(&dtype, &mut ctx);

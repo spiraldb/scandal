@@ -1001,10 +1001,8 @@ impl<const R: bool> Plan<R> {
 
     /// Declare an independent sort order over this node's rows.
     pub fn with_order(mut self, order: Order) -> Self {
-        self.file_metadata
-            .get_or_insert_default()
-            .orders
-            .push(order);
+        let metadata = self.file_metadata.get_or_insert_default();
+        metadata.orders.push(order);
         self
     }
 
@@ -1027,7 +1025,8 @@ impl<const R: bool> Plan<R> {
         self
     }
 
-    /// A separately priced membership filter for equality and IN conditions.
+    /// A separately priced filter by field path for equality and IN conditions.
+    /// Supply a [ZoneTable] with [ZoneTable::with_membership].
     pub fn with_membership(
         mut self,
         get: impl Fn(&FieldPath) -> Option<Cell<ZoneTable>> + Send + Sync + 'static,
@@ -1243,7 +1242,8 @@ impl Plan {
     }
 
     /// A file of dense row groups. Build each [Plan::group] lazily from
-    /// its ordinal, row count and schema. The ends certify the file count.
+    /// its ordinal, row count and schema. Return that group with its declarations.
+    /// The ends certify the file count even for groups the scan never visits.
     pub fn groups(
         dtype: DType,
         ends: Arc<[u64]>,
@@ -1487,16 +1487,14 @@ impl<const R: bool> Plan<R> {
         path: &'a crate::plan::FieldPath,
         membership: bool,
     ) -> impl Iterator<Item = (Kind, Arc<dyn AnyCell>)> + 'a {
+        let zones = if R {
+            Kind::TreeZones
+        } else {
+            Kind::ColumnZones
+        };
         self.facts.iter().filter_map(move |fact| {
             let (kind, get) = match fact {
-                Fact::Zones(get) => (
-                    if R {
-                        Kind::TreeZones
-                    } else {
-                        Kind::ColumnZones
-                    },
-                    get,
-                ),
+                Fact::Zones(get) => (zones, get),
                 Fact::Membership(get) if membership => (Kind::Membership, get),
                 _ => return None,
             };

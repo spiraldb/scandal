@@ -52,7 +52,7 @@ pub struct ColumnOptions {
     pub paging: Paging,
     pub dict: Dict,
     pub null_entry: bool,
-    /// The dictionary has entries that occur in no row, and the evidence says null too.
+    /// The dictionary has entries that occur in no row, and the statistics also allow nulls.
     pub superset: bool,
     pub page_rows: usize,
     /// Page ends at multiples of `page_rows` instead of random cuts.
@@ -1104,7 +1104,7 @@ fn attach<const R: bool>(
     g: usize,
     field: Option<usize>,
 ) -> Plan<R> {
-    // Groups differ in which struct on the way to a field has its evidence.
+    // Groups differ in which struct on the way to a field holds its zones.
     let above = field.map_or(vec![], path);
     let here = move |below: &FieldPath| {
         let whole = [&above, below].concat();

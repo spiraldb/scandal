@@ -73,7 +73,7 @@ impl ParquetBloom {
                     bytes.clone().into_bytes(),
                 )
                 .map_err(pq_err)?;
-            // Missing or unusable optional evidence never triggers a second read.
+            // A missing or unusable filter never triggers a second read.
             let Ok(DecodeResult::Data(filter)) = decoder.try_decode() else {
                 return Ok(None);
             };

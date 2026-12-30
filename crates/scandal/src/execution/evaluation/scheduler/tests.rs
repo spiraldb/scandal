@@ -1340,10 +1340,9 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
                 &zones[g..g + 1],
                 &mut ExecutionCtx::new(crate::session::new_scan_session()),
             )?;
-            Ok(
-                Plan::group(rows, schema, Children::resident(vec![Arc::new(column)]))?
-                    .with_field_zones(move |_| Some(Cell::ready(zone.clone()))),
-            )
+            let fields = Children::resident(vec![Arc::new(column)]);
+            Ok(Plan::group(rows, schema, fields)?
+                .with_field_zones(move |_| Some(Cell::ready(zone.clone()))))
         })
         .unwrap();
         let plan = if catalog {
@@ -1588,11 +1587,8 @@ fn sorted_catalog_skips_unopened_groups() {
         Cell::ready(ZoneTable::from_zones(dtype.clone(), ends.clone(), &zones, &mut ctx).unwrap());
     let plan = Plan::groups(root, ends, |g, rows, schema| {
         assert_eq!(g, 256);
-        Plan::group(
-            rows,
-            schema,
-            Children::resident(vec![ints([512], &[1], 1), ints([1], &[1], 3)]),
-        )
+        let fields = Children::resident(vec![ints([512], &[1], 1), ints([1], &[1], 3)]);
+        Plan::group(rows, schema, fields)
     })
     .unwrap()
     .with_order(Order::Run(SortKey {

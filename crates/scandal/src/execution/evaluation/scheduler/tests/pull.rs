@@ -816,11 +816,8 @@ fn an_unopened_file_constructs_only_the_dense_prefix() {
     let root = table(vec![ints([1], &[1], 0)]).dtype().clone();
     let groups = Plan::groups(root.clone(), [2, 4].into(), |i, rows, schema| {
         assert_eq!(i, 0, "unneeded group");
-        Plan::group(
-            rows,
-            schema,
-            Children::resident(vec![ints([1, 2], &[2], 0)]),
-        )
+        let fields = Children::resident(vec![ints([1, 2], &[2], 0)]);
+        Plan::group(rows, schema, fields)
     })
     .unwrap();
     let file = Plan::unopened(4, root, crate::plan::Cell::ready(Arc::new(groups)));

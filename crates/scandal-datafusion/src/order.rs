@@ -16,7 +16,7 @@ use vortex_array::VortexSessionExecute;
 impl ScandalTable {
     /// Assert a leading key within each file in DataFusion's order, including
     /// null placement. Only available for file readers. Table snapshots supply
-    /// their own order evidence. File boundaries still require resident bounds.
+    /// their own sort order. File boundaries still require resident bounds.
     ///
     /// ScanDAL also infers independent orders from resident metadata. Parquet
     /// supplies the leading scalar key of a row group for integer, UTF-8,

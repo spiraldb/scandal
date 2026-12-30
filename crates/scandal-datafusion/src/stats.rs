@@ -1,4 +1,4 @@
-//! Planner statistics from evidence already present at open.
+//! Planner statistics from metadata already present at open.
 
 use crate::PushedPredicate;
 use arrow_schema::{Field, Schema};
@@ -133,7 +133,7 @@ impl ScandalTable {
         if !plan.is_dense() {
             return ColumnStatistics::new_unknown();
         }
-        // Multiple files have a common concat above their individual footer evidence.
+        // Multiple files have a common concat above their individual footer statistics.
         let Shape::Concat { row_ends, .. } = plan.shape() else {
             return ColumnStatistics::new_unknown();
         };

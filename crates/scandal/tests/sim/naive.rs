@@ -318,7 +318,7 @@ impl State {
     }
 
     // Decode independent domains directly and use ordinary take, without
-    // the engine's lowering, evidence or dictionary mask cache.
+    // the engine's lowering, zone pruning or dictionary mask cache.
     fn array(
         &mut self,
         plan: &ColumnPlan,

@@ -5,7 +5,7 @@ use vortex_array::dtype::{FieldPath, Nullability};
 use vortex_error::VortexResult;
 
 #[test]
-fn a_whole_struct_cannot_use_its_first_columns_evidence() -> VortexResult<()> {
+fn a_whole_struct_cannot_use_its_first_columns_zones() -> VortexResult<()> {
     let nn = Nullability::NonNullable;
     let scalar = DType::Bool(nn);
     let schema = DType::struct_([("flag", scalar.clone())], nn);

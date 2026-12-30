@@ -290,7 +290,7 @@ pub struct Stats {
     pub files: u64,
     /// Files admitted to planning, including a footer already resident.
     pub files_opened: u64,
-    /// Files ruled out before planning, or by resident footer evidence.
+    /// Files ruled out before planning, or by resident footer statistics.
     pub files_excluded: u64,
     /// Root rows in admitted files before tests, excluding directory padding.
     pub rows_considered: u64,

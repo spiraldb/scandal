@@ -52,8 +52,7 @@ impl ColumnPlan {
 
     /// `child` where `valid` is true, and null elsewhere. `child` has no nulls of its own, and
     /// what it holds where `valid` is false is not read as a value. `valid` has one non-null flag
-    /// for each row of the child. What a format knows of it, such as the number of nulls, is its
-    /// ordinary evidence.
+    /// for each row of the child. Declare statistics for the flags on `valid`.
     ///
     /// A format whose validity is in the same bytes as its values (levels in a page) has no use
     /// for this: its leaf gives nullable values.

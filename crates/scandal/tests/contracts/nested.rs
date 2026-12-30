@@ -77,7 +77,7 @@ fn deferred_struct_visits_only_the_chosen_paths_and_validity() {
 }
 
 #[test]
-fn nested_zone_is_evidence_for_the_child_alone() {
+fn nested_zone_describes_only_the_child() {
     let z = ZoneTable::from_zones(
         ints([0]).dtype().clone(),
         vec![4].into(),
@@ -166,7 +166,7 @@ fn a_null_at_any_of_sixteen_levels_hides_the_leaf() {
 }
 
 #[test]
-fn mapped_paths_share_evidence_and_skip_unselected_siblings() -> VortexResult<()> {
+fn mapped_paths_share_zones_and_skip_unselected_siblings() -> VortexResult<()> {
     let p = nested(delayed(ints(0..4), 100));
     let mut ctx = ExecutionCtx::new(SESSION.clone());
     let zones = Cell::ready(ZoneTable::from_zones(

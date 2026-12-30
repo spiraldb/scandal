@@ -137,7 +137,7 @@ struct Groups<'a> {
 }
 
 impl Groups<'_> {
-    // Use only resident evidence. Asking for a page index would itself
+    // Use only resident statistics. Asking for a page index would itself
     // introduce a dependency before the checkpoint columns could be read.
     fn nulls(&mut self, group: usize, path: &[FieldOrdinal]) -> Option<u64> {
         let counts = self.nulls.entry(path.to_vec()).or_insert_with(|| {

@@ -408,7 +408,7 @@ fn merge(g: &mut Groups, key: Option<i64>, (count, sum, min, max, valid, amount)
 fn case(seed: u64, paged: bool) -> Result<(), String> {
     evolution::case(seed).map_err(|e| format!("evolution seed {seed}: {e}"))?;
     validity_cases::case(seed).map_err(|e| format!("validity seed {seed}: {e}"))?;
-    evidence_cases::case(seed).map_err(|e| format!("evidence seed {seed}: {e}"))?;
+    zone_cases::case(seed).map_err(|e| format!("zone seed {seed}: {e}"))?;
     aggregate_cases::case(seed).map_err(|e| format!("aggregate seed {seed}: {e}"))?;
     list_cases::case(seed).map_err(|e| format!("list seed {seed}: {e}"))?;
     dynamic_cases::shared(seed).map_err(|e| format!("shared seed {seed}: {e}"))?;
@@ -813,8 +813,8 @@ mod list_cases;
 #[path = "generated/dynamic_cases.rs"]
 mod dynamic_cases;
 
-#[path = "generated/evidence_cases.rs"]
-mod evidence_cases;
+#[path = "generated/zone_cases.rs"]
+mod zone_cases;
 
 #[path = "generated/evolution.rs"]
 mod evolution;

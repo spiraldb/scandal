@@ -248,7 +248,7 @@ fn unnest_applies_the_cap_in_passing_element_order() {
 }
 
 #[test]
-fn failed_element_zone_is_only_lost_evidence() {
+fn failed_element_zone_falls_back_to_reading_elements() {
     let stats = Cell::<ZoneTable>::read(
         Span {
             object: 0,

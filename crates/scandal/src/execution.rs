@@ -23,7 +23,7 @@ enum Question {
     Summaries,
     Elements,
     Work(Goal),
-    Evidence((ConditionId, usize, crate::ledger::Kind)),
+    ProofRate((ConditionId, usize, crate::ledger::Kind)),
 }
 
 type Book = rustc_hash::FxHashMap<Question, Ledger>;

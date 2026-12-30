@@ -153,9 +153,8 @@ impl ColumnPlan {
 impl Plan {
     /// The rows of `child` but those that `deleted` marks. Rows keep their addresses: the node
     /// excludes and never renumbers, so statistics and zones of the child stay true of its
-    /// addresses. `deleted` has one non-null flag for each row of the child. What a format knows
-    /// of it, such as the number of deleted rows or the parts with none, is its ordinary
-    /// evidence.
+    /// addresses. `deleted` has one non-null flag for each row of the child. Declare deletion
+    /// counts and bounds on `deleted`.
     ///
     /// Only a plan of rows can be given: a field, and anything below one, cannot carry deletes.
     ///

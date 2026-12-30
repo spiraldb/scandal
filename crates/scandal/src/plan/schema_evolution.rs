@@ -14,7 +14,7 @@ pub enum FieldMapping {
     Physical(FieldOrdinal),
     Nested(FieldOrdinal, Arc<[Self]>),
     Constant(Scalar),
-    /// No physical evidence is valid for this field. Fail if it is requested.
+    /// Physical statistics do not apply to this field. Fail if it is requested.
     Incompatible(Arc<str>),
 }
 

@@ -909,25 +909,22 @@ fn only_winning_groups_describe_lazy_payload() {
     let root = table(vec![ints([1], &[1], 0), ints([2], &[1], 100)]);
     let plan = Plan::groups(
         root.dtype().clone(),
-        vec![2, 4].into(),
+        [2, 4].into(),
         move |g, rows, schema| {
             let counter = counter.clone();
-            Plan::group(
-                rows,
-                schema,
-                Children::new(move |field| {
-                    if field == 0 {
-                        Ok(ints(
-                            [4, 3].map(|x| x - 2 * g as i64),
-                            &[1, 2],
-                            4 * g as u64,
-                        ))
-                    } else {
-                        counter.fetch_add(1, Relaxed);
-                        Ok(ints([10, 20], &[1, 2], 100 + 4 * g as u64))
-                    }
-                }),
-            )
+            let fields = Children::new(move |field| {
+                if field == 0 {
+                    Ok(ints(
+                        [4, 3].map(|x| x - 2 * g as i64),
+                        &[1, 2],
+                        4 * g as u64,
+                    ))
+                } else {
+                    counter.fetch_add(1, Relaxed);
+                    Ok(ints([10, 20], &[1, 2], 100 + 4 * g as u64))
+                }
+            });
+            Plan::group(rows, schema, fields)
         },
     )
     .unwrap();

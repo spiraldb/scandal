@@ -147,7 +147,7 @@ fn field_ids(
     })
 }
 
-/// Only flat fields of the root have evidence.
+/// Only flat fields of the root have group statistics.
 fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
     if let [field] = path {
         Some(*field)
@@ -450,7 +450,7 @@ impl File {
     }
 }
 
-/// What evidence and leaves share is declared by the plan of the chunk.
+/// The chunk plan declares inputs shared by statistics and leaves.
 fn column_chunk(
     footer: &Arc<Footer>,
     group: usize,

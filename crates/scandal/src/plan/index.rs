@@ -1,4 +1,4 @@
-//! Condition-specific evidence in physical coordinates.
+//! An index yields evidence for one condition in physical row coordinates.
 use super::{Cell, Object, Step};
 use crate::condition::Condition;
 use crate::kernel::RowSet;

@@ -46,7 +46,7 @@ fn scalar(p: Arc<Plan>, req: AggRequest, rng: &mut Random) -> i64 {
     state.finish().unwrap().as_primitive().as_::<i64>().unwrap()
 }
 
-fn evidence(p: Arc<Plan>, dtype: DType, vals: &[i64], path: Vec<FieldOrdinal>) -> Arc<Plan> {
+fn with_zones(p: Arc<Plan>, dtype: DType, vals: &[i64], path: Vec<FieldOrdinal>) -> Arc<Plan> {
     let table = ZoneTable::from_zones(
         dtype,
         [vals.len() as u64].into(),
@@ -77,7 +77,7 @@ fn prefix(rng: &mut Random) {
     let n = 2 + rng.draw(24);
     let vals = (0..n as i64).rev().collect::<Vec<_>>();
     let x = values(&vals);
-    let p = evidence(
+    let p = with_zones(
         group(&["a"], vec![x.clone()]),
         x.dtype().clone(),
         &vals[..1 + rng.draw(n)],
@@ -98,7 +98,7 @@ fn parent(rng: &mut Random) {
     valid[n - 1] = true;
     let expected = valid.iter().position(|v| *v).unwrap() as i64;
     let x = values(&vals);
-    let p = evidence(
+    let p = with_zones(
         group(&["s"], vec![nested(x.clone(), valid)]),
         x.dtype().clone(),
         &vals,
@@ -118,7 +118,7 @@ fn ordered(rng: &mut Random) {
         let x = values(&vals);
         let p = group(&["a"], vec![x.clone()]);
         files.push(if i == 0 || rng.yes() {
-            evidence(p, x.dtype().clone(), &vals, vec![FieldOrdinal(0)])
+            with_zones(p, x.dtype().clone(), &vals, vec![FieldOrdinal(0)])
         } else {
             p
         });
