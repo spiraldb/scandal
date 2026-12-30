@@ -240,11 +240,9 @@ impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy, const FULL: bool> IndexS
         );
         let len = dest.out.len();
         let slots = &mut dest.out.spare_capacity_mut()[..indices.len()];
-        for (slot, &index) in slots.iter_mut().zip(indices) {
-            slot.write(
-                (self.lookup)(index)
-                    .ok_or_else(|| vortex_err!("dictionary index {index} out of bounds"))?,
-            );
+        let error = || vortex_err!("invalid selected value or dictionary index");
+        for i in 0..indices.len() {
+            slots[i].write((self.lookup)(indices[i]).ok_or_else(error)?);
         }
         // SAFETY: every input initialized one reserved slot.
         unsafe { dest.out.set_len(len + indices.len()) };
