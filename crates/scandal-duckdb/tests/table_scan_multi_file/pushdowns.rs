@@ -230,7 +230,7 @@ fn aliases_preserve_column_bindings() -> VortexResult<()> {
         };
         for sql in [
             format!("SELECT count(*) FROM $ WHERE {key}=1"),
-            format!("SELECT {id}, {key}*2, {details}.key FROM $ ORDER BY 1"),
+            format!("SELECT {id}, {key}*2, {details}.KEY FROM $ ORDER BY 1"),
             format!("SELECT {key},sum({id}) FROM $ GROUP BY 1 ORDER BY 1"),
             format!("SELECT sum({key}*2) FROM $"),
             format!("SELECT {id} FROM $ JOIN (VALUES (1),(2)) v(j) ON {key}=j ORDER BY 1"),

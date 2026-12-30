@@ -161,10 +161,14 @@ pub(super) fn try_from_bound_function(
             let Some(child) = try_from_expression_inner(children[0], ctx)? else {
                 return Ok(None);
             };
-            let Some(field) = from_bound_str(children[1]) else {
-                return unsupported_struct_access(ctx, "struct_extract with a non-string key");
-            };
-            get_item(field, child)
+            let ty = children[0].return_type();
+            let index = func.struct_index();
+            if ty.as_type_id() != DUCKDB_TYPE::DUCKDB_TYPE_STRUCT
+                || index >= ty.struct_type_child_count()
+            {
+                return unsupported_struct_access(ctx, "unbound struct field");
+            }
+            get_item(ty.struct_child_name(index), child)
         }
         "struct_extract_at" => return unsupported_struct_access(ctx, "struct_extract_at"),
         // Case-insensitive matches require DuckDB's Unicode semantics.

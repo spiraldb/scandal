@@ -186,7 +186,7 @@ fn build_unnest_elem_projection_expr(
         && struct_fields.names().iter().all(|fname| {
             projected
                 .iter()
-                .any(|u| u.eq_ignore_ascii_case(fname.as_ref()))
+                .any(|u| u == fname.as_ref())
         })
     {
         return None;
@@ -196,7 +196,7 @@ fn build_unnest_elem_projection_expr(
     for (fname, fdtype) in struct_fields.names().iter().zip(struct_fields.fields()) {
         let is_used = projected
             .iter()
-            .any(|u| u.eq_ignore_ascii_case(fname.as_ref()));
+            .any(|u| u == fname.as_ref());
         let expr = if is_used {
             get_item(fname.clone(), list_col_expr.clone())
         } else {

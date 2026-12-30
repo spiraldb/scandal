@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #include "expr.h"
+#include "duckdb/function/scalar/struct_utils.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -67,6 +68,12 @@ extern "C" duckdb_logical_type duckdb_vx_expr_get_return_type(duckdb_vx_expr ffi
     D_ASSERT(ffi_expr);
     auto expr = reinterpret_cast<Expression *>(ffi_expr);
     return reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&expr->GetReturnType()));
+}
+
+extern "C" size_t duckdb_vx_struct_index(duckdb_vx_expr expr) {
+    auto &fn = reinterpret_cast<Expression *>(expr)->Cast<BoundFunctionExpression>();
+    idx_t index;
+    return TryGetStructExtractChildIndex(fn, index) ? index : DConstants::INVALID_INDEX;
 }
 
 extern "C" uint64_t duckdb_vx_expr_scan_column(duckdb_vx_expr ffi_expr) {

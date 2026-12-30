@@ -49,7 +49,7 @@
 
 // In a scan-owned copy the column is relative to the stored schema. Removing
 // the table binding distinguishes it from a slot in a DuckDB logical plan.
-bool bind_scan_column(const LogicalGet &get, BoundColumnRefExpression &column, bool allow_struct) {
+bool bind_scan_column(const LogicalGet &get, BoundColumnRefExpression &column, bool allow_struct, bool allow_position) {
     auto &binding = column.BindingMutable();
     const auto &ids = get.GetColumnIds();
     if (column.Depth() || binding.table_index != get.table_index || binding.column_index >= ids.size()) {
@@ -59,7 +59,7 @@ bool bind_scan_column(const LogicalGet &get, BoundColumnRefExpression &column, b
     if (!id.HasPrimaryIndex()) return false;
     const idx_t index = id.GetPrimaryIndex();
     if (IsVirtualColumn(index)) {
-        if (index != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) return false;
+        if (!allow_position || index != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) return false;
     } else if (index >= get.returned_types.size() ||
                (id.HasChildren() && (!allow_struct || column.GetReturnType().id() != LogicalTypeId::STRUCT ||
                                      column.GetReturnType() != get.returned_types[index]))) {
@@ -73,7 +73,7 @@ unique_ptr<Expression> scan_filter(const LogicalGet &get, const Expression &filt
     auto copy = filter.Copy();
     bool ok = true;
     ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(copy, [&](BoundColumnRefExpression &column, auto &) {
-        ok = ok && bind_scan_column(get, column, true);
+        ok = ok && bind_scan_column(get, column, true, true);
     });
     if (!ok) return nullptr;
     return copy;

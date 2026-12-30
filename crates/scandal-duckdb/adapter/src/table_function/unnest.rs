@@ -127,8 +127,17 @@ pub fn pushdown_unnest_filter(
     }
 }
 
-pub fn set_unnest_projected_subfields(bind_data: &mut BindState, subfields: Vec<String>) {
+pub fn set_unnest_projected_subfields(bind_data: &mut BindState, indices: &[usize]) {
     if let Some(unnest) = bind_data.unnest.as_mut() {
-        unnest.projected_subfields = Some(subfields);
+        let Some(fields) = bind_data.columns[unnest.storage_idx]
+            .dtype
+            .as_struct_fields_opt()
+        else {
+            return;
+        };
+        unnest.projected_subfields = indices
+            .iter()
+            .map(|&i| fields.names().get(i).map(ToString::to_string))
+            .collect();
     }
 }

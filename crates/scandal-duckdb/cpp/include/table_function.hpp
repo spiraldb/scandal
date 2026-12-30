@@ -30,7 +30,7 @@ bool unnest_pushdown(LogicalGet &get,
                      idx_t storage_idx,
                      const LogicalType &elem_type);
 bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr);
-void unnest_set_projected_subfields(const LogicalGet &get, const vector<string> &subfields);
+void unnest_set_projected_subfields(const LogicalGet &get, const vector<size_t> &subfields);
 
 /*
  * DuckDB uses partition row groups for two purposes:

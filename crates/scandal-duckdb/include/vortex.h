@@ -143,8 +143,7 @@ bool duckdb_vx_unnest_pushdown_filter(void *bind_data,
 
 extern
 void duckdb_vx_unnest_set_projected_subfields(void *bind_data,
-                                              const char *const *names,
-                                              const size_t *lens,
+                                              const size_t *indices,
                                               size_t count);
 
 #ifdef __cplusplus

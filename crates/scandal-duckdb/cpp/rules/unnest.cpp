@@ -20,6 +20,7 @@
 #include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "scan_state.hpp"
+#include "duckdb/function/scalar/struct_utils.hpp"
 
 extern "C" bool duckdb_vx_scan_rows(const void *bind);
 
@@ -181,15 +182,14 @@ bool CanClearListColumnTableFilter(const LogicalGet &get, ProjectionIndex col_id
 
 class SubfieldPrunerVisitor final : public LogicalOperatorVisitor {
 public:
-    SubfieldPrunerVisitor(ColumnBinding target, const LogicalType &struct_type)
-        : target_(target), struct_type_(struct_type) {
+    explicit SubfieldPrunerVisitor(ColumnBinding target) : target_(target) {
     }
 
     bool HasFullStructRef() const {
         return has_full_struct_ref_;
     }
 
-    const vector<string> &ReferencedSubfields() const {
+    const vector<size_t> &ReferencedSubfields() const {
         return subfields_;
     }
 
@@ -200,15 +200,14 @@ public:
         auto &expr = **expression;
         if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
             const auto &fn = expr.Cast<BoundFunctionExpression>();
-            if (fn.Function().GetName() == "struct_extract" && fn.GetChildren().size() == 2 &&
-                fn.GetChildren()[0]->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF &&
-                fn.GetChildren()[1]->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
+            idx_t index;
+            if (TryGetStructExtractChildIndex(fn, index) &&
+                fn.GetChildren()[0]->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
                 const auto &col_ref = fn.GetChildren()[0]->Cast<BoundColumnRefExpression>();
-                const auto &key_const = fn.GetChildren()[1]->Cast<BoundConstantExpression>();
-                if (col_ref.Depth() == 0 && col_ref.Binding() == target_ &&
-                    !key_const.GetValue().IsNull() &&
-                    key_const.GetValue().type().id() == LogicalTypeId::VARCHAR) {
-                    RecordSubfield(StringValue::Get(key_const.GetValue()));
+                if (col_ref.Depth() == 0 && col_ref.Binding() == target_) {
+                    if (std::find(subfields_.begin(), subfields_.end(), index) == subfields_.end()) {
+                        subfields_.push_back(index);
+                    }
                     return;
                 }
             }
@@ -224,23 +223,8 @@ public:
     }
 
 private:
-    void RecordSubfield(const string &raw_name) {
-        string resolved = raw_name;
-        for (const auto &child : StructType::GetChildTypes(struct_type_)) {
-            const auto &child_name = child.first.GetIdentifierName();
-            if (StringUtil::CIEquals(child_name, raw_name)) {
-                resolved = child_name;
-                break;
-            }
-        }
-        if (std::find(subfields_.begin(), subfields_.end(), resolved) == subfields_.end()) {
-            subfields_.push_back(std::move(resolved));
-        }
-    }
-
     ColumnBinding target_;
-    const LogicalType &struct_type_;
-    vector<string> subfields_;
+    vector<size_t> subfields_;
     bool has_full_struct_ref_ = false;
 };
 
@@ -519,7 +503,7 @@ LogicalOperatorPtr TryPushdownUnnest(ClientContext &context, LogicalOperatorPtr 
         if (std::find(root_bindings.begin(), root_bindings.end(), target) != root_bindings.end()) {
             continue;
         }
-        SubfieldPrunerVisitor pruner(target, r.elem_type);
+        SubfieldPrunerVisitor pruner(target);
         pruner.VisitOperator(*plan);
         if (!pruner.HasFullStructRef()) {
             unnest_set_projected_subfields(*r.get_ptr, pruner.ReferencedSubfields());

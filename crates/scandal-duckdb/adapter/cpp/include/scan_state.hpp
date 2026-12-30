@@ -13,7 +13,7 @@
 
 using namespace duckdb;
 
-bool bind_scan_column(const LogicalGet &get, BoundColumnRefExpression &column, bool allow_struct);
+bool bind_scan_column(const LogicalGet &get, BoundColumnRefExpression &column, bool allow_struct, bool allow_position = false);
 unique_ptr<Expression> scan_filter(const LogicalGet &get, const Expression &filter);
 
 static_assert(sizeof(idx_t) == 8);

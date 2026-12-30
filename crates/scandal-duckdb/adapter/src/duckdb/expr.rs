@@ -280,6 +280,11 @@ pub struct BoundFunction<'a> {
 }
 
 impl<'a> BoundFunction<'a> {
+    pub fn struct_index(&self) -> usize {
+        // SAFETY: this wrapper borrows a live BoundFunctionExpression.
+        unsafe { cpp::duckdb_vx_struct_index(self.expr.as_ptr()) }
+    }
+
     /// Returns the children expressions of the bound function.
     pub fn children(&self) -> impl Iterator<Item = &'a ExpressionRef> + 'a {
         self.children

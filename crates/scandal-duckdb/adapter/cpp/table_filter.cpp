@@ -228,9 +228,7 @@ extern "C" void duckdb_vx_table_filter_get_struct_extract(duckdb_vx_table_filter
     auto &filter = reinterpret_cast<TableFilter *>(ffi_filter)->Cast<LegacyStructFilter>();
 
     out->child_filter = reinterpret_cast<duckdb_vx_table_filter>(filter.child_filter.get());
-    const std::string &child_name = filter.child_name.GetIdentifierName();
-    out->child_name_len = child_name.size();
-    out->child_name = const_cast<char *>(child_name.data());
+    out->child_index = filter.child_idx;
 }
 
 extern "C" void duckdb_vx_table_filter_get_in_filter(duckdb_vx_table_filter ffi_filter,

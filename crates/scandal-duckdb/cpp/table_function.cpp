@@ -32,6 +32,7 @@
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/storage/storage_index.hpp"
 #include <limits>
 
@@ -105,15 +106,9 @@ bool unnest_pushdown_filter(const LogicalGet &get, const Expression &expr) {
     return pushed;
 }
 
-void unnest_set_projected_subfields(const LogicalGet &get, const vector<string> &subfields) {
+void unnest_set_projected_subfields(const LogicalGet &get, const vector<size_t> &subfields) {
     void *const ffi_bind = table_scan_ffi_bind(get.bind_data.get());
-    vector<const char *> ptrs(subfields.size());
-    vector<size_t> lens(subfields.size());
-    for (size_t i = 0; i < subfields.size(); ++i) {
-        ptrs[i] = subfields[i].data();
-        lens[i] = subfields[i].size();
-    }
-    duckdb_vx_unnest_set_projected_subfields(ffi_bind, ptrs.data(), lens.data(), subfields.size());
+    duckdb_vx_unnest_set_projected_subfields(ffi_bind, subfields.data(), subfields.size());
 }
 
 bool aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateInput &input) {
@@ -221,7 +216,13 @@ void pushdown_complex_filter(const LogicalGet &get, const FunctionData &bind_dat
 
     for (auto iter = filters.begin(); iter != filters.end();) {
         auto copy = scan_filter(get, **iter);
-        if (!copy) {
+        bool metadata = false;
+        if (copy) {
+            ExpressionIterator::VisitExpression<BoundColumnRefExpression>(*copy, [&](const auto &ref) {
+                metadata |= is_multi_file_metadata_col(get, ref.Binding().column_index);
+            });
+        }
+        if (!copy || metadata) {
             ++iter;
             continue;
         }
@@ -375,7 +376,10 @@ static bool projection_expression_pushdown(ClientContext &,
     void *const ffi_bind = get_ffi_bind(input.get.bind_data.get());
     duckdb_vx_error error_out = nullptr;
 
-    const idx_t column_id = input.get.GetColumnIds()[input.column_index].GetPrimaryIndex();
+    const auto &column = input.get.GetColumnIds()[input.column_index];
+    if (column.HasChildren() || !column.HasPrimaryIndex() ||
+        is_multi_file_metadata_col(input.get, column.GetPrimaryIndex())) return false;
+    const idx_t column_id = column.GetPrimaryIndex();
 
     const bool ret =
         duckdb_table_function_pushdown_projection_expression(ffi_bind, ffi_expr, column_id, &error_out);

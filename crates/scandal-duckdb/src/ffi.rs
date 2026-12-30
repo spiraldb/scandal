@@ -493,23 +493,16 @@ pub unsafe extern "C-unwind" fn duckdb_vx_unnest_pushdown_filter(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_vx_unnest_set_projected_subfields(
     bind_data: *mut c_void,
-    names: *const *const c_char,
-    lens: *const usize,
+    indices: *const usize,
     count: usize,
 ) {
-    if bind_data.is_null() || (count > 0 && (names.is_null() || lens.is_null())) {
+    let Some(bind) = (unsafe { bind_data.cast::<BindState>().as_mut() }) else {
         return;
-    }
-    let bind = unsafe { &mut *bind_data.cast::<BindState>() };
-    let mut subfields = Vec::with_capacity(count);
-    for i in 0..count {
-        let ptr = unsafe { *names.add(i) };
-        let len = unsafe { *lens.add(i) };
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-        let Ok(name) = std::str::from_utf8(bytes) else {
-            return;
-        };
-        subfields.push(name.to_owned());
-    }
-    set_unnest_projected_subfields(bind, subfields);
+    };
+    let indices = if count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(indices, count) }
+    };
+    set_unnest_projected_subfields(bind, indices);
 }
