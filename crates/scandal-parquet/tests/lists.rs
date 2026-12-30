@@ -22,13 +22,17 @@ use std::sync::Arc;
 
 use crate::on_seam::{Counts, image};
 use arrow_array::{Int32Array, ListArray, RecordBatch, UInt64Array};
-use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_buffer::{NullBuffer, OffsetBuffer, i256};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, Encoding};
+use parquet::data_type::{ByteArrayType, FixedLenByteArrayType};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
 use scandal::kernel::RowSet;
 use scandal::plan::{AggRequest, Emit};
 use scandal::plan::{Cell, Children, Plan, Shape};
@@ -453,4 +457,73 @@ fn one_survivor_limit_crosses_groups_and_workers() {
         }
         assert_eq!(total, [53, expected], "workers {workers}");
     }
+}
+
+/// ArrowWriter chooses the smallest decimal storage. Generate sign-extended
+/// values directly, with matching flat and two-level LIST columns.
+#[test]
+fn decimal_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    let session = scandal::session::new_scan_session();
+    let mut rng = Rng(0);
+    let fixed = [(8, 7), (16, 15), (32, 30), (32, 60)];
+    let cases = fixed.map(|(n, p)| (Some(n), p));
+    for (width, p) in cases.into_iter().chain([(None, 15), (None, 60)]) {
+        let ty = match width {
+            Some(n) => format!("FIXED_LEN_BYTE_ARRAY({n})"),
+            None => "BYTE_ARRAY".into(),
+        };
+        let schema = parse_message_type(&format!(
+            "message test {{
+            REQUIRED {ty} d (DECIMAL({p},2));
+            REQUIRED GROUP l (LIST) {{ REPEATED {ty} item (DECIMAL({p},2)); }}
+        }}"
+        ))?;
+        let schema = Arc::new(schema);
+        for (encoding, dict) in [
+            (Encoding::PLAIN, false),
+            (Encoding::PLAIN, true),
+            (Encoding::DELTA_BYTE_ARRAY, false),
+            (Encoding::BYTE_STREAM_SPLIT, false),
+        ] {
+            if width.is_none() && encoding == Encoding::BYTE_STREAM_SPLIT {
+                continue;
+            }
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(dict)
+                .set_encoding(encoding)
+                .build();
+            let mut writer =
+                SerializedFileWriter::new(Vec::new(), schema.clone(), Arc::new(props))?;
+            let mut group = writer.next_row_group()?;
+            for reps in [None, Some(&[0, 1, 0, 0, 1, 1][..])] {
+                let mut c = group.next_column()?.unwrap();
+                let defs = reps.map(|_| &[1; 6][..]);
+                let bytes = (0..reps.map_or(3, <[_]>::len)).map(|_| {
+                    let v = i256::from_i128(i128::from(rng.next() % 1_000_000) - 500_000)
+                        * i256::from_i128(10).wrapping_pow(p - 7);
+                    let n = width.unwrap_or(if p > 38 { 32 } else { 16 });
+                    v.to_be_bytes()[32 - n..].to_vec()
+                });
+                if width.is_some() {
+                    let data: Vec<_> = bytes.map(Into::into).collect();
+                    c.typed::<FixedLenByteArrayType>()
+                        .write_batch(&data, defs, reps)?;
+                } else {
+                    let data: Vec<_> = bytes.map(Into::into).collect();
+                    c.typed::<ByteArrayType>().write_batch(&data, defs, reps)?;
+                }
+                c.close()?;
+            }
+            group.close()?;
+            let file: Bytes = writer.into_inner()?.into();
+            let batch = ParquetRecordBatchReaderBuilder::try_new(file.clone())?
+                .build()?
+                .next()
+                .unwrap()?;
+            let want = expected(&batch, None, &[0, 1], &session);
+            let (got, _) = common::scan(&mut rng, open, &file, None, &[0, 1], &session)?;
+            assert_eq!(concat(got, &want, &session).as_ref(), want.as_ref());
+        }
+    }
+    Ok(())
 }
