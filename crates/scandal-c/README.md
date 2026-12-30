@@ -44,6 +44,16 @@ offsets. At `DONE` it checks observed rows, batches, reads and bytes against
 `scandal_stats`. On error, inspect `scandal_error` before closing. Close each
 handle once.
 
+## Dictionary IDs
+
+Call `scandal_request_dictionaries` before stepping. For a kind 3 column,
+`scandal_codes` returns borrowed row indices and the dictionary size.
+Build one table of host IDs in dictionary order. Pass it to
+`scandal_translate_codes` with a row offset and count to write directly into
+the host’s output buffer. Reuse the table for each slice of the same batch.
+The output belongs to the host and remains valid after batch release.
+Check the column kind on every batch because flat output is also possible.
+
 ## Constraints
 
 Project flat columns by their physical names. Projected output must
