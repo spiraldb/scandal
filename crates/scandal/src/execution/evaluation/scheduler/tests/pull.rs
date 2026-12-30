@@ -1477,7 +1477,7 @@ fn one_stretch_can_supply_the_first_batch_to_every_worker() -> VortexResult<()> 
     assert!(scan.next_read(1).is_none());
     let data = bytes(&first);
     first.complete(2, Ok(data));
-    // No advice arrives. The first output alone opens the next flight.
+    // No advice arrives. Settling the projection opens the next flight.
     let mut rows = vec![];
     while let Progress::Output(batch) = advance(&mut worker)? {
         rows.extend(batch.positions());
@@ -1504,7 +1504,7 @@ fn published_advice_keeps_workers_busy_even_without_output() -> VortexResult<()>
         ints((0..1000).cycle().take(16000), &ends, 0),
         ints(0..16000, &ends, 10_000_000),
     ]);
-    for reject in [true, false] {
+    for (reject, ordered) in [(true, false), (false, false), (false, true)] {
         let filter = JoinFilter::default();
         let mut keys = filter.build(1000, 65536);
         // The exact test leaves one row per strip, which the join rejects.
@@ -1521,7 +1521,7 @@ fn published_advice_keeps_workers_busy_even_without_output() -> VortexResult<()>
         let query = Query {
             rows: None,
             filter: exact,
-            ordered: false,
+            ordered,
             wanted: Wanted::Candidates(vec![filter.advice(column, plan.dtype())?]),
             emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
         };
@@ -1560,29 +1560,41 @@ fn published_advice_keeps_workers_busy_even_without_output() -> VortexResult<()>
 }
 
 #[test]
-fn a_key_decoded_for_an_exact_test_can_spare_the_payload() -> VortexResult<()> {
-    let key = ColumnPlan::resident(PrimitiveArray::from_iter(0..4i64).into_array());
-    let plan = table(vec![key, ints(0..4, &[4], 100)]);
-    let filter = JoinFilter::default();
-    let exact = vortex_expr::gt_eq(vortex_expr::col("a"), vortex_expr::lit(0i64));
-    let query = Query {
-        rows: None,
-        filter: Some(exact.bind(plan.dtype())?),
-        ordered: false,
-        wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
-        emit: Path::project(
-            plan.dtype(),
-            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
-        )?,
-    };
-    let scan = scan::Scan::open(plan, query, config())?;
-    let mut worker = scan.worker();
-    while scan.stats().pages_decoded == 0 {
-        assert!(matches!(worker.step(|| 1)?, Progress::Continue));
+fn an_available_key_can_spare_the_payload() -> VortexResult<()> {
+    let resident = || ColumnPlan::resident(PrimitiveArray::from_iter(0..4i64).into_array());
+    let key = Arc::try_unwrap(ints([2; 4], &[4], 0)).ok().unwrap();
+    let zones = ZoneTable::from_zones(
+        key.dtype().clone(),
+        [4].into(),
+        &[Zone::from_constant(&2i64.into(), 4)],
+        &mut ExecutionCtx::new(crate::session::new_scan_session()),
+    )?;
+    let proven = Arc::new(key.with_evidence(Evidence::zones(Cell::ready(zones))));
+    // Publish after the exact test has decoded its input. The key
+    // either shares that input or is known from a constant zone.
+    for (key, input) in [(resident(), "a"), (proven, "c")] {
+        let plan = table(vec![key, ints(0..4, &[4], 100), resident()]);
+        let filter = JoinFilter::default();
+        let exact = vortex_expr::gt_eq(vortex_expr::col(input), vortex_expr::lit(0i64));
+        let query = Query {
+            rows: None,
+            filter: Some(exact.bind(plan.dtype())?),
+            ordered: false,
+            wanted: Wanted::Candidates(vec![filter.advice("a", plan.dtype())?]),
+            emit: Path::project(
+                plan.dtype(),
+                vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+            )?,
+        };
+        let scan = scan::Scan::open(plan, query, config())?;
+        let mut worker = scan.worker();
+        while scan.stats().pages_decoded == 0 {
+            assert!(matches!(worker.step(|| 1)?, Progress::Continue));
+        }
+        filter.build(4, 1024).finish();
+        assert!(matches!(advance(&mut worker)?, Progress::Done));
+        assert_eq!(scan.stats().late_rejections, 4);
+        assert!(reads(&scan).is_empty());
     }
-    filter.build(4, 1024).finish();
-    assert!(matches!(advance(&mut worker)?, Progress::Done));
-    assert_eq!(scan.stats().late_rejections, 4);
-    assert!(reads(&scan).is_empty());
     Ok(())
 }
