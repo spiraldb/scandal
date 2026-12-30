@@ -123,6 +123,7 @@ mod tests {
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::optimizer::ArrayOptimizer;
+    use vortex::encodings::fastlanes;
     use vortex::encodings::fastlanes::RLEArray;
     use vortex::encodings::fastlanes::RLEData;
     use vortex::error::VortexResult;
@@ -252,6 +253,8 @@ mod tests {
 
     #[test]
     fn test_chunk_slice() -> VortexResult<()> {
+        // Its kernel moves the slice onto the runs.
+        fastlanes::initialize(&SESSION);
         let rle = two_chunk_rle()?;
         let sliced = rle
             .into_array()
