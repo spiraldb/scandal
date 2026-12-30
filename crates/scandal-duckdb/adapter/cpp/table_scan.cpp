@@ -47,6 +47,38 @@
 #include "duckdb/storage/statistics/struct_stats.hpp"
 #include "duckdb/function/partition_stats.hpp"
 
+// In a scan-owned copy the column is relative to the stored schema. Removing
+// the table binding distinguishes it from a slot in a DuckDB logical plan.
+bool bind_scan_column(const LogicalGet &get, BoundColumnRefExpression &column, bool allow_struct) {
+    auto &binding = column.BindingMutable();
+    const auto &ids = get.GetColumnIds();
+    if (column.Depth() || binding.table_index != get.table_index || binding.column_index >= ids.size()) {
+        return false;
+    }
+    const auto &id = ids[binding.column_index];
+    if (!id.HasPrimaryIndex()) return false;
+    const idx_t index = id.GetPrimaryIndex();
+    if (IsVirtualColumn(index)) {
+        if (index != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) return false;
+    } else if (index >= get.returned_types.size() ||
+               (id.HasChildren() && (!allow_struct || column.GetReturnType().id() != LogicalTypeId::STRUCT ||
+                                     column.GetReturnType() != get.returned_types[index]))) {
+        return false;
+    }
+    binding = ColumnBinding(TableIndex(), ProjectionIndex(index));
+    return true;
+}
+
+unique_ptr<Expression> scan_filter(const LogicalGet &get, const Expression &filter) {
+    auto copy = filter.Copy();
+    bool ok = true;
+    ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(copy, [&](BoundColumnRefExpression &column, auto &) {
+        ok = ok && bind_scan_column(get, column, true);
+    });
+    if (!ok) return nullptr;
+    return copy;
+}
+
 namespace {
 
 struct ScanStore final : ClientContextState {
@@ -647,8 +679,13 @@ void TableScanPushdownComplexFilter(ClientContext &,
             ++iter;
             continue;
         }
+        auto copy = scan_filter(get, **iter);
+        if (!copy) {
+            ++iter;
+            continue;
+        }
         if (!bind.source->position.empty() && UsesPosition(get, **iter)) {
-            if (duckdb_position_expression(ffi_bind, reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
+            if (duckdb_position_expression(ffi_bind, reinterpret_cast<duckdb_vx_expr>(copy.get()))) {
                 iter = filters.erase(iter);
             } else {
                 ++iter;
@@ -661,7 +698,7 @@ void TableScanPushdownComplexFilter(ClientContext &,
         }
         const bool pushed =
             duckdb_table_function_pushdown_complex_filter(ffi_bind,
-                                                          reinterpret_cast<duckdb_vx_expr>(iter->get()),
+                                                          reinterpret_cast<duckdb_vx_expr>(copy.get()),
                                                           &error);
         if (error) {
             throw BinderException(IntoErrString(error));
@@ -669,7 +706,7 @@ void TableScanPushdownComplexFilter(ClientContext &,
         // A residual blocks ScanDAL's limit and Top N. Once both filter
         // conversion paths decline it, let DuckDB fetch payloads by row ID.
         if (!pushed && bind.source->positioned && !get.function.late_materialization &&
-            !duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
+            !duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(copy.get()))) {
             get.function.late_materialization = true;
         }
         iter = pushed && !ReportsNoNulls(get, bind, **iter) ? filters.erase(iter) : std::next(iter);

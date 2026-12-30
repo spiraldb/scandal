@@ -80,12 +80,12 @@ impl<'a> ConvertCtx<'a> {
         }
     }
 
-    fn output(self, name: &str) -> Option<Expression> {
-        match self.fields()?.iter().find(|field| field.name == name) {
-            Some(field) => Some(field.expression()),
-            None if name == "file_row_number" => Some(row_idx()),
-            None => None,
+    fn output(self, index: u64) -> Option<Expression> {
+        let fields = self.fields()?;
+        if index == crate::projection::FILE_ROW_NUMBER_COLUMN_IDX {
+            return Some(row_idx());
         }
+        Some(fields.get(usize::try_from(index).ok()?)?.expression())
     }
 }
 
@@ -231,7 +231,7 @@ fn translate(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<
                 _ => return Ok(None),
             }
         }
-        BoundColumnRef(col_ref) => return Ok(ctx.output(col_ref.name.as_ref())),
+        BoundColumnRef(col_ref) => return Ok(ctx.output(col_ref.index)),
         BoundConstant(const_) => lit(Scalar::try_from(const_.value)?),
         BoundComparison(comparison) => {
             let dtype = operand_dtype(comparison.left);

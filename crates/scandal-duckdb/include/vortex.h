@@ -39,8 +39,7 @@ duckdb_vx_data duckdb_reader_open(const char *file_path,
 extern
 bool duckdb_reader_get_statistics(const void *file,
                                   const void *bind,
-                                  const char *column_name,
-                                  size_t column_name_len,
+                                  size_t column,
                                   duckdb_column_statistics *stats_out);
 
 extern bool duckdb_table_function_can_get_partition_stats(const void *bind);
@@ -53,8 +52,7 @@ duckdb_vx_data duckdb_footer_get_cached(const char *path,
 
 extern
 bool duckdb_footer_get_statistics(const void *footer,
-                                  const char *column_name,
-                                  size_t column_name_len,
+                                  size_t column,
                                   duckdb_column_statistics *stats_out);
 
 extern bool duckdb_reader_initialize(const void *global, void *file, duckdb_vx_error *error);
@@ -136,7 +134,6 @@ bool duckdb_copy_function_get_written_column_statistics(const void *global_data,
 extern
 bool duckdb_vx_unnest_pushdown(void *bind_data,
                                size_t storage_idx,
-                               const char *list_col_name,
                                duckdb_logical_type elem_type);
 
 extern

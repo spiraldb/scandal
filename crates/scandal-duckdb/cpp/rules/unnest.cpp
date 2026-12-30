@@ -34,7 +34,6 @@ struct RewrittenUnnest {
     TableIndex get_table_index;
     ProjectionIndex get_col_idx;
     idx_t storage_idx;
-    string list_col_name;
     LogicalType elem_type;
     LogicalGet *get_ptr;
 };
@@ -89,7 +88,7 @@ protected:
         const auto binding = expr.Binding();
         for (const auto &r : rewritten_) {
             if (binding.table_index == r.unnest_index && binding.column_index == 0) {
-                return make_uniq<BoundColumnRefExpression>(Identifier(r.list_col_name),
+                return make_uniq<BoundColumnRefExpression>(expr.GetAlias(),
                                                            r.elem_type,
                                                            ColumnBinding(r.get_table_index, r.get_col_idx),
                                                            expr.Depth());
@@ -395,7 +394,7 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         }
 
         const idx_t storage_idx = col_ids[col_ids_idx].GetPrimaryIndex();
-        if (storage_idx >= get.names.size()) {
+        if (storage_idx >= get.returned_types.size()) {
             return op;
         }
         for (idx_t j = 0; j < col_ids.size(); ++j) {
@@ -403,10 +402,9 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
                 return op;
             }
         }
-        const string list_col_name = get.names[storage_idx].GetIdentifierName();
         const LogicalType elem_type = bound_unnest.GetReturnType();
 
-        if (!unnest_pushdown(get, col_ids_idx, storage_idx, list_col_name.c_str(), elem_type)) {
+        if (!unnest_pushdown(get, col_ids_idx, storage_idx, elem_type)) {
             return op;
         }
         // A parent position no longer uniquely identifies an output row.
@@ -424,7 +422,6 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
                                              output.table_index,
                                              output.column_index,
                                              storage_idx,
-                                             list_col_name,
                                              elem_type,
                                              &get});
         (void)context;

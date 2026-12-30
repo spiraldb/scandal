@@ -22,7 +22,6 @@ use super::UnnestPushdown;
 pub fn pushdown_unnest(
     bind_data: &mut BindState,
     storage_idx: usize,
-    list_col_name: &str,
     elem_type: LogicalType,
 ) -> bool {
     if bind_data.has_reduction() || bind_data.unnest.is_some() {
@@ -31,10 +30,11 @@ pub fn pushdown_unnest(
     let Some(col_meta) = bind_data.columns.get(storage_idx) else {
         return false;
     };
-    if col_meta.projection_expr.is_some() || col_meta.name != list_col_name {
+    if col_meta.projection_expr.is_some() {
         return false;
     }
-    let list_path = FieldPath::from_name(list_col_name);
+    let list_col = col_meta.name.to_string();
+    let list_path = FieldPath::from_name(list_col.as_str());
     let Ok(elem_dtype) = UnnestSpec::elem_dtype(&bind_data.dtype, &list_path) else {
         return false;
     };
@@ -47,7 +47,7 @@ pub fn pushdown_unnest(
     col_meta.dtype = elem_dtype;
     col_meta.logical_type = elem_type;
     bind_data.unnest = Some(UnnestPushdown {
-        list_col: list_col_name.to_owned(),
+        list_col,
         storage_idx,
         element_filters: Vec::new(),
         post_filters: Vec::new(),
@@ -60,13 +60,13 @@ pub fn pushdown_unnest_filter(
     bind_data: &mut BindState,
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
-    let Some(list_col) = bind_data.unnest.as_ref().map(|u| u.list_col.clone()) else {
+    let Some(unnest) = bind_data.unnest.as_ref() else {
         return Ok(false);
     };
     let Some(vx_expr) = try_from_bound_expression(expr, &bind_data.columns)? else {
         return Ok(false);
     };
-    let list_path = FieldPath::from_name(list_col.as_str());
+    let list_path = FieldPath::from_name(unnest.list_col.as_str());
     let elem_dtype = UnnestSpec::elem_dtype(&bind_data.dtype, &list_path)?;
     let virtual_dtype =
         UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
@@ -77,17 +77,19 @@ pub fn pushdown_unnest_filter(
     let paths = referenced_field_paths(&bound_virt)?;
     let mut has_elem = false;
     let mut has_parent = false;
+    let fields = bind_data.dtype.as_struct_fields();
     for fp in paths {
         match fp.parts().first() {
             Some(Field::Name(name)) => {
                 // Reject columns that already carry a prior `projection_expression_pushdown`
                 // transform so we never bind the filter against raw unprojected storage data.
-                if bind_data.columns.iter().any(|col_meta| {
-                    col_meta.name == name.as_ref() && col_meta.projection_expr.is_some()
-                }) {
+                let Some(index) = fields.find(name) else {
+                    return Ok(false);
+                };
+                if bind_data.columns[index].projection_expr.is_some() {
                     return Ok(false);
                 }
-                if name.as_ref() == list_col.as_str() {
+                if index == unnest.storage_idx {
                     has_elem = true;
                 } else {
                     has_parent = true;
@@ -99,7 +101,7 @@ pub fn pushdown_unnest_filter(
 
     match (has_elem, has_parent) {
         (true, false) => {
-            let elem_expr = replace(vx_expr, &col(list_col.as_str()), root());
+            let elem_expr = replace(vx_expr, &col(unnest.list_col.as_str()), root());
             if elem_expr.return_dtype(&elem_dtype).is_err() {
                 return Ok(false);
             }

@@ -70,14 +70,13 @@ bool is_multi_file_metadata_col(const LogicalGet &get, idx_t storage_idx) {
 bool unnest_pushdown(LogicalGet &get,
                      idx_t col_ids_idx,
                      idx_t storage_idx,
-                     const char *list_col_name,
                      const LogicalType &elem_type) {
     if (IsVirtualColumn(storage_idx)) {
         return false;
     }
     const auto ffi_elem_type = reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&elem_type));
     if (!duckdb_vx_unnest_pushdown(
-            table_scan_ffi_bind(get.bind_data.get()), storage_idx, list_col_name, ffi_elem_type)) {
+            table_scan_ffi_bind(get.bind_data.get()), storage_idx, ffi_elem_type)) {
         return false;
     }
     if (storage_idx < get.returned_types.size()) {
@@ -216,12 +215,17 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
 
 using FilterVec = vector<unique_ptr<Expression>>;
 
-void pushdown_complex_filter(const FunctionData &bind_data, FilterVec &filters) {
+void pushdown_complex_filter(const LogicalGet &get, const FunctionData &bind_data, FilterVec &filters) {
     void *const ffi_bind = get_ffi_bind(&bind_data);
     duckdb_vx_error error_out = nullptr;
 
     for (auto iter = filters.begin(); iter != filters.end();) {
-        duckdb_vx_expr ffi_expr = reinterpret_cast<duckdb_vx_expr>(iter->get());
+        auto copy = scan_filter(get, **iter);
+        if (!copy) {
+            ++iter;
+            continue;
+        }
+        duckdb_vx_expr ffi_expr = reinterpret_cast<duckdb_vx_expr>(copy.get());
 
         const bool pushed = duckdb_table_function_pushdown_complex_filter(ffi_bind, ffi_expr, &error_out);
         if (error_out) {
@@ -257,7 +261,7 @@ unique_ptr<BaseStatistics> VortexRowGroup::GetColumnStatistics(const StorageInde
 
     duckdb_column_statistics statistics = {};
     const void *const ffi_footer_ptr = ffi_footer->DataPtr();
-    if (!duckdb_footer_get_statistics(ffi_footer_ptr, column.name.c_str(), column.name.size(), &statistics)) {
+    if (!duckdb_footer_get_statistics(ffi_footer_ptr, idx, &statistics)) {
         return {};
     }
 
@@ -405,8 +409,8 @@ duckdb_state register_table_function(DatabaseInstance &db, LogicalType parameter
     fn.pushdown_expression = [](auto &, const auto &, Expression &expression) {
         return duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(&expression));
     };
-    fn.pushdown_complex_filter = [](auto &, auto &, FunctionData *bind_data, FilterVec &filters) {
-        pushdown_complex_filter(*bind_data, filters);
+    fn.pushdown_complex_filter = [](auto &, auto &get, FunctionData *bind_data, FilterVec &filters) {
+        pushdown_complex_filter(get, *bind_data, filters);
     };
     fn.projection_expression_pushdown = projection_expression_pushdown;
     fn.to_string = to_string;

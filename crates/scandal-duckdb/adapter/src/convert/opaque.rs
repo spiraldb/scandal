@@ -103,10 +103,10 @@ pub(crate) fn bind(
     for &column in refs {
         // SAFETY: each reference is a column owned by the binding.
         let col = unsafe { duckdb::Expression::borrow(column) };
-        let duckdb::ExpressionClass::BoundColumnRef(named) = col.as_class()? else {
+        let duckdb::ExpressionClass::BoundColumnRef(input) = col.as_class()? else {
             return None;
         };
-        let field = fields.iter().find(|f| f.name == named.name.as_ref())?;
+        let field = fields.get(usize::try_from(input.index).ok()?)?;
         let dtype = DType::from_logical_type(col.return_type(), Nullability::Nullable).ok()?;
         if !dtype.eq_ignore_nullability(&field.dtype) {
             return None;
