@@ -300,6 +300,8 @@ fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
             "method ILIKE 'g%t'",
             "NOT (method ILIKE 'g%t')",
             "NOT (x IS NULL)",
+            "CAST(x AS TINYINT) = 1",
+            "NOT (CAST(x AS TINYINT) = 1)",
             "x = 1 OR method ILIKE 'g%t'",
             "id % 3 = 1 AND x = 1",
             "CAST(number AS TINYINT) < 0 AND method = 'GET'",

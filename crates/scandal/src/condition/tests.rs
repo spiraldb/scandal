@@ -8,7 +8,9 @@ use vortex_array::dtype::{FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use vortex_array::validity::Validity;
-use vortex_expr::{Expression, ScalarFnExprExt, and, binary, col, compare_with_mode, lit, not, or};
+use vortex_expr::{
+    Expression, ScalarFnExprExt, and, binary, cast, col, compare_with_mode, eq, lit, not, or,
+};
 use vortex_functions::expr::{dynamic, is_null};
 use vortex_functions::list_contains::{InList, ListContains};
 
@@ -615,6 +617,52 @@ fn two_fields_prove_jointly_across_cuts() -> VortexResult<()> {
     Ok(())
 }
 
+#[test]
+fn strict_calls_can_still_have_fallible_arguments() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let dtype = root_dtype(Nullability::NonNullable);
+    let tiny = DType::Primitive(PType::I8, Nullability::Nullable);
+    let narrow = |name| cast(col(name), tiny.clone());
+    let a = Path::from(FieldOrdinal(0));
+    let table = ZoneTable::from_zones(
+        DType::Primitive(PType::I32, Nullability::Nullable),
+        [1, 2].into(),
+        &[
+            Zone {
+                null_count: Some(1),
+                ..Default::default()
+            },
+            Zone::default(),
+        ],
+        &mut ctx,
+    )?;
+    for (expr, verdict) in [
+        (eq(narrow("a"), lit(1i8)), Some(false)),
+        (not(eq(narrow("a"), lit(1i8))), Some(false)),
+        (is_null(narrow("a")), Some(true)),
+        (eq(narrow("a"), narrow("b")), None),
+        (eq(narrow("b"), narrow("a")), None),
+    ] {
+        let filter = expr.bind(&dtype)?;
+        let tests = Conditions::compile(&dtype, Some(&filter), &[])?;
+        let c = tests.get(ConditionId(0));
+        assert!(c.can_fail());
+        let proof = c.prove(0..2, &[(&a, &table)], &mut ctx)?;
+        assert_eq!(
+            proof.reject.len(),
+            u64::from(verdict == Some(false)),
+            "{expr}"
+        );
+        assert_eq!(
+            proof.accept.len(),
+            u64::from(verdict == Some(true)),
+            "{expr}"
+        );
+        assert!(proof.permits(1, true) && proof.permits(1, false));
+    }
+    Ok(())
+}
+
 /// Every rule about sets of values, one case each. The oracle checks that they are sound.
 #[test]
 fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
@@ -1120,11 +1168,19 @@ fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<
                 let proof = c.judge(&facts, 0..rows as u64, false, &mut ctx)?.answer();
                 if c.fallible {
                     fallible += 1;
-                    assert!(
-                        proof.proven_false.is_empty() && proof.proven_true.is_empty(),
-                        "{}",
-                        c.expr()
-                    );
+                    // A trial on unused entries can fail. Only the all-null
+                    // zones can be decided without evaluating this division.
+                    for row in 0..rows as u64 {
+                        if proof.proven_false.contains(row) || proof.proven_true.contains(row) {
+                            let i = ends.partition_point(|&end| end <= row);
+                            let start = i.checked_sub(1).map_or(0, |j| ends[j]);
+                            assert!(zoned && stats[i].null_count == Some(ends[i] - start));
+                            assert_eq!(
+                                proof.proven_true.contains(row),
+                                null.as_ref().unwrap().value(0)
+                            );
+                        }
+                    }
                     continue;
                 }
                 let (hits, null) = (hits.as_ref().unwrap(), null.as_ref().unwrap().value(0));

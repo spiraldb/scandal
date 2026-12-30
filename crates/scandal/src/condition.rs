@@ -558,7 +558,7 @@ impl Condition {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Conclusion> {
         let p = self.proofs();
-        if self.fallible || self.expands || !p.is_usable {
+        if self.expands || !p.is_usable {
             return Ok(Conclusion::default());
         }
         if let [field] = &self.fields[..]
@@ -652,6 +652,10 @@ impl Condition {
         rows: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Truth> {
+        // A fallible expression can use a proof, never a trial on unused entries.
+        if self.fallible {
+            return Ok(self.truth(p, &p.expr, inputs));
+        }
         let [d] = inputs else {
             return Ok(self.truth(p, &p.expr, inputs));
         };
