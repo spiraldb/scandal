@@ -1,12 +1,8 @@
 # How a scan runs
 
-Most scan engines run fixed phases: list files, read footers, prune row groups, scan filters, decode output, and emit batches. Stepping phase by phase stalls behind object-storage round trips, while eager prefetching transfers columns a filter or `LIMIT` would have dropped.
+A ScanDAL scan has no sequence of phases. Opening files, pruning row groups, testing filters, and decoding output run concurrently on the same workers; whenever a worker asks for work, we pick whichever operation advances the scan next. Three actors share the job: a format describes layouts, metadata spans, facts about values, and synchronous decoders without I/O; a host supplies workers, reads, a memory budget, and a nanosecond clock; ScanDAL makes every pruning, scheduling, and decoding decision.
 
-ScanDAL has no sequence of phases. Files open, filters run, and output pages decode concurrently; each time a worker asks for work, the engine picks whatever advances the scan next.
-
-Three actors share the job. A format implements [`FileFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) (or a table format above it) to describe layouts, metadata spans, and synchronous decoders without touching storage. A host supplies workers, storage reads, a memory budget, and a monotonic nanosecond clock. ScanDAL sits between them and makes every pruning, scheduling, and decoding decision.
-
-Take a table `orders` stored as daily Parquet files on object storage, with 1,000,000-row groups, 20,000-row pages, and columns `day`, `status` (dictionary-encoded), `customer`, `amount`, and a wide `note`:
+Consider `orders` stored as daily Parquet files on object storage, with 1,000,000-row groups, 20,000-row pages, and columns `day`, `status` (dictionary-encoded), `customer`, `amount`, and a wide `note`:
 
 ```sql
 SELECT customer, amount
@@ -14,66 +10,29 @@ FROM orders
 WHERE day = DATE '2026-03-14' AND status = 'refunded'
 ```
 
-## Four units: file, stretch, page, batch
+## Four units
 
-Later pages use four names:
+Four units carry a scan: a *file*, a *stretch*, a *page*, and a *batch*. A *file* is one object, given a 2^40-row slot before its footer opens so addresses stay stable while opening stays lazy ([Plans](plans.md)). A *stretch* is a row range within a file whose filter settles independently, taken from the page boundaries of the filtered column with the fewest pages (or the fewest-page column when unfiltered) and subdivided only when idle workers can share row work without repeating reads or decodes. A *page* is one column's unit of decoding, such as a 20,000-row Parquet page or an unrefined chunk. A *batch* is an output slice returned to the host, capped at `batch_rows`, with row positions and a sequence number.
 
-| Unit | What it covers | Why it is separate |
-| --- | --- | --- |
-| File | One object, given a `2^40`-row slot before its footer opens | Keeps opening lazy with stable addresses |
-| Stretch | A row range whose filter settles independently ([`Stretch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/coverage.rs)) | Lets settled rows decode while later ranges filter |
-| Page | One column's unit of decoding, with its own byte spans and codec | Matches the format's compression and encoding boundaries |
-| Batch | Output returned to the host ([`Batch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/batch.rs)), capped at `batch_rows`, with row positions and a sequence number | Matches the host's vector size and ordering contract |
+Stretches and pages need not align: a dictionary-coded filter column packs more rows per page than a wide projected column. Keeping them separate lets filters settle independently without decoding any output page twice.
 
-Stretches and pages need not align. On open, the engine builds stretches from the filtered column with the fewest pages (or the fewest-page column when unfiltered), and splits a stretch further when idle workers can share row work without repeating reads or decodes. A dictionary-coded column also packs more rows per page than a wide column, so several stretches often overlap one page. Keeping stretches separate from pages lets filters settle independently without decoding any page twice.
+## Opening, pruning, and filtering
 
-## Opening files and dropping what cannot match
+When the host calls `Scan::open`, the format has lowered `orders` into a directory of unopened files with partition values or catalog statistics; `note` is never bound. Each row starts undecided (`maybe`) per conjunct, and judging a conjunct against facts yields *evidence*: `in`, `out`, or `maybe` ([The evidence lattice](evidence.md)). On an unbounded scan, the engine checks resident directory facts inside `Scan::open`, settling files outside `2026-03-14` as `out` before any worker steps. Remaining files open when admitted: the format names a suffix read (up to 64 KB when length is unknown), the host fetches it, and the format parses the footer synchronously. The engine checks footer statistics first, dropping row groups whose `status` bounds exclude `'refunded'` and settling `day` as `in` when its bounds match with no nulls, so `day`'s pages are never read.
 
-The host binds the query via [`Scan::open`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), passing the filter, projection, ordering, and any `LIMIT`. The format has already lowered the directory into unopened file nodes, with partition values or catalog statistics on the directory (see [Describing files as plans](plans.md)).
+For each surviving row group, Parquet exposes `status`, `customer`, and `amount` alongside optional cold metadata: `status`'s dictionary page, a Bloom filter, a Column Index, and an Offset Index refining chunks into 20,000-row pages. We price each option in nanoseconds against reading the column directly via a live link model ([One price for every decision](cost.md)). Checking `status`'s dictionary page usually wins: the host reads it, the format parses its entries, and the engine tests `'refunded'` once per entry, dropping the row group if absent or reducing exact filtering to integer codes. In our Parquet tests, a 600,000-row file of even integers with a Bloom filter settles `key = 101` (inside min and max) with zero pages decoded.
 
-Inside `Scan::open`, the engine judges the filter against those resident facts first. Every row starts as `maybe` per conjunct, and facts move rows to `in` or `out` (see [The evidence lattice](evidence.md)). If `orders` carries partition values on `day`, every file except `2026-03-14` settles as `out` immediately and drops out before any worker steps.
+While scheduling `status`, we decide whether `customer` and `amount` ride along ([I/O scheduling](io.md)). When wait saved on surviving stretches beats transfer risked on empty ones, their spans queue passively: bytes land without waking a decoder, and rejected stretches drop them undecoded. Wide columns like `note` wait.
 
-Remaining files stay closed until the admission frontier reaches them. When a worker opens a file, the format names its footer span (on a cold object store with unknown length, a suffix read fetches length and trailer in one round trip). The host reads those bytes; the format parses the footer synchronously into row groups and footer statistics.
+## Decoding once per page and stopping early
 
-Before building column recipes, the engine checks those footer statistics. Any row group whose `status` bounds exclude `'refunded'` is skipped untouched. In surviving row groups of `2026-03-14`, `day` has `min = max = 2026-03-14` with no nulls, settling `day = DATE '2026-03-14'` as `in`. The engine drops `day` from the work list so its pages are never read, and never binds `note`.
+A stretch settles once every conjunct moves its rows to `in` or `out`. Each projected page counts down unsettled rows across intersecting stretches. When that count hits zero, every touching stretch has settled, and the engine schedules one decode for the union of surviving rows (or skips the page if empty), reusing filter-decoded pages and pricing an unbought Offset Index when sparse rows survive in a coarse chunk. Format codecs decode synchronously into host-allocated buffers ([Decoding](decoding.md)). Once all projected pages for a stretch land, the engine slices survivors into batches up to `batch_rows`, enqueueing them immediately when unordered or publishing in address order when ordered. Each page counts referencing stretches and drops its decoded data and read buffers when the last retires ([Memory and caching](memory.md)).
 
-## Buying page metadata and testing `status`
-
-For each surviving row group, the format exposes `status`, `customer`, and `amount` with optional cold metadata: Bloom filters, a Column Index, an Offset Index refining a chunk into 20,000-row pages, and `status`'s dictionary page. The format names where those bytes live and how to parse them; it never decides whether to read them.
-
-The engine prices each option in nanoseconds against reading the column directly, using a live link model fitted from completed reads (see [One price for every decision](cost.md)). Checking `status`'s dictionary page first is usually cheap: the host fetches it and the format decodes its entries synchronously. If `'refunded'` is absent, the row group settles as `out` with zero code pages read; otherwise, a single pass over the dictionary yields a bitmask so exact evaluation tests integer codes rather than strings.
-
-If the row group stays `maybe`, the engine prices a Bloom filter or Column Index by the same rule. When a Column Index wins, the host fetches it, the format parses the page bounds, and the engine settles non-matching 20,000-row pages as `out`. Only remaining `maybe` rows test `status` codes.
-
-## Letting output columns ride along
-
-On object storage, waiting for `status` to settle before fetching `customer` and `amount` adds a round trip to every surviving stretch. Because the engine sees pending filter reads, projected columns, and link latency together, it decides while scheduling `status` whether `customer` and `amount` should ride along (see [I/O scheduling](io.md)).
-
-When expected wait saved on surviving stretches beats transfer risked on empty ones, the engine registers `customer` and `amount` as passive byte fetches alongside `status`. Their bytes land in their page slots without waking a decoder; rejected stretches drop those bytes untouched at zero decode cost. Projecting `note` instead would invert that balance, so `note` waits until `status` settles.
-
-## Decoding what survives, once per page
-
-A stretch settles once every conjunct has moved all its rows to `in` or `out`. Each output page counts down its remaining unsettled rows as overlapping stretches settle. Once that counter hits zero, every stretch touching the page has settled; the engine takes the union of their surviving rows and schedules one decode, or skips the page if the union is empty.
-
-A page already decoded for a filter is reused directly if also projected. When a coarse chunk still has an unbought Offset Index and only sparse rows survived, the engine prices fetching it first so the format reads and decodes only hit 20,000-row pages. Format codecs decode synchronously into buffers from the host's allocator (see [Decoding](decoding.md)).
-
-## Delivering batches and retiring pages
-
-Once every projected page covering a stretch has landed, the engine slices each column to the stretch's survivors, evaluates projected expressions, and splits the output into batches up to `batch_rows`. Unordered scans enqueue batches immediately. Ordered scans still filter and decode out of order across stretches, then publish completed batches in row-address order.
-
-Each page also counts how many stretches still reference it. When the last stretch retires, the engine drops the decoded page and its input buffers, returning credit to the host's memory bank (see [Memory, caching, and cancellation](memory.md)).
-
-## When the consumer stops early
-
-A scan stops early in two ways, and lazy read pulling keeps both cheap.
-
-With a `LIMIT`, stretches join surviving counts in address order. Once a prefix covers the limit, the engine sets a row cutoff, removes queued spans past it before any reader pulls them, and settles the unexplored suffix in one step. Settling that suffix frees any straddling page to decode immediately for the rows before the limit, and later files never open.
-
-When a consumer stops without a `LIMIT`, such as a cancelled query or closed downstream operator, the host calls `Scan::cancel` or drops `Scan`. The engine marks the scan ended, discards queued CPU work, returns `None` from future pulls, and wakes parked workers to return the cancellation error. ScanDAL does not abort reads already in flight on the host's transport; late completions are counted as abandoned and dropped safely.
+Under a `LIMIT`, stretches join survivor counts in address order. Once a prefix suffices, we set a row cutoff, remove queued spans past it before a reader pulls them, and settle the unexplored suffix in one step. That zeroes the unsettled-row counter on straddling pages, letting them decode immediately for the prefix without opening later pages or files. One scheduler test verifies this on two 12-row files with 4-row filter pages and a straddling 9-row projected page: under `LIMIT 2`, the scan returns `[0, 1]` with one page per column and never opens the second filter page or second file. On `Scan::cancel` or drop, we discard queued work, return `None` from `next_read`, and wake parked workers with the error; reads already in flight are counted as abandoned and dropped on arrival.
 
 ## Nobody waits
 
-The whole scan runs on one non-blocking loop between host workers, ScanDAL, and host readers.
+All runnable CPU work shares one lock-free queue ([Dividing work between workers](workers.md)): opening file 5, testing `status` on file 2, and decoding `customer` for file 1 compete for the same workers. Each `Worker::step` pops a ready batch, admits the next file or stretch when reads run low, or claims a unit from the queue and republishes the rest.
 
 ```mermaid
 sequenceDiagram
@@ -81,29 +40,25 @@ sequenceDiagram
     participant S as ScanDAL
     participant R as Host reader
     W->>S: worker.step(clock)
-    alt Ready output
-        S-->>W: Progress::Output(Batch)
-    else Missing bytes or page
-        Note over S: Subscribe continuation to Slot; worker stays free
+    alt Ready batch
+        S-->>W: Progress::Output(batch)
+    else Missing input
+        Note over S: Subscribe continuation to missing slots
         S-->>W: Progress::Continue or Progress::Idle
     end
     R->>S: scan.next_read(now)
-    Note over S: Drop cancelled needs, coalesce spans, charge memory
-    S-->>R: Some(Read)
+    Note over S: Prune needs, merge spans, charge memory
+    S-->>R: Some(read)
     R->>S: read.complete_timed(sent, clock, bytes)
-    Note over S: Update link, fill Slots, push ready work, ring worker
+    Note over S: Update link, fill slots, wake ready work
 ```
 
-All runnable CPU work sits in one lock-free queue, [`Cursor`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/mod.rs), driven by [`Scheduler`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/mod.rs) (see [Dividing work between workers](workers.md)). Opening file 5, testing `status` on file 2, and decoding `customer` for file 1 share that queue. Each `Worker::step` pops ready output if queued, admits the next file or stretch when reads run low, or claims one unit from `Cursor` and republishes the rest.
-
-When a unit needs unread bytes or an undecoded page, it subscribes a continuation with a missing-input counter to each missing slot and returns immediately. The worker never blocks: it takes other runnable work, or returns `Progress::Idle` after arming its wake callback. Only the first subscriber to an empty byte slot registers that span as pending.
-
-When the host can start I/O, it calls `Scan::next_read`. Only then does ScanDAL drop cancelled needs, coalesce adjacent spans on the same object revision, charge memory, and return a `Read`. When storage returns, `Read::complete_timed` updates the link model, slices the buffer into each slot, and decrements waiting continuations; the last landing pushes the work onto `Cursor` and rings a parked worker.
+When a unit needs unread bytes or an undecoded page, it subscribes a continuation with a missing-input counter to each missing slot and returns; only the first subscriber to an empty byte slot queues its span. The worker takes other work or returns `Progress::Idle` after arming its wake callback. The host calls `Scan::next_read` when ready for I/O, and the last landing re-enqueues the continuation and wakes a worker.
 
 ## Why the engine is sans-I/O
 
-ScanDAL spawns no threads, tasks, or runtimes, issues no syscalls, and never reads the clock. Every wait crosses the boundary through `Progress::Idle`, `Scan::next_read`, and explicit nanosecond timestamps.
+ScanDAL spawns no threads, tasks, or runtimes, issues no syscalls, and never reads a clock; waits cross through `Progress::Idle`, `Scan::next_read`, and explicit nanosecond timestamps. One core therefore runs in three distinct hosts: DataFusion on Tokio streams and `object_store`, DuckDB on its pipeline threads with inline local reads and an async remote pool, and Polars behind its streaming engine. Tests drive the same scan in a single-threaded deterministic simulator with a virtual clock, varying interleavings, completion order, memory limits, and read failures; one seed replays the exact schedule ([Testing](../extend/testing.md)).
 
-Two capabilities follow. First, one core embeds into three incompatible hosts: DataFusion steps workers from async Tokio streams over `object_store` futures, DuckDB steps them on its own threads with inline local reads and an async pool for remote storage, and Python Polars drives the loop behind a streaming source. Second, tests run the real `Scan` in a single-threaded deterministic simulator with a virtual clock, varying interleavings, completion order, memory pressure, and read failures (see [Testing](../extend/testing.md)). One seed replays the exact schedule.
+The cost sits in each host adapter. A host cannot await batches: it manages worker seats, latches wakeups without re-entering the scan, drives `next_read` and `more_reads`, supplies timestamps, exports batches, and handles transport retries and in-flight cancellation ([Embed it in an engine](../extend/engine.md)). We pay that wiring once per host so every format and scheduling decision above it is shared.
 
-The cost falls on each host adapter. A host cannot await a batch stream: it manages worker seats, latches wakeups without re-entering the scan, and feeds readers from `next_read` and `more_reads`. It also supplies timestamps, owns transport retries and in-flight cancellation, and converts output arrays to its own batch format (see [Embedding ScanDAL](../extend/engine.md)). That wiring is written once per host; every format reader and scheduling change above it is shared.
+Source: [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), [`execution.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution.rs), [`scheduler/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/mod.rs), [`work/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/mod.rs), [`coverage.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/coverage.rs).

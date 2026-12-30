@@ -1,102 +1,54 @@
 # Runtime filters
 
-A `WHERE` clause is fixed before a scan opens its first file, yet the most selective filter in a query often does not exist when scanning begins. A hash join learns which keys can match only once its build side finishes. A Top-N query (`ORDER BY ... LIMIT K`) learns the worst key tuple it still wants only after inspecting its first `K` rows (including any offset), and tightens that cutoff as better rows arrive.
+A hash join learns which keys can match only once its build finishes; a Top-N query learns its worst key tuple only after reading enough rows. Both produce filters that do not exist at scan open and tighten while the scan runs. We feed both into the [evidence lattice](evidence.md) as advisory conditions that the host rechecks, so a scan never waits for a build and never relies on a live filter for completeness.
 
-ScanDAL handles both through one mechanism. Join bounds and Top-N cutoffs feed the same [evidence lattice](evidence.md) as static predicates, wrapped as [`Advice`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs).
+## Monotone hints
 
-## Why a runtime filter is only a hint
+A static predicate belongs to ScanDAL alone, so `in` skips both evaluation and any host check. Because the host rechecks every runtime filter (a join probes its hash table; Top-N sorts surviving candidates), we wrap it as [`Advice`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs), which settles rows only as `out`, never `in`. Survivors stay `maybe`, leaving absent, stale or skipped updates harmless; for the same reason, a scan with advice never enforces a `LIMIT`.
 
-A static `WHERE` predicate belongs to ScanDAL alone: rows settled as `in` skip exact evaluation, and the host never checks it again. A runtime filter differs because the host always checks emitted rows again. A hash join probes its own hash table; a Top-N sort merges and slices the surviving candidates.
+Two invariants keep a hint sound. Updates may only tighten: once a snapshot marks rows `out`, their reads vanish and they never return, so a later update that loosened would drop matches. We enforce this by permitting dynamic leaves only under `AND` and `OR` with static arguments beneath them. Hints must also be infallible, since throwing on a row the host would discard would fail a valid query.
 
-Because the host performs the final check, `Advice` can only settle rows as `out`, never `in`. Survivors stay `maybe` until the remaining filters and the host see them. Late arrival is harmless: a hint may be absent at open, read from a stale snapshot, or ignored altogether without changing the answer. For the same reason, a scan carrying `Advice` never enforces a `LIMIT` itself, since stopping after `N` rows that passed a loose hint would return too few rows once the host discards misses.
+## Running ahead and late arrival
 
-Two invariants must hold for every hint:
+Waiting for a slow build stalls the scan; reading ahead blindly wastes I/O on work a late filter would drop. We start immediately and put work the hint cannot remove first: while any unguarded static filter remains on a *stretch* (a range of rows filtered and delivered together), an unmeasured hint needing I/O waits behind it, since the static filter must run anyway and may clear the stretch first. Read-ahead starts at one stretch per worker and halves from its current exposure whenever a late hint clears a stretch opened ahead of the earliest unfinished delivery, floored at the worker count ([I/O scheduling](io.md)).
 
-- It may only tighten. Once a snapshot marks rows `out`, their pages are skipped and their reads vanish; those rows never come back. If a later update could loosen and admit previously rejected rows, the scan would drop matches. `Advice::new` therefore allows dynamic nodes only under `AND` and `OR`, never under `NOT` or arbitrary functions, with static arguments below them.
-- It must be infallible. Evaluating a throwing expression on rows the host would discard, or ahead of a static guard, could fail a valid query. Fallible hints are rejected at bind time, and a live source with no bound yet stays silent until a safe bound arrives.
+When a hint arrives or tightens, unopened files and stretches re-judge resident statistics. Before a payload page decodes, and before batch handoff, we refresh any updated hint whose inputs are already decoded, dropping emptied payload pages untouched. In our scheduler tests, publishing an empty join set after a static filter decodes a four-row key column rejects all four rows with zero payload reads.
 
-On grouped aggregates, `Advice` applies only to direct grouping keys. Dropping whole groups by key is safe; dropping rows inside a surviving group would corrupt `COUNT` or `SUM`.
+## Gaps between keys and row cost
 
-## Running before the hint arrives
+On integer join keys, `[min, max]` misses interior holes when build keys cluster at opposite ends of a range. We prune those holes by binary-searching sorted `IN` sets against each zone's `[lo, hi]`, or via a host-supplied interval probe (`Advice::with_integer_lookup`) over a build-side bitmap that settles any empty zone as `out`, provided `NULL` never matches. In our DuckDB test, a 589,824-row Parquet file in 2,048-row groups joined against 256 keys at `0..128` and `589,696..589,824` has `[min, max]` spanning all 288 row groups, yet the interval probe reads less than half the file.
 
-Blocking a probe scan until the build side finishes stalls the query whenever the build is slow or large. Scanning ahead without restraint wastes I/O on rows an arriving filter would have dropped.
+Checking statistics is cheap; testing every row is not, since probing a join hash table when most rows match hashes survivors twice. We therefore price row-level hints in the [cost model](cost.md). After a trial measures stretch clearing *r*<sub>page</sub>, row cutting *r*<sub>row</sub> and evaluation CPU, and once host per-row time is measured between handoff and return (or zero rows are cut), the hint becomes optional. Ahead of downstream page work *d*<sub>page</sub> and row work *d*<sub>row</sub> (including host time), a hint costing *h*<sub>page</sub> in unread page work and *h*<sub>row</sub> in row CPU runs only when
 
-ScanDAL starts scanning immediately, while putting work a hint cannot remove first. Before publication, static `WHERE` filters run as usual. Even after publication, until a hint has been measured, any unguarded static filter runs ahead of an advisory test needing its own I/O. That static filter must run on surviving rows anyway, and if it clears a stretch, the hint's key column is never read. When that key column is already resident, the hint can run right away.
-
-Read-ahead stays bounded too. A scan with `Advice` starts its read-ahead window at the worker count (see [I/O scheduling](io.md)). Whenever a late hint wipes out a stretch opened ahead of the earliest unfinished delivery, the window halves from the exposure reached, floored at the worker count.
-
-Once a hint arrives or tightens, ScanDAL applies it at every remaining stage without issuing extra I/O:
-
-```mermaid
-flowchart LR
-    A["Catalog / footer stats"] --> B["Page stats"]
-    B --> C["Filter eval"]
-    C --> D["Payload decode"]
-    D --> E["Batch handoff"]
-    H["Advice update"] -.-> A
-    H -.-> B
-    H -.-> D
-    H -.-> E
+```text
+r_page · d_page + r_row · d_row  >  h_page + h_row
 ```
 
-When opening files or planning stretches, the scheduler refreshes hints and re-judges resident statistics to drop whole files or strips. After static filters settle, and again when payload bytes land just before decoding, [`File::current`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/advice.rs) refreshes hints. If every input column of an updated hint is already decoded, ScanDAL filters surviving rows before decoding payload pages; empty pages drop their raw bytes untouched. A final check runs just before batch assembly, discarding newly rejected rows before handoff.
+Skipped stretches earn credit toward quadratically spaced re-probes if data clusters later; a new generation resets its history.
 
-## Pruning files, pages, and gaps between keys
+## Top-N: visit order and concurrent winners
 
-Because `Advice` compiles into the same condition tree as static filters, one update prunes files, pages, and rows alike. On multi-key Top-N queries, separating the leading key avoids reading trailing columns: for `ORDER BY amount DESC, customer ASC`, the full cutoff `(amount > 950) OR (amount = 950 AND customer <= 42)` mentions both columns, so ScanDAL also emits `amount >= 950` to drop files and pages from `amount` statistics alone.
+A Top-N scan (`ORDER BY ... LIMIT K`, where *K* includes any offset) generates its own runtime filter, so visit order governs how early the cutoff tightens. When output order is unconstrained and there is no plain `LIMIT`, we encode each zone's leading sort-key bounds as order-preserving unsigned integers (respecting direction, null placement and missing trailing keys) and reorder unopened file groups and opened stretches by their best possible key.
 
-For integer join keys, a `[min, max]` bound misses gaps inside the build set. Suppose a join's build side on `orders` holds two clusters of `customer` IDs, `10..20` and `990,000..990,010`. Its range is `[10, 990,010]`. A Parquet page whose `customer` statistics span `[100,000, 120,000]` sits inside that range and survives a `[min, max]` check, even though zero build keys lie there.
+Table 1 works through four daily files of `orders` (1,000,000 rows each) for `SELECT customer, amount, note FROM orders ORDER BY amount DESC LIMIT 10`, where File 4's tenth-largest order is 950.
 
-<!-- FIGURE integer-gap-pruning: Number line from 0 to 1,000,000 showing build-key clusters at 10..20 and 990,000..990,010, a grey [min, max] bar spanning 10..990,010, and four Parquet pages below: Page 0 [0, 50] (kept), Page 1 [100,000, 120,000] (rejected in gap), Page 2 [500,000, 520,000] (rejected in gap), Page 3 [980,000, 1,000,000] (kept). Caption: Min/max bounds keep all four pages; an integer interval probe drops Pages 1 and 2 from page statistics alone. -->
-
-ScanDAL catches those gaps in two ways. For an explicit `IN` set, judging a zone binary-searches the sorted keys against `[lo, hi]` and drops zones in a gap. For a host-owned integer bitmap, the host attaches an interval probe via `Advice::with_integer_lookup`; any integer zone `[lo, hi]` where that probe returns `false` settles as `out`, provided `NULL` never matches.
-
-Hosts without a native bitmap can use [`JoinFilter`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/join.rs). As non-negative integer build keys arrive, it packs them into a direct-address bitmask capped at the estimated size of one build key column and available memory, falling back to `[low, high]` for negative or sparse keys. Row evaluation reuses the dictionary-code gather path.
-
-## Earning its keep on every row
-
-Checking statistics against a hint is cheap, yet testing every row is not. When a fact table joins a complete dimension table and 98% of rows match, evaluating a join filter in the scan burns CPU for almost no reduction. If the hint probes the host's hash table, every matching key gets hashed twice: once in the scan and again in the join.
-
-ScanDAL prices row-level advice online ([`advise`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/finish.rs)). Each hint gets a trial to measure its rejection rate and CPU per row, while ScanDAL times the gap between handing out a batch and the worker returning to `step()` to measure the host's per-row cost.
-
-Once tried, a hint becomes optional as soon as host cost is known or it rejected zero rows. On later stretches, ScanDAL weighs its unread I/O, decode, and evaluation CPU against the downstream filters, output columns, and host work it avoids, skipping it when it loses.
-
-Because data is often clustered, skipped stretches earn credit toward occasional single-stretch re-probes, spaced quadratically in past trials and discounted by past hits. If a re-probe cuts rows, the hint regains its place. A newer generation resets its history for a fresh trial.
-
-## Top-N: visiting promising data first
-
-A Top-N scan generates its own runtime filter, so visiting order decides how early the cutoff tightens.
-
-Take five daily Parquet files of `orders` (1,000,000 rows each) for `SELECT customer, amount, note FROM orders ORDER BY amount DESC LIMIT 10`, where amounts trended upward and File 5 has its 10th-largest order at `950`:
-
-| File | `amount` `[min, max]` | File order (`1 -> 5`) | Promising-first (`5 -> 1`) |
+| File | `amount` `[min, max]` | File order (`1 -> 4`) | Promising-first (`4 -> 1`) |
 | --- | --- | --- | --- |
-| File 1 | `[10, 200]` | Read `amount`, cutoff `>= 195` | Pruned (`200 < 950`) |
-| File 2 | `[15, 350]` | Read `amount`, cutoff `>= 340` | Pruned (`350 < 950`) |
-| File 3 | `[20, 500]` | Read `amount`, cutoff `>= 490` | Pruned (`500 < 950`) |
-| File 4 | `[25, 800]` | Read `amount`, cutoff `>= 780` | Pruned (`800 < 950`) |
-| File 5 | `[600, 1200]` | Read `amount`, cutoff `>= 950` | Read `amount`, cutoff `>= 950` |
+| File 1 | `[10, 200]` | decode `amount`, `>= 195` | `out` (`200 < 950`) |
+| File 2 | `[15, 450]` | decode `amount`, `>= 440` | `out` (`450 < 950`) |
+| File 3 | `[25, 800]` | decode `amount`, `>= 780` | `out` (`800 < 950`) |
+| File 4 | `[600, 1200]` | decode `amount`, `>= 950` | decode `amount`, `>= 950` |
 
-Physical order reads all 5,000,000 `amount` values because each file beats the previous cutoff. Visiting File 5 first publishes `amount >= 950` at once; even File 4 (`[25, 800]`), which overlaps File 5 (`[600, 1200]`), settles as `out` from footer statistics. Only 1,000,000 keys are decoded, and `customer` and `note` are read only for the 10 winners in File 5.
+*Table 1. Worked example on four daily files of `orders` for `ORDER BY amount DESC LIMIT 10`.*
 
-When output order is unconstrained and there is no plain `LIMIT`, ScanDAL encodes each zone's `[min, max]` on the leading sort keys as order-preserving unsigned integers (accounting for direction, null placement, and widened missing trailing keys). It reorders unopened file groups and strips inside opened files by their best possible key ([`order.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/order.rs)), without waiting for unopened footers.
+Physical order decodes all four million `amount` values because each file improves the cutoff. Visiting File 4 first publishes `amount >= 950`, ruling out File 3 despite its range overlap, so one million keys decode and `customer` and `note` are read only for the ten winners. Multi-key sorts also publish a single-column leading bound so trailing keys stay unread outside ties: on six test pages of `(a, b)` with `a = [1, 2, 3, 4, 5, 1]` and `LIMIT 1`, a zero-latency scan reads only the two tied pages of `b`, while a local-disk scan fetches all six alongside `a` to avoid a second trip.
 
-Across workers, each seat keeps a local winner set ([`topn.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/topn.rs)) instead of locking one shared heap. Within a stretch, a seat filters the leading key against its local `K`-th value before evaluating trailing keys. Once it holds `K` rows, compare-and-swap publishes its `K`-th tuple whenever it improves the shared cutoff, immediately helping every other worker. Periodically, one seat tries non-blocking locks on the others to tighten the global cutoff from whichever seats are free; because seats visit disjoint stretches, any `K` distinct rows prove a sound bound.
+Each worker keeps a local winner set instead of locking a shared heap, filters the leading key before evaluating trailing keys, and compare-and-swaps the shared cutoff whenever its *K*-th tuple improves it. Periodically a worker tries non-blocking locks on the others to tighten the global cutoff across whichever workers are free, which is sound because workers visit disjoint stretches. Output-only columns wait for the final merge, retiring evicted stretches unread. Cutoffs are inclusive (`>=` for `DESC`, `<=` for `ASC`) so ties survive; a partial key prefix or a stable sort retains every tie at the *K*-th key for the host.
 
-Output-only columns wait during ranking, and evicted stretches retire without reading payload. Once ranking finishes, a final merge selects the winners and reads their payload (on an idle link while the last key reads finish, provisional winners may issue hint reads that are withdrawn if winners change).
+## Hosts and limitations
 
-Published cutoffs are always inclusive (`>=` for `DESC`, `<=` for `ASC`) so ties at the `K`-th value are never pruned away. For a complete unstable sort, each seat keeps at most `K` rows. When only a key prefix is pushed down, or when the host needs a stable sort (where input position breaks ties), ScanDAL keeps every boundary tie for the host to resolve. If any static `WHERE` filter can fail, Top-N still ranks locally yet publishes no cutoff so losing files are still tested for errors.
+DataFusion and DuckDB pass live join filters, integer range bitmaps and Top-N pushdown directly. DataFusion also defers multi-partition probe fan-ins until first poll; DuckDB forwards join Bloom filters and clears its own Top-N filter once ScanDAL takes over. Polars has no public hook for live join or Top-N filters, so on its supported version the adapter inspects the optimized plan to push Top-N and wire [`JoinFilter`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/join.rs) on integer keys, falling back to plain scans otherwise ([Polars](../engines/polars.md)).
 
-## What each host provides
+On grouped aggregates, hints apply only to direct grouping keys, because dropping rows inside a surviving group would corrupt `COUNT` or `SUM`. If any static `WHERE` conjunct can fail, Top-N ranks locally without publishing a cutoff so losing files are still tested for errors. Visit ordering uses only resident catalog or footer statistics without waiting for unopened footers, and reads already in flight when a late hint arrives run to completion.
 
-| Host | Live join filters | Integer zone gaps | Top-N pushdown |
-| --- | --- | --- | --- |
-| [DataFusion](../engines/datafusion.md) | Native bounds + gated hash probe | `KeyRangeBitmap` | `PushTopN` (`Wanted::TopN`) |
-| [DuckDB](../engines/duckdb.md) | Dynamic bounds, `PrefixRangeFilter`, `BloomFilter` | `PrefixRangeFilter` | `plan_topn` (`Wanted::TopN`) |
-| [Polars](../engines/polars.md) | No public hook (plan-visitor workaround) | None | Plan-visitor workaround |
-
-DataFusion splits each dynamic filter into cheap native bounds (including a relaxed single-column prefix extracted from multi-key Top-K `OR` trees) and an opaque `HashTableLookupExpr` behind a selectivity breaker: if over half of the first 1,048,576 rows pass, row-level probing stops for that generation while native bounds and bitmap pruning continue. Its `DeferProbe` rule wraps multi-input coalescers and sort-preserving merges on a join's probe side in `OnDemand` so probe scans open on first poll after the build starts, without deadlocking nested partitioned joins.
-
-DuckDB wires integer `PrefixRangeFilter`s to both row probing and `Advice::with_integer_lookup`, and probes `BloomFilter`s through its vector lookup for integer, string, date, and decimal keys. Its `plan_topn` rule disables DuckDB's competing row-id late-materialization rewrite and clears DuckDB's own Top-N dynamic filter once ScanDAL takes over.
-
-Polars 2.2 has no public hook for live join or Top-N filters. On its supported plan-visitor version, the adapter inspects Polars' optimized plan to push Top-N (retaining boundary ties for stable sorts) and to wire `JoinFilter` between ScanDAL scans on matching integer keys, falling back to plain scans on any other version; see [Polars](../engines/polars.md).
+Source: [`condition.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs), [`dynamic.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/dynamic.rs), [`join.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/join.rs), [`advice.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/advice.rs), [`finish.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/finish.rs), [`order.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/order.rs), [`winners.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/winners.rs), [`topn.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/topn.rs).
