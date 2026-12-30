@@ -273,7 +273,7 @@ def render_architecture(t: Theme) -> str:
     p.append(txt(cx + 16, cy + 46, "scandal · scandal-core", size=10.5, fill=t.core_muted, mono=True, max_width=cw - 32))
 
     core_items = [
-        ("Evidence lattice", "Zones, Bloom, dicts, sort, advice"),
+        ("Evidence lattice", "Rows in, out or maybe, per condition"),
         ("Time-based cost model", "Live Link, predicate order, read-ahead"),
         ("Pull-read scheduler", "Coalescing, cancel, steady roles"),
         ("Soft Memory & Store", "Shared budget + metadata cache"),

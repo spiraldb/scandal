@@ -6,6 +6,10 @@ repo_url = "https://github.com/spiraldb/scandal"
 repo_name = "spiraldb/scandal"
 edit_uri = "edit/develop/docs/"
 docs_dir = "docs"
+exclude_docs = """
+REQUIREMENTS.md
+generate.py
+"""
 site_dir = "site"
 extra_css = ["assets/site.css"]
 nav = [

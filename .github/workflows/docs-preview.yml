@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened, closed]
     paths:
       - 'docs/**'
+      - 'zensical.toml'
       - '.github/workflows/docs-preview.yml'
 
 permissions:
