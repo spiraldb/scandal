@@ -238,7 +238,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_project(
     let mut outputs = Vec::with_capacity(count);
     for &expr in unsafe { std::slice::from_raw_parts(expressions, count) } {
         let expr = unsafe { Expression::borrow(expr) };
-        let Ok(Some(value)) = crate::convert::try_from_bound_expression(expr, &bind.columns) else {
+        let Ok(Some(value)) = crate::convert::scan_expression(expr, &bind.columns) else {
             return false;
         };
         let Ok(dtype) = value.return_dtype(&bind.dtype) else {

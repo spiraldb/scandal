@@ -32,6 +32,7 @@ use crate::duckdb::duckdb_vector_size;
 use vortex::session::VortexSession;
 
 pub(crate) use self::readers::Reader;
+use crate::convert::opaque::{Bound, DuckScalar};
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
@@ -119,6 +120,7 @@ pub(crate) struct TableGlobalState {
     max_threads: u64,
     session: VortexSession,
     sums: Vec<(usize, bool)>,
+    calls: Vec<Option<Arc<Bound>>>,
 }
 
 impl TableGlobalState {
@@ -189,6 +191,18 @@ pub(crate) fn table_scan_init_global(
             })
         })
         .collect::<Vec<_>>();
+    let mut calls = Vec::new();
+    if !table.bind.has_reduction() && table.bind.unnest.is_none() {
+        for (idx, &slot) in output.iter().enumerate() {
+            if let Some(field) = table.bind.columns.get(usize::try_from(slot)?)
+                && let Some(expr) = &field.projection_expr
+                && let Some(call) = expr.as_opt::<DuckScalar>()
+            {
+                calls.resize(idx + 1, None);
+                calls[idx] = Some(Arc::clone(call));
+            }
+        }
+    }
     let engine = table
         .source
         .start(init_input, output, output_limit, ordered)?;
@@ -204,6 +218,7 @@ pub(crate) fn table_scan_init_global(
         ))),
         session: table.bind.session.clone(),
         sums,
+        calls,
     })
 }
 
@@ -333,8 +348,9 @@ impl Output {
             } else {
                 array
             };
-            self.exporter = Some(ArrayExporter::try_new_from_array(
+            self.exporter = Some(ArrayExporter::project(
                 array,
+                &global.calls,
                 &global.cache,
                 ctx,
             )?);

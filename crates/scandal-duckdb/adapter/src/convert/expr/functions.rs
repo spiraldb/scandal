@@ -249,7 +249,7 @@ pub(super) fn try_from_bound_function(
         }
         name => {
             let children: Vec<_> = func.children().collect();
-            if matches!(ctx, ConvertCtx::Measure(_)) {
+            if matches!(ctx, ConvertCtx::Measure(_, _)) {
                 let minute = match (name, children.as_slice()) {
                     ("minute", [t]) => Some((MinuteOp::Extract, *t)),
                     ("date_trunc", [unit, t])
@@ -264,28 +264,6 @@ pub(super) fn try_from_bound_function(
                     return Ok(
                         try_from_expression_inner(t, ctx)?.map(|arg| Minute.new_expr(op, [arg]))
                     );
-                }
-                // A measure sees only admitted rows. Checked arithmetic here
-                // cannot bypass a WHERE guard as it could in a filter.
-                if let [l, r] = children.as_slice()
-                    && return_type.is_primitive_integer()
-                    && [l, r]
-                        .iter()
-                        .all(|e| e.return_type().as_type_id() == return_type.as_type_id())
-                    && let Some(op) = match name {
-                        "+" => Some(NumericOperator::Add),
-                        "-" => Some(NumericOperator::Sub),
-                        "*" => Some(NumericOperator::Mul),
-                        _ => None,
-                    }
-                {
-                    let (Some(lhs), Some(rhs)) = (
-                        try_from_expression_inner(l, ctx)?,
-                        try_from_expression_inner(r, ctx)?,
-                    ) else {
-                        return Ok(None);
-                    };
-                    return Ok(Some(Numeric.new_expr(op, [lhs, rhs])));
                 }
                 if let [l, r] = children.as_slice()
                     && return_type.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL
@@ -313,7 +291,9 @@ pub(super) fn try_from_bound_function(
                     return Ok(decimal::arithmetic(op, a, b, out, [lhs, rhs]));
                 }
             }
-            if let Some(op) = numeric_op_for_function(name, &children, return_type) {
+            if !matches!(ctx, ConvertCtx::Scan(_) | ConvertCtx::Measure(_, true))
+                && let Some(op) = numeric_op_for_function(name, &children, return_type)
+            {
                 let Some(lhs) = try_from_expression_inner(children[0], ctx)? else {
                     return Ok(None);
                 };

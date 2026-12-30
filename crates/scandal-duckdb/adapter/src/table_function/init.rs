@@ -283,6 +283,27 @@ pub(crate) fn bind_output(
         None
     };
 
+    // A terminal DuckDB call consumes its arguments in the exporter so
+    // the executor writes directly into the caller's output vector.
+    if rows && bind_data.pinned_reader && expansion.is_none() {
+        for &slot in output_columns {
+            let idx = usize::try_from(slot)?;
+            if let Some(field) = columns.get(idx)
+                && let Some(expr) = &field.projection_expr
+                && expr.is::<crate::convert::opaque::DuckScalar>()
+            {
+                let args = pack(
+                    expr.children()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, arg)| (i.to_string(), arg.clone())),
+                    false.into(),
+                );
+                columns.to_mut()[idx].projection_expr = Some(args);
+            }
+        }
+    }
+
     // Aggregate GETs already absorbed their filters and reindexed their slots.
     let mut predicates = Cow::Borrowed(&bind_data.filters);
     if use_scandal

@@ -26,7 +26,6 @@ mod varbinview;
 mod vector;
 
 pub use cache::ConversionCache;
-#[cfg(feature = "_extension")]
 pub use decimal::precision_to_duckdb_storage_size;
 use scandal::destination::Packed;
 use vortex::array::ArrayRef;
@@ -51,10 +50,12 @@ use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 
+use crate::convert::opaque::{Bound, Call};
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::ReusableDict;
 use crate::duckdb::VectorRef;
 use crate::duckdb::duckdb_vector_size;
+use std::sync::Arc;
 
 pub struct ArrayExporter {
     ctx: ExecutionCtx,
@@ -73,14 +74,23 @@ impl ArrayExporter {
         cache: &ConversionCache,
         ctx: ExecutionCtx,
     ) -> VortexResult<Self> {
-        Self::try_new_range(array, 0, array.len(), cache, ctx)
+        Self::try_new_range(array, 0, array.len(), &[], cache, ctx)
     }
 
     /// Creates an exporter over `array`, peeling any outer [`Slice`] layers so
     /// child struct field encodings (e.g. `Dict`, `RunEnd`) are exported directly
     /// with an offset instead of canonicalizing the whole struct.
     pub(crate) fn try_new_from_array(
+        array: ArrayRef,
+        cache: &ConversionCache,
+        ctx: ExecutionCtx,
+    ) -> VortexResult<Self> {
+        Self::project(array, &[], cache, ctx)
+    }
+
+    pub(crate) fn project(
         mut array: ArrayRef,
+        calls: &[Option<Arc<Bound>>],
         cache: &ConversionCache,
         mut ctx: ExecutionCtx,
     ) -> VortexResult<Self> {
@@ -103,13 +113,14 @@ impl ArrayExporter {
             base_offset = 0;
             sliced.execute::<Canonical>(&mut ctx)?.into_struct()
         };
-        Self::try_new_range(&struct_array, base_offset, len, cache, ctx)
+        Self::try_new_range(&struct_array, base_offset, len, calls, cache, ctx)
     }
 
     fn try_new_range(
         array: &StructArray,
         base_offset: usize,
         len: usize,
+        calls: &[Option<Arc<Bound>>],
         cache: &ConversionCache,
         mut ctx: ExecutionCtx,
     ) -> VortexResult<Self> {
@@ -122,7 +133,16 @@ impl ArrayExporter {
         );
         let fields = array
             .iter_unmasked_fields()
-            .map(|field| new_array_exporter(field.clone(), cache, &mut ctx))
+            .enumerate()
+            .map(|(idx, field)| {
+                if let Some(Some(call)) = calls.get(idx) {
+                    let inputs = field.clone().execute::<StructArray>(&mut ctx)?;
+                    let columns = inputs.iter_unmasked_fields().cloned().collect();
+                    return Ok(Box::new(Call::new(call, columns, cache, &mut ctx)?)
+                        as Box<dyn ColumnExporter>);
+                }
+                new_array_exporter(field.clone(), cache, &mut ctx)
+            })
             .collect::<VortexResult<Vec<_>>>()?;
 
         Ok(Self {
@@ -258,7 +278,7 @@ pub trait DictionaryParts {
     fn write_codes(&self, offset: usize, codes: &mut [u32]) -> VortexResult<()>;
 }
 
-fn new_array_exporter(
+pub(crate) fn new_array_exporter(
     array: ArrayRef,
     cache: &ConversionCache,
     ctx: &mut ExecutionCtx,

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "duckdb.h"
+#include "vortex_duckdb.h"
 
 #ifdef __cplusplus /* If compiled as C++, use C ABI */
 extern "C" {
@@ -15,6 +16,20 @@ typedef struct duckdb_vx_agg_func_ *duckdb_vx_agg_func;
 const char *duckdb_vx_sfunc_name(duckdb_vx_sfunc ffi_func);
 
 typedef struct duckdb_vx_expr_ *duckdb_vx_expr;
+typedef struct {
+    duckdb_vx_expr *inputs;
+    size_t count;
+    const uint8_t *bytes;
+    size_t len;
+    bool can_throw;
+    bool strict;
+} duckdb_vx_scalar;
+
+void *duckdb_vx_scalar_bind(duckdb_vx_expr raw, duckdb_vx_scalar *out);
+void duckdb_vx_scalar_free(void *ptr);
+duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t len, duckdb_data_chunk chunk,
+                                      duckdb_vector target, bool flatten, duckdb_vx_error *error);
+
 
 uint64_t duckdb_vx_bind_join_filter(duckdb_vx_expr expr, bool *drop_nulls, bool *supports_range);
 // out is a zeroed, LSB-first bitmap of ceil(count / 8) bytes. Ignore it on failure.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+#[cfg(feature = "_extension")]
 use num_traits::AsPrimitive;
 use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
@@ -26,6 +27,7 @@ use vortex::buffer::trusted_len::TrustedLen;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::DecimalType;
+#[cfg(feature = "_extension")]
 use vortex::dtype::FieldNames;
 use vortex::dtype::NativeDecimalType;
 use vortex::dtype::NativePType;
@@ -53,6 +55,7 @@ use crate::cpp::duckdb_timestamp;
 use crate::cpp::duckdb_timestamp_ms;
 use crate::cpp::duckdb_timestamp_ns;
 use crate::cpp::duckdb_timestamp_s;
+#[cfg(feature = "_extension")]
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::VectorRef;
 use crate::exporter::precision_to_duckdb_storage_size;
@@ -451,6 +454,7 @@ pub fn flat_vector_to_vortex(vector: &VectorRef, len: usize) -> VortexResult<Arr
     }
 }
 
+#[cfg(feature = "_extension")]
 pub fn data_chunk_to_vortex(
     field_names: &FieldNames,
     chunk: &DataChunkRef,
