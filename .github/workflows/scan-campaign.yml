@@ -6,6 +6,8 @@ on:
   schedule:
     - cron: '23 2 * * *'
     - cron: '17 5 * * 0'
+  # Runs the nightly jobs.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -58,7 +60,7 @@ jobs:
   # Coverage-guided search over generator decisions. Each crash input is
   # also preserved as a replayable record under the artifact directory.
   fuzz:
-    if: github.event.schedule == '23 2 * * *'
+    if: github.event.schedule == '23 2 * * *' || github.event_name == 'workflow_dispatch'
     runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-fuzz/family=c8a+m8a/cpu=8/image=ubuntu24-full-x64/spot=false/extras=s3-cache/volume=80gb
     timeout-minutes: 75
     steps:
@@ -75,8 +77,11 @@ jobs:
           FUZZ: ${{ runner.temp }}/fuzz
         # The pinned toolchain is stable; libFuzzer's instrumentation needs nightly flags.
         # LeakSanitizer is near free and, unlike no sanitizer, links the package's other tests.
+        # The prebuilt cargo-bolero targets musl by default, which has no sanitizer support.
         run: |
-          cargo bolero test fuzzed_cases -p scandal --rustc-bootstrap -T 20min -s leak -l 4096 \
+          mkdir -p "$FUZZ"
+          cargo bolero test fuzzed_cases -p scandal --target x86_64-unknown-linux-gnu \
+            --rustc-bootstrap -T 20min -s leak -l 4096 \
             --corpus-dir "$FUZZ/corpus" --crashes-dir "$FUZZ/crashes" --engine-args=-len_control=0
           test -z "$(ls -A "$FUZZ/crashes")"
       - name: Retain corpus, crashes and records
