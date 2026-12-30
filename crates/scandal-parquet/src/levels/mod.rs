@@ -8,10 +8,11 @@ use std::ops::Range;
 use vortex_error::VortexExpect;
 
 use crate::pages::PageValidity;
+use arrow_buffer::BooleanBufferBuilder;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use scandal::kernel::RowSet;
-use vortex_buffer::BitBufferMut;
+use vortex_buffer::BitBuffer;
 
 pub use counts::{Counts, indexed_rows};
 use runs::Runs;
@@ -427,7 +428,7 @@ impl Path {
 #[derive(Default)]
 struct Leaf {
     len: usize,
-    bits: Option<BitBufferMut>,
+    bits: Option<BooleanBufferBuilder>,
 }
 
 impl Leaf {
@@ -436,12 +437,15 @@ impl Leaf {
         let all = starts & !present == 0;
         if !all || self.bits.is_some() {
             let bits = self.bits.get_or_insert_with(|| {
-                let mut bits = BitBufferMut::with_capacity(self.len + n);
-                bits.append_n(true, self.len);
+                let mut bits = BooleanBufferBuilder::new(self.len + n);
+                bits.append_n(self.len, true);
                 bits
             });
             if all || starts & present == 0 {
-                bits.append_n(all, n);
+                bits.append_n(n, all);
+            } else if starts.trailing_ones() as usize == n {
+                // Every level in this literal word starts a selected slot.
+                bits.append_word(present, n);
             } else {
                 while starts != 0 {
                     bits.append(present & (starts & starts.wrapping_neg()) != 0);
@@ -456,7 +460,7 @@ impl Leaf {
         match self.bits {
             None => PageValidity::AllValid(self.len),
             Some(bits) => {
-                let valid = bits.freeze();
+                let valid = BitBuffer::from(bits.build());
                 PageValidity::Nullable {
                     present_count: valid.true_count(),
                     valid,

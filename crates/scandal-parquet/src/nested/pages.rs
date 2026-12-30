@@ -6,7 +6,7 @@ use parquet::file::page_index::offset_index::PageLocation;
 use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Span, Step};
 use vortex_error::{VortexResult, vortex_err};
 
-use super::{Columns, Pack, Window};
+use super::{Columns, Pack, Reader, Window};
 use vortex_array::dtype::DType;
 
 impl Pack {
@@ -14,7 +14,7 @@ impl Pack {
         let group = self.footer.metadata.row_group(self.group);
         let start = Span::trailer(self.footer.object, self.footer.len).offset;
         let histograms = self.flags == 0
-            && self.apart.is_some()
+            && matches!(self.reader, Reader::Split(_))
             && self.leaves.iter().all(|&i| {
                 let col = group.column(i);
                 [col.offset_index_range(), col.column_index_range()]
@@ -96,7 +96,7 @@ impl Pack {
         let mut entries = Vec::new();
         for (i, (pages, chunk)) in indexes.iter().zip(&self.chunks).enumerate() {
             let prefix = chunk.start..pages[0].offset as u64;
-            if self.apart.is_some() {
+            if matches!(self.reader, Reader::Split(_)) {
                 entries.push(
                     (!prefix.is_empty())
                         .then(|| self.dictionary(i, prefix))

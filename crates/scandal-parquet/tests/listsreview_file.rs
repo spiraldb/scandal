@@ -208,9 +208,16 @@ fn separate_point_fields_and_cheap_struct_flags() {
     let n = 4096;
     let x = Arc::new(Int32Array::from_iter_values(0..n * 4)) as ArrayRef;
     let y = Arc::new(Int32Array::from_iter_values(100..100 + n * 4)) as ArrayRef;
+    let lines = ListArray::from_iter_primitive::<Int32Type, _, _>(
+        (0..n * 4).map(|i| Some([Some(i), None, Some(i + 1)])),
+    );
     let points = StructArray::from(vec![
         (Arc::new(Field::new("x", DataType::Int32, false)), x),
         (Arc::new(Field::new("y", DataType::Int32, false)), y),
+        (
+            Arc::new(Field::new("lines", lines.data_type().clone(), false)),
+            Arc::new(lines) as ArrayRef,
+        ),
     ]);
     let item = Arc::new(Field::new("item", points.data_type().clone(), false));
     let offsets = arrow_buffer::OffsetBuffer::from_lengths(std::iter::repeat_n(4, n as usize));

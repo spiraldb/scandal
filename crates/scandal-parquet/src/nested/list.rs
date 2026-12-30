@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
+use parquet::file::metadata::RowGroupMetaData;
 use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -13,8 +14,9 @@ use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure};
+use vortex_session::VortexSession;
 
-use super::{Pack, Window, streams::Column, values::Values};
+use super::{Footer, Pack, Reader, Window, streams::Column, values::Values};
 use crate::dictionary::Dictionary;
 use crate::levels::{Node, Path};
 use crate::pages::ParquetPageDecoder;
@@ -39,31 +41,40 @@ pub(super) struct Branch {
 }
 
 impl Split {
-    pub fn new(pack: &Pack) -> Option<Self> {
-        let mut paths = Vec::new();
-        let root = Branch::bind(
-            pack,
-            &pack.field,
-            &pack.dtype,
-            &mut pack.ancestors.clone(),
-            &mut paths,
-        )?;
+    pub fn new(
+        footer: &Footer,
+        group: usize,
+        leaves: &[usize],
+        field: &Field,
+        dtype: &DType,
+        ancestors: Vec<Node>,
+    ) -> Option<Self> {
+        let mut binding = Binding {
+            group: footer.metadata.row_group(group),
+            session: &footer.session,
+            leaves,
+            nodes: ancestors,
+            paths: Vec::new(),
+        };
+        let root = binding.bind(field, dtype)?;
+        let mut paths = binding.paths;
         paths[root.anchor].first = 0;
-        (paths.len() == pack.leaves.len()).then_some(Self { root, paths })
+        (paths.len() == leaves.len()).then_some(Self { root, paths })
     }
 }
 
-impl Branch {
-    fn bind(
-        pack: &Pack,
-        field: &Field,
-        dtype: &DType,
-        nodes: &mut Vec<Node>,
-        paths: &mut Vec<Leaf>,
-    ) -> Option<Arc<Self>> {
-        let group = pack.footer.metadata.row_group(pack.group);
-        let depth = nodes.len();
-        let first = paths.len();
+struct Binding<'a> {
+    group: &'a RowGroupMetaData,
+    session: &'a VortexSession,
+    leaves: &'a [usize],
+    nodes: Vec<Node>,
+    paths: Vec<Leaf>,
+}
+
+impl Binding<'_> {
+    fn bind(&mut self, field: &Field, dtype: &DType) -> Option<Arc<Branch>> {
+        let depth = self.nodes.len();
+        let first = self.paths.len();
         let nullable = field.is_nullable();
         let mut children = vec![];
         match (field.data_type(), dtype) {
@@ -74,25 +85,22 @@ impl Branch {
                 | DataType::LargeListView(item),
                 DType::List(element, _),
             ) => {
-                nodes.push(Node::List(nullable));
-                children.push(Self::bind(pack, item, element, nodes, paths)?);
+                self.nodes.push(Node::List(nullable));
+                children.push(self.bind(item, element)?);
             }
             (DataType::Struct(fields), DType::Struct(types, _)) => {
-                nodes.push(Node::Struct(nullable));
+                self.nodes.push(Node::Struct(nullable));
                 for (i, child) in fields.iter().enumerate() {
-                    children.push(Self::bind(
-                        pack,
-                        child,
-                        &types.field_by_index(i)?,
-                        nodes,
-                        paths,
-                    )?);
+                    children.push(self.bind(child, &types.field_by_index(i)?)?);
                 }
             }
             _ => {
-                nodes.push(Node::Leaf(nullable));
-                let column = group.column(*pack.leaves.get(first)?).column_descr_ptr();
-                let path = Path::new(nodes).ok()?;
+                self.nodes.push(Node::Leaf(nullable));
+                let column = self
+                    .group
+                    .column(*self.leaves.get(first)?)
+                    .column_descr_ptr();
+                let path = Path::new(&self.nodes).ok()?;
                 if !path.matches(column.max_rep_level(), column.max_def_level())
                     || !ParquetPageDecoder::supports_dtype(&column, dtype)
                 {
@@ -104,29 +112,31 @@ impl Branch {
                 } else {
                     dtype.clone()
                 };
-                paths.push(Leaf {
+                self.paths.push(Leaf {
                     path,
                     first: depth,
                     values: Arc::new(Values {
                         column,
                         dtype,
-                        session: pack.footer.session.clone(),
+                        session: self.session.clone(),
                     }),
                 });
             }
         }
-        nodes.pop();
-        let anchor =
-            (first..paths.len()).min_by_key(|&i| group.column(pack.leaves[i]).compressed_size())?;
-        paths[anchor].first = depth;
-        Some(Arc::new(Self {
+        self.nodes.pop();
+        let anchor = (first..self.paths.len())
+            .min_by_key(|&i| self.group.column(self.leaves[i]).compressed_size())?;
+        self.paths[anchor].first = depth;
+        Some(Arc::new(Branch {
             dtype: dtype.clone(),
             anchor,
             depth,
             children,
         }))
     }
+}
 
+impl Branch {
     /// The enclosing list supplies the child count. The next list's count
     /// is known once its own anchor arrives, even without a page index.
     fn packed(
@@ -225,9 +235,10 @@ impl Branch {
 
 impl Pack {
     pub(super) fn split(&self) -> &Split {
-        self.apart
-            .as_ref()
-            .vortex_expect("bound Parquet leaf paths")
+        let Reader::Split(split) = &self.reader else {
+            unreachable!("bound Parquet leaf paths")
+        };
+        split
     }
 
     pub(super) fn path(&self, i: usize) -> &Leaf {
@@ -294,7 +305,7 @@ impl Window {
             });
             let child = Plan::packed(rows, pack.dtype.as_nonnullable(), values);
             let plan = if pack.dtype.is_nullable() {
-                let valid = Column::flags(anchor.clone(), pack.ancestors.len(), rows);
+                let valid = Column::flags(anchor.clone(), pack.depth, rows);
                 Plan::nullable(Arc::new(child), Arc::new(valid))
                     .vortex_expect("matching level stream")
             } else {

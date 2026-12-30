@@ -69,7 +69,7 @@ impl Window {
         if complete && !pack.dtype.is_list() && raw_pages.len() > 1 {
             let mut start = self.rows.start;
             let mut parts = vec![];
-            let flags = pack.ancestors.len() + usize::from(pack.dtype.is_nullable());
+            let flags = pack.depth + usize::from(pack.dtype.is_nullable());
             let mut validity = vec![vec![]; flags];
             let dtype = values.dtype.clone();
             for (offset, raw, count) in raw_pages {

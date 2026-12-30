@@ -100,37 +100,40 @@ pub(super) fn plan(
         let end = start + count_arrow_leaves(field.data_type());
         let leaves = &leaves[start..end];
         start = end;
-        let schema = footer.metadata.file_metadata().schema_descr();
-        let mask = ProjectionMask::leaves(schema, leaves.iter().copied());
-        let levels = parquet_to_arrow_field_levels(
-            schema,
-            mask,
-            Some(footer.schema.arrow_schema().fields()),
-        )
-        .map_err(|e| vortex_err!("{e}"))?;
+        let reader = match list::Split::new(footer, group, leaves, field, dtype, ancestors) {
+            Some(split) => Reader::Split(split),
+            None => {
+                let schema = footer.metadata.file_metadata().schema_descr();
+                let mask = ProjectionMask::leaves(schema, leaves.iter().copied());
+                let levels = parquet_to_arrow_field_levels(
+                    schema,
+                    mask,
+                    Some(footer.schema.arrow_schema().fields()),
+                )
+                .map_err(|e| vortex_err!("{e}"))?;
+                Reader::Arrow(levels)
+            }
+        };
         let chunks = leaves
             .iter()
             .map(|&i| PageRangePlanner::validate_chunk_bounds(metadata.column(i), footer.len))
             .collect::<VortexResult<Vec<_>>>()?;
-        let mut pack = Pack {
+        let pack = Arc::new(Pack {
             footer: Arc::clone(footer),
             group,
             rows,
             leaves: leaves.into(),
             field: Arc::clone(field),
             dtype: dtype.clone(),
-            ancestors,
+            depth: path.len(),
             flags: if parents.iter().any(|(_, needed)| *needed) {
                 path.len()
             } else {
                 0
             },
-            levels,
+            reader,
             chunks,
-            apart: None,
-        };
-        pack.apart = list::Split::new(&pack);
-        let pack = Arc::new(pack);
+        });
         let whole = Window {
             pack: Arc::clone(&pack),
             rows: 0..rows,
@@ -183,17 +186,20 @@ struct Pack {
     chunks: Vec<Range<u64>>,
     field: FieldRef,
     dtype: DType,
-    ancestors: Vec<Node>,
+    depth: usize,
     flags: usize,
-    levels: FieldLevels,
-    /// Whether the lists are planned as offsets and elements.
-    apart: Option<list::Split>,
+    reader: Reader,
+}
+
+enum Reader {
+    Split(list::Split),
+    Arrow(FieldLevels),
 }
 
 impl Pack {
     fn import(&self, batch: &RecordBatch) -> VortexResult<ArrayRef> {
         import_arrow_to_vortex(
-            Arc::clone(descend(batch, self.ancestors.len())),
+            Arc::clone(descend(batch, self.depth)),
             &self.field,
             &self.dtype,
             &self.footer.session,
@@ -217,7 +223,7 @@ impl Window {
     ) -> Columns {
         let rows = self.rows.end - self.rows.start;
         let pack = Arc::clone(&self.pack);
-        if pack.apart.is_some() {
+        if matches!(pack.reader, Reader::Split(_)) {
             let (plan, levels) = self.apart(inputs, ranges, dicts);
             let flags = (0..pack.flags)
                 .map(|depth| streams::Column::flags(levels.clone(), depth, rows))
@@ -281,13 +287,12 @@ impl Window {
             reader: Arc::new(reader),
         };
         let rows = usize::try_from(self.rows.end - self.rows.start)?;
-        let mut batches = ParquetRecordBatchReader::try_new_with_row_groups(
-            &self.pack.levels,
-            &group,
-            rows,
-            None,
-        )
-        .map_err(|e| vortex_err!("{e}"))?;
+        let Reader::Arrow(levels) = &self.pack.reader else {
+            unreachable!("split leaves decode their own pages")
+        };
+        let mut batches =
+            ParquetRecordBatchReader::try_new_with_row_groups(levels, &group, rows, None)
+                .map_err(|e| vortex_err!("{e}"))?;
         let batch = batches
             .next()
             .transpose()

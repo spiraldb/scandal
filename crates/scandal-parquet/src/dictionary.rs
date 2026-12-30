@@ -1,14 +1,12 @@
 //! A dictionary page, and columns that stay encoded with it.
 
 use std::sync::Arc;
-use vortex_error::VortexExpect;
 
 use crate::pages::array_reader::decode_payload;
 use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
 use crate::pages::vortex_page::decode::{PageLayout, finalize_validity};
-use crate::pages::vortex_page::dict_array::append_dict_codes;
-use crate::pages::vortex_page::dict_array::dense_codes;
+use crate::pages::vortex_page::dict_array::{append_dict_codes, dense_codes};
 use crate::pages::{HybridRleDecoder, PageValidity, ParquetDictDecoder};
 use bytes::Bytes;
 use parquet::basic::Encoding;
@@ -24,9 +22,8 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::ByteBuffer;
-use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut, ByteBuffer};
+use vortex_error::{VortexExpect, VortexResult, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
