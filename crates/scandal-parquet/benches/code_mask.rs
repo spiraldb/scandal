@@ -1,3 +1,7 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Fail on any decoder error in a benchmark fixture."
+)]
 //! Resident pages. Times include output allocation and conversion to a Mask.
 use std::fmt::{self, Display};
 
@@ -25,12 +29,18 @@ struct Case {
     packed: bool,
     percent: u32,
     direct: bool,
+    exception: Option<bool>,
 }
 
 impl Display for Case {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = if self.packed { "packed" } else { "runs" };
         let route = if self.direct { "new" } else { "old" };
+        match self.exception {
+            Some(true) => write!(f, "hit_")?,
+            Some(false) => write!(f, "miss_")?,
+            None => (),
+        }
         write!(f, "{kind}_{}_{}_{route}", self.width, self.percent)
     }
 }
@@ -46,9 +56,21 @@ fn cases() -> Vec<Case> {
                         packed,
                         percent,
                         direct,
+                        exception: None,
                     });
                 }
             }
+        }
+    }
+    for exception in [Some(true), Some(false)] {
+        for direct in [false, true] {
+            cases.push(Case {
+                width: 8,
+                packed: true,
+                percent: 100,
+                direct,
+                exception,
+            });
         }
     }
     cases
@@ -75,7 +97,9 @@ fn codes(bencher: Bencher, case: Case) {
         }
     }
     let selection: Mask = (0..N).map(|_| next() % 100 < case.percent).collect();
-    let entries: Mask = (0..1 << width).map(|i| i % 2 == 0).collect();
+    let entries: Mask = (0..1 << width)
+        .map(|i| case.exception.map_or(i % 2 == 0, |hit| (i == 131) == hit))
+        .collect();
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let mut eval = |direct| {
         if direct {

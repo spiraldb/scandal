@@ -2,10 +2,10 @@
 use std::cmp::Ordering;
 
 use vortex_array::dtype::NativePType;
+use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
 use crate::plan::{CompareOperator, FloatOrder};
-use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 
 /// Apply one comparison or the conjunction of two comparisons (a range).
 /// Each bound has the value from the page on the left.
@@ -21,23 +21,43 @@ pub fn compare_plain<T: NativePType>(
         bytes.len().is_multiple_of(width),
         "partial fixed-width value"
     );
-    let cmp = match order {
-        FloatOrder::TotalOrder
-        | FloatOrder::ZerosEqual
-        | FloatOrder::Canonical
-        | FloatOrder::Ieee754 => |a: T, b: T| {
-            if order == FloatOrder::Ieee754 && (a.is_nan() || b.is_nan()) {
-                None
-            } else if order == FloatOrder::Canonical && (a.is_nan() || b.is_nan()) {
-                Some(a.is_nan().cmp(&b.is_nan()))
-            } else if order != FloatOrder::TotalOrder && a == b {
-                Some(Ordering::Equal)
+    let zeros_equal = |a: T, b: T| {
+        if a == b {
+            Ordering::Equal
+        } else {
+            a.total_compare(b)
+        }
+    };
+    let hits = match order {
+        FloatOrder::TotalOrder => {
+            collect(bytes, first, second, alloc, |a, b| Some(a.total_compare(b)))
+        }
+        FloatOrder::ZerosEqual => {
+            collect(bytes, first, second, alloc, |a, b| Some(zeros_equal(a, b)))
+        }
+        FloatOrder::Canonical => collect(bytes, first, second, alloc, |a, b| {
+            Some(if a.is_nan() || b.is_nan() {
+                a.is_nan().cmp(&b.is_nan())
             } else {
-                Some(a.total_compare(b))
-            }
-        },
+                zeros_equal(a, b)
+            })
+        }),
+        FloatOrder::Ieee754 => collect(bytes, first, second, alloc, |a, b| {
+            (!a.is_nan() && !b.is_nan()).then(|| zeros_equal(a, b))
+        }),
         _ => vortex_bail!("unsupported float order"),
     };
+    Ok(hits)
+}
+
+fn collect<T: NativePType>(
+    bytes: &[u8],
+    first: (CompareOperator, T),
+    second: Option<(CompareOperator, T)>,
+    alloc: &BufferAllocatorRef,
+    cmp: impl Fn(T, T) -> Option<Ordering>,
+) -> BitBuffer {
+    let width = size_of::<T>();
     let test = |value, (op, bound)| {
         let Some(ord) = cmp(value, bound) else {
             return op == CompareOperator::NotEq;
@@ -51,7 +71,7 @@ pub fn compare_plain<T: NativePType>(
             CompareOperator::Gte => ord.is_ge(),
         }
     };
-    Ok(BitBuffer::collect_bool_in(
+    BitBuffer::collect_bool_in(
         bytes.len() / width,
         |i| {
             let value = T::try_from_le_bytes(&bytes[i * width..(i + 1) * width])
@@ -59,5 +79,129 @@ pub fn compare_plain<T: NativePType>(
             test(value, first) && second.is_none_or(|bound| test(value, bound))
         },
         alloc.clone(),
-    ))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ArrayExprExt;
+    use vortex_array::arrays::bool::BoolArrayExt;
+    use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator::{
+        Eq, Gt, Gte, Lt, Lte, NotEq,
+    };
+    use vortex_array::{ExecutionCtx, IntoArray};
+    use vortex_expr::{col, compare_with_mode, lit};
+    use vortex_mask::Mask;
+
+    #[test]
+    fn unaligned_ranges() -> VortexResult<()> {
+        let alloc = BufferAllocatorRef::static_ref();
+        macro_rules! check {
+            ($t:ty) => {{
+                let values = [<$t>::MIN, 0, 1, 2, <$t>::MAX];
+                let mut bytes = vec![42];
+                bytes.extend(
+                    values
+                        .iter()
+                        .cycle()
+                        .take(257)
+                        .flat_map(|v| v.to_le_bytes()),
+                );
+                for n in [0, 63, 64, 65, 255, 256, 257] {
+                    let slice = &bytes[1..1 + n * size_of::<$t>()];
+                    for op in [Eq, NotEq, Lt, Lte, Gt, Gte] {
+                        let got = compare_plain(
+                            slice,
+                            (op, 1),
+                            Some((Lt, <$t>::MAX)),
+                            FloatOrder::TotalOrder,
+                            alloc,
+                        )?;
+                        let pred = op.to_predicate::<$t>();
+                        assert!(
+                            got.iter().eq(values
+                                .into_iter()
+                                .cycle()
+                                .take(n)
+                                .map(|v| pred(v, 1) && v < <$t>::MAX))
+                        );
+                    }
+                }
+            }};
+        }
+        check!(i8);
+        check!(u8);
+        check!(i16);
+        check!(u16);
+        check!(i32);
+        check!(u32);
+        check!(i64);
+        check!(u64);
+        assert!(compare_plain(&[0; 7], (Eq, 1i64), None, FloatOrder::TotalOrder, alloc).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn float_orders_match_vortex() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        macro_rules! check {
+            ($t:ty) => {{
+                let values = [
+                    -<$t>::NAN,
+                    -<$t>::INFINITY,
+                    -1.,
+                    -0.,
+                    0.,
+                    1.,
+                    <$t>::INFINITY,
+                    <$t>::NAN,
+                    <$t>::from_bits(<$t>::NAN.to_bits() + 1),
+                ];
+                let mut bytes = vec![0; 3];
+                bytes.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+                let rows = StructArray::from_fields(&[(
+                    "x",
+                    PrimitiveArray::from_iter(values).into_array(),
+                )])?
+                .into_array();
+                for order in [
+                    FloatOrder::TotalOrder,
+                    FloatOrder::Ieee754,
+                    FloatOrder::ZerosEqual,
+                    FloatOrder::Canonical,
+                ] {
+                    for op in [Eq, NotEq, Lt, Lte, Gt, Gte] {
+                        for bound in values {
+                            let expr = compare_with_mode(
+                                op,
+                                CompareMode::new(order),
+                                col("x"),
+                                lit(bound),
+                            )
+                            .bind(rows.dtype())?;
+                            let want = rows
+                                .clone()
+                                .apply_bound(&expr)?
+                                .execute::<BoolArray>(&mut ctx)?
+                                .to_mask_fill_null_false(&mut ctx)?;
+                            let got = compare_plain(
+                                &bytes[3..],
+                                (op, bound),
+                                None,
+                                order,
+                                ctx.allocator(),
+                            )?;
+                            assert_eq!(Mask::from_buffer(got), want, "{op:?} {order:?} {bound}");
+                        }
+                    }
+                }
+            }};
+        }
+        check!(f32);
+        check!(f64);
+        Ok(())
+    }
 }

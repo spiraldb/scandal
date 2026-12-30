@@ -1,0 +1,114 @@
+#![cfg(test)]
+//! A scalar writer and oracle independent of the hybrid unpackers.
+use scandal::destination::IndexStream;
+use scandal_parquet::HybridRleDecoder;
+use vortex_buffer::{BitBuffer, BufferAllocatorRef};
+use vortex_error::VortexResult;
+use vortex_mask::Mask;
+
+const RATES: [usize; 5] = [0, 1, 500, 999, 1000];
+
+fn mask(n: usize, rate: usize, seed: usize) -> Mask {
+    let bits = BitBuffer::collect_bool(n + 5, |i| (i * 619 + seed) % 1000 < rate);
+    Mask::from_buffer(bits.slice(5..))
+}
+
+fn page(width: u8, n: usize, mix: usize) -> VortexResult<(Vec<u8>, Vec<usize>)> {
+    let mut bytes = vec![0xff, width];
+    let mut codes = Vec::new();
+    let width = usize::from(width);
+    let domain = (1usize << width) - 1;
+    let mut seed = n + width + mix;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        if seed.is_multiple_of(13) {
+            domain
+        } else {
+            ((seed >> 9) % 1001) & domain
+        }
+    };
+    while codes.len() < n {
+        let left = n - codes.len();
+        if mix == 0 || (mix == 2 && codes.len() % 101 == 0) {
+            let len = left.min(37);
+            let code = next();
+            bytes.push(u8::try_from(len * 2)?);
+            bytes.extend(&code.to_le_bytes()[..width.div_ceil(8)]);
+            codes.extend(std::iter::repeat_n(code, len));
+        } else {
+            let len = left.min(if mix == 1 { 496 } else { 64 });
+            bytes.push(u8::try_from(len.div_ceil(8) * 2 + 1)?);
+            let start = bytes.len();
+            bytes.resize(start + (width * len).div_ceil(8), 0);
+            for i in 0..len {
+                let code = next();
+                codes.push(code);
+                for bit in 0..width {
+                    if code & (1 << bit) != 0 {
+                        let offset = i * width + bit;
+                        bytes[start + offset / 8] |= 1 << (offset % 8);
+                    }
+                }
+            }
+        }
+    }
+    Ok((bytes, codes))
+}
+
+#[test]
+fn differential_code_masks() -> VortexResult<()> {
+    let alloc = BufferAllocatorRef::static_ref();
+    for width in 0..=32 {
+        let dict = (1usize << width).min(1000);
+        for mix in 0..3 {
+            for n in [0, 1, 63, 64, 65, 255, 256, 257, 1031] {
+                let (bytes, codes) = page(width, n, mix)?;
+                let decode = |page: &[u8], rows: &Mask, entries: &Mask| {
+                    HybridRleDecoder.filter_codes(page, rows, entries, alloc)
+                };
+                if n > 0 && width > 0 {
+                    assert!(
+                        decode(
+                            &bytes[1..bytes.len() - 1],
+                            &Mask::AllFalse(n),
+                            &Mask::AllTrue(dict)
+                        )
+                        .is_err()
+                    );
+                }
+                for rate in RATES {
+                    let entries = mask(dict, rate, n);
+                    for fraction in RATES {
+                        let rows = mask(n, fraction, usize::from(width));
+                        let actual = decode(&bytes[1..], &rows, &entries)?;
+                        let expected = codes
+                            .iter()
+                            .zip(rows.iter())
+                            .filter(|(_, selected)| *selected)
+                            .map(|(&code, _)| code < dict && entries.value(code));
+                        assert!(
+                            actual.iter().eq(expected),
+                            "{width} {mix} {n} {rate} {fraction}"
+                        );
+                        let spread = rows.intersect_by_rank(&Mask::from_buffer(actual));
+                        assert!(
+                            spread
+                                .iter()
+                                .eq(codes.iter().zip(rows.iter()).map(|(&code, valid)| valid
+                                    && code < dict
+                                    && entries.value(code)))
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for bytes in [&[][..], &[33], &[1, 0], &[1, 0x80], &[2, 2, 4], &[8, 2, 1]] {
+        assert!(
+            HybridRleDecoder
+                .filter_codes(bytes, &Mask::AllTrue(2), &Mask::AllFalse(1), alloc)
+                .is_err()
+        );
+    }
+    Ok(())
+}

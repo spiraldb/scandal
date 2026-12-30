@@ -200,6 +200,38 @@ fn compare_values<T: Copy>(
     BitBuffer::collect_bool_in(values.len(), test, alloc.clone())
 }
 
+/// A lone passing or failing entry turns every lookup into a comparison.
+/// Bound the search by the number of probes across the whole input.
+pub(crate) fn single_exception(mask: &Mask, probes: usize) -> Option<(usize, bool)> {
+    if mask.len().div_ceil(64) > probes {
+        return None;
+    }
+    if mask.true_count() == 1 {
+        return mask.first().map(|i| (i, true));
+    }
+    if mask.false_count() == 1 {
+        return mask
+            .values()?
+            .bit_buffer()
+            .select_unset(0)
+            .map(|i| (i, false));
+    }
+    None
+}
+
+/// Expand a word at a time so each probe is a single byte load.
+pub(crate) fn expand_entries(bits: &BitBuffer) -> Vec<bool> {
+    let len = bits.len();
+    // iter_padded includes a remainder word even for an exact multiple.
+    let mut hits = Vec::with_capacity((len / 64 + 1) * 64);
+    for word in bits.chunks().iter_padded() {
+        let block: [bool; 64] = std::array::from_fn(|i| word & (1 << i) != 0);
+        hits.extend_from_slice(&block);
+    }
+    hits.truncate(len);
+    hits
+}
+
 fn eval_indices<T: Copy + TryInto<usize>>(
     alloc: &BufferAllocatorRef,
     codes: &[T],
@@ -212,21 +244,15 @@ fn eval_indices<T: Copy + TryInto<usize>>(
         Mask::Values(v) => {
             let len = mask.len();
             let bits = v.bit_buffer();
-            // Bound the search for a single exception by the number of probes.
-            if len.div_ceil(64) <= codes.len() {
-                if mask.true_count() == 1
-                    && let Some(hit) = mask.first()
-                {
-                    return compare_values(alloc, codes, |c| index(c) == hit);
-                }
-                if mask.false_count() == 1
-                    && let Some(miss) = bits.select_unset(0)
-                {
+            match single_exception(mask, codes.len()) {
+                Some((hit, true)) => return compare_values(alloc, codes, |c| index(c) == hit),
+                Some((miss, false)) => {
                     return compare_values(alloc, codes, |c| {
                         let code = index(c);
                         (code < len) & (code != miss)
                     });
                 }
+                None => (),
             }
             // A selection can be much smaller than its dictionary.
             if codes.len() < len {
@@ -237,14 +263,7 @@ fn eval_indices<T: Copy + TryInto<usize>>(
             }
             #[cfg(test)]
             GATHERED.set(GATHERED.get() + codes.len());
-            // Expand a word at a time so each probe is a single byte load.
-            // iter_padded includes a remainder word even for an exact multiple.
-            let mut hits = Vec::with_capacity((len / 64 + 1) * 64);
-            for word in bits.chunks().iter_padded() {
-                let block: [bool; 64] = std::array::from_fn(|i| word & (1 << i) != 0);
-                hits.extend_from_slice(&block);
-            }
-            let hits = &hits[..len];
+            let hits = expand_entries(bits);
             compare_values(alloc, codes, |c| {
                 hits.get(index(c)).copied().unwrap_or(false)
             })
