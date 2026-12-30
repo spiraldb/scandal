@@ -90,7 +90,19 @@ impl Packed {
     }
 
     #[doc(hidden)]
-    pub fn bind(codes: &ArrayRef, values: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
+    pub fn project(
+        codes: ArrayRef,
+        values: ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let dict = crate::plan::Dictionary::new(Arc::new(values));
+        match Self::bind(&codes, &dict.array)? {
+            Some(array) => Ok(array),
+            None => dict.select(dict.checked(codes, ctx)?),
+        }
+    }
+
+    pub(crate) fn bind(codes: &ArrayRef, values: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
         let Some(indices) = codes.as_opt::<Self>() else {
             return Ok(None);
         };

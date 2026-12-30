@@ -107,6 +107,8 @@ impl HybridRleDecoder {
                 Run::Packed(mut bytes) => {
                     let mut left = n;
                     while left > 0 {
+                        // Every complete scratch group covers whole mask words.
+                        // Advance its byte span even when no indices are unpacked.
                         let take = left.min(scratch.len());
                         let tail = &bytes[(take * width).div_ceil(8)..];
                         if !sink.skip_unselected(take) {

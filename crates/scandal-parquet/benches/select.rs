@@ -171,15 +171,18 @@ impl Column {
             } else {
                 selected
             };
-            output.push(values.execute_arrow(Some(field), ctx).unwrap());
+            let options = ArrowExportOptions::default().with(CompactBuffers(compact));
+            output.push(
+                values
+                    .execute_arrow_with_options(Some(field), &options, ctx)
+                    .unwrap(),
+            );
         }
         if projected {
             let ty = DType::Primitive(PType::U32, self.dtype.nullability());
             let codes = scandal_parquet::bench::projected_codes(pages, &ty, ctx).unwrap();
             let entries = dictionary.unwrap();
-            let values = Packed::bind(&codes, &entries)
-                .unwrap()
-                .unwrap_or_else(|| DictArray::try_new(codes, entries).unwrap().into_array());
+            let values = Packed::project(codes, entries, ctx).unwrap();
             let options = ArrowExportOptions::default().with(CompactBuffers(compact));
             output.push(
                 values
@@ -224,14 +227,15 @@ impl Column {
         let filter_bits = BooleanArray::from(bits.to_vec());
         let selection = RowSelection::from_filters(std::slice::from_ref(&filter_bits));
         let expected = filter(&self.input, &filter_bits).unwrap();
-        let mut samples = [const { Vec::new() }; 5];
-        let methods = if self.entries == 0 { 3 } else { 5 };
+        let mut samples = [const { Vec::new() }; 6];
+        let methods = if self.entries == 0 { 3 } else { 6 };
         for round in 0..22 {
             for step in 0..methods {
                 let method = (round + step) % methods;
                 let (ns, values) = match method {
                     0 => self.ours(false, true, &masks, ctx),
                     1 => self.parquet(&selection, RowSelectionPolicy::Mask),
+                    5 => self.ours(false, false, &masks, ctx),
                     3 | 4 => self.ours(true, method == 3, &masks, ctx),
                     _ => self.parquet(&selection, RowSelectionPolicy::Selectors),
                 };
@@ -244,14 +248,16 @@ impl Column {
                 black_box(values);
             }
         }
-        let [ours, mask, selectors, scan, views] = samples.map(|mut times| {
+        let [ours, mask, selectors, scan, views, page_views] = samples.map(|mut times| {
             if times.is_empty() {
                 return f64::NAN;
             }
             times.sort_unstable();
             times[times.len() / 2] as f64 / N as f64
         });
-        println!("{label:18} {ours:8.3} {mask:8.3} {selectors:8.3} {scan:8.3} {views:8.3}");
+        println!(
+            "{label:18} {ours:8.3} {mask:8.3} {selectors:8.3} {scan:8.3} {views:8.3} {page_views:8.3}"
+        );
     }
 }
 
@@ -259,7 +265,9 @@ fn main() {
     let session = new_scan_session();
     initialize_session(&session);
     let mut ctx = session.create_execution_ctx();
-    println!("column selection       ScanDAL     Mask Selectors Scan Views (ns/input row)");
+    println!(
+        "column selection       ScanDAL     Mask Selectors Scan ScanViews PageViews (ns/input row)"
+    );
     for (name, strings, entries, nullable) in [
         ("i64", false, 0, false),
         ("i64d200", false, 200, false),

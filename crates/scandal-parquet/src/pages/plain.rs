@@ -331,6 +331,33 @@ impl PlainDecoder {
         Ok(cursor.has_non_inlined)
     }
 
+    #[inline]
+    fn selected_spans(
+        bits: &BitBuffer,
+        mut advance: impl FnMut(usize, usize) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        let mut full = 0;
+        for (i, mut word) in bits.chunks().iter_padded().enumerate() {
+            if word == u64::MAX {
+                full += 64;
+                continue;
+            }
+            let row = 64 * i;
+            if full != 0 {
+                advance(row - full, full)?;
+                full = 0;
+            }
+            while word != 0 {
+                advance(row + word.trailing_zeros() as usize, 1)?;
+                word &= word - 1;
+            }
+        }
+        if full != 0 {
+            advance(bits.len() - full, full)?;
+        }
+        Ok(())
+    }
+
     /// Validate across gaps first. Only invalid spans need another walk
     /// with validation restricted to the live strings.
     pub(super) fn append_selected_views(
@@ -353,28 +380,28 @@ impl PlainDecoder {
                 .all(|r| r.first_chunk() == Some(header))
             && (!check_utf8 || Self::is_valid_utf8_slice(buffer))
         {
-            for (slot, i) in views
-                .spare_capacity_mut()
-                .iter_mut()
-                .zip(bits.set_indices())
-            {
+            let dst = views.spare_capacity_mut();
+            let mut written = 0;
+            bits.for_each_set_index(|i| {
                 let offset = i * stride + 4;
                 let prefix = &buffer[offset..];
-                slot.write(BinaryView::new_ref(
+                dst[written].write(BinaryView::new_ref(
                     len,
                     [prefix[0], prefix[1], prefix[2], prefix[3]],
                     buf_index,
-                    u32::try_from(offset)?,
+                    u32::try_from(offset).unwrap_or(u32::MAX),
                 ));
-            }
-            // SAFETY: set_indices yielded exactly true_count positions.
-            unsafe { views.set_len(base + mask.true_count()) };
+                written += 1;
+            });
+            // SAFETY: every slot below written was initialized above.
+            unsafe { views.set_len(base + written) };
             return Ok(true);
         }
         let decode = |views: &mut BufferMut<BinaryView>, include_gaps: bool| {
             let mut cursor = PlainByteArrays::new(buffer, check_utf8);
             let mut pos = 0;
-            let mut advance = |target: usize, count: usize| -> VortexResult<()> {
+            let advance = |row: usize, count: usize| -> VortexResult<()> {
+                let target = start + row;
                 if target > pos {
                     if !include_gaps {
                         cursor.validate_run(cursor.offset)?;
@@ -395,25 +422,7 @@ impl PlainDecoder {
                 pos = target + count;
                 Ok(())
             };
-            let mut full = 0;
-            for (i, mut word) in bits.chunks().iter_padded().enumerate() {
-                if word == u64::MAX {
-                    full += 64;
-                    continue;
-                }
-                let row = start + 64 * i;
-                if full != 0 {
-                    advance(row - full, full)?;
-                    full = 0;
-                }
-                while word != 0 {
-                    advance(row + word.trailing_zeros() as usize, 1)?;
-                    word &= word - 1;
-                }
-            }
-            if full != 0 {
-                advance(start + bits.len() - full, full)?;
-            }
+            Self::selected_spans(&bits, advance)?;
             cursor.validate_run(cursor.offset)?;
             Ok(cursor.has_non_inlined)
         };

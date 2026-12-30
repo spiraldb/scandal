@@ -161,7 +161,17 @@ struct Indexed<'a, T, F> {
 impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_, T, F> {
     fn skip_unselected(&mut self, count: usize) -> bool {
         let dest = &mut self.dest;
-        if count > dest.selection.len() - dest.row || selected(dest.selection, dest.row, count) != 0
+        let Mask::Values(values) = dest.selection else {
+            return false;
+        };
+        if count > dest.selection.len() - dest.row
+            || values
+                .bit_buffer()
+                .as_view()
+                .slice(dest.row..dest.row + count)
+                .chunks()
+                .iter_padded()
+                .any(|w| w != 0)
         {
             return false;
         }

@@ -315,6 +315,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
         Field::new("i16_all_valid", DataType::Int16, true),
         Field::new("f64_opt", DataType::Float64, true),
         Field::new("bool_opt", DataType::Boolean, true),
+        Field::new("utf8_req", DataType::Utf8, false),
         Field::new("utf8_opt", DataType::Utf8, true),
         Field::new("dec12_2", DataType::Decimal128(12, 2), true),
     ]));
@@ -326,6 +327,9 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
             Arc::new(i16_all_valid),
             Arc::new(f64_opt),
             Arc::new(bool_opt),
+            Arc::new(StringArray::from_iter_values(
+                utf8_opt.iter().map(|s| s.unwrap_or("λ")),
+            )),
             Arc::new(utf8_opt),
             Arc::new(dec_arr),
         ],
@@ -338,6 +342,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
         DType::Primitive(PType::I16, Nullability::Nullable),
         DType::Primitive(PType::F64, Nullability::Nullable),
         DType::Bool(Nullability::Nullable),
+        DType::Utf8(Nullability::NonNullable),
         DType::Utf8(Nullability::Nullable),
         DType::Decimal(DecimalDType::new(12, 2), Nullability::Nullable),
     ];
