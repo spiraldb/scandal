@@ -198,6 +198,15 @@ impl ZoneTable {
         indices.map(move |i| {
             #[cfg(test)]
             crate::tests::work::ZONES.set(crate::tests::work::ZONES.get() + 1);
+            let counts = Zone {
+                null_count: self.null_count.as_ref().and_then(|c| c[i]),
+                nan_count: self.nan_count.as_ref().and_then(|c| c[i]),
+                ..Zone::default()
+            };
+            // A zone with no values has no extrema to materialize.
+            if counts.null_count == Some(self.zone_len(i)) {
+                return Ok(counts);
+            }
             Ok(Zone {
                 min: min
                     .as_mut()
@@ -210,9 +219,7 @@ impl ZoneTable {
                     .transpose()?
                     .filter(|s| !s.is_null())
                     .map(InclusiveUpper),
-                null_count: self.null_count.as_ref().and_then(|c| c[i]),
-                nan_count: self.nan_count.as_ref().and_then(|c| c[i]),
-                ..Zone::default()
+                ..counts
             })
         })
     }
