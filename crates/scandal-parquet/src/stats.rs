@@ -36,37 +36,6 @@ use crate::pages::PageIndex;
 
 type Arrow<T> = Result<T, parquet::errors::ParquetError>;
 
-impl Chunk {
-    /// The signed integer bounds are unscaled, like the stored decimal.
-    /// Legacy signed and type-defined order agree on these signed integers.
-    /// Both bounds must enclose the data but neither need occur in it.
-    pub(crate) fn proves_decimal_precision(&self) -> bool {
-        let DType::Decimal(dtype, _) = &self.dtype else {
-            return false;
-        };
-        let limit = 10_i128
-            .checked_pow(u32::from(dtype.precision()))
-            .unwrap_or(i128::MAX);
-        let bounds = match self.meta().statistics() {
-            Some(Statistics::Int32(s)) => s
-                .min_opt()
-                .zip(s.max_opt())
-                .map(|(&a, &b)| (i128::from(a), i128::from(b))),
-            Some(Statistics::Int64(s)) => s
-                .min_opt()
-                .zip(s.max_opt())
-                .map(|(&a, &b)| (i128::from(a), i128::from(b))),
-            _ => None,
-        };
-        bounds.is_some_and(|(lo, hi)| -limit < lo && lo <= hi && hi < limit)
-            && ParquetStatsExtractor::has_sound_bounds(
-                &self.footer.schema,
-                &self.footer.metadata,
-                self.leaf,
-            )
-    }
-}
-
 /// How to read the statistics of one leaf column.
 pub(crate) struct Column<'a> {
     footer: &'a Footer,

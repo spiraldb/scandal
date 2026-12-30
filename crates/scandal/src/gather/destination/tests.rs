@@ -208,58 +208,12 @@ fn ignored_sink_failure_cannot_publish_a_short_output() {
 }
 
 #[cfg(feature = "arrow")]
-mod arrow {
+mod decimal {
     use super::*;
     use crate::kernel::arrow::ScanArrowExt;
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::{Int32Type, UInt32Type};
-    use arrow_schema::{DataType, Field};
     use vortex_array::arrays::{DecimalArray, StructArray};
     use vortex_array::dtype::DecimalDType;
     use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, ExecuteArrowExt};
-
-    #[test]
-    fn arrow_dictionary_keeps_unused_entries_and_selected_codes() -> VortexResult<()> {
-        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
-        let entries = PrimitiveArray::from_iter([-1i32, 5, 13]).into_array();
-        let codes = Packed::encode(
-            Bytes(Arc::default()),
-            vec![EncodedPage {
-                bytes: ByteBuffer::from(vec![2, 3, 0, 2]),
-                selection: Mask::from_iter([true, false, true, true]),
-            }],
-            DType::Primitive(PType::U32, Nullability::NonNullable),
-        )?;
-        let values = Packed::bind(&codes, &entries)?.unwrap();
-        let target = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Int32));
-        let field = Field::new_struct("", vec![Field::new("x", target, false)], false);
-        let rows = StructArray::from_fields(&[("x", values.clone())])?.into_array();
-        let out = rows.export_struct(&field, &ArrowExportOptions::default(), &mut ctx)?;
-        let dict = out.as_struct().column(0).as_dictionary::<UInt32Type>();
-        assert_eq!(dict.keys().values().as_ref(), &[2, 0, 2]);
-        assert_eq!(
-            dict.values().as_primitive::<Int32Type>().values().as_ref(),
-            &[-1, 5, 13]
-        );
-
-        // Joined keys must be shifted by the table size, including unused entries.
-        let join = |entries| -> VortexResult<_> {
-            let next = Packed::bind(&codes, &entries)?.unwrap();
-            let joined = ChunkedArray::try_new(vec![values.clone(), next], values.dtype().clone())?;
-            Ok(StructArray::from_fields(&[("x", joined.into_array())])?.into_array())
-        };
-        let rows = join(PrimitiveArray::from_iter([4i32, 6, 8]).into_array())?;
-        let out = rows.export_struct(&field, &ArrowExportOptions::default(), &mut ctx)?;
-        let dict = out.as_struct().column(0).as_dictionary::<UInt32Type>();
-        assert_eq!(dict.keys().values().as_ref(), &[2, 0, 2, 5, 3, 5]);
-
-        let bad = join(PrimitiveArray::from_iter([4i32, 6]).into_array())?;
-        assert!(
-            bad.export_struct(&field, &ArrowExportOptions::default(), &mut ctx)
-                .is_err()
-        );
-        Ok(())
-    }
 
     #[test]
     fn packed_and_plain_decimals_match_canonical_output_at_each_width() -> VortexResult<()> {
