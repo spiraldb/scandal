@@ -583,7 +583,7 @@ impl Codec for Pages {
             return Ok(ChunkedArray::try_new(chunks, self.dtype.clone())?.into_array());
         }
         let out = acc.unwrap_or_else(|| PageAccumulator::new(layout, selected, ctx.allocator()));
-        chunk.promote(out.finish(&chunk.dtype, None)?)
+        chunk.promote(out.finish_chunk(chunk)?)
     }
 }
 
