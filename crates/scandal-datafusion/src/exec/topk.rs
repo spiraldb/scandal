@@ -67,7 +67,7 @@ fn attach(
             || scan.limit.is_some()
             || scan.skip != 0
             || scan.top_n.is_some()
-            || !scan.dynamic.is_empty()
+            || (!merged && !scan.dynamic.is_empty())
             || scan.filters.iter().any(|p| p.has_residual())
         {
             return Ok(None);
@@ -92,6 +92,10 @@ fn attach(
                     return Ok(None);
                 }
                 let mut next = scan.fresh();
+                // FilterPushdown(Post) already forwarded the sort's own
+                // dynamic bound through the final merge. Only the scan
+                // should supply a cutoff while observing partial groups.
+                next.dynamic.clear();
                 next.top_n = Some(TopN {
                     keys: prefix,
                     complete: false,
