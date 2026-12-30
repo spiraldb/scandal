@@ -2,7 +2,7 @@
 
 Most of the logic in a file format's reader isn't specific to the format. Only Parquet needs to know how to decode a Parquet page. Whether that page is worth reading, which filter to evaluate first, and what else to fetch while we wait are questions that every format raises, and that can be answered once.
 
-ScanDAL, the scanning data access layer, is a library for that shared part of a reader. An engine adds it as a single table source and can read Parquet, Vortex, Lance, DuckDB and Arrow files, as well as Iceberg, Delta and Lance tables. If the engine already has a Parquet reader it likes, it can keep it, and use ScanDAL for the rest.
+ScanDAL, the scanning data access layer, is a library for that shared part of a reader. It is meant to be the only one an engine needs. A single table source reads Parquet, Vortex, Lance, DuckDB and Arrow files, as well as Iceberg, Delta and Lance tables, and each format added to ScanDAL later arrives in the engine without another integration.
 
 Adding a format is a small job, because so little of it is left. We wrote an example format with dictionaries, lists, deletes and page indexes. Its reader is about 550 lines of Rust, decoders included, and once registered it can be queried from both DuckDB and DataFusion.
 
@@ -85,7 +85,7 @@ loop {
 
 This is enough for one thread with blocking reads. An engine with more threads gives each of them a worker, and wakes them as reads complete. DuckDB's morsel-driven pipelines, DataFusion's streams on Tokio and Polars' streaming engine all run the same scan in this way. Batches are exported as Arrow, and a C API serves engines that aren't written in Rust.
 
-The query can be as simple as a list of columns. Filters that an engine can't translate stay in the engine, and aggregates, Top-N, join filters and `UNNEST` can be handed over one at a time. Our integrations with DataFusion and DuckDB hand over nearly everything, and are 10,000 and 20,000 lines as a result. A fallback needs very little of that. [Embed it in an engine](extend/engine.md) starts from the loop above.
+The query can be as simple as a list of columns. Filters that an engine can't translate stay in the engine, and aggregates, Top-N, join filters and `UNNEST` can be handed over one at a time. Our integrations with DataFusion and DuckDB hand over nearly everything, and are 10,000 and 20,000 lines as a result. A first version needs very little of that, and can run beside the readers an engine already has until it replaces them. [Embed it in an engine](extend/engine.md) starts from the loop above.
 
 The engine needn't speak SQL. A training loop reads shuffled rows, and knows the next few batches in advance. ScanDAL accepts several batches of row positions at once, decodes a page only once for all the batches that need it, and returns the rows in the order requested.
 
