@@ -4,10 +4,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::PageValidity;
+use super::vortex_page::PageValues;
 use crate::metadata::pq_err;
+use arrow_array::Array;
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, BooleanArray};
-use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use bytes::Bytes;
 use parquet::arrow::array_reader::{
@@ -27,11 +27,9 @@ use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::convert::from_arrow_dyn;
-use vortex_buffer::{Alignment, Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
+use vortex_buffer::{Alignment, Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
-
-use scandal::plan::RowSet;
 
 use super::decompress::{
     ColMetaHandle, FastSequentialPageReader, PageRangePlanner, PageStream, SparseChunkReader,
@@ -117,15 +115,6 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
                 .map_err(|e| ParquetError::General(format!("RowGroup row count overflow: {e}")))?;
             let seq = SerializedPageReader::new(reader, meta, total_rows, None)?;
             Ok(Self::Sequential { reader: seq })
-        }
-    }
-
-    /// Returns the encoding of the next unread page when already parsed without decompressing.
-    #[inline]
-    pub(crate) fn peek_next_encoding(&mut self) -> Option<Encoding> {
-        match self {
-            Self::FastSequential(reader) => reader.peek_next_encoding(),
-            Self::Indexed { .. } | Self::Sequential { .. } => None,
         }
     }
 
@@ -326,78 +315,6 @@ impl Iterator for SingleChunkPageIterator {
 }
 
 impl PageIterator for SingleChunkPageIterator {}
-
-/// Zero-syscall single-column page source backed by [`SparseChunkReader`] +
-/// [`PooledColumnPageReader`] (`ThreadCodecPool` + `PageBufferPool`).
-pub(crate) struct SingleColumnRowGroup<'a> {
-    reader: Arc<SparseChunkReader>,
-    pub(crate) col_meta: &'a Arc<ColumnChunkMetaData>,
-    file_len: u64,
-    pub(crate) rg_rows: u64,
-    sound_locs: Option<Arc<[PageLocation]>>,
-    start_page_idx: usize,
-    pub(crate) first_needed_row: u64,
-    pub(crate) last_needed_row: u64,
-    pub(crate) window_range: Range<u64>,
-}
-
-impl<'a> SingleColumnRowGroup<'a> {
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        reader: Arc<SparseChunkReader>,
-        col_meta: &'a Arc<ColumnChunkMetaData>,
-        file_len: u64,
-        rg_rows: u64,
-        sound_locs: Option<Arc<[PageLocation]>>,
-        start_page_idx: usize,
-        first_needed_row: u64,
-        last_needed_row: u64,
-        window_range: Range<u64>,
-    ) -> Self {
-        Self {
-            reader,
-            col_meta,
-            file_len,
-            rg_rows,
-            sound_locs,
-            start_page_idx,
-            first_needed_row,
-            last_needed_row,
-            window_range,
-        }
-    }
-
-    pub(crate) fn page_reader_borrowed(
-        &self,
-    ) -> ParquetResult<PooledColumnPageReader<&ColumnChunkMetaData>> {
-        PooledColumnPageReader::try_new_with_window(
-            Arc::clone(&self.reader),
-            self.col_meta.as_ref(),
-            self.file_len,
-            self.rg_rows,
-            self.sound_locs.as_ref(),
-            self.start_page_idx,
-            self.last_needed_row,
-            true,
-        )
-    }
-
-    fn page_iterator(&self) -> ParquetResult<Box<dyn PageIterator>> {
-        let page_reader = PooledColumnPageReader::try_new_with_window(
-            Arc::clone(&self.reader),
-            ColMetaHandle::Shared(Arc::clone(self.col_meta)),
-            self.file_len,
-            self.rg_rows,
-            self.sound_locs.as_ref(),
-            self.start_page_idx,
-            self.last_needed_row,
-            true,
-        )?;
-        Ok(Box::new(SingleChunkPageIterator {
-            reader: Some(Box::new(page_reader)),
-        }))
-    }
-}
 
 /// Maps `(descr, dtype)` to the optimal Arrow target `DataType` for `ArrayReader`.
 pub(super) fn target_arrow_type_for_flat_column(
@@ -661,228 +578,42 @@ pub(crate) fn fixed_size_binary_to_varbin(
     Ok(unsafe { VarBinArray::new_unchecked(offsets_arr, bytes, bin_dt, validity) }.into_array())
 }
 
-/// Decodes selected rows with the native page decoders, falling back to the
-/// Arrow array reader over [`SingleColumnRowGroup`].
-#[expect(clippy::too_many_arguments)]
-pub fn try_decode_flat_column_via_array_reader(
-    allocator: &BufferAllocatorRef,
-    col_meta: &Arc<ColumnChunkMetaData>,
-    descr: &ColumnDescPtr,
+/// Read a whole flat chunk when the physical layout or encoding needs parquet-rs.
+pub(crate) fn decode_whole(
+    meta: &ColumnChunkMetaData,
     dtype: &DType,
     file_len: u64,
-    rg_rows: u64,
-    locations: Option<&Arc<[PageLocation]>>,
-    window_range: &Range<u64>,
-    rows: &RowSet,
-    slices: &[(Range<u64>, Bytes)],
-) -> VortexResult<Option<ArrayRef>> {
-    if descr.max_rep_level() != 0 || descr.max_def_level() > 1 {
-        return Ok(None);
-    }
-    let Some(arrow_target) = target_arrow_type_for_flat_column(descr, dtype) else {
-        return Ok(None);
-    };
-
-    let len = window_range
-        .end
-        .min(rg_rows)
-        .saturating_sub(window_range.start);
-    let selected = rows.intersect(&RowSet::from_range(0..len));
-    let Some(bounds) = selected.bounds() else {
-        return Ok(Some(vortex_array::Canonical::empty(dtype).into_array()));
-    };
-    let first_needed_row = window_range.start + bounds.start;
-    let last_needed_row = window_range.start + bounds.end;
-    let total_selected = usize::try_from(selected.len())?;
-    let sound_locs = locations.map(AsRef::as_ref);
-
-    // When `OffsetIndex` is sound, jump directly to the first page covering `first_needed_row` in O(log P)!
-    let (start_page_idx, base_row_offset) = if let Some(locs) = sound_locs {
-        let idx = locs
-            .partition_point(|l| u64::try_from(l.first_row_index).unwrap_or(0) <= first_needed_row)
-            .saturating_sub(1);
-        let base = locs
-            .get(idx)
-            .and_then(|l| u64::try_from(l.first_row_index).ok())
-            .unwrap_or(0);
-        (idx, base)
-    } else {
-        (0, 0)
-    };
-
-    let reader = Arc::new(SparseChunkReader::from_slices(file_len, slices)?);
-
-    let single_rg = SingleColumnRowGroup::new(
+    rows: u64,
+    range: Range<u64>,
+    raw: Bytes,
+) -> VortexResult<ArrayRef> {
+    let column = meta.column_descr_ptr();
+    let target = target_arrow_type_for_flat_column(&column, dtype)
+        .ok_or_else(|| vortex_err!("unsupported Parquet leaf {dtype}"))?;
+    let reader = Arc::new(SparseChunkReader::from_slices(file_len, &[(range, raw)])?);
+    let pages = PooledColumnPageReader::try_new_with_window(
         reader,
-        col_meta,
+        ColMetaHandle::Shared(Arc::new(meta.clone())),
         file_len,
-        rg_rows,
-        locations.cloned(),
-        start_page_idx,
-        first_needed_row,
-        last_needed_row,
-        window_range.clone(),
-    );
-
-    if let Some(array) = single_rg.decode_vortex_pages(
-        allocator,
-        dtype,
-        descr.physical_type(),
-        descr.type_length(),
-        descr.max_def_level(),
         rows,
-        base_row_offset,
-        total_selected,
-    )? {
-        return Ok(Some(array));
-    }
-
-    let span = usize::try_from(bounds.end - bounds.start)?;
-    let arrow_arr = if (sound_locs.is_some() || selected.is_bitmap())
-        && selected.run_count() > max_direct_runs(span) as u64
-    {
-        read_selected_pages(&single_rg, descr, arrow_target, &selected, base_row_offset)?
-    } else {
-        let runs = selected.shifted_forward(window_range.start)?.to_runs_vec();
-        read_spans_via_array_reader(
-            &single_rg,
-            descr,
-            arrow_target,
-            base_row_offset,
-            &runs,
-            total_selected,
-        )?
+        None,
+        0,
+        rows,
+        true,
+    )
+    .map_err(pq_err)?;
+    let iter = SingleChunkPageIterator {
+        reader: Some(Box::new(pages)),
     };
-
+    let n = usize::try_from(rows)?;
+    let mut reader = leaf_reader(Box::new(iter), Arc::clone(&column), target, n.max(1))?;
+    let array = reader.next_batch(n).map_err(pq_err)?;
     vortex_ensure!(
-        arrow_arr.len() == total_selected,
-        "ArrayReader returned {} rows, expected {total_selected}",
-        arrow_arr.len()
+        array.len() == n,
+        "ArrayReader returned {} rows, expected {n}",
+        array.len()
     );
-
-    let vortex_arr = convert_arrow_to_vortex(arrow_arr, descr, dtype)?;
-    Ok(Some(vortex_arr))
-}
-
-/// Reads each `[start .. end)` span in `spans` starting from `base_row_offset` via a single
-/// `ArrayReader`, skipping untouched gaps between spans.
-fn read_spans_via_array_reader(
-    single_rg: &SingleColumnRowGroup<'_>,
-    descr: &ColumnDescPtr,
-    arrow_target: ArrowDataType,
-    base_row_offset: u64,
-    spans: &[Range<u64>],
-    total_rows: usize,
-) -> VortexResult<arrow_array::ArrayRef> {
-    let pages = single_rg.page_iterator().map_err(pq_err)?;
-    let mut array_reader = leaf_reader(pages, Arc::clone(descr), arrow_target, total_rows.max(1))?;
-    let mut row_cursor = base_row_offset;
-    for span in spans {
-        if span.start > row_cursor {
-            let gap = usize::try_from(span.start - row_cursor)?;
-            let skipped = array_reader.skip_records(gap).map_err(pq_err)?;
-            vortex_ensure!(skipped == gap, "skipped {skipped} of {gap} Parquet rows");
-        }
-        let count = usize::try_from(span.end - span.start)?;
-        if count != 0 {
-            let read = array_reader.read_records(count).map_err(pq_err)?;
-            vortex_ensure!(read == count, "read {read} of {count} Parquet rows");
-        }
-        row_cursor = span.end;
-    }
-    array_reader.consume_batch().map_err(pq_err)
-}
-
-/// Skip gaps of untouched pages and apply the same selection to the
-/// loaded rows regardless of how the row set is represented.
-fn read_selected_pages(
-    single_rg: &SingleColumnRowGroup<'_>,
-    descr: &ColumnDescPtr,
-    arrow_target: ArrowDataType,
-    rows: &RowSet,
-    base_row_offset: u64,
-) -> VortexResult<arrow_array::ArrayRef> {
-    let first_needed_row = single_rg.first_needed_row;
-    let last_needed_row = single_rg.last_needed_row;
-    let window_range = &single_rg.window_range;
-    let sound_locs = single_rg.sound_locs.as_deref();
-    let start_page_idx = single_rg.start_page_idx;
-    let rg_rows = single_rg.rg_rows;
-    let clusters: Vec<Range<u64>> = if let Some(locs) = sound_locs {
-        let mut out: Vec<Range<u64>> = Vec::new();
-        for (offset, loc) in locs[start_page_idx..].iter().enumerate() {
-            let p_start = u64::try_from(loc.first_row_index).unwrap_or(0);
-            if p_start >= last_needed_row {
-                break;
-            }
-            let p_end = locs
-                .get(start_page_idx + offset + 1)
-                .and_then(|next| u64::try_from(next.first_row_index).ok())
-                .unwrap_or(rg_rows);
-            let c_start = p_start.max(first_needed_row);
-            let c_end = p_end.min(last_needed_row);
-            if c_start >= c_end {
-                continue;
-            }
-            let local_span = (c_start - window_range.start)..(c_end - window_range.start);
-            if rows.overlaps_range(local_span) {
-                if let Some(last) = out.last_mut()
-                    && last.end == c_start
-                {
-                    last.end = c_end;
-                } else {
-                    out.push(c_start..c_end);
-                }
-            }
-        }
-        out
-    } else {
-        std::iter::once(first_needed_row..last_needed_row).collect()
-    };
-
-    let total_cluster_rows: usize = clusters
-        .iter()
-        .map(|c| usize::try_from(c.end - c.start).unwrap_or(0))
-        .sum();
-    let unfiltered = read_spans_via_array_reader(
-        single_rg,
-        descr,
-        arrow_target,
-        base_row_offset,
-        &clusters,
-        total_cluster_rows,
-    )?;
-
-    let bool_buf = if clusters.len() == 1 {
-        let c = &clusters[0];
-        let c_len = usize::try_from(c.end - c.start).unwrap_or(0);
-        let c_local = (c.start - window_range.start)..(c.end - window_range.start);
-        let bit_buf = rows.slice_to_mask(c_local).map_or_else(
-            || vortex_buffer::BitBuffer::new_unset(c_len),
-            |m| m.to_bit_buffer(),
-        );
-        BooleanBuffer::from(bit_buf)
-    } else {
-        let mut bit_builder = vortex_buffer::BitBufferMut::with_capacity(total_cluster_rows);
-        for c in &clusters {
-            let c_len = usize::try_from(c.end - c.start).unwrap_or(0);
-            let c_local = (c.start - window_range.start)..(c.end - window_range.start);
-            match rows.slice_to_mask(c_local) {
-                Some(m) => bit_builder.append_buffer(&m.to_bit_buffer()),
-                None => bit_builder.append_n(false, c_len),
-            }
-        }
-        BooleanBuffer::from(bit_builder.freeze())
-    };
-
-    arrow_select::filter::filter(unfiltered.as_ref(), &BooleanArray::from(bool_buf))
-        .map_err(|e| vortex_err!("arrow_select::filter failed: {e}"))
-}
-
-// Keep small selections direct. Otherwise target parquet-rs Auto's
-// 32 rows per selector, counting a skip and a read per run.
-fn max_direct_runs(span: usize) -> usize {
-    (span / 64).max(16)
+    convert_arrow_to_vortex(array, &column, dtype)
 }
 
 fn leaf_reader(
@@ -947,10 +678,9 @@ pub(crate) fn decode_payload(
     descr: &ColumnDescPtr,
     dtype: &DType,
     encoding: Encoding,
-    bytes: Bytes,
-    validity: &PageValidity,
+    values: PageValues,
 ) -> VortexResult<ArrayRef> {
-    let n = validity.present_count();
+    let n = values.validity.present_count();
     let target = target_arrow_type_for_flat_column(descr, dtype)
         .ok_or_else(|| vortex_err!("unsupported Parquet leaf {dtype}"))?;
     let column = Arc::new(ColumnDescriptor::new(
@@ -960,7 +690,7 @@ pub(crate) fn decode_payload(
         descr.path().clone(),
     ));
     let page = Page::DataPage {
-        buf: bytes,
+        buf: values.bytes,
         num_values: u32::try_from(n)?,
         encoding,
         def_level_encoding: Encoding::RLE,
@@ -973,7 +703,7 @@ pub(crate) fn decode_payload(
     let mut reader = leaf_reader(Box::new(pages), column, target, n.max(1))?;
     let mut array = reader.next_batch(n).map_err(pq_err)?;
     vortex_ensure!(array.len() == n, "short Parquet payload");
-    if let PageValidity::Nullable { valid, .. } = validity {
+    if let PageValidity::Nullable { valid, .. } = values.validity {
         // A required child still occupies a slot beneath a null struct.
         let mut at = 0;
         let indices = arrow_array::UInt32Array::from_iter(valid.iter().map(|present| {
@@ -986,5 +716,5 @@ pub(crate) fn decode_payload(
         }));
         array = arrow_select::take::take(&array, &indices, None)?;
     }
-    convert_arrow_to_vortex(array, descr, dtype)
+    convert_arrow_to_vortex(array, descr, dtype)?.slice(values.rows)
 }

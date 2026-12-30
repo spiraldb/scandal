@@ -1065,16 +1065,6 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
         Some(hdr)
     }
 
-    /// Returns the encoding of the next unread page from the cached Thrift header without
-    /// decompressing its payload.
-    #[inline]
-    pub(crate) fn peek_next_encoding(&mut self) -> Option<Encoding> {
-        if self.fallback.is_some() || self.at_eof() {
-            return None;
-        }
-        self.peek_header().map(|h| h.encoding())
-    }
-
     pub(crate) fn get_next_page(&mut self) -> Result<Option<Page>, ParquetError> {
         if let Some(fb) = &mut self.fallback {
             return fb.get_next_page();

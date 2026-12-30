@@ -1,4 +1,5 @@
 //! Decode dictionary codes for the selected rows.
+use super::PageValues;
 use crate::pages::{HybridRleDecoder, PageValidity};
 use vortex_buffer::filter::append_filtered;
 use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef, BufferMut};
@@ -26,13 +27,8 @@ fn unpack(encoded: &[u8], count: usize, scratch: &mut BufferMut<u32>) -> VortexR
 
 /// The engine validates codes when it binds the separately decoded dictionary.
 /// Appends the codes of selected rows of one dictionary-encoded page. Null rows get code zero.
-#[expect(clippy::too_many_arguments)]
-pub fn append_dict_codes(
-    encoded: &[u8],
-    page_rows: usize,
-    page_valid: &PageValidity,
-    slice_offset: usize,
-    slice_len: usize,
+pub(crate) fn append_dict_codes(
+    page: &PageValues,
     mask: Option<&Mask>,
     expected_count: usize,
     allocator: &BufferAllocatorRef,
@@ -40,6 +36,11 @@ pub fn append_dict_codes(
     scratch: &mut BufferMut<u32>,
     validity: &mut Option<BitBufferMut>,
 ) -> VortexResult<()> {
+    let encoded = &page.bytes;
+    let page_valid = &page.validity;
+    let page_rows = page_valid.logical_len();
+    let slice_offset = page.rows.start;
+    let slice_len = page.rows.len();
     let selected = mask.map_or(slice_len, Mask::true_count);
     if selected == 0 {
         return Ok(());

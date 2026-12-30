@@ -3,15 +3,16 @@
 
 use std::mem::MaybeUninit;
 
-use bytes::{Buf, Bytes};
-use parquet::basic::Encoding;
-use parquet::column::page::Page;
+use bytes::Bytes;
 use parquet::util::bit_util::BitPacking;
-use scandal::destination::{Destination, IndexSink, IndexStream};
+#[cfg(test)]
+use scandal::destination::Destination;
+use scandal::destination::{IndexSink, IndexStream};
 #[cfg(test)]
 use vortex_buffer::Buffer;
 use vortex_buffer::{BitBuffer, BufferMut, ByteBuffer, ByteBufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+#[cfg(test)]
 use vortex_mask::Mask;
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
@@ -30,7 +31,7 @@ pub enum PageValidity {
 }
 
 impl PageValidity {
-    fn from_bits(valid: BitBuffer, present_count: usize) -> Self {
+    pub(super) fn from_bits(valid: BitBuffer, present_count: usize) -> Self {
         if valid.len() == present_count {
             Self::AllValid(present_count)
         } else {
@@ -66,94 +67,6 @@ impl PageValidity {
     #[must_use]
     pub const fn is_all_present(&self) -> bool {
         matches!(self, Self::NonNullable(_) | Self::AllValid(_))
-    }
-}
-
-/// Splits a decompressed flat Parquet `Page` into `(value_bytes, PageValidity)`.
-#[derive(Debug, Default)]
-pub struct DefLevelSplitter;
-
-impl DefLevelSplitter {
-    /// Consume the level prefix in place. Only an explicit bitmap needs
-    /// to share ownership of the page with the remaining values.
-    pub fn split_flat_page(page: Page, max_def_level: i16) -> VortexResult<(Bytes, PageValidity)> {
-        vortex_ensure!(
-            (0..=1).contains(&max_def_level),
-            "Flat Parquet page decoder requires max_def_level in 0..=1, got {max_def_level}"
-        );
-        let count = usize::try_from(page.num_values())?;
-        let (mut buf, end, expected) = match page {
-            Page::DictionaryPage { buf, .. } => return Ok((buf, PageValidity::NonNullable(count))),
-            Page::DataPage {
-                mut buf,
-                def_level_encoding,
-                ..
-            } => {
-                if max_def_level == 0 {
-                    return Ok((buf, PageValidity::NonNullable(count)));
-                }
-                match def_level_encoding {
-                    Encoding::RLE => {
-                        let len = buf.try_get_u32_le().map_err(|_| {
-                            vortex_err!("Truncated Parquet v1 RLE definition-level length")
-                        })?;
-                        (buf, usize::try_from(len)?, None)
-                    }
-                    #[allow(deprecated)]
-                    Encoding::BIT_PACKED => {
-                        // Legacy levels start in the high bit of each byte.
-                        let len = count.div_ceil(8);
-                        let levels = buf
-                            .get(..len)
-                            .ok_or_else(|| vortex_err!("Truncated BIT_PACKED definition levels"))?;
-                        let bytes = levels.iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
-                        let valid = BitBuffer::new(ByteBuffer::from(bytes), count);
-                        let present = valid.count_range(0, count);
-                        buf.advance(len);
-                        return Ok((buf, PageValidity::from_bits(valid, present)));
-                    }
-                    other => vortex_bail!("Unsupported v1 definition-level encoding {other:?}"),
-                }
-            }
-            Page::DataPageV2 {
-                buf,
-                num_values,
-                num_rows,
-                num_nulls,
-                def_levels_byte_len,
-                rep_levels_byte_len,
-                ..
-            } => {
-                vortex_ensure!(
-                    rep_levels_byte_len == 0,
-                    "Nested DataPageV2 (rep_levels_byte_len={rep_levels_byte_len}) reached flat decoder"
-                );
-                vortex_ensure!(
-                    num_rows == num_values && num_nulls <= num_values,
-                    "Invalid DataPageV2 counts"
-                );
-                if max_def_level == 0 {
-                    vortex_ensure!(
-                        num_nulls == 0 && def_levels_byte_len == 0,
-                        "Invalid required DataPageV2 counts"
-                    );
-                    return Ok((buf, PageValidity::NonNullable(count)));
-                }
-                (
-                    buf,
-                    usize::try_from(def_levels_byte_len)?,
-                    Some(usize::try_from(num_values - num_nulls)?),
-                )
-            }
-        };
-        vortex_ensure!(end <= buf.len(), "Definition levels exceed page buffer");
-        let validity = HybridRleDecoder::decode_bool_levels(&buf, end, count)?;
-        vortex_ensure!(
-            expected.is_none_or(|n| n == validity.present_count()),
-            "DataPageV2 null count disagrees with definition levels"
-        );
-        buf.advance(end);
-        Ok((buf, validity))
     }
 }
 
@@ -354,6 +267,7 @@ impl HybridRleDecoder {
         u32::unpack_batch(block, codes, width);
     }
 
+    #[cfg(test)]
     pub(super) fn expand_fixed<T: Copy + 'static>(
         input: &[u8],
         width: u8,
