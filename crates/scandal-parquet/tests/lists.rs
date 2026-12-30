@@ -26,13 +26,14 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
-use parquet::basic::Compression;
+use parquet::basic::{Compression, Encoding};
+use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use scandal::kernel::RowSet;
 use scandal::plan::{AggRequest, Emit};
 use scandal::plan::{Cell, Children, Plan, Shape};
 use scandal::scan::{Query, Wanted};
-use scandal_parquet::open;
+use scandal_parquet::{data_page_encodings, open};
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::sum::Sum;
@@ -68,7 +69,18 @@ fn table(
         );
         arrow_cast::cast(&values, dtype).unwrap()
     } else {
-        common::column(rng, dtype, count, nulls[1])
+        let source = match dtype {
+            DataType::Int16 => &DataType::Int8,
+            DataType::Utf8View | DataType::LargeUtf8 => &DataType::Utf8,
+            DataType::BinaryView | DataType::LargeBinary => &DataType::Binary,
+            _ => dtype,
+        };
+        let column = common::column(rng, source, count, nulls[1]);
+        if source == dtype {
+            column
+        } else {
+            arrow_cast::cast(&column, dtype).unwrap()
+        }
     };
     let item = Arc::new(Field::new("item", values.data_type().clone(), nulls[1]));
     let lists = ListArray::new(
@@ -92,11 +104,18 @@ fn table(
 }
 
 fn write(batch: &RecordBatch, properties: WriterProperties) -> Bytes {
+    write_with_metadata(batch, properties).0
+}
+
+fn write_with_metadata(
+    batch: &RecordBatch,
+    properties: WriterProperties,
+) -> (Bytes, ParquetMetaData) {
     let mut out = vec![];
     let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(properties)).unwrap();
     writer.write(batch).unwrap();
-    writer.close().unwrap();
-    out.into()
+    let metadata = writer.close().unwrap();
+    (out.into(), metadata)
 }
 
 /// The plan of the file with every refinement of a column taken, so that a column is its pages.
@@ -151,7 +170,16 @@ fn lists_in_parts_are_the_lists_of_arrow() {
     let session = scandal::session::new_scan_session();
     let (mut total, mut queries, mut by_page) = (Counts::default(), 0, 0);
     let mut types = common::types();
-    types.extend([DataType::UInt8, DataType::UInt32]);
+    types.extend([
+        DataType::Int16,
+        DataType::UInt8,
+        DataType::UInt32,
+        DataType::Utf8View,
+        DataType::BinaryView,
+        DataType::LargeUtf8,
+        DataType::LargeBinary,
+    ]);
+    let mut mixed = 0;
     for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 60) {
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 40, 300, 3000]);
@@ -174,7 +202,15 @@ fn lists_in_parts_are_the_lists_of_arrow() {
             .set_writer_version(rng.pick(&[WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0]))
             .set_offset_index_disabled(rng.below(3) == 0)
             .build();
-        let file = write(&batch, properties);
+        let (file, metadata) = write_with_metadata(&batch, properties);
+        for group in metadata.row_groups() {
+            let column = group.column(1);
+            if data_page_encodings(column).any(|e| e == Encoding::RLE_DICTIONARY)
+                && data_page_encodings(column).any(|e| e != Encoding::RLE_DICTIONARY)
+            {
+                mixed += 1;
+            }
+        }
         let pages = paged(&file, &mut rng, &session);
         // ScanDAL exposes unannotated fixed-size binary as binary.
         let batch = if matches!(dtype, DataType::FixedSizeBinary(_)) {
@@ -244,7 +280,9 @@ fn lists_in_parts_are_the_lists_of_arrow() {
             }
         }
     }
-    println!("{queries} queries, {by_page} also by page: {total:?}");
+    println!(
+        "{queries} queries, {by_page} also by page, {mixed} chunks with dictionary fallback, {total:?}"
+    );
     assert!(by_page > 0);
 }
 

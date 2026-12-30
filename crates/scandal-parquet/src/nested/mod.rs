@@ -1,6 +1,7 @@
 //! Repetition and definition levels live inside the data pages. A repeated
 //! field has separate parent and element coordinates.
 
+mod indexed;
 mod list;
 mod pages;
 mod streams;
@@ -99,12 +100,6 @@ pub(super) fn plan(
         let end = start + count_arrow_leaves(field.data_type());
         let leaves = &leaves[start..end];
         start = end;
-        let cheapest = leaves
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, i)| metadata.column(**i).compressed_size())
-            .ok_or_else(|| vortex_err!("empty Parquet path"))?
-            .0;
         let schema = footer.metadata.file_metadata().schema_descr();
         let mask = ProjectionMask::leaves(schema, leaves.iter().copied());
         let levels = parquet_to_arrow_field_levels(
@@ -124,7 +119,6 @@ pub(super) fn plan(
             leaves: leaves.into(),
             field: Arc::clone(field),
             dtype: dtype.clone(),
-            anchor: cheapest,
             ancestors,
             flags: if parents.iter().any(|(_, needed)| *needed) {
                 path.len()
@@ -133,9 +127,9 @@ pub(super) fn plan(
             },
             levels,
             chunks,
-            apart: false,
+            apart: None,
         };
-        pack.apart = pack.splittable();
+        pack.apart = list::Split::new(&pack);
         let pack = Arc::new(pack);
         let whole = Window {
             pack: Arc::clone(&pack),
@@ -189,12 +183,11 @@ struct Pack {
     chunks: Vec<Range<u64>>,
     field: FieldRef,
     dtype: DType,
-    anchor: usize,
     ancestors: Vec<Node>,
     flags: usize,
     levels: FieldLevels,
     /// Whether the lists are planned as offsets and elements.
-    apart: bool,
+    apart: Option<list::Split>,
 }
 
 impl Pack {
@@ -224,7 +217,7 @@ impl Window {
     ) -> Columns {
         let rows = self.rows.end - self.rows.start;
         let pack = Arc::clone(&self.pack);
-        if pack.apart {
+        if pack.apart.is_some() {
             let (plan, levels) = self.apart(inputs, ranges, dicts);
             let flags = (0..pack.flags)
                 .map(|depth| streams::Column::flags(levels.clone(), depth, rows))

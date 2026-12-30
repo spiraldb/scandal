@@ -3,25 +3,32 @@
 use std::sync::Arc;
 use vortex_error::VortexExpect;
 
+use crate::pages::array_reader::decode_payload;
 use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
-use crate::pages::vortex_page::decode::finalize_validity;
+use crate::pages::vortex_page::decode::{PageLayout, finalize_validity};
 use crate::pages::vortex_page::dict_array::append_dict_codes;
-use crate::pages::{PageValidity, ParquetDictDecoder};
+use crate::pages::vortex_page::dict_array::dense_codes;
+use crate::pages::{HybridRleDecoder, PageValidity, ParquetDictDecoder};
 use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
+use scandal::destination::{EncodedPage, Packed};
 use scandal::kernel::FILTER_SLACK_BYTES;
 use scandal::plan::{Buffer, Cell, ColumnPlan, Span, Step};
+use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, IntoArray};
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
+use vortex_session::VortexSession;
 
 /// Recipes shared by the pages of a column chunk.
 #[derive(Clone)]
@@ -93,7 +100,7 @@ impl Dictionary {
         meta: &ColumnChunkMetaData,
         dtype: &DType,
         output: &DType,
-        allocator: BufferAllocatorRef,
+        session: &VortexSession,
     ) -> Self {
         // A whole chunk already paid for the bytes. Its dictionary
         // has the same physical identity as a separately read page.
@@ -121,7 +128,7 @@ impl Dictionary {
             Ok(Step::Ready(page, weight))
         });
         let page = page.keyed_range::<Page>(span, ordinal);
-        Self::from_page(page, meta, dtype, output, allocator)
+        Self::from_page(page, meta, dtype, output, session)
     }
 
     pub(crate) fn from_page(
@@ -129,16 +136,32 @@ impl Dictionary {
         meta: &ColumnChunkMetaData,
         dtype: &DType,
         output: &DType,
-        allocator: BufferAllocatorRef,
+        session: &VortexSession,
     ) -> Self {
         let (column, target, ty) = (
             meta.column_descr_ptr(),
             dtype.clone(),
             output.as_nonnullable(),
         );
+        let allocator = session.allocator();
+        let session = session.clone();
         let values = ColumnPlan::read_entries(ty.clone(), page, move |page| {
             let mut array =
-                ParquetDictDecoder::decode_eager_values(&page, &column, &target, &allocator)?;
+                if PageLayout::classify(column.physical_type(), column.type_length(), &target)
+                    .is_some()
+                {
+                    ParquetDictDecoder::decode_eager_values(&page, &column, &target, &allocator)?
+                } else {
+                    let (bytes, n) = ParquetDictDecoder::dictionary_payload(&page)?;
+                    let array = decode_payload(
+                        &column,
+                        &target.as_nonnullable(),
+                        Encoding::PLAIN,
+                        bytes.clone(),
+                        &PageValidity::NonNullable(n),
+                    )?;
+                    scandal::session::import_array(array, &session.create_execution_ctx())?
+                };
             if array.dtype() != &ty {
                 array = array.cast(ty.clone())?;
             }
@@ -156,8 +179,77 @@ impl Dictionary {
     }
 }
 
+/// Keep projected dense codes packed until a piece needs addressable codes.
+pub(crate) struct CodeRun<'a> {
+    selected: usize,
+    projected: bool,
+    allocator: &'a BufferAllocatorRef,
+    packed: Vec<EncodedPage>,
+    codes: Option<Codes>,
+}
+
+impl<'a> CodeRun<'a> {
+    pub fn new(selected: usize, projected: bool, allocator: &'a BufferAllocatorRef) -> Self {
+        Self {
+            selected,
+            projected,
+            allocator,
+            packed: vec![],
+            codes: None,
+        }
+    }
+
+    pub fn append(
+        &mut self,
+        values: Bytes,
+        validity: &PageValidity,
+        from: usize,
+        mask: Mask,
+    ) -> VortexResult<()> {
+        if self.projected
+            && self.codes.is_none()
+            && validity.is_all_present()
+            && from == 0
+            && dense_codes(mask.true_count(), mask.len())
+        {
+            self.packed.push(EncodedPage {
+                bytes: ByteBuffer::from(values),
+                selection: mask,
+            });
+            return Ok(());
+        }
+        let out = self
+            .codes
+            .get_or_insert_with(|| Codes::new(self.selected, self.allocator));
+        for p in self.packed.drain(..) {
+            let m = &p.selection;
+            out.append(
+                &p.bytes,
+                &PageValidity::AllValid(m.len()),
+                0,
+                m.len(),
+                (!m.all_true()).then_some(m),
+            )?;
+        }
+        out.append(
+            &values,
+            validity,
+            from,
+            mask.len(),
+            (!mask.all_true()).then_some(&mask),
+        )
+    }
+
+    pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
+        match self.codes {
+            Some(out) => out.finish(dtype),
+            None => Packed::encode(HybridRleDecoder, self.packed, dtype.clone()),
+        }
+    }
+}
+
 /// Codes of the selected rows of consecutive pages.
-pub(crate) struct Codes {
+struct Codes {
     allocator: BufferAllocatorRef,
     codes: BufferMut<u32>,
     scratch: BufferMut<u32>,
@@ -281,7 +373,7 @@ mod tests {
             meta,
             &ty,
             &ty,
-            BufferAllocatorRef::statically_allocated(),
+            &scandal::session::new_scan_session(),
         );
         let extent = dictionary.values.refinement().unwrap().erase();
         let [Need::Value(values)] = extent.inputs() else {

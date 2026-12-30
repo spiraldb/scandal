@@ -15,7 +15,7 @@ use vortex_array::dtype::{DType, Nullability::NonNullable};
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
-use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{Window, values::Payload};
 use crate::dictionary::Dictionary;
@@ -30,8 +30,8 @@ impl Window {
     ) -> VortexResult<(Column, usize)> {
         let pack = &self.pack;
         let leaf = pack.leaves[i];
-        let (path, values) = pack.path(i).ok_or_else(|| vortex_err!("no element path"))?;
-        let values = Arc::new(values);
+        let binding = pack.path(i);
+        let values = &binding.values;
         // Keep the general reader for headers the fast parser cannot locate.
         let mut pages = Vec::new();
         let mut raw_pages = Vec::new();
@@ -52,18 +52,14 @@ impl Window {
                     raw_pages.push((offset, raw, count));
                 } else {
                     let meta = pack.footer.metadata.row_group(pack.group).column(leaf);
-                    let compression = meta.compression();
-                    let page = Cell::read(Vec::<scandal::plan::Span>::new(), move |_| {
-                        let page = head.decode(&raw, offset, compression)?;
-                        let weight = page.buffer().len();
-                        Ok(Step::Ready(page, weight))
-                    });
-                    dictionary = Some(Dictionary::from_page(
-                        page,
+                    dictionary = Some(Dictionary::new(
+                        pack.footer.need(&(offset..offset + raw.len() as u64))?,
+                        Some(Cell::ready((head, raw))),
+                        pack.footer.ordinal(pack.group, leaf),
                         meta,
                         &values.dtype,
                         &values.dtype,
-                        pack.footer.session.allocator(),
+                        &pack.footer.session,
                     ));
                 }
             }
@@ -106,12 +102,9 @@ impl Window {
                 .collect::<VortexResult<_>>()?;
             return Ok((
                 Column {
+                    first: 0,
                     parents,
-                    lists: Layer {
-                        valid: vec![],
-                        offsets: vec![],
-                    },
-                    struct_valid: None,
+                    offsets: vec![],
                     values: Arc::new(Plan::concat(dtype, parts)?),
                 },
                 0,
@@ -164,16 +157,8 @@ impl Window {
         // The complete stream establishes the parent count, checked below.
         let keep = RowSet::from_range(0..u64::MAX);
         let mut carry = Carry::default();
-        let mut lists = Layer {
-            valid: vec![],
-            offsets: vec![0],
-        };
-        let mut parents = vec![
-            Vec::new();
-            pack.ancestors.len()
-                + usize::from(!pack.dtype.is_list() && pack.dtype.is_nullable())
-        ];
-        let mut flags = None::<Vec<bool>>;
+        let mut layers: Vec<Layer> = vec![];
+        let mut scalar_valid = vec![];
         let mut parts = Vec::new();
         let mut weight = 0;
         for (page, inflate) in pages {
@@ -185,48 +170,33 @@ impl Window {
                     meta,
                     &values.dtype,
                     &values.dtype,
-                    pack.footer.session.allocator(),
+                    &pack.footer.session,
                 ));
                 continue;
             }
-            let mut piece = path
-                .decode(&page, carry, &keep)
+            let (piece, validity) = binding
+                .path
+                .decode_page(&page, carry, &keep, binding.first)
                 .map_err(|e| vortex_err!("Parquet levels: {e}"))?;
             carry = piece.carry;
-            let present = piece
-                .layers
-                .pop()
-                .vortex_expect("repeated field has a list layer")
-                .valid;
-            for (bits, layer) in parents
-                .iter_mut()
-                .zip(piece.layers.drain(..pack.ancestors.len()))
-            {
-                bits.extend(layer.valid);
-            }
-            if pack.dtype.is_list() {
-                lists.append(piece.layers.remove(0));
-            }
-            if let Some(layer) = piece.layers.pop() {
-                flags.get_or_insert_default().extend(layer.valid)
+            if layers.is_empty() {
+                layers = piece.layers;
+            } else {
+                for (layer, next) in layers.iter_mut().zip(piece.layers) {
+                    layer.append(next);
+                }
             }
             if !pack.dtype.is_list() && pack.dtype.is_nullable() {
-                parents[pack.ancestors.len()].extend_from_slice(&present);
+                match &validity {
+                    PageValidity::Nullable { valid, .. } => scalar_valid.extend(valid.iter()),
+                    _ => scalar_valid.resize(scalar_valid.len() + validity.logical_len(), true),
+                }
             }
-            if !present.is_empty() {
+            if validity.logical_len() != 0 {
                 let data = if inflate.is_some() {
                     Bytes::new()
                 } else {
                     page.buffer().slice_ref(piece.data)
-                };
-                let present_count = present.iter().filter(|&&b| b).count();
-                let validity = if present_count == present.len() {
-                    PageValidity::AllValid(present_count)
-                } else {
-                    PageValidity::Nullable {
-                        valid: present.into_iter().collect(),
-                        present_count,
-                    }
                 };
                 parts.push(Payload {
                     encoding: page.encoding(),
@@ -237,23 +207,37 @@ impl Window {
             }
         }
         let values = values.plan(&parts, dictionary.as_ref())?;
-        vortex_ensure!(
-            carry.next_row() == rows
-                && (if pack.dtype.is_list() {
-                    lists.offsets.last() == Some(&values.rows())
-                } else {
-                    values.rows() == rows
-                }),
-            "inconsistent Parquet levels"
-        );
-        weight += lists.offsets.len() * 8 + lists.valid.len() + flags.as_ref().map_or(0, Vec::len);
-        let valid =
-            |bits: Vec<bool>| Plan::resident(validity(&bits, pack.footer.session.allocator()));
-        weight += parents.iter().map(Vec::len).sum::<usize>();
+        vortex_ensure!(carry.next_row() == rows, "inconsistent Parquet row count");
+        let mut count = if binding.first == 0 {
+            rows
+        } else {
+            layers
+                .first()
+                .map_or(values.rows(), |layer| layer.valid.len() as u64)
+        };
+        let mut parents = vec![];
+        let mut offsets = vec![];
+        let valid = |bits: &[bool]| Plan::resident(validity(bits, pack.footer.session.allocator()));
+        for layer in layers {
+            vortex_ensure!(
+                layer.valid.len() as u64 == count,
+                "inconsistent Parquet layer"
+            );
+            if let Some(&end) = layer.offsets.last() {
+                count = end;
+            }
+            weight += layer.offsets.len() * 8 + layer.valid.len().div_ceil(8);
+            parents.push(valid(&layer.valid));
+            offsets.push(layer.offsets);
+        }
+        vortex_ensure!(count == values.rows(), "inconsistent Parquet levels");
+        if !pack.dtype.is_list() && pack.dtype.is_nullable() {
+            parents.push(valid(&scalar_valid));
+        }
         let column = Column {
-            parents: parents.into_iter().map(valid).collect(),
-            lists,
-            struct_valid: flags.map(valid),
+            first: binding.first,
+            parents,
+            offsets,
             values,
         };
         Ok((column, weight))
@@ -261,25 +245,29 @@ impl Window {
 }
 
 pub(super) struct Column {
+    first: usize,
     parents: Vec<Arc<Plan>>,
-    pub(super) lists: Layer,
-    pub(super) struct_valid: Option<Arc<Plan>>,
+    offsets: Vec<Vec<u64>>,
     pub(super) values: Arc<Plan>,
 }
 
 impl Column {
+    pub(super) fn offsets(&self, depth: usize) -> &[u64] {
+        &self.offsets[depth - self.first]
+    }
+
+    pub(super) fn valid(&self, depth: usize) -> &Arc<Plan> {
+        &self.parents[depth - self.first]
+    }
+
     pub(super) fn flags(path: Cell<Self>, depth: usize, rows: u64) -> Plan {
         Plan::packed(
             rows,
             DType::Bool(NonNullable),
             Cell::read(path, move |path| {
-                Ok(Step::Ready(Arc::clone(&path.parents[depth]), 0))
+                Ok(Step::Ready(Arc::clone(path.valid(depth)), 0))
             }),
         )
-    }
-
-    pub(super) fn valid(&self, allocator: BufferAllocatorRef) -> vortex_array::ArrayRef {
-        validity(&self.lists.valid, allocator)
     }
 }
 

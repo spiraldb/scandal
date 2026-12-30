@@ -14,7 +14,7 @@ impl Pack {
         let group = self.footer.metadata.row_group(self.group);
         let start = Span::trailer(self.footer.object, self.footer.len).offset;
         let histograms = self.flags == 0
-            && self.apart
+            && self.apart.is_some()
             && self.leaves.iter().all(|&i| {
                 let col = group.column(i);
                 [col.offset_index_range(), col.column_index_range()]
@@ -96,7 +96,7 @@ impl Pack {
         let mut entries = Vec::new();
         for (i, (pages, chunk)) in indexes.iter().zip(&self.chunks).enumerate() {
             let prefix = chunk.start..pages[0].offset as u64;
-            if self.apart {
+            if self.apart.is_some() {
                 entries.push(
                     (!prefix.is_empty())
                         .then(|| self.dictionary(i, prefix))

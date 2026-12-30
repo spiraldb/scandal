@@ -7,9 +7,11 @@ mod runs;
 use std::ops::Range;
 use vortex_error::VortexExpect;
 
+use crate::pages::PageValidity;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use scandal::kernel::RowSet;
+use vortex_buffer::BitBufferMut;
 
 pub use counts::{Counts, indexed_rows};
 use runs::Runs;
@@ -134,15 +136,49 @@ impl Path {
         })
     }
 
-    pub fn decode<'a>(&self, page: &'a Page, mut carry: Carry, keep: &RowSet) -> Result<Piece<'a>> {
+    pub(crate) fn matches(&self, rep: i16, def: i16) -> bool {
+        self.lists.len() == rep as usize && self.max_def == def as u16
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.steps.len() - 1
+    }
+
+    pub(crate) fn thresholds(&self) -> &[u16] {
+        &self.lists
+    }
+
+    pub fn decode<'a>(&self, page: &'a Page, carry: Carry, keep: &RowSet) -> Result<Piece<'a>> {
+        let (mut piece, leaf) = self.decode_page(page, carry, keep, 0)?;
+        piece.layers.push(Layer {
+            valid: match leaf {
+                PageValidity::Nullable { valid, .. } => valid.iter().collect(),
+                _ => vec![true; leaf.logical_len()],
+            },
+            offsets: vec![],
+        });
+        Ok(piece)
+    }
+
+    /// Keep leaf runs compressed until a missing value requires a bitmap.
+    pub(crate) fn decode_page<'a>(
+        &self,
+        page: &'a Page,
+        mut carry: Carry,
+        keep: &RowSet,
+        first: usize,
+    ) -> Result<(Piece<'a>, PageValidity)> {
         let max_rep = u16::try_from(self.lists.len()).map_err(|_| "level exceeds Parquet limit")?;
         let counts = Counts::page(page, max_rep != 0)?;
         let mut left = usize::try_from(counts.entries).map_err(|_| "page too large")?;
         let mut data = page.buffer().as_ref();
         let mut reps = stream(page, &mut data, max_rep, true)?;
         let mut defs = stream(page, &mut data, self.max_def, false)?;
-        let mut layers: Vec<_> = self
-            .steps
+        let parents = &self.steps[first..self.depth()];
+        let enclosing = self.steps[..first].iter().filter(|s| s.repeated).count();
+        let resume = u16::try_from(enclosing).map_err(|_| "level exceeds Parquet limit")?;
+        let mut leaf = Leaf::default();
+        let mut layers: Vec<_> = parents
             .iter()
             .map(|s| Layer {
                 valid: Vec::new(),
@@ -166,14 +202,14 @@ impl Path {
         // starts are the offsets themselves. Consume repetition runs once,
         // without producing and counting a selection word per ancestor.
         if left != 0
+            && enclosing == 0
             && max_rep == 1
             && dense.start == 0
             && dense.end.saturating_sub(start) >= left as u64
         {
             defs.fill()?;
             if defs.len == left && defs.ge(self.max_def).trailing_ones() as usize >= left.min(64) {
-                let depth = self
-                    .steps
+                let depth = parents
                     .iter()
                     .position(|s| s.repeated)
                     .ok_or("missing list")?;
@@ -208,6 +244,7 @@ impl Path {
                         .valid
                         .resize(if i <= depth { parents } else { physical }, true);
                 }
+                leaf.len = physical;
                 defs.advance(physical);
                 carry.next = start.checked_add(parents as u64).ok_or("row overflow")?;
                 carry.previous = self.max_def;
@@ -290,9 +327,13 @@ impl Path {
             }
             // A list's child starts become the next layer's slots. Prefix
             // counts give bounds even when this word starts inside a list.
-            let mut starts = roots & selected;
-            let mut depth = 0;
-            for (s, layer) in self.steps.iter().zip(&mut layers) {
+            let mut depth = resume;
+            let mut starts = if enclosing == 0 {
+                roots & selected
+            } else {
+                selected & !reps.ge(depth + 1) & defs.ge(self.lists[enclosing - 1] + 1)
+            };
+            for (s, layer) in parents.iter().zip(&mut layers) {
                 if selected == 0 {
                     break;
                 }
@@ -339,6 +380,7 @@ impl Path {
                 }
             }
             let present = defs.ge(self.max_def) & mask;
+            leaf.append(starts, present, copies);
             // Only rejected physical values interrupt a range. Null markers
             // do not advance the rank.
             let mut chosen = present & selected;
@@ -370,12 +412,57 @@ impl Path {
         {
             return Err("levels disagree with page header");
         }
-        Ok(Piece {
-            layers,
-            values,
-            data,
-            carry,
-        })
+        Ok((
+            Piece {
+                layers,
+                values,
+                data,
+                carry,
+            },
+            leaf.finish(),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct Leaf {
+    len: usize,
+    bits: Option<BitBufferMut>,
+}
+
+impl Leaf {
+    fn append(&mut self, mut starts: u64, present: u64, copies: usize) {
+        let n = starts.count_ones() as usize * copies;
+        let all = starts & !present == 0;
+        if !all || self.bits.is_some() {
+            let bits = self.bits.get_or_insert_with(|| {
+                let mut bits = BitBufferMut::with_capacity(self.len + n);
+                bits.append_n(true, self.len);
+                bits
+            });
+            if all || starts & present == 0 {
+                bits.append_n(all, n);
+            } else {
+                while starts != 0 {
+                    bits.append(present & (starts & starts.wrapping_neg()) != 0);
+                    starts &= starts - 1;
+                }
+            }
+        }
+        self.len += n;
+    }
+
+    fn finish(self) -> PageValidity {
+        match self.bits {
+            None => PageValidity::AllValid(self.len),
+            Some(bits) => {
+                let valid = bits.freeze();
+                PageValidity::Nullable {
+                    present_count: valid.true_count(),
+                    valid,
+                }
+            }
+        }
     }
 }
 

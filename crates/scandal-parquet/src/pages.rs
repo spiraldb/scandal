@@ -47,7 +47,7 @@ impl ParquetPageDecoder {
         Self::supports_dtype(descr, dtype)
     }
 
-    fn supports_dtype(descr: &ColumnDescPtr, dtype: &DType) -> bool {
+    pub(crate) fn supports_dtype(descr: &ColumnDescPtr, dtype: &DType) -> bool {
         let phys = descr.physical_type();
         match dtype {
             DType::Bool(_) => phys == PhysicalType::BOOLEAN,
