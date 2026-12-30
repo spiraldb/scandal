@@ -44,3 +44,7 @@ workspace = true
 [[bench]]
 name = "code_mask"
 harness = false
+
+[[bench]]
+name = "select"
+harness = false

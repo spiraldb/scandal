@@ -105,7 +105,9 @@ impl<'a> Column<'a> {
         };
         let mut out = alloc.with_capacity(array.len());
         for (values, source) in pages {
-            let lookup = |idx: u32| values.get(idx as usize).copied().map(convert);
+            // Own the slice, so that writing a value cannot make its address stale.
+            let entries = values.as_slice();
+            let lookup = move |idx: u32| entries.get(idx as usize).copied().map(convert);
             let written = match source {
                 Source::Packed(data) => data.append(&mut out, lookup),
                 Source::Expanded(codes, selection) => Destination::new(&mut out, &selection)
@@ -164,7 +166,7 @@ impl<'a> Column<'a> {
                 let entries = views.views();
                 let written = packed
                     .data()
-                    .append(&mut out, |i| entries.get(i as usize).copied());
+                    .append(&mut out, move |i| entries.get(i as usize).copied());
                 // SAFETY: every selected view points into the retained entry buffers.
                 Some(written.map(|_| unsafe {
                     VarBinViewArray::new_handle_unchecked(

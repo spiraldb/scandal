@@ -315,6 +315,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
         Field::new("i16_all_valid", DataType::Int16, true),
         Field::new("f64_opt", DataType::Float64, true),
         Field::new("bool_opt", DataType::Boolean, true),
+        Field::new("utf8_req", DataType::Utf8, false),
         Field::new("utf8_opt", DataType::Utf8, true),
         Field::new("dec12_2", DataType::Decimal128(12, 2), true),
     ]));
@@ -326,6 +327,9 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
             Arc::new(i16_all_valid),
             Arc::new(f64_opt),
             Arc::new(bool_opt),
+            Arc::new(StringArray::from_iter_values(
+                utf8_opt.iter().map(|s| s.unwrap_or("λ")),
+            )),
             Arc::new(utf8_opt),
             Arc::new(dec_arr),
         ],
@@ -338,6 +342,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
         DType::Primitive(PType::I16, Nullability::Nullable),
         DType::Primitive(PType::F64, Nullability::Nullable),
         DType::Bool(Nullability::Nullable),
+        DType::Utf8(Nullability::NonNullable),
         DType::Utf8(Nullability::Nullable),
         DType::Decimal(DecimalDType::new(12, 2), Nullability::Nullable),
     ];
@@ -353,6 +358,7 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
             .map(|k| (k * 40)..(k * 40 + 20))
             .collect::<Vec<_>>(),
     );
+    let runs = RowSet::from_ranges(vec![3..195, 387..388, 391..876, 941..999]);
     let sel_100pct = RowSet::from_range(0..n as u64);
 
     let session = new_scan_session();
@@ -382,7 +388,14 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
         let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
         let schema_descr = meta.file_metadata().schema_descr();
 
-        for sel in [&bitmap, &sel_1pct, &sel_10pct, &sel_50pct, &sel_100pct] {
+        for sel in [
+            &runs,
+            &bitmap,
+            &sel_1pct,
+            &sel_10pct,
+            &sel_50pct,
+            &sel_100pct,
+        ] {
             let arrow_sel = row_set_to_arrow_selection(sel, n);
             let expected_batches: Vec<RecordBatch> =
                 ParquetRecordBatchReaderBuilder::try_new(file_bytes.clone())
@@ -1445,7 +1458,14 @@ fn selected_plain_views_check_lengths_and_validate_only_the_live_span() -> Vorte
     }
     let decode = |data: &[u8]| {
         let mut out = vortex_buffer::BufferMut::empty();
-        super::PlainDecoder::append_selected_views(data, [1, 2, 4], 0, true, &mut out)?;
+        super::PlainDecoder::append_selected_views(
+            data,
+            0,
+            &Mask::from_iter([false, true, true, false, true, false]),
+            0,
+            true,
+            &mut out,
+        )?;
         Ok::<_, vortex_error::VortexError>(out)
     };
     data[4] = 255;

@@ -30,11 +30,16 @@ fn string_backing(
     if views.len() == page_rows {
         return Ok(output_bytes(payload.clone(), allocator));
     }
-    let len = views
+    let len: usize = views
         .iter()
         .filter(|v| !v.is_inlined())
         .map(|v| v.as_view().size as usize)
         .sum();
+    // Share when the excess retained bytes cost no more than reading
+    // and writing the selected payload. Foreign allocators require a copy.
+    if allocator.ptr_eq(BufferAllocatorRef::static_ref()) && payload.len() - len <= len * 2 {
+        return Ok(ByteBuffer::from(payload.clone()));
+    }
     let mut out = allocator.with_capacity(len);
     for view in views.iter_mut().filter(|v| !v.is_inlined()) {
         let v = view.as_view_mut();
@@ -197,7 +202,8 @@ impl PageAccumulator {
                     )?,
                     (None, Some(mask)) => PlainDecoder::append_selected_views(
                         payload,
-                        mask.to_bit_buffer().set_indices().map(|i| slice_offset + i),
+                        slice_offset,
+                        mask,
                         buf_idx,
                         utf8,
                         views,
