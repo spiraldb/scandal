@@ -9,6 +9,7 @@ use crate::pages::decompress::{FastPageDecompressor, PageHead};
 use crate::pages::vortex_page::decode::{
     PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
 };
+use crate::pages::vortex_page::dict_array::dense_codes;
 use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
 use crate::pages::{DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder};
 use bytes::Bytes;
@@ -486,7 +487,13 @@ impl Codec for Pages {
             let from = usize::try_from(rows.start)?;
             let filter = (!mask.all_true()).then_some(&mask);
             if self.codes {
-                if run.projected() && codes.is_none() && validity.is_all_present() && from == 0 {
+                // Sparse masks can skip entire unpack blocks via SelectedCodes.
+                if run.projected()
+                    && codes.is_none()
+                    && validity.is_all_present()
+                    && from == 0
+                    && dense_codes(mask.true_count(), mask.len())
+                {
                     packed.push(EncodedPage {
                         bytes: ByteBuffer::from(values),
                         selection: mask,
@@ -494,7 +501,7 @@ impl Codec for Pages {
                     continue;
                 }
                 let out = codes.get_or_insert_with(|| Codes::new(selected, ctx.allocator()));
-                // A null or a slice needs addressable codes for the entire run.
+                // Once a piece needs addressable codes, finish the run in that form.
                 for p in packed.drain(..) {
                     let m = &p.selection;
                     out.append(

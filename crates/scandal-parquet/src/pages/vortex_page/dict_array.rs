@@ -8,6 +8,11 @@ use vortex_mask::Mask;
 use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::hybrid_codes::{SelectedCodes, scatter_slice_into};
 
+/// At one survivor per unpack block, a cursor can touch every block.
+pub(crate) fn dense_codes(selected: usize, end: usize) -> bool {
+    selected >= end.div_ceil(32)
+}
+
 fn unpack(encoded: &[u8], count: usize, scratch: &mut BufferMut<u32>) -> VortexResult<()> {
     let (&width, stream) = encoded
         .split_first()
@@ -48,7 +53,7 @@ pub fn append_dict_codes(
                     .split_first()
                     .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
                 HybridRleDecoder::decode_u32_append(stream, width, page_rows, None, codes)?;
-            } else if selected >= (slice_offset + slice_len).div_ceil(32) {
+            } else if dense_codes(selected, slice_offset + slice_len) {
                 let unpack_end = slice_offset + slice_len;
                 unpack(encoded, unpack_end, scratch)?;
                 let span = &scratch.as_slice()[slice_offset..unpack_end];
@@ -138,7 +143,7 @@ fn append_nullable_dict_codes(
             codes.push_n(0, slice_len);
             return Ok(());
         }
-        if sub_present >= unpack_end.div_ceil(32) {
+        if dense_codes(sub_present, unpack_end) {
             unpack(encoded, unpack_end, scratch)?;
             let present = &scratch.as_slice()[p_start..unpack_end];
 
@@ -161,7 +166,7 @@ fn append_nullable_dict_codes(
     let present = valid.slice(slice_offset..slice_offset + slice_len);
     let start = unpack_end - present.true_count();
 
-    if selected >= unpack_end.div_ceil(32) {
+    if dense_codes(selected, unpack_end) {
         unpack(encoded, unpack_end, scratch)?;
         let values = scratch.as_slice();
         gather_selected(&present, &selection, start, codes, out_valid, |i| {
