@@ -19,7 +19,7 @@ use vortex::error::VortexResult;
 use vortex::expr::Expression;
 use vortex::expr::proto::ExprSerializeProtoExt;
 
-use crate::convert::try_from_grouped_expression;
+use crate::convert::grouped;
 use crate::duckdb::ExpressionRef;
 use crate::duckdb::LogicalType;
 use crate::duckdb::LogicalTypeRef;
@@ -203,7 +203,7 @@ pub fn pushdown_grouped_aggregates(
 
     let mut keys = Vec::with_capacity(key_exprs.len());
     for expr in key_exprs {
-        let Some(vx_expr) = try_from_grouped_expression(expr, &bind_data.columns)? else {
+        let Some(vx_expr) = grouped(expr, &bind_data.columns, bind_data.pinned_reader)? else {
             debug!(%expr, "grouped aggregate key failed to convert");
             return Ok(false);
         };
@@ -228,7 +228,7 @@ pub fn pushdown_grouped_aggregates(
         let Some(expr) = expr_opt else {
             return Ok(false);
         };
-        let Some(vx_expr) = try_from_grouped_expression(expr, &bind_data.columns)? else {
+        let Some(vx_expr) = grouped(expr, &bind_data.columns, bind_data.pinned_reader)? else {
             debug!(%expr, %kind, "grouped aggregate measure failed to convert");
             return Ok(false);
         };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+#[cfg(feature = "_extension")]
 use num_traits::AsPrimitive;
 use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
@@ -26,6 +27,7 @@ use vortex::buffer::trusted_len::TrustedLen;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::DecimalType;
+#[cfg(feature = "_extension")]
 use vortex::dtype::FieldNames;
 use vortex::dtype::NativeDecimalType;
 use vortex::dtype::NativePType;
@@ -53,6 +55,7 @@ use crate::cpp::duckdb_timestamp;
 use crate::cpp::duckdb_timestamp_ms;
 use crate::cpp::duckdb_timestamp_ns;
 use crate::cpp::duckdb_timestamp_s;
+#[cfg(feature = "_extension")]
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::VectorRef;
 use crate::exporter::precision_to_duckdb_storage_size;
@@ -311,13 +314,13 @@ pub fn flat_vector_to_vortex(vector: &VectorRef, len: usize) -> VortexResult<Arr
             Ok(ExtensionArray::try_new(wkb_type, wkb_values.into_array())?.into_array())
         }
         DUCKDB_TYPE::DUCKDB_TYPE_BOOLEAN => {
-            let data = vector.as_slice_with_len::<bool>(len);
-
-            Ok(BoolArray::new(
-                BitBuffer::from(data),
-                vector.validity_ref(data.len()).to_validity(),
-            )
-            .into_array())
+            let validity = vector.validity_ref(len);
+            let data = unsafe { crate::cpp::duckdb_vector_get_data(vector.as_ptr()) }.cast::<u8>();
+            let bits = BitBuffer::from_iter((0..len).map(|i| {
+                // SAFETY: only valid lanes contain initialized Boolean values.
+                validity.is_valid(i) && unsafe { data.add(i).read() != 0 }
+            }));
+            Ok(BoolArray::new(bits, validity.to_validity()).into_array())
         }
         DUCKDB_TYPE::DUCKDB_TYPE_TINYINT => Ok(vector_as_slice::<i8>(vector, len)),
         DUCKDB_TYPE::DUCKDB_TYPE_SMALLINT => Ok(vector_as_slice::<i16>(vector, len)),
@@ -451,6 +454,7 @@ pub fn flat_vector_to_vortex(vector: &VectorRef, len: usize) -> VortexResult<Arr
     }
 }
 
+#[cfg(feature = "_extension")]
 pub fn data_chunk_to_vortex(
     field_names: &FieldNames,
     chunk: &DataChunkRef,

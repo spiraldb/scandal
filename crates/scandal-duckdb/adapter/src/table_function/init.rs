@@ -252,6 +252,7 @@ pub(crate) fn bind_output(
     use_scandal: bool,
     output_columns: &[u64],
     projection_ids: &[u64],
+    inputs: Option<Expression>,
 ) -> VortexResult<(Filter, Option<BoundExpression>, Emit, Option<usize>)> {
     let bind_data = init_input.bind_data();
     let rows = !bind_data.has_reduction();
@@ -316,7 +317,12 @@ pub(crate) fn bind_output(
     let Projection {
         projection,
         file_row_number_column_pos,
-    } = if rows {
+    } = if let Some(projection) = inputs {
+        Projection {
+            projection,
+            file_row_number_column_pos: None,
+        }
+    } else if rows {
         Projection::new(
             ProjectionInput {
                 column_ids: output_columns,
@@ -384,6 +390,7 @@ pub fn init_scan(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         false,
         init_input.column_ids(),
         init_input.projection_ids(),
+        None,
     )?;
     let projection = match &emit {
         Emit::Project(expr) => expr.clone(),

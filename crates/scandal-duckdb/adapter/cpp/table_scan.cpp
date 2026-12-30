@@ -18,6 +18,7 @@
 #include "scan_state.hpp"
 #include "expr.h"
 #include "join_filter.hpp"
+#include "scalar.hpp"
 #include "table_function.h"
 #include "adapter.h"
 
@@ -127,6 +128,7 @@ struct RevisionState final : GlobalTableFunctionState {
 };
 
 struct TableScanLocalState final : LocalTableFunctionState {
+    ScalarWorker expressions;
     unique_ptr<CData> ffi_local;
 };
 
@@ -502,18 +504,19 @@ unique_ptr<LocalTableFunctionState> TableScanInitLocal(ExecutionContext &context
                                                        TableFunctionInitInput &input,
                                                        GlobalTableFunctionState *global_state) {
     auto &global = global_state->Cast<TableScanGlobalState>();
+    auto result = make_uniq<TableScanLocalState>();
+    ScalarScope scalars(context.client, result->expressions);
     std::call_once(global.open, [&] { OpenScan(context, input, global); });
     duckdb_vx_error error = nullptr;
     const duckdb_vx_data ffi_local = duckdb_table_scan_init_local(global.ffi_global->DataPtr(), &error);
     if (error) {
         throw InvalidInputException(IntoErrString(error));
     }
-    auto result = make_uniq<TableScanLocalState>();
     result->ffi_local = unique_ptr<CData>(reinterpret_cast<CData *>(ffi_local));
     return result;
 }
 
-void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+void TableScanFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
     const TableScanGlobalState &global = input.global_state->Cast<TableScanGlobalState>();
     TableScanLocalState &local = input.local_state->Cast<TableScanLocalState>();
     // A synchronous scan must not return BLOCKED without tasks, so it waits on its thread.
@@ -525,6 +528,7 @@ void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &ou
         duckdb_vx_error error = nullptr;
         duckdb_vx_scan_status status;
         {
+            ScalarScope scalars(context, local.expressions);
             JoinScope scope(global.filters);
             status = duckdb_table_scan_scan(
                 global.ffi_global->DataPtr(),
@@ -635,7 +639,14 @@ void TableScanPushdownComplexFilter(ClientContext &,
     const auto &bind = bind_data->Cast<TableScanBindData>();
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
+    // DuckDB can offer inferred conjuncts before their source predicates.
+    // Only the finished filter plan establishes their evaluation order.
+    const bool unordered = filters.size() > 1;
     for (auto iter = filters.begin(); iter != filters.end();) {
+        if (unordered && (*iter)->CanThrow()) {
+            ++iter;
+            continue;
+        }
         if (!bind.source->position.empty() && UsesPosition(get, **iter)) {
             if (duckdb_position_expression(ffi_bind, reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
                 iter = filters.erase(iter);

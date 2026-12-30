@@ -37,6 +37,8 @@ mod extension;
 mod limit;
 #[path = "table_scan_multi_file/pushdowns.rs"]
 mod pushdowns;
+#[path = "table_scan_multi_file/scalars.rs"]
+mod scalars;
 #[path = "table_scan_multi_file/slow.rs"]
 mod slow;
 

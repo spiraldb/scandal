@@ -7,6 +7,7 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 
 use crate::convert::can_push_expression;
+use crate::convert::opaque::DuckScalar;
 use crate::cpp;
 use crate::duckdb::AggregatePushdownInput;
 use crate::duckdb::BindResult;
@@ -238,13 +239,14 @@ pub unsafe extern "C-unwind" fn duckdb_vx_project(
     let mut outputs = Vec::with_capacity(count);
     for &expr in unsafe { std::slice::from_raw_parts(expressions, count) } {
         let expr = unsafe { Expression::borrow(expr) };
-        let Ok(Some(value)) = crate::convert::try_from_bound_expression(expr, &bind.columns) else {
+        let Ok(Some(value)) = crate::convert::scan_expression(expr, &bind.columns) else {
             return false;
         };
         let Ok(dtype) = value.return_dtype(&bind.dtype) else {
             return false;
         };
-        if !crate::table_function::duckdb_type_matches(expr.return_type(), &dtype)
+        if (!value.is::<DuckScalar>()
+            && !crate::table_function::duckdb_type_matches(expr.return_type(), &dtype))
             || value.serialize_proto().is_err()
         {
             return false;
