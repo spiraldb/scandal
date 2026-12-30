@@ -180,58 +180,24 @@ pub fn eval_codes_mask(
     }
 }
 
-#[inline(always)]
-fn eval_unsigned_codes<T: Copy>(
-    alloc: &BufferAllocatorRef,
-    codes: &[T],
-    to_idx: impl Fn(&T) -> usize,
-    val_bits: &BitBuffer,
-    val_len: usize,
-) -> BitBuffer {
-    let len = codes.len();
-    if len == 0 || val_len == 0 {
-        return BitBuffer::new_unset_in(len, alloc.clone());
-    }
-
-    #[cfg(test)]
-    GATHERED.set(GATHERED.get() + len);
-
-    // A small part of a large dictionary doesn't repay expanding it.
-    if len < val_len {
-        return compare_codes(alloc, codes, |code| {
-            let i = to_idx(&code);
-            i < val_len && val_bits.value(i)
-        });
-    }
-    // Expand each dictionary bit once. Each row then needs just one
-    // indexed byte load before the shared word packer.
-    let hits: Vec<bool> = val_bits.iter().take(val_len).collect();
-    compare_codes(alloc, codes, |code| {
-        hits.get(to_idx(&code)).copied().unwrap_or(false)
-    })
-}
-
 #[cfg(test)]
 thread_local! {
     static GATHERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// A fixed-size input lets the compiler vectorize comparisons without
-// a bounds check for each code in the packing loop.
 fn compare_codes<T: Copy>(
     alloc: &BufferAllocatorRef,
     codes: &[T],
     matches: impl Fn(T) -> bool,
 ) -> BitBuffer {
-    let (blocks, tail) = codes.as_chunks::<64>();
-    let mut words = alloc.with_capacity(codes.len().div_ceil(64));
-    for block in blocks {
-        words.push(collect_bool_word(64, |i| matches(block[i])));
-    }
-    if !tail.is_empty() {
-        words.push(collect_bool_word(tail.len(), |i| matches(tail[i])));
-    }
-    BitBuffer::new(words.freeze().into_byte_buffer(), codes.len())
+    BitBuffer::collect_bool_multiversioned_in(
+        codes.len(),
+        move |i| {
+            // SAFETY: the collector visits exactly 0..codes.len().
+            matches(unsafe { *codes.get_unchecked(i) })
+        },
+        alloc.clone(),
+    )
 }
 
 fn eval_indices<T: Copy + TryInto<usize>>(
@@ -239,30 +205,47 @@ fn eval_indices<T: Copy + TryInto<usize>>(
     codes: &[T],
     mask: &Mask,
 ) -> BitBuffer {
-    let index = |code: &T| (*code).try_into().unwrap_or(usize::MAX);
+    let index = |code: T| code.try_into().unwrap_or(usize::MAX);
     match mask {
-        Mask::AllTrue(n) => compare_codes(alloc, codes, |c| index(&c) < *n),
+        Mask::AllTrue(n) => compare_codes(alloc, codes, |c| index(c) < *n),
         Mask::AllFalse(_) => BitBuffer::new_unset_in(codes.len(), alloc.clone()),
         Mask::Values(v) => {
-            // A single exception turns the gather into a comparison. Limit
-            // the search to one bitmap word per code for sparse selections.
             let len = mask.len();
-            if len.div_ceil(64) <= codes.len() {
-                if mask.true_count() == 1
-                    && let Some(hit) = mask.first()
-                {
-                    return compare_codes(alloc, codes, |c| index(&c) == hit);
-                }
-                if mask.false_count() == 1
-                    && let Some(miss) = v.bit_buffer().select_unset(0)
-                {
-                    return compare_codes(alloc, codes, |c| {
-                        let code = index(&c);
-                        (code < len) & (code != miss)
-                    });
-                }
+            let bits = v.bit_buffer();
+            // Never scan more entry words than we have codes to look up.
+            if len.div_ceil(64) > codes.len() {
+                return compare_codes(alloc, codes, |c| {
+                    let i = index(c);
+                    i < len && bits.value(i)
+                });
             }
-            eval_unsigned_codes(alloc, codes, index, v.bit_buffer(), len)
+            if mask.true_count() == 1
+                && let Some(hit) = mask.first()
+            {
+                return compare_codes(alloc, codes, |c| index(c) == hit);
+            }
+            if mask.false_count() == 1
+                && let Some(miss) = bits.select_unset(0)
+            {
+                return compare_codes(alloc, codes, |c| {
+                    let code = index(c);
+                    (code < len) & (code != miss)
+                });
+            }
+            #[cfg(test)]
+            GATHERED.set(GATHERED.get() + codes.len());
+            // A 32-bit word is directly gatherable by SIMD. Align bit zero
+            // and clear the last word's padding for sliced entry masks.
+            let words: Vec<_> = bits
+                .chunks()
+                .iter_padded()
+                .flat_map(|w| [w as u32, (w >> 32) as u32])
+                .collect();
+            let words = words.as_slice();
+            compare_codes(alloc, codes, move |c| {
+                let i = index(c);
+                words.get(i / 32).copied().unwrap_or(0) & (1 << (i % 32)) != 0
+            })
         }
     }
 }
@@ -472,22 +455,15 @@ mod tests {
 
     #[test]
     fn lookup_handles_oob_codes_and_nonzero_offset() {
-        use super::eval_unsigned_codes;
-        let val_bits = BitBuffer::from_iter([false, false, false, true, false, true, false]);
-        let sliced = val_bits.slice(3..7);
-        assert_eq!(sliced.offset(), 3);
-        let codes = [255_u8, 0, 1, 2, 3, 4, 64];
-        let expected = [false, true, false, true, false, false, false];
-        // Fewer codes than entries read the bits, the others a byte table.
-        for n in 1..=codes.len() {
-            let got = eval_unsigned_codes(
-                BufferAllocatorRef::static_ref(),
-                &codes[..n],
-                |&c| usize::from(c),
-                &sliced,
-                4,
-            );
-            assert!(got.iter().eq(expected[..n].iter().copied()), "{n}");
+        let bits = BitBuffer::from_iter((0..140).map(|i| i % 3 != 0));
+        let codes = [-1, 0, 1, 2, 31, 32, 63, 64, 65, 96, 127, 128, i32::MAX].repeat(11);
+        for len in [31, 32, 33, 63, 64, 65, 127, 128, 129] {
+            let mask = Mask::from_buffer(bits.slice(3..3 + len));
+            for n in [1, 64, codes.len()] {
+                let got = super::eval_indices(BufferAllocatorRef::static_ref(), &codes[..n], &mask);
+                let expected = codes[..n].iter().map(|&i| (i as usize) < len && i % 3 != 0);
+                assert!(got.iter().eq(expected), "len={len} n={n}");
+            }
         }
     }
 }
