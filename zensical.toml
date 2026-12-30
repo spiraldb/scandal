@@ -42,6 +42,14 @@ nav = [
   { "Reference" = [
     { "Techniques" = "reference/techniques.md" },
     { "Benchmarks" = "reference/benchmarks.md" },
+    { "TPC-H SF10" = "reference/benchmarks/tpch-sf10.md" },
+    { "ClickBench (100M rows)" = "reference/benchmarks/clickbench.md" },
+    { "TPC-DS SF10" = "reference/benchmarks/tpcds-sf10.md" },
+    { "TPC-H SF10 (simulated)" = "reference/benchmarks/tpch-object-store.md" },
+    { "Iceberg (local)" = "reference/benchmarks/iceberg-local.md" },
+    { "Iceberg (simulated)" = "reference/benchmarks/iceberg-object-store.md" },
+    { "Delta (local)" = "reference/benchmarks/delta-local.md" },
+    { "Delta (simulated)" = "reference/benchmarks/delta-object-store.md" },
     { "Contributing" = "reference/contributing.md" },
   ] },
 ]

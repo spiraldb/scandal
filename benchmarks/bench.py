@@ -15,7 +15,7 @@ def main(argv: list[str] | None = None) -> None:
 
     render_cmd = commands.add_parser(
         "render",
-        help="generate docs/benchmarks.html, suite pages, and marked summary blocks from results JSON",
+        help="generate Markdown benchmark pages and the README summary from results JSON",
     )
     render_cmd.add_argument(
         "--check",
@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> None:
         "--out",
         type=Path,
         default=pages.DOCS,
-        help="output directory for HTML pages (default: docs/)",
+        help="output directory for Markdown pages (default: docs/)",
     )
     render_cmd.add_argument(
         "--readme",
@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> None:
 
     validate_cmd = commands.add_parser(
         "validate",
-        help="validate the benchmark results JSON without writing HTML",
+        help="validate the benchmark results JSON without writing Markdown",
     )
     validate_cmd.add_argument(
         "--data",
