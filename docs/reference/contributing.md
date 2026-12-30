@@ -85,7 +85,7 @@ cargo test --manifest-path crates/scandal-duckdb/Cargo.toml --profile ci --locke
 scripts/check-loom-log.sh /tmp/loom-adapter.log native_io::waiter::tests
 ```
 
-[`.github/workflows/scan-campaign.yml`](https://github.com/spiraldb/scandal/blob/develop/.github/workflows/scan-campaign.yml) runs extended suites outside PR CI: 20,000 random-plan seeds (`generated::mixed`) on `develop` pushes, 400,000 seeds and 20 minutes of Bolero fuzzing (`cargo bolero test fuzzed_cases`) nightly, and large-format tests (`SCANDAL_LARGE_FORMATS=1`) weekly.
+[`.github/workflows/scan-campaign.yml`](https://github.com/spiraldb/scandal/blob/develop/.github/workflows/scan-campaign.yml) runs extended suites outside PR CI: 20,000 random-plan seeds (`generated::mixed`) on `develop` pushes, 400,000 seeds and 20 minutes of Bolero fuzzing (`cargo bolero test oracle::fuzzed_cases`) nightly, and large-format tests (`SCANDAL_LARGE_FORMATS=1`) weekly.
 
 ## Coding rules
 
