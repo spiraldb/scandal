@@ -298,9 +298,10 @@ impl Program {
         let tests = &program.query.conditions;
         let projected_keys = (0..program.query.projected)
             .filter(|col| {
-                tests
-                    .iter()
-                    .any(|c| c.is_advice() && c.input.columns.contains(col))
+                program.query.top.is_none()
+                    && tests
+                        .iter()
+                        .any(|c| c.is_advice() && c.input.columns.contains(col))
             })
             .collect();
         let prefix = program.limit != u64::MAX;
@@ -559,7 +560,7 @@ impl Scheduler {
             && ahead.saturating_add(lead) < self.width.load(Acquire)
             && !self.io.blocked.load(Acquire)
     }
-    // 1. Worker ns per completed turn and per landed read.
+    // Worker ns per completed turn and per landed read.
     fn cover(&self) -> (u64, u64) {
         let [spent, units] = self.spent.each_ref().map(|n| n.load(Relaxed));
         let unit = spent.checked_div(units).unwrap_or(0);
@@ -594,12 +595,12 @@ impl Scheduler {
     // not a read. When publishing neighbours together, form the CPU
     // refill before applying the link limit to the resulting extents.
     fn refill(&self, physical: bool) -> usize {
-        // 2. Mean issue-to-landing time of completed reads.
+        // Mean issue-to-landing time of completed reads.
         let wait = self.io.link.mean_ns();
         let (unit, read) = self.cover();
         let ready = self.scan.stock();
         let deficit = self.workers.saturating_sub(ready);
-        // 3. Reserve one turn per worker. Only surplus work covers the wait.
+        // Reserve one turn per worker. Only surplus work covers the wait.
         let reserve = ready.saturating_sub(self.workers) as u64;
         let uncovered = wait
             .saturating_mul(self.workers as u64)

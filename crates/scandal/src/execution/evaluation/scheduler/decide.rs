@@ -127,7 +127,7 @@ impl File {
                 .iter()
                 .copied()
                 .filter(|&col| {
-                    covering(&self.cols[col], &strip.rows).all(|j| {
+                    self.live_pages(col, &strip.rows, &state.0).all(|j| {
                         let page = &self.cols[col].2[j];
                         page.rows.start >= strip.rows.start
                             && page.rows.end <= strip.rows.end
@@ -160,11 +160,7 @@ impl File {
         let strip = &self.strip(i).decision;
         let mut need = vec![];
         for &col in columns {
-            for j in covering(&cols[col], &strip.rows) {
-                if needed.overlaps_range(cols[col].2[j].rows.clone()) {
-                    need.push((col, j))
-                }
-            }
+            need.extend(self.live_pages(col, &strip.rows, needed).map(|j| (col, j)));
         }
         self.strip(i).missing.store(need.len(), Release);
         if need.is_empty() {
