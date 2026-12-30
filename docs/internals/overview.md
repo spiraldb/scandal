@@ -1,14 +1,16 @@
 # How a scan runs
 
-In a ScanDAL scan, opening files, pruning row groups, testing filters and decoding output can overlap on the same host threads. Whenever a worker asks for work, we pick whichever step advances the scan next, pricing optional work against a live model of the storage link. That design depends on a strict boundary between formats, the host engine and ScanDAL.
+ScanDAL is a library that reads tables for other programs. We call the program it runs inside the *host*: a query engine such as DuckDB or DataFusion, or an application with no SQL at all, such as a training loop that reads batches of rows. The host hands ScanDAL a query over some files, and ScanDAL returns the rows that pass the filter, with the columns the query asked for.
+
+Most of the work in between is a matter of order. A file has to be opened before its filter can be tested, and a filter should be tested before the wide columns are read. But one file's filter can run while another file is still being opened, and it's often worth reading a column before we know that any of its rows survive. ScanDAL makes these choices while the scan runs, from what it has measured so far. It can do so because three parties divide the work strictly: the format, the host and ScanDAL.
 
 ## Who does what
 
-A file format describes one object as an immutable tree, called a *plan*, naming its row layout, byte spans, facts about values and synchronous decoders ([Plans](plans.md)). A table format assembles many such files with their manifests, schema evolution and deletes into the same tree. Neither may perform I/O, start threads or decide which optional metadata to read. A format only says what is in the data and how to parse or decode it once bytes arrive.
+A *format* describes its files. For each file, its reader gives ScanDAL a *plan*: a tree that says how the rows are laid out, which bytes hold each column, what is known about the values, and which function decodes them ([Plans](plans.md)). A table format such as Iceberg describes a whole table in the same way, with the files, their deletes and the changes to the schema. Neither performs I/O or starts threads, and neither decides whether an optional index is worth reading.
 
-The host is the engine or application running the scan, such as DataFusion, DuckDB or Polars. It supplies the query, worker threads, a memory budget and a monotonic nanosecond clock, and executes the reads ScanDAL requests. The host may not reorder filters, merge reads or choose how far to read ahead. Keeping policy out of the adapter gives every engine the same scheduling behaviour.
+The host supplies the query and the resources: the threads, the memory budget, the clock and the means to read bytes. ScanDAL asks for a range of bytes, and the host fetches it in its own way. What the host doesn't do is reorder filters, merge reads or choose how far to read ahead. The code that connects ScanDAL to a particular host is that host's *adapter*. There is a DuckDB adapter, a DataFusion adapter and a Polars adapter, and they all get the same scheduling because none of them contains any.
 
-ScanDAL makes every decision between the plan and the output: which files and row groups to drop, which optional metadata to fetch, which filter to run first, how to shape reads and when to decode each page. In return, it knows nothing about any file format. It performs no I/O, spawns no threads and gets the time only from the host. Every external resource crosses the boundary through explicit host calls.
+ScanDAL makes the decisions between the two: which files and row groups to skip, which optional metadata to read, which filter to test first, how to shape the reads and when to decode each page. It knows nothing about any particular format, and it takes its threads, its bytes and even the time from the host.
 
 ## From open to batch
 
