@@ -1,10 +1,10 @@
 # ScanDAL in DataFusion
 
-[`scandal-datafusion`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs) connects ScanDAL to Apache DataFusion 56 via [`ScandalTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/table.rs) (`TableProvider`), [`ScandalExec`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec.rs) (`ExecutionPlan`), SQL table functions, external table factories, and eight optimizer rules.
+[`scandal-datafusion`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs) connects ScanDAL to Apache DataFusion 56 through [`ScandalTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/table.rs), SQL table functions, external table factories, and eight optimizer rules.
 
-## Registration
+## Registration and first query
 
-Install the rules on `SessionStateBuilder`, build `SessionContext`, then register functions or tables:
+Install the rules on `SessionStateBuilder`, build `SessionContext`, register tables or SQL functions, and query:
 
 ```rust
 use std::sync::Arc;
@@ -19,50 +19,101 @@ register_table_functions(&ctx, formats.clone())?;
 
 let orders = ScandalTable::open_in(&ctx.state(), ["s3://bucket/orders/"], formats).await?;
 ctx.register_table("orders", Arc::new(orders))?;
+
+let df = ctx
+    .sql("SELECT customer, amount FROM orders WHERE day = DATE '2026-03-14' AND status = 'refunded'")
+    .await?;
 ```
 
-`register_table_functions` installs `scandal_<name>(path [, options...])` and factory `SCANDAL_<NAME>` for each reader in `Formats`. `scandal_formats::defaults()` registers Parquet, Vortex, Arrow IPC, Lance files, DuckDB files, Delta Lake, Iceberg, and Lance tables.
+`register_table_functions` installs `scandal_<name>(path [, options...])` and `CREATE EXTERNAL TABLE` factory `SCANDAL_<NAME>` for each reader in `Formats`. `scandal_formats::defaults()` registers Parquet, Vortex, Arrow IPC, DuckDB files, Delta Lake, Iceberg, Lance tables (`scandal_lance`), and Lance files (`scandal_lance_file`).
 
 ```sql
 CREATE EXTERNAL TABLE orders STORED AS SCANDAL_PARQUET
-PARTITIONED BY (day DATE) LOCATION 's3://bucket/orders/'
+PARTITIONED BY (day DATE)
+LOCATION 's3://bucket/orders/'
 OPTIONS ('filename' 'path', 'position' 'row_pos');
 ```
 
-| Entry point | Purpose |
+Without `register_rules`, standard hooks still push projections, static filters (including `position = k` and `position IN (...)`), `LIMIT`, `OFFSET`, single-partition sort removal, dynamic filters, and resident statistics. `register_rules` adds eight rules:
+
+| Rule | What moves into the scan |
 | --- | --- |
-| [`register_rules`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs) | Installs all logical and physical rules. |
-| [`register_rules_with_aggregates`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs) / `register_rules_with_join_counts` | Toggles aggregate pushdown or `PreaggregateJoinCounts`. |
-| [`register_table_functions`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/sources.rs) | Registers `scandal_<name>` UDTFs and `SCANDAL_<NAME>` factories. |
-| `ScandalTable::open` / `open_in` | Opens local paths or `object_store` URLs (files, globs, directories). |
-| `open_partitioned` / `open_table` | Opens Hive listings (with optional filename) or named readers with `Options`. |
-| `open*_with_store` / `open_table_with_session` | Shares a metadata `Store` or `VortexSession` (`new_scandal_session`). |
-| `with_arrow_schema` / `with_projection_pushdown` / `with_sort_order` | Picks Arrow types, toggles `ScanEmit::Project`, or sets per-file order. |
-| `with_position` / `position_revision` / `at_revision` / `take` | Exposes `UInt64` row addresses, checks revisions, and opens [`Take`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/take.rs). |
+| [`PreaggregateJoinCounts`](#preaggregatejoincounts) | Counts right-side matches by key before a `LEFT JOIN`. |
+| [`PositionJoin`](#positionjoin) | Replaces a row-position inner join with page gathers. |
+| [`ScandalUnnestRule`](#scandalunnestrule) | Pushes single-list `UNNEST` and element filters. |
+| [`RestoreFetch`](#restorefetch) | Blocks outer filters from crossing `LIMIT`. |
+| [`PushTopN`](#pushtopn) | Runs `ORDER BY ... LIMIT k` blocks in rank order. |
+| [`AggregatePushdownRule`](#aggregatepushdownrule) | Pushes `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `GROUP BY`, `DISTINCT`. |
+| [`ScalarInputs`](#scalarinputs) | Pushes computed projection or aggregate arguments. |
+| [`DeferProbe`](#deferprobe) | Holds a multi-partition probe scan until the join filter is ready. |
 
-Without `register_rules`, standard hooks still push projections (`try_swapping_with_projection`), static filters (including `position = k` and `position IN (...)`), `LIMIT`, `OFFSET`, single-partition sort removal, dynamic filters, and resident statistics.
+## Reading `EXPLAIN` output
 
-## Execution on Tokio
+Run `EXPLAIN` to check what reached `ScandalExec`. When every filter translates, `FilterExec` disappears and both predicates and `LIMIT` appear on `ScandalExec`:
 
-All partitions of a `ScandalExec` share one [`Host`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs) and `Scan`. Each partition holds a `Worker` seat and steps the scan on the polling thread; ScanDAL spawns no worker threads.
+```sql
+EXPLAIN SELECT customer, amount FROM orders
+WHERE status = 'refunded' AND amount > 100 LIMIT 3;
+```
 
-`Host` wakes idle partitions with `Notify::notify_waiters` because DataFusion may keep a stream open without polling or dropping it. Each poll takes at most `STEPS` (8) steps before `tokio::task::yield_now().await`, so ready batches never starve a runtime thread.
+```text
+ScandalExec: partitions=1, projection=[customer, amount], files=1, estimated_rows=Inexact(3), filters=[($.status = "refunded"), ($.amount > 100i64)], limit=3
+```
 
-Reads are pulled after steps and completions up to `Scan::more_reads()` and run in a `JoinSet` on the caller's runtime:
+When a filter condition cannot translate, `FilterExec` stays above the scan, its columns stay in `projection`, and `limit` leaves `ScandalExec` so rejected rows do not count toward the limit:
 
-- On Linux `ext4` and `XFS`, local reads first attempt `preadv2(..., RWF_NOWAIT)` on the polling thread; short reads move with their initialized prefix to `spawn_blocking_on`. Blocking workers loop while reads remain wanted, keep one checked descriptor per file, and release it when idle or done.
-- Remote reads run `object_store` futures on `spawn_on` with version or ETag checks.
-- Revisions are validated before the first step and after the last via a shared future so any partition can finish validation.
+```sql
+EXPLAIN SELECT customer FROM orders
+WHERE amount > 100 AND md5(status) < '8' LIMIT 3;
+```
 
-Dropping the last active stream aborts in-flight reads without cancelling unstarted partitions; dropping the last remaining partition cancels the `Scan`. Scans, `Take` streams, footers, and manifests share a soft `Memory` bank keyed by DataFusion's `MemoryPool` pointer and mirrored into one non-spillable `MemoryReservation` (`"ScanDAL"`). See [I/O scheduling](../internals/io.md), [Workers](../internals/workers.md), and [Memory and caching](../internals/memory.md).
+```text
+GlobalLimitExec: skip=0, fetch=3
+  FilterExec: md5(status@1) < 8, projection=[customer@0]
+    ScandalExec: partitions=1, projection=[customer, status], files=1, estimated_rows=Inexact(...), filters=[($.amount > 100i64)]
+```
+
+Each `ScandalExec` field names a pushdown: `projection` lists emitted columns, `filters` lists static predicates, and `emit=project(...)`, `emit=aggregate(...)`, `emit=group_by(...)`, or `emit=unnest(...)` marks pushed expressions, aggregates, `GROUP BY`/`DISTINCT`, or `UNNEST`. `top_n=K, keys=M, complete=true|false` marks Top-N (`complete=false` means only a leading key prefix lowered). `dynamic=[...]` shows live filters from a join or Top-K above; `skip` and `limit` show pushed `OFFSET` and `LIMIT`.
+
+Run `EXPLAIN ANALYZE` to verify pruning and I/O. `ScandalExec` reports `files_opened`, `files_excluded`, `rows_considered`, `rows_delivered`, `reads`, `bytes_read`, `pages_decoded`, `bytes_decoded`, `store_hits`, `read_ns`, `decode_ns`, and non-zero zone counters (`zones_stats`, `zones_index`, `zones_dict`, `zones_bloom`, `zones_join`, `zones_top`).
+
+## Settings and options
+
+ScanDAL reads concurrency, batch size, memory target, and remote stores from DataFusion's session.
+
+| DataFusion setting | Effect |
+| --- | --- |
+| `datafusion.execution.target_partitions` | Scan partition count, directory-open concurrency, metadata cache sizing. |
+| `datafusion.execution.batch_size` | Target rows per batch for scans and `Take` / `PositionGather`. |
+| `RuntimeEnv` memory pool | Soft budget (1 GiB if unknown), reported under `"ScanDAL"`. |
+| `SessionContext::register_object_store` | Object stores for remote URLs (`s3://`, `gs://`). |
+
+Rule toggles and table options live on `SessionStateBuilder`, `ScandalTable`, and `CREATE EXTERNAL TABLE`.
+
+| Option | Purpose |
+| --- | --- |
+| `register_rules_with_aggregates` / `register_rules_with_join_counts` | Toggle aggregate pushdown or `PreaggregateJoinCounts`. |
+| `ScandalTable::open` / `open_in` / `open_table` | Open local paths, object-store URLs, or a named format with `Options`. |
+| `open_partitioned` / `PARTITIONED BY`, `OPTIONS ('filename' ...)` | Add Hive partition columns and optional path column. |
+| `open*_with_store` / `open_table_with_session` | Share a metadata `Store`, or supply a `VortexSession` (`new_scandal_session`). |
+| `with_arrow_schema` | Pick compatible Arrow types (`Utf8`, `Dictionary`) before adding positions. |
+| `with_projection_pushdown` | Toggle scalar projection pushdown (default `true`). |
+| `with_sort_order` / `WITH ORDER (col ...)` | Declare a per-file leading sort column on a file listing. |
+| `with_position` / `OPTIONS ('position' ...)` | Expose `UInt64` row addresses; pairs with `position_revision`, `at_revision`, `take`. |
 
 ## Optimizer rules
 
-`register_rules` installs one logical rule (`PreaggregateJoinCounts`) and seven physical rules: [`PositionJoin`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/position.rs) at index 0; [`ScandalUnnestRule`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/unnest/mod.rs) before `PushdownSort` or `FilterPushdown(Post)`; [`RestoreFetch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/fetch.rs) before `FilterPushdown` and `FilterPushdown(Post)`; [`PushTopN`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/topk.rs) between that second `RestoreFetch` and `FilterPushdown(Post)`; then [`AggregatePushdownRule`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/aggregate/mod.rs), [`ScalarInputs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/projection.rs), and [`DeferProbe`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/probe.rs).
+`register_rules` installs one logical rule (`PreaggregateJoinCounts`) and seven physical rules.
 
 ### `PreaggregateJoinCounts`
 
-Logical rule (`scandal_preaggregate_join_counts`, bottom-up). Matches grouped `COUNT(b.col)` over a `LEFT JOIN` on one integer equality `a.key = b.key`, grouped by `a.key`, where `b.col` is from the right input and that input reaches a `ScandalTable` scan (no `fetch` or `skip`) through plain projections, filters, and aliases.
+Matches grouped `COUNT(b.col)` over a `LEFT JOIN` on one integer equality `a.key = b.key`, grouped by `a.key`, where `b.col` comes from a right-side `ScandalTable` ([`join_counts.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/join_counts.rs)). Pushing the count below the join lets `AggregatePushdownRule` count inside the scan; `SUM` and `COALESCE(..., 0)` preserve repeated and unmatched left keys.
+
+```sql
+SELECT a.customer, COUNT(b.amount)
+FROM customers a LEFT JOIN orders b ON a.customer = b.customer
+GROUP BY a.customer;
+```
 
 ```text
 -- Before (logical)
@@ -81,18 +132,25 @@ Projection: a.customer, coalesce(sum(__scandal_counts_1.n), Int64(0)) AS count(b
           TableScan: orders AS b
 ```
 
-`AggregatePushdownRule` then counts inside the scan before the join; `SUM` and `COALESCE(..., 0)` preserve repeated and unmatched left keys.
+Declines when:
 
-Declines non-`LEFT`, `USING`, or null-aware joins, join filters, non-integer or mismatched keys, `DISTINCT`/filtered/ordered counts, and other right operators.
+- The join is not `LEFT JOIN ... ON a.key = b.key` (`INNER`, `USING`, `IS NOT DISTINCT FROM`, multiple keys, or join filters).
+- The query uses `COUNT(*)`, `COUNT(DISTINCT ...)`, `FILTER`, ordered counts, multiple aggregates, or multiple group keys.
+- Keys are not matching integer types, or the right side has `LIMIT`, `OFFSET`, aggregation, or a join.
 
 ### `PositionJoin`
 
-Physical rule (`scandal_position_join`). Matches an inner `HashJoinExec` (one equality key, no filter, projection, fetch, or dynamic filters) joining `ScandalExec`'s `UInt64` position column to a bounded input's `UInt64` column.
+Matches an inner join on one equality between a `ScandalTable`'s `UInt64` position column and a `UInt64` column from a bounded input ([`position.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/position.rs)). It replaces the hash join with `PositionGather`, reading only pages holding requested addresses in probe order ([Row positions and Gather](../internals/positions.md)).
+
+```sql
+SELECT o.customer, o.amount
+FROM orders o JOIN hits h ON o.row_pos = h.addr;
+```
 
 ```text
 -- Before
 HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(row_pos@0, addr@0)]
-  ScandalExec: partitions=4, projection=[row_pos, amount], files=10
+  ScandalExec: partitions=4, projection=[row_pos, customer, amount], files=10
   MemoryExec: partitions=1
 
 -- After
@@ -100,31 +158,44 @@ PositionGather
   MemoryExec: partitions=1
 ```
 
-[`PositionGather`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/position.rs) uses [`Take`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/take.rs) ([Gather](../internals/positions.md)) to read only pages holding requested addresses in probe order.
+Declines when:
 
-Declines non-inner joins, extra predicates or projections, and `ScandalExec` with filters, limit, skip, Top-N, address restriction, or non-`Columns` emit.
+- The join is not inner, has extra predicates, compares non-`UInt64` columns, or probes an unbounded stream.
+- The positioned scan also has a `WHERE` filter, `LIMIT`, `OFFSET`, or `ORDER BY ... LIMIT`.
 
 ### `ScandalUnnestRule`
 
-Physical rule (`scandal_unnest_pushdown`). Matches a depth-1 single-list `UnnestExec` (`List`, `LargeList`, `ListView`, `LargeListView`, `FixedSizeList`) over `ScandalExec` with optional surrounding `ProjectionExec`, `FilterExec`, and buffer or round-robin `RepartitionExec`.
+Matches a single-column, depth-1 `UNNEST` of a list (`List`, `LargeList`, `ListView`, `LargeListView`, or `FixedSizeList`) over `ScandalExec`, with surrounding projections and filters ([`rules/unnest/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/unnest/mod.rs)). Element filters run before parent columns decode; untranslatable or dynamic conditions stay in `FilterExec`.
+
+```sql
+SELECT customer, tag
+FROM (SELECT customer, UNNEST(tags) AS tag FROM orders)
+WHERE tag = 'rush';
+```
 
 ```text
 -- Before
-FilterExec: x@1 > 1 AND x@1 > id@0
+FilterExec: tag@1 = rush
   UnnestExec
-    ScandalExec: partitions=4, projection=[id, xs], files=1
+    ScandalExec: partitions=4, projection=[customer, tags], files=1
 
 -- After
-ScandalExec: partitions=4, projection=[id, x], files=1, emit=unnest($.xs), element_filter=Some(...), post_filter=Some(...)
+ScandalExec: partitions=4, projection=[customer, tag], files=1, emit=unnest(tags), element_filter=Some(...), post_filter=None
 ```
 
-`ScanEmit::Unnest` runs element filters before parent materialization, upgrades null-preserving modes to `Drop` when an outer filter rejects nulls, and keeps untranslatable, volatile, or dynamic conjuncts in a residual `FilterExec`.
+Declines when:
 
-Declines struct, multi-column, or depth > 1 unnests, overlapping sibling projections, fetched filters, dynamic/untranslatable inner filters, and scans with limit, skip, residual filter, positions, or non-`Columns` emit.
+- The query unnests a struct, multiple columns, or nested lists deeper than one level.
+- The scan has `LIMIT`, `OFFSET`, or a `position` column, or keeps an overlapping field from the same list path.
+- A filter below `UNNEST` cannot be pushed into the scan (such as a volatile expression).
 
 ### `RestoreFetch`
 
-Physical rule (`scandal_restore_fetch`). Matches `FilterExec`, `CoalescePartitionsExec`, `CoalesceBatchesExec`, or `HashJoinExec` with a fused `fetch` above `ScandalExec`, unless directly under `LocalLimitExec`.
+Matches a `LIMIT` folded as `fetch` into `FilterExec`, `CoalescePartitionsExec`, `CoalesceBatchesExec`, or `HashJoinExec` above `ScandalExec` ([`rules/fetch.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/fetch.rs)). Those four DataFusion 56 operators forward parent filters past `fetch`, so `RestoreFetch` wraps them in `LocalLimitExec` to stop outer filters from crossing `LIMIT`.
+
+```sql
+SELECT * FROM (SELECT customer FROM orders LIMIT 10) t WHERE t.customer = 42;
+```
 
 ```text
 -- Before
@@ -137,13 +208,18 @@ LocalLimitExec: fetch=10
     ScandalExec: partitions=4, projection=[customer], files=3
 ```
 
-Those four operators forward parent predicates past fused fetches; `LocalLimitExec` stops parent filters from crossing `LIMIT` while keeping early flushing.
+Declines when:
 
-Declines `SortExec` (already blocks parent filters and needs `fetch` for Top-K), subtrees without `ScandalExec`, and guarded nodes.
+- The folded `fetch` is on `SortExec`, which already blocks parent filters and needs `fetch` for Top-K.
+- No `ScandalExec` sits below it, or `LocalLimitExec` already wraps it.
 
 ### `PushTopN`
 
-Physical rule (`scandal_topn`). Matches `SortPreservingMergeExec(fetch)` over `SortExec(fetch)`, or single-partition `SortExec(fetch)`, above `ScandalExec` through optional `ProjectionExec`, `CoalescePartitionsExec`, `RepartitionExec`, `CooperativeExec`, or `BufferExec`.
+Matches a global `ORDER BY ... LIMIT k` (including `OFFSET`, folded into `fetch`) above `ScandalExec` through optional projections or coalescers ([`topk.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/topk.rs)). The scan visits the highest-ranked files and row groups first and skips blocks that cannot reach the top `k`, while DataFusion keeps `SortExec` for final order.
+
+```sql
+SELECT customer, amount FROM orders ORDER BY amount DESC LIMIT 10;
+```
 
 ```text
 -- Before
@@ -157,13 +233,19 @@ SortPreservingMergeExec: [amount@1 DESC], fetch=10
     ScandalExec: partitions=4, projection=[customer, amount], files=3, top_n=10, keys=1, complete=true
 ```
 
-`Wanted::TopN` visits highest-ranked blocks first and tightens its cutoff before reading payload columns; DataFusion keeps the sort for final order. Running before `FilterPushdown(Post)` avoids a duplicate Top-K dynamic filter.
+Declines when:
 
-Declines multi-partition `SortExec` without a global merge fetch (or where merge fetch > sort fetch), intermediate `FilterExec`/`fetch`, scans with limit, skip, dynamic/residual filters, positions, or non-`Columns`/`Project` emit, and unlowerable leading keys. Partial prefixes set `complete=false`.
+- `ORDER BY` has no `LIMIT`, or `LIMIT`/`OFFSET` already sits below the sort.
+- A `WHERE` filter stays above the scan, or the scan carries a dynamic join filter or `position` column.
+- The leading `ORDER BY` expression cannot translate into ScanDAL.
 
 ### `AggregatePushdownRule`
 
-Physical rule (`scandal_aggregate_pushdown`). Matches ungrouped `AggregateExec` (`Single`, `SinglePartitioned`, `Partial`, or single-partition `Final -> CoalescePartitionsExec -> Partial`) and grouped or `DISTINCT` `AggregateExec` (`Partial`/`Single`) over `ScandalExec`, through optional projections, exact filters, coalescers, non-hash repartitions, and exact limits.
+Matches ungrouped and grouped `COUNT`, `MIN`, `MAX`, `SUM`, and `AVG` (with `FILTER` and `DISTINCT`), and `SELECT DISTINCT`, over `ScandalExec` through optional projections, exact filters, and plain limits ([`rules/aggregate/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/aggregate/mod.rs)). Where file or row-group facts suffice, the scan answers from metadata and folds dictionary groups before export; DataFusion keeps a `Final` merge for multi-partition plans, `Decimal` `AVG`, and `DISTINCT` ([Aggregates and UNNEST](../internals/aggregates.md)).
+
+```sql
+SELECT status, COUNT(*), SUM(amount) FROM orders GROUP BY status;
+```
 
 ```text
 -- Before
@@ -178,13 +260,19 @@ AggregateExec: mode=FinalPartitioned, gby=[status@0], aggr=[count(*), sum(amount
     ScandalExec: partitions=4, projection=[status, count(*), sum(amount)], files=3, emit=group_by(...)
 ```
 
-`ScanEmit::Aggregate` and `ScanEmit::GroupBy` answer `COUNT`, `MIN`, `MAX`, `SUM`, and `AVG` (with `FILTER` and `DISTINCT`) from metadata when zone facts suffice and fold dictionary codes before export. Single-partition `Decimal` `AVG` and streamed `DISTINCT` keep a `Final` `AggregateExec`. See [Aggregates and UNNEST](../internals/aggregates.md).
+Declines when:
 
-Declines `fetch`, grouping sets, `ORDER BY`, `IGNORE NULLS`, hash-partitioned partials, unsupported types, `DISTINCT` measures with differing `FILTER`s, coalescer fetches over partials, and scans with positions, residual filters, or filtered/sparse slices.
+- The query uses aggregates outside `COUNT`, `MIN`, `MAX`, `SUM`, and `AVG`, or unsupported types.
+- The query uses `GROUPING SETS`, `ROLLUP`, `CUBE`, ordered aggregates, `IGNORE NULLS`, or two `DISTINCT` measures with different `FILTER`s.
+- The scan has a residual `WHERE` filter, a `position` column, or an `OFFSET` with a filter or deletes.
 
 ### `ScalarInputs`
 
-Physical rule (`scandal_scalar_inputs`). Matches any `ProjectionExec` directly over `ScandalExec`, or a `Partial`/`Single`/`SinglePartitioned` `AggregateExec` directly over `ScandalExec` (optional `CooperativeExec`) with non-literal computed arguments.
+Matches a projection or a partial/single aggregate directly above `ScandalExec` with computed keys or arguments ([`rules/projection.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/projection.rs)). When `AggregatePushdownRule` declines a query such as a custom UDAF, `ScalarInputs` still moves computed arguments into `emit=project(...)`.
+
+```sql
+SELECT EXTRACT(YEAR FROM day), custom_udaf(amount * 2) FROM orders GROUP BY 1;
+```
 
 ```text
 -- Before
@@ -196,13 +284,19 @@ AggregateExec: mode=Partial, gby=[arg0@0], aggr=[custom_udaf(arg1@1)]
   ScandalExec: partitions=4, projection=[arg0, arg1], files=3, emit=project(...)
 ```
 
-When `AggregatePushdownRule` declines an aggregate, `ScalarInputs` pushes computed arguments into `ScanEmit::Project` via `try_swapping_with_projection` while aggregation stays in DataFusion.
+Declines when:
 
-Declines grouping sets, measure `FILTER`/`ORDER BY`, limit options, produced dynamic filters, volatile expressions, plain-column inputs, and rejected projections.
+- All keys and arguments are plain columns or literals.
+- The aggregate uses `GROUPING SETS`, `FILTER`, `ORDER BY`, volatile expressions, or a fused limit.
+- Expressions cannot translate or widen narrow columns without shrinking scan output.
 
 ### `DeferProbe`
 
-Physical rule (`scandal_defer_probe`). Matches `HashJoinExec` producing dynamic filters whose probe subtree has a multi-input `CoalescePartitionsExec` or `SortPreservingMergeExec` above a `ScandalExec` subscribed to one of those filter IDs.
+Matches a `HashJoinExec` with a dynamic filter whose probe side has a multi-partition `CoalescePartitionsExec` or `SortPreservingMergeExec` above a subscribed `ScandalExec` ([`probe.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/probe.rs)). DataFusion opens both join children before polling the build, so `DeferProbe` wraps that fan-in in `OnDemand` until the build filter is ready.
+
+```sql
+SELECT o.amount FROM small_customers c JOIN orders o ON c.customer = o.customer;
+```
 
 ```text
 -- Before
@@ -219,32 +313,31 @@ HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(customer@0, customer@0)]
       ScandalExec: partitions=4, projection=[customer, amount], files=3, dynamic=[DynamicFilter [ empty ]]
 ```
 
-`HashJoinExec` opens both children before polling builds, starting multi-input fan-ins before build bounds exist. [`OnDemand`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/probe.rs) delays `child.execute` until the probe is polled.
+Dynamic filters prune column, projection, `GROUP BY` (direct keys), and `UNNEST` (direct parent columns) scans as advice; DataFusion always rechecks them. On single-column integer hash joins, ScanDAL uses the build key bitmap to skip gaps and stops row probing for a generation if over 50% of 1,048,576 rows pass ([Runtime filters](../internals/runtime-filters.md)).
 
-Declines single-input fan-ins, wrapped subtrees, joins without dynamic filters, and branches not consuming that filter ID. Wrapping only the fan-in prevents deadlocks on nested partitioned joins when an outer build partition is empty.
+Declines when:
 
-## Dynamic filters
+- The join emits no dynamic filter, or the scan cannot subscribe (`LIMIT`, `OFFSET`, `top_n`, or ungrouped aggregate).
+- The probe side has one partition with no multi-input coalescer or merge above the scan.
 
-[`handle_child_pushdown_result`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/filter.rs) handles two phases. `Pre` absorbs exact infallible static filters on `ScanEmit::Columns` (without positions) with `PushedDown::Yes`. `Post` attaches non-volatile `DynamicFilterPhysicalExpr` conjuncts as advisory `Wanted::Candidates` (`Advice`) with `PushedDown::No`, leaving final verification in DataFusion.
+## Threads, I/O, memory, and ordering
 
-Dynamic filters attach to `Columns`, `Project` (substituted to table columns), `GroupBy` (direct grouping columns), and `Unnest` (direct parent columns). They are declined on `Aggregate` and whenever `limit`, `skip`, `aggregate_rows`, or `top_n` is set.
+All partitions of a `ScandalExec` share one scan, and ScanDAL spawns no worker threads. Each partition advances the scan on the Tokio thread polling its stream, yielding periodically so ready batches do not starve sibling tasks.
 
-Each dynamic filter splits into two [`DynamicExpressionSource`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/expr/dynamic.rs) streams:
+Local paths read straight from disk: on Linux `ext4` and `XFS`, pages in the OS page cache are served on the polling thread, while cache misses and other file systems use Tokio's blocking pool. Remote URLs run on Tokio tasks through the session's `object_store`. ScanDAL checks file metadata or ETags before and after each scan so mid-scan edits fail the query. Footers and manifests live in a shared `Store`, reusable with `open*_with_store` ([I/O scheduling](../internals/io.md), [Workers](../internals/workers.md)).
 
-- `NativeBounds` translates comparisons, `BETWEEN`, and membership tests natively. For multi-key Top-K `(a > k) OR (a = k AND b < m)`, it also emits `a >= k` so `a` prunes zones without reading `b`.
-- `OpaqueLookup` wraps `HashTableLookupExpr` and literal tuple `IN` lists in [`DataFusionExprFn`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/expr/opaque.rs). On single-column integer `HashTableLookupExpr`, [`bitmap`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/expr/hash_lookup.rs) queries `KeyRangeBitmap` to prune zones in gaps between build keys. Probing uses a per-generation [`SelectivityGate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/expr/opaque.rs): if over 50% of 1,048,576 (`1 << 20`) rows pass, probing stops for that generation.
+Scans, `Take` streams, footers, and manifests share one soft budget sized from DataFusion's `MemoryPool` under one non-spillable `"ScanDAL"` reservation. A scan may briefly exceed it to finish its oldest active work rather than deadlock, and exported Arrow buffers leave ScanDAL's counter ([Memory and caching](../internals/memory.md)).
 
-See [Runtime filters](../internals/runtime-filters.md).
+ScanDAL advertises per-partition sort order from resident metadata and `with_sort_order` or `WITH ORDER`, provided adjacent file bounds are known and agree. A global `ORDER BY` disappears only when `target_partitions = 1`; otherwise DataFusion keeps `SortPreservingMergeExec`.
 
-## What DataFusion cannot express yet
+Dropping one partition stream leaves the scan running for the rest. Once all active streams drop, in-flight reads stop; once every partition drops, the scan cancels.
 
-These limits come from DataFusion 56's execution traits:
+## Limits
 
-- `MemoryPool` has no value-buffer allocator. ScanDAL mirrors its soft `Memory` bank into one non-spillable `MemoryReservation`; scans may overdraw for earliest delivery, and downstream buffers leave the bank.
-- Streams fix one Arrow schema. `with_arrow_schema` picks dictionary or run-end types up front, without per-batch encoding negotiation, constant/sequence arrays, or batch sequence numbers.
-- `with_fetch` is per-partition while `ScandalExec`'s `limit` is global. With multiple partitions, `with_fetch` accepts only bounds `>= limit`, leaving tighter local caps in DataFusion.
-- `try_pushdown_sort` removes a global sort only on one partition. Otherwise `EquivalenceProperties` advertises per-partition order for `SortPreservingMergeExec`; reverse traversal is unsupported.
-- `HashJoinExec` opens probes before polling builds, and `FilterExec`, `CoalescePartitionsExec`, `CoalesceBatchesExec`, and `HashJoinExec` forward parent filters past fused fetches (`DeferProbe` and `RestoreFetch` work around both).
-- `TableFunctionImpl::call_with_args` is synchronous, so `scandal_<name>` needs a multi-thread Tokio runtime and omits Hive, `filename`, and `position` options (use `CREATE EXTERNAL TABLE` or `open_partitioned`).
-- `PositionGather` announces one probe slice per partition at a time (unlike `Take::announce` lookahead), and an outer `fetch` cannot cap the probe since missing addresses drop rows.
-- `GroupBy` dynamic filters prune direct grouping columns only, `DISTINCT` measures with differing `FILTER`s stay in DataFusion, and filtered or sparse `OFFSET` applies a global skip above the scan.
+- You cannot enforce a hard memory limit or spill buffers through `MemoryPool`; leave headroom in `RuntimeEnv` for active batches and downstream operators.
+- You cannot negotiate Arrow encodings per batch; call `with_arrow_schema` up front for `Utf8` over `Utf8View` or dictionary columns.
+- You cannot call `scandal_<name>(...)` on a single-threaded Tokio runtime, nor pass Hive partitions, `filename`, or `position`; use a multi-threaded runtime and `CREATE EXTERNAL TABLE` or `open_partitioned`.
+- You cannot pass `WITH ORDER` or `with_sort_order` to table formats (Iceberg, Delta, Lance), nor scan in reverse; let snapshots supply order and DataFusion sort descending queries.
+- You cannot remove a global sort across multiple partitions, nor tighten a per-partition `LIMIT` below a global limit when `target_partitions > 1`; set `target_partitions = 1` or let DataFusion keep the merge or cap.
+- You cannot get multi-batch lookahead from SQL `PositionJoin`, nor push `LIMIT` into its probe because missing addresses drop rows; call `ScandalTable::take` when you know upcoming address batches in advance.
+- You cannot push a `GROUP BY` dynamic join filter onto a computed key, nor push `OFFSET` with a `WHERE` filter or deletes; group on a plain column for join pruning and let DataFusion apply filtered offsets.

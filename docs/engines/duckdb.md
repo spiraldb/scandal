@@ -1,10 +1,10 @@
 # ScanDAL in DuckDB
 
-`scandal-duckdb` registers `scandal_*` table functions, a C++ optimizer extension, and a Vortex-to-DuckDB vector exporter in DuckDB v2.0.
+`scandal-duckdb` embeds ScanDAL in DuckDB 2.0, registering `scandal_*` table functions for each format and an optimizer extension that pushes SQL operators into the scan.
 
-## Loading and querying
+## Install and first query
 
-Call [`initialize`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/src/lib.rs) on a `Database` to install default formats, optimizer rules, and merge aggregates, then query in SQL:
+Call [`initialize`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/src/lib.rs) on a `Database` to install the default formats, optimizer rules, and merge aggregates, then query in SQL:
 
 ```rust
 use scandal_duckdb::Database;
@@ -13,183 +13,273 @@ let db = Database::open_in_memory()?;
 scandal_duckdb::initialize(&db)?;
 let conn = db.connect()?;
 let result = conn.query(
-    "SELECT customer, amount FROM scandal_parquet('s3://bucket/orders/*.parquet') \
+    "SELECT customer, amount \
+     FROM scandal_parquet('s3://bucket/orders/*.parquet') \
      WHERE day = DATE '2026-03-14' AND status = 'refunded'",
 )?;
 ```
 
-C API hosts call [`initialize_extension_from_raw`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/src/lib.rs). Call [`DatabaseRef::register_formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/registration.rs) for custom `Formats`, and `LOAD httpfs` for HTTP or S3 paths.
+C API hosts call [`initialize_extension_from_raw`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/src/lib.rs), custom bundles call [`DatabaseRef::register_formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/registration.rs), and S3 or HTTP paths require `LOAD httpfs`.
 
-| Function | Input | Named options |
-| --- | --- | --- |
-| `scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file`, `scandal_duckdb(path, table)` | path, glob, or `VARCHAR[]` | `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, `position`, `revision` |
-| `scandal_delta(path)`, `scandal_iceberg(path)`, `scandal_lance(path)` | single location | Delta: `version`, `timestamp`; Iceberg: `snapshot_id`, `ref`, `timestamp`; Lance: `version`; all: `position`, `revision` |
-| `scandal_revision_<name>(...)` | same as `scandal_<name>` | source options; returns snapshot revision |
-| `scandal_take_<name>(..., input)` | source and input relation | `position` (required `UBIGINT`), `revision`, source options |
+| Rule | What moves into the scan |
+| --- | --- |
+| [Ungrouped aggregates](#ungrouped-aggregates) | Whole-table counts, extrema, sums, averages |
+| [Grouped aggregates](#grouped-aggregates) | Per-batch `GROUP BY` and `count(DISTINCT ...)` |
+| [Distinct](#distinct) | Per-batch `SELECT DISTINCT` deduplication |
+| [UNNEST](#unnest) | Single-column `UNNEST(list)` with element filters and struct pruning |
+| [Residual filter guards](#residual-filter-guards) | Throwing predicates separated above a safe guard |
+| [Top-N](#top-n) | Leading `ORDER BY ... LIMIT` keys and cutoffs |
+| [Limits](#limits) | Constant `LIMIT` row caps |
+| [Projections](#projections) | Computed `SELECT` expressions, lengths, widening casts, struct fields |
+| [Position joins](#position-joins) | Inner equality joins on `position` rewritten to gather |
+| [Spatial overrides](#spatial-overrides) | Native spatial functions restored in joins |
+
+## Checking pushdowns with EXPLAIN
+
+Run `EXPLAIN` to see what moved into the scan:
+
+```sql
+EXPLAIN
+SELECT customer, amount
+FROM scandal_parquet('orders/*.parquet')
+WHERE day = DATE '2026-03-14' AND status = 'refunded'
+LIMIT 100;
+```
+
+DuckDB prints one `SCANDAL_PARQUET` operator with no `FILTER` or `LIMIT` above it:
+
+```text
+SCANDAL_PARQUET
+  Projections: customer, amount
+  Filters:     ($.day = 2026-03-14)
+               ($.status = "refunded")
+  Function:    scandal_parquet
+  files:       4
+  Scan Limit:  100
+```
+
+Each pushdown prints a label on the scan operator:
+
+| Label | Meaning |
+| --- | --- |
+| `Filters` | Predicates evaluated in ScanDAL |
+| `Aggregations` | Ungrouped aggregates computed by the scan |
+| `Grouped Keys`, `Grouped Measures` | Partial groups and measures; `DISTINCT` prints `Grouped Keys` alone |
+| `Unnest`, `Unnest Element Filters`, `Unnest Post Filters` | List expansion, element filters, and parent-element filters |
+| `Top N` | Pushed ranking as `limit + offset, N keys` |
+| `Scan Limit` | Row cap enforced by the scan |
+| `SELECT projections` | Computed expressions evaluated in the scan |
+| `SCANDAL_TAKE` | Replaces `COMPARISON_JOIN` for a lowered position join |
+
+Filter pushdown handles comparisons, `IN`, `BETWEEN`, ASCII `LIKE`, `contains`, `prefix`, `suffix`, `IS [NOT] NULL`, struct extracts, and floating-point `+`, `-`, `*`. Hash joins also push dynamic prefix-range filters on integer keys and Bloom or key lookups on `VARCHAR`, `DATE`, and `DECIMAL` keys, with DuckDB confirming matches. A `FILTER` stays above the scan for `ILIKE`, checked integer arithmetic, division, or volatile functions.
+
+`EXPLAIN ANALYZE` adds scan counters including `files_opened`, `files_excluded`, `rows_considered`, `rows_delivered`, `reads`, `bytes_read`, `bytes_decoded`, `store_hits`, `read_ns`, `decode_ns`, and non-zero pruning counts such as `zones_stats`, `zones_index`, `zones_bloom`, `zones_dict`, `zones_join`, and `zones_top`.
+
+## Settings
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `SET scandal_aggregate_pushdown = true\|false` | `true` | Enables pre- and post-optimize aggregate and distinct rules |
-| `VORTEX_DUCKDB_ALLOCATOR=0` (env var) | enabled | Disables `DuckDbAllocator` on `scandal-duckdb` sessions |
+| `SET scandal_aggregate_pushdown = true\|false` | `true` | Enables ungrouped aggregate, grouped aggregate, and `DISTINCT` pushdown |
+| `VORTEX_DUCKDB_ALLOCATOR=0` | enabled | Disables DuckDB's allocator for ScanDAL value buffers |
 
-## How the scan runs
+The default bundle registers four function patterns:
 
-Each pipeline task owns one `Worker` seat across callbacks in `TableLocalState` ([`scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/scan.rs)). Local scans read inline after `Idle`, or after `Continue` when reads wait, passing remaining demand on output. Remote scans dispatch to DuckDB's `AsyncPool` (`TaskExecutor` on `TaskSchedulerType::ASYNC`), falling back to pipeline workers when `async_threads = 0`. In `TASK_EXECUTOR` mode with a callback-capable `InterruptState`, `TableScanFunction` returns `AsyncResultType::BLOCKED` while waiting and reschedules via `InterruptState::Callback`; synchronous callers block. `ClientContext::IsInterrupted` cancels the scan and drains tasks.
+| Function | Input | Named options |
+| --- | --- | --- |
+| `scandal_parquet`, `scandal_vortex`, `scandal_arrow`, `scandal_lance_file`, `scandal_duckdb(path, table)` | path, glob, `VARCHAR[]` | `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, `position`, `revision` |
+| `scandal_delta(path)`, `scandal_iceberg(path)`, `scandal_lance(path)` | single path | Delta: `version`, `timestamp`; Iceberg: `snapshot_id`, `ref`, `timestamp`; Lance: `version`; all: `position`, `revision` |
+| `scandal_revision_<name>(...)` | same as `scandal_<name>` | source options only; returns `VARCHAR` `revision` |
+| `scandal_take_<name>(..., input)` | source, relation | `position` (`UBIGINT` column in `input`), `revision`, source options |
 
-All I/O uses DuckDB's `FileSystem` with `FILE_FLAGS_READ | FILE_FLAGS_PARALLEL_ACCESS` ([`file_system.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/file_system.cpp)). Uncompressed on-disk `LocalFileSystem` handles (`SharedLocalFsFile`) are shared across workers for positional reads; Unix `(dev, ino)` is verified at open and path metadata (`len`, `mtime`, `ctime`) on delivery ([`file_system.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/native_io/file_system.rs)). Remote opens set `CachingMode::CACHE_REMOTE_ONLY` and `RequestSizing::BY_READER` so DuckDB's external file cache handles remote caching while keeping ScanDAL's [coalesced ranges](../internals/io.md); cold remote opens still incur DuckDB's `HEAD` before the suffix `GET`. A connection-scoped `values::Store` on `ClientContext` caches footers, indexes, and dictionaries.
-
-`DatabaseRef::scan_allocator` wraps [`DuckDbAllocator`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/allocator.rs) (`duckdb_malloc`/`duckdb_free` up to pointer alignment; system allocator for wider alignments) in a 32 MiB sharded idle pool; local read buffers use `Allocator::DefaultAllocator()`. ScanDAL's shared `Memory` bank (keyed by `BufferManager`, bounded by `GetMaxMemory()`), idle pool slabs, and the per-scan 64 MiB `ConversionCache` charge `MemoryTag::EXTENSION` via `UpdateUsedMemory`.
-
-[`ArrayExporter`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/exporter/mod.rs) writes Vortex batches into DuckDB `DataChunk`s. Flat primitives and width-matched decimals attach buffers zero-copy via `ExternalVectorBuffer`; zero-offset, 8-byte-aligned validity bitmaps attach via `ExternalValidityMask`; `VarBinView` strings inline up to 12 bytes and attach longer buffers via `StringVector::AddAuxiliaryData`. `Constant`, signed-integer `Sequence`, and `Dictionary` vectors (`Dict`, `RunEnd`, non-null `RLE`, sharing `ReusableDict` via `ConversionCache`) stay encoded.
-
-Scans declare `INSERTION_ORDER` and report `Batch::sequence` plus single-value `filename`/Hive constants via `get_partition_data`. `TableScanSerialize` writes paths, arguments, protobuf scan state (query ID, observed revisions, table-open digests), constants, and limits so common-subplan elimination never merges distinct scans. Named `position` scans and table URLs with userinfo, queries, or fragments disable serialization.
+`revision` requires `position`, and a stale revision fails at bind time. Delta and Iceberg accept at most one snapshot selector.
 
 ## Optimizer rules
 
-[`vortex_duckdb.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/vortex_duckdb.cpp) registers two passes:
+`scandal-duckdb` runs passes before and after DuckDB's optimizer to claim plans before DuckDB builds row-id joins or shared CTEs. All rules skip `WITH ORDINALITY`; row-producing rules skip scans with an aggregate or `UNNEST`; `USING SAMPLE` disables aggregates, `DISTINCT`, Top-N, limits, and position joins; and `scandal_aggregate_pushdown = false` disables aggregates and `DISTINCT`.
+
+### Ungrouped aggregates
+
+Matches ungrouped `count(*)`, `count`, `min`, `max`, `sum`, `sum_no_overflow`, `avg`, `mean`, or `any_value`, including `WHERE`, `FILTER (WHERE ...)`, single-branch `CASE`, or constant `LIMIT`/`OFFSET` ([`aggregate.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/aggregate.cpp)). Removing the aggregate lets ScanDAL answer counts and extrema from metadata ([Aggregates](../internals/aggregates.md)).
 
 ```text
-Pre:   position_joins -> limits(before) -> topn(before) -> RestoreSpatialOverrides -> aggregates(before_split)
-Post:  aggregates     -> unnest/guards  -> topn(after)  -> limits(after)           -> projections
-```
-
-Every rule declines `WITH ORDINALITY`; row-producing rules decline scans already carrying an aggregate or `UNNEST`. `EXPLAIN` shows pushed state (`Filters`, `Aggregations`, `Grouped Keys`, `Grouped Measures`, `Unnest`, `Top N`, `Scan Limit`, `SELECT projections`).
-
-### Aggregate pushdown (ungrouped)
-
-Gated by `scandal_aggregate_pushdown` (default `true`). Post-optimize [`TryPushdownGroupedAggregate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/grouped_aggregate.cpp) handles ungrouped `scandal_*` aggregates with projections, filters, constant `LIMIT`/`OFFSET`, `FILTER`, or single-branch `CASE`. Otherwise [`TryReplaceAggregate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/aggregate.cpp) matches plain ungrouped `count(*)`, `count`, `min`, `max`, `sum`/`sum_no_overflow`, `avg`/`mean`, or `any_value` over a scan or pass-through projection.
-
-```text
-Before: AGGREGATE(count(*), max(amount)) -> [PROJECTION] -> GET(orders)
+Before: AGGREGATE(count(*), max(amount)) -> GET(orders)
 After:  GET(orders, Aggregations: count(*), max(amount))
 ```
 
-ScanDAL answers counts and extrema from [zone metadata](../internals/aggregates.md) without reading data pages. Declines when disabled, on `ORDER BY`, `StateExportMode`, non-builtin/unsupported aggregates (`FIRST`, list `MIN`/`MAX`), or (in `TryReplaceAggregate`) `DISTINCT`, `FILTER`, or dynamic filters.
+Declines when:
+
+- An aggregate uses `ORDER BY`, `FIRST`, `LAST`, list `min`/`max`, or unsigned `sum`.
+- `any_value` has `DISTINCT`, `FILTER`, or a computed argument.
 
 ### Grouped aggregates
 
-[`TryPushdownGroupedAggregate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/grouped_aggregate.cpp) runs under `scandal_aggregate_pushdown` in both passes: pre-optimize (`before_split = true`) catches mixed `DISTINCT` and non-`DISTINCT` aggregates before DuckDB introduces a shared CTE; post-optimize matches any `LOGICAL_AGGREGATE_AND_GROUP_BY` over a `scandal_*` scan (through projections, constant limits, or filters).
+Matches `GROUP BY` computing `count(*)`, `count`, `min`, `max`, `sum`, `sum_no_overflow`, `avg`/`mean`, or `count(DISTINCT ...)`, with optional `FILTER (WHERE ...)` or single-branch `CASE`, through projections, `WHERE`, or constant `LIMIT`/`OFFSET` ([`grouped_aggregate.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/grouped_aggregate.cpp)). Batch pre-aggregation reduces the rows DuckDB hashes, merged via `scandal_merge_count` and `scandal_merge_avg`.
 
 ```text
 Before: AGGREGATE(GROUP BY status; count(*), avg(amount), count(DISTINCT customer)) -> GET(orders)
 After:  AGGREGATE(GROUP BY k0; scandal_merge_count(a0), scandal_merge_avg(a1, a2), count(DISTINCT k1))
-          -> GET(orders, Grouped Keys: status, customer; Grouped Measures: count_star, sum(amount), count(amount))
+          -> GET(orders, Grouped Keys: status, customer; Grouped Measures: count(*), sum(amount), count(amount))
 ```
 
-Batch pre-aggregation shrinks tuples DuckDB hashes; `scandal_merge_count`, `scandal_merge_avg`, and `sum_no_overflow` skip overflow checks when `max_cardinality` proves bounds. Declines on multiple `GROUPING SETS`, `GROUPING()`, differently filtered `DISTINCT` sets, non-`count` `DISTINCT`, `ORDER BY`, unsupported types, sampling, or row-group order.
+Declines when:
+
+- The query uses `ROLLUP`, `CUBE`, multiple `GROUPING SETS`, or `GROUPING()`.
+- Two `DISTINCT` aggregates use different `FILTER` clauses, or `DISTINCT` wraps anything other than `count`.
+- An aggregate uses `ORDER BY`, an unsupported function, or an unsupported key or measure type.
 
 ### Distinct
 
-[`TryPushdownDistinct`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/distinct.cpp) runs post-optimize under `scandal_aggregate_pushdown`, matching `LOGICAL_DISTINCT` (`DistinctType::DISTINCT`, no `ORDER BY`) over a `scandal_*` scan (with projection, limit, or filter) whose targets are unique column references.
+Matches `SELECT DISTINCT` over a scan through projections, `WHERE`, or constant `LIMIT`/`OFFSET` ([`distinct.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/distinct.cpp)). Batch deduplication shrinks the input to DuckDB's `DISTINCT`.
 
 ```text
-Before: DISTINCT(status, customer) -> [PROJECTION] -> GET(orders)
+Before: DISTINCT(status, customer) -> GET(orders)
 After:  DISTINCT(k0, k1) -> GET(orders, Grouped Keys: status, customer)
 ```
 
-Batch deduplication shrinks rows hashed by DuckDB's `LOGICAL_DISTINCT`. Declines on `DISTINCT ON`, ordered distinct, non-column targets, a `GET` with `projection_ids` and no projection, or unsupported keys.
+Declines when:
+
+- The query uses `DISTINCT ON (...)` or an ordered distinct.
+- An expression or filter uses an unsupported function or key type.
 
 ### UNNEST
 
-[`TryPushdownUnnest`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/unnest.cpp) matches post-optimize single-expression `LOGICAL_UNNEST` over a `scandal_*` scan (through pass-through projections) whose list column has one consumer and is not at a positional root, absorbing safe enclosing `LOGICAL_FILTER` conjuncts and pruning unused struct subfields.
+Matches one `UNNEST(list_col)` over a scan or view, pushing safe element filters into the list and pruning unread struct subfields before expansion ([`unnest.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/unnest.cpp)):
+
+```sql
+SELECT customer, item.sku
+FROM (SELECT customer, status, UNNEST(items) AS item FROM scandal_parquet('orders/*.parquet'))
+WHERE item.price > 50 AND status = 'refunded';
+```
 
 ```text
 Before: FILTER(item.price > 50 AND status = 'refunded') -> UNNEST(items) -> GET(orders)
 After:  GET(orders, Filters: status = 'refunded', Unnest: items, Unnest Element Filters: price > 50)
 ```
 
-Filtering inside the list skips unmatched elements and unread struct fields before expansion. Declines on multi-column `UNNEST`, multi-column table filters, `file_row_number`, reused/projected list columns, non-`IS NOT NULL` list filters, or volatile/throwing predicates.
+Declines when:
+
+- The query unnests multiple list columns.
+- The list column is also projected or referenced elsewhere, or feeds `UNION`, `EXCEPT`, `INTERSECT`, or `PIVOT`.
+- The scan selects `file_row_number` or filters the list column with anything other than `IS NOT NULL`.
+- A post-unnest filter is volatile or can throw; `UNNEST` still pushes while that filter stays in DuckDB.
 
 ### Residual filter guards
 
-On a `LOGICAL_FILTER` above a non-unnested ScanDAL scan, `SeparateGuards` ([`unnest.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/unnest.cpp)) splits mixed throwing and non-throwing conjuncts.
+Matches a `FILTER` left above a scan that mixes a throwing predicate with a safe guard ([`unnest.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/unnest.cpp)). Stacking the guard underneath stops DuckDB from running the cast on excluded rows:
+
+```sql
+SELECT * FROM scandal_parquet('orders/*.parquet')
+WHERE status = 'refunded' AND CAST(note AS TINYINT) = 1;
+```
 
 ```text
 Before: FILTER(CAST(note AS TINYINT) = 1, status = 'refunded') -> GET(orders)
 After:  FILTER(CAST(note AS TINYINT) = 1) -> FILTER(status = 'refunded') -> GET(orders)
 ```
 
-Child guards stop DuckDB from running a throwing cast ahead of its guard. Declines with fewer than two conjuncts, volatile terms, or no mix.
+Declines when:
+
+- Fewer than two predicates remain, none can throw, or all can throw.
+- Any predicate is volatile.
 
 ### Top-N
 
-[`plan_topn`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/topk.cpp) matches `LOGICAL_TOP_N` or constant `LOGICAL_LIMIT -> LOGICAL_ORDER_BY` over a `scandal_*` scan (through projections). Pre-optimize probes the leading key and clears `late_materialization` to block DuckDB's row-id semi-join; post-optimize installs leading sort keys and clears `top.dynamic_filter`.
+Matches `ORDER BY ... LIMIT k` with optional `OFFSET` over a scan, including computed sort keys ([`topk.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/topk.cpp)). ScanDAL visits promising zones first and tightens a live cutoff ([Runtime filters](../internals/runtime-filters.md)), while DuckDB's `TOP_N` completes the sort.
 
 ```text
 Before: TOP_N(ORDER BY amount DESC LIMIT 10) -> GET(orders)
 After:  TOP_N(ORDER BY amount DESC LIMIT 10) -> GET(orders, Top N: 10 + 0, 1 keys)
 ```
 
-ScanDAL visits promising zones first and tightens a live cutoff ([runtime filters](../internals/runtime-filters.md)); partial prefixes keep boundary ties for DuckDB. Declines on post-optimize residual filters, sampling, row-group order, or unsupported/fallible/non-builtin leading keys.
+Declines when:
+
+- A `WHERE` predicate stayed above the scan.
+- The leading key uses a UDF, a fallible expression, or an unsupported type. Later unsupported keys still push the leading prefix, keeping ties for DuckDB.
+- `LIMIT` or `OFFSET` is not a constant integer.
 
 ### Limits
 
-[`plan_table_scan_limits`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/limit.cpp) matches constant `LOGICAL_LIMIT` over a `scandal_*` scan (through projections). Pre-optimize clears `late_materialization` for `OFFSET = 0`; post-optimize sets `output_limit = limit + offset` and removes `LOGICAL_LIMIT` when exact.
+Matches a constant `LIMIT` with optional `OFFSET` over a scan, stopping after `limit + offset` rows so later files and row groups are skipped ([`limit.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/limit.cpp)). With `OFFSET 0` and no residual or dynamic filters, DuckDB's `LIMIT` is removed.
 
 ```text
 Before: LIMIT(100) -> GET(orders, Filters: status = 'refunded')
 After:  GET(orders, Filters: status = 'refunded', Scan Limit: 100)
 ```
 
-Stopping in one scan skips later row groups without DuckDB's two-pass row-id fetch. Declines on percentage/non-constant limits, post-optimize residual filters, sampling, or row-group order; `LOGICAL_LIMIT` stays when `OFFSET > 0`, table/dynamic filters remain, or advisory/Top-N state is active.
+Declines when:
+
+- `LIMIT` or `OFFSET` is a percentage or non-constant.
+- A `WHERE` predicate stayed above the scan.
+- With `OFFSET > 0` or a dynamic join filter, ScanDAL still sets `Scan Limit` while DuckDB keeps `LIMIT`.
 
 ### Projections
 
-DuckDB calls `projection_expression_pushdown` ([`table_scan.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/table_scan.cpp)) per column for `strlen`, list lengths, and non-throwing integer casts, and passes struct subfield paths via `column_indexes`. Post-optimize [`plan_projections`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/project.cpp) matches `LOGICAL_PROJECTION` above a `scandal_*` scan with at least one computed expression.
+Matches computed `SELECT` expressions directly above a scan ([`project.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/project.cpp)), avoiding intermediate exports and keeping [encoded execution](../internals/decoding.md). DuckDB also pushes `strlen`, list `len` or `array_length`, widening integer casts, and struct fields per column even when other expressions stay in DuckDB.
 
 ```text
 Before: PROJECTION(customer, amount * 1.1) -> GET(orders)
 After:  PROJECTION(expr_0, expr_1) -> GET(orders, SELECT projections: expr_0: customer, expr_1: amount * 1.1)
 ```
 
-Evaluating expressions in the scan avoids intermediate exports and keeps [encoded execution](../internals/decoding.md). Declines on non-builtin/unsupported functions, checked integer arithmetic, narrowing casts, or mismatched result types.
+Declines when:
+
+- Every `SELECT` item is a plain column reference.
+- Any expression uses a UDF, an unsupported built-in, checked integer arithmetic, division, or a fallible cast. Floating-point `+`, `-`, `*` on matching `FLOAT` or `DOUBLE` columns does push.
 
 ### Position joins
 
-[`plan_position_joins`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/table_scan.cpp) runs first in pre-optimize, matching a bare `INNER` equality join between a scan's named `position` (`UBIGINT`) column and a `UBIGINT` column from the other side.
+Matches an `INNER JOIN` on equality between a scan's named `position` column and a `UBIGINT` column, with no extra conditions ([`table_scan.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/table_scan.cpp)). Replacing the join with `scandal_take` reads only requested rows and shares page decodes across batches ([Row positions](../internals/positions.md)):
 
-```text
-Before: COMPARISON_JOIN(INNER, orders.pos = keys.pos) -> [GET(orders, position='pos'), keys]
-After:  GET(scandal_take, orders, key=keys.pos) -> keys
+```sql
+SELECT o.customer, o.note
+FROM scandal_parquet('orders/*.parquet', position='pos') o
+JOIN picked_rows k ON o.pos = k.pos;
 ```
 
-`Gather` reads only requested rows and shares page decodes across batches ([row positions](../internals/positions.md)). Declines on non-inner joins, extra conditions, scan filters/projections, missing `position`, struct extracts, or sampling.
+```text
+Before: COMPARISON_JOIN(INNER, orders.pos = picked_rows.pos) -> [GET(orders, position='pos'), picked_rows]
+After:  SCANDAL_TAKE(orders, key=picked_rows.pos) -> picked_rows
+```
+
+Declines when:
+
+- The join is not `INNER`, or has extra `ON` conditions or non-equality predicates.
+- The scan lacks a named `position` option, or the other key is not `UBIGINT`.
+- The scan has pushed filters, projections, or struct extracts.
 
 ### Spatial overrides
 
-[`DatabaseRef::register_spatial_overrides`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/src/registration.rs) (after `LOAD spatial`) shadows `st_dwithin` (dropping its bind callback so child 2 keeps the radius) and `st_intersects`, `st_contains`, `st_within` (setting `CANNOT_ERROR` so filters push through views) in the default catalog ([`spatial_overrides.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/spatial_overrides.cpp)). Pre-optimize `RestoreSpatialOverrides` rebinds those four calls inside `COMPARISON`, `ANY`, `DELIM`, and `ASOF` joins back to `spatial`'s system-catalog entries.
+Matches `ST_DWithin`, `ST_Intersects`, `ST_Contains`, and `ST_Within` after `LOAD spatial` and `db.register_spatial_overrides()` ([`spatial_overrides.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/spatial_overrides.cpp)). The overrides let filters on non-nullable native Vortex geometry push through views while this rule restores DuckDB's original functions in joins so the spatial join planner runs. `ST_Distance` pushes without an override.
 
 ```text
 Before: COMPARISON_JOIN(default.st_intersects(a.geom, b.geom))
 After:  COMPARISON_JOIN(system.st_intersects(a.geom, b.geom))
 ```
 
-Non-nullable native Vortex geometry filters push through views while preserving DuckDB's spatial join planner. Filter lowering declines on nullable/WKB columns and mismatched CRS; `RestoreSpatialOverrides` ignores non-joins.
+Declines when:
 
-## Dynamic filters and prefix range filters
+- You have not called `db.register_spatial_overrides()` after `LOAD spatial`.
+- The geometry column is nullable, WKB instead of native Vortex geometry, or has a mismatched CRS, or `ST_DWithin` uses a non-constant radius.
+- The call is in `WHERE` rather than a join condition.
 
-Filter lowering checks recursive `Expression::IsConsistent()` first, so `CONSISTENT_WITHIN_QUERY` calls enter only once folded to constants ([`expr.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/expr.cpp)). `OutsideDomain` leaves out-of-range integer equalities for subtree pruning; `ReportsNoNulls` leaves `IS [NOT] NULL` when the scan proves no nulls so statistics propagation drops it.
+## Threads, I/O and memory
 
-Dynamic filters (`DynamicFilterData`) reread their shared bound per evaluation (`dynamic_with_mode`), passing all rows until initialized ([`table_filter.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/convert/table_filter.rs)).
+Local scans run on DuckDB's pipeline threads via `SET threads`. Remote scans use DuckDB's async pool via `SET async_threads`, falling back to pipeline threads when zero, while waiting tasks yield to DuckDB's scheduler.
 
-DuckDB 2.0 wraps hash-join Bloom (`BloomFilterScalarFun`) and prefix-range (`PrefixRangeScalarFun`) filters as optional expression filters. ScanDAL binds them as advisory `Wanted::Candidates` via a thread-local `JoinScope` and integer handles (`JoinFilter`), matching direct keys and narrowing `TRY_CAST(BIGINT AS INTEGER)` ([`table_filter.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/cpp/table_filter.cpp)). Integer keys query `PrefixRangeFilter::LookupRange` to skip pages in gaps between build keys ([`join_filter.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/convert/join_filter.rs)); `VARCHAR`, `DATE`, and `DECIMAL` keys probe `LookupKeys`/`LookupHashes`. DuckDB's hash join confirms every match.
+All I/O uses DuckDB's file system, so `httpfs`, secrets, and virtual file systems work normally. Uncompressed local files share handles across workers for parallel reads, and mid-scan file changes fail the query. Remote reads use DuckDB's external file cache while keeping ScanDAL's [coalesced ranges](../internals/io.md), though cold opens still pay DuckDB's initial metadata request. Parsed footers, page indexes, and dictionaries stay cached per connection while files remain unchanged.
 
-## Statistics and cardinality
+Value buffers use DuckDB's allocator with a 32 MiB idle pool per database unless `VORTEX_DUCKDB_ALLOCATOR=0` is set. ScanDAL's memory bank, bounded by `memory_limit`, the idle pool, and the 64 MiB per-scan dictionary cache report under `EXTENSION` in `duckdb_memory()`. The limit is a soft target so concurrent scans cannot deadlock ([Memory and caching](../internals/memory.md)).
 
-`TableScanCardinality` reports `estimated_cardinality` (plus `max_cardinality` on pinned scans without `UNNEST` or reductions) using ScanDAL's [cardinality estimator](../internals/estimates.md) over resident zone statistics and absorbed filters. Multi-file listings sample first and last files at bind unless `union_by_name=true`.
+Scans preserve insertion order when downstream operators need it and drop ordering under aggregates or Top-N. Batches export directly into DuckDB vectors without Arrow conversion, preserving dictionary, constant, run-end, and sequence encodings.
 
-`TableScanStatistics` (`statistics_extended`) exposes resident min/max bounds for primitives, decimals, `VARCHAR`, `DATE`, `TIMESTAMP`, and nested `STRUCT` children, sets `CANNOT_HAVE_NULL_VALUES` when schema, null counts, or absorbed filters prove no nulls, and reports measured or estimated distinct counts without inventing NDV from integer widths ([`statistics.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/adapter/src/table_scan/statistics.rs)). Float bounds require facts excluding NaNs; `HUGEINT` has no 128-bit Vortex key. Iceberg `EXPLAIN` uses snapshot summary counts without opening manifest lists.
+Interrupting a query cancels the scan, drains queued remote reads, and returns an interrupt error. DuckDB's progress bar tracks completed bytes against estimated scan size.
 
-`TableScanProgress` reports 0 to 100% by completed bytes against a frozen size estimate; `EXPLAIN ANALYZE` exposes `Scan::stats` via `TableScanMetrics`.
+## Limits
 
-## Missing DuckDB hooks and known limits
-
-| Area | Limit and ScanDAL behavior |
-| --- | --- |
-| Runtime registration | SQL and separate extensions cannot register Rust `FileFormat` or `TableFormat` types; compile with `scandal-duckdb-adapter` and call `DatabaseRef::register_formats`. |
-| Partition stats | `get_partition_stats` and `set_partitions_to_scan` expect an indexed file list, with no callback to fetch missing stats during planning. Lazy listings expose `SINGLE_VALUE_PARTITIONS` for `filename`/Hive columns and prune at execution. |
-| Sort order | `get_partition_data` advertises insertion order; DuckDB has no callback for a general sorted column (`set_scan_order` only requests row-group order). |
-| Table-in-out parking | `scandal_take_*` shares `Gather` and overlaps remote reads on `AsyncPool`, but `in_out_function` lacks a resumable `InterruptState`, so workers block until their batch arrives. |
-| Table formats | `scandal_delta`, `scandal_iceberg`, and `scandal_lance` accept one location; file-listing options apply only to file readers. Pass `version` to `scandal_lance` to pin replay. |
-
-On Parquet, DuckDB picks a worse join order for TPC-DS Q17, Q25, Q29, and Q72 when ScanDAL supplies more accurate row and distinct estimates, making those queries slower ([Benchmarks](../reference/benchmarks.md)).
+- Runtime format registration from SQL or another extension is unsupported; embed `scandal-duckdb-adapter` and call `DatabaseRef::register_formats`.
+- `scandal_delta`, `scandal_iceberg`, and `scandal_lance` take one path and reject file-listing options; pass `version` to `scandal_lance` to pin a snapshot.
+- `scandal_duckdb` rejects `.duckdb` files with an uncheckpointed write-ahead log; run `CHECKPOINT` first.
+- `scandal_take_*` overlaps remote reads on the async pool, but DuckDB cannot park waiting workers in a table-in-out function; keep key streams small or use a filtered scan when most rows match.
+- DuckDB lacks callbacks for sorted column output or lazy per-file partition stats during planning, so ScanDAL prunes files at execution and DuckDB still plans a sort; use `ORDER BY ... LIMIT` so Top-N skips files early.
+- More accurate estimates occasionally cause DuckDB to choose a slower join order, observed on Parquet for TPC-DS Q17, Q25, Q29, and Q72; check `EXPLAIN` and adjust the join or use `read_parquet` for that query.
+- ScanDAL reports no bounds for `HUGEINT` columns or floats that may contain `NaN`, and leaves `ILIKE`, checked integer arithmetic, and division in DuckDB; rewrite filters to ASCII `LIKE` or explicit ranges for pushdown.

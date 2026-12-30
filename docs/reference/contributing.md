@@ -1,0 +1,120 @@
+# Contributing
+
+ScanDAL uses two Cargo workspaces: the root workspace ([`Cargo.toml`](https://github.com/spiraldb/scandal/blob/develop/Cargo.toml)) and a separate DuckDB workspace ([`crates/scandal-duckdb/Cargo.toml`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/Cargo.toml)) that isolates DuckDB linking.
+
+## Repository layout
+
+| Crate | Layer | Role |
+| --- | --- | --- |
+| `scandal-core` | Engine | Row sets, work queues, memory bank, link estimator. |
+| `scandal-list` | Engine | Row-number selection and list-element resolution. |
+| `scandal` | Engine | Sans-IO engine: plans, evidence, scheduler, decoders. |
+| `scandal-store` | Engine | Async `object_store` and local range reads. |
+| `scandal-parquet` | File format | Parquet reader and page decoders. |
+| `scandal-vortex` | File format | Vortex file reader. |
+| `scandal-lance-file` | File format | Lance file reader. |
+| `scandal-duckdb-format` | File format | `.duckdb` file reader. |
+| `scandal-arrow` | File format | Arrow IPC file reader. |
+| `scandal-tablet` | File format | Example format (dictionaries, lists, deletes, page indexes). |
+| `scandal-toy` | File format | Minimal JSON-footer fixture format. |
+| `scandal-iceberg` | Table format | Iceberg snapshot and delete reader. |
+| `scandal-delta` | Table format | Delta Lake snapshot and checkpoint reader. |
+| `scandal-lance-table` | Table format | Lance table reader. |
+| `scandal-datafusion` | Host adapter | DataFusion table provider, optimizer rules, scan host. |
+| `scandal-polars` | Host adapter | Polars streaming scan host. |
+| `scandal-duckdb-adapter` | Host adapter | Format-agnostic DuckDB adapter (`crates/scandal-duckdb/adapter`). |
+| `scandal-formats` | Bundle | Default `Formats` registry of built-in readers. |
+| `scandal-duckdb` | Extension | DuckDB extension wiring adapter and `scandal-formats`. |
+| `scandal-duckdb-consumer` | Verification | Checks adapter isolation and C plugin loading. |
+| `scandal-python` | Extension | PyO3 module exposing `scandal-polars` (`python/scandal`). |
+
+Dependencies point inward. Engine crates never depend on format crates or host adapters. Format crates depend on `scandal` and never on other ScanDAL format crates. Host adapters depend on engine crates and open readers only through [`FileFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) and [`TableFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs). Only `scandal-formats`, `scandal-duckdb`, `scandal-python`, tests, examples, and benchmarks combine adapters with formats. [`.github/scripts/format-dependencies.sh`](https://github.com/spiraldb/scandal/blob/develop/.github/scripts/format-dependencies.sh) and [`scripts/check-duckdb-adapter.sh`](https://github.com/spiraldb/scandal/blob/develop/scripts/check-duckdb-adapter.sh) enforce these rules in CI.
+
+## Toolchain and build
+
+[`rust-toolchain.toml`](https://github.com/spiraldb/scandal/blob/develop/rust-toolchain.toml) pins Rust `1.100.0` (`clippy`, `rustfmt`); both workspaces use edition `2024` and `rust-version = "1.95"`. Linux builds also need `protoc` (`protobuf-compiler`), `cargo-nextest`, and the DuckDB CLI in `DUCKDB_BIN` (CI installs `v1.5.2`) for `scandal-duckdb-format` fixtures. Root `Cargo.toml` defines extra profiles `ci` (line-table debuginfo, incremental off), `samply` (release with full debuginfo, no LTO), `bench_assert`, and `fuzz` (release with debug assertions).
+
+```sh
+cargo build --profile ci --locked --workspace --all-targets
+cargo build --profile ci --locked --manifest-path crates/scandal-duckdb/Cargo.toml --all-targets
+```
+
+## Running CI checks
+
+[`.github/workflows/ci.yml`](https://github.com/spiraldb/scandal/blob/develop/.github/workflows/ci.yml) runs four jobs (`lint`, `test`, `loom`, `duckdb`) on every pull request:
+
+```sh
+# lint
+python3 benchmarks/bench.py render --check
+python3 -m unittest discover -s benchmarks
+bash .github/scripts/format-dependencies.sh
+cargo fmt --all --check
+cargo clippy --profile ci --locked --workspace --all-targets --all-features -- -D warnings
+
+# test (with DUCKDB_BIN set)
+cargo nextest run --profile ci --cargo-profile ci --locked --workspace --all-features
+cargo test --profile ci --locked --workspace --all-features --doc
+
+# duckdb
+scripts/check-duckdb-adapter.sh
+cargo clippy --profile ci --locked --manifest-path crates/scandal-duckdb/Cargo.toml --all-targets -- -D warnings
+cargo nextest run --config-file .config/nextest.toml --profile ci --cargo-profile ci --locked \
+  --manifest-path crates/scandal-duckdb/Cargo.toml
+```
+
+The `test` job also runs Delta checkpoint interop (`DELTA_PYTHON` with `deltalake`, `pyarrow`, `polars`, `duckdb`) and the Python Polars suite:
+
+```sh
+SCANDAL_CASE_COUNT=2000 cargo test --profile ci --locked -p scandal-delta --test snapshot -- --ignored checkpoints generated_delta
+PYO3_BUILD_EXTENSION_MODULE=1 cargo build --profile ci --locked -p scandal-python
+cp target/ci/lib_native.so python/scandal/scandal/_native.so
+PYTHONPATH=python/scandal python -m unittest discover -s python/scandal/tests
+```
+
+The `loom` job sets target-scoped `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom"` so `.cargo/config.toml`'s `-C force-frame-pointers=yes` stays active, and verifies each log with `scripts/check-loom-log.sh`:
+
+```sh
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom"
+cargo test --profile ci --locked -p scandal --features loom --lib loom_ -- values::models:: --format=pretty --color never 2>&1 | tee /tmp/loom-engine.log
+scripts/check-loom-log.sh /tmp/loom-engine.log scan::readers::models values::models
+cargo test --profile ci --locked -p scandal-core --features loom --lib loom_ -- --format=pretty --color never 2>&1 | tee /tmp/loom-core.log
+scripts/check-loom-log.sh /tmp/loom-core.log link work::tests::models
+cargo test --manifest-path crates/scandal-duckdb/Cargo.toml --profile ci --locked -p scandal-duckdb-adapter --features loom --lib loom_ -- --format=pretty --color never 2>&1 | tee /tmp/loom-adapter.log
+scripts/check-loom-log.sh /tmp/loom-adapter.log native_io::waiter::tests
+```
+
+[`.github/workflows/scan-campaign.yml`](https://github.com/spiraldb/scandal/blob/develop/.github/workflows/scan-campaign.yml) runs extended suites outside PR CI: 20,000 `generated::mixed` seeds on `develop` pushes, 400,000 seeds and 20 minutes of `cargo bolero test fuzzed_cases` nightly, and `SCANDAL_LARGE_FORMATS=1` weekly.
+
+## Coding rules
+
+Full standards are in [`AGENTS.md`](https://github.com/spiraldb/scandal/blob/develop/AGENTS.md). Planning, scheduling, and decoding are sans-IO: no futures, syscalls, runtime spawns, or clocks in the engine, and value buffers allocate via `ctx.allocator()`. Plans are concrete trees (`Plan`, `ColumnPlan`) with plain Rust traits, no manual vtables, and no tuned constants. [`Cargo.toml`](https://github.com/spiraldb/scandal/blob/develop/Cargo.toml) and [`clippy.toml`](https://github.com/spiraldb/scandal/blob/develop/clippy.toml) deny `unwrap_used`, `expect_used`, `panic`, `clone_on_ref_ptr`, `redundant_clone`, `cast_possible_truncation`, `tests_outside_test_module`, `std::collections::{HashMap, HashSet}` (use `hashbrown` or `rustc_hash`), `std::sync::{Mutex, RwLock}` (use `parking_lot`), `Result::and`, and `std::thread::available_parallelism`. Changes to planning, scheduling, reading, or decoding must pass `generated` and `generated_cases` with `SCANDAL_CASE_COUNT=2000`.
+
+## Measuring performance
+
+Full procedure and glibc allocator flags are in [`docs/BENCHMARKING.md`](https://github.com/spiraldb/scandal/blob/develop/docs/BENCHMARKING.md); published results are in [Benchmarks](benchmarks.md).
+
+Count physical work first (reads, bytes, rows, evaluations, allocations) via `Scan::stats` and `--features counters`. Compare two builds on the smallest hot-path workload with [`benchmarks/ab.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/ab.py), which alternates `SIGSTOP`/`SIGCONT` slices on locked cores (1–2% CPU noise, ~5% multi-worker wall noise; treat differences under 3% as none):
+
+```sh
+benchmarks/ab.py -w 1 -r 3 -- COMMAND_A -- COMMAND_B
+```
+
+Run whole-suite comparisons once on the merged branch with [`benchmarks/run.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/run.py) on multi-file TPC-H SF10+, TPC-DS SF10+, ClickBench 100M, or Iceberg tables, from 1 worker to core count, verifying SHA-256 answer digests across readers and repetitions (use [`benchmarks/polars/compare.py`](https://github.com/spiraldb/scandal/blob/develop/benchmarks/polars/compare.py) for Polars):
+
+```sh
+python3 benchmarks/run.py --suite tpch --host datafusion --format vortex \
+  --data data/tpch --workers 8 --cores 0-7 --queries Q1,Q6,Q3 --reps 3 --output tpch.jsonl
+```
+
+## Reporting a bug with a generated case
+
+Report the failing seed or crash file with its single-case command (see [Test an integration](../extend/testing.md)):
+
+| Harness | Single-case reproduction |
+| --- | --- |
+| `generated::mixed` | `START=<seed> CASES=1 cargo test --profile ci --locked -p scandal --test generated mixed -- --exact` (add `PAGES=1` if set) |
+| Sharded generator | `SCANDAL_SEED=<seed> SCANDAL_CASE_COUNT=1 cargo nextest run -p <crate> --test <target> <module>::` |
+| Simulator | `SIM_SEED=<seed> SIM_CASES=1 cargo test --profile ci --locked -p scandal --test sim oracle::oracle -- --exact` |
+| Bolero crash | `SCANDAL_REPLAY=/abs/path/to/input cargo test --profile ci --locked -p scandal --test sim oracle::replay_case -- --exact` |
+
+Minimized simulator regressions are saved as JSON byte arrays under [`crates/scandal/tests/sim/regressions/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/sim/regressions/).

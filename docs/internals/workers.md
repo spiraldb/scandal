@@ -1,29 +1,20 @@
 # Workers
 
-An embedded scan runs on threads the host already owns over either one large file or ten thousand small ones. Assigning files to threads statically stalls on the large file and finishes unevenly under a selective filter; a private thread pool competes for cores. ScanDAL exposes fixed worker seats that host threads step without blocking, feeding runnable work through one lock-free queue that starts coarse and splits late from measured timings.
+An embedded scan shares cores with the engine around it, and the same query can land on one large file or ten thousand small ones. Assigning files to threads up front stalls on the single file and finishes unevenly when a selective filter leaves most surviving rows in one part of the table. We leave threads to the host and expose fixed worker seats that host threads advance one step at a time, drawing work from a single queue that starts coarse and splits late.
 
-## Seats and steps
+## Worker seats
 
-Opening a scan allocates `Config::workers` seats with private scratch (scalar accumulators and group-by hash tables) to avoid contention. `Scan::worker` claims a seat that may move across tasks or drop between steps, returning to the free list. `Worker::step` takes a monotonic nanosecond clock, runs one bounded turn and returns `Progress`: `Output` delivers a batch, `Continue` reports internal progress, `Idle` signals no runnable work until a wake arrives (or the thread calls `next_read`), and `Done` ends the scan; failures and cancellations return `Err`.
+ScanDAL spawns no threads of its own. Opening a scan allocates a fixed number of *seats*, set by `Config::workers`, each with private scratch space for state such as scalar accumulators and grouping hash tables. Keeping that scratch per seat lets workers run in parallel without contending on shared state.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Ready : Scan::worker
-    Ready --> Stepping : step
-    Stepping --> Ready : Continue
-    Stepping --> Delivering : Output
-    Delivering --> Ready : batch consumed
-    Stepping --> Parked : Idle
-    Parked --> Ready : ring or notify
-    Parked --> [*] : dropped
-    Stepping --> [*] : Done or Err
-```
+A host thread claims a seat through `Scan::worker` and lends itself to the scan by calling `Worker::step` with a monotonic nanosecond clock. Each step does one bounded piece of work and returns a `Progress` value: `Output` delivers a batch of rows, `Continue` reports internal progress, `Idle` means nothing can run until a wake arrives, and `Done` ends the scan. Failures and cancellations return an error. Seats belong to no OS thread; a host can move one across async tasks or drop it between steps, returning it to a free list for another thread ([Embed it in an engine](../extend/engine.md)).
 
-## Lazy splitting and when it pays
+## Lazy splitting
 
-Ready tasks sit in one lock-free FIFO queue of `(operation, range)` pairs. A worker pops an entry, claims the first index, and pushes any tail back before running its unit, waking a parked peer. Every scan opens with one task describing file 0, placing file 1 on an admission frontier rather than queuing the whole directory.
+Ready tasks live in one lock-free FIFO queue. Rather than pushing one item per unit of work, each entry pairs an operation with a range of indices. A worker pops an entry, claims the first index, and pushes any remaining tail back onto the queue before running its own unit, waking a parked peer if one is waiting. A scan opens with a single entry for the first file; describing a file exposes the next one only as needed, so ten thousand files never flood the queue up front.
 
-Inside a file, each stretch (a contiguous row range filtered and delivered together) stays whole while other work fills the workers. With spare workers at file description, or as surviving rows enter projection or unordered aggregation, we choose the lane count *k* from measured timings. Let *w* be the stretch's CPU time, *f* = (*q* + *w*) / *P* the completion floor across *P* workers for queued work *q*, *d* the dispatch cost per lane, *m* the natural `Config::batch_rows` batch count (zero before filtering, where every split adds a stretch), and *b* one batch assembly and host handoff. Splitting stops at *k* lanes when
+Inside a file, rows are divided into *stretches*, contiguous ranges that are filtered and delivered together ([I/O scheduling](io.md)). We keep each stretch whole while other work fills the workers, and split only when spare workers are available. That choice runs when a file is described and again after filtering, when surviving rows enter projection or an unordered aggregate without a `LIMIT`.
+
+We pick the lane count *k* from timings measured during the scan. Let *w* be the stretch's CPU time, *q* the CPU time already queued, and *f* = (*q* + *w*) / *P* the completion floor across *P* workers. Each extra lane pays a dispatch cost *d*. Once *k* reaches *m*, the stretch's natural count of `Config::batch_rows` batches, any further lane also pays *b* to assemble and hand off an extra batch. Before filtering, *m* is zero because every split creates another stretch. Splitting stops at the first *k* where
 
 ```text
 w / k  <=  max(w / (k + 1), f) + d + e,    where e = b if k >= m else 0
@@ -38,28 +29,32 @@ w / k  <=  max(w / (k + 1), f) + d + e,    where e = b if k >= m else 0
 
 *Table 1. Lanes chosen for P = 8 workers, d = 5 µs and b = 60 µs.*
 
-Small stretches stay whole because the extra handoff outweighs the saving; a busy queue raises *f* and caps fan-out below *m*, while an idle scan splits past *m* once the saving pays for another batch. Pre-filter splits cut only logical row ranges, so shared physical pages are read and decoded once. On 8 workers, tests verify that one 4,096-row page splits into 8 stretches with one read, six 4,096-row pages stay at 6 (halving each still takes two waves), and a 25-row page stays whole; when a filter leaves only the last 65,536-row page of an 8-page table, all 8 workers emit a batch from it, unordered or ordered.
-
-## Sticky roles
-
-Reads start outside `step` via `next_read` ([I/O scheduling](io.md)); inside `step`, turns are frontier work (opening files and admitting stretches) or CPU work (filtering, decoding and assembly). Free switching lets threads pile into opens while batches wait or starve reads; a static ratio misses shifts between pruning and wide decoding. Each seat remembers its last role and checks admission after draining output: a frontier seat admits while queued reads sit below target demand, while a CPU seat stays on ready work while the estimated drain time of queued tasks, output, in-flight reads and queued requests covers a mean read wait plus dispatch time. An empty ready queue lifts stickiness; single-worker scans disable it.
+Small stretches stay whole because an extra handoff costs more than the saving. A busy queue raises *f* and caps fan-out below *m*, while an idle scan splits past *m* once the work justifies another batch. If a selective filter on `orders` leaves only one large page, all eight workers still divide its survivors at projection. Pre-filter splits cut only logical row ranges, so shared physical pages are still read and decoded once.
 
 ## Waiting without blocking
 
-A turn lacking bytes or a decoded page subscribes a continuation and returns `Continue`. Byte spans and decoded pages share write-once slots pairing a single-assignment value with a short-locked waiter list: a filled slot resumes immediately, the first waiter triggers the single read or decode, and later waiters join the list so identical work runs once. Landing writes the value, detaches waiters, drops the lock and resumes them. Multi-input turns count live work before subscribing and share an atomic countdown whose last arrival re-enqueues the turn; speculative prefetches attach passive hints so a consumer joins the flight.
+A task that needs bytes which have not arrived does not wait for them. It leaves a note on the missing range saying what to run when the bytes land, returns `Continue`, and lets its worker take other work.
 
-An atomic armed bitmask (one shared bit under `Config::notify` without `Config::ring`) closes the lost-wakeup window. Before returning `Idle`, a seat sets its bit and rechecks terminal state, queues and frontier; every push or nudge runs an atomic read-modify-write on the mask even when empty, so either the recheck sees work or the producer rings the seat. Dropping a parked seat passes any claimed ring to a peer, and the reader doorbell uses the same arm-before-sample rule on `next_read` and `more_reads`.
+Byte spans and decoded pages share one write-once slot holding a value and a list of waiting notes. A filled slot resumes the caller at once; on an empty slot, the first task starts the single read or decode and later tasks only add their notes. When the value lands, every waiting task returns to the queue. A `status` dictionary shared by fifty pages in `orders` is therefore read and decoded once, although none of the fifty tasks knows about the others.
 
-## Settlement and ordered delivery
+## Waking a parked worker
 
-Each stretch claims a contiguous interval from a shared row partition; retirement fails the scan on any undelivered row. Separating filter settlement from delivery lets overlapping pages count down unsettled rows and decode once for the union of survivors, while keeping `Query::ordered` parallel. Ordered stretches filter, decode and assemble funded batches out of order, parking them on the stretch, and meet at a two-way atomic join gate spanning file boundaries before the next file opens. Whichever side arrives second publishes consecutive ready stretches in address order with monotonic sequence numbers, releasing each file at its last stretch; ordered `LIMIT` uses a second bit on that gate to tally rows in order and cancel trailing reads.
+When a worker finds nothing to run, it returns `Idle` so the host can park it. Parking invites a classic race: one worker sees an empty queue and prepares to sleep, while a second pushes a task, sees no sleeper, and moves on. The first worker then sleeps with work waiting.
 
-## Verification
+We close that window with an atomic armed bitmask holding one bit per seat, or one shared bit when the host supplies `Config::notify` instead of a per-seat `Config::ring`. Before returning `Idle`, a worker sets its bit and rechecks the queue, pending output, the admission frontier, and whether the scan has ended. Every producer that pushes work or output runs an atomic read-modify-write on the mask, even when it is empty, and wakes a seat whose bit it clears. Either the producer ran first and the recheck sees the work, or the worker armed first and the producer wakes a seat.
 
-[Loom](https://github.com/tokio-rs/loom) models exhaustively check wakeup masks, suffix handoffs, departing seats, reader doorbells, coverage joins and memory waiters. Whole-scan scheduling runs under a deterministic virtual-clock simulator (varying workers, completion order, memory limits, cancellation and read failures against an oracle), a threaded runner and a timer-free wake fuzzer ([testing](../extend/testing.md)).
+A host can also drop a parked worker. Under per-seat wakeups, dropping a seat clears its bit and passes the wake to a peer if that bit was already cleared by an incoming ring or if work is waiting.
+
+## Settling and ordered delivery
+
+Columns whose physical pages cross stretch boundaries and queries that require table order (`Query::ordered`) both tempt a scan to serialize. We keep them parallel by separating when a stretch *settles* its filters from when it *delivers* its rows. When a stretch finishes filtering, it records its surviving rows and subtracts its overlap from a counter on each projected page it touches. Only when that counter reaches zero, meaning every overlapping stretch has settled, does the page decode once for the union of their surviving rows ([Decoding](decoding.md)).
+
+Ordered projections use the same split to stay parallel. Stretches filter, decode and assemble batches out of order, parking them on the stretch instead of handing them straight to the host. Each stretch meets its predecessor at a two-way atomic gate, including file-boundary gates that exist before the next file opens. The first side to arrive sets its bit and leaves; the second publishes the parked batches in row order with monotonic sequence numbers, then walks through any following stretches that have already finished.
+
+A `LIMIT` query uses a second bit on that gate to tally surviving rows in table order as stretches settle, cutting off later stretches and withdrawing their queued reads without waiting for earlier delivery.
 
 ## Limitations
 
-Ready tasks share one lock-free FIFO queue without work-stealing deques, giving workers no locality preference beyond role stickiness. `Config::workers` fixes the seat ceiling at open time, so concurrency cannot grow mid-scan. Turns are non-preemptive, and ordered projections buffer out-of-order batches until earlier stretches retire, allowing the earliest live stretch to borrow past the soft budget to avoid deadlock ([memory and caching](memory.md)). Short-held mutexes protect waiter lists, stretch state and the pending-read queue; none spans I/O or decoding, yet tiny pages at high core counts can contend on them.
+Ready tasks share one FIFO queue rather than per-worker work-stealing deques, so workers have no cache affinity for tasks. `Config::workers` fixes the seat ceiling at open time, so concurrency cannot grow mid-scan, and steps run without preemption. Short-held mutexes guard waiter lists and stretch state; none spans I/O or decoding, though tiny pages at high core counts can contend on them. Ordered projections also buffer out-of-order batches until earlier stretches retire, letting the earliest unfinished stretch borrow past the soft budget to avoid deadlock ([Memory and caching](memory.md)).
 
-Source: [`work/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/mod.rs), [`coverage.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/coverage.rs), [`reads.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/reads.rs), [`ask.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/ask.rs), [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), [`scheduler/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/mod.rs), [`file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/file.rs), [`decide.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/decide.rs), [`finish.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/finish.rs), [`reduce.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/reduce.rs).
+Source: [`work/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/mod.rs), [`coverage.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/coverage.rs), [`finish.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/finish.rs), [`decide.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/decide.rs).
