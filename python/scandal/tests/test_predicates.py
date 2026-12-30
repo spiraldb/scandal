@@ -1,10 +1,12 @@
 """Check that exact Polars predicates filter inside the scan and match the host."""
 
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -116,6 +118,13 @@ class Predicates(unittest.TestCase):
             expr = col("s").str.contains(pattern)
             self.check(expr)
             self.check(~expr)
+
+    def test_host_regex_limit(self):
+        terms = [col("id") == lit(99, pl.Int64), col("s").str.contains("a{1000}")]
+        with patch.dict(os.environ, POLARS_REGEX_SIZE_LIMIT="1000"):
+            stream = self.table.scan(["s"], list(map(scandal._encode, terms)), None, None)
+            self.assertEqual(stream.residual, [1])
+            self.assertIsNotNone(stream.mask)
 
     def test_oversized_regex(self):
         path = self.path.parent / "regex.parquet"

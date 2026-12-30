@@ -180,15 +180,15 @@ class Scan(unittest.TestCase):
         )
         terms = [
             col("x") < Decimal("2.3"),
-            col("s").str.len_bytes() > 0,
+            col("s").str.contains("a.*b"),
             col("s").is_in(["a_b", "a\nb", "xyz", None]),
             col("x").cast(pl.Decimal(38, 2)).is_between(Decimal("-2"), Decimal("3")),
             col("s").str.contains("(?s)a.*b"),
         ]
         encoded = [term.meta.serialize(format="json") for term in terms]
         stream = table.scan(["id"], encoded, None, 10)
-        self.assertEqual(stream.residual, [1])
-        expected = self.native.filter(terms[:1] + terms[2:]).select("id").collect()
+        self.assertEqual(stream.residual, [])
+        expected = self.native.filter(terms).select("id").collect()
         assert_frame_equal(pl.concat([pl.DataFrame(b) for b in stream]), expected)
         self.assertGreater(stream.stats()[3], 0)
         assert_frame_equal(

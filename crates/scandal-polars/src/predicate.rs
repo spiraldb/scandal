@@ -74,7 +74,6 @@ pub fn bind_split(
 }
 
 // Require a positive proof before suppressing rows under a residual.
-// Even a strict regex search is total on strings for a fixed pattern that compiles.
 fn may_fail(v: &Value) -> bool {
     match variant(v) {
         Some(("Column" | "Literal", _)) => false,
@@ -85,15 +84,6 @@ fn may_fail(v: &Value) -> bool {
             ) =>
         {
             may_fail(&e["left"]) || may_fail(&e["right"])
-        }
-        Some(("Function", fun))
-            if fun.pointer("/function/StringExpr/Contains").is_some()
-                && let Some(pattern) = fun
-                    .pointer("/input/1/Literal/Scalar/String")
-                    .and_then(Value::as_str)
-                && regex::Regex::new(pattern).is_ok() =>
-        {
-            may_fail(&fun["input"][0])
         }
         _ => true,
     }
@@ -297,13 +287,23 @@ impl Binder<'_> {
             ("StringExpr", [arg, literal]) => {
                 let s = literal.pointer("/Literal/Scalar/String")?.as_str()?;
                 let input = self.lower(arg)?;
-                if let Some(pattern) = pattern::pattern(fun, s) {
-                    Some(like(input, lit(pattern)))
-                } else if fun.pointer("/Contains/literal")?.as_bool()? {
-                    None
-                } else {
-                    search::contains(input, s)
+                if let Some(contains) = fun.get("Contains") {
+                    // Polars caches its configured limit. Let it own both
+                    // strict errors and non-strict nulls under a custom limit.
+                    if std::env::var_os("POLARS_REGEX_SIZE_LIMIT").is_some() {
+                        return None;
+                    }
+                    if contains.get("literal")?.as_bool()? {
+                        regex::Regex::new(&regex::escape(s)).ok()?;
+                    } else {
+                        let regex = regex::Regex::new(s).ok()?;
+                        if let Some(pattern) = pattern::pattern(fun, s) {
+                            return Some(like(input, lit(pattern)));
+                        }
+                        return search::contains(input, regex);
+                    }
                 }
+                Some(like(input, lit(pattern::pattern(fun, s)?)))
             }
             _ => None,
         }

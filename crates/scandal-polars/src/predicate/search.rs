@@ -16,11 +16,10 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{Expression, ScalarFnExprExt};
 use vortex_session::registry::CachedId;
 
-pub(super) fn contains(input: Expression, pattern: &str) -> Option<Expression> {
-    let regex = Regex::new(pattern).ok()?;
+pub(super) fn contains(input: Expression, regex: Regex) -> Option<Expression> {
     // A literal directly in a concatenation is mandatory even when other
     // children contain alternatives or optional repetitions.
-    let hir = regex_syntax::parse(pattern).ok()?;
+    let hir = regex_syntax::parse(regex.as_str()).ok()?;
     let required = match hir.kind() {
         HirKind::Concat(parts) => parts
             .iter()
