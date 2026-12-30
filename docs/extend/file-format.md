@@ -57,11 +57,11 @@ impl File {
 }
 ```
 
-The scan core does not know object lengths. Skip this check and a corrupt footer sends an out-of-bounds read to the host or truncates a range larger than 4 GiB.
+The scan core does not know object lengths. The bounds check keeps out-of-bounds reads from reaching the host. `u32::try_from` rejects ranges of 4 GiB or more.
 
 ## Open from the end of the file
 
-Implement [`FileFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) with a SQL name, file extensions without dots, and an `open` method returning a [`Cell`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs). A cell is a stateless recipe: it declares the spans or cells it needs and gives a pure function to parse them once they arrive.
+Implement [`FileFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) with a SQL name, file extensions without dots, and an `open` method returning a [`Cell`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs). A read cell declares the spans or cells it needs and gives a pure function to parse them once they arrive.
 
 ```rust
 // crates/scandal-tablet/src/lib.rs
@@ -118,9 +118,9 @@ fn open_tail(tail: Span) -> Cell<Arc<Plan>> {
 }
 ```
 
-ScanDAL supplies a suffix ending at EOF, up to `Span::TRAILER_BYTES` (`65,535` bytes). When the footer fits inside `tail`, `open_tail` parses it and returns `Step::Ready(plan, weight)`, where `weight` is retained memory in bytes. When the footer is longer, it asks for the missing prefix with `Step::More` and runs again with both buffers.
+The standalone reader uses `Span::trailer` for a suffix ending at EOF, up to `Span::TRAILER_BYTES` (`65,535` bytes). When the footer fits inside `tail`, `open_tail` parses it and returns `Step::Ready(plan, weight)`, where `weight` is the footer length in bytes. When the footer is longer, it asks for the missing prefix with `Step::More` and runs again with both buffers.
 
-`holding_bytes` lends that initial tail buffer to later column reads; omit it and ScanDAL re-reads whatever data already landed before the footer. For standalone scans, `plan` wraps `open_tail` in `Plan::unopened` so no I/O happens before `Scan::open`.
+`holding_bytes` lets later column reads borrow data from the initial tail buffer. For standalone scans, `plan` wraps `open_tail` in `Plan::unopened` so no I/O happens before `Scan::open`.
 
 ## A plan for the rows
 
@@ -205,7 +205,7 @@ impl<T: Le> Codec for Fixed<T> {
 }
 ```
 
-`open` runs once per leaf and reports newly allocated memory (`0` here because cloning `ByteBuffer` shares the already-charged read buffer). `decode` receives consecutive leaves built from the same `Arc<Fixed<T>>` and reads only rows where `piece.mask.value(k)` is true. Returning `Cuts::Anywhere` lets ScanDAL split the leaf at any row for batching and parallel workers; leaving the default `Cuts::Whole` keeps the entire leaf in one batch cut.
+`open` prepares the leaf for decoding and reports newly allocated memory (`0` here because cloning `ByteBuffer` shares the already-charged read buffer). `decode` receives consecutive leaves built from the same `Arc<Fixed<T>>` and reads only rows where `piece.mask.value(k)` is true. With `Cuts::Anywhere`, ScanDAL can trim `piece.rows` to the selection's bounds. With the default `Cuts::Whole`, `piece.rows` spans the leaf.
 
 ## Run a scan
 
@@ -235,7 +235,7 @@ loop {
 }
 ```
 
-Run `cargo test -p scandal-tablet -- --nocapture` on the three-group sample fixture (`4,000`, `2,500`, and `5,000` rows; `286,532` bytes). `full_scan` returns all `11,500` rows in `14` reads totaling `286,532` bytes. `count_uses_only_the_footer` answers `COUNT(*)` in `1` read of `65,535` bytes because the footer carries exact group counts and no deletes. Without statistics, dictionaries, or page indexes, any filtered query still reads whole column chunks across every group.
+Run `cargo test -p scandal-tablet -- --nocapture` on the three-group sample fixture (`4,000`, `2,500`, and `5,000` rows; `286,532` bytes). `full_scan` returns all `11,500` rows in `14` reads totaling `286,532` bytes. `count_uses_only_the_footer` answers `COUNT(*)` in `1` read of `65,535` bytes because the footer carries exact group counts and no deletes.
 
 ## Add statistics
 
@@ -273,13 +273,13 @@ fn table(file: File, groups: &[Group]) -> VortexResult<Plan> {
 }
 ```
 
-A `FieldPath` is relative to the node where you attach the table; on a column node itself, `with_zones` is the shorthand for an empty path. Statistics are facts about stored values that ScanDAL judges against filter conjuncts to produce evidence (`in`, `out`, or `maybe`) in its [evidence lattice](../internals/evidence.md). Set `min_exact` and `max_exact` only when the bound occurs in the zone; omit them and range pruning still works, while `MIN(id)` and `MAX(id)` must decode data pages.
+A `FieldPath` is relative to the node where you attach the table; on a column node itself, `with_zones` is the shorthand for an empty path. Statistics are facts about stored values that ScanDAL judges against filter conjuncts to produce evidence (`in`, `out`, or `maybe`) in its [evidence lattice](../internals/evidence.md). Set `min_exact` and `max_exact` only when the bound occurs in the zone. Range pruning works without them.
 
 In `id_filter_skips_groups`, `WHERE id > 6600` rules groups 0 and 1 (`1..=6500`) `out`. I/O drops from `14` reads (`286,532` bytes) to `2` reads (`104,368` bytes): the `65,535`-byte tail plus the `38,833`-byte prefix of group 2's `id` column preceding the retained tail.
 
 ## Add dictionaries and membership
 
-`city` is a nullable dictionary-encoded string stored as three byte ranges: dictionary entries, 16-bit codes, and a validity bitmap. Exposing each piece lets ScanDAL filter on the dictionary and answer `IS NULL` from the bitmap alone:
+`city` is a nullable dictionary-encoded string stored as dictionary entries, 16-bit codes with a page index, and a validity bitmap. Exposing each piece lets ScanDAL filter on the dictionary and answer `IS NULL` from the bitmap alone:
 
 ```rust
 // crates/scandal-tablet/src/lib.rs
@@ -320,11 +320,11 @@ let city = ColumnPlan::nullable(Arc::new(values), flags(g.present)?)?
 
 In `ColumnPlan::nullable`, `true` means present, the opposite of `Plan::deletes`. Attach `with_membership` to the assembled logical column above `nullable` and `dict`, never to raw codes below them. Returning `true` from `Membership::excludes` proves no literal in the clause appears in the group; returning `false` proves nothing.
 
-`link_prices` runs `WHERE city = 'nowhere'` across link profiles. At zero latency, ScanDAL makes `3` reads totaling `65,607` bytes: the `65,535`-byte tail (which already holds group 2's `36`-byte dictionary) plus the two `36`-byte dictionaries for groups 0 and 1, touching zero code pages or other columns. At local disk (`100` µs) or `30` ms latency, [the cost model](../internals/cost.md) fetches each group's dictionary together with its `city` streams (`7` reads, `80,460` bytes) to avoid a second round trip, still skipping `id`, `price`, and `tags`.
+`link_prices` runs `WHERE city = 'nowhere'` across link profiles. At zero latency, ScanDAL makes `3` reads totaling `65,607` bytes: the `65,535`-byte tail (which already holds group 2's `36`-byte dictionary) plus the two `36`-byte dictionaries for groups 0 and 1. At local disk (`100` µs) or `30` ms latency, ScanDAL uses [the cost model](../internals/cost.md) to choose the `city` streams directly (`7` reads, `80,460` bytes) to avoid a second round trip, with no further reads for `id`, `price`, or `tags`.
 
 ## Add finer pages, a stateful codec, and lists
 
-Without page boundaries, finding one row reads the entire column chunk. `File::pages` wraps a column in `ColumnPlan::packed` so the page index is parsed only if rows reach that column:
+`File::pages` wraps a column in `ColumnPlan::packed` so the page index is parsed only if rows reach that column:
 
 ```rust
 // crates/scandal-tablet/src/lib.rs
@@ -425,7 +425,7 @@ impl Codec for PriceDecoder {
 }
 ```
 
-`PriceDecoder::open` receives the page row count through `part` (`decoder.leaf(u32::try_from(rows)?, span)`), verifies it against the decoded payload, and reports the parsed vector's heap size as `weight` for memory accounting. Keeping the default `Cuts::Whole` stops ScanDAL from splitting a page across batches, avoiding repeated scans of the run-length list from row zero.
+`PriceDecoder::open` receives the page row count through `part` (`decoder.leaf(u32::try_from(rows)?, span)`), verifies it against the decoded payload, and reports the size of the parsed slice as `weight` for memory accounting. With the default `Cuts::Whole`, the decoder walks each run-length list from row zero.
 
 `tags` pairs `rows + 1` monotone `u32` offsets with `i32` elements using `ColumnPlan::list`:
 
@@ -445,7 +445,7 @@ let tags = ColumnPlan::list(
 )?;
 ```
 
-On `WHERE id = 5003` (`one_row` and `link_prices`), `id` zones drop groups 0 and 2, group 1's `id` (`20,000` bytes) finds row `1,002`, and page indexes narrow `city` codes to one `200`-byte page (of `5,000` bytes) and `price` to one `513`-byte page (of `16,520` bytes). Total I/O is `8` reads and `112,641` bytes of `286,532`, with `tags` offsets read before elements. If your format also supports reading a chunk whole without an index, expose the chunk as a leaf or `ColumnPlan::packed` and attach the index via `with_refine` so ScanDAL chooses between them from latency.
+On `WHERE id = 5003` (`one_row` and `link_prices`), `id` zones drop groups 0 and 2, group 1's `id` (`20,000` bytes) finds row `1,002`, and page indexes narrow `city` codes to one `200`-byte page (of `5,000` bytes) and `price` to one `513`-byte page (of `16,520` bytes). Total I/O is `8` reads and `112,641` bytes of `286,532`, with `tags` offsets read before elements. If your format also supports reading a chunk whole without an index, expose the chunk as a leaf or `ColumnPlan::packed` and attach the index via `with_refine` so ScanDAL chooses between them by estimated cost.
 
 ## Register with DataFusion and DuckDB
 
@@ -474,7 +474,7 @@ let sql = format!(
 );
 ```
 
-Both adapters run `Formats::validate`, rejecting empty or duplicate names, extensions with dots or slashes, and SQL collisions. Each file format registers `scandal_<name>` (plus `SCANDAL_<NAME>` as a table factory in [DataFusion](../engines/datafusion.md), and `scandal_revision_<name>` and `scandal_take_<name>` in [DuckDB](../engines/duckdb.md)). When a table format and a file format share a name, the file format becomes `scandal_<name>_file`. Table formats such as Iceberg and Lance tables look up data files in the same `Formats`, so they can read `.tablet` files automatically.
+Both adapters run `Formats::validate`, rejecting duplicate names within each kind of format, empty names, and extensions with dots or slashes. `Formats::functions` checks for SQL name collisions. Each file format registers `scandal_<name>` (plus `SCANDAL_<NAME>` as a table factory in [DataFusion](../engines/datafusion.md), and `scandal_revision_<name>` and `scandal_take_<name>` in [DuckDB](../engines/duckdb.md)). When a table format and a file format share a name, the file format becomes `scandal_<name>_file`. Table formats such as Iceberg and Lance tables look up data files in the same `Formats`, so they can read `.tablet` files with matching manifest entries and schema mappings.
 
 ## Test with the shared suite
 
@@ -525,7 +525,7 @@ fn shares_match_source() {
 }
 ```
 
-`shares::check` crosses `0%`, `0.1%`, `50%`, `99.9%`, and `100%` filter selectivities with four host row-selection masks, checking both values and addresses. `shares::lists` verifies list projection, `UNNEST`, and element filters on null and empty parents. Keep a read-span test like `link_prices` to catch pruning regressions; see [Testing](testing.md) for the simulator and damaged-file harnesses.
+`shares::check` crosses filters targeting `0%`, `0.1%`, `50%`, `99.9%`, and `100%` selectivity with four host row-selection masks, checking both values and addresses. `shares::lists` verifies list projection, `UNNEST`, and element filters on null and empty parents. Keep a read-span test like `link_prices` to catch pruning regressions; see [Testing](testing.md) for the simulator and damaged-file harnesses.
 
 ## What is optional
 
@@ -533,12 +533,12 @@ A minimal reader needs only `FileFormat`, a footer `Cell` building `Plan::group`
 
 | Feature | API | What it buys |
 | --- | --- | --- |
-| Coarse and fine layouts | `Plan::with_refine`, `ColumnPlan::blocks` | Exposes a whole chunk and a finer page grid so the cost model reads the index only when it beats the chunk. |
+| Coarse and fine layouts | `Plan::with_refine`, `ColumnPlan::blocks` | Exposes a whole chunk and a finer page grid so ScanDAL can choose the cheaper layout by estimated cost. |
 | Zone statistics | `Plan::with_zones`, `Plan::with_field_zones`, `Cell::zones` | Prunes groups and pages, settles filters `in`, answers metadata aggregates, and supplies cardinality estimates. |
 | Membership filters | `Plan::with_membership`, `ZoneTable::with_membership` | Excludes groups or files on equality and `IN` predicates before reading values. |
-| Sort order | `Plan::with_order`, `Order::Run`, `Order::ByField`, `SortKey` | Declares a trusted row order for range narrowing and Top-N file ordering. Sort order describes row arrangement and is never evidence. |
+| Sort order | `Plan::with_order`, `Order::Run`, `Order::ByField`, `SortKey` | Declares a trusted row order for range narrowing. Sort order describes row arrangement and is never evidence. |
 | Sidecar row index | `Plan::with_index`, [`Index`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/index.rs), `Candidates` | Supplies snapshot-verified coverage and candidate `RowSet`s for one bound predicate. |
-| Dense file guarantee | `FileFormat::dense`, `Plan::groups` | Certifies that every row address exists without deletes so manifests and `COUNT(*)` skip opening files. `Formats::file` rejects a `dense()` format that opens a sparse plan. |
+| Dense file guarantee | `FileFormat::dense`, `Plan::groups` | Certifies that every row address exists without deletes so `COUNT(*)` can use exact manifest counts without opening files. The registered reader checks this promise when the file opens. |
 | Shared cells and caching | `Plan::holding`, `Plan::holding_bytes`, `Cell::keyed`, `Cell::keyed_range`, `Cell::derived` | Shares metadata across sibling branches within one scan and caches deterministic parses across scans in `values::Store`. |
 | Alignment and options | `FileFormat::alignment`, `trailer`, `options`, `bind`, `check` | Requests aligned buffers, disables speculative tail reads for header-first formats, or declares SQL options and pre-open path checks. |
 | Table-format bindings | `Plan::with_field_ids`, `Plan::with_physical_columns`, `Children::typed` | Exposes Iceberg/Delta field IDs, Lance physical column indexes, and direct decoding into promoted types ([Table formats](table-format.md)). |
@@ -550,4 +550,4 @@ ScanDAL trusts what your plan declares. Every reader must uphold four invariants
 - Callbacks stay pure and synchronous: no I/O, no blocking locks across waits, no thread spawns, and no clock reads.
 - Co-needed inputs cover disjoint bytes on the same object; share common bytes through one `Cell`. Alternatives attached with `with_refine` may overlap.
 - Byte ranges, row counts, `DType`s, and boolean polarities are exact. Bounds-check every `Span` against file length, use checked arithmetic on row counts, and keep `ColumnPlan::nullable` (`true` = present) distinct from `Plan::deletes` (`true` = deleted).
-- Statistics and other facts are sound. Wrong statistics give wrong results, and ScanDAL adds no defense against them. A `min` may round down and an `InclusiveUpper` may round up (or be omitted), while `min_exact` and `max_exact` apply only when that bound occurs in the zone. Supply `nan_count` before expecting float comparisons to settle `in`, keep `sum` exact without overflow or rounding, and return `true` from `Membership::excludes` only when no match can exist. Attach facts to the assembled logical column, never to raw dictionary codes or unmasked values under `ColumnPlan::nullable`.
+- Statistics and other facts are sound. Wrong statistics can give wrong results. A `min` may round down and an `InclusiveUpper` may round up (or be omitted), while `min_exact` and `max_exact` apply only when that bound occurs in the zone. Supply `nan_count` when a proof needs to rule out NaNs, keep `sum` exact without overflow or rounding, and return `true` from `Membership::excludes` only when no match can exist. Attach facts about the logical column to the assembled column, never to raw dictionary codes or unmasked values under `ColumnPlan::nullable`.

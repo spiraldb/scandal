@@ -13,12 +13,12 @@ Five file formats ship in [`scandal_formats::defaults`](https://github.com/spira
 | Page-level pruning | Offset, column indexes | `Zoned`, `Chunked` layouts | Mini-block, full-zip row selection | Row-group segments | Record batches |
 | Bloom / dict pruning | Split-block Bloom filters, all-dict chunks | Dictionaries (`vortex.dict`) | Page dictionaries | String `Dictionary`, `DictFsst` | Shared IPC dictionaries |
 | Nested types | Struct, list, fixed-size list, map, Variant | Struct, list, list view, flat nested arrays | Struct, list, fixed-size list, map, blob | None | Struct, list, list view, flat fixed-size list |
-| Not read (error) | Encrypted footers, external `file_path`, LZO | Unrecognized layouts | v1 files, v2.0 legacy, v2.3 planar pages | Versions outside 64–69 (except 999), encryption, vector size ≠ 2048, non-empty `.wal*`, `DEFAULT`/`GENERATED`, nested types, Chimp/Patas/PforDelta, decimal > 38 | IPC streams, big-endian, `Map`, `RunEndEncoded`, `Union`, nested extensions, nested/dict fixed-size-list children, codecs outside LZ4 frame/Zstd |
+| Not read (error) | Encrypted footers, external `file_path`, LZO | Unrecognized layouts | v1 files, v2.0 legacy, v2.3 planar pages | Versions outside 64–69 (except 999), encryption, vector size other than 0 (default) or 2048, non-empty `.wal`, `.wal.checkpoint` or `.wal.recovery`, `DEFAULT`/`GENERATED`, nested types, Chimp/Patas/PforDelta, decimal > 38 | IPC streams, big-endian, `Map`, `RunEndEncoded`, `Union`, nested extensions, nested/dict fixed-size-list children, codecs outside LZ4 frame/Zstd |
 | Row positions (`Gather`) | Dense | Dense | Dense | Sparse (deletes) | Dense |
 
 ## Table formats
 
-Table formats read snapshot metadata from storage and resolve data files through [`Formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs). Refused features fail with an error on open or manifest resolution.
+Table formats read snapshot metadata from storage and resolve data files through [`Formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs). Refused features fail with an error on open, manifest resolution or read.
 
 | Capability | Iceberg | Delta Lake | Lance |
 | --- | --- | --- | --- |
@@ -36,19 +36,19 @@ Adapters push supported operators to ScanDAL; the host runs the rest. See [DataF
 | Capability | DataFusion | DuckDB | Polars |
 | --- | --- | --- | --- |
 | Versions | 56.0 | 2.0 | >= 2.2 (rewrites need visitor `(16, 2)`) |
-| Remote stores | Any `object_store` on `RuntimeEnv` | DuckDB `FileSystem`, `AsyncPool` | `s3://`, `gs://`, `az://`, `http(s)://` via `object_store` |
+| Remote stores | Any `object_store` on `RuntimeEnv` | DuckDB `FileSystem`, optional async threads | `s3://`, `gs://`, `az://`, `http(s)://` via `object_store` |
 | Filters | Exact, inexact pushdown; rest in DataFusion | Static, complex pushdown; rest in DuckDB | Top-level row-local conjuncts; residuals in Polars |
 | Runtime filters | Dynamic join filters, deferred probe fan-in | Integer prefix-range; string, date, decimal vector lookup | Cross-scan integer key transfer, semi-join bounds under `(16, 2)` |
 | Aggregates | Scalar, grouped, `FILTER`, `DISTINCT`, left-join count preaggregation | Scalar, grouped, `FILTER`, single-branch `CASE`, metadata-only | Partial `len`, `count`, wrapping int `sum`, `min`/`max`, conditional measures via opt-in engines |
-| Top-N | `ORDER BY ... LIMIT` with expression keys | Stable infallible keys; partial prefixes keep ties for DuckDB | `sort`/`top_k`/`bottom_k` on `ScanFrame` and opt-in engines; Polars sorts winners |
+| Top-N | `ORDER BY ... LIMIT` with expression keys | Stable infallible keys; partial prefixes keep ties for DuckDB | `sort` with a nonnegative slice offset, `top_k`/`bottom_k` on `ScanFrame` and opt-in engines; Polars sorts winners |
 | `UNNEST` | Single-column depth-1 list | Single-column `UNNEST` | Single-column `explode` (except `empty_as_null=True, keep_nulls=False`) via opt-in engines |
-| Positions | `Take`, inner equality join rewrite | `file_row_number` / `position`, `scandal_take_*`, inner equality join rewrite | Literal `gather` on unfiltered dense prefixes via opt-in engines |
+| Positions | `Take`, inner equality join on `UInt64` row position | `file_row_number` / `position`, `scandal_take_*`, inner equality join on `UBIGINT` row position | Literal `gather` on unfiltered dense prefixes via opt-in engines |
 | Custom formats | Rust `Formats` ([file](extend/file-format.md), [table](extend/table-format.md)) | Rust `register_formats`; none in SQL | Rust `scandal_polars::Host::new`; Python bundles `defaults()` |
 
 With any other Polars visitor version, automatic Top-N, key transfer, and opt-in rewrites turn off, and Polars runs them.
 
 ## Object stores and local platforms
 
-DataFusion and Polars share `scandal-store` for local and `object_store` range reads with `If-Match`/version checks; DuckDB uses its `FileSystem` and `AsyncPool`. Unknown schemes or unregistered stores fail with an error.
+DataFusion and Polars share `scandal-store` for local and `object_store` range reads with `If-Match` or version checks when supplied by the store. DuckDB uses its `FileSystem` and can run remote reads on its async threads. Unknown schemes or unregistered stores fail with an error.
 
-Local reads use `pread` on Unix (`preadv2` `RWF_NOWAIT` on Linux ext4/XFS) and `seek_read` on Windows. Arrow IPC requires little-endian hosts. The DuckDB build fetches prebuilt libraries for Linux, macOS, and Windows (x86_64, aarch64); CI tests Linux x86_64 only.
+Local reads in `scandal-store` use `pread` on Unix (also `preadv2` with `RWF_NOWAIT` on Linux ext4/XFS) and `seek_read` on Windows. Arrow IPC requires little-endian hosts. The default DuckDB build fetches prebuilt libraries for Linux (GNU), macOS and Windows (MSVC) on x86_64 and aarch64. CI tests Linux x86_64 only.

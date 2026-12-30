@@ -1,6 +1,6 @@
 # Add a table format
 
-A table format turns a table location into a [plan](../internals/plans.md) whose children are data files, without doing I/O or depending on any file-format crate. You implement [`TableFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) and [`Table`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) in a crate that depends only on `scandal`, and the host drives every listing, metadata read, and scan. This walkthrough follows [`scandal-lance-table`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/lib.rs), the smallest table format in the repository, and quotes [`scandal-delta`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-delta/src/plan.rs) and [`scandal-iceberg`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/format.rs) where they show manifest statistics, schema evolution, or deferred manifest reads.
+A table format turns a table location into a [plan](../internals/plans.md) whose children are files or fragments, without doing I/O or depending on any ScanDAL file-format crate. You implement [`TableFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) and [`Table`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) in a crate that depends on `scandal`, and the host drives every listing, metadata read, and scan. This walkthrough follows [`scandal-lance-table`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-lance-table/src/lib.rs), the smallest table format in the repository, and quotes [`scandal-delta`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-delta/src/plan.rs) and [`scandal-iceberg`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/format.rs) where they show manifest statistics, schema evolution, or deferred manifest reads.
 
 ## Resolve a snapshot
 
@@ -64,11 +64,11 @@ impl TableFormat for Lance {
 
 `TableFormat::open` returns a [`Lookup`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/lookup.rs), a chain of questions the host answers synchronously or asynchronously: `Lookup::list` lists immediate children under a prefix, `Lookup::whole` fetches one file whose size may be unknown and parses it through a [`Cell`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) (a lazy parse recipe), `Lookup::sizes` fetches byte lengths for paths missing from the manifest, and `Lookup::read` (or `Lookup::read_immutable`) runs one `Cell` over a fixed list of paths.
 
-In `Lance::bind`, you keep the byte sizes already recorded in the manifest and call `Lookup::sizes` only for paths that lack one, such as deletion files. Tagging the manifest cell with `Cell::keyed_range` lets later scans reuse the decoded manifest from the shared value store ([memory and caching](../internals/memory.md)). If you issue I/O directly inside `open`, your format bypasses host credentials and caching; if you request sizes for files whose length the manifest already gives, bind pays an extra round trip per file.
+In `Lance::bind`, you keep the byte sizes already recorded in the manifest and call `Lookup::sizes` only for paths that lack one, such as deletion files. Tagging the manifest cell with `Cell::keyed_range` lets later scans reuse the decoded manifest from the shared value store ([memory and caching](../internals/memory.md)). If you issue I/O directly inside `open`, your format bypasses host credentials and caching.
 
 ## List the files with row counts and statistics
 
-Opening every file footer at bind time scales linearly with file count before any filter can prune files. Build a lazy concatenation and attach per-file row counts through [`Count`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/count.rs):
+Opening every file footer at bind time scales linearly with file count before any filter can prune files. Build a lazy concatenation and attach row counts for each child through [`Count`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/count.rs):
 
 ```rust
 let mut count = rows.map_or_else(|| Count::unknown(limit), Count::new);
@@ -90,7 +90,7 @@ let plan = Plan::lazy(dtype.clone(), ends.into(), move |i| { /* ... */ })?;
 let plan = plan.with_counts(counts)?.with_objects(objects)?;
 ```
 
-Each file gets a row range ending at `ends[i]`, or a `Directory::STRIDE` (`2^40`-row) slot via [`Directory::lazy`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) when row counts vary or are unknown. `Count::new(rows)` records the manifest's physical row count, `.file(reader.as_ref())` drops the lower bound to zero when the file format can hide rows internally (`!reader.dense()`), and `.deleting(min, max)` subtracts the deletion mask's inclusive size range.
+Each Lance fragment gets a row range ending at `ends[i]`. If any fragment lacks a positive physical row count, each gets a `Directory::STRIDE` (`2^40`-row) slot. `Count::new(rows)` records the manifest's physical row count, `.file(reader.as_ref())` drops the lower bound to zero when the file format can hide rows internally (`!reader.dense()`), and `.deleting(min, max)` adjusts the bounds for the mask's size range, allowing for overlap with earlier masks.
 
 Lance manifests carry no column bounds. When a manifest stores column min/max bounds, null counts, or partition values, expose them on the directory node via `Plan::with_field_zones` and a [`ZoneTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) aligned to `Directory::row_ends(n)`, as Delta does:
 
@@ -126,7 +126,7 @@ Ok(Arc::new(
 ))
 ```
 
-Wrapping each column's zone table in `Cell::zones` builds it only when a query references that column, turning manifest facts into [evidence](../internals/evidence.md) before opening any data footer. Omit `with_counts`, and unfiltered `COUNT(*)` or planner estimates must open footers; omit `with_field_zones`, and selective queries must open every data file to read bounds the manifest already held.
+Wrapping each column's zone table in `Cell::zones` builds it on demand. ScanDAL can judge those facts against the filter to produce [evidence](../internals/evidence.md) before opening a data footer. `with_counts` makes manifest counts available to unfiltered `COUNT(*)` and planner estimates.
 
 ## Name the file format of each file
 
@@ -157,9 +157,9 @@ fn data_format(formats: &Formats, path: &str) -> VortexResult<Arc<dyn FileFormat
 }
 ```
 
-`open` receives the host's [`Formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) registry. Look up each file's reader by extension (`formats.of(path)`) or by manifest format name, as Iceberg does with `formats.named(&data.file_format)`. Both skip file formats that require extra options. Open the file with `reader.open(Span::first(number, len, file_count, link), session)`, where `Span::first` uses the host's `LinkEstimate` to fetch either a 65,535-byte trailer or the full file in one round trip.
+`open` receives the host's [`Formats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) registry. Look up each file's reader by extension (`formats.of(path)`) or by manifest format name, as Iceberg does with `formats.named(&data.file_format)`. Both skip file formats that require extra options. Open the file with `reader.open(Span::first(number, len, file_count, link), session)`, where `Span::first` uses the file count and the host's `LinkEstimate` to select a suffix of up to 65,535 bytes or the full file.
 
-Because every [`FileFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) produces the same `Cell<Arc<Plan>>`, any registered [file format](file-format.md) works inside any table format. Metadata files use the same registry: Lance reads Arrow IPC deletion files through `formats.named("arrow")?`, and Delta reads Parquet checkpoints through `formats.named("parquet")?`. Hard-coding a file-format crate locks your table to one storage format; omitting `OnceLock` and calling `reader.open` per column gives the scheduler separate footer cells and opens the same file repeatedly.
+Every [`FileFormat`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) produces a `Cell<Arc<Plan>>`. Choose a [file format](file-format.md) that supports the table's schema mapping. Lance uses the same registry to read Arrow IPC deletion files through `formats.named("arrow")?`, and Delta reads Parquet checkpoints through `formats.named("parquet")?`. `OnceLock` lets the columns share a single footer cell.
 
 ## Attach deletes
 
@@ -200,9 +200,9 @@ let refine = Cell::read(visibility, move |files| {
 Ok(Plan::unopened(rows, dtype.clone(), refine))
 ```
 
-Decode each delete file into a `Cell<RowSet>` of 0-based physical row positions local to its file or fragment, then wrap it with [`ColumnPlan::checked_flags`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/deletes.rs). `checked_flags` verifies on decode that every position is below `rows` and matches the manifest's delete count if declared; it also attaches a resident boolean zone table so ScanDAL skips reading the delete file when zero rows or all rows are deleted.
+Decode each Lance delete file into a `Cell<RowSet>` of 0-based physical row positions local to its file or fragment, then wrap it with [`ColumnPlan::checked_flags`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/deletes.rs). `checked_flags` checks a resident set immediately and a deferred set when it resolves. Every position must be below `rows`, and the set size must match the delete count if declared. For a nonempty fragment with a declared count, it attaches a resident boolean zone table so ScanDAL can skip the delete file when zero or all rows are deleted.
 
-Attach the mask with `Plan::deletes`, or `Plan::deletes_over_exact` over an unopened `Plan::file` whose exact row count comes from the manifest (as Delta and Iceberg do). Deletes mask rows without renumbering, keeping underlying file statistics valid. When a fragment spans multiple files and any reader has `!reader.dense()`, fold each non-dense file through `Plan::with_file_deletes` so a file-local tombstone hides that row across sibling files even when the tombstone's file is unprojected. Leaving out `checked_flags` lets out-of-range offsets or stale counts corrupt results silently; leaving out `with_file_deletes` leaks tombstoned rows from sibling files.
+Attach the mask with `Plan::deletes`, or `Plan::deletes_over_exact` over an unopened `Plan::file` whose exact row count comes from the manifest (as Delta and Iceberg do). Deletes mask rows without renumbering, keeping underlying file statistics valid. For each file with `!reader.dense()`, apply `Plan::with_file_deletes` so a file-local tombstone hides that row across sibling files even when the tombstone's file is unprojected.
 
 ## Map the table's schema onto each file's
 
@@ -228,9 +228,9 @@ pub fn bind(&self, file: &Arc<Plan>, metrics: &Metrics) -> VortexResult<Arc<Plan
 }
 ```
 
-Before calling `bind_file` (or `bind_with`, which Iceberg uses for name-mapping fallback), verify `file.rows() == rows` whenever the manifest supplied a row count. `SchemaEvolution` matches fields by ID first and name second, inserts constant plans for missing and partition columns, promotes widened types, and remaps attached zones and sort orders ([plans](../internals/plans.md)).
+Before calling `bind_file` (or `bind_with`, which Iceberg uses for name-mapping fallback), verify `file.rows() == rows` whenever the manifest supplied a row count. `SchemaEvolution` matches target fields by ID when they have one and by storage name otherwise. It supplies partition constants and missing defaults, applies safe promotions, and remaps attached zones and sort orders ([plans](../internals/plans.md)).
 
-Formats like Lance, where one fragment spreads columns across several files by storage index, bind fields lazily in `Children::new` via `file.physical_column(column, &ty)` (and `Plan::physical_field` for nested fields) and call `plan.holding(&footer)` on the fragment group so every column shares one footer scope. Omit schema mapping, and older files fail after renames, widenings, or added columns; omit the footer row-count check, and a stale manifest causes out-of-bounds reads or wrong aggregates.
+Formats like Lance, where one fragment spreads columns across several files by storage index, bind fields lazily in `Children::new` via `file.physical_column(column, &ty)` (and `Plan::physical_field` for nested fields) and call `plan.holding(&footer)` on the fragment group so every column shares one footer scope.
 
 ## Pin revisions
 
@@ -253,9 +253,9 @@ fn immutable(name: Vec<u8>) -> Object {
 }
 ```
 
-Every `Span` names a file by `u32` object number. Attach those numbers to [`Object`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/objects.rs) values on the root directory with `plan.with_objects(objects)?`, numbered consecutively from `0`. Validate every manifest path with [`TableLocation`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/location.rs) (`TableLocation::relative` or `TableLocation::resolve`) first so traversal (`..`), NUL bytes, and cross-authority URIs fail before storage is touched.
+Every `Span` names a file by `u32` object number. Attach those numbers to [`Object`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/objects.rs) values on the root directory with `plan.with_objects(objects)?`, numbered consecutively from `0`. Validate every manifest path with [`TableLocation`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/location.rs) (`TableLocation::relative` or `TableLocation::resolve`) before asking the host to access it.
 
-A nonempty `revision` declares that `(name, revision)` permanently identifies the same bytes across scans, enabling cross-scan caching in the value store and stable saved row positions ([memory and caching](../internals/memory.md)). Write-once data and delete files can share a constant marker such as `b"lance-table-immutable"`; leave `revision` empty (`vec![]`) for any mutable file. Gaps in object numbers fail `Plan::table_paths` at bind time, and a fixed revision on an overwritten file serves stale cached metadata to later scans.
+A nonempty `revision` declares that `(name, revision)` permanently identifies the same bytes across scans, enabling cross-scan caching in the value store ([memory and caching](../internals/memory.md)). Write-once data and delete files can share a constant marker such as `b"lance-table-immutable"`; leave `revision` empty (`vec![]`) when the revision is unknown. `Plan::table_paths` rejects gaps when the host builds the file list. A fixed revision on an overwritten file can serve stale cached metadata to later scans.
 
 ## Report counts to the planner
 
@@ -270,7 +270,7 @@ pub trait Table: Send + Sync {
 }
 ```
 
-If `open` already resolved every file (as Lance and Delta do), return [`ReadyTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) with `count: plan.cardinality(session)`. `Plan::cardinality` sums the attached `Count` entries into `Cardinality::Exact(n)` when all counts are exact with no unresolved deletes, `Cardinality::Estimate(upper)` when delete bounds narrow the range, or `None` when unknown ([planner estimates](../internals/estimates.md)).
+If `open` already resolved the file list (as Lance and Delta do), return [`ReadyTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs) with `count: plan.cardinality(session)`. With attached counts, `Plan::cardinality` sums the live row bounds. It returns `Cardinality::Exact(n)` when they agree, `Cardinality::Estimate(upper)` when they narrow the range of possible counts, or `None` when the full range remains possible ([planner estimates](../internals/estimates.md)).
 
 When a snapshot can contain thousands of manifests, stop `open` at the table metadata file and defer manifest reading until predicates are bound, as Iceberg does:
 
@@ -311,7 +311,7 @@ impl Table for Snapshot {
 }
 ```
 
-Hosts probe `table.plan(None)` at bind time: `Lookup::Ready` binds immediately, whereas a pending `Lookup` waits until the host binds predicates and calls `table.plan(Some(filter))`. Reporting `Cardinality::Exact` from an unverified summary such as Iceberg's `total-records - total-position-deletes` (where deletes can repeat or target removed files) gives hosts a false upper bound and can yield wrong plans or aggregates.
+Hosts probe `table.plan(None)` at bind time. `Lookup::Ready` supplies the complete plan. For a pending lookup the host calls `table.plan` again with the bound filter, if any. Iceberg treats `total-records` minus `total-position-deletes` (floored at zero) as an estimate because deletes can repeat or target removed files.
 
 ## Register it
 
@@ -332,7 +332,7 @@ pub fn defaults() -> Formats {
 }
 ```
 
-Register your format with `Formats::table` and pass `Formats` to the host adapter ([embed it in an engine](engine.md)). `Formats::validate` enforces unique, non-empty ASCII case-insensitive names and unique option names. `Formats::functions` exposes `scandal_<name>` in DataFusion and DuckDB; when a table format and a file format share a name, the table format keeps `scandal_<name>` and the file format becomes `scandal_<name>_file`. DuckDB reserves `position` and `revision` as table options and rejects formats that declare them.
+Register your format with `Formats::table` and pass `Formats` to the host adapter ([embed it in an engine](engine.md)). `Formats::validate` checks file and table names separately and option names within each format. Names must be nonempty and unique ignoring ASCII case. DataFusion and DuckDB prefix the names from `Formats::functions` with `scandal_`. When a table format and a file format share a name, the table format keeps `scandal_<name>` and the file format becomes `scandal_<name>_file`. DuckDB reserves `position` and `revision` as table options and rejects formats that declare them.
 
 ## Optional parts and responsibilities
 
@@ -340,16 +340,16 @@ Add these only when your format uses them:
 
 - Time travel and ref selection via `TableFormat::options` (`OptionSpec` and `Argument::String`, `Integer`, or `Unsigned`), validated by the host before `open`.
 - Manifest-level pruning inside `Table::plan(filter)` using `Conditions::compile` against partition summaries ([`scandal-iceberg/src/open.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/open.rs)).
-- Partition values and transforms, supplied to `SchemaEvolution::bind_file` or `SchemaEvolution::set_missing_default` and mirrored into `Plan::with_field_zones`.
-- Cross-file position delete indexes using `ColumnPlan::selected_flags` (so a delete file decodes only pages overlapping surviving rows) and `Plan::holding` on the directory ([`scandal-iceberg/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/deletes.rs)).
+- Partition values, supplied to `SchemaEvolution::bind_file` or `SchemaEvolution::set_missing_default` and mirrored into `Plan::with_field_zones`.
+- Cross-file position delete indexes using `ColumnPlan::selected_flags` (to skip pages whose bounds rule out surviving rows) and `Plan::holding` on the directory ([`scandal-iceberg/src/deletes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-iceberg/src/deletes.rs)).
 - Multi-file fragments and file-local tombstones via `Plan::physical_column`, `Plan::physical_field`, and `Plan::with_file_deletes`.
 - Cross-scan metadata caching via `Cell::keyed_range` or `Cell::keyed` and `Lookup::read_immutable`.
 
-Every table format answers for these invariants, which ScanDAL does not double-check:
+Every table format answers for these invariants:
 
 - Keep I/O, clock reads, and thread spawns out of the crate; express all reads through `Lookup` and `Cell`.
-- Depend only on `scandal`, never on concrete file-format crates or host adapters.
+- Depend on `scandal`, never on concrete file-format crates or host adapters.
 - Validate manifest paths through `TableLocation` and number objects `0..n` without gaps in `Plan::with_objects`.
 - Verify opened footer row counts and deletion counts against manifest claims.
-- Answer for manifest statistics. ScanDAL trusts every `ZoneTable` you attach without checking file data, so wrong bounds or null counts produce wrong query results. Fail closed on ambiguous metrics: Iceberg skips bounds on spatial `geometry` and `geography` columns and drops null and NaN counts whose sum exceeds `row_count`; Delta widens parsed JSON double bounds to enclose original `f32` values after type widening.
+- Answer for manifest statistics. ScanDAL trusts the bounds and null counts in each `ZoneTable` without checking file data, so wrong statistics can produce wrong query results. Fail closed on ambiguous metrics: Iceberg skips bounds on spatial `geometry` and `geography` columns and drops both counts when individually valid null and NaN counts sum to more than `row_count`. Delta widens parsed JSON double bounds for non-partition columns to enclose original `f32` values after type widening.
 - Verify the implementation with snapshot tests and the randomized scan generators in [testing](testing.md).

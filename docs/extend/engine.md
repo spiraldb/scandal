@@ -4,7 +4,7 @@ To embed ScanDAL in a query engine or another program that scans columnar files,
 
 ## The smallest working host
 
-The repository's minimal host is [`crates/scandal-formats/examples/scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-formats/examples/scan.rs), and the unit-test runner in [`crates/scandal/src/tests/host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/tests/host.rs) uses the same loop. Every host does four things: open a [`Plan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) and a [`Scan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), step a [`Worker`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), serve reads from `Scan::next_read`, and consume each [`Batch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/batch.rs).
+The single-worker example in [`crates/scandal-formats/examples/scan.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-formats/examples/scan.rs) uses the `arrow` feature, and the unit-test runner in [`crates/scandal/src/tests/host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/tests/host.rs) uses a threaded loop. A scan host does four things: open a [`Plan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) and a [`Scan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), step a [`Worker`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), serve reads from `Scan::next_read`, and consume each [`Batch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/batch.rs).
 
 ```rust
 use std::fs::File;
@@ -38,11 +38,13 @@ fn pread(files: &[File], span: Span) -> VortexResult<ByteBuffer> {
 }
 
 pub fn minimal_scan(paths: &[&Path], columns: &[&str]) -> VortexResult<Vec<ArrowArrayRef>> {
+    let first = paths.first().ok_or_else(|| vortex_err!("missing files"))?;
     let session = new_scan_session();
+    vortex_layout::initialize(&session);
+    vortex_file::register_default_encodings(&session);
     let formats = scandal_formats::defaults();
     let reader = formats
-        .all()
-        .find(|f| f.matches(paths[0]))
+        .of(first)
         .ok_or_else(|| vortex_err!("unknown format"))?;
     let files = paths.iter().map(File::open).collect::<Result<Vec<_>, _>>()?;
     let mut read = |span: Span| pread(&files, span);
@@ -108,9 +110,9 @@ Scan::next_read(&self, now_ns: u64) -> Option<Read>
 Read::complete_timed(mut self, sent: u64, now: impl Fn() -> u64, result: VortexResult<ByteBuffer>)
 ```
 
-[`load`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/seam/load.rs) resolves each file's footer through your `read` closure, and `Plan::concat` joins files with the same schema. Each `worker.step` runs one bounded CPU turn and returns a [`Progress`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs): `Output` delivers a Vortex array you can consume directly or export to Arrow, `Continue` means more CPU work is ready, `Idle` means the worker needs bytes from `scan.next_read`, and `Done` ends the scan. Leaving `config.clock` at `Config::new`'s default (`|| 0`) or calling `Read::complete` instead of `Read::complete_timed` blinds the live link model, disabling adaptive coalescing and metadata pricing.
+[`load`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/seam/load.rs) resolves each file's footer through your `read` closure, and `Plan::concat` joins files with the same schema. Each `worker.step` runs one bounded CPU turn and returns a [`Progress`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs): `Output` delivers a Vortex array you can consume directly or export to Arrow, `Continue` means step again, `Idle` means the worker has no work until a wakeup or a chance to start a read, and `Done` ends the scan.
 
-For a training loader that fetches shuffled rows rather than scanning whole files, you can restrict a scan via `Query::rows` or open [`Gather`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/mod.rs) on the same `Plan` ([Row positions and Gather](../internals/positions.md)):
+For a training loader that fetches shuffled rows rather than scanning whole files, you can restrict a scan via `Query::rows` or open [`Gather`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/mod.rs) with the `gather` feature on the same `Plan` ([Row positions and Gather](../internals/positions.md)):
 
 ```rust
 use std::task::Poll;
@@ -122,7 +124,10 @@ pub fn shuffled_gather(
     columns: Vec<usize>,
     batches: &[Arc<[u64]>],
 ) -> VortexResult<Vec<vortex_array::ArrayRef>> {
-    let mut config = Config::new(new_scan_session());
+    let session = new_scan_session();
+    vortex_layout::initialize(&session);
+    vortex_file::register_default_encodings(&session);
+    let mut config = Config::new(session);
     config.clock = now;
     let gather = Gather::open(plan, columns, config)?;
     for (id, positions) in batches.iter().enumerate() {
@@ -139,7 +144,12 @@ pub fn shuffled_gather(
         }
         if let Poll::Ready(next) = gather.pop()? {
             match next {
-                Some(delivery) => out.push(delivery.array),
+                Some(delivery) => {
+                    if !delivery.missing().is_empty() {
+                        return Err(vortex_err!("missing row position"));
+                    }
+                    out.push(delivery.array);
+                }
                 None => break,
             }
         } else {
@@ -150,7 +160,7 @@ pub fn shuffled_gather(
 }
 ```
 
-Announcing several batches ahead lets `Gather` decode each shared page once across overlapping batches while returning rows in the requested order.
+Announcing several batches ahead lets `Gather` share page decodes across batches it admits together while returning rows in the requested order.
 
 ## Several threads
 
@@ -171,7 +181,7 @@ std::thread::scope(|scope| {
 });
 ```
 
-`Scan::open` allocates `config.workers` fixed seats with per-seat scratch ([Workers](../internals/workers.md)). A `Worker` claims a seat and releases it on drop, so seats can move across tasks between steps. Leaving `config.workers` at 1 while spawning extra threads causes those extra workers to fail with `"more workers than seats"` when they step.
+`Scan::open` allocates `config.workers` fixed seats with per-seat scratch ([Workers](../internals/workers.md)). A `Worker` claims a seat and releases it on drop, so seats can move across tasks between steps. A worker that still has no free seat when it calls `seat` or `step` gets `"more workers than seats"`.
 
 ## Waking idle workers
 
@@ -272,7 +282,7 @@ Drive reader tasks with [`Scan::more_reads`](https://github.com/spiraldb/scandal
 
 ```rust
 Scan::more_reads(&self) -> usize
-ReaderQueue::fill<'a, S: ReadSource>(&'a self, scan: &S) -> impl ExactSizeIterator<Item = QueuedReader>
+ReaderQueue::fill<'a, S: ReadSource>(&'a self, scan: &S) -> impl ExactSizeIterator<Item = QueuedReader> + use<'a, S>
 QueuedReader::next_read(self, scan: &impl ReadSource, now: u64) -> Option<Read>
 Worker::handoff(&mut self, now: Option<u64>)
 ```
@@ -351,10 +361,11 @@ where
     let scan = Arc::new(Scan::open(plan, query, config)?);
     let queue = Arc::new(ReaderQueue::default());
 
-    let wake_driver = {
+    let mut wake_driver = JoinSet::<()>::new();
+    {
         let (scan, queue, fetch) = (Arc::clone(&scan), Arc::clone(&queue), Arc::clone(&fetch));
         let reader_wake = Arc::clone(&reader_wake);
-        tokio::spawn(async move {
+        wake_driver.spawn(async move {
             loop {
                 let notified = reader_wake.notified();
                 if scan.more_reads() > 0 {
@@ -362,8 +373,8 @@ where
                 }
                 notified.await;
             }
-        })
-    };
+        });
+    }
 
     let mut tasks = JoinSet::new();
     for _ in 0..workers {
@@ -399,18 +410,17 @@ where
     while let Some(res) = tasks.join_next().await {
         out.extend(res.expect("worker task panicked")?);
     }
-    wake_driver.abort();
     Ok(out)
 }
 ```
 
 `ReaderQueue::fill` reads `scan.more_reads()` and returns only the extra `QueuedReader` tokens needed above tasks already queued. Calling `slot.next_read(&scan, now())` decrements the queued count *before* asking the scan, so demand arriving right after a miss is never hidden behind a departing task. Dropping an uncompleted `Read` returns still-needed spans to the queue and refunds its memory credit.
 
-Pulling reads into a host buffer ahead of time defeats late pruning, and ignoring `more_reads` oversubscribes the transport or bank. Calling `worker.handoff(None)` after `Progress::Output` excludes async downstream waits from ScanDAL's host-time sample (pass `Some(now())` if the same thread did inline reads between `Output` and consumption). When workers share threads with network reads, yielding every few steps prevents busy scans from starving I/O tasks.
+Pulling reads into a host buffer ahead of time defeats late pruning. If you queue more readers than `more_reads` suggests, `next_read` still enforces the read cap. Calling `worker.handoff(None)` after `Progress::Output` excludes async downstream waits from the per-row host cost (pass `Some(now())` if the same thread did inline reads between `Output` and consumption). When workers share threads with network reads, yielding every few steps prevents busy scans from starving I/O tasks.
 
 ## Ordered output
 
-Each [`Batch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/batch.rs) carries its row addresses and a gap-free sequence number:
+Each [`Batch`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/batch.rs) carries a gap-free sequence number and, except for aggregates, its row addresses.
 
 ```rust
 pub struct Batch {
@@ -421,7 +431,7 @@ pub struct Batch {
 }
 ```
 
-Setting `Query::ordered = true` assigns `sequence = 0, 1, 2, ...` in physical row order while workers decode in parallel. Because worker threads still race between receiving `Progress::Output` and reaching your sink, reorder on `batch.sequence` when downstream needs one ordered stream:
+For projections and `UNNEST`, setting `Query::ordered = true` assigns `sequence = 0, 1, 2, ...` in physical row order while workers decode in parallel. Because worker threads still race between receiving `Progress::Output` and reaching your sink, reorder on `batch.sequence` when downstream needs one ordered stream:
 
 ```rust
 use std::collections::BTreeMap;
@@ -482,7 +492,7 @@ pub fn consume_or_cancel(
 }
 ```
 
-`Scan::cancel` (and dropping `Scan`) discards queued tasks, makes `next_read` return `None`, and wakes parked workers with that error. In-flight reads complete safely afterward and add to `Stats::bytes_abandoned`; abort their futures if you want to cancel network I/O too. Skipping `cancel` when export fails on the last batch lets other workers or late polls see `Progress::Done` instead of the failure. Report a failed transport read with `read.complete_timed(sent, now, Err(err))`.
+Cancelling or dropping a live scan discards queued tasks, makes `next_read` return `None`, and wakes parked workers. The first terminal result stands. In-flight reads complete safely afterward. Abort their futures to cancel network I/O too. Skipping `cancel` when export fails on the last batch lets other workers or late polls see `Progress::Done` instead of the failure. Report a failed transport read with `read.complete_timed(sent, now, Err(err))`.
 
 ## A memory budget and your allocator
 
@@ -547,6 +557,7 @@ impl HostResources {
     pub fn scan_config(&self, objects: Vec<Object>, workers: usize) -> Config {
         let mut config = Config::new(self.session.clone());
         config.workers = workers;
+        config.clock = now;
         config.bank = Some(Arc::clone(&self.bank));
         config.store = Some(Arc::clone(&self.store));
         config.objects = Sources::from(objects);
@@ -555,9 +566,9 @@ impl HostResources {
 }
 ```
 
-Key `Memory::shared_accounted` by a stable address for your memory pool so concurrent scans, bind-time `Load`s, and `Gather`s share one budget ([Memory, caching and cancellation](../internals/memory.md)). `Memory` is a soft cap: each client's earliest unfinished delivery can borrow past capacity to prevent deadlock. `MemoryAccount::grow` and `shrink` must never fail, wait, or re-enter the bank.
+Key `Memory::shared_accounted` by a stable address for your memory pool and pass the bank to scans, bind-time `Load::with_bank` calls, and `Gather`s to share one budget ([Memory, caching and cancellation](../internals/memory.md)). `Memory` is a soft cap: each client's earliest unfinished delivery can borrow past capacity to prevent deadlock. `MemoryAccount::grow` and `shrink` must never fail, wait, or re-enter the bank.
 
-Value buffers decoded by ScanDAL come from `session.allocator()`; allocating read buffers from the same allocator keeps zero-copy slices in your heap too. Zero-copy slices keep their read buffer's bank charge until dropped, while decoded arrays leave the bank once popped. Sharing `Store` caches footers, indexes, and dictionaries keyed by `(Object, span, parser)`: scope each store to one access policy, populate `Config::objects`, and leave `Object::revision` empty for weak ETags or local files modified or changed within the last second.
+Value buffers decoded by ScanDAL come from `session.allocator()`. Allocating read buffers from the same allocator keeps zero-copy slices in your heap too. Zero-copy slices keep their read buffer's bank charge until dropped, while queued scan output releases its own charge when popped. Sharing `Store` caches footers, indexes, and dictionaries keyed by object name and revision, byte range, parser, result type and part. Scope each store to one access policy, supply names through the plan or `Config::objects`, and leave `Object::revision` empty for weak ETags without a version or local files modified or changed within the last second.
 
 ## What to hand over
 
@@ -577,7 +588,7 @@ pub fn project_columns(schema: &vortex_array::dtype::DType, ordinals: &[usize]) 
 }
 ```
 
-ScanDAL reads only referenced columns and struct leaves. Your engine still runs expressions it cannot lower (volatile UDFs, unsupported functions, host-specific coercions) on emitted batches.
+ScanDAL requests the referenced columns and struct leaves. Your engine still runs expressions it cannot lower (volatile UDFs, unsupported functions, host-specific coercions) on emitted batches.
 
 ### Filters and residuals
 
@@ -633,9 +644,9 @@ pub struct TopN {
 }
 ```
 
-Use `Wanted::First(n)` for `LIMIT` (passing `limit + offset` when you skip the offset in the host). ScanDAL counts rows before aggregation and after `UNNEST`, then cancels trailing reads. Keep `Wanted::All` whenever a residual filter or `Wanted::Candidates` remains in the host, because ScanDAL would otherwise stop before your host drops rejected rows.
+Use `Wanted::First(n)` for a row limit (passing `limit + offset` when you skip the offset in the host). ScanDAL counts rows before aggregation and after `UNNEST`, then drops trailing read requests. Apply the limit in the host after checking residual filters or join candidates. Use `Wanted::All` for a residual alone and `Wanted::Candidates` for join advice.
 
-For `ORDER BY ... LIMIT k`, check `OrderKey::supported()` on each key before passing `Wanted::TopN`:
+For `ORDER BY ... LIMIT k` on a projection, check `OrderKey::supported()` on each key before passing `Wanted::TopN`:
 
 ```rust
 use scandal::plan::FloatOrder;
@@ -662,7 +673,7 @@ pub fn topn_query(schema: &vortex_array::dtype::DType, emit: Emit, limit: u64, o
 }
 ```
 
-ScanDAL visits promising files first and tightens its cutoff dynamically ([Runtime filters](../internals/runtime-filters.md)), emitting candidates in physical order and keeping boundary ties when `complete` is `false`. Your engine still sorts the candidates, breaks ties, and applies `offset` and `limit`.
+With `ordered: false`, ScanDAL uses available bounds to prioritize promising files. Use `ordered: true` for physical row order. It tightens the pruning cutoff as it ranks rows unless the filter can fail ([Runtime filters](../internals/runtime-filters.md)). It keeps boundary ties when `complete` is `false`. Your engine still sorts the candidates, breaks ties, and applies `offset` and `limit`.
 
 ### Aggregates
 
@@ -690,7 +701,7 @@ pub fn grouped_sum_query(schema: &vortex_array::dtype::DType) -> VortexResult<Qu
 }
 ```
 
-ScanDAL answers settled files from metadata when statistics suffice and emits partial states in columns `[k0.., a0..]` ([Aggregates and UNNEST](../internals/aggregates.md)); `Query::metadata_partial` checks for a complete unfiltered scalar answer before opening a scan. Your engine still merges partial states across batches and workers (keys can repeat), finalizes states into output values, runs `HAVING`, and keeps non-mergeable aggregates or differently filtered `DISTINCT` sets in the host. An empty scalar aggregate emits one identity row.
+ScanDAL answers settled files from metadata when statistics suffice and emits partial states in columns `[k0.., a0..]` ([Aggregates and UNNEST](../internals/aggregates.md)); `Query::metadata_partial` checks for a complete unfiltered scalar answer with `rows: None` and `Wanted::All` before opening a scan. Your engine still merges partial states across batches and workers (keys can repeat), finalizes states into output values, runs `HAVING`, and keeps non-mergeable aggregates or differently filtered `DISTINCT` sets in the host. An empty scalar aggregate emits one identity row.
 
 ### Runtime filters
 
@@ -726,7 +737,7 @@ pub fn publish_build_keys(join: &JoinFilter, build_batches: &[&[i64]], available
 }
 ```
 
-For host-owned bitmaps, attach an interval probe via `Advice::with_integer_lookup` to prune gaps between key clusters ([Runtime filters](../internals/runtime-filters.md)). `Advice` only marks rows `out`, never `in`. Your engine still probes its join hash table on every returned row, guarantees updates only tighten and never fail, never pairs `Wanted::First` with `Wanted::Candidates`, never turns a projected `MARK` join column into a filter, and never prunes preserved outer-join or anti-join rows with a positive `IN` list. On grouped scans, ScanDAL keeps only advice on direct grouping keys.
+For host-owned bitmaps, attach an interval probe via `Advice::with_integer_lookup` to prune gaps between key clusters ([Runtime filters](../internals/runtime-filters.md)). `Advice` only marks rows `out`, never `in`. Your engine still probes its join hash table on every returned row, guarantees updates only tighten and never fail, never turns a projected `MARK` join column into a filter, and never prunes preserved outer-join or anti-join rows with a positive `IN` list. On grouped scans, ScanDAL keeps only advice on direct grouping keys.
 
 ### Estimates for the planner
 
@@ -763,13 +774,13 @@ pub fn estimate_scan(
 
 - Calling back into `Scan` from inside `Config::notify`, `Config::ring`, or `Config::reader`; wake callbacks are not re-entrant.
 - Latching your wake state after `worker.step` or `scan.next_read` instead of before; a read landing in between drops the wakeup and hangs the worker or reader.
-- Wiring `Config::reader` to an idle worker that calls `scan.more_reads()` itself; `more_reads` arms the `reader` wake, waking that worker on its own step.
+- Wiring `Config::reader` to an idle worker that calls `scan.more_reads()` itself. `more_reads` arms the `reader` wake, so a change in read demand can wake that same worker.
 - Setting `Config::ring` when your host can hold a `Worker` handle without polling or dropping it; a targeted wake lands on that dormant seat and stalls the scan, so use `Config::notify` instead.
 - Sharing executor threads between workers and async network reads without yielding between steps; once active scans outnumber threads, tight step loops starve I/O.
-- Pairing `Wanted::First` with a residual filter or `Wanted::Candidates`; ScanDAL counts surviving rows before your host rejects any and ends short.
-- Leaving `Config::clock` at `|| 0` or calling `Read::complete` instead of `Read::complete_timed`; the link model never observes latency or bandwidth, disabling adaptive coalescing and cost pricing.
+- Using `Wanted::First` before the host checks residuals or join candidates. The scan counts rows the host still has to reject and can end short.
+- Leaving `Config::clock` at `|| 0` loses timing for metadata work. `Read::complete` measures from the pull, while `Read::complete_timed` separates setup and handling from transfer time.
 - Passing a host-retained residual or runtime filter to `Cardinality::estimate`, or omitting a filter removed from the host plan; the first double-discounts selectivity and the second hides the filter from your planner.
-- Omitting `Config::objects` for named files, or caching weak ETags and local timestamps younger than one second; missing names fail reads at runtime, and unstable revisions serve stale entries from `Store`.
+- Leaving a referenced object out of a supplied list, or caching by a weak ETag or a local timestamp younger than one second. Incomplete lists fail at read time, and unstable revisions risk stale entries in `Store`.
 - Calling `JoinKeys::finish` on drop or error instead of only after exhausting the build side; publishing an incomplete key set drops matching probe rows.
 - Skipping `Scan::cancel` when export or downstream consumption fails on the last batch; sibling workers or later polls can observe `Progress::Done` instead of the error.
 - Ignoring `Batch::sequence` on multi-worker `ordered: true` scans, or assuming `Wanted::TopN` emits sorted rows.

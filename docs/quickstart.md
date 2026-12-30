@@ -1,10 +1,10 @@
 # Quickstart
 
-ScanDAL has no published release yet, so every integration is built from source on the `develop` branch of [`spiraldb/scandal`](https://github.com/spiraldb/scandal). Building requires Rust 1.95 or later (Edition 2024; [`rust-toolchain.toml`](https://github.com/spiraldb/scandal/blob/develop/rust-toolchain.toml) pins `1.100.0`), plus `protoc` when building the full format bundle (`scandal-formats`, which includes Lance). ScanDAL reads files and tables and does not write; see [What is supported](support.md) for the full matrix.
+These examples build ScanDAL from source on the `develop` branch of [`spiraldb/scandal`](https://github.com/spiraldb/scandal). Building requires Rust 1.95 or later (Edition 2024; [`rust-toolchain.toml`](https://github.com/spiraldb/scandal/blob/develop/rust-toolchain.toml) pins `1.100.0`), plus `protoc` when building the full format bundle (`scandal-formats`, which includes Lance). ScanDAL reads files and tables and does not write; see [What is supported](support.md) for the full matrix.
 
 === "DuckDB"
 
-    `scandal-duckdb` embeds DuckDB v2.0 (downloaded prebuilt during the build) and sits outside the root Cargo workspace. Install a C++20 compiler, `cmake`, `ninja`, and `protoc`, then clone the repository:
+    `scandal-duckdb` embeds DuckDB v2.0 (downloaded prebuilt by default) and sits outside the root Cargo workspace. Install a C++20 compiler, `libclang`, and `protoc`, then clone the repository:
 
     ```bash
     git clone -b develop https://github.com/spiraldb/scandal.git
@@ -119,7 +119,7 @@ ScanDAL has no published release yet, so every integration is built from source 
     +----------+--------+
     ```
 
-    Add `scandal-vortex`, or add `scandal-formats` (which requires `protoc`) and pass [`scandal_formats::defaults()`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-formats/src/lib.rs), to query Vortex, Iceberg, Delta Lake, Lance, Arrow IPC, and DuckDB files. For remote storage, register an `object_store` via `ctx.register_object_store(&url, store)` and pass `s3://`, `gs://`, `az://`, or `http(s)://` paths. See [ScanDAL in DataFusion](engines/datafusion.md).
+    For Vortex, add `scandal-vortex` and append `.file(scandal_vortex::Vortex)` to `Formats::new().file(Parquet)`. For all bundled formats, add `scandal-formats` (which requires `protoc`) and pass [`scandal_formats::defaults()`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-formats/src/lib.rs). For remote storage, register an `object_store` via `ctx.register_object_store(&url, store)` and pass `s3://`, `gs://`, `az://`, or `http(s)://` paths. See [ScanDAL in DataFusion](engines/datafusion.md).
 
 === "Polars"
 
