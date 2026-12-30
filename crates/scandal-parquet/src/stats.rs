@@ -38,6 +38,7 @@ type Arrow<T> = Result<T, parquet::errors::ParquetError>;
 
 impl Chunk {
     /// The signed integer bounds are unscaled, like the stored decimal.
+    /// Legacy signed and type-defined order agree on these signed integers.
     /// Both bounds must enclose the data but neither need occur in it.
     pub(crate) fn proves_decimal_precision(&self) -> bool {
         let DType::Decimal(dtype, _) = &self.dtype else {

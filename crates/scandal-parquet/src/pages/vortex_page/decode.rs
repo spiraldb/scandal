@@ -1278,36 +1278,43 @@ impl PageAccumulator {
             None => finalize_validity(self.validity, dtype)?,
         };
         let storage_dtype = unwrap_extension_dtype(dtype);
+        // The negative limit has the largest magnitude of a signed word.
+        let check_decimal = self.needs_decimal_check
+            && !matches!(
+                (self.layout, storage_dtype),
+                (PageLayout::FlbaDecimal { width: width @ 1..=16, .. }, DType::Decimal(d, _))
+                    if (1_u128 << (8 * width - 1)).ilog10() < u32::from(d.precision())
+            );
         let storage = match self.inner {
             AccumulatorInner::Fixed1(out) => wrap_fixed_buffer(
                 out.freeze().into_byte_buffer(),
                 storage_dtype,
                 validity,
-                self.needs_decimal_check,
+                check_decimal,
             )?,
             AccumulatorInner::Fixed2(out) => wrap_fixed_buffer(
                 out.freeze().into_byte_buffer(),
                 storage_dtype,
                 validity,
-                self.needs_decimal_check,
+                check_decimal,
             )?,
             AccumulatorInner::Fixed4(out) => wrap_fixed_buffer(
                 out.freeze().into_byte_buffer(),
                 storage_dtype,
                 validity,
-                self.needs_decimal_check,
+                check_decimal,
             )?,
             AccumulatorInner::Fixed8(out) => wrap_fixed_buffer(
                 out.freeze().into_byte_buffer(),
                 storage_dtype,
                 validity,
-                self.needs_decimal_check,
+                check_decimal,
             )?,
             AccumulatorInner::FlbaI128(out) => wrap_fixed_buffer(
                 out.freeze().into_byte_buffer(),
                 storage_dtype,
                 validity,
-                self.needs_decimal_check,
+                check_decimal,
             )?,
             AccumulatorInner::Bool(out) => BoolArray::new(out.freeze(), validity).into_array(),
             AccumulatorInner::ByteArray { views, buffers, .. } => {

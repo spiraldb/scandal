@@ -470,6 +470,14 @@ impl Codec for Pages {
             && !self.codes
             && self.dtype == chunk.dtype
             && matches!(layout, PageLayout::ByteArray { .. });
+        let direct = matches!(compression, Compression::ZSTD(_))
+            && chunk.column.max_def_level() == 0
+            && !byte_kernel
+            && match layout {
+                PageLayout::Fixed4 | PageLayout::Fixed8 => cfg!(target_endian = "little"),
+                PageLayout::ByteArray { .. } => true,
+                _ => false,
+            };
         for Piece { opened, rows, mask } in pages {
             let encoding = opened.head.encoding;
             vortex_ensure!(
@@ -478,18 +486,15 @@ impl Codec for Pages {
                 chunk.column.path(),
                 encoding
             );
-            if encoding == Encoding::PLAIN
-                && matches!(compression, Compression::ZSTD(_))
-                && chunk.column.max_def_level() == 0
-                && !byte_kernel
+            if direct
+                && encoding == Encoding::PLAIN
                 && mask.true_count() as u64 == opened.rows()
                 && let Some(body) = opened
                     .head
                     .compressed_values(&opened.raw, chunk.data_start)?
-                && acc
-                    .get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()))
-                    .inflate_plain(&body, opened.head.uncompressed_len, mask.len())?
             {
+                acc.get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()))
+                    .inflate_plain(&body, opened.head.uncompressed_len, mask.len())?;
                 continue;
             }
             let decoded = opened

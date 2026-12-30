@@ -4,7 +4,7 @@ use std::mem::MaybeUninit;
 
 use vortex_array::dtype::NativePType;
 use vortex_buffer::BufferMut;
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use zstd::bulk::Decompressor;
 use zstd::zstd_safe::WriteBuf;
 
@@ -79,7 +79,7 @@ impl PageAccumulator {
         input: &[u8],
         bytes: usize,
         rows: usize,
-    ) -> VortexResult<bool> {
+    ) -> VortexResult<()> {
         match (&mut self.inner, self.layout) {
             (AccumulatorInner::Fixed4(out), PageLayout::Fixed4)
                 if cfg!(target_endian = "little") =>
@@ -109,10 +109,10 @@ impl PageAccumulator {
                     buffers.push(payload.freeze());
                 }
             }
-            _ => return Ok(false),
+            _ => vortex_bail!("incompatible PLAIN output layout"),
         }
         self.needs_decimal_check = true;
         self.rows += rows;
-        Ok(true)
+        Ok(())
     }
 }
