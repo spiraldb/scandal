@@ -2,6 +2,7 @@
 mod data;
 pub mod decode;
 pub mod dict_array;
+mod fixed;
 mod plain;
 #[cfg(test)]
 mod tests;
@@ -207,7 +208,7 @@ impl ValidityVTable<ParquetPage> for ParquetPage {
         array
             .data()
             .values(array.len())?
-            .validity(array.dtype().nullability())
+            .validity(array.dtype().nullability(), None)
     }
 }
 
@@ -235,7 +236,7 @@ impl ByteLengthKernel for ParquetPage {
         let page = data.values(array.len())?;
         let mut lengths = ctx.allocator().with_capacity(array.len());
         PlainDecoder::plain_lengths(&page, array.dtype().is_utf8(), &mut lengths)?;
-        let validity = page.validity(array.dtype().nullability())?;
+        let validity = page.validity(array.dtype().nullability(), Some(ctx.allocator()))?;
         Ok(Some(
             PrimitiveArray::new(lengths.freeze(), validity).into_array(),
         ))
@@ -266,7 +267,7 @@ impl LikeKernel for ParquetPage {
         let bits =
             PlainDecoder::contains(&page, literal.as_bytes(), options.negated, ctx.allocator())?;
         let nullable = array.dtype().is_nullable() || pattern.dtype().is_nullable();
-        let validity = page.validity(Nullability::from(nullable))?;
+        let validity = page.validity(Nullability::from(nullable), Some(ctx.allocator()))?;
         Ok(Some(BoolArray::new(bits, validity).into_array()))
     }
 }

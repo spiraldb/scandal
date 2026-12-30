@@ -8,7 +8,7 @@ use crate::pages::decompress::{FastPageDecompressor, PageHead};
 use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageLayout, finalize_validity};
 use crate::pages::vortex_page::dict_array::{append_dict_codes, dense_codes};
-use crate::pages::{HybridRleDecoder, PageValidity, ParquetDictDecoder};
+use crate::pages::{HybridRleDecoder, ParquetDictDecoder};
 use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
@@ -155,8 +155,7 @@ impl Dictionary {
                         &column,
                         &target.as_nonnullable(),
                         Encoding::PLAIN,
-                        bytes.clone(),
-                        &PageValidity::NonNullable(n),
+                        PageValues::required(bytes.clone(), n),
                     )?;
                     scandal::session::import_array(array, &session.create_execution_ctx())?
                 };

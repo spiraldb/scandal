@@ -1,9 +1,4 @@
 //! PLAIN data and dictionary values use the same physical conversions.
-use super::super::plain::{
-    append_plain_bool, append_plain_bool_nullable, append_plain_fixed, append_plain_fixed_nullable,
-    append_plain_flba_mapped, append_plain_flba_mapped_nullable, append_plain_mapped,
-    append_plain_mapped_nullable, be_i128,
-};
 use super::{AccumulatorInner, PageAccumulator, PageLayout, PageValues, PlainDecoder};
 use crate::pages::PageValidity;
 use bytes::Bytes;
@@ -12,6 +7,7 @@ use vortex_array::dtype::{DecimalType, PType};
 use vortex_buffer::{BitBufferMut, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
+
 /// Compressed and uncompressed page storage is scratch. Keep a reference
 /// to it only when the host uses the same allocator.
 fn output_bytes(bytes: impl Into<ByteBuffer>, allocator: &BufferAllocatorRef) -> ByteBuffer {
@@ -68,17 +64,14 @@ impl PageAccumulator {
             self.increasing = None;
         }
         let nullable = match &page.validity {
-            PageValidity::Nullable {
-                valid,
-                present_count,
-            } => {
+            PageValidity::Nullable { valid, .. } => {
                 let bits = self.validity.get_or_insert_with(|| {
                     let mut bits =
                         BitBufferMut::with_capacity_in(self.expected_count, self.allocator.clone());
                     bits.append_n(true, self.rows);
                     bits
                 });
-                Some((valid, *present_count, bits))
+                Some((valid, bits))
             }
             _ => {
                 if let Some(bits) = &mut self.validity {
@@ -88,97 +81,31 @@ impl PageAccumulator {
             }
         };
         macro_rules! narrow {
-            ($out:expr, $physical:ty, $logical:ty) => {{
-                if let Some((valid, n, bits)) = nullable {
-                    append_plain_mapped_nullable(
-                        payload,
-                        n,
-                        valid,
-                        slice_offset,
-                        slice_len,
-                        mask,
-                        |chunk| {
-                            let value = <$physical>::from_le_bytes(chunk);
-                            <$logical>::try_from(value)
-                                .map(|v| v as _)
-                                .map_err(|_| vortex_err!("PLAIN integer exceeds logical range"))
-                        },
-                        $out,
-                        bits,
-                    )
-                } else {
-                    append_plain_mapped(
-                        payload,
-                        page_rows,
-                        slice_offset,
-                        slice_len,
-                        mask,
-                        |chunk| {
-                            let value = <$physical>::from_le_bytes(chunk);
-                            match <$logical>::try_from(value) {
-                                Ok(narrow) => (narrow as _, true),
-                                Err(_) => (0, false),
-                            }
-                        },
-                        $out,
-                    )
-                }
-            }};
-        }
-        macro_rules! fixed {
-            ($out:expr, $from_le:expr) => {
-                if let Some((valid, n, bits)) = nullable {
-                    append_plain_fixed_nullable(
-                        payload,
-                        n,
-                        valid,
-                        slice_offset,
-                        slice_len,
-                        mask,
-                        $from_le,
-                        $out,
-                        bits,
-                    )
-                } else {
-                    append_plain_fixed(
-                        payload,
-                        page_rows,
-                        slice_offset,
-                        slice_len,
-                        mask,
-                        $from_le,
-                        $out,
-                    )
-                }
+            ($out:expr, $physical:ty, $logical:ty) => {
+                page.append_narrow(
+                    mask,
+                    nullable,
+                    |chunk| match <$logical>::try_from(<$physical>::from_le_bytes(chunk)) {
+                        Ok(narrow) => (narrow as _, true),
+                        Err(_) => (0, false),
+                    },
+                    $out,
+                )
             };
         }
         macro_rules! decimal {
-            ($out:expr, $width:expr, $convert:expr) => {
-                if let Some((valid, n, bits)) = nullable {
-                    append_plain_flba_mapped_nullable(
-                        payload,
-                        n,
-                        $width,
-                        valid,
-                        slice_offset,
-                        slice_len,
-                        mask,
-                        $convert,
-                        $out,
-                        bits,
-                    )
-                } else {
-                    append_plain_flba_mapped(
-                        payload,
-                        page_rows,
-                        $width,
-                        slice_offset,
-                        slice_len,
-                        mask,
-                        $convert,
-                        $out,
-                    )
-                }
+            ($out:expr, $width:expr, $ty:ty) => {
+                page.append_decimal(
+                    mask,
+                    nullable,
+                    $width,
+                    |b| {
+                        <$ty>::try_from(PlainDecoder::be_twos_complement_to_i128(b))
+                            .map(<$ty>::cast_unsigned)
+                            .map_err(|_| vortex_err!("FLBA decimal exceeds logical range"))
+                    },
+                    $out,
+                )
             };
         }
         match (&mut self.inner, self.layout) {
@@ -204,75 +131,56 @@ impl PageAccumulator {
                 narrow!(out, i64, i32)
             }
 
-            (AccumulatorInner::Fixed4(out), PageLayout::Fixed4) => fixed!(out, u32::from_le_bytes),
-            (AccumulatorInner::Fixed8(out), PageLayout::Fixed8) => fixed!(out, u64::from_le_bytes),
+            (AccumulatorInner::Fixed4(out), PageLayout::Fixed4) => {
+                page.append_fixed(mask, nullable, u32::from_le_bytes, out)
+            }
+            (AccumulatorInner::Fixed8(out), PageLayout::Fixed8) => {
+                page.append_fixed(mask, nullable, u64::from_le_bytes, out)
+            }
             (
                 AccumulatorInner::Fixed1(out),
                 PageLayout::FlbaDecimal {
                     width,
                     target: DecimalType::I8,
                 },
-            ) => decimal!(out, width, |b| i8::try_from(
-                PlainDecoder::be_twos_complement_to_i128(b)
-            )
-            .map(i8::cast_unsigned)
-            .map_err(|_| vortex_err!("FLBA decimal exceeds i8 range"))),
+            ) => decimal!(out, width, i8),
             (
                 AccumulatorInner::Fixed2(out),
                 PageLayout::FlbaDecimal {
                     width,
                     target: DecimalType::I16,
                 },
-            ) => decimal!(out, width, |b| i16::try_from(
-                PlainDecoder::be_twos_complement_to_i128(b)
-            )
-            .map(i16::cast_unsigned)
-            .map_err(|_| vortex_err!("FLBA decimal exceeds i16 range"))),
+            ) => decimal!(out, width, i16),
             (
                 AccumulatorInner::Fixed4(out),
                 PageLayout::FlbaDecimal {
                     width,
                     target: DecimalType::I32,
                 },
-            ) => decimal!(out, width, |b| i32::try_from(
-                PlainDecoder::be_twos_complement_to_i128(b)
-            )
-            .map(i32::cast_unsigned)
-            .map_err(|_| vortex_err!("FLBA decimal exceeds i32 range"))),
+            ) => decimal!(out, width, i32),
             (
                 AccumulatorInner::Fixed8(out),
                 PageLayout::FlbaDecimal {
                     width,
                     target: DecimalType::I64,
                 },
-            ) => decimal!(out, width, |b| i64::try_from(
-                PlainDecoder::be_twos_complement_to_i128(b)
-            )
-            .map(i64::cast_unsigned)
-            .map_err(|_| vortex_err!("FLBA decimal exceeds i64 range"))),
+            ) => decimal!(out, width, i64),
             (
                 AccumulatorInner::FlbaI128(out),
                 PageLayout::FlbaDecimal {
                     width,
                     target: DecimalType::I128,
                 },
-            ) => decimal!(out, width, be_i128),
+            ) => page.append_decimal(
+                mask,
+                nullable,
+                width,
+                |b| Ok(PlainDecoder::be_twos_complement_to_i128(b)),
+                out,
+            ),
 
             (AccumulatorInner::Bool(out), PageLayout::Bool) => {
-                if let Some((valid, n, bits)) = nullable {
-                    append_plain_bool_nullable(
-                        payload,
-                        n,
-                        valid,
-                        slice_offset,
-                        slice_len,
-                        mask,
-                        out,
-                        bits,
-                    )
-                } else {
-                    append_plain_bool(payload, page_rows, slice_offset, slice_len, mask, out)
-                }
+                page.append_bool(mask, nullable, out)
             }
             (AccumulatorInner::ByteArray { views, buffers }, PageLayout::ByteArray { utf8 }) => {
                 let buf_idx = u32::try_from(buffers.len())?;
@@ -294,7 +202,7 @@ impl PageAccumulator {
                         utf8,
                         views,
                     )?,
-                    (Some((valid, _, bits)), None) if slice_len == page_rows => {
+                    (Some((valid, bits)), None) if slice_len == page_rows => {
                         bits.append_buffer(valid);
                         PlainDecoder::append_plain_views_fused(
                             payload,
@@ -304,7 +212,7 @@ impl PageAccumulator {
                             views,
                         )?
                     }
-                    (Some((valid, _, bits)), None) => PlainDecoder::append_selected_nullable_views(
+                    (Some((valid, bits)), None) => PlainDecoder::append_selected_nullable_views(
                         payload,
                         valid,
                         page.rows.clone(),
@@ -313,7 +221,7 @@ impl PageAccumulator {
                         views,
                         bits,
                     )?,
-                    (Some((valid, _, bits)), Some(mask)) => {
+                    (Some((valid, bits)), Some(mask)) => {
                         PlainDecoder::append_selected_nullable_views(
                             payload,
                             valid,

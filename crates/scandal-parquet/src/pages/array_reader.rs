@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::PageValidity;
+use super::vortex_page::PageValues;
 use crate::metadata::pq_err;
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
@@ -677,10 +678,9 @@ pub(crate) fn decode_payload(
     descr: &ColumnDescPtr,
     dtype: &DType,
     encoding: Encoding,
-    bytes: Bytes,
-    validity: &PageValidity,
+    values: PageValues,
 ) -> VortexResult<ArrayRef> {
-    let n = validity.present_count();
+    let n = values.validity.present_count();
     let target = target_arrow_type_for_flat_column(descr, dtype)
         .ok_or_else(|| vortex_err!("unsupported Parquet leaf {dtype}"))?;
     let column = Arc::new(ColumnDescriptor::new(
@@ -690,7 +690,7 @@ pub(crate) fn decode_payload(
         descr.path().clone(),
     ));
     let page = Page::DataPage {
-        buf: bytes,
+        buf: values.bytes,
         num_values: u32::try_from(n)?,
         encoding,
         def_level_encoding: Encoding::RLE,
@@ -703,7 +703,7 @@ pub(crate) fn decode_payload(
     let mut reader = leaf_reader(Box::new(pages), column, target, n.max(1))?;
     let mut array = reader.next_batch(n).map_err(pq_err)?;
     vortex_ensure!(array.len() == n, "short Parquet payload");
-    if let PageValidity::Nullable { valid, .. } = validity {
+    if let PageValidity::Nullable { valid, .. } = values.validity {
         // A required child still occupies a slot beneath a null struct.
         let mut at = 0;
         let indices = arrow_array::UInt32Array::from_iter(valid.iter().map(|present| {
@@ -716,5 +716,5 @@ pub(crate) fn decode_payload(
         }));
         array = arrow_select::take::take(&array, &indices, None)?;
     }
-    convert_arrow_to_vortex(array, descr, dtype)
+    convert_arrow_to_vortex(array, descr, dtype)?.slice(values.rows)
 }

@@ -12,6 +12,7 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use scandal::kernel::FILTER_SLACK_BYTES;
 use std::ops::Range;
 use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
@@ -240,18 +241,22 @@ impl ParquetPageData {
             return out.finish(dtype);
         }
         // parquet-rs decodes the physical stream of delta and byte-stream-split pages.
-        let array = decode_payload(
-            &self.column,
-            dtype,
-            self.encoding,
-            page.bytes,
-            &page.validity,
-        )?
-        .slice(page.rows)?;
+        // Only selected rows must satisfy the target nullability.
+        let storage = if page.validity.is_all_present() {
+            dtype.clone()
+        } else {
+            dtype.as_nullable()
+        };
+        let array = decode_payload(&self.column, &storage, self.encoding, page)?;
         let array = if let Some(mask) = mask {
             array.filter(mask.clone())?
         } else {
             array
+        };
+        let array = if array.dtype() == dtype {
+            array
+        } else {
+            array.cast(dtype.clone())?
         };
         scandal::session::import_array(array, ctx)
     }

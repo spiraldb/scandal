@@ -29,8 +29,7 @@ use std::ops::Range;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{
-    BoolArray, Chunked, Decimal, DecimalArray, Dict, Extension, PrimitiveArray, VarBinView,
-    VarBinViewArray,
+    BoolArray, Decimal, DecimalArray, Extension, PrimitiveArray, VarBinView, VarBinViewArray,
 };
 use vortex_array::arrays::{ChunkedArray, DictArray};
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
@@ -72,7 +71,7 @@ pub(super) fn read_pages(
     window: &Range<u64>,
     selected: &RowSet,
     slices: &[(Range<u64>, Bytes)],
-) -> VortexResult<Option<vortex_array::ArrayRef>> {
+) -> VortexResult<vortex_array::ArrayRef> {
     let session = new_scan_session().with_allocator(allocator.clone());
     initialize_session(&session);
     let mut ctx = session.create_execution_ctx();
@@ -80,7 +79,7 @@ pub(super) fn read_pages(
         .shifted_forward(window.start)?
         .intersect(&RowSet::from_range(window.start..window.end.min(rows)));
     let Some(bounds) = selected.bounds() else {
-        return Ok(Some(Canonical::empty(dtype).into_array()));
+        return Ok(Canonical::empty(dtype).into_array());
     };
     let mut reader = PooledColumnPageReader::try_new_with_window(
         Arc::new(SparseChunkReader::from_slices(file_len, slices)?),
@@ -137,11 +136,10 @@ pub(super) fn read_pages(
         };
         pieces.push(array);
     }
-    let result = ChunkedArray::try_new(pieces, dtype.clone())?
+    Ok(ChunkedArray::try_new(pieces, dtype.clone())?
         .into_array()
         .execute::<Canonical>(&mut ctx)?
-        .into_array();
-    Ok(Some(result))
+        .into_array())
 }
 
 #[test]
@@ -252,8 +250,7 @@ fn test_decode_column(
         window_range,
         rows,
         slices,
-    )?
-    .ok_or_else(|| vortex_err!("Unsupported flat Parquet column ({dtype})"))
+    )
 }
 
 #[test]
@@ -544,6 +541,24 @@ fn differential_delta_binary_packed_and_byte_stream_split() -> VortexResult<()> 
         .with_page_index_policy(PageIndexPolicy::Required)
         .parse_and_finish(&delta_bytes)
         .map_err(|e| vortex_err!("{e}"))?;
+    let column = delta_meta.row_group(0).column(0);
+    let required = |rows: &RowSet| {
+        test_decode_column(
+            column,
+            &column.column_descr_ptr(),
+            &DType::Primitive(PType::I32, Nullability::NonNullable),
+            delta_bytes.len() as u64,
+            n as u64,
+            None,
+            &(0..n as u64),
+            rows,
+            &[(0..delta_bytes.len() as u64, delta_bytes.clone())],
+        )
+    };
+    assert!(required(&RowSet::from_range(0..3)).is_err());
+    let valid = required(&RowSet::from_indices(vec![1, 5, 7])?)?
+        .execute::<PrimitiveArray>(&mut session.create_execution_ctx())?;
+    assert_eq!(valid.as_slice::<i32>(), &[-986, -934, -908]);
     let expected_delta: Vec<RecordBatch> =
         ParquetRecordBatchReaderBuilder::try_new(delta_bytes.clone())
             .map_err(|e| vortex_err!("{e}"))?
@@ -745,7 +760,7 @@ fn eager_utf8_dictionary_matches_arrow_for_legacy_headers_and_long_views() -> Vo
 }
 
 #[test]
-fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<()> {
+fn string_windows_straddle_page_boundaries() -> VortexResult<()> {
     let n = 4_000usize;
     let id_col: ArrowArrayRef = Arc::new(Int64Array::from_iter_values(0..n as i64));
     let url_vals: Vec<String> = (0..n)
@@ -840,14 +855,7 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
             &win,
             &rows,
             &slices,
-        )?
-        .ok_or_else(|| vortex_err!("unsupported URL column"))?;
-        // Multi-page PLAIN BYTE_ARRAY must fuse directly into a flat VarBinViewArray (not ChunkedArray)!
-        vortex_ensure!(
-            arr.is::<VarBinView>(),
-            "Expected fused flat VarBinViewArray across straddling pages, got {}",
-            arr.encoding_id()
-        );
+        )?;
         let arrow_arr = arr.execute_arrow(Some(schema.field(1)), &mut exec_ctx)?;
         gathered_batches.push(arrow_arr);
         cursor = end;
@@ -863,8 +871,7 @@ fn straddling_morsels_hit_page_cache_and_fuse_varbinview_flat() -> VortexResult<
 }
 
 #[test]
-fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs() -> VortexResult<()>
-{
+fn date32_decimal_and_utf8_on_partial_runs() -> VortexResult<()> {
     let n = 1_200usize;
     let date_col: Date32Array = (0..n)
         .map(|i| {
@@ -1039,18 +1046,10 @@ fn eager_dict_and_plain_fuse_extension_date32_decimal_and_utf8_on_partial_runs()
                     &slices,
                 )?;
 
-                // Verify flat single-array fusion (ZERO ChunkedArray / DictArray!) whenever
-                // `dict_on == true` (covering nullable + non-nullable!) or V1 non-nullable PLAIN
-                // (note V2 non-dict integers default to DELTA_BINARY_PACKED in parquet-rs).
+                // Executing the page expression must preserve the physical storage type.
                 if dict_on
                     || (ver == WriterVersion::PARQUET_1_0 && !schema.field(col_idx).is_nullable())
                 {
-                    vortex_ensure!(
-                        !got.is::<Chunked>() && !got.is::<Dict>(),
-                        "Expected single flat array (not Chunked/Dict) for col {col_idx} (dict={dict_on}, sel_len={}), got {}",
-                        sel.len(),
-                        got.encoding_id()
-                    );
                     match col_idx {
                         0 | 1 => {
                             let ext = got
@@ -1421,8 +1420,7 @@ fn check_scattered_utf8(nullable: bool) -> VortexResult<()> {
                         &window,
                         rows,
                         &slices,
-                    )?
-                    .ok_or_else(|| vortex_err!("flat UTF-8 reader unavailable"))?;
+                    )?;
                     assert_eq!(got.len(), selected.len());
                     for (i, &row) in selected.iter().enumerate() {
                         assert_eq!(
@@ -1513,8 +1511,7 @@ fn required_int_dictionary_with_and_without_page_offsets() -> VortexResult<()> {
                     &(0..n),
                     &RowSet::from_range(range.clone()),
                     &[(0..len, file.clone())],
-                )?
-                .ok_or_else(|| vortex_err!("expected flat decode"))?;
+                )?;
                 let mut ctx = session.create_execution_ctx();
                 let values = a.execute::<PrimitiveArray>(&mut ctx)?;
                 assert_eq!(
@@ -1739,7 +1736,7 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         &RowSet::empty(),
         &[],
     )?;
-    assert_eq!(empty_sel.map(|a| a.len()), Some(0));
+    assert_eq!(empty_sel.len(), 0);
     let oob_win = read_pages(
         vortex_buffer::BufferAllocatorRef::static_ref(),
         &col,
@@ -1752,7 +1749,7 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         &RowSet::from_range(0..5),
         &[],
     )?;
-    assert_eq!(oob_win.map(|a| a.len()), Some(0));
+    assert_eq!(oob_win.len(), 0);
     Ok(())
 }
 

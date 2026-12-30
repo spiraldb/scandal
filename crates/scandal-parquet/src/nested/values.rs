@@ -130,8 +130,11 @@ impl Values {
             &self.column,
             &self.dtype,
             page.encoding,
-            page.data()?,
-            &page.validity,
+            PageValues {
+                bytes: page.data()?,
+                validity: page.validity.clone(),
+                rows: 0..page.validity.logical_len(),
+            },
         )?;
         scandal::session::import_array(array, &self.session.create_execution_ctx())
     }

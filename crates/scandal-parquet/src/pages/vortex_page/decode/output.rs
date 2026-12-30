@@ -1,7 +1,6 @@
 //! Borrow aligned PLAIN bytes or wrap the accumulated buffer in its logical type.
 use super::{
-    AccumulatorInner, PType, PageAccumulator, PageLayout, PageValues, PlainDecoder,
-    finalize_validity,
+    AccumulatorInner, PageAccumulator, PageLayout, PageValues, PlainDecoder, finalize_validity,
 };
 use vortex_array::arrays::{BoolArray, ExtensionArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::DType;
@@ -10,6 +9,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, match_each_decimal_value_type};
 use vortex_buffer::{Alignment, BitBuffer, Buffer, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+
 impl PageValues {
     pub(crate) fn try_borrow(
         &self,
@@ -68,6 +68,7 @@ impl PageValues {
         Ok(Some(rewrap_extension(dtype, storage)?))
     }
 }
+
 impl PageAccumulator {
     pub(crate) fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
         let validity = finalize_validity(self.validity, dtype)?;
@@ -139,35 +140,8 @@ fn wrap_fixed_buffer(
     validity: Validity,
 ) -> VortexResult<ArrayRef> {
     match dtype {
-        DType::Primitive(PType::I8, _) => {
-            Ok(PrimitiveArray::new(Buffer::<i8>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::U8, _) => {
-            Ok(PrimitiveArray::new(Buffer::<u8>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::I16, _) => {
-            Ok(PrimitiveArray::new(Buffer::<i16>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::U16, _) => {
-            Ok(PrimitiveArray::new(Buffer::<u16>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::I32, _) => {
-            Ok(PrimitiveArray::new(Buffer::<i32>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::U32, _) => {
-            Ok(PrimitiveArray::new(Buffer::<u32>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::F32, _) => {
-            Ok(PrimitiveArray::new(Buffer::<f32>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::I64, _) => {
-            Ok(PrimitiveArray::new(Buffer::<i64>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::U64, _) => {
-            Ok(PrimitiveArray::new(Buffer::<u64>::from_byte_buffer(bytes), validity).into_array())
-        }
-        DType::Primitive(PType::F64, _) => {
-            Ok(PrimitiveArray::new(Buffer::<f64>::from_byte_buffer(bytes), validity).into_array())
+        DType::Primitive(ptype, _) => {
+            Ok(PrimitiveArray::from_byte_buffer(bytes, *ptype, validity).into_array())
         }
         DType::Decimal(dec_dt, _) => {
             let width = dec_dt.canonical_values_type();

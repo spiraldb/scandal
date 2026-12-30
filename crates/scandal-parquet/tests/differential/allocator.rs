@@ -13,12 +13,13 @@ use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use scandal::kernel::arrow::ScanArrowExt;
-use scandal::plan::{Emit, Object};
+use scandal::plan::{Emit, Inputs, Object, Piece, RowSet, Shape, Step};
 use scandal::scan::{Config, Query, Scan, Wanted};
 use scandal::session::new_scan_session;
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::arrays::{Constant, PrimitiveArray};
 use vortex_array::dtype::Nullability;
 use vortex_array::memory::MemorySessionExt;
@@ -31,12 +32,13 @@ use vortex_expr::{col, pack};
 use vortex_functions::expr::list_sum;
 
 #[derive(Debug, Clone, Default)]
-struct Tracking(Arc<Mutex<BTreeMap<usize, usize>>>);
+struct Tracking(Arc<Mutex<BTreeMap<usize, usize>>>, Arc<AtomicUsize>);
 
 // SAFETY: each block comes from Global and is returned to it with its original layout.
 unsafe impl Allocator for Tracking {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let block = Global.allocate(layout)?;
+        self.1.fetch_add(1, Ordering::Relaxed);
         let start = block.cast::<u8>().as_ptr() as usize;
         self.0.lock().insert(start, start + block.len());
         Ok(block)
@@ -60,6 +62,72 @@ impl Tracking {
                 .next_back()
                 .is_some_and(|(_, &end)| start + bytes.len() <= end)
     }
+}
+
+#[test]
+fn one_value_allocation_for_selected_rows_across_pages() -> VortexResult<()> {
+    let input = RecordBatch::try_from_iter([(
+        "x",
+        Arc::new(Int32Array::from_iter(
+            (0..512).map(|i| (i < 128 || i % 3 != 0).then_some(i % 17)),
+        )) as ArrayRef,
+    )])?;
+    for dictionary in [false, true] {
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(dictionary)
+            .set_data_page_row_count_limit(128)
+            .set_write_batch_size(128)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), input.schema(), Some(properties)).unwrap();
+        writer.write(&input).unwrap();
+        let file = bytes::Bytes::from(writer.into_inner().unwrap());
+        let tracker = Tracking::default();
+        let session = new_scan_session().with_allocator(BufferAllocatorRef::new(tracker.clone()));
+        let mut rng = Rng(0);
+        let plan = resolve(
+            &scandal_parquet::open(0, file.len() as u64, &session),
+            &file,
+            &mut rng,
+            &session,
+        )?;
+        let column = plan.get(0)?.field(0)?;
+        let data = match column.shape() {
+            Shape::Dict { codes, .. } if dictionary => codes,
+            _ if !dictionary => &column,
+            _ => panic!("expected dictionary"),
+        };
+        let Shape::Packed(parts) = data.shape() else {
+            panic!("expected a packed chunk")
+        };
+        let coarse = resolve(parts, &file, &mut rng, &session)?;
+        assert!(coarse.refinement().is_some());
+        let Shape::Leaf(leaf) = coarse.shape() else {
+            panic!("expected a page run")
+        };
+        let Step::Ready(opened, _) = leaf.open(&Inputs(&[]))? else {
+            panic!("expected resident pages")
+        };
+        let pieces = [Piece {
+            opened,
+            rows: 0..512,
+            mask: RowSet::from_indices((0..512).step_by(2).collect())?,
+        }];
+        let mut ctx = ExecutionCtx::new(session);
+        let before = tracker.1.load(Ordering::Relaxed);
+        let result = leaf.codec().decode_erased(&pieces, &mut ctx)?;
+        assert_eq!(
+            tracker.1.load(Ordering::Relaxed) - before,
+            2,
+            "one values buffer and one validity buffer"
+        );
+        let values = result.as_opt::<vortex_array::arrays::Primitive>().unwrap();
+        assert_eq!(values.len(), 256);
+        for i in 0..256 {
+            assert_eq!(result.is_valid(i, &mut ctx)?, i < 64 || i % 3 != 0);
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use vortex_array::dtype::Nullability;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayEq, ArrayHash, EqMode};
-use vortex_buffer::{BitBuffer, ByteBuffer};
+use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -182,7 +182,11 @@ impl ParquetPageData {
 
     pub(crate) fn into_values(self, rows: Range<usize>) -> VortexResult<PageValues> {
         vortex_ensure!(
-            rows.start <= rows.end && rows.end <= self.page_rows - self.slice_offset,
+            rows.start <= rows.end
+                && self
+                    .slice_offset
+                    .checked_add(rows.end)
+                    .is_some_and(|end| end <= self.page_rows),
             "Invalid Parquet page slice"
         );
         let rows = self.slice_offset + rows.start..self.slice_offset + rows.end;
@@ -248,7 +252,13 @@ impl PageValues {
         }
     }
 
-    pub(super) fn validity(&self, nullability: Nullability) -> VortexResult<Validity> {
+    /// A validity query borrows the bitmap. Kernel results own their bits so
+    /// a small output never pins the page and the host accounts for them.
+    pub(super) fn validity(
+        &self,
+        nullability: Nullability,
+        output: Option<&BufferAllocatorRef>,
+    ) -> VortexResult<Validity> {
         if let PageValidity::Nullable { valid, .. } = &self.validity {
             let bits = valid.slice(self.rows.clone());
             if bits.true_count() != bits.len() {
@@ -256,7 +266,12 @@ impl PageValues {
                     nullability == Nullability::Nullable,
                     "Null in required Parquet page"
                 );
-                return Ok(Validity::from(bits));
+                return Ok(Validity::from(match output {
+                    Some(allocator) => {
+                        BitBufferMut::copy_from_in(&bits, allocator.clone()).freeze()
+                    }
+                    None => bits,
+                }));
             }
         }
         Ok(Validity::from(nullability))
