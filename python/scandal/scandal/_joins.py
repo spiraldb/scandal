@@ -262,7 +262,15 @@ def advised(lf, optimizations, streaming=True):
             return lf
         token = _copy.set(copies)
         try:
-            return pl.LazyFrame.deserialize(lf.serialize())
+            plan = lf.serialize()
+            # Expansion callbacks disappear from the visitor and could pick
+            # different columns when Polars plans the copy. Its named MessagePack
+            # variants survive in the DSL. A literal matching one only opts out.
+            if any(tag in plan for tag in (
+                b"PipeWithDtype", b"PipeWithSchema", b"RenameAlias", b"MapFieldNames",
+            )):
+                return lf
+            return pl.LazyFrame.deserialize(plan)
         finally:
             _copy.reset(token)
     except (Unsupported, NotImplementedError, KeyError, TypeError, ValueError, pl.exceptions.PolarsError):

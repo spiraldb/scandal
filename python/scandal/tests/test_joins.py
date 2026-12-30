@@ -105,6 +105,10 @@ class Joins(unittest.TestCase):
         check(lambda a, b, c: a.join(a.filter(col("id") < 2), on="k"), False)
         check(lambda a, b, c: a.join(b, on="k").join(c.select("k"), on="k", how="anti"), True)
         check(lambda a, b, c: a.join(b, on="k", how="full"), False)
+        # Planning callbacks resolve before the visitor sees the projection.
+        check(lambda a, b, c: a.filter(col("id") > 0).join(b, on="k").select(
+            col("k").pipe_with_dtype(lambda expr, dtype: expr)
+        ), False)
         check(lambda a, b, c: a.join(b, on="k", how="left").join(
             c.select("id"), left_on="id_right", right_on="id", nulls_equal=True
         ), True)

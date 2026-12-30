@@ -110,10 +110,10 @@ class Scan(unittest.TestCase):
             right = generate(depth - 1)
             return rng.choice([left & right, left | right, ~left])
 
+        names = list(self.native.collect_schema())
         for i in range(int(os.environ.get("SCANDAL_CASE_COUNT", "100"))):
             expr = atoms[i] if i < len(atoms) else generate(3)
             engine = ["in-memory", "streaming"][i % 2]
-            names = list(self.native.collect_schema())
             projection = rng.sample(names, rng.randint(1, len(names)))
             with self.subTest(case=i, expr=str(expr), engine=engine, projection=projection):
 
@@ -144,6 +144,20 @@ class Scan(unittest.TestCase):
                     assert_frame_equal(
                         plan(source).collect(engine=engine), expected, check_exact=True
                     )
+
+    def test_projection_scope(self):
+        # Both branches request i, but only one projection drops it.
+        for engine in ("in-memory", "streaming"):
+            def branches(source):
+                shared = source.filter(col("i") > 0)
+                return shared.select("id").join(shared, on="id").select("id", "i")
+
+            assert_frame_equal(branches(self.ours).collect(engine=engine),
+                               branches(self.native).collect(engine=engine), check_row_order=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.parquet"
+            self.ours.filter(col("i") > 0).select("id").sink_parquet(path)
+            assert_frame_equal(pl.read_parquet(path), self.native.filter(col("i") > 0).select("id").collect())
 
     def test_output_batch_hint(self):
         predicate = col("s").str.contains("[ab]")

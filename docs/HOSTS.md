@@ -277,6 +277,12 @@ private Null field occupies that position and is dropped from the public frame.
 This lets `select(pl.len())` request an empty physical projection. A request for
 the first data column still reads its values.
 
+On a private single-use scan, a simple projection immediately above the scan
+can discard predicate inputs. With matching requested columns, a fully bound
+predicate and no prefix, ScanDAL checks those fields against file schemas but
+omits them from Arrow. Typed nulls fill their slots until Polars drops them.
+A residual keeps all requested fields.
+
 #### Choosing a Polars hook
 
 | Hook | Availability and execution |
