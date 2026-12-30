@@ -11,6 +11,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
@@ -54,9 +55,15 @@ struct Inputs {
         case ExpressionClass::BOUND_REF:
             // Lambda parameters and captures address a separate chunk.
             return lambda;
-        case ExpressionClass::BOUND_LAMBDA:
-            lambda = true;
-            break;
+        case ExpressionClass::BOUND_LAMBDA: {
+            // DuckDB's mutable child iterator skips the lambda body.
+            auto &bound = node->Cast<BoundLambdaExpression>();
+            for (auto &capture : bound.CapturesMutable()) {
+                if (!Remap(capture, lambda)) return false;
+            }
+            auto &body = bound.LambdaExprMutable();
+            return body && Remap(body, true);
+        }
         case ExpressionClass::BOUND_FUNCTION:
             if (node->Cast<BoundFunctionExpression>().RequiresOrderedExecution()) return false;
             break;
