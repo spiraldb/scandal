@@ -85,7 +85,7 @@ fn sparse_views_rebase_only_selected_external_strings() -> VortexResult<()> {
     }
     let array = out.finish(&DType::Utf8(Nullability::NonNullable), None)?;
     let views = array.execute::<VarBinViewArray>(&mut ExecutionCtx::new(test_session()))?;
-    for (i, page) in views.views().chunks_exact(3).enumerate() {
+    for (i, page) in views.views().as_chunks::<3>().0.iter().enumerate() {
         assert_eq!(views.buffer(i).len(), first.len() + last.len());
         assert!(page[1].is_inlined());
         for (view, expected) in [(page[0], first.as_slice()), (page[2], last.as_slice())] {

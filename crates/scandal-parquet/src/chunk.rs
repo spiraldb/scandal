@@ -473,11 +473,9 @@ impl Codec for Pages {
         let direct = matches!(compression, Compression::ZSTD(_))
             && chunk.column.max_def_level() == 0
             && !byte_kernel
-            && match layout {
-                PageLayout::Fixed4 | PageLayout::Fixed8 => cfg!(target_endian = "little"),
-                PageLayout::ByteArray { .. } => true,
-                _ => false,
-            };
+            && (matches!(layout, PageLayout::ByteArray { .. })
+                || (cfg!(target_endian = "little")
+                    && matches!(layout, PageLayout::Fixed4 | PageLayout::Fixed8)));
         for Piece { opened, rows, mask } in pages {
             let encoding = opened.head.encoding;
             vortex_ensure!(
