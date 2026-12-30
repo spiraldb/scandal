@@ -111,19 +111,24 @@ def _scan(name, paths, storage=None, constants=None, **options):
             yield from _options.slices(batch, batch_size)
 
     source._scandal_table = table
-    frame = pl.LazyFrame._scan_python_function(
-        scan_fn=Source(source),
-        schema=schema,
-        validate_schema=True,
-        is_pure=True,
-        explain_name="ScanDAL",
-        explain_detail=name,
-    ).drop(height)
-    if (order := table.sorted) is not None:
-        key, descending, last = order
-        frame = frame.set_sorted(key, descending=descending, nulls_last=last)
-    result = ScanFrame.source(frame, data_schema)
+
+    def fresh():
+        frame = pl.LazyFrame._scan_python_function(
+            scan_fn=Source(source),
+            schema=schema,
+            validate_schema=True,
+            is_pure=True,
+            explain_name="ScanDAL",
+            explain_detail=name,
+        ).drop(height)
+        if (order := table.sorted) is not None:
+            key, descending, last = order
+            frame = frame.set_sorted(key, descending=descending, nulls_last=last)
+        return ScanFrame.source(frame, data_schema)
+
+    result = fresh()
     result._io_source = source
+    result._fresh = fresh
     return result
 
 

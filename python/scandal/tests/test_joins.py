@@ -194,6 +194,28 @@ class Joins(unittest.TestCase):
                 self.assertEqual({source for source, _ in probes}, {a._io_source, b._io_source})
                 self.assertEqual(len({key for _, key in probes}), 2)
 
+    def test_distinct_join_inputs_share_snapshot(self):
+        # The same lookup appears twice with disjoint pushed predicates.
+        # Neither occurrence may publish a branch-specific subset to the other.
+        facts, lookup, more = self.scans
+        left = facts.join(lookup, on="k").filter(col("id_right") < 20).select("id")
+        right = more.join(lookup, on="k").filter(col("id_right") >= 20).select("id")
+        query = left.join(right, on="id")
+        opened = set()
+        call = Source.__call__
+
+        def record(source, *args, **kwargs):
+            if source.io_source is lookup._io_source:
+                opened.add(source)
+            return call(source, *args, **kwargs)
+
+        expected = query.as_polars().collect()
+        self.assertFalse(expected.is_empty())
+        with patch.object(Source, "__call__", record):
+            actual = query.collect(engine="streaming")
+        self.assertEqual(len(opened), 2)
+        assert_frame_equal(actual, expected, check_row_order=False)
+
     def test_producer_chunks(self):
         path = self.root / "chunks.parquet"
         frame = pl.DataFrame({

@@ -98,7 +98,14 @@ class ScanFrame(pl.LazyFrame):
         return super().collect(engine=engine, **options)
 
     def join(self, other, on=None, how="inner", **options):
-        result = super().join(other, on, how, **options)
+        # Two bare leaves can have independent predicates in each join.
+        # Reuse their bound snapshots, giving each occurrence a callback.
+        # A derived input can share an entire subplan, including its scan.
+        if (self._source_schema is not None and isinstance(other, ScanFrame)
+                and other._source_schema is not None):
+            result = pl.LazyFrame.join(self._fresh(), other._fresh(), on, how, **options)
+        else:
+            result = super().join(other, on, how, **options)
         if (self._joins is not None and isinstance(other, ScanFrame)
                 and other._joins is not None and options.get("validate", "m:m") == "m:m"):
             result._joins = True
