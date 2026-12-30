@@ -553,10 +553,34 @@ impl Scheduler {
                 return false;
             }
         }
+        let mut width = self.width.load(Acquire);
+        if self.streaming() && self.speculative {
+            // A stretch may supply an entire worker refill. Learn the
+            // first delivery or page rejection before repeating that bet.
+            if file.is_none()
+                && self.sequence.load(Relaxed) == 0
+                && first.is_some_and(|from| {
+                    start.saturating_sub(from)
+                        >= self.program.batch.saturating_mul(self.workers as u64)
+                })
+                && !self.program.query.is_aggregate()
+                && tests.iter().all(|t| {
+                    self.program.rates[&Work(Goal::Test(t.id()))]
+                        .get(t.revision())
+                        .observed()
+                        .1
+                        == 0.
+                })
+            {
+                return false;
+            }
+            // Beyond the workers, cover one measured service interval.
+            width = width.min(self.workers.saturating_add(self.io.link.parallel()));
+        }
         // File descriptions supply reads too. A worker can cover the
         // measured wait with independent files before their rows run.
         (lead < self.workers || lead < self.need())
-            && ahead.saturating_add(lead) < self.width.load(Acquire)
+            && ahead.saturating_add(lead) < width
             && !self.io.blocked.load(Acquire)
     }
     // Worker ns per completed turn and per landed read.
