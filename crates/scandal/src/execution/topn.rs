@@ -8,11 +8,11 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use vortex_array::arrays::StructArray;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
+use vortex_array::arrays::{StructArray, VarBinView};
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::expr::BoundExpression;
@@ -181,6 +181,38 @@ impl GroupOrder {
         ))
     }
 
+    // Vortex accumulates row widths in u32 even in its size-only pass.
+    // Charge against the whole buffer before invoking either encoder pass.
+    fn observation_prefix<I: Iterator<Item = u32>>(
+        rows: usize,
+        fixed_fields: usize,
+        mut footprint: u64,
+        lengths: impl Fn(usize) -> I,
+    ) -> usize {
+        // A decimal256 plus its sentinel bounds every supported fixed field.
+        let fixed = (fixed_fields as u64).saturating_mul(33);
+        let mut remaining = u64::from(u32::MAX);
+        (0..rows)
+            .take_while(|&i| {
+                let Some(mut left) = remaining.checked_sub(fixed) else {
+                    return false;
+                };
+                for len in lengths(i) {
+                    // One sentinel, then 32-byte blocks with one marker each.
+                    // A null view may overestimate, which only shortens the prefix.
+                    let bytes = 1 + u64::from(len).div_ceil(32) * 33;
+                    if bytes > footprint || bytes > left {
+                        return false;
+                    }
+                    footprint -= bytes;
+                    left -= bytes;
+                }
+                remaining = left;
+                true
+            })
+            .count()
+    }
+
     pub fn observe(&self, partials: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
         let k = self.order.k();
         if k == 0 || partials.is_empty() {
@@ -210,38 +242,29 @@ impl GroupOrder {
         // Dictionary values may repeat enough to exceed the encoder's u32
         // offsets. Observe just the prefix whose variable bytes fit in the
         // input footprint. Missing witnesses only delays pruning.
-        let mut n = partials.len();
-        if normalized
+        let variable = normalized
             .iter()
-            .any(|a| matches!(a.dtype(), DType::Binary(_) | DType::Utf8(_)))
-        {
-            let Ok(sizes) = self.order.spec.row_sizes(&normalized, ctx) else {
-                return Ok(());
-            };
-            let sizes = sizes.execute::<StructArray>(ctx)?;
-            let variable = sizes
-                .unmasked_field(1)
-                .clone()
-                .execute::<PrimitiveArray>(ctx)?;
-            let mut remaining = partials.nbytes();
-            n = variable
-                .as_slice::<u32>()
-                .iter()
-                .take_while(|&&size| {
-                    let Some(left) = remaining.checked_sub(u64::from(size)) else {
-                        return false;
-                    };
-                    remaining = left;
-                    true
-                })
-                .count();
-            if n == 0 {
-                return Ok(());
-            }
-            if n < partials.len() {
-                for column in &mut normalized {
-                    *column = column.slice(0..n)?;
-                }
+            .filter_map(|a| a.as_opt::<VarBinView>())
+            .collect::<Vec<_>>();
+        let n = if variable.is_empty() {
+            // No per-row sizing pass needed for fixed-width keys.
+            partials
+                .len()
+                .min(u32::MAX as usize / 33 / normalized.len())
+        } else {
+            Self::observation_prefix(
+                partials.len(),
+                normalized.len() - variable.len(),
+                partials.nbytes(),
+                |i| variable.iter().map(move |a| a.views()[i].len()),
+            )
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        if n < partials.len() {
+            for column in &mut normalized {
+                *column = column.slice(0..n)?;
             }
         }
         let Ok(encoded) = self.order.spec.encode(&normalized, ctx) else {
@@ -756,6 +779,23 @@ mod grouped_tests {
     use crate::scan::OrderKey;
     use vortex_array::arrays::DictArray;
     use vortex_array::validity::Validity;
+
+    #[test]
+    fn repeated_key_width_and_batch_offsets_are_checked_before_encoding() {
+        // Simulate repeated references without allocating their payloads.
+        let prefix = |rows, copies| {
+            GroupOrder::observation_prefix(rows, 1, u64::MAX, |_| {
+                std::iter::repeat_n(64 << 20, copies)
+            })
+        };
+        assert_eq!(prefix(1, 63), 0);
+        assert_eq!(prefix(2, 62), 1);
+        assert_eq!(prefix(63, 1), 62);
+        assert_eq!(
+            GroupOrder::observation_prefix(1, 0, u64::MAX, |_| std::iter::once(u32::MAX)),
+            0
+        );
+    }
 
     #[test]
     fn repeated_dictionary_witnesses_share_one_detached_cut() {
