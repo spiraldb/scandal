@@ -1322,7 +1322,7 @@ fn one_list_can_feed_every_worker_in_order() -> VortexResult<()> {
 fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
     for packed in [false, true] {
         let decoded = Arc::new(AtomicI64::new(0));
-        let chunk = |base, entries: [i64; 2]| {
+        let chunk = |base, entries: [i64; 3]| {
             let counter = decoded.clone();
             let codes = Arc::new(ColumnPlan::array(
                 4,
@@ -1337,7 +1337,7 @@ fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
                     Ok(PrimitiveArray::from_iter([0i64, 1, 0, 1]).into_array())
                 },
             ));
-            let plan = Arc::new(ColumnPlan::dict(codes, ints(entries, &[2], base + 1)).unwrap());
+            let plan = Arc::new(ColumnPlan::dict(codes, ints(entries, &[3], base + 1)).unwrap());
             if packed {
                 let directory = Cell::read(
                     Span {
@@ -1356,7 +1356,7 @@ fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
                 plan
             }
         };
-        let pages = vec![chunk(0, [0, 9]), chunk(10, [0, 1])];
+        let pages = vec![chunk(0, [0, 9, 4]), chunk(10, [0, 1, 4])];
         let col_plan = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
         let cutoff = dynamic(
             CompareOperator::Lte,
@@ -1369,7 +1369,12 @@ fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
             workers: 1,
             plan: table(vec![Arc::new(col_plan)]),
             filter: Some(vortex_expr::and(
-                vortex_expr::gt(col("a"), vortex_expr::lit(0i64)),
+                // The first conjunct and cutoff both admit zero. Only the
+                // second conjunct proves a joint miss on the first page.
+                vortex_expr::and(
+                    vortex_expr::not_eq(col("a"), vortex_expr::lit(4i64)),
+                    vortex_expr::gt(col("a"), vortex_expr::lit(0i64)),
+                ),
                 cutoff,
             )),
             wanted: Wanted::All,
