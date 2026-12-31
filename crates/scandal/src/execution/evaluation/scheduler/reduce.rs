@@ -82,6 +82,7 @@ impl File {
         // to discard this attempt and repeat the piece.
         let op = (self.g, Goal::Reduce(index, lanes));
         let mut ctx = program.ctx.clone();
+        let mut assembled = rows.len();
         let mut emitted = 0;
         let mut resume = Some(park);
         let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
@@ -178,10 +179,10 @@ impl File {
                 if let Some(groups) = &program.query.groups {
                     groups.observe(&array, &mut ctx)?;
                 }
-                d.grouping.observe_morsel(
-                    filter.map_or(batch.len() as u64, |f| f.rows),
-                    array.len() as u64,
-                );
+                if let Some(filter) = filter {
+                    assembled = filter.rows;
+                }
+                d.grouping.observe_morsel(assembled, array.len() as u64);
                 d.records.group(array.len(), elapsed);
                 emitted = array.len() as u64;
                 d.enqueue(
@@ -258,7 +259,7 @@ impl File {
             }
         }
         let elapsed = now().saturating_sub(begin);
-        program.rates[&Work(Goal::Groups)].assembled(rows.len(), emitted, elapsed);
+        program.rates[&Work(Goal::Groups)].assembled(assembled, emitted, elapsed);
         d.records.handoff(elapsed);
         Ok(true)
     }
