@@ -1,8 +1,8 @@
 # Iceblood host prototype
 
-This adapter targets a clean Iceblood 0.4.2 source tree and local Parquet files on Linux. The host supplies one synchronous reader per file and shares the session and memory budget across workers. It constructs ScanDAL C requests with Vortex expressions, including a live text cutoff. The Rust code in `scandal-iceblood` owns the protobufs and consumes wide scalar results. The C vector exporter supplies string, dictionary, signed integer and unsigned count and byte-length buffers. Iceblood retains the final sort, group merge and any residual checks. The vector interface currently requires non-null inputs.
+This adapter targets a clean Iceblood 0.4.2 source tree and local Parquet files on Linux. The host supplies one synchronous reader per file and shares the session and memory budget across workers. It constructs ScanDAL C requests with Vortex expressions, including a live text cutoff. The Rust code in `scandal-iceblood` owns the protobufs and consumes wide scalar results. Iceblood retains the final sort, group merge and any residual checks.
 
-When Iceblood needs only byte lengths, ScanDAL evaluates the nonempty predicate on the original column and projects Vortex `byte_length`. Iceblood feeds a reusable slice of the requested size to its measured string table. The slice also represents values longer than the table’s 4096-byte cache limit. Character lengths and residual text checks use ordinary text export. The `measured_rows` trace counts lengths delivered across all measured columns.
+The adapter matches expressions from the parent down. A host operation can consume a projected child, as in `ABS(STRLEN(s))`. A query that selects both `s` and `STRLEN(s)` needs the original text alongside its byte length. The host keeps operations whose semantics differ. For example, Iceblood returns `iσß` for `LOWER('İΣß')`, while full Unicode lowercase adds a combining dot after the first letter.
 
 ## Build and verify
 
@@ -18,7 +18,9 @@ python3 -B "$adapter/check.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS" 
 python3 -B "$adapter/measure.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS" results.csv --workers 8
 ```
 
-The correctness check compares CLI output byte for byte and inspects trace counters. Iceblood can finish C0 and C6 from metadata. Both commands use the same SQL translation for byte length. The timing command disables tracing, alternates which engine runs first, records engine time and process CPU time, and checks output digests. A first pair differing by more than 10% gets two further pairs. Use the median per engine per query. The compiler flag samples process names at each end of a run and can miss short builds.
+The correctness check compares CLI output byte for byte and inspects trace counters. With `SCANDAL_TRACE=1`, the check matches `project=` and `filter=` records against the requested expression trees. For example, C27 must request `project=bytes col 3:URL` once per scan and deliver one expression result per exported row, counted by `expression_rows`. A small Parquet fixture checks nullable strings, multibyte text, long values, nested calls, shared inputs, aggregate arguments and equality in both the projection and the filter. The filter check also counts rows crossing into Iceblood.
+
+Iceblood can finish C0 and C6 from metadata. Both commands use the same SQL translation for byte length. The timing command disables tracing, alternates which engine runs first, records engine time and process CPU time, and checks output digests. A first pair differing by more than 10% gets two further pairs. Use the median per engine per query. The compiler flag samples process names at each end of a run and can miss short builds.
 
 The C integration test uses three distinct search phrases from a full scan. It projects the zero-based file row with `ibsc_place` between two physical columns and checks sparse reads against the original user IDs. Repeated `ibsc_member` calls on the phrase column form an exact IN list. An empty `ibsc_only` selection returns no rows.
 

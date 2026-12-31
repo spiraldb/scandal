@@ -25,7 +25,7 @@ queries = run.queries(SimpleNamespace(data=args.data, workers=args.workers, form
                                       suite="clickbench"), None)
 
 
-def query(binary, sql, key=None, *, options=(), expected_files=files):
+def query(binary, sql, key=None, *, options=(), expected_files=files, expressions=()):
     result = subprocess.run([binary, "--no-init", "--workers", str(args.workers), *options, sql],
                             capture_output=True, timeout=180,
                             env={**os.environ, "SCANDAL_TRACE": "1"})
@@ -76,10 +76,18 @@ def query(binary, sql, key=None, *, options=(), expected_files=files):
         counts["dictionary_rows"] = sum(int(r[1]) for r in dictionaries)
         counts["weighted_rows"] = sum(map(int, re.findall(rb"scandal weighted_rows=(\d+)", result.stderr)))
         counts["entries"] = sum(int(r[2]) for r in dictionaries)
-        counts["measured_rows"] = sum(map(int, re.findall(rb"scandal measured_rows=(\d+)", result.stderr)))
-        if key == "C27" and (not 0 < counts["measured_rows"] == counts["exported_rows"]
-                            or counts["dictionary_rows"]):
-            raise AssertionError(f"expected byte lengths for every surviving URL: {counts}")
+        counts["expression_rows"] = sum(map(int, re.findall(rb"scandal expression_rows=(\d+)", result.stderr)))
+        if key == "C27":
+            expressions = ("project=bytes col 3:URL",)
+            if counts["dictionary_rows"]:
+                raise AssertionError(f"unexpected URL dictionary export: {counts}")
+        trace = result.stderr.splitlines()
+        for expression in expressions:
+            if trace.count(f"scandal {expression}".encode()) != len(paths):
+                raise AssertionError(f"{key}: expected {expression} per scan: {result.stderr!r}")
+        if any(e.startswith("project=") for e in expressions):
+            if not 0 < counts["expression_rows"] == counts["exported_rows"]:
+                raise AssertionError(f"{key}: expected one expression result per exported row: {counts}")
         if key == "C18" and not 0 < counts["entries"] < counts["dictionary_rows"]:
             raise AssertionError(f"{key}: expected repeated dictionary values: {counts}")
         if key in ("C2", "C3", "C29", "mixed totals"):
@@ -118,29 +126,50 @@ def unordered_groups(source):
             raise AssertionError(f"incomplete group: {(user, phrase, count)}")
 
 
-def check_lengths(directory):
-    # Use Iceblood's writer so this fixture needs no Python Parquet dependency.
-    # Interleave repeated long sizes, including different text of equal byte length.
+def check_expressions(directory):
+    # Exercise equal byte lengths, repeated long values, and Unicode case mappings.
     values = ["", "é", "é", "abc", "x" * 4096, "💡" * 1025, "y" * 4097,
-              "z" * 4100, "y" * 4097, "💡" * 1025]
+              "z" * 4100, "y" * 4097, "💡" * 1025, "İΣß"]
     rows = ", ".join(f"({i}, '{v}')" for i, v in enumerate(values))
-    path = pathlib.Path(directory) / "lengths.parquet"
-    query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) TO '{path}' (FORMAT PARQUET)")
-    for expr, predicate, measured in [
-        ("STRLEN(s)", "", len(values)),
-        ("STRLEN(s)", " WHERE s <> ''", len(values) - 1),
-        ("LENGTH(s)", "", 0),
-        ("STRLEN(s)", " WHERE s LIKE '%é%'", 0),
-    ]:
-        sql = f'SELECT i, {expr} FROM "{path}"{predicate} ORDER BY i'
+    path = pathlib.Path(directory) / "expressions.parquet"
+    query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) "
+                       f"TO '{path}' (FORMAT PARQUET)")
+
+    def compare(select, suffix, *expressions):
+        sql = f'SELECT {select} FROM "{path}" {suffix}'
         expected = query(args.native, sql)
-        actual, counts = query(args.patched, sql, "length fixture", expected_files=[path.name])
-        if actual != expected or counts["measured_rows"] != measured:
-            raise AssertionError(f"{expr}{predicate}: {actual!r} != {expected!r}, {counts}")
+        actual, counts = query(args.patched, sql, f"{select} {suffix}", expected_files=[path.name],
+                               expressions=expressions)
+        if actual != expected:
+            raise AssertionError(f"{sql}: {actual[:300]!r} != {expected[:300]!r}")
+        return counts
+
+    size = "project=bytes col 1:s"
+    compare("i, STRLEN(s)", "ORDER BY i", size)
+    compare("i, STRLEN(s)", "WHERE s <> '' ORDER BY i", size)
+    compare("i, ABS(STRLEN(s))", "ORDER BY i", size)
+    compare("i, s, STRLEN(s)", "ORDER BY i", size)
+    compare("SUM(STRLEN(s))", "", size)
+    matches = compare("i", "WHERE s = 'é' ORDER BY i", "filter=eq col 1:s str 2:é")
+    if matches["exported_rows"] != values.count("é"):
+        raise AssertionError(f"expected only matching rows: {matches}")
+    compare("i, LENGTH(s)", "ORDER BY i")
+    compare("i, STRLEN(s)", "WHERE s LIKE '%é%' ORDER BY i", size)
+    # Iceblood maps İ to a single i. Full Unicode lowercase adds a combining dot.
+    fallback = compare("i, LOWER(s)", "ORDER BY i")
+    if fallback["expression_rows"]:
+        raise AssertionError(f"expected host lowercase: {fallback}")
+
+    # Check validity separately so a NULL cannot be mistaken for zero or false.
+    path = pathlib.Path(directory) / "nullable.parquet"
+    query(args.native, f"COPY (SELECT * FROM (VALUES (0, ''), (1, 'é'), (2, NULL)) t(i, s)) "
+                       f"TO '{path}' (FORMAT PARQUET)")
+    compare("i, STRLEN(s)", "ORDER BY i", size)
+    compare("i, s = 'é'", "ORDER BY i", "project=eq col 1:s str 2:é")
 
 
 with tempfile.TemporaryDirectory() as directory:
-    check_lengths(directory)
+    check_expressions(directory)
     for name in files:
         item = args.data / "parquet" / name
         (pathlib.Path(directory) / item.name).symlink_to(item.resolve(strict=True))
