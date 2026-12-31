@@ -733,7 +733,7 @@ impl File {
                 .as_ref()
                 .is_none_or(|set| set.overlaps_range(rows.clone()))
     }
-    fn strip(&self, i: usize) -> &Strip {
+    pub(super) fn strip(&self, i: usize) -> &Strip {
         self.strips[i].1.get_or_init(|| {
             let range = self.strips[i].0.clone();
             let n: usize = self.cols[..self.known.len()]
@@ -975,6 +975,9 @@ impl File {
                     let col = key;
                     let column = &cols[col];
                     let page = &column.2[i];
+                    if matches!(goal, Goal::Open(_)) {
+                        self.prune_arrived(d, col, i)?;
+                    }
                     let selected = self
                         .users(page)
                         .map(|j| {

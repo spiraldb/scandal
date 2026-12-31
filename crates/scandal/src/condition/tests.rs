@@ -1317,6 +1317,76 @@ fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexRes
 }
 
 #[test]
+fn joint_dictionary_exclusion_tracks_the_live_text_bound() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let dtype = root_dtype(Nullability::NonNullable);
+    let entries = VarBinViewArray::from_iter_nullable_str([Some(""), Some("z")]).into_array();
+    let dict = Dictionary::from_array(&entries);
+    let flat = VarBinViewArray::from_iter_nullable_str([Some(""), None, Some("z")]).into_array();
+    let edge = Arc::new(AtomicI32::new(0));
+    let live = edge.clone();
+    let cutoff = dynamic(
+        CompareOperator::Lte,
+        move || {
+            let value = if live.load(Atomic::SeqCst) == 0 {
+                "z"
+            } else {
+                "m"
+            };
+            Scalar::from(value).into_value()
+        },
+        DType::Utf8(Nullability::NonNullable),
+        true,
+        col("s"),
+    );
+    let nonempty = not(eq(col("s"), lit("")));
+    for allow_null in [false, true] {
+        edge.store(0, Atomic::SeqCst);
+        let predicate = |expr| {
+            if allow_null {
+                or(is_null(col("s")), expr)
+            } else {
+                expr
+            }
+        };
+        let filter = predicate(nonempty.clone()).bind(&dtype)?;
+        let required = and(predicate(nonempty.clone()), predicate(cutoff.clone())).bind(&dtype)?;
+        let local = Conditions::build(
+            &mut Fields::new(&dtype),
+            Some(&required),
+            &[],
+            Reading::Strip,
+        )?;
+        let advice = Advice::new(predicate(cutoff.clone()).bind(&dtype)?)?;
+        let tests = Conditions::compile(&dtype, Some(&filter), &[advice])?;
+        let test = tests.get(ConditionId(0));
+        let hint = tests.get(ConditionId(1));
+        for generation in [0, 1] {
+            edge.store(generation, Atomic::SeqCst);
+            let left = test.filter_column(&flat, None, &mut ctx)?;
+            let right = hint.filter_column(&flat, None, &mut ctx)?;
+            let empty = (&left & &right).all_false();
+            assert_eq!(empty, generation == 1 && !allow_null);
+            assert_eq!(
+                tests.excludes_dictionary(test, &dict, |_| None, &mut ctx),
+                empty
+            );
+            let snapshot = Arc::new(local.get(ConditionId(1)).freeze(&mut Snapshot::default())?);
+            assert_eq!(
+                local.excludes_dictionary(
+                    local.get(ConditionId(0)),
+                    &dict,
+                    |_| Some(snapshot.clone()),
+                    &mut ctx,
+                ),
+                empty
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn dictionary_test_distinguishes_null_codes_and_unreferenced_values() -> VortexResult<()> {
     let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
