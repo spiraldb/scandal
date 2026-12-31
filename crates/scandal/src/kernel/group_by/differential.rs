@@ -815,3 +815,72 @@ fn aliases_preserve_checked_prefix_in_tuples_and_chunks() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn histogram_partials_match_checked_dictionary_groups() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let requests = [AggRequest::row_count(), AggRequest::row_count()];
+    for (codes, bins, dense) in [
+        (
+            [Some(0u8), Some(1), Some(2), Some(1), Some(0)],
+            [2u64, 2, 1, 0],
+            true,
+        ),
+        (
+            [Some(0), Some(2), Some(2), Some(2), Some(0)],
+            [2, 0, 3, 0],
+            false,
+        ),
+        (
+            [Some(0), None, Some(1), Some(2), Some(0)],
+            [2, 1, 1, 1],
+            false,
+        ),
+    ] {
+        let dict = DictArray::try_new(
+            PrimitiveArray::from_option_iter(codes).into_array(),
+            PrimitiveArray::from_iter([71i32, 8, 23]).into_array(),
+        )?
+        .into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["k"]),
+            vec![dict.clone()],
+            codes.len(),
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let key = get_item("k", root()).bind(batch.dtype())?;
+        let histogram = output::buffer(ctx.allocator(), bins);
+        let actual = count_partial(&batch, &key, &requests, &histogram, &mut ctx)?.unwrap();
+        // First hits are in dictionary order, with the null bucket emitted last.
+        let expected = try_eval_dict_key_group_by(
+            &batch,
+            dict.as_opt::<Dict>().unwrap(),
+            key.dtype(),
+            &requests,
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .unwrap();
+        assert_eq!(actual.dtype(), expected.dtype());
+        assert_eq!(actual.len(), expected.len());
+        for row in 0..expected.len() {
+            assert_eq!(
+                actual.execute_scalar(row, &mut ctx)?,
+                expected.execute_scalar(row, &mut ctx)?
+            );
+        }
+        let groups = actual.execute::<StructArray>(&mut ctx)?;
+        for i in 1..=requests.len() {
+            let counts = groups
+                .unmasked_field(i)
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            assert_eq!(
+                counts.as_slice::<u64>().as_ptr() == histogram.as_ptr(),
+                dense
+            );
+        }
+    }
+    Ok(())
+}

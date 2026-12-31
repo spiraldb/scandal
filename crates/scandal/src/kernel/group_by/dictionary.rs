@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vortex_array::arrays::{Primitive, VarBinViewArray};
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
+use vortex_array::arrays::{Primitive, VarBinViewArray};
 use vortex_array::stats::{Stat, StatsProvider};
 use vortex_mask::Mask;
 
