@@ -18,7 +18,7 @@ use scandal::plan::{
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::memory::MemorySessionExt;
-use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
@@ -358,10 +358,7 @@ impl Chunk {
             raw.clone(),
             self.footer.session.allocator(),
         )?;
-        scandal::session::import_array(
-            self.promote(array)?,
-            &self.footer.session.create_execution_ctx(),
-        )
+        self.promote(array)
     }
 
     fn promote(&self, array: ArrayRef) -> VortexResult<ArrayRef> {

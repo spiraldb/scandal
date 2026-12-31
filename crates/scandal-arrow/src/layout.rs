@@ -296,7 +296,9 @@ impl Batch {
                                 .to_data(),
                         )
                         .build()?;
-                    values.import(arrow_array::make_array(data), &required, &session)
+                    session
+                        .arrow()
+                        .from_arrow_array(arrow_array::make_array(data), &required)
                 });
                 match flags()? {
                     Some(valid) => Plan::nullable(Arc::new(values), valid)?,

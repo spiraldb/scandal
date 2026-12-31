@@ -10,22 +10,20 @@ use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout};
 use parquet::basic::Encoding;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
-use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
-use vortex_session::VortexSession;
 
 use crate::dictionary::{CodeRun, Dictionary};
 
 pub(super) struct Values {
     pub column: ColumnDescPtr,
     pub dtype: DType,
-    pub session: VortexSession,
 }
 
 /// Payload ranges borrow the decompressed pages held by the level recipe.
@@ -126,7 +124,7 @@ impl Values {
         if page.validity.present_count() == 0 {
             return Ok(self.empty(page.validity.logical_len()));
         }
-        let array = decode_payload(
+        decode_payload(
             &self.column,
             &self.dtype,
             page.encoding,
@@ -135,8 +133,7 @@ impl Values {
                 validity: page.validity.clone(),
                 rows: 0..page.validity.logical_len(),
             },
-        )?;
-        scandal::session::import_array(array, &self.session.create_execution_ctx())
+        )
     }
 }
 

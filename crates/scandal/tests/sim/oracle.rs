@@ -667,10 +667,15 @@ fn check(
         } else {
             got.sort_unstable();
             expected.sort_unstable();
+            // Each row delivered uses up one that was expected.
+            let mut left = expected.iter();
+            assert!(
+                got.iter().all(|row| left.any(|r| r == row)),
+                "unordered rows differ"
+            );
         }
         if complete {
             assert_eq!(got.len(), expected.len(), "row count");
-            assert!(got == expected, "unordered rows differ");
         }
     }
     all.len()
@@ -962,6 +967,26 @@ fn reject_read_after_cancel() {
     let host = Host::Deterministic;
     run_input(Case::random(1, host), host, |out| {
         out.reads_after_cancel += 1
+    });
+}
+
+#[test]
+#[should_panic(expected = "unordered rows differ")]
+fn reject_wrong_partial_rows() {
+    let host = Host::Deterministic;
+    let (mut case, mut table, toy) = (0..100)
+        .map(|seed| Case::random(seed, host))
+        .find(|(_, _, toy)| toy.deleted.contains(&false))
+        .unwrap();
+    case.filter.clear();
+    case.projection = vec![A];
+    (case.ordered, case.fail) = (false, false);
+    (case.limit, case.dynamic, case.cancel_at_step) = (None, None, None);
+    // A value the file does not hold.
+    table.columns[A].fill(Some(V::I(-1)));
+    run_input((case, table, toy), host, |out| {
+        out.batches.truncate(1);
+        out.cancelled = true;
     });
 }
 

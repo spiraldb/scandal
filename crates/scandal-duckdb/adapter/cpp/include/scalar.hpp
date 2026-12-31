@@ -9,6 +9,8 @@ namespace duckdb {
 // thread-local. The task owns the executor, its scratch space and its tree.
 struct ScalarWorker {
     struct Call {
+        bool can_throw = false;
+        bool strict = false;
         unique_ptr<Expression> expression;
         unique_ptr<ExpressionExecutor> executor;
     };

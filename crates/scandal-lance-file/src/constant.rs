@@ -218,7 +218,7 @@ fn scalar(
             let span = pages.buffer(page, 0)?;
             Some(
                 Cell::read(span, move |data| {
-                    let value = stored(&of, data.clone().into_bytes())?;
+                    let value = stored(&of, of.resident(data))?;
                     let weight = usize::try_from(value.nbytes())
                         .vortex_expect("buffer fits the address space");
                     Ok(Step::Ready(value, weight))
