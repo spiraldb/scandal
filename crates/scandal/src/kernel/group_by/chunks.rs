@@ -5,17 +5,40 @@
 use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxHashMap;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::dict::DictArrayExt;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::{DictArray, VarBinViewArray};
 use vortex_array::optimizer::ArrayOptimizer;
 
 /// Push a region slice or selection through to the codes. Execute them
-/// once for both grouping and gathering, keeping the values deferred.
-pub(super) fn prepare(key: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+/// once for both grouping and gathering, sharing computed values across slices.
+pub(super) fn prepare(
+    key: ArrayRef,
+    ctx: &mut ExecutionCtx,
+    values: &mut Values<'_>,
+) -> VortexResult<ArrayRef> {
     if key.is_canonical() || key.is::<Constant>() {
         return Ok(key);
     }
     let key = key.optimize_ctx(ctx)?;
+    let key = if !key.is::<Chunked>() && crate::kernel::project::contains_scalar_fn(&key) {
+        // A lazy input dictionary can contain errors in slots outside
+        // this selection. Let the dictionary select codes before evaluation.
+        if let Some(dict) = key.as_opt::<Dict>()
+            && !dict.has_all_values_referenced()
+            && dict.values().depth_first_traversal().any(|a| {
+                a.as_opt::<ScalarFn>()
+                    .is_some_and(|f| !f.scalar_fn().signature().is_infallible())
+            })
+        {
+            return Ok(key.execute::<Canonical>(ctx)?.into_array());
+        }
+        crate::kernel::project::execute_with(key, ctx, values)?
+    } else {
+        key
+    };
     if let Some(dict) = key.as_opt::<Dict>() {
         if !dict.codes().is_canonical() {
             let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
@@ -24,7 +47,7 @@ pub(super) fn prepare(key: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arr
     } else if let Some(parts) = key.as_opt::<Chunked>() {
         let chunks = parts
             .iter_chunks()
-            .map(|c| prepare(c.clone(), ctx))
+            .map(|c| prepare(c.clone(), ctx, values))
             .collect::<VortexResult<Vec<_>>>()?;
         if let [only] = chunks.as_slice() {
             return Ok(only.clone());
@@ -32,8 +55,12 @@ pub(super) fn prepare(key: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arr
         if chunks.iter().any(|c| c.is::<Dict>() || c.is::<Chunked>()) {
             return Ok(ChunkedArray::try_new(chunks, key.dtype().clone())?.into_array());
         }
-        if key.dtype().is_int() {
-            return Ok(key.execute::<Canonical>(ctx)?.into_array());
+        if key.dtype().is_int() || crate::kernel::project::contains_scalar_fn(&key) {
+            let resolved = ChunkedArray::try_new(chunks, key.dtype().clone())?;
+            return Ok(resolved
+                .into_array()
+                .execute::<Canonical>(ctx)?
+                .into_array());
         }
     }
     Ok(key)

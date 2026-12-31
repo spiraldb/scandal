@@ -20,14 +20,43 @@ impl AtomicGroupByCardinalityPolicy {
         scratch: &mut GroupScratch,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        self.partials_with(batch, keys, measures, scratch, ctx, &mut Evaluated::new)
+    }
+
+    pub(crate) fn partials_with(
+        &self,
+        batch: &ArrayRef,
+        keys: &[BoundExpression],
+        measures: &[AggRequest],
+        scratch: &mut GroupScratch,
+        ctx: &mut ExecutionCtx,
+        values: &mut Values<'_>,
+    ) -> VortexResult<ArrayRef> {
         if !self.should_group() && !keys.is_empty() && !batch.is_empty() {
             let columns = keys
                 .iter()
-                .map(|key| eval_expr_preserving_encoding(batch, key))
+                .map(|key| {
+                    let array = eval_expr_preserving_encoding(batch, key)?;
+                    if crate::kernel::project::contains_scalar_fn(&array) {
+                        chunks::prepare(array, ctx, values)
+                    } else {
+                        Ok(array)
+                    }
+                })
                 .collect::<VortexResult<_>>()?;
             return singleton_groups(batch, columns, measures, ctx);
         }
-        let result = eval_grouped_partials(batch, keys, measures, scratch, ctx)?;
+        let result = eval_group_by_chunk_inner(
+            batch,
+            keys,
+            measures,
+            &mut PolicyHandle::Adaptive,
+            scratch,
+            values,
+            ctx,
+        );
+        scratch.release();
+        let result = result?;
         self.observe_morsel(batch.len() as u64, result.len() as u64);
         Ok(result)
     }
@@ -35,6 +64,7 @@ impl AtomicGroupByCardinalityPolicy {
 
 /// Emit mergeable states for one batch, independently of worker order. The calling worker keeps
 /// `scratch` for its next batch.
+#[cfg(test)]
 pub fn eval_grouped_partials(
     batch: &ArrayRef,
     keys: &[BoundExpression],
@@ -42,16 +72,7 @@ pub fn eval_grouped_partials(
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let result = eval_group_by_chunk_inner(
-        batch,
-        keys,
-        measures,
-        &mut PolicyHandle::Adaptive,
-        scratch,
-        ctx,
-    );
-    scratch.release();
-    result
+    AtomicGroupByCardinalityPolicy::new().partials(batch, keys, measures, scratch, ctx)
 }
 
 /// Compare the remaining work only. Each exported row requires the host to

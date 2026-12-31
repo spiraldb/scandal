@@ -157,3 +157,50 @@ fn clickhouse_ascii_lower_eq_pushes_to_dict_values_and_executes_in_emit_project(
     assert!(evaluated.load(Ordering::Relaxed) < 1024);
     Ok(())
 }
+
+#[test]
+fn grouped_key_shares_dictionary_values_across_batches() -> VortexResult<()> {
+    let values = ColumnPlan::resident(
+        VarBinViewArray::from_iter_str(["Alpha", "beta", "ALPHA"]).into_array(),
+    );
+    let codes =
+        ColumnPlan::resident(PrimitiveArray::from_iter((0..12u32).map(|i| i % 3)).into_array());
+    let codes = Arc::new(ColumnPlan::concat(codes.dtype().clone(), vec![codes; 8])?);
+    let plan = group(vec![Arc::new(ColumnPlan::dict(codes, values)?)]);
+    let (opts, _, evaluated) = ClickHouseAsciiLowerEq::new_opts("alpha");
+    let key = ClickHouseAsciiLowerEq
+        .new_expr(opts, [col("a")])
+        .bind(plan.dtype())?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        emit: Emit::grouped_aggregate(vec![key], vec![scandal::plan::AggRequest::row_count()])?,
+        ordered: false,
+        wanted: Wanted::All,
+    };
+    let out = image::scan(
+        plan,
+        query,
+        &SESSION,
+        image::Setup {
+            batch: 12,
+            ..Default::default()
+        },
+        |_, _| unreachable!(),
+    )?;
+    assert!(out.batches.len() > 1);
+    let mut totals = [0u64; 2];
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    for batch in out.batches {
+        let array = batch.array.execute::<StructArray>(&mut ctx)?;
+        for i in 0..array.len() {
+            let key = array.unmasked_field(0).execute_scalar(i, &mut ctx)?;
+            let count = array.unmasked_field(1).execute_scalar(i, &mut ctx)?;
+            totals[usize::from(key.as_bool().value().unwrap())] +=
+                count.as_primitive().as_opt::<u64>().flatten().unwrap();
+        }
+    }
+    assert_eq!(totals, [32, 64]);
+    assert_eq!(evaluated.load(Ordering::Relaxed), 3);
+    Ok(())
+}

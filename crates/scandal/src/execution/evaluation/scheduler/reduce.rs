@@ -68,7 +68,7 @@ impl File {
         let mut shared = smallvec::SmallVec::<[&Decoded; 2]>::new();
         let batch = input.build(rows.len() as usize, |col| {
             let keep = |held: &[Backing], page| {
-                if !matches!(out, Output::Aggregate { .. }) {
+                if !matches!(out, Output::Aggregate { keys, .. } if keys.is_empty()) {
                     inputs.extend_from_slice(held);
                     shared.extend(page);
                 }
@@ -80,6 +80,52 @@ impl File {
         let op = (self.g, Goal::Reduce(index, lanes));
         let mut ctx = program.ctx.clone();
         let mut emitted = 0;
+        let mut resume = Some(park);
+        let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
+            // A live projection can have a different bound on every batch.
+            // Keep only reusable expressions in the page and dictionary caches.
+            if program.query.live() {
+                return Evaluated::new(child, ctx);
+            }
+            for &page in &shared {
+                let mut slot = page.lock();
+                let source = slot.as_mut().unwrap();
+                let fund = |array: &ArrayRef, held: &[Backing]| {
+                    resume.as_ref()?;
+                    d.output_credit(op, array, held, || resume.take().unwrap()())
+                };
+                if let Some(dictionary) = &source.dictionary
+                    && let Some(dict) = source.array.as_opt::<Dict>()
+                    && child
+                        .depth_first_traversal()
+                        .any(|a| a.array_eq(dict.values(), EqMode::Ptr))
+                {
+                    let dictionary = dictionary.clone();
+                    drop(slot);
+                    return dictionary
+                        .projected
+                        .lock()
+                        .project(child, ctx, &mut inputs, fund);
+                }
+                // Run ends, list views and opaque encodings share only
+                // within the page. A slice may strip a chunk wrapper.
+                if !child.depth_first_traversal().any(|a| {
+                    source
+                        .array
+                        .depth_first_traversal()
+                        .any(|b| a.array_eq(&b, EqMode::Ptr))
+                }) {
+                    continue;
+                }
+                return source.projected.get_or_insert_with(Box::default).project(
+                    child,
+                    ctx,
+                    &mut inputs,
+                    fund,
+                );
+            }
+            Evaluated::new(child, ctx)
+        };
         match out {
             Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
                 let mut state = serial.lock();
@@ -101,9 +147,15 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
-                let array = d
-                    .grouping
-                    .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
+                let array = d.grouping.partials_with(
+                    &batch,
+                    keys,
+                    requests,
+                    &mut seat.1,
+                    &mut ctx,
+                    &mut values,
+                )?;
+                let Some(park) = resume else { return Ok(false) };
                 let elapsed = now().saturating_sub(started);
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
@@ -120,54 +172,6 @@ impl File {
             }
             Output::Project(expr) => {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
-                let mut resume = Some(park);
-                let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
-                    // A live projection can have a different bound on every batch.
-                    // Keep only reusable expressions in the page and dictionary caches.
-                    if program.query.live() {
-                        return Evaluated::new(child, ctx);
-                    }
-                    for &page in &shared {
-                        let mut slot = page.lock();
-                        let source = slot.as_mut().unwrap();
-                        let fund = |array: &ArrayRef, held: &[Backing]| {
-                            resume.as_ref()?;
-                            d.output_credit(op, array, held, || resume.take().unwrap()())
-                        };
-                        if let Some(dictionary) = &source.dictionary
-                            && let Some(dict) = source.array.as_opt::<Dict>()
-                            && child
-                                .depth_first_traversal()
-                                .any(|a| a.array_eq(dict.values(), EqMode::Ptr))
-                        {
-                            let dictionary = dictionary.clone();
-                            drop(slot);
-                            return dictionary.projected.lock().project(
-                                child,
-                                ctx,
-                                &mut inputs,
-                                fund,
-                            );
-                        }
-                        // Run ends, list views and opaque encodings share only
-                        // within the page. A slice may strip a chunk wrapper.
-                        if !child.depth_first_traversal().any(|a| {
-                            source
-                                .array
-                                .depth_first_traversal()
-                                .any(|b| a.array_eq(&b, EqMode::Ptr))
-                        }) {
-                            continue;
-                        }
-                        return source.projected.get_or_insert_with(Box::default).project(
-                            child,
-                            ctx,
-                            &mut inputs,
-                            fund,
-                        );
-                    }
-                    Evaluated::new(child, ctx)
-                };
                 let mut batch = self.positioned(&rows, batch)?;
                 let array = if program.projects_positions
                     || program.query.live() && crate::kernel::project::expr_contains_row_idx(expr)
@@ -208,7 +212,8 @@ impl File {
                     {
                         len = len.min(d.tail.load(Acquire) as usize);
                     }
-                    let Some(credit) = d.output_credit(op, &output.array, &inputs, park) else {
+                    let Some(credit) = d.output_credit(op, &output.array, &inputs, resume.unwrap())
+                    else {
                         return Ok(false);
                     };
                     emitted = len as u64;
