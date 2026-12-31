@@ -249,7 +249,12 @@ impl File {
     ) -> Option<(usize, Ticket)> {
         let program = &d.program;
         let book = &program.rates;
-        let price = Price::new(d, self.strips.len());
+        let mut price = Price::new(d, self.strips.len());
+        // A refill publishes all its stretches together. Companions
+        // already chosen in this turn spend the same exposed wait.
+        if let Some(out) = &fields {
+            price.cover += out.companion_ns;
+        }
         let workers = price.workers;
         let now = fields.as_ref().map_or(0, |f| f.at);
         let tests = &program.query.conditions;
@@ -526,6 +531,7 @@ impl File {
                     if gain(&steps, tail, keys, &[], a.k, a.rate, cost) > 0. {
                         out.companions
                             .extend(a.args.iter().cloned().map(|arg| (from, arg)));
+                        out.companion_ns += a.trip.work;
                         room -= a.trip.slots;
                     }
                 }
@@ -599,6 +605,7 @@ impl File {
                         };
                         out.companions
                             .extend(args.iter().cloned().map(|arg| (from, arg)));
+                        out.companion_ns += page.work;
                         left = (left - page.work).max(0.);
                         payload = (payload - page.work).max(0.);
                         room -= page.slots;

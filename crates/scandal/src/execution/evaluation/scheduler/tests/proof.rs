@@ -641,6 +641,70 @@ fn resident_file_rejection_needs_no_column_layout() {
     assert_eq!(first_wave(remote(Arc::new(plan), small_keys(), 2)), [55]);
 }
 
+fn after_footer(plan: Arc<Plan>, filter: vortex_expr::Expression, slots: usize) -> u64 {
+    let footer = Span {
+        object: 0,
+        offset: 1_000_000_000,
+        len: 1,
+    };
+    let file = Plan::unopened(
+        plan.rows(),
+        plan.dtype().clone(),
+        Cell::read(footer, move |_| Ok(Step::Ready(plan.clone(), 0))),
+    );
+    let scan = remote_with_workers(Arc::new(file), filter, slots, 1);
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let read = scan.next_read(1).unwrap();
+    assert_eq!(read.span().offset, footer.offset);
+    read.complete(LinkEstimate::OBJECT_STORE.latency_ns, Ok(vec![0].into()));
+    let now = AtomicU64::new(LinkEstimate::OBJECT_STORE.latency_ns);
+    while matches!(
+        worker.step(|| now.fetch_add(1, Relaxed)).unwrap(),
+        Progress::Continue
+    ) {}
+    scan.stats().queued_bytes as u64
+}
+
+#[test]
+fn a_footer_can_reveal_demand_before_any_filter_finishes() {
+    let plan = table(vec![ints(0..8, &(1..=8).collect::<Vec<_>>(), 0)]);
+    // Count one-byte pages before the host can join adjacent inputs.
+    assert_eq!(after_footer(plan, small_keys(), 4), 4);
+}
+
+#[test]
+fn cold_companions_in_one_refill_share_one_wait() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let pages = (1..=12)
+        .map(|i| {
+            Arc::new(ColumnPlan::array(
+                1,
+                dtype.clone(),
+                Span {
+                    object: 0,
+                    offset: i * 10_000_000,
+                    len: 6_000_000,
+                },
+                |_| unreachable!(),
+            ))
+        })
+        .collect();
+    let plan = table(vec![
+        ints(1..=12, &(1..=12).collect::<Vec<_>>(), 0),
+        Arc::new(ColumnPlan::concat(dtype, pages).unwrap()),
+    ]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    let queued = after_footer(plan, filter, usize::MAX);
+    assert!(
+        queued > 12 && queued <= 12 + LinkEstimate::OBJECT_STORE.round_trip_bytes(),
+        "{queued}"
+    );
+}
+
 #[test]
 fn one_worker_can_fill_the_first_trip_from_independent_files() {
     first_trip(8, false, false);
