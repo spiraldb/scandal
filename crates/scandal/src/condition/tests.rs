@@ -11,11 +11,57 @@ use vortex_array::validity::Validity;
 use vortex_expr::{
     Expression, ScalarFnExprExt, and, binary, cast, col, compare_with_mode, eq, lit, not, or,
 };
+use vortex_functions::between::Between;
 use vortex_functions::dynamic_expression::DynamicExpressionSource;
 use vortex_functions::expr::{dynamic, is_null};
 use vortex_functions::list_contains::{InList, ListContains};
 
 use super::*;
+
+#[test]
+fn between_with_present_nullable_bounds_preserves_validity() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let values = [0_i64, 1, 2, 3, 4];
+    for input in [
+        PrimitiveArray::from_iter(values).into_array(),
+        PrimitiveArray::from_option_iter(values.map(Some).into_iter().chain([None])).into_array(),
+    ] {
+        let bound = |op, value: i64| {
+            compare_with_mode(
+                op,
+                CompareMode::TOTAL_ORDER,
+                vortex_expr::root(),
+                lit(Scalar::primitive(value, Nullability::Nullable)),
+            )
+        };
+        let filter = and(
+            bound(CompareOperator::Gte, 1),
+            bound(CompareOperator::Lte, 3),
+        )
+        .bind(input.dtype())?;
+        let parts = Conditions::split_conjuncts(&filter);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].is::<Between>());
+        assert_eq!(parts[0].dtype(), filter.dtype());
+        let mut evaluate = |expr: &BoundExpression| -> VortexResult<ArrayRef> {
+            Ok(input
+                .clone()
+                .apply_bound(expr)?
+                .execute::<BoolArray>(&mut ctx)?
+                .into_array())
+        };
+        let expected = evaluate(&filter)?;
+        let actual = evaluate(&parts[0])?;
+        assert_eq!(actual.dtype(), filter.dtype());
+        for row in 0..input.len() {
+            assert_eq!(
+                actual.execute_scalar(row, &mut ctx)?,
+                expected.execute_scalar(row, &mut ctx)?
+            );
+        }
+    }
+    Ok(())
+}
 
 struct Answer {
     proven_true: RowSet,

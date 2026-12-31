@@ -120,7 +120,6 @@ impl Conditions {
                         let non_float_total = !super::is_float(g.key.target.dtype())
                             && g.key.mode
                                 == ScalarCompareMode::TOTAL_ORDER.for_dtype(g.key.target.dtype())
-                            && g.key.lit_nullability == Nullability::NonNullable
                             && Self::is_non_empty_interval(&lo, &hi, g.key.mode);
                         let bw_opt = if non_float_total {
                             Between
