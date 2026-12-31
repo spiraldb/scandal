@@ -142,6 +142,55 @@ int main(int argc, char **argv) {
     assert(!ibsc_sum(h, 1, &hi, &lo, &valid_rows));
     assert(!hi && lo == flat_bytes && valid_rows == stats[3]);
     ibsc_close(h);
+
+    // Compare COUNT(*) with the filtered projection above. A declined offer
+    // still yields filtered slices, as does an ineligible filtered sum.
+    const uint64_t survivors = stats[3];
+    const uint8_t empty[] = "eq col 12:SearchPhrase str 0:";
+    enum { NO_INPUT, SKIPPED, NO_MATCH, DECLINE, FILTERED_SUM };
+    for (int mode = NO_INPUT; mode <= FILTERED_SUM; ++mode) {
+        h = ibsc_open(session, argv[1], strlen(argv[1]));
+        assert(h);
+        if (mode == FILTERED_SUM)
+            assert(!ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
+        else if (mode != NO_INPUT)
+            assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, (const uint8_t *)"skip", 4));
+        if (mode == SKIPPED)
+            assert(!ibsc_nonempty(h, 0));
+        else
+            assert(!ibsc_filter(h, filter, sizeof(filter) - 1));
+        if (mode == NO_MATCH) assert(!ibsc_filter(h, empty, sizeof(empty) - 1));
+        assert(!ibsc_request(h));
+        while ((n = ibsc_next(h, 127)) == -2) {}
+        if (mode != FILTERED_SUM) {
+            assert(n == -3 && ibsc_whole(h) == rows);
+            assert(!ibsc_answer(h, mode != DECLINE));
+            while ((n = ibsc_next(h, 127)) == -2) {}
+        }
+        if (mode == DECLINE || mode == FILTERED_SUM) {
+            uint64_t emitted_rows = 0;
+            while (n) {
+                if (n != -2) {
+                    assert(n > 0 && !ibsc_whole(h));
+                    emitted_rows += n;
+                }
+                n = ibsc_next(h, 127);
+            }
+            assert(emitted_rows == survivors && !h->total_rows);
+        } else {
+            uint64_t expected_count = mode == NO_MATCH ? 0 : survivors;
+            assert(n == (expected_count ? -4 : 0));
+            assert(ibsc_whole(h) == expected_count && h->total_rows == expected_count);
+            if (mode == SKIPPED) {
+                assert(!ibsc_sum(h, 0, &hi, &lo, &valid_rows));
+                assert(!hi && !lo && !valid_rows);
+            }
+            assert(!ibsc_next(h, 127));
+            ibsc_stats(h, stats, 4);
+            assert(!stats[2] && !stats[3]);
+        }
+        ibsc_close(h);
+    }
     uint64_t requested[3];
     memcpy(requested, positions, sizeof(requested));
     qsort(requested, 3, sizeof(*requested), compare_positions);
