@@ -93,6 +93,7 @@ fn bundle() -> Result<PathBuf, Box<dyn Error>> {
 }
 
 #[test]
+#[ignore = "Cargo doesn't build the C library for its tests; see the README"]
 fn c_host() -> Result<(), Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let program = tmp.path().join("host");

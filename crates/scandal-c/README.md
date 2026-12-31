@@ -38,7 +38,8 @@ when ScanDAL next reads the predicate. It leaves earlier results intact.
 A small file can fit entirely in the first batch. The program prints the
 batch sizes and the scan's counters.
 
-After building the bundle, run `cargo test --locked --profile ci -p scandal-c-bundle --test link`.
+After building the bundle, run
+`cargo test --locked --profile ci -p scandal-c-bundle --test link -- --ignored`.
 The test compiles a C host with `cc`, generates local files and exercises every
 function in the bundle's four headers. Set `SCANDAL_ASAN=1` to compile the C host with
 AddressSanitizer.

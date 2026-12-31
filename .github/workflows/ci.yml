@@ -89,6 +89,10 @@ jobs:
           PYO3_BUILD_EXTENSION_MODULE=1 cargo build --profile ci --locked -p scandal-python
           cp "${CARGO_TARGET_DIR:-target}/ci/lib_native.so" python/scandal/scandal/_native.so
           PYTHONPATH=python/scandal python -m unittest discover -s python/scandal/tests
+      - name: C library and its test host
+        run: |
+          cargo build --profile ci --locked -p scandal-c-bundle
+          cargo test --profile ci --locked -p scandal-c-bundle --test link -- --ignored
       # nextest does not run doctests.
       - name: Doctests
         run: cargo test --profile ci --locked --workspace --all-features --doc
