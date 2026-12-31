@@ -207,6 +207,7 @@ struct Fields {
     at: u64,
     wants: Vec<Want>,
     companions: Vec<(u64, io::Arg)>,
+    companion_ns: f64,
 }
 
 fn halfway(mean: u64, ns: u64) -> u64 {
@@ -309,13 +310,13 @@ impl Program {
             })
             .collect();
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
-        let width = AtomicUsize::new(
-            if prefix || tests.len() > usize::from(program.query.deletes) {
-                config.workers
-            } else {
-                usize::MAX
-            },
-        );
+        // Only a cutoff or late advice can make a later stretch unnecessary.
+        // Otherwise the read refill itself bounds exploration.
+        let width = AtomicUsize::new(if speculative {
+            config.workers
+        } else {
+            usize::MAX
+        });
 
         let workers = config.workers;
         let notify = config.notify.clone();
