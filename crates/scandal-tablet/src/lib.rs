@@ -10,17 +10,17 @@ use std::sync::Arc;
 use scandal::condition::MembershipClause;
 use scandal::condition::{InclusiveUpper, Membership, ZoneColumns, ZoneTable};
 use scandal::format::FileFormat;
-use scandal::plan::{Cell, Children, Codec, ColumnPlan, Plan, Span, Step};
-use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
-use vortex_array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
+use scandal::plan::{Cell, Children, Codec, ColumnPlan, Opening, Plan, Run, Span, Step};
+use vortex_array::arrays::{BoolArray, PrimitiveArray};
+use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::{
     DType,
     Nullability::{NonNullable, Nullable},
     PType, StructFields,
 };
 use vortex_array::validity::Validity;
-use vortex_buffer::Buffer;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_buffer::{BitBuffer, ByteBuffer};
 use vortex_error::vortex_err;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -172,9 +172,9 @@ fn table(file: File, groups: &[Group]) -> VortexResult<Plan> {
     }))
 }
 
-fn bits(b: &[u8], rows: usize) -> VortexResult<vortex_array::ArrayRef> {
+fn bits(b: &ByteBuffer, rows: usize) -> VortexResult<ArrayRef> {
     vortex_ensure!(b.len() * 8 >= rows, "bitmap too short");
-    Ok(BoolArray::from_iter((0..rows).map(|i| b[i / 8] >> (i % 8) & 1 == 1)).into_array())
+    Ok(BoolArray::new(BitBuffer::new(b.clone(), rows), Validity::NonNullable).into_array())
 }
 
 #[derive(Debug)]
@@ -203,25 +203,12 @@ fn group(file: File, g: &Group) -> VortexResult<Plan> {
     };
     let id = Fixed::<i64>::column(n, file.span(g.id)?)?;
     let keys = DType::Primitive(PType::U16, NonNullable);
-    let codes = file.pages(
-        n,
-        keys.clone(),
-        g.codes_index,
-        g.codes,
-        move |rows, span| {
-            Ok(ColumnPlan::array(rows, keys.clone(), span, |b| {
-                Ok(PrimitiveArray::new(
-                    Buffer::from_iter(b.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes)),
-                    Validity::NonNullable,
-                )
-                .into_array())
-            }))
-        },
-    )?;
+    let codes = file.pages(n, keys, g.codes_index, g.codes, Fixed::<u16>::column)?;
     let dict = file.span(g.dict)?;
-    let entries = ColumnPlan::array(g.dict_len, DType::Utf8(NonNullable), dict, |b| {
-        Ok(VarBinViewArray::from_iter_str(strings(b)?).into_array())
-    });
+    let entries = ColumnPlan::leaf(
+        g.dict_len,
+        Arc::new(Cities).leaf(u32::try_from(g.dict_len)?, dict),
+    );
     let vocabulary = Cell::read(dict, move |b| {
         let table = ZoneTable::try_new(
             DType::Utf8(Nullable),
@@ -229,7 +216,7 @@ fn group(file: File, g: &Group) -> VortexResult<Plan> {
             ZoneColumns::default(),
             &mut ExecutionCtx::new(scandal::session::new_scan_session()),
         )?;
-        let set = Vocabulary(strings(b)?.into_iter().collect());
+        let set = Vocabulary(strings(b)?.into_iter().map(str::to_owned).collect());
         Ok(Step::Ready(table.with_membership(set), b.len()))
     });
     let values = ColumnPlan::dict(Arc::new(codes), Arc::new(entries))?;
@@ -272,9 +259,52 @@ fn group(file: File, g: &Group) -> VortexResult<Plan> {
     }
 }
 
-/// A dictionary page: `u32 count`, then `u32 len, bytes` each.
-fn strings(b: &[u8]) -> VortexResult<Vec<String>> {
+struct Cities;
+
+impl Codec for Cities {
+    type Inputs = Span;
+    type Opened = ByteBuffer;
+
+    fn dtype(&self) -> DType {
+        DType::Utf8(NonNullable)
+    }
+
+    fn open(&self, rows: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
+        vortex_ensure!(dictionary_count(bytes)? == rows, "wrong dictionary length");
+        Ok(Step::Ready(bytes.clone(), 0))
+    }
+
+    fn decode(&self, run: Run<'_, ByteBuffer>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut out = VarBinViewBuilder::with_capacity_in(
+            self.dtype(),
+            run.selected(),
+            ctx.allocator().clone(),
+        );
+        for piece in run.iter() {
+            let values = strings(piece.opened)?;
+            vortex_ensure!(
+                piece.rows.end <= values.len() as u64,
+                "dictionary truncated"
+            );
+            for (k, row) in piece.rows.enumerate() {
+                if piece.mask.value(k) {
+                    out.append_value(values[usize::try_from(row)?]);
+                }
+            }
+        }
+        Ok(out.finish())
+    }
+}
+
+fn dictionary_count(b: &[u8]) -> VortexResult<u32> {
     let n = Cursor::new(b).u32()?;
+    vortex_ensure!(n as usize <= (b.len() - 4) / 4, "dictionary truncated");
+    Ok(n)
+}
+
+/// A dictionary page: `u32 count`, then `u32 len, bytes` each.
+fn strings(b: &[u8]) -> VortexResult<Vec<&str>> {
+    let n = dictionary_count(b)?;
     let mut out = Vec::with_capacity(n as usize);
     let mut rest = &b[4..];
     for _ in 0..n {
@@ -286,8 +316,7 @@ fn strings(b: &[u8]) -> VortexResult<Vec<String>> {
         ) as usize;
         vortex_ensure!(rest.len() >= 4 + len, "dictionary truncated");
         out.push(
-            String::from_utf8(rest[4..4 + len].to_vec())
-                .map_err(|e| vortex_error::vortex_err!("{e}"))?,
+            std::str::from_utf8(&rest[4..4 + len]).map_err(|e| vortex_error::vortex_err!("{e}"))?,
         );
         rest = &rest[4 + len..];
     }

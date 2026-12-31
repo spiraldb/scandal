@@ -1,5 +1,7 @@
 use super::*;
-use vortex_array::arrays::{ChunkedArray, DictArray, FilterArray, PrimitiveArray};
+#[cfg(feature = "arrow")]
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::{DictArray, FilterArray, PrimitiveArray};
 use vortex_array::{ExecutionCtx, IntoArray};
 
 #[test]

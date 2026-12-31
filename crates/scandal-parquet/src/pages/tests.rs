@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use super::SparseChunkReader;
-use super::array_reader::PooledColumnPageReader;
+use super::array_reader::ColumnPageReader;
 use super::vortex_page::{ParquetPageData, initialize_session};
 use crate::chunk::uses_dictionary;
 use crate::dictionary::CodeRun;
@@ -81,8 +81,12 @@ pub(super) fn read_pages(
     let Some(bounds) = selected.bounds() else {
         return Ok(Canonical::empty(dtype).into_array());
     };
-    let mut reader = PooledColumnPageReader::try_new_with_window(
-        Arc::new(SparseChunkReader::from_slices(file_len, slices)?),
+    let mut reader = ColumnPageReader::try_new_with_window(
+        Arc::new(SparseChunkReader::from_slices_in(
+            file_len,
+            slices,
+            allocator.clone(),
+        )?),
         meta.as_ref(),
         file_len,
         rows,
@@ -363,6 +367,17 @@ fn differential_plain_dict_across_selectivities_and_codecs() -> VortexResult<()>
     for (compression, version, dict_on) in [
         (Compression::UNCOMPRESSED, WriterVersion::PARQUET_1_0, false),
         (Compression::SNAPPY, WriterVersion::PARQUET_1_0, true),
+        (Compression::LZ4, WriterVersion::PARQUET_1_0, true),
+        (
+            Compression::GZIP(Default::default()),
+            WriterVersion::PARQUET_2_0,
+            true,
+        ),
+        (
+            Compression::BROTLI(Default::default()),
+            WriterVersion::PARQUET_2_0,
+            false,
+        ),
         (
             Compression::ZSTD(Default::default()),
             WriterVersion::PARQUET_2_0,
@@ -1512,7 +1527,7 @@ fn crc_protected_dictionary_with_unknown_collections() -> VortexResult<()> {
 
 #[test]
 fn packed_levels_across_unaligned_run_boundaries() -> VortexResult<()> {
-    let levels = Bytes::from_static(&[6, 1, 3, 0b0101_0010, 4, 0, 3, 0xff]);
+    let levels = vortex_buffer::ByteBuffer::copy_from([6, 1, 3, 0b0101_0010, 4, 0, 3, 0xff]);
     let super::PageValidity::Nullable {
         valid,
         present_count,

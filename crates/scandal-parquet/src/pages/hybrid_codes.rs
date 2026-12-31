@@ -3,7 +3,6 @@
 
 use std::mem::MaybeUninit;
 
-use bytes::Bytes;
 use parquet::util::bit_util::BitPacking;
 #[cfg(test)]
 use vortex_buffer::Buffer;
@@ -276,7 +275,7 @@ impl HybridRleDecoder {
     /// Definition levels are one-bit hybrid runs. A single packed run
     /// can share its bitmap with the page, including a partial last byte.
     pub(super) fn decode_bool_levels(
-        buf: &Bytes,
+        buf: &ByteBuffer,
         end: usize,
         count: usize,
     ) -> VortexResult<PageValidity> {
@@ -289,7 +288,7 @@ impl HybridRleDecoder {
             (Run::Repeated(1), n) if n == count => return Ok(PageValidity::AllValid(count)),
             (Run::Packed(bytes), n) if n == count => {
                 let present = count_packed_ones(bytes, count);
-                let valid = BitBuffer::new(ByteBuffer::from(buf.slice_ref(bytes)), count);
+                let valid = BitBuffer::new(buf.slice_ref(bytes), count);
                 return Ok(PageValidity::from_bits(valid, present));
             }
             _ => {}

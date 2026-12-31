@@ -4,12 +4,21 @@ pub use crate::decode::prepare::import_array;
 use crate::expr::Utf8PrefixIn;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
-use vortex_array::memory::MemorySession;
+use vortex_array::memory::{MemorySession, MemorySessionExt};
 use vortex_array::optimizer::kernels::{ArrayKernelsExt, KernelSession};
 use vortex_array::scalar_fn::session::ScalarFnSession;
 use vortex_array::session::{ArraySession, SessionRegisterExt};
+use vortex_buffer::BufferAllocatorRef;
 use vortex_expr::stats::StatsSession;
 use vortex_session::{SessionExt, VortexSession};
+
+mod buffer_pool;
+mod frame;
+pub use buffer_pool::BufferPool;
+pub use frame::read_frame;
+
+/// Default host limit for idle value and read buffers per pool.
+pub const DEFAULT_POOL_BYTES: usize = 32 << 20;
 
 /// Registers ScanDAL's standard extensions and scalar kernels on an existing [`VortexSession`].
 ///
@@ -43,9 +52,19 @@ pub fn new_scan_session() -> VortexSession {
         .with::<ScalarFnSession>()
         .with::<AggregateFnSession>()
         .with::<MemorySession>()
-        .with::<StatsSession>();
+        .with::<StatsSession>()
+        .with_allocator(default_buffer_pool());
     register_scan_plugins(&session);
     session
+}
+
+/// A fresh pool for hosts using the default Vortex allocator.
+#[must_use]
+pub fn default_buffer_pool() -> BufferAllocatorRef {
+    BufferAllocatorRef::new(BufferPool::new(
+        BufferAllocatorRef::statically_allocated(),
+        DEFAULT_POOL_BYTES,
+    ))
 }
 
 /// Install the scan functions on a host session.

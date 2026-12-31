@@ -7,7 +7,6 @@ use crate::pages::PageValidity;
 use crate::pages::array_reader::decode_payload;
 use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout};
-use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
@@ -17,6 +16,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -32,13 +32,13 @@ pub(super) struct Values {
 #[derive(Clone)]
 pub(super) struct Payload {
     pub encoding: Encoding,
-    pub bytes: Bytes,
-    pub inflate: Option<Arc<dyn Fn() -> VortexResult<Bytes> + Send + Sync>>,
+    pub bytes: ByteBuffer,
+    pub inflate: Option<Arc<dyn Fn() -> VortexResult<ByteBuffer> + Send + Sync>>,
     pub validity: PageValidity,
 }
 
 impl Payload {
-    fn data(&self) -> VortexResult<Bytes> {
+    fn data(&self) -> VortexResult<ByteBuffer> {
         self.inflate
             .as_ref()
             .map_or_else(|| Ok(self.bytes.clone()), |read| read())
@@ -150,7 +150,7 @@ struct Selected {
 
 impl Codec for Selected {
     type Inputs = Vec<Span>;
-    type Opened = (usize, Bytes);
+    type Opened = (usize, ByteBuffer);
     fn dtype(&self) -> DType {
         self.dtype.clone()
     }
@@ -158,7 +158,7 @@ impl Codec for Selected {
         let i = part as usize;
         let bytes = self.pages[i].data()?;
         let weight = if self.pages[i].inflate.is_some() {
-            bytes.len()
+            bytes.backing_capacity()
         } else {
             0
         };

@@ -12,10 +12,10 @@ use arrow_ipc::{
     Block, Endianness, convert::MessageBuffer, reader::read_footer_length, root_as_footer,
 };
 use arrow_schema::{DataType, Field};
-use arrow_select::concat::concat;
 use scandal::format::FileFormat;
 use scandal::plan::{Cell, ColumnPlan, Plan, Span, Step};
 use vortex_array::dtype::{DType, Nullability};
+use vortex_array::{IntoArray, arrays::ChunkedArray};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
@@ -199,7 +199,7 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
                 continue;
             };
             let values = ColumnPlan::read_entries(
-                dtype,
+                dtype.clone(),
                 (headers.clone(), Vec::<Span>::new()),
                 move |(parts, mut bytes)| {
                     let columns = parts
@@ -211,12 +211,15 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
                             return Ok(Step::More(needs));
                         }
                     }
-                    let arrays = columns
+                    let mut arrays = columns
                         .iter()
-                        .map(|c| c.array(&mut bytes))
+                        .map(|c| c.values(&mut bytes, &field, &session, true))
                         .collect::<VortexResult<Vec<_>>>()?;
-                    let values = concat(&arrays.iter().map(AsRef::as_ref).collect::<Vec<_>>())?;
-                    let values = session.arrow().from_arrow_array(values, &field)?;
+                    let values = if arrays.len() == 1 {
+                        arrays.remove(0)
+                    } else {
+                        ChunkedArray::try_new(arrays, dtype.clone())?.into_array()
+                    };
                     let weight = usize::try_from(values.nbytes())
                         .vortex_expect("buffer fits the address space");
                     Ok(Step::Ready(values, weight))

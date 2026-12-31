@@ -6,7 +6,6 @@ use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
-use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::hybrid_codes::{SelectedCodes, scatter_slice_into};
 
 /// At one survivor per unpack block, a cursor can touch every block.
@@ -18,9 +17,6 @@ fn unpack(encoded: &[u8], count: usize, scratch: &mut BufferMut<u32>) -> VortexR
     let (&width, stream) = encoded
         .split_first()
         .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-    if scratch.capacity() < count {
-        *scratch = CodeStorage::acquire(count);
-    }
     scratch.clear();
     HybridRleDecoder::decode_u32_append(stream, width, count, None, scratch)
 }

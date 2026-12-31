@@ -6,6 +6,7 @@ use scandal::plan::{Codec, ColumnPlan, Cuts, Opening, Run, Span, Step};
 use std::sync::Arc;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, NativePType, Nullability::NonNullable};
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -34,6 +35,15 @@ impl Le for i64 {
     const WIDTH: usize = 8;
     fn read(b: &[u8]) -> Self {
         i64::from_le_bytes(
+            b.try_into()
+                .unwrap_or_else(|_| unreachable!("fixed-width field")),
+        )
+    }
+}
+impl Le for u16 {
+    const WIDTH: usize = 2;
+    fn read(b: &[u8]) -> Self {
+        u16::from_le_bytes(
             b.try_into()
                 .unwrap_or_else(|_| unreachable!("fixed-width field")),
         )
@@ -74,8 +84,8 @@ impl<T: Le> Codec for Fixed<T> {
         Cuts::Anywhere
     }
 
-    fn decode(&self, run: Run<'_, ByteBuffer>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let mut out = Vec::new();
+    fn decode(&self, run: Run<'_, ByteBuffer>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut out = ctx.allocator().with_capacity(run.selected());
         for piece in run.iter() {
             for (k, row) in piece.rows.clone().enumerate() {
                 if piece.mask.value(k) {
@@ -84,6 +94,6 @@ impl<T: Le> Codec for Fixed<T> {
                 }
             }
         }
-        Ok(PrimitiveArray::from_iter(out).into_array())
+        Ok(PrimitiveArray::new(out.freeze(), Validity::NonNullable).into_array())
     }
 }

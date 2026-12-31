@@ -1,4 +1,4 @@
-use super::super::pages::array_reader::{PooledColumnPageReader, SingleChunkPageIterator};
+use super::super::pages::array_reader::{ColumnPageReader, SingleChunkPageIterator};
 use super::super::pages::decompress::ColMetaHandle;
 use super::super::pages::decompress::SparseChunkReader;
 use parquet::column::page::PageIterator;
@@ -24,7 +24,7 @@ pub fn nested_pages(
         pages.partition_point(|p| (p.first_row_index as u64) < window.start)
     });
     let len = parquet::file::reader::Length::len(reader.as_ref());
-    let pages = PooledColumnPageReader::try_new_with_window(
+    let pages = ColumnPageReader::try_new_with_window(
         reader,
         ColMetaHandle::File {
             metadata,

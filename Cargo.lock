@@ -6351,6 +6351,7 @@ dependencies = [
 name = "scandal"
 version = "0.1.0"
 dependencies = [
+ "allocator-api2",
  "arc-swap",
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
@@ -6734,9 +6735,12 @@ dependencies = [
  "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
+ "brotli",
  "bytes",
  "crc32fast",
  "divan",
+ "flate2",
+ "lz4_flex 0.14.2",
  "parking_lot 0.12.5",
  "parquet",
  "scandal",

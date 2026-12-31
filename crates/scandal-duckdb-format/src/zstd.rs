@@ -5,7 +5,6 @@
 //! Each vector's `u32` string lengths and single ZSTD frame may continue across overflow blocks,
 //! each ending with the `i64` block id of the next.
 
-use std::io::Read;
 use std::sync::Arc;
 
 use crate::codec::validity::{DecodedValidity, ValidityDecoder};
@@ -15,8 +14,9 @@ use scandal::kernel::RowSet;
 use scandal::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Cuts, Need, Opening, Run, Step};
 use vortex_array::builders::{ArrayBuilder, VarBinViewBuilder};
 use vortex_array::dtype::DType;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::ByteBuffer;
+use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::column::{Blocks, Column, Payloads};
@@ -127,7 +127,7 @@ struct ZstdSegment {
 struct OpenedVector {
     index: usize,
     offsets: Vec<usize>,
-    raw: Vec<u8>,
+    raw: ByteBuffer,
     valid: DecodedValidity,
 }
 
@@ -322,7 +322,11 @@ impl Codec for ZstdSegment {
             vec_meta.uncompressed_size
         );
 
-        let raw = decompress_frame(&stream[len_bytes..], vec_meta.uncompressed_size)?;
+        let raw = decompress_frame(
+            &stream[len_bytes..],
+            vec_meta.uncompressed_size,
+            self.column.table.session.allocator(),
+        )?;
         let rg_start = seg
             .row_start
             .checked_add(vec_meta.start_row)
@@ -391,31 +395,28 @@ impl Codec for ZstdSegment {
     }
 }
 
-fn decompress_frame(frame: &[u8], uncompressed_size: usize) -> VortexResult<Vec<u8>> {
+fn decompress_frame(
+    frame: &[u8],
+    uncompressed_size: usize,
+    allocator: BufferAllocatorRef,
+) -> VortexResult<ByteBuffer> {
     if frame.is_empty() {
         vortex_ensure!(
             uncompressed_size == 0,
             "Empty DuckDB ZSTD frame with non-zero uncompressed size {uncompressed_size}"
         );
-        return Ok(Vec::new());
+        return Ok(ByteBuffer::empty());
     }
     let mut decoder = zstd::stream::read::Decoder::with_buffer(frame)
         .map_err(|e| vortex_err!("Failed to initialize DuckDB ZSTD decoder: {e}"))?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(uncompressed_size).map_err(|e| {
-        vortex_err!("DuckDB ZSTD allocation failed ({uncompressed_size} bytes): {e}")
-    })?;
-    let limit = u64::try_from(uncompressed_size)?.saturating_add(1);
-    decoder
-        .by_ref()
-        .take(limit)
-        .read_to_end(&mut out)
-        .map_err(|e| vortex_err!("Corrupt DuckDB ZSTD frame: {e}"))?;
-    vortex_ensure!(
-        out.len() == uncompressed_size,
-        "DuckDB ZSTD frame decompressed to {} bytes, expected {uncompressed_size}",
-        out.len()
-    );
+    let out = scandal::session::read_frame(
+        &mut decoder,
+        frame.len(),
+        uncompressed_size,
+        Alignment::none(),
+        &allocator,
+    )
+    .map_err(|e| vortex_err!("Corrupt DuckDB ZSTD frame: {e}"))?;
     decoder
         .finish_frame()
         .map_err(|e| vortex_err!("Corrupt DuckDB ZSTD frame epilogue: {e}"))?;
@@ -447,4 +448,23 @@ fn read_le<const N: usize, T>(
     let mut arr = [0u8; N];
     arr.copy_from_slice(slice);
     Ok(from(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scandal::audit::Tracking;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn damaged_frame_and_refused_allocation() -> VortexResult<()> {
+        let tracker = Tracking::default();
+        let allocator = BufferAllocatorRef::new(tracker.clone());
+        assert!(decompress_frame(&[0], 16 << 20, allocator.clone()).is_err());
+        assert_eq!(tracker.0.load(Ordering::Relaxed), 0);
+        let frame = zstd::encode_all(&b"hello"[..], 0)?;
+        assert!(decompress_frame(&frame, 5, allocator).is_err());
+        assert_eq!(tracker.0.load(Ordering::Relaxed), 5);
+        Ok(())
+    }
 }

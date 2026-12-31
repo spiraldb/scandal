@@ -118,14 +118,88 @@ fn one_value_allocation_for_selected_rows_across_pages() -> VortexResult<()> {
         let result = leaf.codec().decode_erased(&pieces, &mut ctx)?;
         assert_eq!(
             tracker.1.load(Ordering::Relaxed) - before,
-            2,
-            "one values buffer and one validity buffer"
+            2 + usize::from(dictionary),
+            "one values buffer, one validity buffer and one scratch buffer for dictionary codes"
         );
         let values = result.as_opt::<vortex_array::arrays::Primitive>().unwrap();
         assert_eq!(values.len(), 256);
         for i in 0..256 {
             assert_eq!(result.is_valid(i, &mut ctx)?, i < 64 || i % 3 != 0);
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(target_endian = "little")]
+fn plain_values_borrow_the_host_read_or_decompressed_page() -> Result<(), Box<dyn std::error::Error>>
+{
+    // One run of 8192 present values puts eight bytes of definition levels
+    // before the aligned values. Their offset distinguishes a borrowed page
+    // from a fresh allocation containing just the values.
+    let column = Int32Array::from_iter_values(0..8192);
+    let expected = column.values().inner().as_slice();
+    let input = RecordBatch::try_from_iter_with_nullable([(
+        "x",
+        Arc::new(column.clone()) as ArrayRef,
+        true,
+    )])?;
+    for compression in [
+        Compression::UNCOMPRESSED,
+        Compression::ZSTD(Default::default()),
+    ] {
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(compression)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), input.schema(), Some(properties))?;
+        writer.write(&input)?;
+        let raw = writer.into_inner()?;
+        let magic = b"PAR1".len();
+        let page = scandal_parquet::FastPageDecompressor::page_head(&raw[magic..]).unwrap();
+        let levels = page.uncompressed_len - expected.len();
+        assert_eq!(levels, 8);
+
+        let tracker = Tracking::default();
+        let session = new_scan_session().with_allocator(BufferAllocatorRef::new(tracker.clone()));
+        // Page headers vary in length. Align the values in the host's read.
+        let end = magic + page.len;
+        let pad = end.next_multiple_of(align_of::<i32>()) - end;
+        let mut read = session.allocator().with_capacity(pad + raw.len());
+        read.push_n(0, pad);
+        read.extend_from_slice(&raw);
+        let file = read.freeze().into_bytes().slice(pad..);
+        let (batches, _) = super::common::scan(
+            &mut Rng(0),
+            scandal_parquet::open,
+            &file,
+            None,
+            &[0],
+            &session,
+        )?;
+        let mut found = false;
+        for batch in batches {
+            for array in batch.depth_first_traversal() {
+                for handle in array.buffer_handles() {
+                    let buf = handle.as_host();
+                    assert!(tracker.owns(buf.as_slice()), "foreign {array} buffer");
+                    if buf.as_slice() == expected {
+                        assert!(buf.backing_capacity() >= page.uncompressed_len);
+                        found = true;
+                        let ptr = buf.as_ptr() as usize;
+                        if compression == Compression::UNCOMPRESSED {
+                            assert_eq!(ptr, file.as_ptr() as usize + end - expected.len());
+                        } else {
+                            let blocks = tracker.0.lock();
+                            let (&base, _) = blocks.range(..=ptr).next_back().unwrap();
+                            let align = vortex_buffer::Alignment::DEFAULT_ALIGNMENT.as_usize();
+                            assert_eq!(ptr, base.next_multiple_of(align) + levels);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found, "missing PLAIN values for {compression:?}");
     }
     Ok(())
 }

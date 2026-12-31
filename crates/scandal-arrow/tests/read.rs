@@ -20,8 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::types::Int8Type;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int8Array, Int32Array, NullArray,
-    RecordBatch, StringArray, StringViewArray, StructArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, Float64Array, Int8Array,
+    Int32Array, Int64Array, NullArray, RecordBatch, StringArray, StringViewArray, StructArray,
+    UInt64Array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_cast::cast;
@@ -34,6 +35,7 @@ use arrow_select::filter::filter_record_batch;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
+use scandal::audit::Tracking;
 use scandal::fields::Path;
 use scandal::plan::AggRequest;
 use scandal::plan::FieldOrdinal;
@@ -44,9 +46,11 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min};
 use vortex_array::dtype::DType;
+use vortex_array::memory::MemorySessionExt;
 use vortex_arrow::{
     ArrowImport, ArrowImportVTable, ArrowSession, ArrowSessionExt, ExecuteArrowExt,
 };
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_expr::{Expression, col, eq, get_item, gt, is_not_null, lit, not};
@@ -749,6 +753,47 @@ fn shares_match_source() {
                     ],
                 )
             }),
+        );
+    }
+}
+
+#[test]
+fn compressed_codes_entries_and_values_use_session_storage() -> VortexResult<()> {
+    let n = 4096;
+    let entries = Arc::new(Int32Array::from(vec![42; 128]));
+    let dict = DictionaryArray::<Int8Type>::new(Int8Array::from(vec![0; n]), entries);
+    let group = batch(vec![
+        ("d", Arc::new(dict)),
+        ("i", Arc::new(Int32Array::from(vec![7; n]))),
+    ]);
+    for codec in [CompressionType::ZSTD, CompressionType::LZ4_FRAME] {
+        let file = write(std::slice::from_ref(&group), Some(codec));
+        let tracker = Tracking(Default::default(), usize::MAX);
+        let session =
+            VortexSession::empty().with_allocator(BufferAllocatorRef::new(tracker.clone()));
+        let cell = open(0, file.len() as u64, session.clone())?;
+        let rows = scandal::audit::file(cell, &file, &session)?;
+        assert_eq!(rows.len(), n);
+        assert_eq!(tracker.0.load(Ordering::Relaxed), n + 4 * (n + 128) + 6);
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_compressed_batches_keep_their_types() {
+    let decimals = Decimal128Array::from(Vec::<i128>::new());
+    let group = batch(vec![
+        ("i", Arc::new(Int64Array::from(Vec::<i64>::new())) as _),
+        ("d", Arc::new(decimals) as _),
+        ("s", Arc::new(StringArray::from(Vec::<&str>::new())) as _),
+    ]);
+    for codec in [CompressionType::ZSTD, CompressionType::LZ4_FRAME] {
+        let file = write(std::slice::from_ref(&group), Some(codec));
+        let session = scandal::session::new_scan_session();
+        let cell = open(0, file.len() as u64, session.clone()).unwrap();
+        assert_eq!(
+            scandal::audit::file(cell, &file, &session).unwrap().len(),
+            0
         );
     }
 }

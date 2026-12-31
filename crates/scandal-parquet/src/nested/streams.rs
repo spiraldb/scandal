@@ -13,7 +13,7 @@ use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable};
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, BufferAllocatorRef};
+use vortex_buffer::{BitBuffer, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{Window, values::Payload};
@@ -102,23 +102,26 @@ impl Window {
         }
         let compression = meta.compression();
         for (offset, raw, _, head) in raw_pages {
+            let allocator = pack.footer.session.allocator();
             if let Some(page) = Fast::v2_levels(&raw)? {
                 let prefix = page.buffer().len();
-                let inflate: Arc<dyn Fn() -> VortexResult<Bytes> + Send + Sync> =
+                let inflate: Arc<dyn Fn() -> VortexResult<ByteBuffer> + Send + Sync> =
                     Arc::new(move || {
-                        Ok(head
-                            .decode(&raw, offset, compression)?
-                            .buffer()
-                            .slice(prefix..))
+                        let page = head.decode(&raw, offset, compression, &allocator)?;
+                        Ok(ByteBuffer::from(page.buffer().clone()).slice(prefix..))
                     });
                 pages.push((page, Some(inflate)));
             } else {
-                pages.push((head.decode(&raw, offset, compression)?, None));
+                pages.push((head.decode(&raw, offset, compression, &allocator)?, None));
             }
         }
         if !complete {
             pages.clear();
-            let reader = Arc::new(SparseChunkReader::from_slices(pack.footer.len, slices)?);
+            let reader = Arc::new(SparseChunkReader::from_slices_in(
+                pack.footer.len,
+                slices,
+                pack.footer.session.allocator(),
+            )?);
             let mut chunks = nested_pages(
                 reader,
                 Arc::clone(&pack.footer.metadata),
@@ -170,9 +173,9 @@ impl Window {
             let validity = bits.finish();
             if validity.logical_len() != 0 {
                 let data = if inflate.is_some() {
-                    Bytes::new()
+                    ByteBuffer::empty()
                 } else {
-                    page.buffer().slice_ref(data)
+                    ByteBuffer::from(page.buffer().clone()).slice_ref(data)
                 };
                 parts.push(Payload {
                     encoding: page.encoding(),

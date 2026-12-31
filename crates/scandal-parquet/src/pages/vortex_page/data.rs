@@ -70,7 +70,7 @@ impl ParquetPageData {
 /// The slice is in logical rows. Physical values are ranked from row zero.
 #[derive(Clone)]
 pub(crate) struct PageValues {
-    pub bytes: Bytes,
+    pub bytes: ByteBuffer,
     pub validity: PageValidity,
     pub rows: Range<usize>,
 }
@@ -78,7 +78,7 @@ pub(crate) struct PageValues {
 impl PageValues {
     pub(crate) fn required(bytes: Bytes, n: usize) -> Self {
         Self {
-            bytes,
+            bytes: bytes.into(),
             validity: PageValidity::NonNullable(n),
             rows: 0..n,
         }
@@ -138,7 +138,8 @@ impl PageValues {
                 (buf, levels)
             }
         };
-        let mut bytes = payload;
+        // Keep the entire page as the backing when the values outlive the levels.
+        let mut bytes = ByteBuffer::from(payload);
         let validity = levels.decode(&mut bytes, page_rows)?;
         Ok(Self {
             bytes,
@@ -158,7 +159,7 @@ impl PageValues {
 }
 
 impl Levels {
-    fn decode(self, buf: &mut Bytes, count: usize) -> VortexResult<PageValidity> {
+    fn decode(self, buf: &mut ByteBuffer, count: usize) -> VortexResult<PageValidity> {
         let (end, expected) = match self {
             Self::Required => return Ok(PageValidity::NonNullable(count)),
             Self::RleV1 => {

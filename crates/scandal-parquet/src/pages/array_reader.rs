@@ -20,21 +20,20 @@ use parquet::data_type::{BoolType, DoubleType, FloatType, Int32Type, Int64Type, 
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
-use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, VarBinArray};
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::convert::from_arrow_dyn;
-use vortex_buffer::{Alignment, Buffer, BufferMut, ByteBuffer};
+use vortex_buffer::{Alignment, Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit as VortexTimeUnit};
 
 use super::decompress::{
     ColMetaHandle, FastSequentialPageReader, PageRangePlanner, PageStream, SparseChunkReader,
 };
-pub(crate) enum PooledColumnPageReader<M: Borrow<ColumnChunkMetaData>> {
+pub(crate) enum ColumnPageReader<M: Borrow<ColumnChunkMetaData>> {
     Indexed {
         reader: Arc<SparseChunkReader>,
         col_meta: M,
@@ -48,11 +47,11 @@ pub(crate) enum PooledColumnPageReader<M: Borrow<ColumnChunkMetaData>> {
     },
     FastSequential(FastSequentialPageReader<M>),
     Sequential {
-        reader: SerializedPageReader<SparseChunkReader>,
+        reader: PageStream,
     },
 }
 
-impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
+impl<M: Borrow<ColumnChunkMetaData>> ColumnPageReader<M> {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn try_new_with_window(
         reader: Arc<SparseChunkReader>,
@@ -98,23 +97,18 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
                 last_needed_row,
                 is_flat,
             })
-        } else if is_flat {
-            match FastSequentialPageReader::try_new(&reader, col_meta, file_len, rg_rows) {
-                Ok(fast) => Ok(Self::FastSequential(fast)),
-                Err(col_meta) => {
-                    let total_rows = usize::try_from(rg_rows).map_err(|e| {
-                        ParquetError::General(format!("RowGroup row count overflow: {e}"))
-                    })?;
-                    let seq =
-                        SerializedPageReader::new(reader, col_meta.borrow(), total_rows, None)?;
-                    Ok(Self::Sequential { reader: seq })
-                }
-            }
         } else {
-            let total_rows = usize::try_from(rg_rows)
-                .map_err(|e| ParquetError::General(format!("RowGroup row count overflow: {e}")))?;
-            let seq = SerializedPageReader::new(reader, meta, total_rows, None)?;
-            Ok(Self::Sequential { reader: seq })
+            let col_meta = if is_flat {
+                match FastSequentialPageReader::try_new(&reader, col_meta, file_len, rg_rows) {
+                    Ok(fast) => return Ok(Self::FastSequential(fast)),
+                    Err(col_meta) => col_meta,
+                }
+            } else {
+                col_meta
+            };
+            Ok(Self::Sequential {
+                reader: PageStream::new(reader, col_meta.borrow(), rg_rows, None)?,
+            })
         }
     }
 
@@ -136,7 +130,7 @@ impl<M: Borrow<ColumnChunkMetaData>> PooledColumnPageReader<M> {
     }
 }
 
-impl<M: Borrow<ColumnChunkMetaData> + Send> Iterator for PooledColumnPageReader<M> {
+impl<M: Borrow<ColumnChunkMetaData> + Send> Iterator for ColumnPageReader<M> {
     type Item = ParquetResult<Page>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -144,7 +138,7 @@ impl<M: Borrow<ColumnChunkMetaData> + Send> Iterator for PooledColumnPageReader<
     }
 }
 
-impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for PooledColumnPageReader<M> {
+impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for ColumnPageReader<M> {
     fn get_next_page(&mut self) -> ParquetResult<Option<Page>> {
         match self {
             Self::Indexed {
@@ -163,15 +157,7 @@ impl<M: Borrow<ColumnChunkMetaData> + Send> PageReader for PooledColumnPageReade
                     match Self::resolve_dict_page(reader, meta, *rg_rows, &locations[0]) {
                         Ok(page) => return Ok(Some(page)),
                         Err(_) if meta.dictionary_page_offset().is_none() => {
-                            let total_rows = usize::try_from(*rg_rows).map_err(|e| {
-                                ParquetError::General(format!("RowGroup row count overflow: {e}"))
-                            })?;
-                            let seq = SerializedPageReader::new(
-                                Arc::clone(reader),
-                                meta,
-                                total_rows,
-                                None,
-                            )?;
+                            let seq = PageStream::new(Arc::clone(reader), meta, *rg_rows, None)?;
                             *self = Self::Sequential { reader: seq };
                             return self.get_next_page();
                         }
@@ -586,12 +572,17 @@ pub(crate) fn decode_whole(
     rows: u64,
     range: Range<u64>,
     raw: Bytes,
+    allocator: BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
     let column = meta.column_descr_ptr();
     let target = target_arrow_type_for_flat_column(&column, dtype)
         .ok_or_else(|| vortex_err!("unsupported Parquet leaf {dtype}"))?;
-    let reader = Arc::new(SparseChunkReader::from_slices(file_len, &[(range, raw)])?);
-    let pages = PooledColumnPageReader::try_new_with_window(
+    let reader = Arc::new(SparseChunkReader::from_slices_in(
+        file_len,
+        &[(range, raw)],
+        allocator,
+    )?);
+    let pages = ColumnPageReader::try_new_with_window(
         reader,
         ColMetaHandle::Shared(Arc::new(meta.clone())),
         file_len,
@@ -690,7 +681,7 @@ pub(crate) fn decode_payload(
         descr.path().clone(),
     ));
     let page = Page::DataPage {
-        buf: values.bytes,
+        buf: values.bytes.into_bytes(),
         num_values: u32::try_from(n)?,
         encoding,
         def_level_encoding: Encoding::RLE,

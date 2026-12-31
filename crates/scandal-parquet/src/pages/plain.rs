@@ -136,7 +136,7 @@ impl PlainDecoder {
         let layout = layout
             .ok_or_else(|| vortex_err!("Unsupported Parquet dictionary ({phys:?}, {dtype})"))?;
         let page = PageValues::required(values.clone(), n);
-        if let Some(array) = page.try_borrow(allocator, layout, dtype)? {
+        if let Some(array) = page.try_borrow(layout, dtype)? {
             return Ok(array);
         }
         let mut output = PageAccumulator::new(layout, n, allocator);

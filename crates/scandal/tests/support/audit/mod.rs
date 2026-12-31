@@ -20,7 +20,9 @@ use crate::plan::{AnyCell, Cell, Input, Inputs, Need, Piece, Plan, Retained, Sha
 
 #[cfg(test)]
 mod tests;
+mod tracking;
 mod zones;
+pub use tracking::Tracking;
 
 /// Check a plan over revision-bound objects. Returns all visible rows for
 /// comparison with an independent reader, in physical order without gaps.

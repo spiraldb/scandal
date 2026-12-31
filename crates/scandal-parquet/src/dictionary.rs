@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use crate::pages::ParquetDictDecoder;
 use crate::pages::array_reader::decode_payload;
-use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
 use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageLayout, finalize_validity};
@@ -103,6 +102,7 @@ impl Dictionary {
         // has the same physical identity as a separately read page.
         let input = embedded.map_or(Buffer::Read(span), Buffer::Shared);
         let compression = meta.compression();
+        let allocator = session.allocator();
         let page = Cell::read(input, move |input| {
             let parsed;
             let (head, bytes) = match &input {
@@ -113,13 +113,13 @@ impl Dictionary {
                 }
                 Buffer::Shared(data) => (&data.0, data.1.clone()),
             };
-            let mut page = head.decode(&bytes, span.offset, compression)?;
+            let mut page = head.decode(&bytes, span.offset, compression, &allocator)?;
             // A compressed page owns its output. An uncompressed page
             // can point into a larger paid read.
             if let Page::DictionaryPage { buf, .. } = &mut page
                 && bytes.as_ptr_range().contains(&buf.as_ptr())
             {
-                *buf = Bytes::copy_from_slice(buf);
+                *buf = allocator.copy_from(buf.as_ref()).freeze().into_bytes();
             }
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
@@ -161,10 +161,8 @@ impl Dictionary {
             if array.dtype() != &ty {
                 array = array.cast(ty.clone())?;
             }
-            // Only the default allocator can share the page payload.
-            let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY
-                && allocator.ptr_eq(BufferAllocatorRef::static_ref())
-            {
+            // The page already pays for the string bytes borrowed by the views.
+            let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY {
                 array.len() * size_of::<BinaryView>()
             } else {
                 usize::try_from(array.nbytes()).vortex_expect("buffer fits the address space")
@@ -190,15 +188,10 @@ impl CodeRun {
         // store past the selected rows. Leave it room on the last page so
         // the preceding pages never move to make space for that store.
         let capacity = expected + FILTER_SLACK_BYTES / size_of::<u32>();
-        let pooled = allocator.ptr_eq(BufferAllocatorRef::static_ref());
         Self {
             allocator: allocator.clone(),
-            codes: if pooled {
-                CodeStorage::acquire(capacity)
-            } else {
-                allocator.with_capacity(capacity)
-            },
-            scratch: BufferMut::empty(),
+            codes: allocator.with_capacity(capacity),
+            scratch: allocator.with_capacity(0),
             validity: None,
             expected,
         }
@@ -219,13 +212,7 @@ impl CodeRun {
     /// Null rows hold code zero.
     pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
         let validity = finalize_validity(self.validity, dtype)?;
-        CodeStorage::release(self.scratch);
-        let values = if self.allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
-            CodeStorage::share(self.codes)
-        } else {
-            self.codes.freeze()
-        };
-        let codes = PrimitiveArray::new(values, validity);
+        let codes = PrimitiveArray::new(self.codes.freeze(), validity);
         Ok(codes.into_array())
     }
 }

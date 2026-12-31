@@ -1,6 +1,7 @@
 //! Append the selected rows of consecutive pages into one output.
 mod append;
 mod inflate;
+pub(crate) use inflate::Tail;
 mod output;
 
 use super::{PageValues, ParquetPageData};
@@ -230,7 +231,7 @@ impl ParquetPageData {
             )
             .ok_or_else(|| vortex_err!("Unsupported Parquet page type {dtype}"))?;
             if mask.is_none()
-                && let Some(array) = page.try_borrow(allocator, layout, dtype)?
+                && let Some(array) = page.try_borrow(layout, dtype)?
             {
                 return Ok(array);
             }

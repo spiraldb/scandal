@@ -44,6 +44,7 @@ use expr::{
 pub use join_counts::PreaggregateJoinCounts;
 
 use vortex::VortexSessionDefault;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_session::VortexSession;
 
@@ -168,7 +169,7 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
 /// should start from this instead of mutating [`default_scandal_session()`].
 #[must_use]
 pub fn new_scandal_session() -> VortexSession {
-    let session = VortexSession::default();
+    let session = VortexSession::default().with_allocator(scandal::session::default_buffer_pool());
     scandal::session::register_scan_plugins(&session);
     vortex_parquet_variant::initialize(&session);
     vortex_uuid::initialize(&session);

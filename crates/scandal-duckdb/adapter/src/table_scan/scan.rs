@@ -42,7 +42,8 @@ use crate::native_io::{
 };
 use crate::scan_request::FileRows;
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
-use crate::{BindInput, DuckDbAllocator, cpp};
+use crate::{BindInput, cpp};
+use vortex::array::memory::MemorySessionExt;
 mod lookup;
 
 pub(super) struct Bound {
@@ -528,7 +529,7 @@ impl Drop for Drain {
 impl File {
     fn new(files: Arc<Files>, context: cpp::duckdb_client_context) -> Self {
         Self {
-            allocator: DuckDbAllocator::session_read(&files.session),
+            allocator: files.session.allocator(),
             handles: Vec::new(),
             opening: Mutex::default(),
             context: ClientContextPtr(context),

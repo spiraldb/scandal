@@ -11,7 +11,6 @@ use vortex::array::memory::MemorySessionExt;
 use vortex::session::VortexSession;
 
 mod allocator;
-mod buffer_pool;
 mod ffi;
 
 pub mod duckdb;

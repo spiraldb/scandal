@@ -1,7 +1,7 @@
 //! PLAIN conversions for the logical rows of an opened page.
 use super::PageValues;
 use crate::pages::hybrid_codes::scatter_try_fn_into;
-use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut, ByteBuffer};
+use vortex_buffer::{BitBuffer, BitBufferMut, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
@@ -169,8 +169,7 @@ impl PageValues {
                 };
                 out_valid.append_buffer(&sub_valid);
                 out.reserve(sub_valid.len());
-                let src_bits =
-                    BitBuffer::new(ByteBuffer::from(payload.slice(..expected)), present_count);
+                let src_bits = BitBuffer::new(payload.slice(..expected), present_count);
                 let bit_chunks = sub_valid.chunks();
                 for word in bit_chunks.iter() {
                     if word == 0 {
@@ -226,7 +225,7 @@ impl PageValues {
 
         match mask {
             None | Some(Mask::AllTrue(_)) => {
-                let bits = BitBuffer::new(ByteBuffer::from(payload.slice(..expected)), page_rows)
+                let bits = BitBuffer::new(payload.slice(..expected), page_rows)
                     .slice(slice_offset..slice_offset + slice_len);
                 out.append_buffer(&bits);
             }

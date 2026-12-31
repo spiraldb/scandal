@@ -2,7 +2,6 @@
 //! materialization for selected views, dictionary values and codes.
 
 pub mod array_reader;
-pub mod buffer_pool;
 pub mod decompress;
 pub mod dict;
 pub mod hybrid_codes;

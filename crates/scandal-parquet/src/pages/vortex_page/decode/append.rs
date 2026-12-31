@@ -1,34 +1,22 @@
 //! PLAIN data and dictionary values use the same physical conversions.
 use super::{AccumulatorInner, PageAccumulator, PageLayout, PageValues, PlainDecoder};
 use crate::pages::PageValidity;
-use bytes::Bytes;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::dtype::{DecimalType, PType};
 use vortex_buffer::{BitBufferMut, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
-/// Compressed and uncompressed page storage is scratch. Keep a reference
-/// to it only when the host uses the same allocator.
-fn output_bytes(bytes: impl Into<ByteBuffer>, allocator: &BufferAllocatorRef) -> ByteBuffer {
-    let bytes = bytes.into();
-    if allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
-        bytes
-    } else {
-        ByteBuffer::copy_from_in(bytes.as_slice(), allocator.clone())
-    }
-}
-
 /// Selected PLAIN strings name disjoint ranges in page order. Keep only
 /// their external bytes so sparse views do not pin a decompression buffer.
 fn string_backing(
-    payload: &Bytes,
+    payload: &ByteBuffer,
     views: &mut [BinaryView],
     page_rows: usize,
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<ByteBuffer> {
     if views.len() == page_rows {
-        return Ok(output_bytes(payload.clone(), allocator));
+        return Ok(payload.clone());
     }
     let len: usize = views
         .iter()
@@ -36,9 +24,9 @@ fn string_backing(
         .map(|v| v.as_view().size as usize)
         .sum();
     // Share when the excess retained bytes cost no more than reading
-    // and writing the selected payload. Foreign allocators require a copy.
-    if allocator.ptr_eq(BufferAllocatorRef::static_ref()) && payload.len() - len <= len * 2 {
-        return Ok(ByteBuffer::from(payload.clone()));
+    // and writing the selected payload.
+    if payload.len() - len <= len * 2 {
+        return Ok(payload.clone());
     }
     let mut out = allocator.with_capacity(len);
     for view in views.iter_mut().filter(|v| !v.is_inlined()) {

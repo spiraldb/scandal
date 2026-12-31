@@ -277,8 +277,11 @@ impl Window {
         &self,
         slices: impl Iterator<Item = (Range<u64>, Bytes)>,
     ) -> VortexResult<RecordBatch> {
-        let reader =
-            SparseChunkReader::from_slices(self.pack.footer.len, &slices.collect::<Vec<_>>())?;
+        let reader = SparseChunkReader::from_slices_in(
+            self.pack.footer.len,
+            &slices.collect::<Vec<_>>(),
+            self.pack.footer.session.allocator(),
+        )?;
         let group = Resident {
             window: self,
             reader: Arc::new(reader),

@@ -7,17 +7,16 @@ use vortex_array::dtype::DType;
 use vortex_array::stats::{Precision, Stat};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray, match_each_decimal_value_type};
-use vortex_buffer::{Alignment, BitBuffer, Buffer, BufferAllocatorRef, ByteBuffer};
+use vortex_buffer::{Alignment, BitBuffer, Buffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 impl PageValues {
     pub(crate) fn try_borrow(
         &self,
-        allocator: &BufferAllocatorRef,
         layout: PageLayout,
         dtype: &DType,
     ) -> VortexResult<Option<ArrayRef>> {
-        if !allocator.ptr_eq(BufferAllocatorRef::static_ref()) || !self.validity.is_all_present() {
+        if !self.validity.is_all_present() {
             return Ok(None);
         }
         let payload = &self.bytes;
@@ -31,7 +30,7 @@ impl PageValues {
                 "PLAIN BOOLEAN page too short: expected >= {expected}, got {}",
                 payload.len()
             );
-            let bits = BitBuffer::new(ByteBuffer::from(payload.slice(..expected)), page_rows)
+            let bits = BitBuffer::new(payload.slice(..expected), page_rows)
                 .slice(slice_offset..slice_offset + slice_len);
             let validity = Validity::from(dtype.nullability());
             let storage = BoolArray::new(bits, validity).into_array();
@@ -57,9 +56,7 @@ impl PageValues {
             "PLAIN page byte size mismatch: expected {expected}, got {}",
             payload.len()
         );
-        let byte_buf = ByteBuffer::from(
-            payload.slice(slice_offset * width..(slice_offset + slice_len) * width),
-        );
+        let byte_buf = payload.slice(slice_offset * width..(slice_offset + slice_len) * width);
         if !byte_buf.is_aligned(align) {
             return Ok(None);
         }

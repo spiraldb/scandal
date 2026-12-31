@@ -2,25 +2,26 @@
 //! on-demand `SerializedPageReader` stream with deferred dictionary & zero-decompress page skipping.
 
 use std::borrow::Borrow;
-use std::cell::RefCell;
+use std::io::Read;
 use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
 use parquet::basic::{Compression, Encoding, PageType};
-use parquet::column::page::{Page, PageReader};
-use parquet::compression::{Codec, CodecOptionsBuilder, create_codec};
-use parquet::errors::ParquetError;
+use parquet::column::page::{Page, PageMetadata, PageReader};
+use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
+use vortex_buffer::{Alignment, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 #[cfg(test)]
 use scandal::plan::RowSet;
 
-use super::buffer_pool::PageBufferPool;
+use super::vortex_page::decode::Tail;
+use crate::metadata::pq_err;
 
 /// Validates column chunk and offset index bounds and maps a selection to row group coordinates.
 #[derive(Debug, Default)]
@@ -265,6 +266,7 @@ impl PageRangePlanner {
 /// Sparse file-offset `ChunkReader` backed by sorted `(Range<u64>, Bytes)` segments.
 #[derive(Clone, Debug)]
 pub struct SparseChunkReader {
+    allocator: BufferAllocatorRef,
     file_len: u64,
     segments: Arc<[(u64, Bytes)]>,
 }
@@ -273,6 +275,15 @@ impl SparseChunkReader {
     /// Builds a `SparseChunkReader` from `(Range<u64>, Bytes)` slices, sorting by offset and
     /// verifying each buffer matches its declared range length.
     pub fn from_slices(file_len: u64, slices: &[(Range<u64>, Bytes)]) -> VortexResult<Self> {
+        Self::from_slices_in(file_len, slices, BufferAllocatorRef::statically_allocated())
+    }
+
+    /// Stitch ranges that span several slices with the supplied allocator.
+    pub fn from_slices_in(
+        file_len: u64,
+        slices: &[(Range<u64>, Bytes)],
+        allocator: BufferAllocatorRef,
+    ) -> VortexResult<Self> {
         let mut segs: Vec<(u64, Bytes)> = Vec::with_capacity(slices.len());
         for (range, bytes) in slices {
             let expected = usize::try_from(range.end.saturating_sub(range.start))
@@ -291,6 +302,7 @@ impl SparseChunkReader {
         Ok(Self {
             file_len,
             segments: Arc::from(segs),
+            allocator,
         })
     }
 
@@ -300,6 +312,7 @@ impl SparseChunkReader {
         Self {
             file_len,
             segments: Arc::from([(base_offset, bytes)]),
+            allocator: BufferAllocatorRef::statically_allocated(),
         }
     }
 
@@ -351,9 +364,7 @@ impl SparseChunkReader {
             return Ok(seg_bytes.slice(rel_start..rel_start + length));
         }
 
-        // Multi-segment stitch fallback using contention-free `PageBufferPool`.
-        let mut pooled = PageBufferPool::acquire(length);
-        let out = pooled.as_mut_vec();
+        let mut out = self.allocator.with_capacity(length);
         let mut cur_off = start;
         let mut seg_i = idx - 1;
         let mut rem = length;
@@ -378,7 +389,7 @@ impl SparseChunkReader {
             rem -= avail;
             seg_i += 1;
         }
-        Ok(pooled.into_bytes())
+        Ok(out.freeze().into_bytes())
     }
 }
 
@@ -416,13 +427,6 @@ impl ChunkReader for SparseChunkReader {
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
         self.slice_at(start, length)
     }
-}
-
-/// Metadata summary of the next unread Parquet page in [`PageStream`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PagePeek {
-    /// `true` if the next page is a `DICTIONARY_PAGE`.
-    pub is_dictionary: bool,
 }
 
 /// Builds a fallback [`ColumnChunkMetaData`] scoped to `range` with `dictionary_page_offset = None`
@@ -478,64 +482,71 @@ impl Borrow<ColumnChunkMetaData> for ColMetaHandle {
     }
 }
 
-/// Streaming page iterator over [`SerializedPageReader<SparseChunkReader>`] supporting:
-/// - $O(1)$ zero-decompress `skip_next()` over untouched pages (both with and without `OffsetIndex`!)
-pub struct PageStream {
+/// parquet-rs borrows uncompressed input but allocates its own decompression
+/// output. Import that output here before a consumer can borrow the page.
+pub(crate) struct PageStream {
     inner: SerializedPageReader<SparseChunkReader>,
+    compressed: bool,
+    allocator: BufferAllocatorRef,
 }
 
 impl PageStream {
-    /// Opens a `PageStream` over `reader` for a flat column (`max_rep_level == 0`).
-    pub fn try_new(
+    pub(crate) fn new(
         reader: Arc<SparseChunkReader>,
         col_meta: &ColumnChunkMetaData,
         rg_rows: u64,
         locations: Option<Vec<PageLocation>>,
-    ) -> VortexResult<Self> {
+    ) -> ParquetResult<Self> {
         let total_rows = usize::try_from(rg_rows)
-            .map_err(|e| vortex_err!("RowGroup row count overflow: {e}"))?;
-        let inner = SerializedPageReader::new(reader, col_meta, total_rows, locations)
-            .map_err(|e| vortex_err!("Failed to construct Parquet SerializedPageReader: {e}"))?;
-        Ok(Self { inner })
+            .map_err(|e| ParquetError::General(format!("RowGroup row count overflow: {e}")))?;
+        Ok(Self {
+            compressed: col_meta.compression() != Compression::UNCOMPRESSED,
+            allocator: reader.allocator.clone(),
+            inner: SerializedPageReader::new(reader, col_meta, total_rows, locations)?,
+        })
     }
 
-    /// Peeks header/location metadata of the next page without decompressing its payload.
-    pub fn peek_next(&mut self) -> VortexResult<Option<PagePeek>> {
-        let Some(meta) = self
-            .inner
-            .peek_next_page()
-            .map_err(|e| vortex_err!("Failed to peek Parquet page header: {e}"))?
-        else {
-            return Ok(None);
-        };
-        if meta.is_dict {
-            return Ok(Some(PagePeek {
-                is_dictionary: true,
-            }));
+    fn import(&self, mut page: Page) -> Page {
+        if self.compressed {
+            let buf = match &mut page {
+                Page::DataPageV2 {
+                    is_compressed: false,
+                    ..
+                } => return page,
+                Page::DataPage { buf, .. }
+                | Page::DataPageV2 { buf, .. }
+                | Page::DictionaryPage { buf, .. } => buf,
+            };
+            *buf = self.allocator.copy_from(buf.as_ref()).freeze().into_bytes();
         }
-        // For flat columns (`max_rep_level == 0`), `num_levels` equals `num_rows` on v1 `DATA_PAGE`s,
-        // while `num_rows` is populated directly on `DATA_PAGE_V2` and `OffsetIndex`-backed readers.
-        let _rows = meta
-            .num_rows
-            .or(meta.num_levels)
-            .ok_or_else(|| vortex_err!("Flat Parquet data page missing row/level count"))?;
-        Ok(Some(PagePeek {
-            is_dictionary: false,
-        }))
+        page
     }
 
-    /// Skips the next page in $O(1)$ without decompressing its payload (retaining deferred dictionary if skipped).
-    pub fn skip_next(&mut self) -> VortexResult<()> {
-        self.inner
-            .skip_next_page()
-            .map_err(|e| vortex_err!("Failed to skip Parquet page: {e}"))
+    pub(crate) fn get_next_page(&mut self) -> ParquetResult<Option<Page>> {
+        Ok(self.inner.get_next_page()?.map(|page| self.import(page)))
     }
 
-    /// Reads and decompresses (`UNCOMPRESSED`, `SNAPPY`, `ZSTD`, `LZ4_RAW`, `GZIP`, `BROTLI`) the next page.
-    pub fn next_page(&mut self) -> VortexResult<Option<Page>> {
-        self.inner
-            .get_next_page()
-            .map_err(|e| vortex_err!("Failed to read/decompress Parquet page: {e}"))
+    pub(crate) fn take_deferred_dictionary(&mut self) -> ParquetResult<Option<Page>> {
+        Ok(self
+            .inner
+            .take_deferred_dictionary()?
+            .map(|page| self.import(page)))
+    }
+
+    pub(crate) fn peek_next_page(&mut self) -> ParquetResult<Option<PageMetadata>> {
+        self.inner.peek_next_page()
+    }
+
+    pub(crate) fn skip_next_page(&mut self) -> ParquetResult<()> {
+        self.inner.skip_next_page()
+    }
+
+    pub(crate) fn supports_deferred_dictionary(&self) -> bool {
+        self.inner.supports_deferred_dictionary()
+    }
+
+    pub(crate) fn at_record_boundary(&mut self) -> ParquetResult<bool> {
+        self.inner.at_record_boundary()
     }
 
     /// One indexed data page at a time. All consumers use the same
@@ -549,20 +560,28 @@ impl PageStream {
         let off = u64::try_from(loc.offset)?;
         let len = usize::try_from(loc.compressed_page_size)?;
         let raw = reader.slice_range(off, len)?;
-        let page = if let Some(page) = FastPageDecompressor::try_decode_page(&raw, off, col_meta)? {
+        let page = if let Some(page) =
+            FastPageDecompressor::try_decode_page_in(&raw, off, col_meta, &reader.allocator)?
+        {
             page
         } else {
-            let mut stream = Self::try_new(
+            let mut stream = Self::new(
                 Arc::clone(reader),
                 col_meta,
                 rg_rows,
                 Some(vec![loc.clone()]),
-            )?;
-            if stream.peek_next()?.is_some_and(|p| p.is_dictionary) {
-                stream.skip_next()?;
+            )
+            .map_err(pq_err)?;
+            if stream
+                .peek_next_page()
+                .map_err(pq_err)?
+                .is_some_and(|p| p.is_dict)
+            {
+                stream.skip_next_page().map_err(pq_err)?;
             }
             stream
-                .next_page()?
+                .get_next_page()
+                .map_err(pq_err)?
                 .ok_or_else(|| vortex_err!("Unexpected EOF at page offset {off}"))?
         };
         vortex_ensure!(page.is_data_page(), "Expected data page at offset {off}");
@@ -570,7 +589,7 @@ impl PageStream {
     }
 
     /// Decodes only the `DICTIONARY_PAGE` preceding `first_data_loc`, using [`FastPageDecompressor`]
-    /// (`ThreadCodecPool` + `PageBufferPool`) first and falling back to `SerializedPageReader`.
+    /// first and falling back to `SerializedPageReader`.
     pub(crate) fn decode_dictionary_only(
         reader: Arc<SparseChunkReader>,
         col_meta: &ColumnChunkMetaData,
@@ -583,106 +602,77 @@ impl PageStream {
             && let Ok(dict_off) = u64::try_from(dict_off_i64)
             && let Ok(dict_len) = usize::try_from(first_data_loc.offset - dict_off_i64)
             && let Ok(raw_dict) = reader.slice_range(dict_off, dict_len)
-            && let Some(page) =
-                FastPageDecompressor::try_decode_page(&raw_dict, dict_off, col_meta)?
+            && let Some(page) = FastPageDecompressor::try_decode_page_in(
+                &raw_dict,
+                dict_off,
+                col_meta,
+                &reader.allocator,
+            )?
             && page.is_dictionary_page()
         {
             return Ok(Some(page));
         }
-        let mut stream = Self::try_new(reader, col_meta, rg_rows, Some(vec![first_data_loc]))?;
-        let Some(peek) = stream.peek_next()? else {
+        let mut stream =
+            Self::new(reader, col_meta, rg_rows, Some(vec![first_data_loc])).map_err(pq_err)?;
+        let Some(peek) = stream.peek_next_page().map_err(pq_err)? else {
             return Ok(None);
         };
-        if !peek.is_dictionary {
+        if !peek.is_dict {
             return Ok(None);
         }
-        stream.next_page()
+        stream.get_next_page().map_err(pq_err)
     }
 }
 
-thread_local! {
-    static THREAD_CODECS: RefCell<Vec<(Compression, Box<dyn Codec>)>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Per-worker-thread reusable Parquet codec cache (`ZSTD_DCtx`, Snappy, LZ4, Brotli, Gzip) so
-/// morsel-granularity decoding creates at most **1 `ZSTD_DCtx` per thread** instead of reallocating
-/// 160 KiB contexts on every morsel.
-struct ThreadCodecPool;
-
-impl ThreadCodecPool {
+impl FastPageDecompressor {
     fn decompress(
         compression: Compression,
         input: &[u8],
-        output: &mut Vec<u8>,
-        uncompressed_size: usize,
+        output: &mut BufferMut<u8>,
+        size: usize,
     ) -> VortexResult<()> {
-        if matches!(compression, Compression::SNAPPY) {
-            return super::snappy::decompress_into(input, output, uncompressed_size);
-        }
-        if matches!(compression, Compression::LZ4_RAW) {
-            return super::lz4::decompress_raw_into(input, output, uncompressed_size);
-        }
-        if matches!(compression, Compression::LZ4)
-            && super::lz4::try_decompress_hadoop_into(input, output, uncompressed_size)?
-        {
-            return Ok(());
-        }
-        let opts = CodecOptionsBuilder::default().build();
-        let tls_result = THREAD_CODECS
-            .try_with(|cell| -> Option<VortexResult<()>> {
-                let Ok(mut codecs) = cell.try_borrow_mut() else {
-                    return None;
-                };
-                if let Some((_, codec)) = codecs.iter_mut().find(|(c, _)| *c == compression) {
-                    return Some(
-                        codec
-                            .decompress(input, output, Some(uncompressed_size))
-                            .map(|_| ())
-                            .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
-                    );
+        match compression {
+            Compression::SNAPPY => super::snappy::decompress_into(input, output, size),
+            Compression::ZSTD(_) => Tail::inflate(output, input, size, size),
+            Compression::LZ4_RAW => super::lz4::decompress_raw_into(input, output, size),
+            Compression::LZ4 => {
+                if super::lz4::try_decompress_hadoop_into(input, output, size)? {
+                    return Ok(());
                 }
-                let created = match create_codec(compression, &opts) {
-                    Ok(Some(c)) => c,
-                    Ok(None) => return Some(Ok(())),
-                    Err(e) => {
-                        return Some(Err(vortex_err!("Failed to create Parquet codec: {e}")));
-                    }
-                };
-                if codecs.len() < 8 {
-                    codecs.push((compression, created));
-                    let last_idx = codecs.len() - 1;
-                    Some(
-                        codecs[last_idx]
-                            .1
-                            .decompress(input, output, Some(uncompressed_size))
-                            .map(|_| ())
-                            .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
-                    )
-                } else {
-                    let mut one_shot = created;
-                    Some(
-                        one_shot
-                            .decompress(input, output, Some(uncompressed_size))
-                            .map(|_| ())
-                            .map_err(|e| vortex_err!("Parquet page decompression failed: {e}")),
-                    )
+                // Older writers used framed or raw LZ4 under the same tag.
+                let start = output.len();
+                if Self::read_page(lz4_flex::frame::FrameDecoder::new(input), output, size).is_ok()
+                {
+                    return Ok(());
                 }
-            })
-            .ok()
-            .flatten();
+                output.truncate(start);
+                super::lz4::decompress_raw_into(input, output, size)
+            }
+            Compression::GZIP(_) => {
+                Self::read_page(flate2::read::MultiGzDecoder::new(input), output, size)
+            }
+            Compression::BROTLI(_) => {
+                Self::read_page(brotli::Decompressor::new(input, input.len()), output, size)
+            }
+            _ => vortex_bail!("Unsupported Parquet compression {compression:?}"),
+        }
+    }
 
-        if let Some(res) = tls_result {
-            return res;
-        }
-        let Some(mut fallback) = create_codec(compression, &opts)
-            .map_err(|e| vortex_err!("Failed to create fallback Parquet codec: {e}"))?
-        else {
-            return Ok(());
-        };
-        fallback
-            .decompress(input, output, Some(uncompressed_size))
-            .map(|_| ())
-            .map_err(|e| vortex_err!("Parquet page decompression failed: {e}"))
+    /// Streaming codecs require initialized output. Check for an overlong
+    /// stream without growing the page to probe for EOF.
+    fn read_page(
+        mut reader: impl Read,
+        output: &mut BufferMut<u8>,
+        size: usize,
+    ) -> VortexResult<()> {
+        let start = output.len();
+        output.push_n(0, size);
+        reader.read_exact(&mut output[start..])?;
+        vortex_ensure!(
+            reader.read(&mut [0])? == 0,
+            "Parquet page exceeds declared size"
+        );
+        Ok(())
     }
 }
 
@@ -936,20 +926,22 @@ impl PageHead {
         raw: &Bytes,
         offset: u64,
         compression: Compression,
+        allocator: &BufferAllocatorRef,
     ) -> VortexResult<Page> {
-        FastPageDecompressor::decode_parsed_page(raw, offset, compression, self.header)?
+        FastPageDecompressor::decode_parsed_page(raw, offset, compression, self.header, allocator)?
             .ok_or_else(|| vortex_err!("malformed Parquet page at {offset}"))
     }
 }
 
-/// Decompresses pages into pooled buffers with a reusable codec per worker thread.
+/// Decompresses pages into session buffers.
 pub struct FastPageDecompressor;
 
 /// Sequential Parquet page reader for **flat** (`is_flat == true`) columns backed by
-/// [`FastPageDecompressor`] (`ThreadCodecPool` + [`PageBufferPool`]), reusing one `ZSTD_DCtx`
+/// [`FastPageDecompressor`], reusing one `ZSTD_DCtx`
 /// per worker thread and parsing each page's Thrift header at most once.
 pub(crate) struct FastSequentialPageReader<M: Borrow<ColumnChunkMetaData>> {
     col_meta: M,
+    allocator: BufferAllocatorRef,
     bytes: Bytes,
     base_offset: u64,
     cursor: usize,
@@ -958,7 +950,7 @@ pub(crate) struct FastSequentialPageReader<M: Borrow<ColumnChunkMetaData>> {
     pages_consumed: usize,
     peeked: Option<ParsedPageHeader>,
     deferred_dict: Option<(usize, ParsedPageHeader)>,
-    fallback: Option<SerializedPageReader<SparseChunkReader>>,
+    fallback: Option<Box<PageStream>>,
 }
 
 impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
@@ -992,6 +984,7 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
         };
         Ok(Self {
             col_meta,
+            allocator: reader.allocator.clone(),
             bytes,
             base_offset: range.start,
             cursor: 0,
@@ -1004,33 +997,33 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
         })
     }
 
-    fn enter_fallback(
-        &mut self,
-    ) -> Result<&mut SerializedPageReader<SparseChunkReader>, ParquetError> {
+    fn fallback_reader(&self) -> Arc<SparseChunkReader> {
+        Arc::new(SparseChunkReader {
+            file_len: self.base_offset.saturating_add(self.bytes.len() as u64),
+            segments: Arc::from([(self.base_offset, self.bytes.clone())]),
+            allocator: self.allocator.clone(),
+        })
+    }
+
+    fn enter_fallback(&mut self) -> ParquetResult<&mut PageStream> {
         if let Some(ref mut fb) = self.fallback {
             return Ok(fb);
         }
         self.peeked = None;
-        let file_len = self.base_offset.saturating_add(self.bytes.len() as u64);
-        let reader = Arc::new(SparseChunkReader::from_contiguous(
-            file_len,
-            self.base_offset,
-            self.bytes.clone(),
-        ));
-        let total = usize::try_from(self.total_rows)
-            .map_err(|e| ParquetError::General(format!("RowGroup row count overflow: {e}")))?;
+        let reader = self.fallback_reader();
         let col_meta = self.col_meta.borrow();
         let (meta_start, meta_len) = col_meta.byte_range();
         let mut seq = if self.base_offset != meta_start || (self.bytes.len() as u64) != meta_len {
-            let scoped_meta = data_only_fallback_metadata(col_meta, self.base_offset..file_len)?;
-            SerializedPageReader::new(reader, &scoped_meta, total, None)?
+            let scoped_meta =
+                data_only_fallback_metadata(col_meta, self.base_offset..reader.file_len)?;
+            PageStream::new(reader, &scoped_meta, self.total_rows, None)?
         } else {
-            SerializedPageReader::new(reader, col_meta, total, None)?
+            PageStream::new(reader, col_meta, self.total_rows, None)?
         };
         for _ in 0..self.pages_consumed {
             seq.skip_next_page()?;
         }
-        Ok(self.fallback.insert(seq))
+        Ok(self.fallback.insert(Box::new(seq)))
     }
 
     fn record_page(&mut self, sub: &ParsedSubHeader) {
@@ -1086,6 +1079,7 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
             page_off,
             self.col_meta.borrow().compression(),
             hdr,
+            &self.allocator,
         ) {
             Ok(Some(page)) => {
                 self.cursor += page_len;
@@ -1193,20 +1187,16 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
                 dict_off,
                 self.col_meta.borrow().compression(),
                 hdr,
+                &self.allocator,
             ) {
                 Ok(Some(page)) => return Ok(Some(page)),
                 Ok(None) => {
-                    let file_len = self.base_offset.saturating_add(self.bytes.len() as u64);
-                    let reader = Arc::new(SparseChunkReader::from_contiguous(
-                        file_len,
-                        self.base_offset,
-                        self.bytes.clone(),
-                    ));
-                    let total = usize::try_from(self.total_rows).map_err(|e| {
-                        ParquetError::General(format!("RowGroup row count overflow: {e}"))
-                    })?;
-                    let mut seq =
-                        SerializedPageReader::new(reader, self.col_meta.borrow(), total, None)?;
+                    let mut seq = PageStream::new(
+                        self.fallback_reader(),
+                        self.col_meta.borrow(),
+                        self.total_rows,
+                        None,
+                    )?;
                     return seq.get_next_page();
                 }
                 Err(err) => return Err(ParquetError::General(err.to_string())),
@@ -1263,7 +1253,7 @@ impl FastPageDecompressor {
         }))
     }
 
-    /// Attempts fast Compact-Thrift header decode + pooled decompression of a single `OffsetIndex`
+    /// Attempts fast Compact-Thrift header decode and decompression of a single `OffsetIndex`
     /// page slice. Checks the CRC of the compressed payload before decoding.
     /// Unsupported headers return `Ok(None)` for the parquet-rs fallback.
     pub fn try_decode_page(
@@ -1271,10 +1261,20 @@ impl FastPageDecompressor {
         offset: u64,
         col_meta: &ColumnChunkMetaData,
     ) -> VortexResult<Option<Page>> {
+        Self::try_decode_page_in(raw, offset, col_meta, BufferAllocatorRef::static_ref())
+    }
+
+    /// Decode an indexed page into the supplied allocator.
+    pub fn try_decode_page_in(
+        raw: &Bytes,
+        offset: u64,
+        col_meta: &ColumnChunkMetaData,
+        allocator: &BufferAllocatorRef,
+    ) -> VortexResult<Option<Page>> {
         let Some(hdr) = Self::parse_header(raw.as_ref()) else {
             return Ok(None);
         };
-        Self::decode_parsed_page(raw, offset, col_meta.compression(), hdr)
+        Self::decode_parsed_page(raw, offset, col_meta.compression(), hdr, allocator)
     }
 
     fn decode_parsed_page(
@@ -1282,6 +1282,7 @@ impl FastPageDecompressor {
         offset: u64,
         compression: Compression,
         hdr: ParsedPageHeader,
+        allocator: &BufferAllocatorRef,
     ) -> VortexResult<Option<Page>> {
         let Some(body) = hdr.body(raw, offset)? else {
             return Ok(None);
@@ -1324,43 +1325,17 @@ impl FastPageDecompressor {
                 "Invalid Parquet DataPageV2 level prefix {prefix_len}"
             );
             let decomp_target = uncomp_len - prefix_len;
-            // `read_to_end`-based codecs (GZIP/BROTLI) probe EOF with `reserve(32)`, which would
-            // double-reallocate and memcpy an exact-sized pooled buffer.
-            let extra_slack = match compression {
-                Compression::GZIP(_) | Compression::BROTLI(_) => 32usize,
-                _ => 0usize,
-            };
-            // For DataPageV2 with a non-8-byte-aligned level prefix (e.g. `def_levels_byte_len == 4`),
-            // prepend up to 7 alignment bytes before `prefix_len` and slice them off afterward so
-            // `buf.slice(prefix_len..)` starts 8-byte aligned for zero-copy `PLAIN` decode!
-            let max_pad = if prefix_len > 0 { 7usize } else { 0usize };
-            let mut pooled = PageBufferPool::acquire(
-                uncomp_len
-                    .saturating_add(max_pad)
-                    .saturating_add(extra_slack),
-            );
-            let out = pooled.as_mut_vec();
-            let pad = if prefix_len > 0 {
-                (8 - ((out.as_ptr() as usize + prefix_len) & 7)) & 7
-            } else {
-                0
-            };
-            if pad > 0 {
-                out.extend_from_slice(&[0u8; 7][..pad]);
-            }
-            if prefix_len > 0 {
-                out.extend_from_slice(&body[..prefix_len]);
-            }
+            // Align the value payload after a V2 level prefix so a fixed
+            // width PLAIN page can become the output directly.
+            let pad = prefix_len.next_multiple_of(align_of::<u64>()) - prefix_len;
+            let mut out =
+                allocator.with_capacity_aligned::<u8>(uncomp_len + pad, Alignment::of::<u64>());
+            out.push_n(0, pad);
+            out.extend_from_slice(&body[..prefix_len]);
             if decomp_target > 0 {
-                ThreadCodecPool::decompress(compression, &body[prefix_len..], out, decomp_target)?;
+                Self::decompress(compression, &body[prefix_len..], &mut out, decomp_target)?;
             }
-            vortex_ensure!(
-                out.len() == pad + uncomp_len,
-                "Decompressed Parquet page size mismatch: {} != {uncomp_len}",
-                out.len().saturating_sub(pad)
-            );
-            let bytes = pooled.into_bytes();
-            if pad > 0 { bytes.slice(pad..) } else { bytes }
+            out.freeze().into_bytes().slice(pad..)
         };
 
         let page = match sub {

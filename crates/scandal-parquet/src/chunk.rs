@@ -17,6 +17,7 @@ use scandal::plan::{
 };
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
@@ -355,6 +356,7 @@ impl Chunk {
             self.rows,
             self.bytes.clone(),
             raw.clone(),
+            self.footer.session.allocator(),
         )?;
         scandal::session::import_array(
             self.promote(array)?,
@@ -478,9 +480,10 @@ impl Codec for Pages {
                     .inflate_plain(&body, opened.head.uncompressed_len, mask.len())?;
                 continue;
             }
-            let decoded = opened
-                .head
-                .decode(&opened.raw, chunk.data_start, compression)?;
+            let decoded =
+                opened
+                    .head
+                    .decode(&opened.raw, chunk.data_start, compression, ctx.allocator())?;
             let from = usize::try_from(rows.start)?;
             let filter = (!mask.all_true()).then_some(&mask);
             let page =
@@ -491,7 +494,7 @@ impl Codec for Pages {
             }
             if selected == mask.true_count()
                 && filter.is_none()
-                && let Some(a) = page.try_borrow(ctx.allocator(), layout, &chunk.dtype)?
+                && let Some(a) = page.try_borrow(layout, &chunk.dtype)?
             {
                 return chunk.promote(a);
             }

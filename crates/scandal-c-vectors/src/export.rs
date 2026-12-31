@@ -2,10 +2,12 @@
 pub(crate) mod dictionary;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{ExtensionArray, PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::{
+    Constant, ExtensionArray, PrimitiveArray, StructArray, VarBinViewArray,
+};
 use vortex_array::dtype::{DType, NativePType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::{Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
+use vortex_buffer::{Buffer, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::{TimeUnit, Timestamp};
 
@@ -40,7 +42,7 @@ pub(super) fn batch(
 
 impl Values {
     pub(super) fn export(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        let (storage, scale) = match array.dtype() {
+        let scale = match array.dtype() {
             DType::Binary(_) | DType::Utf8(_) => {
                 let array = array.execute::<VarBinViewArray>(ctx)?;
                 if !array.all_valid(ctx)? {
@@ -48,19 +50,47 @@ impl Values {
                 }
                 return Self::pack(array, ctx);
             }
-            DType::Primitive(..) => (array, 1),
+            DType::Primitive(..) => 1,
             DType::Extension(ext) if ext.is::<Timestamp>() => {
-                let scale = match ext.metadata_opt::<Timestamp>().map(|ts| ts.unit) {
+                match ext.metadata_opt::<Timestamp>().map(|ts| ts.unit) {
                     Some(TimeUnit::Seconds) => 1_000_000,
                     Some(TimeUnit::Milliseconds) => 1_000,
                     Some(TimeUnit::Microseconds) => 1,
                     _ => vortex_bail!("unsupported timestamp unit"),
-                };
-                let ext = array.execute::<ExtensionArray>(ctx)?;
-                (ext.storage_array().clone(), scale)
+                }
             }
             other => vortex_bail!("unsupported type {other}"),
         };
+        // Preserve Constant(Timestamp) and unwrap Timestamp(Constant) before
+        // Vortex can materialize either with its static allocator.
+        let storage = if matches!(array.dtype(), DType::Extension(_)) && !array.is::<Constant>() {
+            array
+                .execute::<ExtensionArray>(ctx)?
+                .storage_array()
+                .clone()
+        } else {
+            array
+        };
+        if let Some(constant) = storage.as_opt::<Constant>()
+            && matches!(
+                storage.dtype(),
+                DType::Primitive(PType::I64, _) | DType::Extension(_)
+            )
+        {
+            let value = constant
+                .scalar()
+                .value()
+                .ok_or_else(|| vortex_err!("null values unsupported"))?
+                .as_primitive()
+                .cast::<i64>()?
+                .checked_mul(scale)
+                .ok_or_else(|| vortex_err!("timestamp overflow"))?;
+            return Ok(Self::Int(Buffer::full_in(
+                value,
+                storage.len(),
+                ctx.allocator().clone(),
+            )));
+        }
         let values = storage.execute::<PrimitiveArray>(ctx)?;
         if !values.all_valid(ctx)? {
             vortex_bail!("null values unsupported")
@@ -72,19 +102,7 @@ impl Values {
             PType::U8 => Ok(Self::widen::<u8>(&values, ctx)),
             PType::U16 => Ok(Self::widen::<u16>(&values, ctx)),
             PType::U32 => Ok(Self::widen::<u32>(&values, ctx)),
-            PType::I64 if scale == 1 => {
-                // Vortex can materialize constants with the static allocator and
-                // does not expose a buffer's allocator. Only reuse storage when
-                // the session accepts static allocations.
-                let allocator = ctx.allocator();
-                Ok(Self::Int(
-                    if allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
-                        values.into_buffer::<i64>()
-                    } else {
-                        Buffer::copy_from_in(values.as_slice::<i64>(), allocator.clone())
-                    },
-                ))
-            }
+            PType::I64 if scale == 1 => Ok(Self::Int(values.into_buffer::<i64>())),
             PType::I64 => {
                 let mut out = BufferMut::with_capacity_in(values.len(), ctx.allocator().clone());
                 for value in values.as_slice::<i64>() {
@@ -140,9 +158,12 @@ mod tests {
     use std::ptr::null_mut;
     use std::sync::{Arc, Mutex};
     use vortex_array::arrays::StructArray;
-    use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, VarBinViewArray};
+    use vortex_array::arrays::{
+        ConstantArray, DictArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
+    };
     use vortex_array::memory::MemorySessionExt;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_array::{IntoArray, VortexSessionExecute};
     use vortex_buffer::BufferAllocatorRef;
     use vortex_temporal::datetime::{TimeUnit, Timestamp, TimestampOptions};
@@ -187,8 +208,15 @@ mod tests {
             },
             value.clone(),
         );
-        for scalar in [value, timestamp] {
-            let input = ConstantArray::new(scalar, 3).into_array();
+        let storage = ConstantArray::new(value, 3).into_array();
+        let wrapped =
+            ExtensionArray::new(timestamp.dtype().as_extension().clone(), storage.clone())
+                .into_array();
+        for input in [
+            storage,
+            wrapped,
+            ConstantArray::new(timestamp, 3).into_array(),
+        ] {
             let Values::Int(out) = Values::export(input, &mut ctx).unwrap() else {
                 panic!()
             };
@@ -207,6 +235,34 @@ mod tests {
             drop(out);
             assert!(!live());
         }
+    }
+
+    #[test]
+    fn integer_export_borrows_the_page_until_release() {
+        let tracking = Tracking::default();
+        let session = scandal::session::new_scan_session()
+            .with_allocator(BufferAllocatorRef::new(tracking.clone()));
+        let mut ctx = session.create_execution_ctx();
+        let page = ctx.allocator().copy_from([10i64, 20, 30]).freeze();
+        let ptr = page.as_ptr();
+        let input = PrimitiveArray::new(page.slice(1..), Validity::NonNullable).into_array();
+        drop(page);
+        let Values::Int(out) = Values::export(input, &mut ctx).unwrap() else {
+            panic!()
+        };
+        assert_eq!(out.as_ptr(), ptr.wrapping_add(1));
+        assert_eq!(out.as_slice(), &[20, 30]);
+        let live = || {
+            tracking
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|range| range.contains(&(ptr as usize)))
+        };
+        assert!(live());
+        drop(out);
+        assert!(!live());
     }
 
     #[test]
