@@ -1,5 +1,5 @@
 //! Price the installed inputs and order the next strip decision.
-use super::finish::{Order, Test, advise, best, gain, rank};
+use super::finish::{Cost, Order, Test, advise, best, gain, rank};
 use super::*;
 use scandal_core::link::Estimate;
 use smallvec::SmallVec;
@@ -75,14 +75,20 @@ impl Price {
         }
     }
 
-    // A fresh transfer pays one shared startup. A subscriber pays only
-    // the time left on its maker. Keep the exposed wait for companions.
-    fn latency(&self, trip: Trip) -> f64 {
-        trip.delay * (1. / self.spans).max(trip.slots as f64 / self.depth)
+    // Allocate the delay over remaining stretches and the service time
+    // over parallel readers before combining independent inputs.
+    fn components(&self, trip: Trip) -> Cost {
+        Cost {
+            work: trip.work,
+            delay: trip.delay / self.spans,
+            // Every fresh slot pays the full startup. A subscriber only
+            // waits for its maker and takes no additional slot.
+            service: trip.delay * trip.slots as f64 / self.depth,
+        }
     }
 
     fn cost(&self, trip: Trip) -> f64 {
-        trip.work + self.latency(trip)
+        self.components(trip).total()
     }
 
     fn wait(&self, age: u64) -> f64 {
@@ -316,15 +322,15 @@ impl File {
                         }
                         if trip.slots != 0 || trip.delay > 0. {
                             work.add(trip);
-                            step.inputs.push((key, trip.work));
+                            step.inputs.push((key, price.components(trip)));
                         }
                     }
                 }
                 if decode > 0. {
-                    step.inputs.push((column.2.as_ptr() as usize, decode));
+                    step.inputs
+                        .push((column.2.as_ptr() as usize, Cost::work(decode)));
                 }
             }
-            step.wait = price.latency(work);
             work
         };
         let span = &self.strips[i].0;
@@ -368,7 +374,8 @@ impl File {
             ..Test::default()
         };
         let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();
-        charge(&columns, &state.0, &mut delivery);
+        let output = streams.len();
+        streams.push(charge(&columns, &state.0, &mut delivery));
         steps.push(delivery);
         let mut order = rank(&steps, owed);
         advise(&mut steps, &mut order, &mut optional);
@@ -376,7 +383,7 @@ impl File {
         let mut offers = Vec::new();
         let maps: SmallVec<[_; 1]> = self.maps(i).collect();
         let mut pages = SmallVec::<[(usize, usize, usize, Trip); 4]>::new();
-        for (k, &work) in streams.iter().enumerate() {
+        for (k, &work) in streams[..output].iter().enumerate() {
             let id = state.1[k];
             let test = tests.get(id);
             if fields.is_none()
@@ -414,7 +421,9 @@ impl File {
                     trip.work +=
                         map.map_or(0., |(j, k)| maps[j].cold[k].initial_cost(history)) / workers;
                     let cost = if joined {
-                        (price.latency(trip) - steps[head].wait).max(0.)
+                        (price.components(trip).latency()
+                            - price.components(streams[head]).latency())
+                        .max(0.)
                     } else {
                         (price.cost(trip) + history.recipe() / workers) / count
                     };
@@ -558,7 +567,7 @@ impl File {
                         {
                             let page = price.inputs(&input.args, now);
                             if page.slots > 0 {
-                                pages.push((streams.len(), col, j, page));
+                                pages.push((output, col, j, page));
                             }
                         }
                     }
@@ -592,7 +601,7 @@ impl File {
                         page.exclude(a.trip);
                     }
                     if page.slots <= room
-                        && (k != streams.len() || page.work <= payload)
+                        && (k != output || page.work <= payload)
                         && page.rides(survive, left)
                         && let Some(input) = self.inputs[col][j].lock().input.as_ref()
                         // A coarse companion risks its full size even on a hit.
@@ -722,20 +731,31 @@ mod review {
             workers: 1.,
         };
         let mut trip = price.transfer(1., 1);
-        let fresh = price.latency(trip);
+        let fresh = price.components(trip).latency();
         trip.slots = 0;
-        assert_eq!(price.latency(trip), fresh);
+        assert_eq!(price.components(trip).latency(), fresh);
     }
     #[test]
     fn review_unrelated_wait() {
         let flight = Test {
-            wait: 30.,
-            inputs: SmallVec::from_slice(&[(1, 0.)]),
+            inputs: SmallVec::from_slice(&[(
+                1,
+                Cost {
+                    delay: 30.,
+                    ..Default::default()
+                },
+            )]),
             ..Default::default()
         };
         let other = Test {
-            inputs: SmallVec::from_slice(&[(42, 1.)]),
-            wait: 30.,
+            inputs: SmallVec::from_slice(&[(
+                42,
+                Cost {
+                    work: 1.,
+                    delay: 30.,
+                    service: 30.,
+                },
+            )]),
             ..Default::default()
         };
         assert_eq!(
