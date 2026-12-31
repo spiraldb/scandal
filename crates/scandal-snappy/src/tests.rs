@@ -135,33 +135,34 @@ fn mixed_tags_match_bytewise_expansion() -> VortexResult<()> {
 
 #[test]
 fn copy_at_wide_copy_boundary_preserves_prefix_on_error() -> VortexResult<()> {
-    // A 256-byte seed, one inline literal, a COPY_4 and a 60-byte literal.
-    // The copy starts with exactly 64 output bytes and 66 input bytes left.
-    let mut input = vec![193, 2, 240, 255];
-    input.extend(0..=255);
-    input.extend_from_slice(&[0, 99, 15, 64, 0, 0, 0, 236]);
+    // The second tag starts with exactly 68 output and 65 input bytes left.
+    let mut input = vec![192, 1, 240, 63];
+    input.extend(0..64);
+    input.push(236);
     input.extend(0..60);
+    input.extend_from_slice(&[35, 64, 0, 0, 0, 232]);
+    input.extend(0..59);
     let mut out = BufferMut::empty();
     out.extend_from_slice(b"prefix");
-    for offset in [0u32, 258, u32::MAX] {
-        input[263..267].copy_from_slice(&offset.to_le_bytes());
-        assert!(decompress_into(&input, &mut out, 321).is_err());
+    for offset in [0u32, 129, u32::MAX] {
+        input[130..134].copy_from_slice(&offset.to_le_bytes());
+        assert!(decompress_into(&input, &mut out, 192).is_err());
         assert_eq!(&out[..], b"prefix");
     }
-    input[263..267].copy_from_slice(&4u32.to_le_bytes());
-    decompress_into(&input, &mut out, 321)?;
-    assert_eq!(&out[263..267], &[253, 254, 255, 99]);
+    input[130..134].copy_from_slice(&4u32.to_le_bytes());
+    decompress_into(&input, &mut out, 192)?;
+    assert_eq!(&out[130..135], &[56, 57, 58, 59, 56]);
     Ok(())
 }
 
 #[test]
 fn wide_copy_transitions_match_snap() -> VortexResult<()> {
-    // Vary history around 64, the input window around 65 and the copy
+    // Vary history around 64, the input window around 126 and the copy
     // distance around its logical length. COPY_4 consumes five bytes.
     for seed in [63u8, 64, 65] {
         for tail in [58u8, 59, 60] {
-            for distance in [3, 4, 5] {
-                let size = seed + 4 + tail;
+            for distance in [8, 9, 10] {
+                let size = seed + 60 + 9 + tail;
                 let mut input = Vec::new();
                 if size >= 128 {
                     input.extend_from_slice(&[size, 1]);
@@ -170,7 +171,9 @@ fn wide_copy_transitions_match_snap() -> VortexResult<()> {
                 }
                 input.extend_from_slice(&[240, seed - 1]);
                 input.extend(0..seed);
-                input.extend_from_slice(&[15, distance, 0, 0, 0, (tail - 1) << 2]);
+                input.push(236);
+                input.extend(0..60);
+                input.extend_from_slice(&[35, distance, 0, 0, 0, (tail - 1) << 2]);
                 input.extend((0..tail).rev());
                 let expected = Decoder::new()
                     .decompress_vec(&input)
@@ -185,5 +188,36 @@ fn wide_copy_transitions_match_snap() -> VortexResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn copy2_run_stops_at_overlap_or_invalid_offset() -> VortexResult<()> {
+    // A maximal inline literal puts the first full copy in the second slot.
+    // The shorter copy has 68 output bytes and 65 input bytes remaining.
+    let mut input = vec![128, 2, 240, 63];
+    input.extend(0..64);
+    input.push(236);
+    input.extend(0..60);
+    input.extend_from_slice(&[254, 64, 0, 30, 8, 0, 240, 59]);
+    input.extend(0..60);
+    for offset in [8, 7, 1, 188] {
+        input[133] = offset;
+        let expected = Decoder::new()
+            .decompress_vec(&input)
+            .map_err(|e| vortex_err!("{e}"))?;
+        let mut out = BufferMut::empty();
+        decompress_into(&input, &mut out, 256)?;
+        assert_eq!(&out[..], expected);
+    }
+    let mut out = BufferMut::empty();
+    for offset in [0, 189] {
+        input[133] = offset;
+        assert!(decompress_into(&input, &mut out, 256).is_err());
+    }
+    for end in [130, 131, 133, 134] {
+        assert!(decompress_into(&input[..end], &mut out, 256).is_err());
+    }
+    assert!(out.is_empty());
     Ok(())
 }
