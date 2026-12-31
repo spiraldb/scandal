@@ -1,6 +1,8 @@
 # Iceblood host prototype
 
-This adapter targets a clean Iceblood 0.4.2 source tree and local Parquet files on Linux. The host supplies one synchronous reader per file and shares the session and memory budget across workers. It constructs ScanDAL C requests with Vortex expressions, including a live text cutoff. The Rust code in `scandal-iceblood` owns the protobufs and consumes wide scalar results. The C vector exporter supplies string, dictionary, signed integer and unsigned count buffers. Iceblood retains the final sort, group merge and any residual checks. The vector interface currently requires non-null inputs.
+This adapter targets a clean Iceblood 0.4.2 source tree and local Parquet files on Linux. The host supplies one synchronous reader per file and shares the session and memory budget across workers. It constructs ScanDAL C requests with Vortex expressions, including a live text cutoff. The Rust code in `scandal-iceblood` owns the protobufs and consumes wide scalar results. The C vector exporter supplies string, dictionary, signed integer and unsigned count and byte-length buffers. Iceblood retains the final sort, group merge and any residual checks. The vector interface currently requires non-null inputs.
+
+When Iceblood needs only byte lengths, ScanDAL evaluates the nonempty predicate on the original column and projects Vortex `byte_length`. Iceblood feeds a reusable slice of the requested size to its measured string table. The slice also represents values longer than the table’s 4096-byte cache limit. Character lengths and residual text checks use ordinary text export. The `measured_rows` trace counts lengths delivered across all measured columns.
 
 ## Build and verify
 

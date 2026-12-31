@@ -25,7 +25,7 @@ queries = run.queries(SimpleNamespace(data=args.data, workers=args.workers, form
                                       suite="clickbench"), None)
 
 
-def query(binary, sql, key=None, *, options=()):
+def query(binary, sql, key=None, *, options=(), expected_files=files):
     result = subprocess.run([binary, "--no-init", "--workers", str(args.workers), *options, sql],
                             capture_output=True, timeout=180,
                             env={**os.environ, "SCANDAL_TRACE": "1"})
@@ -46,9 +46,9 @@ def query(binary, sql, key=None, *, options=()):
         max_passes = 2 if key in ("C23", "unordered C17") else 1
         may_prune = key in {"ordered page", "C17", "C19", "C23", "C24", "C25", "C26",
                             "C36", "C37", "C38", "C39", "C40", "C41", "C42", "first page"}
-        if (not paths or any(len(v) > max_passes for v in passes.values()) or not set(paths) <= set(files)
+        if (not paths or any(len(v) > max_passes for v in passes.values()) or not set(paths) <= set(expected_files)
                 or any(int(v) == 0 for r in records for v in r[:2])
-                or (not may_prune and set(paths) != set(files))):
+                or (not may_prune and set(paths) != set(expected_files))):
             raise AssertionError(f"missing ScanDAL work: {result.stderr!r}")
         counts = dict(zip(("reads", "bytes", "batches", "exported_rows"),
                           (sum(int(r[i]) for r in records) for i in range(4))))
@@ -76,7 +76,11 @@ def query(binary, sql, key=None, *, options=()):
         counts["dictionary_rows"] = sum(int(r[1]) for r in dictionaries)
         counts["weighted_rows"] = sum(map(int, re.findall(rb"scandal weighted_rows=(\d+)", result.stderr)))
         counts["entries"] = sum(int(r[2]) for r in dictionaries)
-        if key in ("C18", "C27") and not 0 < counts["entries"] < counts["dictionary_rows"]:
+        counts["measured_rows"] = sum(map(int, re.findall(rb"scandal measured_rows=(\d+)", result.stderr)))
+        if key == "C27" and (not 0 < counts["measured_rows"] == counts["exported_rows"]
+                            or counts["dictionary_rows"]):
+            raise AssertionError(f"expected byte lengths for every surviving URL: {counts}")
+        if key == "C18" and not 0 < counts["entries"] < counts["dictionary_rows"]:
             raise AssertionError(f"{key}: expected repeated dictionary values: {counts}")
         if key in ("C2", "C3", "C29", "mixed totals"):
             if (sorted(pathlib.Path(os.fsdecode(p)).name for _, p in totals) != sorted(paths)
@@ -114,7 +118,27 @@ def unordered_groups(source):
             raise AssertionError(f"incomplete group: {(user, phrase, count)}")
 
 
+def check_lengths(directory):
+    # Use Iceblood's writer so this fixture needs no Python Parquet dependency.
+    values = ["", "é", "é", "abc", "x" * 4096, "💡" * 1025]
+    rows = ", ".join(f"({i}, '{v}')" for i, v in enumerate(values))
+    path = pathlib.Path(directory) / "lengths.parquet"
+    query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) TO '{path}' (FORMAT PARQUET)")
+    for expr, predicate, measured in [
+        ("STRLEN(s)", "", len(values)),
+        ("STRLEN(s)", " WHERE s <> ''", len(values) - 1),
+        ("LENGTH(s)", "", 0),
+        ("STRLEN(s)", " WHERE s LIKE '%é%'", 0),
+    ]:
+        sql = f'SELECT i, {expr} FROM "{path}"{predicate} ORDER BY i'
+        expected = query(args.native, sql)
+        actual, counts = query(args.patched, sql, "length fixture", expected_files=[path.name])
+        if actual != expected or counts["measured_rows"] != measured:
+            raise AssertionError(f"{expr}{predicate}: {actual!r} != {expected!r}, {counts}")
+
+
 with tempfile.TemporaryDirectory() as directory:
+    check_lengths(directory)
     for name in files:
         item = args.data / "parquet" / name
         (pathlib.Path(directory) / item.name).symlink_to(item.resolve(strict=True))
