@@ -24,7 +24,7 @@ mod scratch;
 mod sums;
 pub(crate) use scratch::GroupScratch;
 
-use crate::kernel::project::Evaluated;
+use crate::kernel::project::{Evaluated, Values};
 use dense::try_integer_groups;
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
@@ -68,8 +68,6 @@ use crate::plan::AggRequest;
 use crate::plan::BoundFieldExt;
 #[cfg(test)]
 use crate::plan::TotalOrderFloatExtremum;
-
-type Values<'a> = dyn FnMut(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Evaluated> + 'a;
 
 fn output_dtype(req: &AggRequest) -> VortexResult<DType> {
     req.partial_dtype().ok_or_else(|| {
@@ -181,21 +179,21 @@ pub fn eval_group_by_chunk_with_policy(
     )
 }
 
-fn eval_group_by_chunk_inner(
+fn eval_group_by_chunk_inner<E: From<vortex_error::VortexError>>(
     batch: &ArrayRef,
     keys: &[BoundExpression],
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
     scratch: &mut GroupScratch,
-    values: &mut Values<'_>,
+    values: &mut Values<'_, E>,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> Result<ArrayRef, E> {
     let n = batch.len();
     if keys.is_empty() {
-        vortex_bail!("grouped aggregation requires at least one key");
+        return Err(vortex_err!("grouped aggregation requires at least one key").into());
     }
     if n == 0 {
-        return build_empty_group_batch(keys, aggs);
+        return build_empty_group_batch(keys, aggs).map_err(E::from);
     }
 
     // A minute ordinal is a lossless key. Use its small integer domain
@@ -258,16 +256,17 @@ fn eval_group_by_chunk_inner(
                 Ok(key)
             }
         })
-        .collect::<VortexResult<_>>()?;
+        .collect::<Result<_, E>>()?;
 
     // Peel constant keys when multiple keys are present so remaining key(s) still hit the
     // single-key `Dict` / `Boolean` / `Constant` / `Primitive` fast paths (e.g. ClickBench Q34:
     // `GROUP BY 1, "URL"`).
     if key_arrays.iter().any(|k| k.is::<Constant>()) {
-        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, policy, scratch, ctx);
+        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, policy, scratch, ctx)
+            .map_err(E::from);
     }
 
-    eval_group_by_key_arrays(batch, key_arrays, aggs, policy, scratch, ctx)
+    eval_group_by_key_arrays(batch, key_arrays, aggs, policy, scratch, ctx).map_err(E::from)
 }
 
 fn eval_group_by_with_constant_keys(

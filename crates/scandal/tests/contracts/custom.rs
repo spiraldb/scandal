@@ -5,6 +5,7 @@ use scandal::plan::{
     ScalarFnId, ScalarFnVTable,
 };
 use vortex_array::arrays::{DictArray, ScalarFnArray};
+use vortex_array::arrays::{ListViewArray, RunEnd};
 use vortex_array::dtype::PType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -12,6 +13,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{AnyColumnar, ArrayRef, require_input};
 use vortex_buffer::BitBufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_expr::pack;
 use vortex_session::registry::CachedId;
 
 mod aggregate;
@@ -224,20 +226,101 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
 
 #[test]
 fn grouped_lazy_dictionary_skips_unreferenced_divisor() -> VortexResult<()> {
-    let values = ScalarFnArray::try_new(
-        DuckDbCheckedDiv.bind(CheckedDivOpts {
-            dividend: 10,
-            gt_threshold: 3,
-        }),
-        [PrimitiveArray::from_iter([0i64, 2, 5]).into_array()],
-    )?;
     let codes = PrimitiveArray::from_iter([1u32, 2, 1, 2]);
-    let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
+    let dict = DictArray::try_new(codes.into_array(), checked_values()?)?;
     let plan = group(vec![ColumnPlan::resident(dict.into_array())]);
     let emit = Emit::grouped_aggregate(vec![col("a").bind(plan.dtype())?], vec![])?;
     let (rows, _) = run(plan, emit, None, Wanted::All);
     for value in [false, true] {
         assert!(rows.contains(&vec![Scalar::from(value)]));
+    }
+    Ok(())
+}
+
+fn checked_values() -> VortexResult<ArrayRef> {
+    Ok(ScalarFnArray::try_new(
+        DuckDbCheckedDiv.bind(CheckedDivOpts {
+            dividend: 10,
+            gt_threshold: 3,
+        }),
+        [PrimitiveArray::from_iter([0i64, 2, 5]).into_array()],
+    )?
+    .into_array())
+}
+
+#[test]
+fn dropped_divisor_is_unreachable_in_keys_and_projections() -> VortexResult<()> {
+    let codes = PrimitiveArray::from_iter([0u32, 1, 2, 1, 2]);
+    let dict = DictArray::try_new(codes.into_array(), checked_values()?)?;
+    let outer = DictArray::try_new(
+        PrimitiveArray::from_iter([0u32, 3, 4, 1, 2]).into_array(),
+        dict.clone().into_array(),
+    )?;
+    let plan = group(vec![
+        ColumnPlan::resident(dict.into_array()),
+        ints(0..5),
+        ColumnPlan::resident(outer.into_array()),
+    ]);
+    let nested = pack([("k", col("a"))], Nullability::NonNullable);
+    let keep = gt(col("b"), lit(0i64));
+    for expr in [col("a"), nested.clone(), col("c")] {
+        let emit = Emit::grouped_aggregate(vec![expr.bind(plan.dtype())?], vec![])?;
+        let (rows, _) = run(plan.clone(), emit, Some(keep.clone()), Wanted::All);
+        let keys = rows
+            .into_iter()
+            .map(|row| {
+                if row[0].dtype().is_struct() {
+                    row[0].as_struct().field("k").unwrap()
+                } else {
+                    row[0].clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        for value in [false, true] {
+            assert!(keys.contains(&Scalar::from(value)));
+        }
+    }
+    let emit = Emit::Project(nested.bind(plan.dtype())?);
+    let (rows, _) = run(plan, emit, Some(keep), Wanted::All);
+    assert_eq!(
+        rows,
+        [true, false, true, false].map(|v| vec![Scalar::from(v)])
+    );
+    Ok(())
+}
+
+#[test]
+fn projections_skip_unused_runs_and_list_elements() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let runs = RunEnd::try_new_offset_length(
+        PrimitiveArray::from_iter([1u32, 2, 3]).into_array(),
+        checked_values()?,
+        1,
+        2,
+        &mut ctx,
+    )?;
+    let lists = ListViewArray::try_new(
+        checked_values()?,
+        PrimitiveArray::from_iter([2u32, 1]).into_array(),
+        PrimitiveArray::from_iter([1u32, 1]).into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+    let plan = group(vec![
+        ColumnPlan::resident(runs.into_array()),
+        ColumnPlan::resident(lists.into_array()),
+    ]);
+    let emit = Emit::Project(
+        pack([("r", col("a")), ("l", col("b"))], Nullability::NonNullable).bind(plan.dtype())?,
+    );
+    let (rows, _) = run(plan, emit, None, Wanted::All);
+    assert_eq!(rows.len(), 2);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row[0], Scalar::from(i == 0));
+        assert_eq!(
+            row[1].as_list().elements().unwrap(),
+            vec![Scalar::from(i == 1)]
+        );
     }
     Ok(())
 }
