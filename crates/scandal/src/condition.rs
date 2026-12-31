@@ -262,6 +262,51 @@ impl Conditions {
         Ok(Self(conditions, watch))
     }
 
+    /// A filter and a live bound can each admit entries but share none.
+    /// Only the current decision may use this joint proof.
+    pub(crate) fn excludes_dictionary(
+        &self,
+        test: &Condition,
+        dict: &Dictionary,
+        ctx: &mut ExecutionCtx,
+    ) -> bool {
+        let [field] = &test.fields[..] else {
+            return false;
+        };
+        if field.dtype.is_struct() || test.can_fail() || test.expands {
+            return false;
+        }
+        self.iter().any(|hint| {
+            if !hint.is_advice()
+                || hint.local()
+                || hint.decided_by() != Some(&field.path)
+                || hint.input.columns != test.input.columns
+            {
+                return false;
+            }
+            let bound = hint.proofs();
+            if !bound.is_usable || self.iter().any(Condition::can_fail) {
+                return false;
+            }
+            let filter = test.proofs();
+            // Null codes have no entry. Every nullable ancestor is a
+            // separate way for a row to escape an entry-only proof.
+            if (0..filter.nulls.len()).any(|i| {
+                test.null_passes(&filter, i, ctx) != Some(false)
+                    && hint.null_passes(&bound, i, ctx) != Some(false)
+            }) {
+                return false;
+            }
+            let Ok(Some((left, _))) = dict.mask(test, &filter, ctx) else {
+                return false;
+            };
+            let Ok(Some((right, _))) = dict.mask(hint, &bound, ctx) else {
+                return false;
+            };
+            (&left.mask & &right.mask).all_false()
+        })
+    }
+
     /// One more test, before those that are there.
     pub(crate) fn precede(
         &mut self,
