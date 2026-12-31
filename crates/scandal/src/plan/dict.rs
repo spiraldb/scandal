@@ -4,8 +4,13 @@ use std::sync::Arc;
 
 use crate::decode::{Arrived, scope::Scope};
 use crate::kernel::RowSet;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::filter::FilterArraySlotsExt;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
-use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, ScalarFn};
+use vortex_array::arrays::{
+    Chunked, ChunkedArray, ConstantArray, Dict, DictArray, Filter, PrimitiveArray, ScalarFn,
+};
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::FieldMask;
@@ -287,11 +292,26 @@ impl Dictionary {
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
     }
 
-    pub fn checked(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        checked_codes(codes, self.array.len(), ctx)
+    /// Join indices to the entries. `encoded` leaves a page that checks its
+    /// own lookups for [`checked_dict`]. All other indices are checked here.
+    pub fn bind(
+        &self,
+        codes: ArrayRef,
+        encoded: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let encoded = encoded
+            && checks_lookups(&codes, ctx)
+            && !self.array.is_empty()
+            && !self.array.is::<ScalarFn>();
+        self.select(if encoded {
+            codes
+        } else {
+            checked_codes(codes, self.array.len(), ctx)?
+        })
     }
 
-    pub fn select(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
+    fn select(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
         if self.array.is_empty() {
             return Ok(ConstantArray::new(
                 Scalar::null(self.array.dtype().as_nullable()),
@@ -389,11 +409,44 @@ thread_local! {
     static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether the indices are still pages of a registered encoding.
+pub(crate) fn checks_lookups(codes: &ArrayRef, ctx: &ExecutionCtx) -> bool {
+    if let Some(chunks) = codes.as_opt::<Chunked>() {
+        return chunks.iter_chunks().all(|a| checks_lookups(a, ctx));
+    }
+    match codes.as_opt::<Filter>() {
+        Some(filter) => checks_lookups(filter.child(), ctx),
+        None => crate::session::is_index_page(ctx.session(), codes.encoding_id()),
+    }
+}
+
+/// Decode and check indices that are still a page, for any consumer other
+/// than the lookup of a test.
+pub(crate) fn checked_dict(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    if let Some(chunks) = array.as_opt::<Chunked>() {
+        let chunks = chunks.iter_chunks().map(|a| checked_dict(a.clone(), ctx));
+        let chunks = chunks.collect::<VortexResult<Vec<_>>>()?;
+        return Ok(ChunkedArray::try_new(chunks, array.dtype().clone())?.into_array());
+    }
+    let Some(dict) = array.as_opt::<Dict>() else {
+        return Ok(array);
+    };
+    if !checks_lookups(dict.codes(), ctx) {
+        return Ok(array);
+    }
+    let codes = checked_codes(dict.codes().clone(), dict.values().len(), ctx)?;
+    Ok(DictArray::try_new(codes, dict.values().clone())?.into_array())
+}
+
 #[expect(
     clippy::unnecessary_cast,
     reason = "The same expression is expanded for every integer width, including u64."
 )]
-fn checked_codes(codes: ArrayRef, len: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+pub(crate) fn checked_codes(
+    codes: ArrayRef,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     vortex_ensure!(
         codes.dtype().is_int(),
         "expected integer dictionary indices"

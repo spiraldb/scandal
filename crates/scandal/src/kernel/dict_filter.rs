@@ -3,7 +3,7 @@
 
 //! Pure synchronous zero-I/O bitset gather kernel for dictionary-encoded filter codes.
 
-use crate::plan::BoundFieldExt;
+use crate::plan::{BoundFieldExt, checks_lookups};
 use std::sync::OnceLock;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
@@ -201,7 +201,7 @@ pub fn eval_codes_mask<'a>(
         return Ok(Mask::from_buffer(hits.freeze()));
     }
     if let Entries::Dictionary(domain) = entries
-        && !codes.is::<Primitive>()
+        && checks_lookups(codes, exec_ctx)
     {
         let values = domain
             .array
@@ -251,7 +251,7 @@ fn compare_values<T: Copy>(
 
 /// A lone passing or failing entry turns every lookup into a comparison.
 /// Bound the search by the number of probes across the whole input.
-pub(crate) fn single_exception(mask: &Mask, probes: usize) -> Option<(usize, bool)> {
+fn single_exception(mask: &Mask, probes: usize) -> Option<(usize, bool)> {
     if mask.len().div_ceil(64) > probes {
         return None;
     }
@@ -269,7 +269,7 @@ pub(crate) fn single_exception(mask: &Mask, probes: usize) -> Option<(usize, boo
 }
 
 /// Expand a word at a time so each probe is a single byte load.
-pub(crate) fn expand_entries(bits: &BitBuffer) -> Vec<bool> {
+fn expand_entries(bits: &BitBuffer) -> Vec<bool> {
     let len = bits.len();
     // iter_padded includes a remainder word even for an exact multiple.
     let mut hits = Vec::with_capacity((len / 64 + 1) * 64);

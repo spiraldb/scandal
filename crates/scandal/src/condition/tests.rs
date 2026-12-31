@@ -1361,9 +1361,8 @@ fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
         &mut ctx,
     )?
     .into_array();
-    let checked = dict.checked(codes, &mut ctx)?;
-    assert!(checked.is::<RunEnd>());
-    let array = dict.select(checked)?;
+    let array = dict.bind(codes, false, &mut ctx)?;
+    assert!(array.as_::<Dict>().codes().is::<RunEnd>());
     for expr in [is_null(col("a")), not(is_null(col("a")))] {
         let filter = expr.bind(&dtype)?;
         let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;

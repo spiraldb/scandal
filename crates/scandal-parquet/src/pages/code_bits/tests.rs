@@ -1,32 +1,22 @@
-#![cfg(test)]
-//! A scalar writer and oracle independent of the hybrid unpackers.
-use scandal::destination::{IndexSink, IndexStream};
-use scandal_parquet::HybridRleDecoder;
-use vortex_buffer::{BitBuffer, BufferAllocatorRef};
-use vortex_error::VortexResult;
-use vortex_mask::Mask;
+//! Every width, run shape and selection against a scalar oracle, with and
+//! without the vector lookup.
+use super::*;
 
-// Decline the packed-run hook even on AVX2 hosts.
-#[derive(Debug)]
-struct Blocks;
-
-impl IndexStream for Blocks {
-    fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
-        HybridRleDecoder.write(page, count, &mut Forward(sink))
-    }
-}
-
-struct Forward<'a>(&'a mut dyn IndexSink);
-impl IndexSink for Forward<'_> {
-    fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
-        self.0.repeat(index, count)
-    }
-    fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
-        self.0.indices(indices)
-    }
-    fn skip_unselected(&mut self, count: usize) -> bool {
-        self.0.skip_unselected(count)
-    }
+/// Both routes must agree. Say how many codes the vector lookup handled.
+fn decode(page: &[u8], rows: &Mask, entries: &Mask) -> VortexResult<(BitBuffer, usize)> {
+    let alloc = BufferAllocatorRef::static_ref();
+    let bits = entries.to_bit_buffer();
+    VECTOR.set(0);
+    let result = filter(page, rows, bits.as_view(), alloc)?;
+    let vectored = VECTOR.take();
+    let portable = if rows.all_true() {
+        collect::<true>(page, rows, bits.as_view(), false, alloc)?
+    } else {
+        collect::<false>(page, rows, bits.as_view(), false, alloc)?
+    };
+    assert_eq!(VECTOR.take(), 0);
+    assert_eq!(result, portable);
+    Ok((result, vectored))
 }
 
 const RATES: [usize; 5] = [0, 1, 500, 999, 1000];
@@ -89,15 +79,11 @@ fn page(width: u8, n: usize, mix: usize) -> VortexResult<(Vec<u8>, Vec<usize>)> 
 
 #[test]
 fn differential_code_masks() -> VortexResult<()> {
-    let alloc = BufferAllocatorRef::static_ref();
     for width in 0..=32 {
         let dict = (1usize << width).min(1000);
         for mix in 0..3 {
             for n in [0, 1, 63, 64, 65, 255, 256, 257, 1031] {
                 let (bytes, codes) = page(width, n, mix)?;
-                let decode = |page: &[u8], rows: &Mask, entries: &Mask| {
-                    HybridRleDecoder.filter_codes(page, rows, entries, alloc)
-                };
                 if n > 0 && width > 0 {
                     assert!(
                         decode(
@@ -112,11 +98,12 @@ fn differential_code_masks() -> VortexResult<()> {
                     let entries = mask(dict, rate, n);
                     for fraction in RATES {
                         let rows = mask(n, fraction, usize::from(width));
-                        let actual = decode(&bytes[1..], &rows, &entries)?;
-                        assert_eq!(
-                            actual,
-                            Blocks.filter_codes(&bytes[1..], &rows, &entries, alloc)?
-                        );
+                        let (actual, vectored) = decode(&bytes[1..], &rows, &entries)?;
+                        // A page of packed runs alone uses one lookup for all codes.
+                        if mix == 1 {
+                            let narrow = vector() && (1..=8).contains(&width);
+                            assert_eq!(vectored, if narrow { n } else { 0 });
+                        }
                         let expected = codes
                             .iter()
                             .zip(rows.iter())
@@ -140,18 +127,13 @@ fn differential_code_masks() -> VortexResult<()> {
         }
     }
     for bytes in [&[][..], &[33], &[1, 0], &[1, 0x80], &[2, 2, 4], &[8, 2, 1]] {
-        assert!(
-            HybridRleDecoder
-                .filter_codes(bytes, &Mask::AllTrue(2), &Mask::AllFalse(1), alloc)
-                .is_err()
-        );
+        assert!(decode(bytes, &Mask::AllTrue(2), &Mask::AllFalse(1)).is_err());
     }
     Ok(())
 }
 
 #[test]
 fn bitmap_loads_at_domain_edges() -> VortexResult<()> {
-    let alloc = BufferAllocatorRef::static_ref();
     for width in [3, 7, 8, 9, 12, 17, 24] {
         let (bytes, codes) = page(width, 257, 1)?;
         let domain = 1usize << width;
@@ -161,7 +143,8 @@ fn bitmap_loads_at_domain_edges() -> VortexResult<()> {
                     BitBuffer::collect_bool(n + offset, |i| i % 3 != 1).slice(offset..),
                 );
                 let rows = Mask::from_indices(codes.len(), [0, 1, 31, 63, 64, 65, 128, 191, 256]);
-                let actual = HybridRleDecoder.filter_codes(&bytes[1..], &rows, &entries, alloc)?;
+                let (actual, vectored) = decode(&bytes[1..], &rows, &entries)?;
+                assert_eq!(vectored != 0, vector() && width <= 8);
                 assert!(
                     actual.iter().eq(codes
                         .iter()

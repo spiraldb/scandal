@@ -5,30 +5,46 @@ use vortex_buffer::{
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{IndexSink, IndexStream, selected};
+use scandal::destination::{IndexSink, selected, selects};
 
+use super::hybrid_codes::{CodeSink, HybridRleDecoder};
+
+#[cfg(test)]
+mod tests;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+#[cfg(test)]
+thread_local! {
+    /// Codes that the vector kernel looked up.
+    static VECTOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn vector() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 pub(super) fn filter(
-    stream: &impl IndexStream,
     page: &[u8],
     selection: &Mask,
     entries: BitBufferView<'_>,
     alloc: &BufferAllocatorRef,
 ) -> VortexResult<BitBuffer> {
     if selection.all_true() {
-        collect::<true>(stream, page, selection, entries, alloc)
+        collect::<true>(page, selection, entries, vector(), alloc)
     } else {
-        collect::<false>(stream, page, selection, entries, alloc)
+        collect::<false>(page, selection, entries, vector(), alloc)
     }
 }
 
 fn collect<const FULL: bool>(
-    stream: &impl IndexStream,
     page: &[u8],
     selection: &Mask,
     entries: BitBufferView<'_>,
+    vector: bool,
     alloc: &BufferAllocatorRef,
 ) -> VortexResult<BitBuffer> {
     let len = selection.true_count();
@@ -37,15 +53,12 @@ fn collect<const FULL: bool>(
         entries,
         pending: 0,
         open: 0,
-        #[cfg(target_arch = "x86_64")]
-        padded: Vec::new(),
-        #[cfg(target_arch = "x86_64")]
-        vector: is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2"),
+        vector,
         row: 0,
         written: 0,
         words: BufferMut::zeroed_in(len.div_ceil(64), alloc.clone()),
     };
-    stream.write_to(page, selection.len(), &mut sink)?;
+    HybridRleDecoder::decode_stream(page, selection.len(), &mut sink)?;
     sink.flush();
     vortex_ensure!(
         sink.row == selection.len() && sink.written == len,
@@ -61,9 +74,7 @@ struct Bits<'a, const FULL: bool> {
     entries: BitBufferView<'a>,
     pending: u64,
     open: usize,
-    #[cfg(target_arch = "x86_64")]
-    padded: Vec<u8>,
-    #[cfg(target_arch = "x86_64")]
+    /// The processor has AVX2 and BMI2.
     vector: bool,
     row: usize,
     written: usize,
@@ -72,14 +83,13 @@ struct Bits<'a, const FULL: bool> {
 
 impl<const FULL: bool> IndexSink for Bits<'_, FULL> {
     fn skip_unselected(&mut self, count: usize) -> bool {
-        if !FULL
+        let skip = !FULL
             && count <= self.selection.len() - self.row
-            && selected(self.selection, self.row, count) == 0
-        {
+            && !selects(self.selection, self.row, count);
+        if skip {
             self.row += count;
-            return true;
         }
-        false
+        skip
     }
 
     #[inline(always)]
@@ -104,9 +114,34 @@ impl<const FULL: bool> IndexSink for Bits<'_, FULL> {
         Ok(())
     }
 
+    fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
+        vortex_ensure!(
+            indices.len() <= self.selection.len() - self.row,
+            "too many dictionary indices"
+        );
+        let entries = self.entries;
+        let hits = |start: usize, n: usize| {
+            let block = &indices[start..start + n];
+            let test = |i| {
+                // SAFETY: collect_bool_word visits 0..n.
+                let code = unsafe { *block.get_unchecked(i) } as usize;
+                code < entries.len() && entries.value(code)
+            };
+            if n == 64 {
+                collect_bool_word(64, test)
+            } else {
+                collect_bool_word(n, test)
+            }
+        };
+        self.append_words(indices.len(), hits, extract);
+        Ok(())
+    }
+}
+
+impl<const FULL: bool> CodeSink for Bits<'_, FULL> {
     #[cfg(target_arch = "x86_64")]
     fn packed(&mut self, bytes: &[u8], width: usize, count: usize) -> VortexResult<bool> {
-        if !self.vector || !(1..=24).contains(&width) {
+        if !self.vector || !(1..=8).contains(&width) {
             return Ok(false);
         }
         vortex_ensure!(
@@ -117,17 +152,10 @@ impl<const FULL: bool> IndexSink for Bits<'_, FULL> {
             "invalid packed block"
         );
         // SAFETY: features checked at page entry, run length checked above.
-        Ok(unsafe { self.vector_run(bytes, width, count) })
-    }
-
-    fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
-        vortex_ensure!(
-            indices.len() <= self.selection.len() - self.row,
-            "too many dictionary indices"
-        );
-        let entries = self.entries;
-        self.append_block(indices, |i| i < entries.len() && entries.value(i));
-        Ok(())
+        unsafe { self.vector_run(bytes, width, count) };
+        #[cfg(test)]
+        VECTOR.set(VECTOR.get() + count);
+        Ok(true)
     }
 }
 
@@ -164,25 +192,6 @@ impl<const FULL: bool> Bits<'_, FULL> {
         self.words[word + 1..self.open].fill(u64::MAX);
         self.pending = (1u64 << (end % 64)) - 1;
     }
-
-    fn append_block(&mut self, indices: &[u32], lookup: impl Fn(usize) -> bool) {
-        self.append_words(
-            indices.len(),
-            |start, n, _| {
-                let block = &indices[start..start + n];
-                let test = |i| {
-                    // SAFETY: collect_bool_word visits 0..n.
-                    lookup(unsafe { *block.get_unchecked(i) } as usize)
-                };
-                if n == 64 {
-                    collect_bool_word(64, test)
-                } else {
-                    collect_bool_word(n, test)
-                }
-            },
-            extract,
-        )
-    }
 }
 
 // Parallel bit compression (Hacker's Delight, section 7-4). In each
@@ -209,7 +218,7 @@ impl<const FULL: bool> Bits<'_, FULL> {
     fn append_words(
         &mut self,
         count: usize,
-        hits: impl Fn(usize, usize, u64) -> u64,
+        hits: impl Fn(usize, usize) -> u64,
         compact: impl Fn(u64, u64) -> u64,
     ) {
         self.flush();
@@ -221,7 +230,7 @@ impl<const FULL: bool> Bits<'_, FULL> {
             for i in (0..count).step_by(64) {
                 let n = (count - i).min(64);
                 let rows = u64::MAX >> (64 - n);
-                let word = hits(i, n, rows) & rows;
+                let word = hits(i, n) & rows;
                 splice_word_at_bit(words, written, word);
                 written += n;
             }
@@ -229,7 +238,7 @@ impl<const FULL: bool> Bits<'_, FULL> {
             let rows = v.bit_buffer().as_view().slice(start..self.row);
             for (i, mask) in rows.chunks().iter_padded().enumerate() {
                 if mask != 0 {
-                    let word = hits(i * 64, (count - i * 64).min(64), mask);
+                    let word = hits(i * 64, (count - i * 64).min(64));
                     splice_word_at_bit(words, written, compact(word, mask));
                     written += mask.count_ones() as usize;
                 }

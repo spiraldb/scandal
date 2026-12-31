@@ -9,11 +9,16 @@ use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_buffer::{BufferMut, collect_bool_words_avx2};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 
-use crate::plan::{CompareOperator, FloatOrder};
+use scandal::plan::{CompareOperator, FloatOrder};
+
+#[cfg(test)]
+thread_local! {
+    static EQUALITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Apply one comparison or the conjunction of two comparisons (a range).
 /// Each bound has the value from the page on the left.
-pub fn compare_plain<T: NativePType>(
+pub(crate) fn compare_plain<T: NativePType>(
     bytes: &[u8],
     first: (CompareOperator, T),
     second: Option<(CompareOperator, T)>,
@@ -34,6 +39,8 @@ pub fn compare_plain<T: NativePType>(
             && matches!(width, 4 | 8)
             && is_x86_feature_detected!("avx2")
         {
+            #[cfg(test)]
+            EQUALITY.set(EQUALITY.get() + 1);
             // SAFETY: AVX2 is available and each integer is a full 32- or 64-bit lane.
             return Ok(unsafe { equality(bytes, bound, first.0 == CompareOperator::NotEq, alloc) });
         }
@@ -186,7 +193,7 @@ fn pack<T: NativePType>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ArrayExprExt;
+    use scandal::ArrayExprExt;
     use vortex_array::arrays::bool::BoolArrayExt;
     use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -222,6 +229,7 @@ mod tests {
                             alloc,
                         )?;
                         let pred = op.to_predicate::<$t>();
+                        EQUALITY.set(0);
                         let single = compare_plain(
                             slice,
                             (op, 1 as $t),
@@ -229,6 +237,13 @@ mod tests {
                             FloatOrder::TotalOrder,
                             alloc,
                         )?;
+                        #[cfg(target_arch = "x86_64")]
+                        assert_eq!(
+                            EQUALITY.take() == 1,
+                            matches!(op, Eq | NotEq)
+                                && size_of::<$t>() >= 4
+                                && is_x86_feature_detected!("avx2")
+                        );
                         assert!(
                             single.iter().eq(values
                                 .into_iter()
@@ -261,7 +276,7 @@ mod tests {
 
     #[test]
     fn float_orders_match_vortex() -> VortexResult<()> {
-        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
         macro_rules! check {
             ($t:ty) => {{
                 let values = [

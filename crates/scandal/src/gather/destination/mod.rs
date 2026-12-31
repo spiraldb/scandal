@@ -10,11 +10,10 @@
 //!   ordinary decode for missing codes or unsupported layouts.
 use std::fmt::Debug;
 
-use vortex_buffer::{BitBuffer, BufferAllocatorRef, BufferMut, ByteBuffer};
+use vortex_buffer::{BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
-mod bits;
 mod column;
 pub(crate) use column::Column;
 mod packed;
@@ -26,13 +25,7 @@ mod tests;
 /// An ordered stream of indices. The format supplies runs or unpacked
 /// blocks. The destination decides the width, conversion and selection.
 pub trait IndexSink {
-    /// Consume a complete run of LSB-first fixed-width codes, or return
-    /// false without advancing to request decoded blocks instead.
-    fn packed(&mut self, _bytes: &[u8], _width: usize, _count: usize) -> VortexResult<bool> {
-        Ok(false)
-    }
-
-    /// Advance past a packed block if none of its rows are needed.
+    /// Advance past a block if none of its rows are needed.
     /// Returning false leaves the cursor unchanged.
     fn skip_unselected(&mut self, _count: usize) -> bool {
         false
@@ -44,43 +37,6 @@ pub trait IndexSink {
 
 pub trait IndexStream: Debug + Send + Sync + 'static {
     fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()>;
-
-    /// A concrete decoder can inline the sink for the whole stream.
-    fn write_to(&self, page: &[u8], count: usize, sink: &mut impl IndexSink) -> VortexResult<()>
-    where
-        Self: Sized,
-    {
-        self.write(page, count, sink)
-    }
-
-    /// One bit per selected code, in source order. Use Mask::AllTrue(count)
-    /// for the whole stream. As in eval_codes_mask, invalid codes never match.
-    fn filter_codes(
-        &self,
-        page: &[u8],
-        selection: &Mask,
-        entries: &Mask,
-        alloc: &BufferAllocatorRef,
-    ) -> VortexResult<BitBuffer>
-    where
-        Self: Sized,
-    {
-        self.filter_bits(page, selection, entries.to_bit_buffer().as_view(), alloc)
-    }
-
-    /// Borrow the dictionary's Boolean array without recounting its bits.
-    fn filter_bits(
-        &self,
-        page: &[u8],
-        selection: &Mask,
-        entries: vortex_buffer::BitBufferView<'_>,
-        alloc: &BufferAllocatorRef,
-    ) -> VortexResult<BitBuffer>
-    where
-        Self: Sized,
-    {
-        bits::filter(self, page, selection, entries, alloc)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -205,22 +161,12 @@ struct Indexed<'a, T, F> {
 impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_, T, F> {
     fn skip_unselected(&mut self, count: usize) -> bool {
         let dest = &mut self.dest;
-        let Mask::Values(values) = dest.selection else {
-            return false;
-        };
-        if count > dest.selection.len() - dest.row
-            || values
-                .bit_buffer()
-                .as_view()
-                .slice(dest.row..dest.row + count)
-                .chunks()
-                .iter_padded()
-                .any(|w| w != 0)
-        {
-            return false;
+        let skip =
+            count <= dest.selection.len() - dest.row && !selects(dest.selection, dest.row, count);
+        if skip {
+            dest.row += count;
         }
-        dest.row += count;
-        true
+        skip
     }
 
     fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
@@ -244,7 +190,22 @@ impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_
     }
 }
 
-fn selected(selection: &Mask, row: usize, count: usize) -> usize {
+/// Whether any of the `count` rows from `row` is selected. Stops at the first.
+#[inline]
+pub fn selects(selection: &Mask, row: usize, count: usize) -> bool {
+    match selection {
+        Mask::AllTrue(_) => count != 0,
+        Mask::AllFalse(_) => false,
+        Mask::Values(v) => {
+            let rows = v.bit_buffer().as_view().slice(row..row + count);
+            rows.chunks().iter_padded().any(|word| word != 0)
+        }
+    }
+}
+
+/// The number of selected rows among the `count` rows from `row`.
+#[inline]
+pub fn selected(selection: &Mask, row: usize, count: usize) -> usize {
     match selection {
         Mask::AllTrue(_) => count,
         Mask::AllFalse(_) => 0,

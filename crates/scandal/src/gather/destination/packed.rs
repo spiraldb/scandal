@@ -98,7 +98,7 @@ impl Packed {
         let dict = crate::plan::Dictionary::new(Arc::new(values));
         match Self::bind(&codes, &dict.array)? {
             Some(array) => Ok(array),
-            None => dict.select(dict.checked(codes, ctx)?),
+            None => dict.bind(codes, false, ctx),
         }
     }
 

@@ -803,17 +803,18 @@ impl Program {
                 .map(|a| test.whole(&self.query, a, &mut ctx))
                 .transpose()?;
         }
-        Ok(array.map(|array| {
-            let dictionary = at.dictionary.take().filter(|entries| {
-                array.as_opt::<Dict>().is_some_and(|dict| {
-                    ArrayRef::ptr_eq(dict.values(), &entries.array)
-                        || entries
-                            .strings
-                            .get()
-                            .is_some_and(|a| ArrayRef::ptr_eq(a, dict.values()))
-                })
-            });
-            decoded(selected, array, dictionary)
-        }))
+        let Some(array) = array else {
+            return Ok(None);
+        };
+        let dictionary = at.dictionary.take().filter(|entries| {
+            array.as_opt::<Dict>().is_some_and(|dict| {
+                ArrayRef::ptr_eq(dict.values(), &entries.array)
+                    || entries
+                        .strings
+                        .get()
+                        .is_some_and(|a| ArrayRef::ptr_eq(a, dict.values()))
+            })
+        });
+        Ok(Some(decoded(selected, array, dictionary)))
     }
 }

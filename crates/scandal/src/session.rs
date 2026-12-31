@@ -3,8 +3,10 @@
 pub use crate::decode::prepare::import_array;
 use crate::destination::Packed;
 use crate::expr::Utf8PrefixIn;
+use parking_lot::RwLock;
 use std::any::Any;
 use std::sync::Once;
+use vortex_array::ArrayId;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::memory::MemorySession;
@@ -55,6 +57,7 @@ pub fn new_scan_session() -> VortexSession {
 #[derive(Debug, Default)]
 pub(crate) struct ScanSession {
     array_rules_once: Once,
+    index_pages: RwLock<Vec<ArrayId>>,
 }
 
 impl SessionVar for ScanSession {
@@ -65,6 +68,23 @@ impl SessionVar for ScanSession {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Declare that `id` is a page encoding whose kernels under a `Dict` check
+/// every index against the entries they look up. The engine then keeps such
+/// pages encoded for tests. It decodes and checks all other indices first.
+pub fn register_index_page(session: &VortexSession, id: ArrayId) {
+    let session = session.get::<ScanSession>();
+    let mut pages = session.index_pages.write();
+    if !pages.contains(&id) {
+        pages.push(id);
+    }
+}
+
+pub(crate) fn is_index_page(session: &VortexSession, id: ArrayId) -> bool {
+    session
+        .get_opt::<ScanSession>()
+        .is_some_and(|s| s.index_pages.read().contains(&id))
 }
 
 /// Install the scan functions on a host session.

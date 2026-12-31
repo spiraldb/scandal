@@ -1,8 +1,9 @@
 //! A planning cursor installs facts only for a claimed stretch or the
 //! neighbour sharing a test page.
 use super::*;
+use crate::plan::checked_dict;
 use vortex_array::{
-    IntoArray,
+    ExecutionCtx, IntoArray,
     arrays::{ChunkedArray, Dict, DictArray, dict::DictArraySlotsExt},
 };
 
@@ -56,15 +57,18 @@ pub(super) fn selected(
     column: &Column,
     span: &Range<u64>,
     rows: &RowSet,
+    ctx: &ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    select(column, span, rows, |_, _| {})
+    select(column, span, rows, |_, _| {}, ctx)
 }
 
+/// The given rows, for a consumer that can use any index of a dictionary.
 pub(super) fn select<'a>(
     column: &'a Column,
     span: &Range<u64>,
     rows: &RowSet,
     mut keep: impl FnMut(&[scheduler::Backing], Option<&'a Decoded>),
+    ctx: &ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let mut parts = vec![];
     for i in covering(column, span) {
@@ -87,7 +91,7 @@ pub(super) fn select<'a>(
             if wanted == *under {
                 let shared = column.2.len() > 1 && matches!(column.1.shape(), Shape::Dict { .. });
                 keep(held, shared.then_some(slot));
-                parts.push(array.clone());
+                parts.push(checked_dict(array.clone(), &mut ctx.clone())?);
                 continue;
             }
             keep(held, Some(slot));
@@ -110,10 +114,11 @@ pub(super) fn select<'a>(
             scheduler::records::add(&column.3, 4, 1);
             part.filter(local.subset_positional_mask(&wanted))?
         };
-        parts.push(match dict {
+        let part = match dict {
             Some(d) => DictArray::try_new(part, d.values().clone())?.into_array(),
             None => part,
-        });
+        };
+        parts.push(checked_dict(part, &mut ctx.clone())?);
     }
     if parts.len() == 1 {
         return Ok(parts.pop().unwrap());

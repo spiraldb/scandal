@@ -53,7 +53,7 @@ impl Program {
         };
         let e = strip.expansion(self)?;
         let array = e.count.build(rows.len() as usize, |col| {
-            selected(&file.cols[col], &strip.decision.rows, rows)
+            selected(&file.cols[col], &strip.decision.rows, rows, &self.ctx)
         })?;
         let batch = file.positioned(rows, array)?;
         e.ends(batch, &mut self.ctx.clone()).map(Some)
@@ -103,7 +103,7 @@ impl Program {
         let (cols, span) = (&file.cols, &strip.decision.rows);
         let c = self.query.conditions.get(id);
         let batch = c.input.build(under.len() as usize, |col| {
-            selected(&cols[col], span, under)
+            selected(&cols[col], span, under, &self.ctx)
         })?;
         let (mut passed, mut good, mut bad) = (vortex_mask::Mask::new_false(0), 0, batch.len());
         while bad - good > 1 {
@@ -191,11 +191,11 @@ impl Program {
             && !c.local()
             && (search.is_some() || !c.can_fail())
         {
-            let array = selected(&cols[col], span, under)?;
+            let array = selected(&cols[col], span, under, &self.ctx)?;
             under.try_intersect_by_rank(&unary(span, &array, None)?)?
         } else {
             let batch = c.input.build(under.len() as usize, |col| {
-                selected(&cols[col], span, under)
+                selected(&cols[col], span, under, &self.ctx)
             })?;
             evaluated = batch.len() as u64;
             under.try_intersect_by_rank(&self.test_batch(id, file, strip, under, batch)?)?

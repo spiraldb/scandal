@@ -10,10 +10,15 @@ use scandal::destination::Destination;
 use scandal::destination::{IndexSink, IndexStream};
 #[cfg(test)]
 use vortex_buffer::Buffer;
-use vortex_buffer::{BitBuffer, BufferMut, ByteBuffer, ByteBufferMut};
+use vortex_buffer::{
+    BitBuffer, BitBufferView, BufferAllocatorRef, BufferMut, ByteBuffer, ByteBufferMut,
+};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-#[cfg(test)]
 use vortex_mask::Mask;
+
+use super::code_bits;
+#[cfg(target_arch = "x86_64")]
+use super::packed as packed_groups;
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
 #[derive(Clone, Debug)]
@@ -83,11 +88,31 @@ impl IndexStream for HybridRleDecoder {
     fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
         Self::decode_stream(page, count, sink)
     }
-    fn write_to(&self, page: &[u8], count: usize, sink: &mut impl IndexSink) -> VortexResult<()> {
-        Self::decode_stream(page, count, sink)
+}
+
+/// An index sink that can read bit-packed runs itself.
+pub(super) trait CodeSink: IndexSink {
+    /// Consume a complete run of LSB-first codes, or return false without
+    /// advancing to receive decoded blocks instead.
+    fn packed(&mut self, _bytes: &[u8], _width: usize, _count: usize) -> VortexResult<bool> {
+        Ok(false)
     }
 }
+
+impl CodeSink for dyn IndexSink + '_ {}
+
 impl HybridRleDecoder {
+    /// One bit per selected code, in source order. Codes outside `entries`
+    /// give false. `page` starts with the code width.
+    pub fn filter_codes(
+        page: &[u8],
+        selection: &Mask,
+        entries: BitBufferView<'_>,
+        alloc: &BufferAllocatorRef,
+    ) -> VortexResult<BitBuffer> {
+        code_bits::filter(page, selection, entries, alloc)
+    }
+
     /// A byte-wide code fits the register lookup table. Wider packed
     /// streams use bulk unpacking and the ordinary selected lookup. Runs
     /// with repeated codes can still share one lookup across many rows.
@@ -108,10 +133,11 @@ impl HybridRleDecoder {
         Ok(true)
     }
 
-    fn decode_stream(
+    #[inline]
+    pub(super) fn decode_stream(
         page: &[u8],
         count: usize,
-        sink: &mut (impl IndexSink + ?Sized),
+        sink: &mut (impl CodeSink + ?Sized),
     ) -> VortexResult<()> {
         let (&width, input) = page
             .split_first()
@@ -128,7 +154,7 @@ impl HybridRleDecoder {
         mut input: &[u8],
         width: u8,
         mut count: usize,
-        sink: &mut (impl IndexSink + ?Sized),
+        sink: &mut (impl CodeSink + ?Sized),
     ) -> VortexResult<()> {
         vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
         let width = usize::from(width);
@@ -139,7 +165,6 @@ impl HybridRleDecoder {
             let (run, n) = Self::read_run(&mut input, width, count)?;
             match run {
                 Run::Repeated(code) => sink.repeat(code, n)?,
-                Run::Packed(_) if width == 0 => sink.repeat(0, n)?,
                 Run::Packed(bytes) if sink.packed(bytes, width, n)? => (),
                 Run::Packed(mut bytes) => {
                     let mut left = n;
@@ -471,7 +496,7 @@ impl HybridRleDecoder {
                 let (groups, rest) = head.as_chunks_mut::<8>();
                 // SAFETY: each full group owns width bytes. The last load
                 // can overlap the previous group within this same run.
-                max_code = unsafe { scandal::kernel::packed::unpack(packed, groups, width) };
+                max_code = unsafe { packed_groups::unpack(packed, groups, width) };
                 packed = &packed[groups.len() * width..];
                 rest
             } else {

@@ -1,4 +1,4 @@
-//! LSB-first groups shared by array decoding and fused dictionary probes.
+//! Unpack LSB-first fixed-width codes with AVX2.
 use std::arch::x86_64::{
     __m256i, _mm_loadu_si128, _mm256_add_epi32, _mm256_and_si256, _mm256_broadcastsi128_si256,
     _mm256_max_epu32, _mm256_mullo_epi32, _mm256_set_m128i, _mm256_set1_epi32, _mm256_setr_epi32,
@@ -7,7 +7,7 @@ use std::arch::x86_64::{
 };
 use std::mem::MaybeUninit;
 
-pub(crate) struct Group {
+struct Group {
     high: usize,
     shuffle: __m256i,
     shifts: __m256i,
@@ -16,7 +16,7 @@ pub(crate) struct Group {
 
 impl Group {
     #[target_feature(enable = "avx2")]
-    pub(crate) fn new(width: usize) -> Self {
+    fn new(width: usize) -> Self {
         let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         let bits = _mm256_mullo_epi32(
             lanes,
@@ -50,7 +50,7 @@ impl Group {
     /// Caller supplies max(16, width) readable bytes.
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn load(&self, src: *const u8) -> __m256i {
+    unsafe fn load(&self, src: *const u8) -> __m256i {
         let Self {
             high,
             shuffle,
@@ -77,7 +77,11 @@ impl Group {
 /// Requires AVX2. Width must be in 1..=24 and input must contain at least
 /// max(16, groups.len() * width) bytes.
 #[target_feature(enable = "avx2")]
-pub unsafe fn unpack(input: &[u8], groups: &mut [[MaybeUninit<u32>; 8]], width: usize) -> u32 {
+pub(crate) unsafe fn unpack(
+    input: &[u8],
+    groups: &mut [[MaybeUninit<u32>; 8]],
+    width: usize,
+) -> u32 {
     debug_assert!((1..=24).contains(&width));
     debug_assert!(input.len() >= (groups.len() * width).max(16));
     let decoder = Group::new(width);

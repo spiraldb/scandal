@@ -636,7 +636,10 @@ mod tests {
             Nullability::NonNullable,
         );
         let dict = Dictionary::from_array(&values);
-        let gather = || dict.select(PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array());
+        let gather = |ctx: &mut ExecutionCtx| {
+            let codes = PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array();
+            dict.bind(codes, false, ctx)
+        };
         let mut previous = None;
         let filter = not_eq(col("x"), lit("")).bind(&root)?;
         let advice = [
@@ -648,7 +651,7 @@ mod tests {
         for (i, condition) in filters.iter().enumerate() {
             dict.mask(condition, &condition.proofs(), &mut ctx)?
                 .unwrap();
-            let out = gather()?;
+            let out = gather(&mut ctx)?;
             let entries = out.as_::<Dict>().values().clone();
             if i == 0 {
                 assert_eq!(entries.addr(), values.addr());

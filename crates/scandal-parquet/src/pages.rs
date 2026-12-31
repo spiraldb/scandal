@@ -3,10 +3,14 @@
 
 pub mod array_reader;
 pub mod buffer_pool;
+mod code_bits;
+mod compare;
 pub mod decompress;
 pub mod dict;
 pub mod hybrid_codes;
 mod lz4;
+#[cfg(target_arch = "x86_64")]
+mod packed;
 pub mod plain;
 mod snappy;
 pub mod vortex_page;

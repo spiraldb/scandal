@@ -118,7 +118,7 @@ impl File {
         if !live.is_empty() {
             let input = &program.query.conditions.iter().last().unwrap().input;
             let batch = input.build(live.len() as usize, |col| {
-                selected(&self.cols[col], span, &live)
+                selected(&self.cols[col], span, &live, &program.ctx)
             })?;
             keep = ranking.seats[seat.3].lock().enter(
                 order,

@@ -660,12 +660,9 @@ impl<'a, W> Arrived<'a, W> {
                 if let Some(array) = crate::destination::Packed::bind(&codes, &dict.array)? {
                     Some(array)
                 } else {
-                    // A test looks up bits with bounds checks in the lookup itself.
-                    // Keep its indices encoded until the consumer is known.
-                    if !matches!(wanted.decode, plan::Decode::Bytes) {
-                        codes = dict.checked(codes, ctx)?;
-                    }
-                    let selected = dict.select(codes)?;
+                    // A test can look up the bits of a page that is still encoded.
+                    let encoded = matches!(wanted.decode, plan::Decode::Bytes);
+                    let selected = dict.bind(codes, encoded, ctx)?;
                     self.dictionary.set(Some(dict));
                     Some(selected)
                 }

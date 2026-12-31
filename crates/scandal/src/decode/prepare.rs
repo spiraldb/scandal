@@ -2,6 +2,7 @@
 use super::*;
 use crate::destination::{Column, Packed};
 use crate::kernel::FILTER_SLACK_BYTES;
+use crate::plan::{checked_codes, checks_lookups};
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
 };
@@ -55,8 +56,13 @@ fn selected_codes(
     rows: vortex_mask::Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let codes = dict.codes().filter(rows)?.execute::<PrimitiveArray>(ctx)?;
-    Ok(DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array())
+    let codes = dict.codes().filter(rows)?;
+    let codes = if checks_lookups(&codes, ctx) {
+        checked_codes(codes, dict.values().len(), ctx)?
+    } else {
+        codes.execute::<PrimitiveArray>(ctx)?.into_array()
+    };
+    Ok(DictArray::try_new(codes, dict.values().clone())?.into_array())
 }
 
 /// A page serving several vectors can retain its prepared representation.
@@ -100,10 +106,14 @@ pub(crate) fn selected(
         let mask = under.subset_positional_mask(wanted);
         // Preserve the domain for subsequent tests and dictionary export
         // when there is still at least one row per entry.
-        if let Some(dict) = array.as_opt::<Dict>()
-            && dict.values().len() as u64 <= wanted.len()
-        {
-            return selected_codes(dict, mask, ctx).map(Some);
+        if let Some(dict) = array.as_opt::<Dict>() {
+            let small = dict.values().len() as u64 <= wanted.len();
+            let compact = selected_codes(dict, mask, ctx)?;
+            return Ok(Some(if small {
+                compact
+            } else {
+                compact.execute::<Canonical>(ctx)?.into_array()
+            }));
         }
         // A contiguous filter can be a view pinning the entire page.
         // Gather that run explicitly. Otherwise pass the bitmap through.

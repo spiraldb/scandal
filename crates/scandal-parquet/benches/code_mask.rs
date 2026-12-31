@@ -6,7 +6,6 @@
 use std::fmt::{self, Display};
 
 use divan::Bencher;
-use scandal::destination::IndexStream;
 use scandal::kernel::dict_filter::eval_codes_mask;
 use scandal_parquet::HybridRleDecoder;
 use vortex_array::arrays::PrimitiveArray;
@@ -148,8 +147,10 @@ fn codes(bencher: Bencher, case: Case) {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let mut eval = |direct| {
         if direct {
-            let bits =
-                HybridRleDecoder.filter_codes(&page, &selection, &entries, ctx.allocator())?;
+            let bits = {
+                let e = entries.to_bit_buffer();
+                HybridRleDecoder::filter_codes(&page, &selection, e.as_view(), ctx.allocator())?
+            };
             return Ok(Mask::from_buffer(bits));
         }
         let mut codes = BufferMut::with_capacity(N);

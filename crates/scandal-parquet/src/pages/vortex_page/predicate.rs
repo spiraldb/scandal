@@ -2,11 +2,11 @@
 //! selection to present values and the resulting bits back to logical rows.
 use super::{PageValues, ParquetPage};
 use crate::chunk::uses_dictionary;
+use crate::pages::compare::compare_plain;
 use crate::pages::{HybridRleDecoder, PageValidity};
 use parquet::basic::Encoding;
-use scandal::destination::IndexStream;
-use scandal::kernel::plain::compare_plain;
 use scandal::plan::{CompareOperator, FloatOrder};
+use scandal::session::register_index_page;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::filter::FilterArraySlotsExt;
@@ -26,6 +26,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 pub(super) fn register(session: &VortexSession) {
+    register_index_page(session, ParquetPage.id());
     let kernels = session.kernels();
     kernels.register_execute_parent_kernel(Dict.id(), ParquetPage, Codes);
     kernels.register_execute_parent_kernel(Dict.id(), Filter, Codes);
@@ -116,7 +117,7 @@ impl Codes {
             };
             #[cfg(test)]
             CODES.set(CODES.get() + selection.true_count());
-            HybridRleDecoder.filter_bits(
+            HybridRleDecoder::filter_codes(
                 &page.bytes,
                 &selection,
                 entries.bit_buffer_view(),
@@ -155,6 +156,14 @@ impl PageValues {
         }
     }
 
+    fn check_required(&self, present: &Mask, column: Nullability) -> VortexResult<()> {
+        vortex_ensure!(
+            column == Nullability::Nullable || present.all_true(),
+            "Null in required Parquet page"
+        );
+        Ok(())
+    }
+
     fn result(
         &self,
         hits: BitBuffer,
@@ -165,10 +174,7 @@ impl PageValues {
         if present.all_true() {
             return Ok(BoolArray::new(hits, Validity::from(nullable)).into_array());
         }
-        vortex_ensure!(
-            nullable == Nullability::Nullable,
-            "Null in required Parquet page"
-        );
+        self.check_required(&present, nullable)?;
         let spread = present.intersect_by_rank(&Mask::from_buffer(hits));
         let owned = |bits: Mask| {
             BitBufferMut::copy_from_in(&bits.into_bit_buffer(), ctx.allocator().clone()).freeze()
@@ -207,6 +213,11 @@ impl ExecuteParentKernel<Filter> for Comparison {
         let Some(page) = array.child().as_opt::<ParquetPage>() else {
             return Ok(None);
         };
+        // The test reads the whole page. An unselected null in a required
+        // column is not an error.
+        if !page.dtype().is_nullable() && !page.data().validity.is_all_present() {
+            return Ok(None);
+        }
         // Compact the result bits instead of copying the selected integers.
         Self::evaluate(page, parent, child_idx, ctx)?
             .map(|hits| hits.filter(array.data().filter_mask().clone()))
@@ -327,9 +338,9 @@ impl PageValues {
         let width = size_of::<T>();
         self.check_width(width)?;
         let (start, present) = self.present();
+        // A nullable literal widens the result, not the column.
+        self.check_required(&present, dtype.nullability())?;
         let end = start + present.true_count();
-        #[cfg(test)]
-        PLAIN.set(PLAIN.get() + end - start);
         let bytes = &self.bytes[start * width..end * width];
         // A narrow integer still occupies an INT32. Check its declared
         // range without allocating a second, narrowed copy of the page.
@@ -350,6 +361,8 @@ impl PageValues {
                 return Ok(None);
             }
         }
+        #[cfg(test)]
+        PLAIN.set(PLAIN.get() + end - start);
         let hits = compare_plain(bytes, first, second, order, ctx.allocator())?;
         self.result(hits, present, nullable.into(), ctx).map(Some)
     }

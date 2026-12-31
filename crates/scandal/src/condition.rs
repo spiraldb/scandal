@@ -33,7 +33,7 @@ use crate::condition::membership::prepare_membership;
 use crate::fields::ScanMasks;
 use crate::kernel::RowSet;
 use crate::kernel::dict_filter::{Entries, EntryMask, eval_codes_mask};
-use crate::plan::BoundFieldExt;
+use crate::plan::{BoundFieldExt, checked_dict};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -778,7 +778,7 @@ impl Condition {
             }
             return Ok(hits);
         }
-        self.filter(&batch(array)?, ctx)
+        self.filter(&batch(&checked_dict(array.clone(), ctx)?)?, ctx)
     }
 
     /// Exact evaluation, with null counted as not true. `rows` is a struct array holding at least
