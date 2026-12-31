@@ -777,12 +777,6 @@ impl Program {
             .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
-        if self.query.is_aggregate()
-            && matches!(wanted.decode, crate::plan::Decode::Projected)
-            && let Some(a) = &mut array
-        {
-            crate::decode::prepare::read_pages(a, &mut ctx)?;
-        }
         // Extract the mask before a slice or ancestor mask expands an
         // encoded payload. Keep the bound expression and its dtype intact.
         if wanted.validity_only

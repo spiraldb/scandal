@@ -5,11 +5,9 @@ use std::sync::Arc;
 use crate::fields::ScanMasks;
 use crate::kernel::unnest::Expansion;
 use crate::kernel::{AccumulatorSet, RowSet};
-use crate::plan::{AggRequest, BoundFieldExt, Decode, Emit, UnnestSpec};
+use crate::plan::{AggRequest, Decode, Emit, UnnestSpec};
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::scalar_fn::builtin::pack::Pack;
-use vortex_session::VortexSession;
 
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
@@ -371,18 +369,13 @@ pub(crate) fn integer_storage(dtype: &DType) -> bool {
 }
 
 impl BoundQuery {
-    pub(crate) fn decodes(&self, session: &VortexSession) -> Vec<Decode> {
-        // Each projected expression has the same shape for every input column.
-        let direct_pack = matches!(self.output(), Output::Project(e) if e.is::<Pack>() && e.children().iter().all(|f| f.pure_field_path().is_some()));
-        (0..self.columns.len())
-            .map(|i| self.decode(i, session, direct_pack))
-            .collect()
+    pub(crate) fn decodes(&self) -> Vec<Decode> {
+        (0..self.columns.len()).map(|i| self.decode(i)).collect()
     }
 
-    /// Tests consume pages. A direct projection can defer work to its destination.
-    fn decode(&self, i: usize, session: &VortexSession, direct_pack: bool) -> Decode {
+    /// Tests and byte lengths can read a page as it is stored.
+    fn decode(&self, i: usize) -> Decode {
         let column = &self.columns[i];
-        let output = self.output();
         let mut tests = self
             .conditions
             .iter()
@@ -397,34 +390,8 @@ impl BoundQuery {
                 Decode::Default
             };
         }
-        if matches!(output, Output::Project(e) if column.reads_byte_length(e)) {
-            return Decode::Bytes;
-        }
-        if i >= self.projected || self.top.is_some() {
-            return Decode::Default;
-        }
-        match output {
-            Output::Project(e) if e.is_root() => Decode::Projected,
-            Output::Project(e)
-                if direct_pack
-                    && e.children().iter().filter(|f| column.matches(f)).count() == 1 =>
-            {
-                Decode::Projected
-            }
-            Output::Aggregate { keys, requests }
-                if keys.is_empty()
-                    && requests
-                        .iter()
-                        .all(|r| r.is_row_count() || r.pure_field_path().is_some()) =>
-            {
-                let mut uses = requests
-                    .iter()
-                    .filter(|r| r.input().is_some_and(|e| column.matches(e)));
-                match (uses.next(), uses.next()) {
-                    (Some(r), None) if r.consumes_values(session) => Decode::Projected,
-                    _ => Decode::Default,
-                }
-            }
+        match self.output() {
+            Output::Project(e) if column.reads_byte_length(e) => Decode::Bytes,
             _ => Decode::Default,
         }
     }

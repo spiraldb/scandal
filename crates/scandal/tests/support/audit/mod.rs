@@ -258,7 +258,7 @@ impl<'a> Audit<'a> {
                 let entries = self.walk(values)?;
                 let dictionary = self.get(values.entries())?;
                 let codes = keys.array;
-                let array = dictionary.bind(codes.clone(), false, &mut self.ctx)?;
+                let array = dictionary.bind(codes.clone(), &mut self.ctx)?;
                 let mut actual = array.repeated_probe();
                 let mut entries = entries.array.repeated_probe();
                 for i in 0..codes.len() {

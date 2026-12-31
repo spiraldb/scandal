@@ -2,7 +2,7 @@
 use super::*;
 #[path = "memory.rs"]
 pub(super) mod memory;
-use crate::plan::{AnyCell, Decode};
+use crate::plan::AnyCell;
 use crate::query::Frozen;
 #[path = "advice.rs"]
 mod advice;
@@ -1077,10 +1077,9 @@ impl File {
                         {
                             #[cfg(test)]
                             super::tests::PREPARED.set(super::tests::PREPARED.get() + 1);
-                            let tested = matches!(program.decode.get(col), Some(Decode::Bytes));
                             crate::decode::prepare::split_runs(
                                 array,
-                                (program.query.is_aggregate(), tested),
+                                program.query.is_aggregate(),
                                 &mut program.ctx.clone(),
                             )?;
                         }

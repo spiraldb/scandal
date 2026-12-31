@@ -2,7 +2,6 @@
 use super::*;
 use crate::destination::Column;
 use crate::kernel::FILTER_SLACK_BYTES;
-use crate::plan::reads_pages;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
 };
@@ -13,19 +12,14 @@ use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_l
 use vortex_array::stats::{Stat, StatsProviderExt};
 use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBufferMut};
 
-/// Share boundary values and cut only the piecewise run indices. A page for
-/// output is read once. A tested page stays encoded until its rows are known.
+/// Share boundary values and cut only the piecewise run indices.
 pub(crate) fn split_runs(
     array: &mut ArrayRef,
-    (grouped, tested): (bool, bool),
+    grouped: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     let Some(runs) = array.as_opt::<RunEnd>() else {
-        return if tested {
-            Ok(())
-        } else {
-            read_pages(array, ctx)
-        };
+        return Ok(());
     };
     // Group integers directly. For projections expand just the run
     // numbers once, sharing the values across all output batches.
@@ -37,15 +31,6 @@ pub(crate) fn split_runs(
         let codes = runend_decode_primitive(ends, indices, runs.offset(), array.len(), ctx)?;
         DictArray::try_new(codes, runs.values().clone())?.into_array()
     };
-    Ok(())
-}
-
-/// A page used for both comparison and export, or split over several
-/// vectors, must resume without restarting its decoder.
-pub(crate) fn read_pages(array: &mut ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-    if reads_pages(array, ctx) {
-        *array = array.clone().execute::<Canonical>(ctx)?.into_array();
-    }
     Ok(())
 }
 
@@ -133,7 +118,6 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         // expanded size can itself decode every string.
         if let Some(dict) = field.as_opt::<Dict>()
             && dict.values().len() <= field.len()
-            && !reads_pages(field, ctx)
         {
             // A sliced codes expression can still reference the entire page.
             let codes = compact(dict.codes().clone(), ctx)?;

@@ -23,7 +23,7 @@ use vortex_array::dtype::DType;
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut};
-use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexExpect, VortexResult, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -216,15 +216,8 @@ impl CodeRun {
         )
     }
 
-    /// Null rows hold code zero, so a dictionary of `entries` cannot be empty.
-    pub fn finish(self, dtype: &DType, entries: Option<usize>) -> VortexResult<ArrayRef> {
-        if let Some(n) = entries {
-            let last = self.codes.iter().copied().max();
-            vortex_ensure!(
-                last.is_none_or(|code| (code as usize) < n),
-                "dictionary code outside {n} entries"
-            );
-        }
+    /// Null rows hold code zero.
+    pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
         let validity = finalize_validity(self.validity, dtype)?;
         CodeStorage::release(self.scratch);
         let values = if self.allocator.ptr_eq(BufferAllocatorRef::static_ref()) {

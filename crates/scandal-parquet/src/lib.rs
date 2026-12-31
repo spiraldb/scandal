@@ -44,19 +44,24 @@ pub use footer::{open, open_projected, open_tail, open_tail_with, open_with};
 pub use pages::vortex_page::initialize_session;
 #[doc(hidden)]
 pub mod bench {
+    pub use crate::pages::ParquetDictDecoder;
+    pub use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
     use vortex_array::{ArrayRef, dtype::DType};
+    use vortex_buffer::BufferAllocatorRef;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
 
-    pub fn projected_codes(
-        pages: Vec<(ParquetPageData, Mask)>,
+    /// The dictionary codes of the selected rows of a data page.
+    pub fn codes(
+        page: ParquetPageData,
+        rows: &Mask,
         dtype: &DType,
+        allocator: &BufferAllocatorRef,
     ) -> VortexResult<ArrayRef> {
-        ParquetPage::run(pages.into_iter().map(Ok), dtype)
+        let mut codes = crate::dictionary::CodeRun::new(rows.true_count(), allocator);
+        codes.append(&page.into_values(0..rows.len())?, Some(rows))?;
+        codes.finish(dtype)
     }
-
-    pub use crate::pages::ParquetDictDecoder;
-    pub use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
 }
 pub use pages::{HybridRleDecoder, SparseChunkReader, decompress::FastPageDecompressor};
 pub use shredded_pack::nested_pages;

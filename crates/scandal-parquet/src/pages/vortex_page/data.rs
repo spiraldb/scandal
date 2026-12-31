@@ -1,5 +1,4 @@
 //! The level prefix and the values share a single decompression buffer.
-use super::dict_array::dense_codes;
 use crate::pages::{HybridRleDecoder, PageValidity};
 use bytes::{Buf, Bytes};
 use parquet::basic::Encoding;
@@ -18,7 +17,6 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayEq, ArrayHash, EqMode};
 use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_mask::Mask;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Levels {
@@ -39,8 +37,6 @@ pub struct ParquetPageData {
     levels: Levels,
     pub(super) validity: PageValidity,
     values_offset: usize,
-    /// The size of the dictionary, once known. Codes decode only within it.
-    pub(super) entries: Option<usize>,
 }
 
 impl ParquetPageData {
@@ -71,22 +67,6 @@ impl ParquetPageData {
             levels: Levels::Required,
             validity: PageValidity::NonNullable(page_rows),
             values_offset: 0,
-            entries: None,
-        }
-    }
-
-    /// Codes of a page whose rows are all present and whose levels were read already.
-    pub(crate) fn present_codes(bytes: Bytes, column: ColumnDescPtr, rows: usize) -> Self {
-        Self {
-            payload: bytes,
-            encoding: Encoding::RLE_DICTIONARY,
-            column,
-            page_rows: rows,
-            slice_offset: 0,
-            levels: Levels::Required,
-            validity: PageValidity::NonNullable(rows),
-            values_offset: 0,
-            entries: None,
         }
     }
 
@@ -119,7 +99,6 @@ impl ArrayHash for ParquetPageData {
         self.column.type_length().hash(state);
         self.page_rows.hash(state);
         self.slice_offset.hash(state);
-        self.entries.hash(state);
     }
 }
 
@@ -132,7 +111,6 @@ impl ArrayEq for ParquetPageData {
             && self.slice_offset == other.slice_offset
             && self.payload == other.payload
             && self.levels == other.levels
-            && self.entries == other.entries
     }
 }
 
@@ -203,21 +181,7 @@ impl ParquetPageData {
             page_rows,
             slice_offset: 0,
             levels,
-            entries: None,
         })
-    }
-
-    pub(crate) fn wide_packed(&self) -> VortexResult<bool> {
-        HybridRleDecoder::wide_packed(
-            &self.payload[self.values_offset..],
-            self.validity.present_count(),
-        )
-    }
-
-    /// Whether a lookup should read the codes from the page. It cannot expand
-    /// nulls, and a cursor over the codes is faster for a few rows.
-    pub(crate) fn direct_lookup(&self, rows: &Mask) -> bool {
-        self.validity.is_all_present() && dense_codes(rows.true_count(), rows.len())
     }
 
     pub(super) fn values(&self, len: usize) -> VortexResult<PageValues> {

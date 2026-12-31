@@ -78,7 +78,7 @@ impl Program {
         Ok(Self {
             rates: Book::default(),
             plan,
-            decode: query.decodes(&session),
+            decode: query.decodes(),
             projects_positions: matches!(query.output(),Output::Project(e) if crate::kernel::project::expr_contains_row_idx(e)),
             query,
             membership,

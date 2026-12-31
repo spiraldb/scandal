@@ -5,13 +5,12 @@ use std::sync::Arc;
 use crate::chunk::uses_dictionary;
 use crate::pages::PageValidity;
 use crate::pages::array_reader::decode_payload;
+use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout};
-use crate::pages::vortex_page::dict_array::dense_codes;
-use crate::pages::vortex_page::{PageValues, ParquetPage, ParquetPageData};
 use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::schema::types::ColumnDescPtr;
-use scandal::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Piece, Run, Span, Step};
+use scandal::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
@@ -97,7 +96,6 @@ impl Values {
             };
             let codec = Arc::new(Selected {
                 pages: run.to_vec(),
-                column: Arc::clone(&self.column),
                 dtype: dtype.clone(),
                 layout: if codes { None } else { layout },
             });
@@ -146,7 +144,6 @@ impl Values {
 // the scan can map surviving parents to element masks before decoding values.
 struct Selected {
     pages: Vec<Payload>,
-    column: ColumnDescPtr,
     dtype: DType,
     layout: Option<PageLayout>,
 }
@@ -201,19 +198,6 @@ impl Codec for Selected {
             }
             out.finish(&dtype)?
         } else {
-            let direct = |p: Piece<&Self::Opened>| {
-                self.pages[p.opened.0].validity.is_all_present()
-                    && dense_codes(p.mask.true_count(), p.mask.len())
-            };
-            if run.projected() && run.iter().all(direct) {
-                let pages = run.iter().map(|p| {
-                    let (bytes, column) = (p.opened.1.clone(), Arc::clone(&self.column));
-                    let rows = self.pages[p.opened.0].validity.logical_len();
-                    let page = ParquetPageData::present_codes(bytes, column, rows);
-                    Ok((page.sliced(usize::try_from(p.rows.start)?), p.mask))
-                });
-                return ParquetPage::run(pages, &dtype);
-            }
             let mut out = CodeRun::new(n, ctx.allocator());
             for p in run.iter() {
                 out.append(
@@ -221,7 +205,7 @@ impl Codec for Selected {
                     (!p.mask.all_true()).then_some(&p.mask),
                 )?;
             }
-            out.finish(&dtype, None)?
+            out.finish(&dtype)?
         };
         if hidden {
             array.fill_null(Scalar::default_value(&self.dtype))

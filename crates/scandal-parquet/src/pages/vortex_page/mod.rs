@@ -1,9 +1,8 @@
-//! A flat Parquet data page. Dictionary pages supply values to a separate Vortex Dict.
+//! A flat Parquet data page of values. Indices decode to the codes of a Vortex Dict.
 mod data;
 pub mod decode;
 pub mod dict_array;
 mod fixed;
-mod lookup;
 mod plain;
 mod predicate;
 #[cfg(test)]
@@ -18,7 +17,7 @@ use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
 use vortex_array::arrays::{BoolArray, ChunkedArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::dtype::{DType, Nullability};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -36,7 +35,6 @@ use vortex_mask::Mask;
 use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 use self::decode::PageLayout;
-use crate::chunk::uses_dictionary;
 use crate::pages::{PageValidity, PlainDecoder};
 pub(crate) use data::PageValues;
 pub use data::ParquetPageData;
@@ -99,7 +97,6 @@ pub fn initialize_session(session: &VortexSession) {
     marker.initialized.call_once(|| {
         vortex_parquet_variant::initialize(session);
         vortex_uuid::initialize(session);
-        lookup::register(session);
         predicate::register(session);
         let kernels = session.kernels();
         kernels.register_execute_parent_kernel(
@@ -144,25 +141,21 @@ impl ArrayVTable for ParquetPage {
             slots.len()
         );
         vortex_ensure!(
-            if uses_dictionary(data.encoding) {
-                matches!(dtype, DType::Primitive(PType::U32, _))
-            } else {
-                PageLayout::classify(
-                    data.column.physical_type(),
-                    data.column.type_length(),
-                    dtype,
-                )
-                .is_some()
-                    && matches!(
-                        data.encoding,
-                        Encoding::PLAIN
-                            | Encoding::RLE
-                            | Encoding::DELTA_BINARY_PACKED
-                            | Encoding::DELTA_BYTE_ARRAY
-                            | Encoding::DELTA_LENGTH_BYTE_ARRAY
-                            | Encoding::BYTE_STREAM_SPLIT
-                    )
-            },
+            PageLayout::classify(
+                data.column.physical_type(),
+                data.column.type_length(),
+                dtype,
+            )
+            .is_some()
+                && matches!(
+                    data.encoding,
+                    Encoding::PLAIN
+                        | Encoding::RLE
+                        | Encoding::DELTA_BINARY_PACKED
+                        | Encoding::DELTA_BYTE_ARRAY
+                        | Encoding::DELTA_LENGTH_BYTE_ARRAY
+                        | Encoding::BYTE_STREAM_SPLIT
+                ),
             "Unsupported ParquetPage ({:?}, {:?}, {dtype})",
             data.column.physical_type(),
             data.encoding

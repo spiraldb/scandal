@@ -3,14 +3,10 @@
 
 //! Pure synchronous zero-I/O bitset gather kernel for dictionary-encoded filter codes.
 
-use crate::plan::{BoundFieldExt, is_encoded};
-use std::sync::OnceLock;
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::chunked::ChunkedArrayExt;
+use crate::plan::BoundFieldExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{BoolArray, Chunked, DictArray};
 use vortex_array::arrays::{Dict, Extension, Primitive, PrimitiveArray, Struct};
 use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
@@ -18,8 +14,8 @@ use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef};
+use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_temporal::datetime::AnyTemporal;
@@ -141,45 +137,12 @@ fn compare_pairs<L: Copy, R: Copy>(
     valid.then(|| Mask::from_buffer(hits))
 }
 
-/// The entry predicate belongs to the dictionary and its snapshot. Raw
-/// integer probes use the mask directly. Encoded codes share one Bool array.
-pub struct EntryMask {
-    pub(crate) mask: Mask,
-    array: OnceLock<ArrayRef>,
-}
-
-impl From<Mask> for EntryMask {
-    fn from(mask: Mask) -> Self {
-        Self {
-            mask,
-            array: OnceLock::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum Entries<'a> {
-    Dictionary(&'a EntryMask),
-    Probes(&'a Mask),
-}
-
-impl<'a> From<&'a Mask> for Entries<'a> {
-    fn from(mask: &'a Mask) -> Self {
-        Self::Probes(mask)
-    }
-}
-
 /// Null and out-of-range indices never match.
-pub fn eval_codes_mask<'a>(
+pub fn eval_codes_mask(
     codes: &ArrayRef,
-    entries: impl Into<Entries<'a>>,
+    val_mask: &Mask,
     exec_ctx: &mut ExecutionCtx,
 ) -> VortexResult<Mask> {
-    let entries = entries.into();
-    let val_mask = match entries {
-        Entries::Dictionary(e) => &e.mask,
-        Entries::Probes(mask) => mask,
-    };
     let len = codes.len();
     if len == 0 || val_mask.is_empty() || matches!(val_mask, Mask::AllFalse(_)) {
         return Ok(Mask::new_false(len));
@@ -190,27 +153,6 @@ pub fn eval_codes_mask<'a>(
     {
         return codes.validity()?.execute_mask(len, exec_ctx);
     }
-
-    if matches!(entries, Entries::Dictionary(_))
-        && let Some(parts) = codes.as_opt::<Chunked>()
-    {
-        let mut hits = BitBufferMut::with_capacity_in(len, exec_ctx.allocator().clone());
-        for part in parts.iter_chunks() {
-            hits.append_buffer(&eval_codes_mask(part, entries, exec_ctx)?.into_bit_buffer());
-        }
-        return Ok(Mask::from_buffer(hits.freeze()));
-    }
-    if let Entries::Dictionary(domain) = entries
-        && is_encoded(codes, exec_ctx)
-    {
-        let values = domain
-            .array
-            .get_or_init(|| BoolArray::from(val_mask.to_bit_buffer()).into_array());
-        return DictArray::try_new(codes.clone(), values.clone())?
-            .into_array()
-            .execute::<BoolArray>(exec_ctx)?
-            .to_mask_fill_null_false(exec_ctx);
-    };
 
     let prim = codes.clone().execute::<PrimitiveArray>(exec_ctx)?;
     let validity_mask = prim.as_ref().validity()?.execute_mask(len, exec_ctx)?;

@@ -5,7 +5,7 @@
 #[path = "../../../../../scandal/tests/support/image.rs"]
 mod image;
 
-use super::super::{lookup::CODES, predicate::PLAIN};
+use super::super::predicate::PLAIN;
 use super::*;
 use crate::pages::hybrid_codes::UNPACKED;
 use scandal::plan::Emit;
@@ -62,7 +62,6 @@ fn scan_tests_the_page_once_before_projecting_small_batches() -> VortexResult<()
             ordered: true,
             wanted: Wanted::All,
         };
-        CODES.set(0);
         PLAIN.set(0);
         UNPACKED.set(0);
         let out = image::scan(Arc::clone(&plan), query, &session, setup, |_, r| {
@@ -85,104 +84,14 @@ fn scan_tests_the_page_once_before_projecting_small_batches() -> VortexResult<()
             got.into_iter()
                 .eq(values.iter().flatten().copied().filter(|&v| v > bound))
         );
-        assert!(
-            UNPACKED.get() <= values.iter().flatten().count(),
-            "unpacked {} codes",
-            UNPACKED.get()
-        );
-        let tested = if dictionary {
-            CODES.take()
+        let present = values.iter().flatten().count();
+        let read = (UNPACKED.take(), PLAIN.take());
+        let expected = if dictionary {
+            (present, 0)
         } else {
-            PLAIN.take()
+            (0, present)
         };
-        // Wide packed codes are unpacked before the test.
-        if domain > 256 {
-            assert_eq!(tested, 0);
-            assert_eq!(UNPACKED.get(), values.iter().flatten().count());
-        } else {
-            let expected = values.iter().flatten().count();
-            assert_eq!(tested, expected, "dictionary={dictionary} {bound}");
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn selected_dictionary_codes_ignore_holes_and_out_of_range_indices() -> VortexResult<()> {
-    let session = new_scan_session();
-    initialize_session(&session);
-    let mut ctx = session.create_execution_ctx();
-    let n = 259usize;
-    let values: Vec<_> = (0..n)
-        .map(|i| (i % 7 != 3).then_some(i as u32 % 8))
-        .collect();
-    let valid = BitBuffer::from_iter(values.iter().map(Option::is_some));
-    let mut bytes = vec![((n.div_ceil(8) << 1) | 1) as u8];
-    bytes.extend_from_slice(valid.inner());
-    let levels = bytes.len();
-    bytes.extend_from_slice(&bit_packed_codes(
-        3,
-        &values.iter().flatten().copied().collect::<Vec<_>>(),
-    ));
-    let column = Arc::new(ColumnDescriptor::new(
-        Arc::new(
-            Type::primitive_type_builder("x", PhysicalType::INT32)
-                .build()
-                .unwrap(),
-        ),
-        1,
-        0,
-        ColumnPath::from("x"),
-    ));
-    let data = ParquetPageData::from_page(
-        Page::DataPageV2 {
-            buf: bytes.into(),
-            num_values: n as u32,
-            num_rows: n as u32,
-            num_nulls: (n - valid.true_count()) as u32,
-            encoding: Encoding::RLE_DICTIONARY,
-            def_levels_byte_len: levels as u32,
-            rep_levels_byte_len: 0,
-            is_compressed: false,
-            statistics: None,
-        },
-        &column,
-    )?;
-    let page = ParquetPage::try_new(data, DType::Primitive(PType::U32, Nullability::Nullable), n)?;
-    for range in [0..n, 5..202, 3..4] {
-        for stride in [1, 2, 19] {
-            let selection = Mask::from_iter((0..range.len()).map(|i| i % stride == 0));
-            let codes = page
-                .slice(range.clone())?
-                .filter(selection)?
-                .optimize_ctx(&ctx)?;
-            for entries in [vec![true; 5], vec![false, true, false, true, true]] {
-                CODES.set(0);
-                let a = DictArray::try_new(
-                    codes.clone(),
-                    BoolArray::from_iter(entries.iter().copied()).into_array(),
-                )?
-                .into_array()
-                .execute::<BoolArray>(&mut ctx)?;
-                let selected: Vec<_> = values[range.clone()]
-                    .iter()
-                    .step_by(stride)
-                    .copied()
-                    .collect();
-                assert_eq!(CODES.take(), selected.iter().flatten().count());
-                assert_eq!(
-                    a.validity()?.execute_mask(a.len(), &mut ctx)?,
-                    Mask::from_iter(selected.iter().map(Option::is_some))
-                );
-                let expected = selected
-                    .iter()
-                    .map(|v| v.is_some_and(|i| entries.get(i as usize) == Some(&true)));
-                assert_eq!(
-                    a.to_mask_fill_null_false(&mut ctx)?,
-                    Mask::from_iter(expected)
-                );
-            }
-        }
+        assert_eq!(read, expected, "dictionary={dictionary} {bound}");
     }
     Ok(())
 }

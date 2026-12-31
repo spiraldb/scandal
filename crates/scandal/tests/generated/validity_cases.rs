@@ -19,7 +19,7 @@ impl Codec for CountFlags {
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.0.fetch_add(1, Relaxed);
         assert!(
-            !run.projected() && !run.reads_page_bytes(),
+            !run.reads_page_bytes(),
             "a flag must be usable before delivery"
         );
         let piece = run.iter().next().unwrap();

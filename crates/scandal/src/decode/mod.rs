@@ -657,9 +657,7 @@ impl<'a, W> Arrived<'a, W> {
                         codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
                 }
-                // A test or the output can look up the codes of an encoded page.
-                let encoded = !matches!(wanted.decode, plan::Decode::Default);
-                let selected = dict.bind(codes, encoded, ctx)?;
+                let selected = dict.bind(codes, ctx)?;
                 self.dictionary.set(Some(dict));
                 Some(selected)
             }
@@ -723,7 +721,6 @@ impl<'a, W> Arrived<'a, W> {
                     if anywhere
                         || matches!(wanted.decode, plan::Decode::Bytes)
                         || wanted.validity_only
-                        || plan::is_encoded(&array, ctx)
                     {
                         array
                     } else {

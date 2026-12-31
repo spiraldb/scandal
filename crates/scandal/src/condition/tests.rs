@@ -1431,7 +1431,7 @@ fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
         &mut ctx,
     )?
     .into_array();
-    let array = dict.bind(codes, false, &mut ctx)?;
+    let array = dict.bind(codes, &mut ctx)?;
     assert!(array.as_::<Dict>().codes().is::<RunEnd>());
     for expr in [is_null(col("a")), not(is_null(col("a")))] {
         let filter = expr.bind(&dtype)?;

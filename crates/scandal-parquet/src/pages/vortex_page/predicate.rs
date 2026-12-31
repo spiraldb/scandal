@@ -37,22 +37,6 @@ thread_local! {
     pub(super) static PLAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(super) fn compact(bits: &Mask, rows: &Mask, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
-    if rows.all_true() {
-        return Ok(bits.clone());
-    }
-    if bits.all_true() || bits.all_false() || rows.all_false() {
-        return Ok(Mask::new(rows.true_count(), bits.all_true()));
-    }
-    Ok(Mask::from_buffer(
-        BoolArray::from(bits.to_bit_buffer())
-            .into_array()
-            .filter(rows.clone())?
-            .execute::<BoolArray>(ctx)?
-            .into_bit_buffer(),
-    ))
-}
-
 impl PageValues {
     pub(super) fn present(&self) -> (usize, Mask) {
         match &self.validity {

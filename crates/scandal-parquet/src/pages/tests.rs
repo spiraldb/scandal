@@ -9,6 +9,7 @@ use super::SparseChunkReader;
 use super::array_reader::PooledColumnPageReader;
 use super::vortex_page::{ParquetPage, ParquetPageData, initialize_session};
 use crate::chunk::uses_dictionary;
+use crate::dictionary::CodeRun;
 use crate::metadata::pq_err;
 use arrow_array::{
     Array, ArrayRef as ArrowArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array,
@@ -36,7 +37,7 @@ use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::{Canonical, IntoArray};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
-use vortex_buffer::{BufferAllocatorRef, BufferMut};
+use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
@@ -120,20 +121,18 @@ pub(super) fn read_pages(
         };
         let page = reader.get_next_page().map_err(pq_err)?.unwrap();
         let coded = uses_dictionary(page.encoding());
-        let ty = if coded {
-            DType::Primitive(PType::U32, dtype.nullability())
-        } else {
-            dtype.clone()
-        };
-        let array = ParquetPage::try_new(ParquetPageData::from_page(page, column)?, ty, n)?;
+        let data = ParquetPageData::from_page(page, column)?;
         let offset = usize::try_from(from - start)?;
-        let array = array.slice(offset..offset + mask.len())?.filter(mask)?;
-        let array = if coded {
-            DictArray::try_new(array, values.clone().unwrap())?.into_array()
+        let window = offset..offset + mask.len();
+        pieces.push(if coded {
+            let mut codes = CodeRun::new(mask.true_count(), allocator);
+            codes.append(&data.into_values(window)?, Some(&mask))?;
+            let ty = DType::Primitive(PType::U32, dtype.nullability());
+            DictArray::try_new(codes.finish(&ty)?, values.clone().unwrap())?.into_array()
         } else {
-            array
-        };
-        pieces.push(array);
+            let array = ParquetPage::try_new(data, dtype.clone(), n)?;
+            array.slice(window)?.filter(mask)?
+        });
     }
     Ok(ChunkedArray::try_new(pieces, dtype.clone())?
         .into_array()
@@ -1106,36 +1105,7 @@ fn date32_decimal_and_utf8_on_partial_runs() -> VortexResult<()> {
 }
 
 #[test]
-fn hybrid_gathers_selected_entries_across_runs() -> VortexResult<()> {
-    // A repeated prefix, a literal run spanning a SIMD batch and a short tail.
-    let mut bytes = vec![2u8, 10, 2, 67];
-    bytes.extend([0b11_10_01_00; 66]);
-    let entries = [-7_i64, 0, 13];
-    for stride in [1, 2, 7, 67, 300] {
-        let selected = |i: usize| i.is_multiple_of(stride) && (i < 5 || (i - 5) % 4 != 3);
-        let mask: Mask = (0..263).map(selected).collect();
-        let mut output = BufferMut::with_capacity(1);
-        output.push(-10_i64);
-        HybridRleDecoder::gather(&bytes, &mask, &entries, &mut output)?;
-        let mut want = vec![-10_i64];
-        for i in (0..263).filter(|&i| selected(i)) {
-            want.push(entries[if i < 5 { 2 } else { (i - 5) % 4 }]);
-        }
-        assert_eq!(output.as_slice(), want);
-    }
-    let mut out = BufferMut::empty();
-    assert!(HybridRleDecoder::gather(&bytes, &Mask::new_true(263), &entries, &mut out).is_err());
-    Ok(())
-}
-
-#[test]
 fn hybrid_dictionary_bounds_include_rle_high_bits_and_exclude_packed_padding() -> VortexResult<()> {
-    let dict = [123_i32];
-    let mut out = vortex_buffer::BufferMut::empty();
-    HybridRleDecoder::expand_fixed(&[16], 0, &dict, 8, &mut out)?;
-    assert_eq!(out.as_slice(), &[123_i32; 8]);
-    assert!(HybridRleDecoder::expand_fixed(&[2], 0, &dict, 8, &mut out).is_err());
-    assert!(HybridRleDecoder::expand_fixed(&[], 0, &dict, 8, &mut out).is_err());
     // Unused high bits are invalid even if the dictionary has room.
     assert!(HybridRleDecoder::decode_u32_checked(&[2, 8], 3, 1, Some(9)).is_err());
     assert!(HybridRleDecoder::decode_u32_checked(&[2, 0], 1, 1, Some(0)).is_err());
@@ -1258,7 +1228,7 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
             }
         }
 
-        // Next test dictionary bounds-check & gather paths over a materialized dictionary (`<= 140_000` entries so bw=15 & bw=17 use full range!).
+        // Next test dictionary bounds-check over a dictionary (`<= 140_000` entries so bw=15 & bw=17 use full range!).
         let max_val: usize = if bw == 0 {
             1
         } else if bw < 18 {
@@ -1270,19 +1240,6 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
             .map(|i| u32::try_from((i * 7_919 + 11) % max_val).unwrap_or(0))
             .collect();
         let stream = pack_lsb_stream(&expected, usize::from(bw));
-
-        let dict: Vec<i32> = (0..u32::try_from(max_val)?)
-            .map(|i| i32::from_le_bytes((!i).to_le_bytes()))
-            .collect();
-        let mut expanded = vortex_buffer::BufferMut::with_capacity(count);
-        HybridRleDecoder::expand_fixed(&stream, bw, &dict, count, &mut expanded)?;
-        assert!(
-            expanded
-                .iter()
-                .zip(&expected)
-                .all(|(v, i)| v.to_le_bytes() == (!i).to_le_bytes())
-        );
-        assert!(HybridRleDecoder::expand_fixed(&stream, bw, &[], count, &mut expanded).is_err());
 
         let decoded = HybridRleDecoder::decode_u32_checked(&stream, bw, count, Some(max_val))?;
         vortex_ensure!(
@@ -1737,147 +1694,5 @@ fn plain_present_values_guards_decimal_width_flba_zero_and_nullability() -> Vort
         &[],
     )?;
     assert_eq!(oob_win.len(), 0);
-    Ok(())
-}
-
-#[test]
-fn differential_expand_fixed_simd_vs_scalar_oracle() -> VortexResult<()> {
-    fn pack_lsb_stream(codes: &[u32], bw: usize) -> Vec<u8> {
-        let groups = codes.len().div_ceil(8);
-        let mut out = Vec::new();
-        let mut hdr = ((groups as u64) << 1) | 1;
-        loop {
-            let mut b = u8::try_from(hdr & 0x7F).unwrap_or(0);
-            hdr >>= 7;
-            if hdr != 0 {
-                b |= 0x80;
-            }
-            out.push(b);
-            if hdr == 0 {
-                break;
-            }
-        }
-        let mut acc = 0u64;
-        let mut acc_bits = 0usize;
-        let mask = if bw == 32 {
-            u64::from(u32::MAX)
-        } else {
-            (1u64 << bw) - 1
-        };
-        for chunk in codes.chunks(8) {
-            for i in 0..8 {
-                let v = u64::from(chunk.get(i).copied().unwrap_or(0)) & mask;
-                acc |= v << acc_bits;
-                acc_bits += bw;
-                while acc_bits >= 8 {
-                    out.push(u8::try_from(acc & 0xFF).unwrap_or(0));
-                    acc >>= 8;
-                    acc_bits -= 8;
-                }
-            }
-        }
-        if acc_bits > 0 {
-            out.push(u8::try_from(acc & 0xFF).unwrap_or(0));
-        }
-        out
-    }
-
-    fn encode_rle_run(val: u32, count: usize, bw: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut hdr = (count as u64) << 1;
-        loop {
-            let mut b = u8::try_from(hdr & 0x7F).unwrap_or(0);
-            hdr >>= 7;
-            if hdr != 0 {
-                b |= 0x80;
-            }
-            out.push(b);
-            if hdr == 0 {
-                break;
-            }
-        }
-        let byte_len = bw.div_ceil(8);
-        out.extend_from_slice(&val.to_le_bytes()[..byte_len]);
-        out
-    }
-
-    // Cover every SIMD width (1..=24), width 0, and wide fallback widths (25..=32) across
-    // sizes exercising multi-batch AVX2/NEON loops (256+ codes), exact 32-code boundaries,
-    // and non-multiple tails, both with and without bounds-check elision (`dict.len() == 1 << bw`).
-    let counts = [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 255, 256, 257, 600];
-    for bw in (0..=24).chain([25, 29, 32]) {
-        let bw_u8 = u8::try_from(bw)?;
-        let full_domain = if bw <= 11 { 1usize << bw } else { 1024 };
-        let shrunk_domain = if bw == 0 { 1 } else { (full_domain - 1).max(1) };
-        for dict_len in [full_domain, shrunk_domain] {
-            let dict_u64: Vec<u64> = (0..dict_len)
-                .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A)
-                .collect();
-            for &count in &counts {
-                let mut codes = Vec::with_capacity(count);
-                for i in 0..count {
-                    codes.push(u32::try_from((i * 37 + 13) % dict_len).unwrap_or(0));
-                }
-                let stream = if bw == 0 {
-                    if count == 0 {
-                        Vec::new()
-                    } else {
-                        encode_rle_run(0, count, 0)
-                    }
-                } else if count >= 40 {
-                    // Mix RLE prefix + 8-aligned packed middle + RLE suffix (Parquet packed runs
-                    // are always multiples of 8 except when clipped by the end of the page).
-                    let prefix_len = 11usize;
-                    let packed_len = ((count - prefix_len - 9) / 8) * 8;
-                    let suffix_start = prefix_len + packed_len;
-                    let suffix_len = count - suffix_start;
-                    let mut mixed = encode_rle_run(codes[0], prefix_len, bw);
-                    mixed.extend_from_slice(&pack_lsb_stream(&codes[prefix_len..suffix_start], bw));
-                    mixed.extend_from_slice(&encode_rle_run(codes[count - 1], suffix_len, bw));
-                    let head_val = codes[0];
-                    for c in &mut codes[..prefix_len] {
-                        *c = head_val;
-                    }
-                    let tail_val = codes[count - 1];
-                    for c in &mut codes[suffix_start..] {
-                        *c = tail_val;
-                    }
-                    mixed
-                } else if count == 0 {
-                    Vec::new()
-                } else {
-                    pack_lsb_stream(&codes, bw)
-                };
-
-                let oracle: Vec<u64> = codes.iter().map(|&c| dict_u64[c as usize]).collect();
-                let mut got = vortex_buffer::BufferMut::<u64>::empty();
-                HybridRleDecoder::expand_fixed(&stream, bw_u8, &dict_u64, count, &mut got)?;
-                assert_eq!(
-                    got.as_slice(),
-                    oracle.as_slice(),
-                    "expand_fixed mismatch for bw={bw}, dict_len={dict_len}, count={count}"
-                );
-            }
-        }
-
-        // OOB rejection in start, middle (batch 2), and final tail block.
-        if (2..=20).contains(&bw) {
-            let dict_len = (1usize << bw) - 1;
-            let dict: Vec<u32> = (0..dict_len)
-                .map(|i| u32::try_from(i).unwrap_or(0))
-                .collect();
-            let bad = u32::try_from(dict_len)?;
-            for (len, bad_pos) in [(32usize, 0usize), (300, 270), (275, 274)] {
-                let mut codes = vec![0u32; len];
-                codes[bad_pos] = bad;
-                let stream = pack_lsb_stream(&codes, bw);
-                let mut out = vortex_buffer::BufferMut::<u32>::empty();
-                assert!(
-                    HybridRleDecoder::expand_fixed(&stream, bw_u8, &dict, len, &mut out).is_err(),
-                    "expected OOB error for bw={bw}, len={len}, bad_pos={bad_pos}"
-                );
-            }
-        }
-    }
     Ok(())
 }

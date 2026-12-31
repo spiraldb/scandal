@@ -1,6 +1,5 @@
 //! One output allocation for adjacent plain and dictionary fragments.
 use super::Destination;
-use crate::plan::reads_pages;
 use smallvec::{SmallVec, smallvec};
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::decimal::DecimalArrayExt;
@@ -14,17 +13,15 @@ use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, NativeDecimalType, NativePType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{
-    ArrayRef, Canonical, ExecutionCtx, IntoArray, match_each_decimal_value_type,
-    match_each_native_ptype,
+    ArrayRef, ExecutionCtx, IntoArray, match_each_decimal_value_type, match_each_native_ptype,
 };
 use vortex_buffer::Buffer;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-enum Source<'a, T> {
+enum Source<T> {
     Plain(Buffer<T>),
     Codes(Buffer<T>, Buffer<u32>, Mask),
-    Pages(&'a ArrayRef),
 }
 
 /// A destination is sized by the surviving rows, independently of chunk boundaries.
@@ -40,11 +37,6 @@ impl<'a> Column<'a> {
                 .as_opt::<Primitive>()?;
             (p.ptype() == T::PTYPE && p.buffer_handle().is_on_host()).then(|| p.to_buffer::<T>())
         };
-        if all_valid(self.0)
-            && let Some(values) = self.single()
-        {
-            return values.map(|a| buffer(&a)).transpose();
-        }
         self.collect(buffer, std::convert::identity)
     }
 
@@ -68,16 +60,11 @@ impl<'a> Column<'a> {
         convert: impl Fn(T) -> U + Copy,
     ) -> Option<VortexResult<Buffer<U>>> {
         let Self(array, ctx) = *self;
-        fn page<'a, T>(
-            part: &'a ArrayRef,
+        fn page<T>(
+            part: &ArrayRef,
             buffer: &impl Fn(&ArrayRef) -> Option<Buffer<T>>,
-            ctx: &ExecutionCtx,
-        ) -> Option<Source<'a, T>> {
+        ) -> Option<Source<T>> {
             if let Some(d) = part.as_opt::<Dict>() {
-                if reads_pages(part, ctx) {
-                    buffer(d.values())?;
-                    return all_valid(part).then_some(Source::Pages(part));
-                }
                 let codes = d.codes();
                 let (source, selection) = match (codes.as_opt::<Filter>(), codes.slots()) {
                     (Some(filter), [Some(child)]) => (child, filter.data().filter_mask().clone()),
@@ -105,20 +92,15 @@ impl<'a> Column<'a> {
         let pages: SmallVec<[_; 2]> = if let Some(parts) = &parts {
             parts
                 .iter_chunks()
-                .map(|p| page(p, &buffer, ctx))
+                .map(|p| page(p, &buffer))
                 .collect::<Option<_>>()?
         } else {
-            smallvec![page(array, &buffer, ctx)?]
+            smallvec![page(array, &buffer)?]
         };
         let mut out = ctx.allocator().with_capacity(array.len());
         let mut append = |source| -> VortexResult<()> {
             let values = match source {
                 Source::Plain(values) => values,
-                Source::Pages(part) => {
-                    let values = part.clone().execute::<Canonical>(&mut ctx.clone())?;
-                    buffer(&values.into_array())
-                        .ok_or_else(|| vortex_err!("a lookup changed the type of its entries"))?
-                }
                 Source::Codes(entries, codes, selection) => {
                     // Own the slice, so that writing a value cannot make its address stale.
                     let entries = entries.as_slice();
@@ -136,18 +118,9 @@ impl<'a> Column<'a> {
         Some(Ok(out.freeze()))
     }
 
-    /// The kernel of a page writes the output, so there is nothing to join.
-    fn single(&self) -> Option<VortexResult<ArrayRef>> {
-        let Self(array, ctx) = *self;
-        (array.is::<Dict>() && reads_pages(array, ctx)).then(|| {
-            let values = array.clone().execute::<Canonical>(&mut ctx.clone())?;
-            Ok(values.into_array())
-        })
-    }
-
     /// Use the input's validated type, including extension storage and view encoding.
     pub fn native(&self) -> Option<VortexResult<ArrayRef>> {
-        self.single().or_else(|| self.storage(self.0.dtype()))
+        self.storage(self.0.dtype())
     }
 
     fn storage(&self, dtype: &DType) -> Option<VortexResult<ArrayRef>> {

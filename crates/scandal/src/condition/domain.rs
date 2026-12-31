@@ -17,7 +17,6 @@ use vortex_mask::Mask;
 
 use super::truth::Truth;
 use super::{Condition, Path, Proofs, Zone, ZoneTable};
-use crate::kernel::dict_filter::EntryMask;
 
 pub(super) const VALUE: u8 = 1;
 pub(super) const NAN: u8 = 2;
@@ -31,7 +30,7 @@ pub(crate) struct Domain {
     dictionaries: Vec<Arc<Dictionary>>,
 }
 
-type CachedMask = (Weak<Proofs>, Arc<EntryMask>, Truth);
+type CachedMask = (Weak<Proofs>, Arc<Mask>, Truth);
 
 /// The entries cell is local to a scan. Its condition ids, masks and
 /// projection credits live as long as the pages that share it.
@@ -136,7 +135,7 @@ impl Dictionary {
         c: &Condition,
         p: &Arc<Proofs>,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(Arc<EntryMask>, Truth)>> {
+    ) -> VortexResult<Option<(Arc<Mask>, Truth)>> {
         let mut masks = self.masks.lock();
         if let Some((_, hits, truth)) = masks
             .iter()
@@ -205,7 +204,7 @@ impl Dictionary {
         };
         let truth = Self::summary(&self.array, &hits, ctx)?;
         masks.retain(|(key, ..)| key.strong_count() != 0);
-        let hits = Arc::new(EntryMask::from(hits));
+        let hits = Arc::new(hits);
         masks.push((Arc::downgrade(p), Arc::clone(&hits), truth));
         Ok(Some((hits, truth)))
     }
@@ -371,7 +370,7 @@ impl Domain {
                 && let Some(entries) = d.between(self.lo.as_ref(), self.hi.as_ref(), rows, ctx)?
             {
                 truth = entries.iter().fold(Truth::EMPTY, |t, &(_, i)| {
-                    t.union(Truth::boolean(hits.mask.value(i)))
+                    t.union(Truth::boolean(hits.value(i)))
                 });
             }
             result = result.meet(truth);
@@ -638,7 +637,7 @@ mod tests {
         let dict = Dictionary::from_array(&values);
         let gather = |ctx: &mut ExecutionCtx| {
             let codes = PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array();
-            dict.bind(codes, false, ctx)
+            dict.bind(codes, ctx)
         };
         let mut previous = None;
         let filter = not_eq(col("x"), lit("")).bind(&root)?;

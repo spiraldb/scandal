@@ -1,4 +1,3 @@
-mod lookup;
 mod predicate;
 mod selections;
 mod strings;
@@ -46,6 +45,7 @@ use vortex_session::VortexSession;
 
 use super::decode::{PageAccumulator, PageLayout};
 use super::{PageValues, ParquetPage, ParquetPageData, initialize_session};
+use crate::dictionary::CodeRun;
 use crate::metadata::ParquetSchemaMap;
 use crate::pages::PlainDecoder;
 use crate::pages::tests::read_pages;
@@ -202,22 +202,13 @@ fn plain_i32_execute_filter_take_slice() -> VortexResult<()> {
 fn filtered_codes_and_separate_dictionary() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(test_session());
     let ty = DType::Primitive(PType::U32, Nullability::NonNullable);
-    let codes = |bytes, n| {
-        ParquetPage::try_new(
-            ParquetPageData::new(
-                bytes,
-                Encoding::RLE_DICTIONARY,
-                PhysicalType::BYTE_ARRAY,
-                0,
-                n,
-            ),
-            ty.clone(),
-            n,
-        )
+    let codes = |bytes, mask: Mask| {
+        let mut run = CodeRun::new(mask.true_count(), BufferAllocatorRef::static_ref());
+        run.append(&PageValues::required(bytes, mask.len()), Some(&mask))?;
+        run.finish(&ty)
     };
-    let page = codes(bit_packed_codes(2, &[0, 1, 2, 0]), 4)?;
     let mask = Mask::from_iter([true, false, true, true]);
-    let filtered = FilterArray::try_new(page, mask)?.into_array();
+    let filtered = codes(bit_packed_codes(2, &[0, 1, 2, 0]), mask)?;
     let strings = |items: &[&[u8]]| {
         PlainDecoder::decode_present_values(
             ctx.allocator(),
@@ -236,13 +227,8 @@ fn filtered_codes_and_separate_dictionary() -> VortexResult<()> {
     assert_eq!(out.bytes_at(0).as_slice(), b"hello");
     assert_eq!(out.bytes_at(1).as_slice(), b"world_is_longer_than_12");
     assert_eq!(out.bytes_at(2).as_slice(), b"hello");
-    assert_eq!(
-        codes(Bytes::new(), 0)?
-            .execute::<Canonical>(&mut ctx)?
-            .len(),
-        0
-    );
-    let invalid = codes(rle_single_run(3, 5, 4), 4)?;
+    assert_eq!(codes(Bytes::new(), Mask::new_true(0))?.len(), 0);
+    let invalid = codes(rle_single_run(3, 5, 4), Mask::new_true(4))?;
     // The plan owns bounds checking when it binds the codes to the values.
     let dict = ColumnPlan::dict(ColumnPlan::resident(invalid), ColumnPlan::resident(values))?;
     let dtype = DType::Struct(
@@ -373,7 +359,7 @@ fn nullable_take_and_unsorted_duplicate_take() -> VortexResult<()> {
 
 #[test]
 fn decimal_precision_is_checked_on_the_values_page() -> VortexResult<()> {
-    let mut ctx = ExecutionCtx::new(test_session());
+    let ctx = ExecutionCtx::new(test_session());
     let values = |numbers: &[i32], precision| {
         PlainDecoder::decode_present_values(
             ctx.allocator(),
@@ -387,26 +373,6 @@ fn decimal_precision_is_checked_on_the_values_page() -> VortexResult<()> {
     assert!(values(&[10, 1_000_000], 6).is_err());
     let numbers = [-999_999, 0, 999_999];
     assert!(values(&numbers, 5).is_err());
-    let good = values(&numbers, 6)?;
-    let data = ParquetPageData::new(
-        bit_packed_codes(2, &[0, 1, 2, 2, 0]),
-        Encoding::RLE_DICTIONARY,
-        PhysicalType::INT32,
-        0,
-        5,
-    );
-    assert!(ParquetPage::try_new(data.clone(), good.dtype().clone(), 5).is_err());
-    let codes = ParquetPage::try_new(
-        data,
-        DType::Primitive(PType::U32, Nullability::NonNullable),
-        5,
-    )?;
-    let dec = DictArray::try_new(codes, good)?
-        .into_array()
-        .execute::<DecimalArray>(&mut ctx)?;
-    assert_eq!(
-        dec.buffer::<i32>().as_slice(),
-        &[-999_999, 0, 999_999, 999_999, -999_999]
-    );
+    values(&numbers, 6)?;
     Ok(())
 }

@@ -4,14 +4,8 @@ use std::sync::Arc;
 
 use crate::decode::{Arrived, scope::Scope};
 use crate::kernel::RowSet;
-use crate::session::index_page;
-use vortex_array::arrays::chunked::ChunkedArrayExt;
-use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::arrays::filter::FilterArraySlotsExt;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
-use vortex_array::arrays::{
-    Chunked, ChunkedArray, ConstantArray, Dict, DictArray, Filter, PrimitiveArray, ScalarFn,
-};
+use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, ScalarFn};
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::FieldMask;
@@ -293,25 +287,9 @@ impl Dictionary {
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
     }
 
-    /// Join indices to the entries. `encoded` keeps a page that can check its
-    /// own indices. All other indices are decoded and checked here.
-    pub fn bind(
-        &self,
-        codes: ArrayRef,
-        encoded: bool,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        if encoded
-            && !self.array.is_empty()
-            && !self.array.is::<ScalarFn>()
-            && let Some(codes) = bound_pages(&codes, self.array.len(), ctx)?
-        {
-            return self.select(codes);
-        }
-        self.select(checked_codes(codes, self.array.len(), ctx)?)
-    }
-
-    fn select(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
+    /// Check the indices and join them to the entries.
+    pub fn bind(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let codes = checked_codes(codes, self.array.len(), ctx)?;
         if self.array.is_empty() {
             return Ok(ConstantArray::new(
                 Scalar::null(self.array.dtype().as_nullable()),
@@ -407,49 +385,6 @@ mod tests {
 #[cfg(test)]
 thread_local! {
     static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Whether the indices are still pages of a registered encoding.
-pub(crate) fn is_encoded(codes: &ArrayRef, ctx: &ExecutionCtx) -> bool {
-    if let Some(chunks) = codes.as_opt::<Chunked>() {
-        return chunks.iter_chunks().all(|a| is_encoded(a, ctx));
-    }
-    match codes.as_opt::<Filter>() {
-        Some(filter) => is_encoded(filter.child(), ctx),
-        None => index_page(ctx.session(), codes.encoding_id()).is_some(),
-    }
-}
-
-/// Whether decoding any part of a column reads encoded indices.
-pub(crate) fn reads_pages(array: &ArrayRef, ctx: &ExecutionCtx) -> bool {
-    match (array.as_opt::<Chunked>(), array.as_opt::<Dict>()) {
-        (Some(chunks), _) => chunks.iter_chunks().any(|a| reads_pages(a, ctx)),
-        (_, Some(dict)) => is_encoded(dict.codes(), ctx),
-        _ => false,
-    }
-}
-
-/// Give every page the number of entries, unless some indices are decoded.
-fn bound_pages(
-    codes: &ArrayRef,
-    entries: usize,
-    ctx: &ExecutionCtx,
-) -> VortexResult<Option<ArrayRef>> {
-    if let Some(chunks) = codes.as_opt::<Chunked>() {
-        let chunks = chunks.iter_chunks().map(|a| bound_pages(a, entries, ctx));
-        let Some(chunks) = chunks.collect::<VortexResult<Option<Vec<_>>>>()? else {
-            return Ok(None);
-        };
-        return Ok(Some(
-            ChunkedArray::try_new(chunks, codes.dtype().clone())?.into_array(),
-        ));
-    }
-    if let Some(filter) = codes.as_opt::<Filter>() {
-        return bound_pages(filter.child(), entries, ctx)?
-            .map(|page| page.filter(filter.data().filter_mask().clone()))
-            .transpose();
-    }
-    index_page(ctx.session(), codes.encoding_id()).map_or(Ok(None), |bound| bound(codes, entries))
 }
 
 #[expect(

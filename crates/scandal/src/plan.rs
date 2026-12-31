@@ -80,7 +80,6 @@ mod dict;
 mod inputs;
 mod validity;
 pub(crate) use crate::condition::Dictionary;
-pub(crate) use dict::{is_encoded, reads_pages};
 
 use inputs::erase;
 pub use inputs::{Buffer, Handles, Input, Inputs, Need, Request, Requests, Span, Sparse, Step};
@@ -594,13 +593,14 @@ pub trait Codec: Send + Sync + 'static {
 pub type Bound<'a, R> = <R as Requests>::Bound<'a>;
 pub type Opening<C> = Step<<C as Codec>::Opened, <<C as Codec>::Inputs as Requests>::More>;
 
-/// Work the consumer can perform directly on the page.
+/// What the consumer of a page asks its codec for.
 #[derive(Clone, Copy, Default)]
 pub enum Decode {
+    /// Decoded values, or an encoding that every consumer can read.
     #[default]
     Default,
+    /// The page as it is stored, if the format has kernels for the consumer.
     Bytes,
-    Projected,
 }
 pub struct Run<'a, T>(&'a [Piece<Opened, RowSet>], PhantomData<T>, Decode);
 
@@ -609,11 +609,6 @@ impl<'a, T: 'static> Run<'a, T> {
     /// original bytes to answer that expression, but must still support all reads.
     pub fn reads_page_bytes(&self) -> bool {
         matches!(self.2, Decode::Bytes)
-    }
-
-    /// The consumer accepts deferred output until it supplies a destination.
-    pub fn projected(&self) -> bool {
-        matches!(self.2, Decode::Projected)
     }
 
     pub fn selected(&self) -> usize {

@@ -452,20 +452,10 @@ impl Codec for Pages {
         let chunk = &self.chunk;
         let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
         let compression = chunk.meta().compression();
-        let new_codes = || CodeRun::new(selected, ctx.allocator());
-        let mut codes = None;
+        let mut codes = self.codes.then(|| CodeRun::new(selected, ctx.allocator()));
         let mut acc = None;
         let mut retained = vec![];
-        let lookup = self.codes && run.projected();
-        let encoded = lookup || run.reads_page_bytes();
-        // Decode the codes of the whole run if that suits any page of a
-        // lookup, or every page of a test.
-        let mut unpack = self.codes && !lookup;
-        let dtype = if self.codes {
-            &self.dtype
-        } else {
-            &chunk.dtype
-        };
+        let encoded = !self.codes && run.reads_page_bytes();
         let direct = matches!(compression, Compression::ZSTD(_))
             && chunk.column.max_def_level() == 0
             && !encoded
@@ -497,18 +487,13 @@ impl Codec for Pages {
             let page = ParquetPageData::from_page(decoded, &chunk.column)?;
             let from = usize::try_from(rows.start)?;
             if encoded {
-                unpack = if lookup {
-                    unpack || !page.direct_lookup(&mask)
-                } else {
-                    unpack && page.wide_packed()?
-                };
-                retained.push((page, from, mask));
+                retained.push(Ok((page.sliced(from), mask)));
                 continue;
             }
             let filter = (!mask.all_true()).then_some(&mask);
             let page = page.into_values(from..from + mask.len())?;
-            if self.codes {
-                codes.get_or_insert_with(new_codes).append(&page, filter)?;
+            if let Some(codes) = &mut codes {
+                codes.append(&page, filter)?;
                 continue;
             }
             if selected == mask.true_count()
@@ -521,27 +506,10 @@ impl Codec for Pages {
                 .append_page(&page, filter)?;
         }
         if encoded {
-            if unpack {
-                let mut codes = new_codes();
-                for (page, from, mask) in retained {
-                    let page = page.into_values(from..from + mask.len())?;
-                    codes.append(&page, (!mask.all_true()).then_some(&mask))?;
-                }
-                return codes.finish(&self.dtype, None);
-            }
-            let pages = retained
-                .into_iter()
-                .map(|(page, from, mask)| Ok((page.sliced(from), mask)));
-            let array = ParquetPage::run(pages, dtype)?;
-            return if self.codes {
-                Ok(array)
-            } else {
-                chunk.promote(array)
-            };
+            return chunk.promote(ParquetPage::run(retained, &chunk.dtype)?);
         }
-        if self.codes {
-            let codes = codes.unwrap_or_else(new_codes);
-            return codes.finish(&self.dtype, None);
+        if let Some(codes) = codes {
+            return codes.finish(&self.dtype);
         }
         let out = acc.unwrap_or_else(|| PageAccumulator::new(layout, selected, ctx.allocator()));
         chunk.promote(out.finish(&chunk.dtype)?)
