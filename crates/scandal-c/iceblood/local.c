@@ -438,7 +438,9 @@ int32_t ibsc_valid(local *h, size_t i, uint64_t *words, size_t cap) {
     i = column(h, i);
     if (i >= h->columns) return -1;
     scandal_iceblood_view v = h->views[i];
-    const uint64_t *valid = v.kind == 5 ? v.offsets + h->rows + 1 : v.kind == 1 ? v.offsets : NULL;
+    const uint64_t *valid = NULL;
+    if (v.kind == 5) valid = v.offsets + h->rows + 1;
+    if (v.kind == 1 || (v.kind >= IBSC_I8 && v.kind <= IBSC_U32)) valid = v.offsets;
     if (!valid) return 0;
     size_t n = (h->n + 63) / 64;
     if (cap < n) return -1;
@@ -462,9 +464,30 @@ int32_t ibsc_ints(local *h, size_t i, int64_t *out, size_t cap) {
     i = column(h, i);
     if (i >= h->columns || !h->n) return -1;
     scandal_iceblood_view v = h->views[i];
-    if (cap < h->n || v.kind != 1) return -1;
-    memcpy(out, v.values + h->row * 8, h->n * 8);
-    return 0;
+    if (cap < h->n) return -1;
+    // Load native bytes without assuming alignment or an effective C type.
+#define WIDEN(kind, type) case kind: { \
+        const uint8_t *src = v.values + h->row * sizeof(type); \
+        for (size_t j = 0; j < h->n; ++j) { \
+            type value; \
+            memcpy(&value, src + j * sizeof(type), sizeof(type)); \
+            out[j] = value; \
+        } \
+        return 0; \
+    }
+    switch (v.kind) {
+        case 1:
+            memcpy(out, v.values + h->row * sizeof(*out), h->n * sizeof(*out));
+            return 0;
+        WIDEN(IBSC_I8, int8_t)
+        WIDEN(IBSC_I16, int16_t)
+        WIDEN(IBSC_I32, int32_t)
+        WIDEN(IBSC_U8, uint8_t)
+        WIDEN(IBSC_U16, uint16_t)
+        WIDEN(IBSC_U32, uint32_t)
+        default: return -1;
+    }
+#undef WIDEN
 }
 
 int32_t ibsc_dictionaries(local *h) {

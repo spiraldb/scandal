@@ -15,6 +15,7 @@ pub(super) enum Values {
     Omitted,
     Dictionary(ByteBuffer, Buffer<u64>, dictionary::Codes),
     Int(Buffer<i64>),
+    Narrow(u32, ByteBuffer, Option<Buffer<u64>>),
     Nullable(Buffer<i64>, Buffer<u64>),
     UInt(Buffer<u64>),
     Bytes(ByteBuffer, Buffer<u64>),
@@ -137,8 +138,27 @@ impl Values {
                 ctx.allocator().clone(),
             )));
         }
+        // Constant expansion may use Vortex's static allocator.
+        let borrow = physical && !storage.is::<Constant>();
         let values = storage.execute::<PrimitiveArray>(ctx)?;
         let valid = values.validity()?.execute_mask(values.len(), ctx)?;
+        if borrow {
+            // Private ibq_vectors kinds, in native byte order.
+            let narrow = |kind, data| {
+                let words = (!valid.all_true())
+                    .then(|| Self::validity(valid.len(), |i| valid.value(i), ctx));
+                Ok(Self::Narrow(kind, data, words))
+            };
+            match values.ptype() {
+                PType::I8 => return narrow(6, values.into_buffer::<i8>().into_byte_buffer()),
+                PType::I16 => return narrow(7, values.into_buffer::<i16>().into_byte_buffer()),
+                PType::I32 => return narrow(8, values.into_buffer::<i32>().into_byte_buffer()),
+                PType::U8 => return narrow(9, values.into_buffer::<u8>().into_byte_buffer()),
+                PType::U16 => return narrow(10, values.into_buffer::<u16>().into_byte_buffer()),
+                PType::U32 => return narrow(11, values.into_buffer::<u32>().into_byte_buffer()),
+                _ => {}
+            }
+        }
         let result: VortexResult<Self> = match values.ptype() {
             PType::I8 => Ok(Self::widen::<i8>(&values, ctx)),
             PType::I16 => Ok(Self::widen::<i16>(&values, ctx)),
@@ -202,10 +222,14 @@ impl Values {
         if all_valid {
             return Self::Int(data);
         }
-        let mut words =
-            BufferMut::with_capacity_in(data.len().div_ceil(64), ctx.allocator().clone());
-        Self::append_validity(&mut words, data.len(), valid);
-        Self::Nullable(data, words.freeze())
+        let words = Self::validity(data.len(), valid, ctx);
+        Self::Nullable(data, words)
+    }
+
+    fn validity(len: usize, valid: impl Fn(usize) -> bool, ctx: &ExecutionCtx) -> Buffer<u64> {
+        let mut words = BufferMut::with_capacity_in(len.div_ceil(64), ctx.allocator().clone());
+        Self::append_validity(&mut words, len, valid);
+        words.freeze()
     }
 
     fn append_validity(words: &mut BufferMut<u64>, len: usize, valid: impl Fn(usize) -> bool) {

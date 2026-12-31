@@ -9,6 +9,11 @@ extern "C" {
 scandal_formats *scandal_iceblood_formats_default(void);
 
 typedef struct scandal_iceblood_vectors scandal_iceblood_vectors;
+/* Only the private ibq_vectors projection path returns narrow integer views.
+ * Values are native-endian and offsets carry the same validity as kind 1. */
+enum {
+    IBSC_I8 = 6, IBSC_I16, IBSC_I32, IBSC_U8, IBSC_U16, IBSC_U32
+};
 typedef struct scandal_iceblood_view {
     uint32_t kind; /* 1 signed 64-bit integers, 2 bytes, 3 dictionary entries, 4 unsigned 64-bit integers, 5 nullable bytes */
     const uint8_t *values;
