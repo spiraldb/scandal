@@ -71,7 +71,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if f.encryption_key.len() > 0 { fail unsupported(f.url, "ScanDAL: f.encryption_key") }
     if !f.deleted.is_empty() { fail unsupported(f.url, "ScanDAL: !f.deleted.is_empty()") }
     if f.keyed.len() > 0 { fail unsupported(f.url, "ScanDAL: f.keyed") }
-    if f.keep.len() > 0 { fail unsupported(f.url, "ScanDAL: f.keep") }
     if spec.sieves.len() > 0 { fail unsupported(f.url, "ScanDAL: spec.sieves") }
     if spec.emit_ordered { fail unsupported(f.url, "ScanDAL: spec.emit_ordered") }
     if spec.only_groups is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only_groups") }
