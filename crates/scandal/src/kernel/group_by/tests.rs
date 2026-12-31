@@ -446,3 +446,61 @@ fn dense_dictionary_counts_share_views_payload_and_bins() -> VortexResult<()> {
     assert_eq!(counts.as_slice::<u64>().as_ptr(), bins.as_ptr());
     Ok(())
 }
+
+#[test]
+fn filtered_dictionary_counts_share_payload_across_an_empty_key() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let urls = ["https://example.org/a", "", "https://example.org/longer"];
+    let values = VarBinViewArray::from_iter_str(urls);
+    let codes = [1u32, 2, 0, 2, 1, 1];
+    let dict = DictArray::try_new(
+        PrimitiveArray::from_iter(codes).into_array(),
+        values.clone().into_array(),
+    )?;
+    let batch = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![dict.into_array()],
+        codes.len(),
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let key = get_item("url", root()).bind(batch.dtype())?;
+    let bins = ctx.allocator().copy_from([1u64, 3, 2, 0]).freeze();
+    let filter = crate::kernel::histogram::BinFilter {
+        entries: vortex_mask::Mask::from_iter([true, false, true]).into(),
+        null: false,
+        rows: 3,
+    };
+    let partial = count_partial(
+        &batch,
+        &key,
+        &[AggRequest::row_count()],
+        &bins,
+        Some(&filter),
+        &mut ctx,
+    )?
+    .ok_or_else(|| vortex_err!("expected dictionary partial"))?
+    .execute::<StructArray>(&mut ctx)?;
+    let keys = partial
+        .unmasked_field(0)
+        .clone()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    let counts = partial
+        .unmasked_field(1)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(keys.buffer(0).as_ptr(), values.buffer(0).as_ptr());
+    let mut expected = std::collections::BTreeMap::new();
+    for code in codes {
+        let url = urls[code as usize];
+        if !url.is_empty() {
+            *expected.entry(url.as_bytes()).or_insert(0u64) += 1;
+        }
+    }
+    assert_eq!(keys.len(), expected.len());
+    for (i, &count) in counts.as_slice::<u64>().iter().enumerate() {
+        assert_eq!(expected.remove(keys.bytes_at(i).as_slice()), Some(count));
+    }
+    assert!(expected.is_empty());
+    Ok(())
+}
