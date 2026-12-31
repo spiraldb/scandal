@@ -2,6 +2,7 @@ use super::*;
 use crate::kernel::project::Evaluated;
 use smallvec::SmallVec;
 use vortex_array::arrays::Filter;
+use vortex_array::{ArrayEq, EqMode};
 use vortex_buffer::ByteBuffer;
 
 /// A view and its share of the page maker's credit. A view of a read
@@ -140,6 +141,7 @@ pub(crate) fn export(mut array: ArrayRef, held: &[Backing]) -> VortexResult<Arra
 #[derive(Default)]
 pub(crate) struct Projections {
     projected: Vec<(Evaluated, Vec<Backing>)>,
+    failed: Vec<(ArrayRef, vortex_error::VortexError)>,
 }
 
 impl Projections {
@@ -157,7 +159,16 @@ impl Projections {
             inputs.extend_from_slice(paid);
             return Ok(result.clone());
         }
-        let result = Evaluated::new(expr, ctx)?;
+        if let Some((_, error)) = self
+            .failed
+            .iter()
+            .find(|(v, _)| v.array_eq(expr, EqMode::Ptr))
+        {
+            return Err(Some(error.clone()));
+        }
+        let result = Evaluated::new(expr, ctx).inspect_err(|error| {
+            self.failed.push((expr.clone(), error.clone()));
+        })?;
         let paid = fund(result.result(), inputs).ok_or(None)?;
         inputs.extend_from_slice(&paid);
         self.projected.push((result.clone(), paid));

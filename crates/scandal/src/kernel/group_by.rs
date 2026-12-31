@@ -24,7 +24,7 @@ mod scratch;
 mod sums;
 pub(crate) use scratch::GroupScratch;
 
-use crate::kernel::project::{Evaluated, Values};
+use crate::kernel::project::{Evaluated, EvaluationError, Values};
 use dense::try_integer_groups;
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
@@ -179,7 +179,7 @@ pub fn eval_group_by_chunk_with_policy(
     )
 }
 
-fn eval_group_by_chunk_inner<E: From<vortex_error::VortexError>>(
+fn eval_group_by_chunk_inner<E: EvaluationError>(
     batch: &ArrayRef,
     keys: &[BoundExpression],
     aggs: &[AggRequest],

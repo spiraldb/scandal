@@ -11,7 +11,7 @@ use vortex_array::optimizer::ArrayOptimizer;
 
 /// Push a region slice or selection through to the codes. Execute them
 /// once for both grouping and gathering, sharing computed values across slices.
-pub(super) fn prepare<E: From<vortex_error::VortexError>>(
+pub(super) fn prepare<E: EvaluationError>(
     key: ArrayRef,
     ctx: &mut ExecutionCtx,
     values: &mut Values<'_, E>,

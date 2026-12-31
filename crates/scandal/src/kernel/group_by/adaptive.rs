@@ -28,7 +28,7 @@ impl AtomicGroupByCardinalityPolicy {
 
     /// A scheduler can discard this attempt on memory pressure. It records
     /// the reduction only when the funded result is ready for delivery.
-    pub(crate) fn partials_with<E: From<vortex_error::VortexError>>(
+    pub(crate) fn partials_with<E: EvaluationError>(
         &self,
         batch: &ArrayRef,
         keys: &[BoundExpression],
