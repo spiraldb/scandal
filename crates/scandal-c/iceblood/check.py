@@ -78,6 +78,8 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
         counts["weighted_rows"] = sum(map(int, re.findall(rb"scandal weighted_rows=(\d+)", result.stderr)))
         counts["entries"] = sum(int(r[2]) for r in dictionaries)
         counts["expression_rows"] = sum(map(int, re.findall(rb"scandal expression_rows=(\d+)", result.stderr)))
+        if key in ("C30", "nonempty count") and (counts["entries"] or counts["dictionary_rows"]):
+            raise AssertionError(f"{key}: exported filter-only text: {counts}")
         if key == "C27":
             expressions = ("project=bytes col 3:URL",)
             if counts["dictionary_rows"]:
@@ -363,6 +365,14 @@ with tempfile.TemporaryDirectory() as directory:
     actual, counts = query(args.patched, sql, "text page")
     if actual != expected or not 0 < counts["exported_rows"] < input_rows:
         raise AssertionError(f"expected text candidates with ties: {counts}")
+
+    # The exact predicate is the only physical input. Its slot still carries
+    # the batch length when no host expression needs a column.
+    sql = f"""SELECT COUNT(*) FROM "{directory}/hits_*.parquet" WHERE "SearchPhrase" <> ''"""
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "nonempty count")
+    if actual != expected or counts["exported_rows"] != int(expected.splitlines()[-1]):
+        raise AssertionError(f"filter-only count: {actual!r} != {expected!r}, {counts}")
 
     # The filtered and unfiltered scans cannot reuse each other's rows.
     whole = f'SELECT SUM("ResolutionWidth") AS c FROM "{directory}/hits_*.parquet"'
