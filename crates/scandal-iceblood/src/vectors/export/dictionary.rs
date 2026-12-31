@@ -277,8 +277,10 @@ mod tests {
                 for (row, &id) in ids.iter().enumerate() {
                     let i = id as usize;
                     assert_eq!(
-                        &bytes[offsets[i] as usize..offsets[i + 1] as usize],
-                        &flat[ends[row] as usize..ends[row + 1] as usize]
+                        &bytes[usize::try_from(offsets[i]).unwrap()
+                            ..usize::try_from(offsets[i + 1]).unwrap()],
+                        &flat[usize::try_from(ends[row]).unwrap()
+                            ..usize::try_from(ends[row + 1]).unwrap()]
                     );
                 }
             }

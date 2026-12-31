@@ -144,14 +144,14 @@ impl Values {
     fn pack(array: VarBinViewArray, ctx: &ExecutionCtx) -> VortexResult<Self> {
         let mut offsets = BufferMut::with_capacity_in(array.len() + 1, ctx.allocator().clone());
         offsets.push(0);
-        let mut end = 0u64;
+        let mut end = 0usize;
         for view in array.views() {
             end = end
-                .checked_add(u64::from(view.len()))
+                .checked_add(view.len() as usize)
                 .ok_or_else(|| vortex_err!("binary offset overflow"))?;
-            offsets.push(end);
+            offsets.push(end as u64);
         }
-        let mut bytes = BufferMut::with_capacity_in(end as usize, ctx.allocator().clone());
+        let mut bytes = BufferMut::with_capacity_in(end, ctx.allocator().clone());
         let views = array.resolved_views();
         for row in 0..array.len() {
             bytes.extend_from_slice(views.bytes(row));
