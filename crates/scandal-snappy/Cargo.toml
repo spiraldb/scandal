@@ -1,0 +1,17 @@
+[package]
+name = "scandal-snappy"
+description = "Raw Snappy decoding into ScanDAL page buffers"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+
+[dev-dependencies]
+snap = "1"
+
+[lints]
+workspace = true
