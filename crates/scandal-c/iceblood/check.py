@@ -207,6 +207,8 @@ def check_expressions(directory):
     query(args.native, "COPY (SELECT CAST(i AS INTEGER) AS i, s FROM (VALUES "
                        "(0, ''), (1, 'é'), (2, NULL), (3, '💡é'), (4, NULL)) t(i, s)) "
                        f"TO '{path}' (FORMAT PARQUET)")
+    compare("COUNT(*)", "WHERE s IS NULL", total_rows=2)
+    compare("COUNT(*)", "WHERE s LIKE 'é%'", total_rows=1)
     compare("COUNT(*)", "WHERE STRLEN(s) = 2", total_rows=1)
     compare("COUNT(*)", "WHERE STRLEN(s) = 3", total_rows=0)
     # The range excludes row 0. The host must still evaluate the OR,
