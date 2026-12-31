@@ -24,6 +24,7 @@ mod scratch;
 mod sums;
 pub(crate) use scratch::GroupScratch;
 
+use crate::kernel::project::Evaluated;
 use dense::try_integer_groups;
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
@@ -68,6 +69,8 @@ use crate::plan::BoundFieldExt;
 #[cfg(test)]
 use crate::plan::TotalOrderFloatExtremum;
 
+type Values<'a> = dyn FnMut(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Evaluated> + 'a;
+
 fn output_dtype(req: &AggRequest) -> VortexResult<DType> {
     req.partial_dtype().ok_or_else(|| {
         vortex_err!(
@@ -106,6 +109,7 @@ impl AtomicGroupByCardinalityPolicy {
             measures,
             &mut PolicyHandle::Shared(self),
             &mut GroupScratch::default(),
+            &mut Evaluated::new,
             ctx,
         )
     }
@@ -172,6 +176,7 @@ pub fn eval_group_by_chunk_with_policy(
         aggs,
         &mut PolicyHandle::Local(policy),
         &mut GroupScratch::default(),
+        &mut Evaluated::new,
         ctx,
     )
 }
@@ -182,6 +187,7 @@ fn eval_group_by_chunk_inner(
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
     scratch: &mut GroupScratch,
+    values: &mut Values<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
@@ -229,10 +235,11 @@ fn eval_group_by_chunk_inner(
             // Run detection, direct indexing, hashing and representative
             // gathers can otherwise each execute the same lazy key.
             let key = if matches!(policy, PolicyHandle::Adaptive)
-                && (key.dtype().is_int()
+                && (crate::kernel::project::contains_scalar_fn(&key)
+                    || key.dtype().is_int()
                     || matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)))
             {
-                chunks::prepare(key, ctx)?
+                chunks::prepare(key, ctx, values)?
             } else {
                 key
             };
