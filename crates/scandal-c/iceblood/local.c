@@ -1,7 +1,8 @@
 // Linux host for Iceblood's worker threads. All filesystem and clock calls
 // stay here. The Blood side consumes slices of at most parquet.BATCH rows.
 #define _POSIX_C_SOURCE 200809L
-#include "scandal.h"
+#include "scandal_table.h"
+#include "scandal_vectors.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -11,11 +12,51 @@
 #include <time.h>
 #include <unistd.h>
 
+void *ibq_new(void);
+void ibq_free(void *);
+int32_t ibq_project(void *, const uint8_t *, size_t);
+int32_t ibq_nonempty(void *, size_t);
+int32_t ibq_contains(void *, size_t, const uint8_t *, size_t);
+int32_t ibq_range(void *, size_t, int64_t, int64_t, int32_t, int64_t);
+int32_t ibq_text_bound(void *, size_t, int32_t, int32_t, const uint8_t *, size_t);
+int32_t ibq_count_only(void *, size_t);
+int32_t ibq_topn(void *, size_t, int32_t, int32_t, uint64_t);
+scandal_scan *ibq_start(void *, const scandal_session *, const scandal_plan *,
+                        const scandal_config *, int32_t);
+int32_t ibq_merge(void *, scandal_batch *);
+int32_t ibq_finish(void *);
+int32_t ibq_sum(void *, size_t, int64_t *, uint64_t *);
+
+typedef struct {
+    scandal_session *session;
+    scandal_host *host;
+    scandal_memory *memory;
+    scandal_format *parquet;
+} ib_session;
+
+typedef struct {
+    uint64_t reads, bytes, batches, rows;
+} counts;
+
+enum { PROJECT, TOTALS, GROUPED };
+
 typedef struct {
     int fd;
-    int cancelled;
+    size_t alignment;
     char *name;
-    scandal_handle *scan;
+    void *builder;
+    const scandal_session *session;
+    scandal_object object;
+    scandal_config config;
+    scandal_error *error;
+    scandal_load *load;
+    scandal_plan *plan;
+    scandal_scan *scan;
+    scandal_worker *worker;
+    scandal_vectors *vectors;
+    counts stats;
+    bool cancelled, offer, dictionaries_enabled, done;
+    int32_t mode;
     uint64_t row, rows, n, total_rows, whole;
     uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows;
     size_t columns;
@@ -24,38 +65,73 @@ typedef struct {
     uint32_t **mapped;
 } local;
 
-static uint64_t now(void) {
+static uint64_t now(void *context) {
+    (void)context;
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-static void *allocate(size_t size, size_t align) {
+static void *allocate(void *context, size_t size, size_t align) {
+    (void)context;
     void *ptr;
     if (align < sizeof(void *)) align = sizeof(void *);
     return posix_memalign(&ptr, align, size) ? NULL : ptr;
 }
 
-static void release(void *ptr, size_t size, size_t align) {
+static void release(void *context, void *ptr, size_t size, size_t align) {
+    (void)context;
     (void)size;
     (void)align;
     free(ptr);
 }
 
-scandal_session *ibsc_session(size_t budget) {
-    return scandal_session_new(budget, now, allocate, release);
+static scandal_bytes bytes(const char *s) {
+    return (scandal_bytes){(const uint8_t *)s, strlen(s)};
 }
 
-void ibsc_free(scandal_session *s) { scandal_session_free(s); }
+void ibsc_free(ib_session *s) {
+    scandal_format_free(s->parquet);
+    scandal_memory_free(s->memory);
+    scandal_host_free(s->host);
+    scandal_session_free(s->session);
+    free(s);
+}
+
+ib_session *ibsc_session(size_t budget) {
+    ib_session *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    scandal_allocator allocator = {.allocate = allocate, .deallocate = release};
+    scandal_callbacks callbacks = {.clock = now};
+    s->session = scandal_session_new(&allocator, NULL);
+    s->host = scandal_host_new(&callbacks, NULL);
+    s->memory = scandal_memory_new(budget, NULL, NULL);
+    scandal_formats *formats = scandal_formats_default();
+    s->parquet = scandal_formats_named(formats, bytes("parquet"), NULL);
+    scandal_formats_free(formats);
+    if (!s->session || !s->host || !s->memory || !s->parquet) {
+        ibsc_free(s);
+        return NULL;
+    }
+    return s;
+}
 
 void ibsc_cancel(local *h) {
-    h->cancelled = 1;
-    scandal_cancel(h->scan);
+    h->cancelled = true;
+    if (h->scan) scandal_scan_cancel(h->scan, bytes("cancelled"));
 }
 
 void ibsc_stats(local *h, uint64_t *out, size_t n) {
-    scandal_counts c;
-    scandal_stats(h->scan, &c);
+    counts c = h->stats;
+    if (h->scan) {
+        scandal_stats *stats = scandal_scan_stats(h->scan);
+        for (size_t i = 0; i < scandal_stats_len(stats); ++i) {
+            scandal_metric m = scandal_stats_get(stats, i);
+            if (m.name.len == 5 && !memcmp(m.name.data, "reads", 5)) c.reads += m.value;
+            if (m.name.len == 10 && !memcmp(m.name.data, "bytes_read", 10)) c.bytes += m.value;
+        }
+        scandal_stats_free(stats);
+    }
     if (n == 4) {
         out[0] = c.reads;
         out[1] = c.bytes;
@@ -74,24 +150,6 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
                 c.reads, c.bytes, c.batches, c.rows, h->name);
 }
 
-local *ibsc_open(scandal_session *s, const char *path, size_t len) {
-    char *name = strndup(path, len);
-    if (!name) return NULL;
-    int fd = open(name, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { free(name); return NULL; }
-    struct stat st;
-    local *h = calloc(1, sizeof(local));
-    if (!h || fstat(fd, &st) || !(h->scan = scandal_open_in(s, st.st_size))) {
-        free(name);
-        close(fd);
-        free(h);
-        return NULL;
-    }
-    h->name = name;
-    h->fd = fd;
-    return h;
-}
-
 static void release_mapped(local *h) {
     if (!h->mapped) return;
     for (size_t i = 0; i < h->columns; ++i) {
@@ -103,77 +161,163 @@ static void release_mapped(local *h) {
 void ibsc_close(local *h) {
     release_mapped(h);
     free(h->mapped);
-    if (!h->cancelled && scandal_error(h->scan)) fprintf(stderr, "ScanDAL: %s\n", scandal_error(h->scan));
-    scandal_close(h->scan);
-    close(h->fd);
+    if (!h->cancelled && h->error)
+        fprintf(stderr, "ScanDAL: %s\n", scandal_error_message(h->error));
+    scandal_error_free(h->error);
+    scandal_release(h->vectors);
+    scandal_worker_free(h->worker);
+    scandal_scan_free(h->scan);
+    scandal_plan_free(h->plan);
+    scandal_load_free(h->load);
+    if (h->builder) ibq_free(h->builder);
+    if (h->fd >= 0) close(h->fd);
     free(h->views);
     free(h->name);
     free(h);
 }
 
-int32_t ibsc_project(local *h, const uint8_t *name, size_t len) {
-    h->columns++;
-    return scandal_project(h->scan, name, len);
+local *ibsc_open(ib_session *s, const char *path, size_t len) {
+    local *h = calloc(1, sizeof(*h));
+    if (!h) return NULL;
+    h->fd = -1;
+    h->session = s->session;
+    h->alignment = scandal_format_alignment(s->parquet);
+    h->name = strndup(path, len);
+    struct stat st;
+    if (!h->name || strlen(h->name) != len ||
+        (h->fd = open(h->name, O_RDONLY | O_CLOEXEC)) < 0 || fstat(h->fd, &st)) goto fail;
+    h->object.name = bytes(h->name);
+    h->config.resources = (scandal_resources){
+        .host = s->host, .memory = s->memory, .objects = &h->object, .objects_len = 1
+    };
+    scandal_lookup *check = scandal_format_check(s->parquet, h->object.name, h->session, &h->error);
+    if (!check) goto fail;
+    bool ready = scandal_lookup_question(check) == SCANDAL_READY;
+    scandal_lookup_free(check);
+    if (!ready) goto fail;
+    scandal_span first = scandal_span_first(0, st.st_size, 1, h->config.resources.link);
+    scandal_file *file = scandal_format_open(s->parquet, h->session, first, &h->error);
+    if (!file) goto fail;
+    h->load = scandal_load_new(file, &h->config.resources, &h->error);
+    scandal_file_free(file);
+    if (!h->load || !(h->builder = ibq_new())) goto fail;
+    return h;
+fail:
+    ibsc_close(h);
+    return NULL;
 }
 
-int32_t ibsc_nonempty(local *h, size_t i) { return scandal_nonempty(h->scan, i); }
+int32_t ibsc_project(local *h, const uint8_t *name, size_t len) {
+    int32_t rc = ibq_project(h->builder, name, len);
+    if (!rc) h->columns++;
+    return rc;
+}
+
+int32_t ibsc_nonempty(local *h, size_t i) { return ibq_nonempty(h->builder, i); }
 
 int32_t ibsc_contains(local *h, size_t i, const uint8_t *literal, size_t len) {
-    return scandal_contains(h->scan, i, literal, len);
+    return ibq_contains(h->builder, i, literal, len);
 }
 
 int32_t ibsc_text_bound(local *h, size_t i, int32_t descending, int32_t present,
                         const uint8_t *bytes, size_t len) {
-    if (!present) return scandal_text_bound(h->scan, i, descending, NULL, 0);
-    return scandal_text_bound(h->scan, i, descending, len ? bytes : (const uint8_t *)"", len);
+    return ibq_text_bound(h->builder, i, descending, present, bytes, len);
 }
 
 int32_t ibsc_range(local *h, size_t i, int64_t lo, int64_t hi,
                    int32_t has_exclusion, int64_t excluded) {
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal range=%zu lo=%ld hi=%ld file=%s\n", i, lo, hi, h->name);
-    return scandal_range(h->scan, i, lo, hi, has_exclusion, excluded);
+    return ibq_range(h->builder, i, lo, hi, has_exclusion, excluded);
 }
 
-static int fetch(local *h, scandal_event e) {
-    uint8_t *buf = malloc(e.length);
+static void fetch(local *h, scandal_read *read) {
+    if (!read) return;
+    scandal_span span = scandal_read_span(read);
+    if (h->load) {
+        h->stats.reads++;
+        h->stats.bytes += span.len;
+    }
+    uint64_t sent = now(NULL);
+    uint8_t *buf = allocate(NULL, span.len, h->alignment);
     size_t done = 0;
-    while (buf && done < e.length) {
-        ssize_t n = pread(h->fd, buf + done, e.length - done, e.offset + done);
+    while (buf && done < span.len) {
+        ssize_t n = pread(h->fd, buf + done, span.len - done, span.offset + done);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         done += n;
     }
-    int rc = scandal_complete(h->scan, now(), buf, done);
-    free(buf);
-    return rc;
+    if (done != span.len) {
+        free(buf);
+        scandal_read_fail(read, &sent, bytes("incomplete Parquet read"));
+        return;
+    }
+    scandal_buffer buffer = {.data = buf, .len = done, .release = free, .owner = buf};
+    scandal_read_complete(read, &sent, &buffer);
+}
+
+static int32_t start(local *h) {
+    h->scan = ibq_start(h->builder, h->session, h->plan, &h->config, h->mode);
+    if (!h->scan) return -1;
+    h->worker = scandal_scan_worker(h->scan, &h->error);
+    return h->worker ? 0 : -1;
+}
+
+static int64_t load_plan(local *h) {
+    switch (scandal_load_step(h->load, &h->error)) {
+    case SCANDAL_IDLE:
+        fetch(h, scandal_load_next_read(h->load));
+        return -2;
+    case SCANDAL_DONE:
+        h->config.resources.link = scandal_load_link(h->load);
+        h->plan = scandal_load_finish(h->load, &h->error);
+        h->load = NULL;
+        if (!h->plan) return -1;
+        if (h->offer && (h->whole = scandal_plan_count(h->plan).physical)) return -3;
+        return start(h) ? -1 : -2;
+    default: return -1;
+    }
 }
 
 int64_t ibsc_next(local *h, uint64_t cap) {
+    if (h->cancelled || !cap) return -1;
+    if (h->done) return 0;
+    if (h->load) return load_plan(h);
+    if (!h->worker) return -1;
     h->row += h->n;
     h->n = 0;
-    while (h->row == h->rows) {
-        if (h->rows) { release_mapped(h); scandal_release(h->scan); }
+    if (h->row == h->rows) {
+        release_mapped(h);
+        scandal_release(h->vectors);
+        h->vectors = NULL;
         h->row = h->rows = 0;
-        scandal_event e;
-        switch (scandal_step(h->scan, now(), &e)) {
-        case SCANDAL_MORE: return -2;
-        case SCANDAL_READ: return fetch(h, e) ? -1 : -2;
-        case SCANDAL_OFFER:
-            h->whole = e.length;
-            return -3;
-        case SCANDAL_TOTAL:
-            h->whole = e.length;
+        scandal_batch *batch = NULL;
+        switch (scandal_worker_step(h->worker, &batch, &h->error)) {
+        case SCANDAL_CONTINUE:
+        case SCANDAL_IDLE:
+            fetch(h, scandal_scan_next_read(h->scan));
+            return -2;
+        case SCANDAL_DONE:
+            h->done = true;
+            if (h->mode != TOTALS) return 0;
+            if (ibq_finish(h->builder)) return -1;
+            h->total_rows = h->whole;
             return -4;
-        case SCANDAL_BATCH:
-            if (!h->views) h->views = calloc(h->columns, sizeof(*h->views));
-            if (!h->views) return -1;
-            for (size_t i = 0; i < h->columns; ++i)
-                if (scandal_column(h->scan, i, &h->views[i])) return -1;
-            h->rows = e.length;
-            if (!h->rows) scandal_release(h->scan);
+        case SCANDAL_OUTPUT:
+            if (h->mode == TOTALS) return ibq_merge(h->builder, batch) ? -1 : -2;
+            h->rows = scandal_batch_get_info(batch).rows;
+            size_t width = h->mode == GROUPED ? 2 : h->columns;
+            h->vectors = scandal_vectors_export(batch, width,
+                h->mode == PROJECT && h->dictionaries_enabled, &h->error);
+            if (!h->vectors) return -1;
+            if (!h->views) h->views = calloc(width, sizeof(*h->views));
+            if (!h->views && width) return -1;
+            for (size_t i = 0; i < width; ++i)
+                if (!scandal_column(h->vectors, i, &h->views[i], &h->error)) return -1;
+            h->stats.batches++;
+            h->stats.rows += h->rows;
+            if (!h->rows) return -2;
             break;
-        case SCANDAL_DONE: return 0;
         default: return -1;
         }
     }
@@ -183,7 +327,7 @@ int64_t ibsc_next(local *h, uint64_t cap) {
 }
 
 int32_t ibsc_topn(local *h, size_t i, int32_t descending, int32_t nulls_first, uint64_t want) {
-    int32_t rc = scandal_request_topn(h->scan, i, descending, nulls_first, want);
+    int32_t rc = ibq_topn(h->builder, i, descending, nulls_first, want);
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal topn=%d column=%zu descending=%d nulls_first=%d want=%lu file=%s\n",
                 rc, i, descending, nulls_first, want, h->name);
@@ -191,28 +335,32 @@ int32_t ibsc_topn(local *h, size_t i, int32_t descending, int32_t nulls_first, u
 }
 
 int32_t ibsc_request(local *h) {
-    return scandal_request_totals(h->scan);
+    if (!h->load || h->mode == GROUPED) return -1;
+    h->offer = true;
+    return 0;
+}
+
+int32_t ibsc_group(local *h) {
+    if (!h->load || h->offer || h->columns != 1) return -1;
+    h->mode = GROUPED;
+    return 0;
 }
 
 int32_t ibsc_count_only(local *h, size_t i) {
-    return scandal_count_only(h->scan, i);
+    return ibq_count_only(h->builder, i);
 }
 
 int32_t ibsc_answer(local *h, int32_t accept) {
-    h->whole = 0;
-    return scandal_answer_totals(h->scan, accept);
+    if (!h->offer || !h->plan || !h->whole || h->scan) return -1;
+    if (accept) h->mode = TOTALS;
+    else h->whole = 0;
+    return start(h);
 }
 
 uint64_t ibsc_whole(local *h) { return h->whole; }
 
 int32_t ibsc_sum(local *h, size_t i, int64_t *high, uint64_t *low) {
-    if (scandal_integer_sum(h->scan, i, high, low)) return -1;
-    if (i + 1 == h->columns) {
-        h->total_rows += h->whole;
-        h->whole = 0;
-        scandal_release(h->scan);
-    }
-    return 0;
+    return ibq_sum(h->builder, i, high, low);
 }
 
 int32_t ibsc_ints(local *h, size_t i, int64_t *out, size_t cap) {
@@ -224,7 +372,8 @@ int32_t ibsc_ints(local *h, size_t i, int64_t *out, size_t cap) {
 }
 
 int32_t ibsc_dictionaries(local *h) {
-    return scandal_request_dictionaries(h->scan);
+    h->dictionaries_enabled = true;
+    return 0;
 }
 
 int32_t ibsc_last(local *h) { return h->row + h->n == h->rows; }
@@ -234,25 +383,27 @@ int64_t ibsc_codes(local *h, size_t i) {
     if (i >= h->columns || !h->n) return -1;
     if (h->views[i].kind == 2) return 0;
     size_t entries;
-    if (scandal_codes(h->scan, i, NULL, &entries) || !entries) return -1;
+    if (!scandal_codes(h->vectors, i, NULL, &entries, &h->error) || !entries) return -1;
     return entries;
 }
 
-// Consume the entire batch only after the sink accepts weighted rows.
-int64_t ibsc_weights(local *h, uint64_t *counts, size_t entries) {
-    if (h->columns != 1 || h->row || !h->n || h->rows > INT64_MAX ||
-        scandal_code_counts(h->scan, 0, counts, entries)) return -1;
-    h->n = h->rows;
-    h->dictionary_rows += h->rows;
-    h->weighted_rows += h->rows;
-    return h->rows;
+int64_t ibsc_weights(local *h, uint64_t *counts, size_t n) {
+    if (h->mode != GROUPED || !n || n != h->n || h->views[1].kind != 4) return -1;
+    memcpy(counts, h->views[1].values + h->row * sizeof(*counts), n * sizeof(*counts));
+    uint64_t sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (counts[i] > INT64_MAX - sum) return -1;
+        sum += counts[i];
+    }
+    h->weighted_rows += sum;
+    return sum;
 }
 
 int32_t ibsc_translate(local *h, size_t i, const uint32_t *map, size_t entries,
                        uint32_t *out, size_t cap) {
     if (i >= h->columns || !h->n || cap < h->n) return -1;
     if (h->n == h->rows) {
-        if (scandal_translate_codes(h->scan, i, 0, map, entries, out, h->rows)) return -1;
+        if (!scandal_translate_codes(h->vectors, i, 0, map, entries, out, h->rows, &h->error)) return -1;
     } else {
         // A page can span many host vectors. Translate once while decoding
         // it, then copy successive slices of final IDs into the fixed vector.
@@ -261,7 +412,7 @@ int32_t ibsc_translate(local *h, size_t i, const uint32_t *map, size_t entries,
             if (!h->mapped || h->rows > SIZE_MAX / sizeof(*out)) return -1;
             if (!h->mapped[i]) h->mapped[i] = malloc(h->rows * sizeof(*out));
             if (!h->mapped[i] ||
-                scandal_translate_codes(h->scan, i, 0, map, entries, h->mapped[i], h->rows)) return -1;
+                !scandal_translate_codes(h->vectors, i, 0, map, entries, h->mapped[i], h->rows, &h->error)) return -1;
         }
         if (!h->mapped || !h->mapped[i]) return -1;
         memcpy(out, h->mapped[i] + h->row, h->n * sizeof(*out));
@@ -275,7 +426,7 @@ int64_t ibsc_text(local *h, size_t i, uint64_t *ends, size_t cap) {
     scandal_view v = h->views[i];
     if (v.kind == 3) {
         size_t entries;
-        if (h->row || scandal_codes(h->scan, i, NULL, &entries) || cap < entries) return -1;
+        if (h->row || !scandal_codes(h->vectors, i, NULL, &entries, &h->error) || cap < entries) return -1;
         for (size_t j = 0; j < entries; ++j) ends[j] = v.offsets[j+1];
         h->dictionaries++;
         h->dictionary_entries += entries;
@@ -299,6 +450,6 @@ int32_t ibsc_copy(local *h, size_t i, uint8_t *out, size_t len) {
     if (v.kind != 2) return -1;
     const int32_t *p = v.offsets + h->row;
     if ((size_t)(p[h->n] - p[0]) != len) return -1;
-    memcpy(out, v.values + p[0], len);
+    if (len) memcpy(out, v.values + p[0], len);
     return 0;
 }
