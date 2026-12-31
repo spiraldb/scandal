@@ -64,7 +64,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if spec.nearest is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.nearest") }
     if spec.emit_trim is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.emit_trim") }
     if spec.whole { fail unsupported(f.url, "ScanDAL: spec.whole") }
-    if spec.place is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.place") }
     if spec.in_order { fail unsupported(f.url, "ScanDAL: spec.in_order") }
     if !plan.src[i].local { fail unsupported(f.url, "ScanDAL: !plan.src[i].local") }
     if f.format != .Parquet { fail unsupported(f.url, "ScanDAL: f.format") }
@@ -74,7 +73,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if f.keyed.len() > 0 { fail unsupported(f.url, "ScanDAL: f.keyed") }
     if f.keep.len() > 0 { fail unsupported(f.url, "ScanDAL: f.keep") }
     if spec.sieves.len() > 0 { fail unsupported(f.url, "ScanDAL: spec.sieves") }
-    if spec.only is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only") }
     if spec.emit_ordered { fail unsupported(f.url, "ScanDAL: spec.emit_ordered") }
     if spec.only_groups is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only_groups") }
     if spec.parted is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.parted") }
@@ -82,13 +80,24 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     let h: u64 = objstore.ScanDAL.sc_open(session, plan.src[i].at)
     if h == 0 { fail bad_table(f.url, "ScanDAL open failed") }
     defer objstore.ScanDAL.sc_close(h)
+    // kept_files resolves the URL and preserves the first scan's file number.
+    let subset: bool = spec.only is .Some(_) || f.keep.len() > 0
+    if subset && objstore.ScanDAL.sc_only(h, f.keep) != 0 { fail bad_table(f.url, "ScanDAL row selection failed") }
+    let aggregate: bool = !subset && spec.place is .None
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
+        if spec.place == .Some(c) {
+            if objstore.ScanDAL.sc_place(h) != 0 { fail bad_table(f.url, "ScanDAL place binding failed") }
+            continue
+        }
         if col.mapped || col.aliases.len() > 0 || col.inherits || col.paths.len() > 0 || col.part is .Some(_) || col.near is .Some(_) || col.flat is .Some(_) ||
-           spec.is_made(c) || col.kind == .Float || col.wide || col.one_of.len() > 0 || col.known is .Some(_) || col.nested.len() > 0 || col.scale != 0 || col.tally.len() > 0 {
+           spec.is_made(c) || col.kind == .Float || col.wide || (col.one_of.len() > 0 && col.kind != .Str) || col.known is .Some(_) || col.nested.len() > 0 || col.scale != 0 || col.tally.len() > 0 {
             fail unsupported(f.url, "ScanDAL unsupported column ${col.name}")
         }
         if objstore.ScanDAL.sc_project(h, col.name) != 0 { fail bad_table(f.url, "ScanDAL projection failed") }
+        for literal in col.one_of {
+            if objstore.ScanDAL.sc_member(h, c, literal) != 0 { fail bad_table(f.url, "ScanDAL membership failed") }
+        }
         if col.counted && objstore.ScanDAL.sc_count_only(h, c) != 0 { fail bad_table(f.url, "ScanDAL count binding failed") }
         if col.filled && objstore.ScanDAL.sc_nonempty(h, c) != 0 { fail bad_table(f.url, "ScanDAL nonempty filter failed") }
         // holds is a necessary literal. Iceblood still checks the complete predicate.
@@ -98,7 +107,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     // can have holes inside the range, so delivery checks them separately.
     for r in spec.ranges {
         let col: view Column = spec.columns[r.col]
-        if r.or_null || col.kind != .Int || !(col.unit is .None | .Micros) {
+        if spec.place == .Some(r.col) || r.or_null || col.kind != .Int || !(col.unit is .None | .Micros) {
             fail unsupported(f.url, "ScanDAL range on ${col.name}")
         }
         if objstore.ScanDAL.sc_range(h, r.col, r.lo, r.hi, if r.but is .Some(_) { 1 } else { 0 }, r.but ?? 0) != 0 {
@@ -112,7 +121,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         let key: view Column = spec.columns[o.col]
         if key.kind == .Str && !key.counted && !key.uuid && !key.only_null {
             if !o.nulls_first { text_order = .Some(o) }
-            if !o.distinct && scandal_can_count_places(spec, o) {
+            if !subset && !o.distinct && scandal_can_count_places(spec, o) {
                 let rc: i32 = objstore.ScanDAL.sc_topn(h, o.col, if o.descending { 1 } else { 0 }, if o.nulls_first { 1 } else { 0 }, o.want)
                 if rc < 0 { fail bad_table(f.url, "ScanDAL text TopN request failed") }
             }
@@ -121,7 +130,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     let sent: Option<Vec<u8>> = .None
     let registered: bool = false
     let distinct: Option<ScanOrder> = .None
-    if spec.order is .Some(o) && scandal_order_key(spec.columns[o.col]) {
+    if spec.order is .Some(o) && spec.place != .Some(o.col) && scandal_order_key(spec.columns[o.col]) {
         // The scheduler exchanges worker bars before dispatch. The sink can
         // also prove a cutoff after residual filters, even when want is zero.
         // Ranges reject nulls and must retain every row tied at the cutoff.
@@ -130,7 +139,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             let hi: i64 = if o.descending { std.i64.MAX } else { b }
             if objstore.ScanDAL.sc_range(h, o.col, lo, hi, 0, 0) != 0 { fail bad_table(f.url, "ScanDAL order range failed") }
         }
-        if scandal_can_count_places(spec, o) {
+        if !subset && scandal_can_count_places(spec, o) {
             if o.distinct {
                 distinct = .Some(o)
             } else {
@@ -139,7 +148,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             }
         }
     }
-    if scandal_can_sum(spec) && objstore.ScanDAL.sc_request(h) != 0 {
+    if aggregate && scandal_can_sum(spec) && objstore.ScanDAL.sc_request(h) != 0 {
         fail bad_table(f.url, "ScanDAL totals request failed")
     }
     if objstore.ScanDAL.sc_dictionaries(h) != 0 { fail bad_table(f.url, "ScanDAL dictionary binding failed") }
@@ -151,7 +160,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     let first_slice: bool = true
     let ceded: Option<u64> = w.sink.borrows(shared)
     let weighted: bool = false
-    if ceded is .None && scandal_can_weight(spec) && w.batch.tested.len() > 0 {
+    if aggregate && ceded is .None && scandal_can_weight(spec) && w.batch.tested.len() > 0 {
         w.batch.tested[0] = false
         let empty: [u64; 0] = []
         if w.sink.weighted(shared, w.batch, w.tables, empty[0..0]) {
@@ -221,6 +230,9 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         for c in 0..spec.columns.len() {
             if spec.columns[c].kind == .Int {
                 if objstore.ScanDAL.sc_ints(h, c, mut w.batch.ints[c].slice_mut(0, parquet.BATCH)) != 0 { fail unsupported(f.url, "ScanDAL expected integer") }
+                if spec.place == .Some(c) {
+                    for j in 0..n { w.batch.ints[c][j] = place_of(f.number ?? i, w.batch.ints[c][j].to_u64()) }
+                }
             } else {
                 let entries: i64 = objstore.ScanDAL.sc_codes(h, c)
                 if entries < 0 { fail unsupported(f.url, "ScanDAL expected text") }

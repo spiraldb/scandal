@@ -1,6 +1,6 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,32 @@
+@@ -5,2 +5,35 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
@@ -9,6 +9,9 @@
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
 +    fn sc_project(h: u64, name: [u8]) -> i32 = "ibsc_project"
++    fn sc_place(h: u64) -> i32 = "ibsc_place"
++    fn sc_only(h: u64, rows: [u64]) -> i32 = "ibsc_only"
++    fn sc_member(h: u64, i: u64, bytes: [u8]) -> i32 = "ibsc_member"
 +    fn sc_contains(h: u64, i: u64, literal: [u8]) -> i32 = "ibsc_contains"
 +    fn sc_range(h: u64, i: u64, lo: i64, hi: i64, has_exclusion: i32, excluded: i64) -> i32 = "ibsc_range"
 +    fn sc_next(h: u64, cap: u64) -> i64 = "ibsc_next"
@@ -73,9 +76,9 @@
 +++ b/pkg/scan/spec.blood
 @@ -1082,2 +1082,5 @@
  pub fn ScanOptions.takes(o: ScanOptions, s: Shortcut) -> bool {
-+    // ScanDAL returns batches without physical row positions, group boundaries
-+    // or guaranteed delivery order. Keep these operations in the executor.
-+    if s is .Winners | .JoinedWinners | .CompleteGroups | .SortElim { return false }
++    // Joined winners, complete groups and sort elimination require additional
++    // scan guarantees. Keep these operations in the executor.
++    if s is .JoinedWinners | .CompleteGroups | .SortElim { return false }
      // Asked for every file, and going through the names copies them.
 @@ -1091,2 +1094,8 @@
  pub struct ScanStats {
