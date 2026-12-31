@@ -209,6 +209,11 @@ def check_expressions(directory):
                        f"TO '{path}' (FORMAT PARQUET)")
     compare("COUNT(*)", "WHERE STRLEN(s) = 2", total_rows=1)
     compare("COUNT(*)", "WHERE STRLEN(s) = 3", total_rows=0)
+    # The range excludes row 0. The host must still evaluate the OR,
+    # which accepts row 2 despite its NULL text and row 3 by character length.
+    mixed = compare("COUNT(*)", "WHERE i <> 0 AND (i = 2 OR LENGTH(s) > 1)")
+    if mixed["exported_rows"] != 4:
+        raise AssertionError(f"expected four candidates for the residual OR: {mixed}")
     residual = compare("COUNT(*)", "WHERE s <> '' AND LENGTH(s) > 1")
     if residual["exported_rows"] != 2:
         raise AssertionError(f"expected two rows for the residual character length test: {residual}")
