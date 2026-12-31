@@ -158,6 +158,7 @@ pub(crate) struct Strip {
     missing: AtomicUsize,
     left: AtomicUsize,
     projection: OnceLock<Projection>,
+    bins: OnceLock<crate::kernel::histogram::BinFilter>,
     reading: Mutex<Vec<Option<Arc<Frozen>>>>,
     ahead: Mutex<Option<bool>>,
     mark: Mark,
@@ -767,6 +768,7 @@ impl File {
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
                 projection: Default::default(),
+                bins: Default::default(),
                 reading: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
@@ -1205,11 +1207,25 @@ impl File {
                         }
                         hits => hits?,
                     };
+                    #[cfg(test)]
+                    if let Some(range) = super::tests::LATE_REJECT.take() {
+                        // Publish a neighbouring worker's proof before reacquiring state.
+                        let mut next = self.proofs.load_full().unwrap();
+                        Arc::make_mut(&mut next)[id.0 as usize].0.reject =
+                            RowSet::from_range(range);
+                        self.proofs.store(Some(next));
+                    }
                     // A successful hint can leave no output to publish its sample.
                     if c.is_advice() {
                         program.publish_samples(&mut seat.2);
                     }
                     let mut guard = state.lock();
+                    // The histogram decided the sole exact predicate. A map
+                    // published during the test cannot refine that result.
+                    if self.strip(i).bins.get().is_some() {
+                        self.settle(d, push, fields, i, guard)?;
+                        continue;
+                    }
                     if under.len() != hits.len() {
                         guard.0 = guard.0.difference(&under.difference(&hits));
                     }

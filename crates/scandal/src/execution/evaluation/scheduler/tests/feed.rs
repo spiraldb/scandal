@@ -1393,7 +1393,7 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
     thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
-    let pattern = [Some(2u32), None, Some(0), Some(2), Some(1), None];
+    let pattern = [Some(2u32), None, Some(0), Some(2), Some(1), None, Some(3)];
     let rows = pattern.len() * 8192;
     let codes =
         PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(rows)).into_array();
@@ -1410,7 +1410,8 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
         }
         Ok(true)
     });
-    let entries = PrimitiveArray::from_option_iter([Some(7i64), None, Some(7)]).into_array();
+    let entries = PrimitiveArray::from_option_iter([Some(7i64), None, Some(7), Some(0), Some(9)])
+        .into_array();
     let column = Arc::new(ColumnPlan::dict(
         ColumnPlan::resident(codes),
         ColumnPlan::resident(entries),
@@ -1420,54 +1421,92 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
         NonNullable,
     );
     let plan = Plan::group(rows as u64, root.clone(), Children::resident(vec![column]))?;
-    let query = Query {
-        rows: None,
-        filter: None,
-        ordered: false,
-        wanted: Wanted::All,
-        emit: Emit::grouped_aggregate(vec![col("x").bind(&root)?], vec![AggRequest::row_count()])?,
-    };
-    let scan = scan::Scan::open(
-        Arc::new(plan),
-        query,
-        Config {
-            workers: 8,
-            ..Config::new(session)
-        },
-    )?;
-    let mut worker = scan.worker();
-    let mut batches = 0;
-    let mut totals = [0u64; 2];
-    loop {
-        match advance(&mut worker)? {
-            Progress::Output(batch) => {
-                batches += 1;
-                let out = batch.array.execute::<StructArray>(&mut ctx)?;
-                let fields = out.iter_unmasked_fields().collect::<Vec<_>>();
-                for i in 0..out.len() {
-                    let key = fields[0]
-                        .execute_scalar(i, &mut ctx)?
-                        .as_primitive()
-                        .as_opt::<i64>()
-                        .unwrap();
-                    assert!(key.is_none() || key == Some(7));
-                    totals[usize::from(key.is_some())] += fields[1]
-                        .execute_scalar(i, &mut ctx)?
-                        .as_primitive()
-                        .as_opt::<u64>()
-                        .unwrap()
-                        .unwrap();
+    let plan = Arc::new(plan);
+    for (test, expected) in [
+        (None, [3, 3, 1]),
+        (
+            Some(vortex_expr::not_eq(col("x"), vortex_expr::lit(0i64))),
+            [0, 3, 0],
+        ),
+        (Some(vortex_functions::expr::is_null(col("x"))), [3, 0, 0]),
+        // Only an unused entry matches.
+        (
+            Some(vortex_expr::eq(col("x"), vortex_expr::lit(9i64))),
+            [0, 0, 0],
+        ),
+    ] {
+        let filter = test.map(|expr| expr.bind(&root)).transpose()?;
+        // Explicit positions force ordinary row selection on the same codes.
+        for positions in [None, Some(RowSet::from_range(0..rows as u64))] {
+            let direct = positions.is_none();
+            // Row six has key zero. A late map can reject that row for
+            // every filter here, but must not split an already counted page.
+            if direct && filter.is_some() {
+                LATE_REJECT.set(Some(6..7));
+            }
+            CALLS.set(0);
+            let query = Query {
+                rows: positions,
+                filter: filter.clone(),
+                ordered: false,
+                wanted: Wanted::All,
+                emit: Emit::grouped_aggregate(
+                    vec![col("x").bind(&root)?],
+                    vec![AggRequest::row_count()],
+                )?,
+            };
+            let scan = scan::Scan::open(
+                plan.clone(),
+                query,
+                Config {
+                    workers: 8,
+                    ..Config::new(session.clone())
+                },
+            )?;
+            let mut worker = scan.worker();
+            let mut batches = 0;
+            let mut totals = [0u64; 3];
+            loop {
+                match advance(&mut worker)? {
+                    Progress::Output(batch) => {
+                        batches += 1;
+                        let out = batch.array.execute::<StructArray>(&mut ctx)?;
+                        let fields = out.iter_unmasked_fields().collect::<Vec<_>>();
+                        for i in 0..out.len() {
+                            let key = fields[0]
+                                .execute_scalar(i, &mut ctx)?
+                                .as_primitive()
+                                .as_opt::<i64>()
+                                .unwrap();
+                            let slot = match key {
+                                None => 0,
+                                Some(7) => 1,
+                                Some(0) => 2,
+                                _ => panic!("unexpected group {key:?}"),
+                            };
+                            totals[slot] += fields[1]
+                                .execute_scalar(i, &mut ctx)?
+                                .as_primitive()
+                                .as_opt::<u64>()
+                                .unwrap()
+                                .unwrap();
+                        }
+                    }
+                    Progress::Done => break,
+                    _ => panic!("resident scan stalled"),
                 }
             }
-            Progress::Done => break,
-            _ => panic!("resident scan stalled"),
+            assert_eq!(LATE_REJECT.take(), None);
+            assert_eq!(totals, expected.map(|n| n * 8192));
+            assert_eq!(CALLS.get(), usize::from(direct));
+            if direct {
+                assert_eq!(batches, usize::from(expected != [0; 3]));
+                assert_eq!(
+                    scan.stats().values_tested,
+                    if filter.is_some() { 6 } else { 0 }
+                );
+            }
         }
     }
-    assert_eq!(CALLS.get(), 1);
-    assert_eq!(
-        batches, 1,
-        "splitting a counted page discards its histogram"
-    );
-    assert_eq!(totals, [rows as u64 / 2; 2]);
     Ok(())
 }

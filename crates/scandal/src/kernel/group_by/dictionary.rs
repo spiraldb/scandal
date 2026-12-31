@@ -4,6 +4,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
 use vortex_array::arrays::{VarBinView, VarBinViewArray};
+use vortex_array::buffer::BufferHandle;
 use vortex_array::stats::{Stat, StatsProvider};
 use vortex_mask::Mask;
 
@@ -341,6 +342,7 @@ pub(crate) fn count_partial(
     key: &BoundExpression,
     requests: &[AggRequest],
     counts: &Counts,
+    filter: Option<&crate::kernel::histogram::BinFilter>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let array = eval_expr_preserving_encoding(batch, key)?;
@@ -348,10 +350,14 @@ pub(crate) fn count_partial(
         return Ok(None);
     };
     let entries = dict.values().len();
-    let saw_null = counts[entries] != 0;
+    let saw_null = counts[entries] != 0 && filter.is_none_or(|f| f.null);
     // All entries survive in dictionary order. Keep the dictionary's owned
     // view and payload buffers and only drop the histogram's null slot.
-    let dense = dict.values().is::<VarBinView>() && !saw_null && !counts[..entries].contains(&0);
+    let dense = dict.values().is::<VarBinView>()
+        && !saw_null
+        && filter.is_none_or(|f| f.entries.all_true())
+        && !counts[..entries].contains(&0);
+    let mut shared = dense;
     let (keys, counts) = if dense {
         let mut keys = dict.values().clone();
         if keys.dtype() != key.dtype() {
@@ -363,18 +369,49 @@ pub(crate) fn count_partial(
         let counts = PrimitiveArray::new(counts.slice(0..entries), Validity::NonNullable);
         (keys, counts.into_array())
     } else {
-        let hits = counts[..entries]
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &c)| (c != 0).then_some(i as u32))
-            .collect::<Vec<_>>();
-        let keys = materialize_dict_hit_keys(
-            dict.values(),
-            &hits,
-            saw_null,
-            key.dtype(),
-            ctx.allocator(),
-        )?;
+        // Omitting inline values releases no payload. Gather only the views
+        // when every out-of-line string still belongs to the result.
+        let mut source = if filter.is_some()
+            && !saw_null
+            && dict.values().is::<VarBinView>()
+            && dict
+                .values()
+                .validity()?
+                .execute_mask(entries, ctx)?
+                .all_true()
+        {
+            Some(dict.values().clone().execute::<VarBinViewArray>(ctx)?)
+        } else {
+            None
+        };
+        let mut hits = Vec::new();
+        for (i, &count) in counts[..entries].iter().enumerate() {
+            if count != 0 && filter.is_none_or(|f| f.entries.value(i)) {
+                hits.push(i as u32);
+            } else if source.as_ref().is_some_and(|a| !a.views()[i].is_inlined()) {
+                source = None;
+            }
+        }
+        let keys = if let Some(source) = source {
+            let views = output::buffer(
+                ctx.allocator(),
+                hits.iter().map(|&i| source.views()[i as usize]),
+            );
+            shared = true;
+            // SAFETY: Each view is copied from a valid entry, with the same
+            // payload handles in the same order. Only nullability can change.
+            unsafe {
+                VarBinViewArray::new_handle_unchecked(
+                    BufferHandle::new_host(views.into_byte_buffer()),
+                    source.data_buffers().clone(),
+                    key.dtype().clone(),
+                    Validity::from(key.dtype().nullability()),
+                )
+            }
+            .into_array()
+        } else {
+            materialize_dict_hit_keys(dict.values(), &hits, saw_null, key.dtype(), ctx.allocator())?
+        };
         let counts = output::primitive(
             ctx.allocator(),
             hits.iter()
@@ -394,7 +431,7 @@ pub(crate) fn count_partial(
         Validity::NonNullable,
     )?
     .into_array();
-    if dense {
+    if shared {
         Ok(Some(out))
     } else {
         adaptive::compact(out, 1, ctx).map(Some)

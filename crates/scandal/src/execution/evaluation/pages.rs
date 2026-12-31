@@ -745,7 +745,11 @@ impl Program {
         (self.query.rows.is_none()
             && self.limit == u64::MAX
             && self.query.top.is_none()
-            && self.query.conditions.len() == usize::from(self.query.deletes)
+            && (self.query.conditions.len() == usize::from(self.query.deletes)
+                || (!self.query.deletes
+                    && !self.query.live()
+                    && self.query.conditions.len() == 1
+                    && self.query.conditions.iter().next()?.page_test() == Some(*index)))
             && (key.is_root() || key.pure_field_path().is_some())
             && key.dtype() == &self.query.columns[*index].dtype
             && !requests.is_empty()

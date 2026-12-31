@@ -82,6 +82,7 @@ impl File {
         // to discard this attempt and repeat the piece.
         let op = (self.g, Goal::Reduce(index, lanes));
         let mut ctx = program.ctx.clone();
+        let mut assembled = rows.len();
         let mut emitted = 0;
         let mut resume = Some(park);
         let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
@@ -149,14 +150,27 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
+                let filter = self.strip(index).bins.get();
                 let array = if let Some(counts) = histogram
                     && let Some(partial) = crate::kernel::group_by::count_partial(
-                        &batch, &keys[0], requests, &counts, &mut ctx,
+                        &batch, &keys[0], requests, &counts, filter, &mut ctx,
                     )? {
                     partial
                 } else {
+                    // If evaluating the key changed its encoding, the batch
+                    // still contains the original rows. Apply the exact test.
+                    let selected;
+                    let batch = if filter.is_some() {
+                        let test = program.query.conditions.get(ConditionId(0));
+                        let mask = test.filter(&batch, &mut ctx)?;
+                        Event::values_tested.add(batch.len() as u64);
+                        selected = batch.filter(mask)?;
+                        &selected
+                    } else {
+                        &batch
+                    };
                     match d.grouping.partials_with(
-                        &batch,
+                        batch,
                         keys,
                         requests,
                         &mut seat.1,
@@ -176,8 +190,10 @@ impl File {
                 if let Some(groups) = &program.query.groups {
                     groups.observe(&array, &mut ctx)?;
                 }
-                d.grouping
-                    .observe_morsel(batch.len() as u64, array.len() as u64);
+                if let Some(filter) = filter {
+                    assembled = filter.rows;
+                }
+                d.grouping.observe_morsel(assembled, array.len() as u64);
                 d.records.group(array.len(), elapsed);
                 emitted = array.len() as u64;
                 d.enqueue(
@@ -254,7 +270,7 @@ impl File {
             }
         }
         let elapsed = now().saturating_sub(begin);
-        program.rates[&Work(Goal::Groups)].assembled(rows.len(), emitted, elapsed);
+        program.rates[&Work(Goal::Groups)].assembled(assembled, emitted, elapsed);
         d.records.handoff(elapsed);
         Ok(true)
     }
