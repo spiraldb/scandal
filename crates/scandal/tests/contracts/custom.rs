@@ -324,3 +324,32 @@ fn projections_skip_unused_runs_and_list_elements() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn referenced_divisor_reports_the_expression_error() -> VortexResult<()> {
+    let codes = PrimitiveArray::from_iter([1u32, 2, 0]);
+    let dict = DictArray::try_new(codes.into_array(), checked_values()?)?;
+    let plan = group(vec![ColumnPlan::resident(dict.into_array())]);
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: true,
+        wanted: Wanted::All,
+        emit: Emit::Project(pack([("k", col("a"))], Nullability::NonNullable).bind(plan.dtype())?),
+    };
+    let setup = image::Setup {
+        batch: 1,
+        sources: image::one(b"test"),
+        ..Default::default()
+    };
+    let error = image::scan(plan, query, &SESSION, setup, |_, _| unreachable!())
+        .err()
+        .expect("last row divides by zero");
+    assert!(
+        error
+            .to_string()
+            .contains("DuckDB Division by zero (dividend=10)"),
+        "{error}"
+    );
+    Ok(())
+}

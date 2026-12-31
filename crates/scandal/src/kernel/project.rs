@@ -2,9 +2,9 @@
 
 use vortex_array::TypedArrayRef;
 use vortex_array::arrays::ListViewArray;
-use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
-use vortex_array::arrays::listview::{ListViewArraySlotsExt, ListViewRebuildMode};
-use vortex_array::arrays::runend::RunEndArraySlotsExt;
+use vortex_array::arrays::dict::DictSlots;
+use vortex_array::arrays::listview::{ListViewArraySlotsExt, ListViewRebuildMode, ListViewSlots};
+use vortex_array::arrays::runend::RunEndSlots;
 use vortex_array::arrays::scalar_fn::{AnyScalarFn, ScalarFnArrayExt};
 use vortex_array::arrays::{
     Dict, FixedSizeList, List, ListView, RunEnd, ScalarFn, ScalarFnArray, Struct,
@@ -12,7 +12,7 @@ use vortex_array::arrays::{
 use vortex_array::expr::BoundExpression;
 use vortex_array::matcher::Matcher;
 use vortex_array::{ArrayEq, ArrayRef, ArraySlots, Canonical, EqMode, ExecutionCtx, IntoArray};
-use vortex_error::VortexResult;
+use vortex_error::{VortexError, VortexResult};
 use vortex_expr::ArrayExprExt;
 use vortex_functions::list_transform::ListTransform;
 
@@ -20,11 +20,18 @@ pub(crate) fn contains_scalar_fn(arr: &ArrayRef) -> bool {
     arr.is::<AnyScalarFn>() || arr.children_iter().any(contains_scalar_fn)
 }
 
-fn fallible(array: &ArrayRef) -> bool {
-    array
-        .as_opt::<ScalarFn>()
-        .is_some_and(|f| !f.scalar_fn().signature().is_infallible())
-        || array.children_iter().any(fallible)
+pub(crate) trait EvaluationError: From<VortexError> {
+    fn parked(&self) -> bool;
+}
+impl EvaluationError for VortexError {
+    fn parked(&self) -> bool {
+        false
+    }
+}
+impl EvaluationError for Option<VortexError> {
+    fn parked(&self) -> bool {
+        self.is_none()
+    }
 }
 
 struct NonScalarFn;
@@ -68,7 +75,7 @@ pub(crate) type Values<'a, E> =
     dyn FnMut(&ArrayRef, &mut ExecutionCtx) -> Result<Evaluated, E> + 'a;
 
 /// Only the values of an encoding can outlive an individual row slice.
-pub fn execute_with<E: From<vortex_error::VortexError>>(
+pub fn execute_with<E: EvaluationError>(
     arr: ArrayRef,
     ctx: &mut ExecutionCtx,
     values: &mut Values<'_, E>,
@@ -93,56 +100,84 @@ pub fn execute_with<E: From<vortex_error::VortexError>>(
     if !contains_scalar_fn(&arr) {
         return Ok(arr);
     }
-    // Select before executing a fallible child. A scalar step can itself
-    // produce an encoding, and each nested encoding has its own selection.
-    if let Some(dict) = arr.as_opt::<Dict>()
-        && !dict.has_all_values_referenced()
-        && fallible(dict.values())
-    {
-        return execute_with(arr.execute::<Canonical>(ctx)?.into_array(), ctx, values);
+    let stored = if arr.is::<Dict>() {
+        Some(DictSlots::VALUES)
+    } else if arr.is::<RunEnd>() {
+        Some(RunEndSlots::VALUES)
+    } else if arr.is::<ListView>() {
+        Some(ListViewSlots::ELEMENTS)
+    } else {
+        None
+    };
+    if stored.is_none() && !arr.is::<Struct>() && !arr.is::<List>() && !arr.is::<FixedSizeList>() {
+        return Ok(arr.execute::<Canonical>(ctx)?.into_array());
     }
-    if let Some(runs) = arr.as_opt::<RunEnd>()
-        && fallible(runs.values())
-    {
-        let dict = TypedArrayRef::to_owned(&runs).to_dict(ctx)?;
-        return execute_with(dict.into_array(), ctx, values);
+    let mut slots: ArraySlots = arr.slots().iter().cloned().collect();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let Some(child) = slot.as_mut().filter(|c| contains_scalar_fn(c)) else {
+            continue;
+        };
+        let result = if stored.is_some() && child.is::<AnyScalarFn>() {
+            match values(child, ctx) {
+                Ok(result) if result.matches(child) => Ok(result.1),
+                Ok(_) => return Err(vortex_error::vortex_err!("wrong encoded child").into()),
+                Err(error) => Err(error),
+            }
+        } else {
+            execute_with(child.clone(), ctx, values)
+        };
+        // A failed stored value may be unreachable in this slice. Only
+        // the selected evaluation determines which error the query sees.
+        *child = match result {
+            Ok(array) => array,
+            Err(error) if stored == Some(index) && !error.parked() => {
+                return selected(arr, ctx, values);
+            }
+            Err(error) => return Err(error),
+        };
     }
-    let arr = if let Some(view) = arr.as_opt::<ListView>()
-        && fallible(view.elements())
-    {
-        // Recreate the view without the contiguous-layout hint so rebuild
-        // gathers with dictionary codes even for a contiguous slice.
-        ListViewArray::try_new(
+    // SAFETY: resolving delayed scalar functions preserves each slot's
+    // logical values, length, type and presence, hence the parent statistics.
+    unsafe { arr.with_slots(slots) }.map_err(E::from)
+}
+
+fn selected<E: EvaluationError>(
+    arr: ArrayRef,
+    ctx: &mut ExecutionCtx,
+    values: &mut Values<'_, E>,
+) -> Result<ArrayRef, E> {
+    if let Some(view) = arr.as_opt::<ListView>() {
+        // Recreate without the contiguous-layout hint so even a slice
+        // gathers its elements through dictionary codes.
+        let selected = ListViewArray::try_new(
             view.elements().clone(),
             view.offsets().clone(),
             view.sizes().clone(),
             arr.validity()?,
             ctx,
         )?
-        .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?
-        .into_array()
+        .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?;
+        let elements = selected
+            .elements()
+            .clone()
+            .execute::<Canonical>(ctx)?
+            .into_array();
+        let elements = execute_with(elements, ctx, values)?;
+        return Ok(ListViewArray::try_new(
+            elements,
+            selected.offsets().clone(),
+            selected.sizes().clone(),
+            selected.validity()?,
+            ctx,
+        )?
+        .into_array());
+    }
+    let dict = if let Some(runs) = arr.as_opt::<RunEnd>() {
+        TypedArrayRef::to_owned(&runs).to_dict(ctx)?.into_array()
     } else {
         arr
     };
-    let encoded = arr.is::<Dict>() || arr.is::<RunEnd>() || arr.is::<ListView>();
-    if !encoded && !arr.is::<Struct>() && !arr.is::<List>() && !arr.is::<FixedSizeList>() {
-        return Ok(arr.execute::<Canonical>(ctx)?.into_array());
-    }
-    let mut slots: ArraySlots = arr.slots().iter().cloned().collect();
-    for child in slots.iter_mut().flatten().filter(|c| contains_scalar_fn(c)) {
-        *child = if encoded && child.is::<AnyScalarFn>() {
-            let result = values(child, ctx)?;
-            if !result.matches(child) {
-                return Err(vortex_error::vortex_err!("wrong encoded child").into());
-            }
-            result.1
-        } else {
-            execute_with(child.clone(), ctx, values)?
-        };
-    }
-    // SAFETY: resolving delayed scalar functions preserves each slot's
-    // logical values, length, type and presence, hence the parent statistics.
-    unsafe { arr.with_slots(slots) }.map_err(E::from)
+    execute_with(dict.execute::<Canonical>(ctx)?.into_array(), ctx, values)
 }
 
 pub(crate) fn expr_contains_row_idx(expr: &BoundExpression) -> bool {
