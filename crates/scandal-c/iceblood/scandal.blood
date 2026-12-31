@@ -243,11 +243,14 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         let consumed: bool = false
         for c in 0..spec.columns.len() {
             if spec.columns[c].scandal_expr == "skip" { continue }
-            if spec.columns[c].kind == .Int {
-                if objstore.ScanDAL.sc_ints(h, c, mut w.batch.ints[c].slice_mut(0, parquet.BATCH)) != 0 { fail unsupported(f.url, "ScanDAL expected integer") }
+            if !weighted {
+                if w.batch.valid[c].len() == 0 { w.batch.valid[c] = zero_words() }
                 let valid: i32 = objstore.ScanDAL.sc_valid(h, c, mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS))
                 if valid < 0 { fail bad_table(f.url, "ScanDAL validity failed") }
                 w.batch.has_nulls[c] = valid != 0
+            }
+            if spec.columns[c].kind == .Int {
+                if objstore.ScanDAL.sc_ints(h, c, mut w.batch.ints[c].slice_mut(0, parquet.BATCH)) != 0 { fail unsupported(f.url, "ScanDAL expected integer") }
                 if spec.place == .Some(c) {
                     for j in 0..n { w.batch.ints[c][j] = place_of(f.number ?? i, w.batch.ints[c][j].to_u64()) }
                 }
@@ -312,6 +315,12 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
                         fail bad_table(f.url, "ScanDAL dictionary translation failed")
                     }
                     if last { remap[c].clear() }
+                }
+                // Iceblood string consumers use the reserved id as well as validity.
+                if !consumed && w.batch.has_nulls[c] {
+                    for j in 0..n {
+                        if (w.batch.valid[c][j >> 6] >> (j & 63)) & 1 == 0 { w.batch.ids[c][j] = parquet.NULL_ID }
+                    }
                 }
             }
         }
