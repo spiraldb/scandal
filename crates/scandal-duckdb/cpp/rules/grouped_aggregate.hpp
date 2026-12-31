@@ -15,10 +15,10 @@ struct AggregateInput {
     idx_t end = DConstants::INVALID_INDEX;
     vector<unique_ptr<Expression>> predicates;
 
-    LogicalGet *Find(const LogicalOperator &parent);
+    LogicalGet *Find(LogicalOperator &parent, optional_ptr<ExpressionRewriter> rewriter = nullptr);
 };
 
-bool TryPushdownGroupedAggregate(ClientContext &context,
+bool TryPushdownGroupedAggregate(Optimizer &optimizer,
                                  LogicalOperatorPtr &op,
                                  bool before_split);
 

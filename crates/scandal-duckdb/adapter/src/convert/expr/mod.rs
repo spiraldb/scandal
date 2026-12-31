@@ -46,7 +46,6 @@ use crate::convert::compare::compare;
 use crate::convert::compare::compare_mode;
 use crate::convert::dtype::FromLogicalType;
 use crate::convert::table_filter::FilterConjuncts;
-use crate::cpp::DUCKDB_TYPE;
 use crate::cpp::DUCKDB_VX_EXPR_TYPE;
 use crate::duckdb;
 use crate::duckdb::BoundOperator;
@@ -113,7 +112,7 @@ pub(crate) fn grouped(
         };
         return Ok(Some(vortex::expr::case_when(test, a, b)));
     }
-    try_from_expression_inner(value, ConvertCtx::Measure(fields, scan))
+    term(value, ConvertCtx::Measure(fields, scan))
 }
 
 pub(super) fn try_from_bound_expression_with_col_sub(
@@ -150,7 +149,7 @@ impl FilterConjuncts {
             self.push(filter, true);
             return Ok(true);
         }
-        if let Some(expr) = try_from_expression_inner(value, ctx)? {
+        if let Some(expr) = term(value, ctx)? {
             self.push(expr, optional);
             return Ok(true);
         }
@@ -177,13 +176,10 @@ fn not_distinct_from(dtype: &DType, left: Expression, right: Expression) -> Expr
     or(both_null, both_equal)
 }
 
-// If you want to add support for other expressions, also change
-// can_push_expression
-fn try_from_expression_inner(
-    value: &ExpressionRef,
-    ctx: ConvertCtx<'_>,
-) -> VortexResult<Option<Expression>> {
-    let native = translate(value, ctx);
+// Hand a whole term to one executor. Only boolean connectives split it
+// into independently prunable terms.
+fn term(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<Expression>> {
+    let native = try_from_expression_inner(value, ctx);
     if let ConvertCtx::Scan(fields) | ConvertCtx::Measure(fields, true) = ctx
         && !matches!(native, Ok(Some(_)))
         && let Some(expr) = super::opaque::bind(value, fields)
@@ -193,7 +189,10 @@ fn try_from_expression_inner(
     native
 }
 
-fn translate(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<Expression>> {
+fn try_from_expression_inner(
+    value: &ExpressionRef,
+    ctx: ConvertCtx<'_>,
+) -> VortexResult<Option<Expression>> {
     let Some(class) = value.as_class() else {
         debug!(
             class_id = ?value.as_class_id(),
@@ -242,7 +241,13 @@ fn translate(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<
             | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NOT_NULL => {
                 let children: Vec<_> = operator.children().collect();
                 vortex_ensure_eq!(children.len(), 1);
-                let Some(child) = try_from_expression_inner(children[0], ctx)? else {
+                let child = if operator.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_NOT
+                {
+                    term(children[0], ctx)?
+                } else {
+                    try_from_expression_inner(children[0], ctx)?
+                };
+                let Some(child) = child else {
                     return Ok(None);
                 };
                 match operator.op {
@@ -270,13 +275,6 @@ fn translate(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<
         }
         BoundCast(cast_inner) => {
             let target = value.return_type();
-            // Before constant folding DuckDB wraps string literals in
-            // CAST(... AS VARCHAR), including the right side of comparisons.
-            if target.as_type_id() == DUCKDB_TYPE::DUCKDB_TYPE_VARCHAR
-                && let Some(value) = functions::from_bound_str(cast_inner.child)
-            {
-                return Ok(Some(lit(value)));
-            }
             // Group keys and measures are computed only after the filters.
             // A checked cast there (including DuckDB's key compression)
             // cannot run ahead of a guard. Filters must be infallible.
@@ -295,7 +293,7 @@ fn translate(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<Option<
         BoundConjunction(conj) => {
             let Some(children) = conj
                 .children()
-                .map(|c| try_from_expression_inner(c, ctx))
+                .map(|c| term(c, ctx))
                 .collect::<VortexResult<Option<Vec<_>>>>()?
             else {
                 return Ok(None);

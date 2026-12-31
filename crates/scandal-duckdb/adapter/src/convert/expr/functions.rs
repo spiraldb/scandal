@@ -42,7 +42,7 @@ use super::ConvertCtx;
 use super::spatial::try_from_spatial_function;
 use super::try_from_expression_inner;
 
-pub(super) fn from_bound_str(value: &ExpressionRef) -> Option<String> {
+fn from_bound_str(value: &ExpressionRef) -> Option<String> {
     let BoundConstant(constant) = value.as_class()? else {
         return None;
     };

@@ -27,7 +27,7 @@ using enum LogicalOperatorType;
 
 namespace duckdb {
 
-LogicalGet *AggregateInput::Find(const LogicalOperator &parent) {
+LogicalGet *AggregateInput::Find(LogicalOperator &parent, optional_ptr<ExpressionRewriter> rewriter) {
     if (parent.children.size() != 1) { return nullptr; }
     auto *op = parent.children[0].get();
     vector<const LogicalFilter *> filters;
@@ -62,6 +62,9 @@ LogicalGet *AggregateInput::Find(const LogicalOperator &parent) {
         get.extra_info.sample_options || get.row_group_order_options) {
         return nullptr;
     }
+    // Only the early mixed DISTINCT rule consumes expressions before
+    // DuckDB simplifies them. Rewrite this scan chain before copying filters.
+    if (rewriter) { rewriter->VisitOperator(parent); }
     // A filter consumes its child's survivors. Preserve order within each level.
     std::reverse(filters.begin(), filters.end());
     for (auto *filter : filters) {
@@ -280,7 +283,7 @@ idx_t FindOrAddKey(vector<unique_ptr<Expression>> &keys, unique_ptr<Expression> 
 
 } // namespace
 
-bool TryPushdownGroupedAggregate(ClientContext &context,
+bool TryPushdownGroupedAggregate(Optimizer &optimizer,
                                  LogicalOperatorPtr &op,
                                  bool before_split) {
     LogicalAggregate &agg = op->Cast<LogicalAggregate>();
@@ -299,7 +302,9 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     });
     if (before_split && (!distinct || idx_t(distinct) == agg.expressions.size())) { return false; }
     AggregateInput input;
-    auto *get = input.Find(agg);
+    auto &context = optimizer.context;
+    const bool rewrite = before_split && !optimizer.OptimizerDisabled(OptimizerType::EXPRESSION_REWRITER);
+    auto *get = input.Find(agg, rewrite ? &optimizer.rewriter : nullptr);
     if (!get) { return false; }
     const auto *proj = input.projection;
     vector<unique_ptr<Expression>> keys;
