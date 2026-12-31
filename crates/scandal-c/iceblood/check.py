@@ -25,8 +25,8 @@ queries = run.queries(SimpleNamespace(data=args.data, workers=args.workers, form
                                       suite="clickbench"), None)
 
 
-def query(binary, sql, key=None, *, options=(), expected_files=files, expressions=()):
-    result = subprocess.run([binary, "--no-init", "--workers", str(args.workers), *options, sql],
+def query(binary, sql, key=None, *, options=(), expected_files=files, expressions=(), workers=args.workers):
+    result = subprocess.run([binary, "--no-init", "--workers", str(workers), *options, sql],
                             capture_output=True, timeout=180,
                             env={**os.environ, "SCANDAL_TRACE": "1"})
     if result.returncode:
@@ -168,8 +168,25 @@ def check_expressions(directory):
     compare("i, s = 'é'", "ORDER BY i", "project=eq col 1:s str 2:é")
 
 
+def check_filtered_limit(directory):
+    # A single worker visits the nonmatching file first. Its physical row count
+    # would exhaust LIMIT before the matching file if the filter were forgotten.
+    names = ["limit_0.parquet", "limit_1.parquet"]
+    for name, rows in zip(names, ["(0, 'a'), (1, 'bb')", "(2, 'abc'), (3, '💡')"]):
+        query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) "
+                           f"TO '{directory}/{name}' (FORMAT PARQUET)")
+    source = f'FROM "{directory}/limit_*.parquet" WHERE STRLEN(s) > 3'
+    for sql in (f"SELECT i {source} LIMIT 1", f"SELECT COUNT(*) {source}"):
+        expected = query(args.native, sql, workers=1)
+        actual, _ = query(args.patched, sql, sql, expected_files=names, workers=1,
+                          expressions=("filter=lt int 3 bytes col 1:s",))
+        if actual != expected:
+            raise AssertionError(f"{sql}: {actual!r} != {expected!r}")
+
+
 with tempfile.TemporaryDirectory() as directory:
     check_expressions(directory)
+    check_filtered_limit(directory)
     for name in files:
         item = args.data / "parquet" / name
         (pathlib.Path(directory) / item.name).symlink_to(item.resolve(strict=True))
