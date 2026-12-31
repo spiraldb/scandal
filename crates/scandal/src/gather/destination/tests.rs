@@ -1,6 +1,7 @@
 use super::*;
 use smallvec::smallvec;
 use std::alloc::System;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -282,5 +283,53 @@ fn encoded_column_owns_its_stream_until_materialization() -> VortexResult<()> {
     let values = input.execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(values.as_slice::<i64>(), &[7, 7]);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct MixedRuns;
+
+impl IndexStream for MixedRuns {
+    fn write(&self, page: &[u8], _: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
+        sink.indices(&[0, 1])?;
+        sink.repeat(2, 3)?;
+        sink.indices(&[1, u32::from(page[0]), 0])
+    }
+}
+
+#[test]
+fn translated_ranges_follow_selected_rows_across_pages() -> VortexResult<()> {
+    let page = |code: u8, selection| EncodedPage {
+        bytes: ByteBuffer::from(vec![code]),
+        selection,
+    };
+    let codes = Packed::encode(
+        MixedRuns,
+        vec![
+            page(2, Mask::AllTrue(8)),
+            page(99, Mask::AllFalse(8)),
+            page(99, Mask::from_indices(8, [1, 3, 4, 5, 7])),
+        ],
+        DType::Primitive(PType::U32, Nullability::NonNullable),
+    )?;
+    let packed = codes.as_::<Packed>();
+    let map = [u32::MAX, 17, 0];
+    let expected = [0usize, 1, 2, 2, 2, 1, 2, 0, 1, 2, 2, 1, 0].map(|i| map[i]);
+    for start in 0..=expected.len() {
+        for end in start..=expected.len() {
+            let mut dst = vec![MaybeUninit::uninit(); end - start];
+            packed.data().translate(start, &map, &mut dst)?;
+            // SAFETY: translation initializes the complete requested range on success.
+            let ids: Vec<_> = dst
+                .into_iter()
+                .map(|id| unsafe { id.assume_init() })
+                .collect();
+            assert_eq!(ids, expected[start..end]);
+        }
+    }
+    let mut one = [MaybeUninit::uninit()];
+    for start in [2, 6, expected.len(), usize::MAX] {
+        assert!(packed.data().translate(start, &map[..2], &mut one).is_err());
+    }
     Ok(())
 }

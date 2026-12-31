@@ -1,10 +1,12 @@
 use super::Values;
 use crate::{Handle, State};
-use scandal::destination::Packed;
+use scandal::destination::{Packed, PackedData};
+use std::mem::MaybeUninit;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{Dict, PrimitiveArray, VarBinViewArray};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, ExecutionCtx, match_each_integer_ptype};
-use vortex_buffer::BufferMut;
+use vortex_buffer::{Buffer, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 fn checked_code<T: TryInto<u32>>(code: T) -> VortexResult<u32> {
@@ -12,30 +14,75 @@ fn checked_code<T: TryInto<u32>>(code: T) -> VortexResult<u32> {
         .map_err(|_| vortex_err!("invalid dictionary code"))
 }
 
+pub(crate) enum Codes {
+    Packed(PackedData, usize),
+    Plain(Buffer<u32>),
+}
+
+impl Codes {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Packed(_, len) => *len,
+            Self::Plain(ids) => ids.len(),
+        }
+    }
+
+    fn materialize(
+        &mut self,
+        entries: usize,
+        allocator: BufferAllocatorRef,
+    ) -> VortexResult<&[u32]> {
+        if let Self::Packed(data, len) = self {
+            let mut out = BufferMut::with_capacity_in(*len, allocator);
+            data.append(&mut out, |i| ((i as usize) < entries).then_some(i))?;
+            *self = Self::Plain(out.freeze());
+        }
+        let Self::Plain(ids) = self else {
+            unreachable!()
+        };
+        Ok(ids)
+    }
+
+    pub(crate) fn translate(
+        &self,
+        start: usize,
+        map: &[u32],
+        out: &mut [MaybeUninit<u32>],
+    ) -> VortexResult<()> {
+        match self {
+            Self::Packed(data, _) => data.translate(start, map, out),
+            Self::Plain(ids) => {
+                let Some(input) = ids.get(start..).and_then(|tail| tail.get(..out.len())) else {
+                    vortex_bail!("dictionary row range out of bounds")
+                };
+                for (slot, &code) in out.iter_mut().zip(input) {
+                    slot.write(map[code as usize]);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 impl Values {
     pub(super) fn dictionary(
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Self>> {
-        let packed = Packed::dictionary(array, ctx)?;
-        let unpacked = packed.is_some();
-        let Some(dict) = packed.or_else(|| array.clone().try_downcast::<Dict>().ok()) else {
-            return Ok(None);
-        };
-        let entries = dict.values().clone().execute::<VarBinViewArray>(ctx)?;
-        if !entries.all_valid(ctx)? || entries.len() > u32::MAX as usize {
-            // An unused null entry need not imply a null output row.
-            return Ok(None);
-        }
-        let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
-        if !codes.all_valid(ctx)? {
-            vortex_bail!("null values unsupported")
-        }
-        let indices = if unpacked {
-            // Packed checks bounds and allocates through the execution context.
-            codes.into_buffer::<u32>()
-        } else {
+        let (entries, indices) = if let Some(packed) = array.as_opt::<Packed>()
+            && let [Some(entries)] = array.slots()
+        {
+            (
+                entries.clone(),
+                Codes::Packed(packed.data().clone(), array.len()),
+            )
+        } else if let Some(dict) = array.as_opt::<Dict>() {
+            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+            if !codes.all_valid(ctx)? {
+                vortex_bail!("null values unsupported")
+            }
             let mut out = BufferMut::with_capacity_in(codes.len(), ctx.allocator().clone());
+            let entries = dict.values();
             match_each_integer_ptype!(codes.ptype(), |I| {
                 for &code in codes.as_slice::<I>() {
                     let index = checked_code(code)?;
@@ -45,8 +92,15 @@ impl Values {
                     out.push(index);
                 }
             });
-            out.freeze()
+            (entries.clone(), Codes::Plain(out.freeze()))
+        } else {
+            return Ok(None);
         };
+        let entries = entries.execute::<VarBinViewArray>(ctx)?;
+        if !entries.all_valid(ctx)? || entries.len() > u32::MAX as usize {
+            // An unused null entry need not imply a null output row.
+            return Ok(None);
+        }
         let Self::Bytes(bytes, offsets) = Self::pack(entries, ctx)? else {
             unreachable!()
         };
@@ -66,7 +120,7 @@ pub extern "C" fn scandal_request_dictionaries(h: &mut Handle) -> i32 {
 }
 
 /// # Safety
-/// Outputs must point to writable, aligned, non-overlapping storage.
+/// codes may be null. Non-null outputs must point to writable, aligned, non-overlapping storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scandal_codes(
     h: &mut Handle,
@@ -75,14 +129,20 @@ pub unsafe extern "C" fn scandal_codes(
     entries: *mut usize,
 ) -> i32 {
     h.call(|h| {
-        let Some(Values::Dictionary(_, offsets, indices)) = h.batch.get(i) else {
+        let Some(Values::Dictionary(_, offsets, indices)) = h.batch.get_mut(i) else {
             vortex_bail!("expected dictionary column")
         };
-        // SAFETY: the caller supplies both output locations. The batch owns the codes.
-        unsafe {
-            codes.write(indices.as_ptr());
-            entries.write(offsets.len() - 1);
+        if entries.is_null() {
+            vortex_bail!("null dictionary size output")
         }
+        let count = offsets.len() - 1;
+        if !codes.is_null() {
+            let ids = indices.materialize(count, h.session.allocator())?;
+            // SAFETY: the caller supplies writable storage. The batch owns ids.
+            unsafe { codes.write(ids.as_ptr()) };
+        }
+        // SAFETY: the caller supplies writable storage for the count.
+        unsafe { entries.write(count) };
         Ok(0)
     })
 }
@@ -107,26 +167,27 @@ pub unsafe extern "C" fn scandal_translate_codes(
         if entries != offsets.len() - 1 {
             vortex_bail!("dictionary size mismatch")
         }
-        let Some(codes) = indices.get(start..).and_then(|tail| tail.get(..n)) else {
+        if start > indices.len()
+            || n > indices.len() - start
+            || n > isize::MAX as usize / size_of::<u32>()
+        {
             vortex_bail!("dictionary row range out of bounds")
-        };
+        }
         if map.is_null() || out.is_null() {
             vortex_bail!("null dictionary translation buffer")
         }
-        // SAFETY: the caller supplies the map. Its length fits because the
-        // batch already holds entries + 1 offsets of the same element size.
+        // SAFETY: offsets bound the map length, n fits a slice, and the caller
+        // supplies disjoint storage. The output need not be initialized.
         let map = unsafe { std::slice::from_raw_parts(map, entries) };
-        for (row, &code) in codes.iter().enumerate() {
-            // SAFETY: row < n and the caller supplies writable storage.
-            unsafe { out.add(row).write(map[code as usize]) };
-        }
+        let out = unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<u32>>(), n) };
+        indices.translate(start, map, out)?;
         Ok(0)
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Values, scandal_translate_codes};
+    use super::{Codes, Values, scandal_translate_codes};
     use crate::{Handle, scandal_error, scandal_open, scandal_release};
     use std::mem::MaybeUninit;
     use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
@@ -141,7 +202,7 @@ mod tests {
         h.batch.push(Values::Dictionary(
             buffer![1u8, 2, 3],
             buffer![0i32, 1, 2, 3],
-            buffer![2u32, 1, 0, 1, 2],
+            Codes::Plain(buffer![2u32, 1, 0, 1, 2]),
         ));
         h
     }
@@ -217,7 +278,7 @@ mod tests {
                 let slice = DictArray::try_new(input.slice(start..end).unwrap(), entries.clone())
                     .unwrap()
                     .into_array();
-                let Some(Values::Dictionary(bytes, offsets, ids)) =
+                let Some(Values::Dictionary(bytes, offsets, Codes::Plain(ids))) =
                     Values::dictionary(&slice, &mut ctx).unwrap()
                 else {
                     panic!("lost dictionary")

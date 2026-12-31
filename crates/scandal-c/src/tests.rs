@@ -1,3 +1,5 @@
+use super::cutoff::scandal_text_bound;
+use super::export::dictionary::{scandal_codes, scandal_translate_codes};
 use super::range::scandal_range;
 use super::totals::{
     scandal_answer_totals, scandal_count_only, scandal_integer_sum, scandal_request_totals,
@@ -11,6 +13,7 @@ use arrow_array::{Int16Array, Int32Array, TimestampMicrosecondArray, TimestampMi
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
+use std::ptr;
 use std::sync::Arc;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -62,9 +65,10 @@ fn named_projection_uses_ordinals_even_with_field_ids() {
     .unwrap();
     let rows = filtered_batch(
         batch,
+        1,
         |h| assert_eq!(scandal_range(h, 0, 2, 2, 0, 0), 0),
-        |values, rows| {
-            let Values::Int(data) = values else {
+        |h, rows| {
+            let Values::Int(data) = &h.batch[0] else {
                 panic!("expected integers")
             };
             rows.extend_from_slice(data);
@@ -104,20 +108,33 @@ fn pending_read_can_fail_or_be_cancelled_by_close() {
 fn filtered_rows<T: Ord>(
     input: ArrayRef,
     configure: impl FnOnce(&mut Handle),
-    collect: impl Fn(&Values, &mut Vec<T>),
+    collect: impl Fn(&mut Handle, &mut Vec<T>),
+) -> Vec<T> {
+    filtered_groups(input, 1, configure, collect)
+}
+
+fn filtered_groups<T: Ord>(
+    input: ArrayRef,
+    groups: usize,
+    configure: impl FnOnce(&mut Handle),
+    collect: impl Fn(&mut Handle, &mut Vec<T>),
 ) -> Vec<T> {
     let batch = RecordBatch::try_from_iter([("s", input)]).unwrap();
-    filtered_batch(batch, configure, collect)
+    filtered_batch(batch, groups, configure, collect)
 }
 
 fn filtered_batch<T: Ord>(
     batch: RecordBatch,
+    groups: usize,
     configure: impl FnOnce(&mut Handle),
-    collect: impl Fn(&Values, &mut Vec<T>),
+    collect: impl Fn(&mut Handle, &mut Vec<T>),
 ) -> Vec<T> {
     let mut bytes = Vec::new();
     let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
-    writer.write(&batch).unwrap();
+    for _ in 0..groups {
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
     writer.close().unwrap();
     let mut rows = Vec::new();
     // SAFETY: all borrowed data is retained until the synchronous calls return.
@@ -137,7 +154,7 @@ fn filtered_batch<T: Ord>(
                     assert_eq!(scandal_complete(h, 0, part.as_ptr(), part.len()), 0);
                 }
                 3 => {
-                    collect(&h.batch[0], &mut rows);
+                    collect(h, &mut rows);
                     scandal_release(h);
                 }
                 _ => panic!("{:?}", h.error),
@@ -161,8 +178,8 @@ fn matching_rows(input: ArrayRef, needles: &[&[u8]]) -> Vec<Vec<u8>> {
                 }
             }
         },
-        |values, rows| {
-            let Values::Bytes(data, offsets) = values else {
+        |h, rows| {
+            let Values::Bytes(data, offsets) = &h.batch[0] else {
                 panic!("expected bytes")
             };
             for w in offsets.windows(2) {
@@ -180,8 +197,8 @@ fn topn_ranks_filtered_rows_and_keeps_cutoff_ties() {
             assert_eq!(scandal_range(h, 0, i64::MIN, 0, 0, 0), 0);
             assert_eq!(scandal_request_topn(h, 0, 1, 0, 2), 1);
         },
-        |values, rows| {
-            let Values::Int(data) = values else {
+        |h, rows| {
+            let Values::Int(data) = &h.batch[0] else {
                 panic!("expected integers")
             };
             rows.extend_from_slice(data);
@@ -209,8 +226,8 @@ fn range_rows(input: ArrayRef, ranges: &[(i64, i64, Option<i64>)]) -> Vec<i64> {
                 );
             }
         },
-        |values, rows| {
-            let Values::Int(data) = values else {
+        |h, rows| {
+            let Values::Int(data) = &h.batch[0] else {
                 panic!("expected integers")
             };
             rows.extend_from_slice(data);
@@ -495,15 +512,120 @@ fn opt_in_parquet_dictionary_matches_plain_export() {
                 0
             )
         },
-        |values, rows| {
-            let Values::Dictionary(bytes, offsets, codes) = values else {
+        |h, rows| {
+            let Values::Dictionary(_, _, codes) = &h.batch[0] else {
                 panic!("expected dictionary export")
             };
-            for &code in codes.iter() {
+            let n = codes.len();
+            let mut entries = 0;
+            let mut raw = ptr::null();
+            let mut ids = vec![0; n];
+            // SAFETY: map and output cover the reported dictionary and batch.
+            // The borrowed indices remain live until filtered_rows releases h.
+            unsafe {
+                assert_eq!(scandal_codes(h, 0, ptr::null_mut(), &mut entries), 0);
+                let map: Vec<_> = (0..u32::try_from(entries).unwrap()).rev().collect();
+                assert_eq!(
+                    scandal_translate_codes(h, 0, 0, map.as_ptr(), entries, ids.as_mut_ptr(), n),
+                    0
+                );
+                assert_eq!(scandal_codes(h, 0, &mut raw, &mut entries), 0);
+                let borrowed = std::slice::from_raw_parts(raw, n);
+                assert!(
+                    ids.iter()
+                        .zip(borrowed)
+                        .all(|(&id, &code)| id == map[code as usize])
+                );
+            }
+            let Values::Dictionary(bytes, offsets, _) = &h.batch[0] else {
+                panic!("lost dictionary")
+            };
+            for id in ids {
+                let code = u32::try_from(entries).unwrap() - 1 - id;
                 let i = code as usize;
                 rows.push(bytes[offsets[i] as usize..offsets[i + 1] as usize].to_vec());
             }
         },
     );
     assert_eq!(plain, encoded);
+}
+
+#[test]
+fn ordered_strings_keep_ties_and_accept_tighter_host_bounds() {
+    let input = || Arc::new(StringArray::from(vec!["z", "a", "é", "a", "b", "b"]));
+    let collect = |h: &mut Handle, rows: &mut Vec<Vec<u8>>| {
+        let Values::Bytes(bytes, offsets) = &h.batch[0] else {
+            panic!()
+        };
+        for pair in offsets.windows(2) {
+            rows.push(bytes[pair[0] as usize..pair[1] as usize].to_vec());
+        }
+    };
+    let candidates = filtered_rows(
+        input(),
+        |h| {
+            assert_eq!(scandal_request_topn(h, 0, 0, 0, 3), 1);
+        },
+        collect,
+    );
+    assert_eq!(candidates, [b"a", b"a", b"b", b"b"]);
+    for descending in [0, 1] {
+        let selected = filtered_rows(
+            input(),
+            |h| {
+                // SAFETY: the input slices live through each call.
+                unsafe {
+                    assert_eq!(scandal_text_bound(h, 0, descending, std::ptr::null(), 0), 0);
+                    let loose = if descending == 0 { b"z" } else { b"a" };
+                    assert_eq!(scandal_text_bound(h, 0, descending, loose.as_ptr(), 1), 0);
+                    assert_eq!(scandal_text_bound(h, 0, descending, b"b".as_ptr(), 1), 0);
+                }
+            },
+            collect,
+        );
+        let expected = if descending == 0 {
+            vec!["a", "a", "b", "b"]
+        } else {
+            vec!["b", "b", "z", "é"]
+        };
+        assert_eq!(
+            selected,
+            expected.iter().map(|s| s.as_bytes()).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn tightening_after_a_batch_preserves_all_ties() {
+    let groups = 24;
+    let input = Arc::new(StringArray::from(vec!["", "a", "a", "z"]));
+    let result = filtered_groups(
+        input,
+        groups,
+        |h| {
+            assert_eq!(crate::cutoff::scandal_nonempty(h, 0), 0);
+            // SAFETY: null with zero length registers the order key.
+            unsafe {
+                assert_eq!(scandal_text_bound(h, 0, 0, std::ptr::null(), 0), 0);
+            }
+        },
+        |h, rows| {
+            if rows.is_empty() {
+                // SAFETY: the key is copied while its source is live.
+                unsafe {
+                    assert_eq!(scandal_text_bound(h, 0, 0, b"a".as_ptr(), 1), 0);
+                }
+            }
+            let Values::Bytes(bytes, offsets) = &h.batch[0] else {
+                panic!()
+            };
+            for pair in offsets.windows(2) {
+                assert_eq!(pair[1] - pair[0], 1);
+                rows.push(bytes[pair[0] as usize]);
+            }
+        },
+    );
+    assert_eq!(result.iter().filter(|&&x| x == b'a').count(), groups * 2);
+    // Work scheduled before publication may still include worse rows.
+    assert!(result.len() > groups * 2 && result.len() < groups * 3);
 }
