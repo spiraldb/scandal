@@ -105,10 +105,9 @@ fn compare_inputs<T: Copy>(
         Operand::Column(y, b) => (y, b),
         Operand::Literal(v) => {
             // Dictionary comparisons evaluate the literal on the entries.
-            return a.is_none().then(|| {
-                let hits = BitBuffer::collect_bool_in(x.len(), |i| compare(x[i], v), alloc.clone());
-                Mask::from_buffer(hits)
-            });
+            return a
+                .is_none()
+                .then(|| Mask::from_buffer(compare_values(alloc, x, |u| compare(u, v))));
         }
     };
     let left = |i: u32| x.get(i as usize).copied();
@@ -182,14 +181,14 @@ thread_local! {
     static GATHERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn compare_codes<T: Copy>(
+fn compare_values<T: Copy>(
     alloc: &BufferAllocatorRef,
     values: &[T],
     matches: impl Fn(T) -> bool,
 ) -> BitBuffer {
     // SAFETY: the collector visits exactly 0..values.len().
     let test = |i: usize| matches(unsafe { *values.get_unchecked(i) });
-    BitBuffer::collect_bool_multiversioned_in(values.len(), test, alloc.clone())
+    BitBuffer::collect_bool_in(values.len(), test, alloc.clone())
 }
 
 /// A lone passing or failing entry turns every lookup into a comparison.
@@ -231,35 +230,34 @@ fn eval_indices<T: Copy + TryInto<usize>>(
 ) -> BitBuffer {
     let index = |code: T| code.try_into().unwrap_or(usize::MAX);
     match mask {
-        Mask::AllTrue(n) => compare_codes(alloc, codes, |c| index(c) < *n),
+        Mask::AllTrue(n) => compare_values(alloc, codes, |c| index(c) < *n),
         Mask::AllFalse(_) => BitBuffer::new_unset_in(codes.len(), alloc.clone()),
         Mask::Values(v) => {
             let len = mask.len();
             let bits = v.bit_buffer();
             match single_exception(mask, codes.len()) {
-                Some((hit, true)) => return compare_codes(alloc, codes, |c| index(c) == hit),
+                Some((hit, true)) => return compare_values(alloc, codes, |c| index(c) == hit),
                 Some((miss, false)) => {
-                    return compare_codes(alloc, codes, |c| {
+                    return compare_values(alloc, codes, |c| {
                         let code = index(c);
                         (code < len) & (code != miss)
                     });
                 }
                 None => (),
             }
-            // Keep checked gathers on the ordinary collector.
             // A selection can be much smaller than its dictionary.
             if codes.len() < len {
-                let test = |i: usize| {
-                    let code = index(codes[i]);
-                    code < len && bits.value(code)
-                };
-                return BitBuffer::collect_bool_in(codes.len(), test, alloc.clone());
+                return compare_values(alloc, codes, |c| {
+                    let i = index(c);
+                    i < len && bits.value(i)
+                });
             }
             #[cfg(test)]
             GATHERED.set(GATHERED.get() + codes.len());
             let hits = expand_entries(bits);
-            let test = |i: usize| hits.get(index(codes[i])).copied().unwrap_or(false);
-            BitBuffer::collect_bool_in(codes.len(), test, alloc.clone())
+            compare_values(alloc, codes, |c| {
+                hits.get(index(c)).copied().unwrap_or(false)
+            })
         }
     }
 }
