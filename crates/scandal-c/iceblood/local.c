@@ -14,7 +14,7 @@
 
 scandal_iceblood_vectors *ibq_vectors(const void *, scandal_batch *, size_t, bool, scandal_error **);
 int32_t ibq_register(const scandal_session *);
-bool ibq_can_sum(const void *, const scandal_plan *);
+bool ibq_can_sum(const void *, const scandal_plan *, bool);
 void *ibq_new(void);
 void ibq_free(void *);
 int32_t ibq_project(void *, const uint8_t *, size_t, const uint8_t *, size_t);
@@ -29,7 +29,7 @@ int32_t ibq_count_only(void *, size_t);
 int32_t ibq_first(void *, uint64_t);
 int32_t ibq_topn(void *, size_t, int32_t, int32_t, uint64_t);
 scandal_scan *ibq_start(void *, const scandal_session *, const scandal_plan *,
-                        const scandal_config *, int32_t);
+                        const scandal_config *, int32_t, bool);
 int32_t ibq_merge(void *, scandal_batch *);
 int32_t ibq_finish(void *, uint64_t *);
 int32_t ibq_sum(void *, size_t, int64_t *, uint64_t *, uint64_t *);
@@ -62,7 +62,7 @@ typedef struct {
     scandal_worker *worker;
     scandal_iceblood_vectors *vectors;
     counts stats;
-    bool cancelled, offer, dictionaries_enabled, done;
+    bool cancelled, offer, rows_only, dictionaries_enabled, done;
     int32_t mode;
     uint64_t row, rows, n, total_rows, whole;
     uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows;
@@ -299,7 +299,8 @@ static void fetch(local *h, scandal_read *read) {
 }
 
 static int32_t start(local *h) {
-    h->scan = ibq_start(h->builder, h->session, h->plan, &h->config, h->mode);
+    h->scan = ibq_start(h->builder, h->session, h->plan, &h->config, h->mode,
+                        h->mode == TOTALS && h->rows_only);
     if (!h->scan) return -1;
     h->worker = scandal_scan_worker(h->scan, &h->error);
     return h->worker ? 0 : -1;
@@ -315,7 +316,7 @@ static int64_t load_plan(local *h) {
         h->plan = scandal_load_finish(h->load, &h->error);
         h->load = NULL;
         if (!h->plan) return -1;
-        if (h->offer && !h->place_slot && ibq_can_sum(h->builder, h->plan) &&
+        if (h->offer && !h->place_slot && ibq_can_sum(h->builder, h->plan, h->rows_only) &&
             (h->whole = scandal_plan_count(h->plan).physical)) return -3;
         return start(h) ? -1 : -2;
     default: return -1;
@@ -398,8 +399,9 @@ int32_t ibsc_topn(local *h, size_t i, int32_t descending, int32_t nulls_first, u
     return rc;
 }
 
-int32_t ibsc_request(local *h) {
-    if (!h->load || h->mode == GROUPED) return -1;
+int32_t ibsc_request(local *h, int32_t rows_only) {
+    if (!h->load || h->mode == GROUPED || (rows_only != 0 && rows_only != 1)) return -1;
+    h->rows_only = rows_only;
     h->offer = true;
     return 0;
 }

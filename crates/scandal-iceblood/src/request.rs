@@ -97,7 +97,12 @@ impl Builder {
         let sum;
         let key;
         let key_bytes;
-        let values = self.values(root)?;
+        let values = if self.rows_only {
+            vortex_ensure!(mode == 1, "row count requires totals");
+            Vec::new()
+        } else {
+            self.values(root)?
+        };
         match mode {
             0 => {
                 let fields = values
@@ -110,7 +115,7 @@ impl Builder {
                     .encode_to_vec();
                 query.emit.projection = projection.as_slice().into();
             }
-            1 if self.row_count() => {
+            1 if self.rows_only => {
                 vortex_ensure!(
                     matches!(self.wanted, Wanted::All) && self.selection.is_none(),
                     "unexpected row selection for totals"
@@ -154,6 +159,7 @@ impl Builder {
                         measures.push(measure);
                     }
                 }
+                vortex_ensure!(!measures.is_empty(), "missing total measures");
                 query.emit.kind = SCANDAL_AGGREGATE;
             }
             2 => {
@@ -208,7 +214,7 @@ impl Builder {
             check(err)?;
             if std::env::var_os("SCANDAL_TRACE").is_some() {
                 for wire in &self.projections {
-                    if !wire.is_empty() && wire != b"skip" {
+                    if !self.rows_only && !wire.is_empty() && wire != b"skip" {
                         trace_expression("project", wire);
                     }
                 }
@@ -231,7 +237,7 @@ impl Builder {
         // SAFETY: success transfers one owned scalar batch.
         let (batch, mut ctx) = unsafe { take(result) }.into_parts();
         let fields = batch.array.execute::<StructArray>(&mut ctx)?;
-        if self.row_count() {
+        if self.rows_only {
             *whole = fields
                 .unmasked_field(0)
                 .execute_scalar(0, &mut ctx)?

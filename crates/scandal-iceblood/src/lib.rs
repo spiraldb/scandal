@@ -23,6 +23,7 @@ enum Wanted {
 struct Builder {
     names: Vec<String>,
     counted: Vec<bool>,
+    rows_only: bool,
     projections: Vec<Vec<u8>>,
     filters: Vec<Filter>,
     selection: Option<Vec<scandal_range>>,
@@ -131,23 +132,19 @@ unsafe extern "C" fn ibq_member(b: &mut Builder, i: usize, p: *const u8, len: us
 
 // The host accepts or declines all totals together. Check before offering them.
 #[unsafe(no_mangle)]
-extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan) -> bool {
-    guard(|| b.can_sum(plan.plan.dtype()))
+extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan, rows_only: bool) -> bool {
+    guard(|| b.can_sum(plan.plan.dtype(), rows_only))
 }
 
 impl Builder {
-    fn row_count(&self) -> bool {
-        self.projections.iter().all(|wire| wire == b"skip")
-    }
-
-    fn can_sum(&self, schema: &DType) -> bool {
+    fn can_sum(&self, schema: &DType, rows_only: bool) -> bool {
         if self.selection.is_some() || !matches!(self.wanted, Wanted::All) {
             return false;
         }
-        if self.row_count() {
+        if rows_only {
             return true;
         }
-        if !self.filters.is_empty() {
+        if !self.filters.is_empty() || self.projections.iter().all(|wire| wire == b"skip") {
             return false;
         }
         self.values(schema).is_ok_and(|values| {
@@ -250,7 +247,9 @@ unsafe extern "C" fn ibq_start(
     plan: &scandal_plan,
     config: &scandal_config,
     mode: i32,
+    rows_only: bool,
 ) -> *mut scandal_scan {
+    b.rows_only = rows_only;
     run(null_mut(), || b.start(session, plan, config, mode))
 }
 #[unsafe(no_mangle)]
@@ -301,8 +300,8 @@ mod tests {
         request.names.extend(["a".to_owned(), "b".to_owned()]);
         request.projections.extend([vec![], vec![]]);
         request.counted.extend([false, false]);
-        assert!(!request.can_sum(&schema));
+        assert!(!request.can_sum(&schema, false));
         assert_eq!(ibq_count_only(&mut request, 1), 0);
-        assert!(request.can_sum(&schema));
+        assert!(request.can_sum(&schema, false));
     }
 }
