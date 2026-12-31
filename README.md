@@ -77,7 +77,7 @@ I have long dreamt of this system. Vortex is an effort to build towards this sys
 
 Working in a system like Vortex means making and merging incremental progress when I wasn’t even entirely sure of the end direction. The advances in AI this year have made it feasible to explore the space and build greenfield experiments at frankly absurd speed, allowing me to explore all sorts of competing architectural ideas that would previously have either taken me months, or I would have to opt for a direction without sufficient experimentation of the consequences.
 
-So yes, the repo is AI authored. But without AI I don’t think it would be able to exist. I will try to keep the book as close to my ideas as possible, and ask you please to excuse the sloppy code while I continue to experiment and iterate toward the system I believe scandal can be.
+So yes, the repo is AI authored. But without AI I don’t think it would be able to exist. I will try to keep the docs as close to my ideas as possible, and ask you please to excuse the sloppy code while I continue to experiment and iterate toward the system I believe scandal can be.
 
 * Nicholas Gates
 

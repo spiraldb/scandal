@@ -22,7 +22,7 @@ nav = [
     { "How a scan runs" = "internals/overview.md" },
     { "Plans" = "internals/plans.md" },
     { "The evidence lattice" = "internals/evidence.md" },
-    { "One price for every decision" = "internals/cost.md" },
+    { "Cost model" = "internals/cost.md" },
     { "I/O scheduling" = "internals/io.md" },
     { "Workers" = "internals/workers.md" },
     { "Decoding" = "internals/decoding.md" },
@@ -45,6 +45,7 @@ nav = [
     { "Test an integration" = "extend/testing.md" },
   ] },
   { "Reference" = [
+    { "Glossary" = "reference/glossary.md" },
     { "Techniques" = "reference/techniques.md" },
     { "Benchmarks" = "reference/benchmarks.md" },
     { "TPC-H SF10" = "reference/benchmarks/tpch-sf10.md" },
@@ -64,6 +65,7 @@ language = "en"
 features = [
   "content.code.copy",
   "content.tabs.link",
+  "content.tooltips",
   "navigation.footer",
   "navigation.sections",
   "navigation.top",
