@@ -632,7 +632,7 @@ impl FastPageDecompressor {
         size: usize,
     ) -> VortexResult<()> {
         match compression {
-            Compression::SNAPPY => super::snappy::decompress_into(input, output, size),
+            Compression::SNAPPY => scandal_snappy::decompress_into(input, output, size),
             Compression::ZSTD(_) => Tail::inflate(output, input, size, size),
             Compression::LZ4_RAW => super::lz4::decompress_raw_into(input, output, size),
             Compression::LZ4 => {

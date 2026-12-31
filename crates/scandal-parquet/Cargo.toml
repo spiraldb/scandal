@@ -19,6 +19,7 @@ parquet = { workspace = true, features = ["crc", "experimental", "variant_experi
 arrow-buffer.workspace = true
 vortex-arrow.workspace = true
 scandal = { path = "../scandal" }
+scandal-snappy = { path = "../scandal-snappy" }
 crc32fast = "1"
 zstd = "0.14"
 vortex-parquet-variant.workspace = true

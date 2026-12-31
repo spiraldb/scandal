@@ -6749,6 +6749,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "parquet",
  "scandal",
+ "scandal-snappy",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -6809,6 +6810,15 @@ dependencies = [
  "vortex",
  "vortex-file",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-snappy"
+version = "0.1.0"
+dependencies = [
+ "snap",
+ "vortex-buffer",
+ "vortex-error",
 ]
 
 [[package]]
