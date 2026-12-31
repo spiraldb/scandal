@@ -216,8 +216,7 @@ impl ScalarFnVTable for DuckScalar {
             }
             input.set_len(n);
             call.evaluate(&input, &mut result)?;
-            let column = flat_vector_to_vortex(&result, n)?;
-            chunks.push(scandal::session::import_array(column, ctx)?);
+            chunks.push(flat_vector_to_vortex(&result, n)?);
         }
         if chunks.len() == 1 {
             return Ok(chunks.swap_remove(0));

@@ -32,18 +32,18 @@ Speedup of whole queries over the reader that each engine already has, as the ge
 <!-- BEGIN:BENCHMARKS -->
 | Existing reader | TPC-H SF10 | TPC-DS SF10 | ClickBench |
 | --- | ---: | ---: | ---: |
-| Parquet, DataFusion | 1.29× | 1.69× | 1.45× |
-| Vortex, DataFusion | 1.37× | 1.40× | 1.71× |
-| Lance, DataFusion | 3.44× | – | – |
-| Parquet, DuckDB | 1.09× | 1.17× | 1.31× |
-| Vortex, DuckDB | 1.48× | 1.51× | 1.41× |
-| Lance, DuckDB | 1.65× | – | – |
-| Parquet, Polars | 0.76× | – | – |
-| Iceberg, DataFusion (Apache Iceberg Rust) | 10.31× | – | 6.73× |
-| Delta, DataFusion (delta-rs) | 2.92× | – | – |
+| Parquet, DataFusion | 1.30× | 1.75× | 1.58× |
+| Vortex, DataFusion | 1.40× | 1.40× | 1.75× |
+| Lance, DataFusion | 3.54× | – | – |
+| Parquet, DuckDB | 1.08× | 1.16× | 1.46× |
+| Vortex, DuckDB | 1.50× | 1.51× | 1.45× |
+| Lance, DuckDB | 1.89× | – | – |
+| Parquet, Polars | 0.92× | – | – |
+| Iceberg, DataFusion (Apache Iceberg Rust) | 11.00× | – | 6.67× |
+| Delta, DataFusion (delta-rs) | 2.98× | – | – |
 <!-- END:BENCHMARKS -->
 
-Polars' own Parquet reader is still faster than ours, and a few queries on DuckDB are slower with ScanDAL because DuckDB picks another join order. We have measured remote storage only in simulation. [Benchmarks](docs/reference/benchmarks.md) has every reported query, including the slow ones, and the method.
+Polars' own Parquet reader is still faster than ours on local files, and a few queries on DuckDB are slower with ScanDAL because DuckDB picks another join order. We have measured remote storage only in simulation. [Benchmarks](docs/reference/benchmarks.md) has every reported query, including the slow ones, and the method.
 
 ## Try it
 

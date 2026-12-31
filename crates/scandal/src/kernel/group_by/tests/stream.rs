@@ -3,7 +3,7 @@ use crate::plan::NullableSum;
 use vortex_array::arrays::{DecimalArray, VarBinArray};
 use vortex_array::dtype::DecimalDType;
 use vortex_array::stats::{Precision, Stat};
-use vortex_expr::{cast, col};
+use vortex_expr::{cast, col, gt, lit};
 
 fn reduce(keys: ArrayRef, scratch: &mut GroupScratch) -> VortexResult<StructArray> {
     let n = keys.len();
@@ -369,6 +369,16 @@ fn unreduced_runs_teach_other_workers_to_stream() -> VortexResult<()> {
     let keys = [get_item("a", root()).bind(first.dtype())?];
     let counts = [AggRequest::row_count()];
     let mut worker = GroupScratch::default();
+    // An unfunded attempt may be retried without teaching the policy.
+    policy.partials_with(
+        &first,
+        &keys,
+        &counts,
+        &mut worker,
+        &mut ctx,
+        &mut Evaluated::new,
+    )?;
+    assert!(policy.should_group());
     let out = policy.partials(&first, &keys, &counts, &mut worker, &mut ctx)?;
     assert_eq!(out.len(), first.len());
     assert!(!policy.should_group());
@@ -380,5 +390,35 @@ fn unreduced_runs_teach_other_workers_to_stream() -> VortexResult<()> {
     let fresh = AtomicGroupByCardinalityPolicy::default();
     let out = fresh.partials(&second, &keys, &counts, &mut other, &mut ctx)?;
     assert_eq!(out.len(), second.len() / 32);
+    Ok(())
+}
+
+#[test]
+fn parking_on_the_first_dictionary_stops_key_evaluation() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let policy = AtomicGroupByCardinalityPolicy::default();
+    let values = PrimitiveArray::from_iter([1i32, 2]).into_array();
+    let compare = gt(root(), lit(1i32)).bind(values.dtype())?;
+    let dict = DictArray::try_new(
+        PrimitiveArray::from_iter([0u32, 1, 1, 0]).into_array(),
+        apply_bound_rebound(values, &compare)?,
+    )?
+    .into_array();
+    let batch = StructArray::from_fields(&[("a", dict.clone()), ("b", dict)])?.into_array();
+    let keys = ["a", "b"].map(|name| col(name).bind(batch.dtype()).unwrap());
+    let mut calls = 0;
+    let result = policy.partials_with(
+        &batch,
+        &keys,
+        &[AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+        &mut |_, _| {
+            calls += 1;
+            Err(None::<vortex_error::VortexError>)
+        },
+    );
+    assert!(matches!(result, Err(None)));
+    assert_eq!(calls, 1);
     Ok(())
 }

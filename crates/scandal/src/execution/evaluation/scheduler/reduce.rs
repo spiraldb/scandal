@@ -71,7 +71,7 @@ impl File {
             let keep =
                 |held: &[Backing], page, counts: Option<&crate::kernel::histogram::Counts>| {
                     histogram = counts.cloned();
-                    if !matches!(out, Output::Aggregate { .. }) {
+                    if !matches!(out, Output::Aggregate { keys, .. } if keys.is_empty()) {
                         inputs.extend_from_slice(held);
                         shared.extend(page);
                     }
@@ -83,6 +83,51 @@ impl File {
         let op = (self.g, Goal::Reduce(index, lanes));
         let mut ctx = program.ctx.clone();
         let mut emitted = 0;
+        let mut resume = Some(park);
+        let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
+            // A live projection can have a different bound on every batch.
+            // Keep only reusable expressions in the page and dictionary caches.
+            if program.query.live() {
+                return Evaluated::new(child, ctx).map_err(Some);
+            }
+            for &page in &shared {
+                let mut slot = page.lock();
+                let source = slot.as_mut().unwrap();
+                let fund = |array: &ArrayRef, held: &[Backing]| {
+                    d.output_credit(op, array, held, || resume.take().unwrap()())
+                };
+                if let Some(dictionary) = &source.dictionary
+                    && let Some(dict) = source.array.as_opt::<Dict>()
+                    && child
+                        .depth_first_traversal()
+                        .any(|a| a.array_eq(dict.values(), EqMode::Ptr))
+                {
+                    let dictionary = dictionary.clone();
+                    drop(slot);
+                    return dictionary
+                        .projected
+                        .lock()
+                        .project(child, ctx, &mut inputs, fund);
+                }
+                // Run ends, list views and opaque encodings share only
+                // within the page. A slice may strip a chunk wrapper.
+                if !child.depth_first_traversal().any(|a| {
+                    source
+                        .array
+                        .depth_first_traversal()
+                        .any(|b| a.array_eq(&b, EqMode::Ptr))
+                }) {
+                    continue;
+                }
+                return source.projected.get_or_insert_with(Box::default).project(
+                    child,
+                    ctx,
+                    &mut inputs,
+                    fund,
+                );
+            }
+            Evaluated::new(child, ctx).map_err(Some)
+        };
         match out {
             Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
                 let mut state = serial.lock();
@@ -108,13 +153,22 @@ impl File {
                     && let Some(partial) = crate::kernel::group_by::count_partial(
                         &batch, &keys[0], requests, &counts, &mut ctx,
                     )? {
-                    d.grouping
-                        .observe_morsel(batch.len() as u64, partial.len() as u64);
                     partial
                 } else {
-                    d.grouping
-                        .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?
+                    match d.grouping.partials_with(
+                        &batch,
+                        keys,
+                        requests,
+                        &mut seat.1,
+                        &mut ctx,
+                        &mut values,
+                    ) {
+                        Ok(array) => array,
+                        Err(None) => return Ok(false),
+                        Err(Some(error)) => return Err(error),
+                    }
                 };
+                let park = resume.unwrap();
                 let elapsed = now().saturating_sub(started);
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
@@ -122,6 +176,8 @@ impl File {
                 if let Some(groups) = &program.query.groups {
                     groups.observe(&array, &mut ctx)?;
                 }
+                d.grouping
+                    .observe_morsel(batch.len() as u64, array.len() as u64);
                 d.records.group(array.len(), elapsed);
                 emitted = array.len() as u64;
                 d.enqueue(
@@ -131,54 +187,6 @@ impl File {
             }
             Output::Project(expr) => {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
-                let mut resume = Some(park);
-                let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
-                    // A live projection can have a different bound on every batch.
-                    // Keep only reusable expressions in the page and dictionary caches.
-                    if program.query.live() {
-                        return Evaluated::new(child, ctx);
-                    }
-                    for &page in &shared {
-                        let mut slot = page.lock();
-                        let source = slot.as_mut().unwrap();
-                        let fund = |array: &ArrayRef, held: &[Backing]| {
-                            resume.as_ref()?;
-                            d.output_credit(op, array, held, || resume.take().unwrap()())
-                        };
-                        if let Some(dictionary) = &source.dictionary
-                            && let Some(dict) = source.array.as_opt::<Dict>()
-                            && child
-                                .depth_first_traversal()
-                                .any(|a| a.array_eq(dict.values(), EqMode::Ptr))
-                        {
-                            let dictionary = dictionary.clone();
-                            drop(slot);
-                            return dictionary.projected.lock().project(
-                                child,
-                                ctx,
-                                &mut inputs,
-                                fund,
-                            );
-                        }
-                        // Run ends, list views and opaque encodings share only
-                        // within the page. A slice may strip a chunk wrapper.
-                        if !child.depth_first_traversal().any(|a| {
-                            source
-                                .array
-                                .depth_first_traversal()
-                                .any(|b| a.array_eq(&b, EqMode::Ptr))
-                        }) {
-                            continue;
-                        }
-                        return source.projected.get_or_insert_with(Box::default).project(
-                            child,
-                            ctx,
-                            &mut inputs,
-                            fund,
-                        );
-                    }
-                    Evaluated::new(child, ctx)
-                };
                 let mut batch = self.positioned(&rows, batch)?;
                 let array = if program.projects_positions
                     || program.query.live() && crate::kernel::project::expr_contains_row_idx(expr)
@@ -187,10 +195,16 @@ impl File {
                         batch.apply(expr, ctx.allocator())?,
                         &mut ctx,
                         &mut values,
-                    )?
+                    )
                 } else {
-                    crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)?
+                    crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)
                 };
+                let array = match array {
+                    Ok(array) => array,
+                    Err(None) => return Ok(false),
+                    Err(Some(error)) => return Err(error),
+                };
+                let park = resume.unwrap();
                 // A slice shares its prepared page with the other batches.
                 // Charging the whole backing to each slice would copy it repeatedly.
                 let array = if detach && spans.is_empty() {
@@ -198,7 +212,6 @@ impl File {
                 } else {
                     array
                 };
-                let Some(park) = resume else { return Ok(false) };
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
                 };
@@ -219,7 +232,8 @@ impl File {
                     {
                         len = len.min(d.tail.load(Acquire) as usize);
                     }
-                    let Some(credit) = d.output_credit(op, &output.array, &inputs, park) else {
+                    let Some(credit) = d.output_credit(op, &output.array, &inputs, resume.unwrap())
+                    else {
                         return Ok(false);
                     };
                     emitted = len as u64;

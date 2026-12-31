@@ -367,7 +367,7 @@ class RenderingAndStaleCheck(unittest.TestCase):
         slow = files[index].split("## Ten lowest")[1].split("## Method")[0]
         self.assertEqual(slow.count("× |"), 10)
         self.assertEqual(slow.count("join order"), 4)
-        self.assertIn("| DuckDB | Vortex | Q72 | 0.41× | — |", slow)
+        self.assertRegex(slow, r"\| DuckDB \| Vortex \| Q72 \| [0-9.]+× \| — \|")
 
     def test_cli_render_check_and_validate(self) -> None:
         bench_py = Path(__file__).resolve().parent / "bench.py"

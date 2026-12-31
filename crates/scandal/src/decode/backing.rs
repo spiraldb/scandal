@@ -2,6 +2,7 @@ use super::*;
 use crate::kernel::project::Evaluated;
 use smallvec::SmallVec;
 use vortex_array::arrays::Filter;
+use vortex_array::{ArrayEq, EqMode};
 use vortex_buffer::ByteBuffer;
 
 /// A view and its share of the page maker's credit. A view of a read
@@ -156,27 +157,37 @@ pub(crate) fn export(mut array: ArrayRef, held: &[Backing]) -> VortexResult<Arra
 #[derive(Default)]
 pub(crate) struct Projections {
     projected: Vec<(Evaluated, Vec<Backing>)>,
+    failed: Vec<(ArrayRef, vortex_error::VortexError)>,
 }
 
 impl Projections {
     /// Keep the physical result and its charge together. The expression
     /// includes the identity of its operands, even across chunk boundaries.
+    /// Err(None) means funding parked this attempt. Stop at this child.
     pub(crate) fn project(
         &mut self,
         expr: &ArrayRef,
         ctx: &mut ExecutionCtx,
         inputs: &mut Vec<Backing>,
         fund: impl FnOnce(&ArrayRef, &[Backing]) -> Option<Vec<Backing>>,
-    ) -> VortexResult<Evaluated> {
+    ) -> Result<Evaluated, Option<vortex_error::VortexError>> {
         if let Some((result, paid)) = self.projected.iter().find(|(v, _)| v.matches(expr)) {
             inputs.extend_from_slice(paid);
             return Ok(result.clone());
         }
-        let result = Evaluated::new(expr, ctx)?;
-        if let Some(paid) = fund(result.result(), inputs) {
-            inputs.extend_from_slice(&paid);
-            self.projected.push((result.clone(), paid));
+        if let Some((_, error)) = self
+            .failed
+            .iter()
+            .find(|(v, _)| v.array_eq(expr, EqMode::Ptr))
+        {
+            return Err(Some(error.clone()));
         }
+        let result = Evaluated::new(expr, ctx).inspect_err(|error| {
+            self.failed.push((expr.clone(), error.clone()));
+        })?;
+        let paid = fund(result.result(), inputs).ok_or(None)?;
+        inputs.extend_from_slice(&paid);
+        self.projected.push((result.clone(), paid));
         Ok(result)
     }
 }

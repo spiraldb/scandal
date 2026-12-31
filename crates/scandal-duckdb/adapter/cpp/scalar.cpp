@@ -83,12 +83,26 @@ struct Inputs {
     }
 };
 
-// The serialized tree is one scalar to ScanDAL. A NULL result does not
-// protect a throwing child evaluated before DuckDB calls the parent.
-bool Strict(const Expression &expr) {
+// A null input must also protect every throwing subtree. For example,
+// CAST(x AS TINYINT) = 1 is safe on null x, but CAST(y AS TINYINT) = x
+// can still throw. Lambda references belong to a different chunk.
+void CollectInputs(const Expression &expr, unordered_set<idx_t> &refs) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) return;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        refs.insert(expr.Cast<BoundReferenceExpression>().Index());
+    }
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { CollectInputs(child, refs); });
+}
+
+bool Strict(const Expression &expr, idx_t inputs) {
     if (!expr.PropagatesNullValues()) return false;
     bool safe = true;
-    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { safe = safe && !child.CanThrow(); });
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!safe || !child.CanThrow()) return;
+        unordered_set<idx_t> refs;
+        CollectInputs(child, refs);
+        safe = refs.size() == inputs && Strict(child, inputs);
+    });
     return safe;
 }
 
@@ -122,7 +136,7 @@ extern "C" void *duckdb_vx_scalar_bind(duckdb_vx_expr raw, duckdb_vx_scalar *out
         if (!inputs->Remap(expr) || inputs->columns.empty()) return nullptr;
         BinarySerializer::Serialize(*expr, inputs->bytes);
         *out = {inputs->refs.data(), inputs->refs.size(), inputs->bytes.GetData(),
-                inputs->bytes.GetPosition(), expr->CanThrow(), Strict(*expr)};
+                inputs->bytes.GetPosition(), expr->CanThrow(), Strict(*expr, inputs->refs.size())};
         return inputs.release();
     } catch (...) {
         // Non-serializable expressions must stay in the original DuckDB plan.
@@ -154,11 +168,13 @@ extern "C" duckdb_state duckdb_vx_scalar_execute(const uint8_t *bytes, size_t le
                 if (!expr->IsConsistent() || expr->IsVolatile() || expr->HasParameter()) {
                     throw InvalidInputException("DuckDB scalar binding changed");
                 }
+                call.can_throw = expr->CanThrow();
+                call.strict = Strict(*expr, input.ColumnCount());
                 call.expression = std::move(expr);
                 call.executor = make_uniq<ExpressionExecutor>(scope.context, *call.expression);
             }
-            if (call.expression->GetReturnType() != output.GetType() || call.expression->CanThrow() != can_throw ||
-                Strict(*call.expression) != strict) {
+            if (call.expression->GetReturnType() != output.GetType() || call.can_throw != can_throw ||
+                call.strict != strict) {
                 throw InvalidInputException("DuckDB scalar signature changed");
             }
             call.executor->ExecuteExpression(input, output);

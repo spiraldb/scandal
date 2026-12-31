@@ -11,7 +11,7 @@
 3. **Sans-IO execution core**:
    - Whatever needs bytes returns a value that is ready or names what is missing (`Cell`, `Lookup`). Planning, scheduling and decoding hold no futures. The only async code drives a host's own calls when it opens a table.
    - Keep syscalls, blocking locks across waits, runtime spawns and clock reads out of the engine. Hosts pass timestamps as explicit `u64` nanoseconds. See `crates/scandal-datafusion/src/host.rs` for an example.
-   - Hosts supply the allocator for value buffers through the session (`MemorySessionExt::with_allocator`). Allocate every buffer that can reach a host with `ctx.allocator()`, so the host's memory policy and accounting cover it. Private scratch may use the process allocator.
+   - Hosts supply the allocator for value buffers through the session (`MemorySessionExt::with_allocator`). Allocate every buffer that can reach a host with `ctx.allocator()`, so the host's memory policy and accounting cover it. Memory that an outside decoder allocated itself is passed on as it is and counted in the scan's budget. Private scratch may use the process allocator.
 4. **Isolated pure `kernel/` modules**:
    - Row sets, searches, grouping, estimation and similar algorithms sit in synchronous zero-I/O code in `crates/scandal/src/kernel/` and `crates/scandal-core/src/row_set/`, for direct differential testing and benchmarking.
 5. **High-Signal Testing Only**:
@@ -57,7 +57,7 @@
     - Count first: reads, bytes, rows, evaluations, allocations. That often settles the question without timing.
     - Then compare two builds on the smallest real work that contains the changed path with `benchmarks/ab.py`. It alternates both on the same cores, so the CPU ratio is good to about 1–2% on a busy machine. Take the path from a profile.
     - Then run one real query that contains it, to see that the gain arrives. Stop when the answer is clear. Treat differences under about 3% as none.
-    - Never wait for a quiet machine, and don't sweep queries, formats, hosts and worker counts to look for problems. The full comparison runs once, on the merged branch, with repeats only where the difference is over 10%.
+    - Never wait for a quiet machine, and don't sweep queries, formats, hosts and worker counts to look for problems. The full comparison runs once, on the merged branch, with repeats only where the difference is over 10%. It measures only ScanDAL and keeps the baselines of the last run until their version, the data or the machine changes. One suite runs with both sides to show how far the machine has drifted, and the published notes say when the baselines were measured.
     - Measure from one worker up to the core count, never beyond it.
     - Published numbers use scale factor 10 or larger for TPC-H and TPC-DS, and all 100 million rows for ClickBench, on local disks and on object storage alike. Smaller data is for development only: there fixed costs and single round trips decide, not scanning. Say when object storage was simulated. Tables have several files each, as real ones do: one file per table hides what the planner and the pushdowns lose when footers are still unread.
     - In prose the name is ScanDAL, the scanning data access layer. Crates, functions, commands and the repository keep the lowercase `scandal`.

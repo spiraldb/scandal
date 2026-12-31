@@ -25,6 +25,7 @@ mod scratch;
 mod sums;
 pub(crate) use scratch::GroupScratch;
 
+use crate::kernel::project::{Evaluated, EvaluationError, Values};
 use dense::try_integer_groups;
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
@@ -107,6 +108,7 @@ impl AtomicGroupByCardinalityPolicy {
             measures,
             &mut PolicyHandle::Shared(self),
             &mut GroupScratch::default(),
+            &mut Evaluated::new,
             ctx,
         )
     }
@@ -173,24 +175,26 @@ pub fn eval_group_by_chunk_with_policy(
         aggs,
         &mut PolicyHandle::Local(policy),
         &mut GroupScratch::default(),
+        &mut Evaluated::new,
         ctx,
     )
 }
 
-fn eval_group_by_chunk_inner(
+fn eval_group_by_chunk_inner<E: EvaluationError>(
     batch: &ArrayRef,
     keys: &[BoundExpression],
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
     scratch: &mut GroupScratch,
+    values: &mut Values<'_, E>,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> Result<ArrayRef, E> {
     let n = batch.len();
     if keys.is_empty() {
-        vortex_bail!("grouped aggregation requires at least one key");
+        return Err(vortex_err!("grouped aggregation requires at least one key").into());
     }
     if n == 0 {
-        return build_empty_group_batch(keys, aggs);
+        return build_empty_group_batch(keys, aggs).map_err(E::from);
     }
 
     // A minute ordinal is a lossless key. Use its small integer domain
@@ -230,10 +234,11 @@ fn eval_group_by_chunk_inner(
             // Run detection, direct indexing, hashing and representative
             // gathers can otherwise each execute the same lazy key.
             let key = if matches!(policy, PolicyHandle::Adaptive)
-                && (key.dtype().is_int()
+                && (crate::kernel::project::contains_scalar_fn(&key)
+                    || key.dtype().is_int()
                     || matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)))
             {
-                chunks::prepare(key, ctx)?
+                chunks::prepare(key, ctx, values)?
             } else {
                 key
             };
@@ -252,16 +257,17 @@ fn eval_group_by_chunk_inner(
                 Ok(key)
             }
         })
-        .collect::<VortexResult<_>>()?;
+        .collect::<Result<_, E>>()?;
 
     // Peel constant keys when multiple keys are present so remaining key(s) still hit the
     // single-key `Dict` / `Boolean` / `Constant` / `Primitive` fast paths (e.g. ClickBench Q34:
     // `GROUP BY 1, "URL"`).
     if key_arrays.iter().any(|k| k.is::<Constant>()) {
-        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, policy, scratch, ctx);
+        return eval_group_by_with_constant_keys(batch, key_arrays, aggs, policy, scratch, ctx)
+            .map_err(E::from);
     }
 
-    eval_group_by_key_arrays(batch, key_arrays, aggs, policy, scratch, ctx)
+    eval_group_by_key_arrays(batch, key_arrays, aggs, policy, scratch, ctx).map_err(E::from)
 }
 
 fn eval_group_by_with_constant_keys(

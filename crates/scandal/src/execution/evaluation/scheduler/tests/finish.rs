@@ -33,17 +33,18 @@ const ROOT: Path = Path {
 impl Case {
     fn run(&self, mut p: Path, i: usize) -> (f64, Path) {
         let t = &self.steps[i];
-        let old = p.paid;
+        let mut wait = 0.0_f64;
+        let mut service = 0.;
         let mut bill = 0.;
         for &(id, price) in &t.inputs {
             if p.paid & (1 << id) == 0 {
                 p.paid |= 1 << id;
-                bill += price;
+                bill += price.work;
+                wait = wait.max(price.delay);
+                service += price.service;
             }
         }
-        if p.paid != old {
-            bill += t.wait;
-        }
+        bill += wait.max(service);
         let cost = p.pages * bill + p.rows * t.cpu;
         let survival = |x| {
             if p.map && self.map.k == i {
@@ -139,8 +140,15 @@ fn compare_with_all_legal_continuations() {
     let mut loss = vec![];
     for _ in 0..4000 {
         let n = 2 + draw(4);
-        let prices: Vec<_> = (0..5).map(|_| (1 << draw(10)) as f64).collect();
         let wait = draw(40) as f64;
+        let service = wait / (1 + draw(3)) as f64;
+        let prices: Vec<_> = (0..5)
+            .map(|_| Cost {
+                work: (1 << draw(10)) as f64,
+                delay: wait / 2.,
+                service,
+            })
+            .collect();
         let hit = 1 + draw(7);
         let k = draw(n);
         let map = Map {
@@ -155,7 +163,6 @@ fn compare_with_all_legal_continuations() {
             let mut t = Test {
                 guarded: i != k && i < n - 1 && i > 0 && draw(3) == 0,
                 cpu: (1 << draw(9)) as f64,
-                wait,
                 cut: cut as f64 / 8.,
                 reject: draw(cut + 1) as f64 / 8.,
                 ..Test::default()
@@ -191,7 +198,7 @@ fn first(steps: &[Test]) -> usize {
 }
 fn test(id: usize, fixed: f64, cpu: f64, reject: f64, cut: f64) -> Test {
     Test {
-        inputs: SmallVec::from_slice(&[(id, fixed)]),
+        inputs: SmallVec::from_slice(&[(id, Cost::work(fixed))]),
         cpu,
         reject,
         cut,
@@ -214,7 +221,7 @@ fn the_first_of_three_range_tests_buys_the_column_once() {
     assert_eq!(first(&steps), 3);
     steps.remove(0);
     assert_eq!(first(&steps), 2);
-    steps[2].inputs[0].1 = 6.;
+    steps[2].inputs[0].1.work = 6.;
     assert_eq!(first(&steps), 0);
 }
 
@@ -222,7 +229,7 @@ fn the_first_of_three_range_tests_buys_the_column_once() {
 fn a_shared_read_leaves_only_evaluation_to_order() {
     let mut steps = [test(0, 1000., 1., 0., 0.01), test(0, 1000., 5., 0., 0.99)];
     assert_eq!(first(&steps), 1);
-    steps[1].inputs.push((1, 500.));
+    steps[1].inputs.push((1, Cost::work(500.)));
     // Cutting rows cannot spare a page until a whole rejection is possible.
     assert_eq!(first(&steps), 1);
     steps[0].reject = 0.01;
@@ -267,4 +274,44 @@ fn shares_require_a_shorter_scan_even_with_an_idle_seat() {
     // Two host batches are already necessary. A third must pay its way.
     assert_eq!(shares(8, 120., 15., 5., 2, 60.), 2);
     assert_eq!(shares(8, 120., 15., 5., 1, 60.), 1);
+}
+
+#[test]
+fn partial_sharing_changes_the_first_condition() {
+    let mut a = test(0, 10., 150., 0.5, 0.5);
+    a.inputs[0].1 = Cost {
+        work: 10.,
+        delay: 100.,
+        service: 100.,
+    };
+    let mut b = a.clone();
+    b.cpu = 10.;
+    b.inputs.push((
+        1,
+        Cost {
+            work: 120.,
+            ..a.inputs[0].1
+        },
+    ));
+    let steps = [a, b];
+    assert_eq!(rest(&steps, &[0, 1], &[], None), 375.);
+    assert_eq!(rest(&steps, &[1, 0], &[], None), 415.);
+    assert_eq!(first(&steps), 0);
+}
+
+#[test]
+fn prepayment_leaves_only_the_unpaid_makers_delay() {
+    let mut step = test(0, 7., 0., 0., 0.);
+    for (key, delay) in [(1, 80.), (2, 30.)] {
+        step.inputs.push((
+            key,
+            Cost {
+                delay,
+                ..Default::default()
+            },
+        ));
+    }
+    let steps = [step];
+    assert_eq!(rest(&steps, &[0], &[1], None), 37.);
+    assert_eq!(rest(&steps, &[0], &[1, 2], None), 7.);
 }

@@ -1,15 +1,43 @@
 //! Decode directly into the spare capacity of the page buffer.
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{_mm_loadu_si128, _mm_shuffle_epi8, _mm_storeu_si128};
+use std::hint::select_unpredictable;
 use std::mem::MaybeUninit;
 use std::ptr;
 use vortex_buffer::BufferMut;
 
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-mod tokens;
-use tokens::TOKENS;
-
-const WORD_MASK: [usize; 5] = [0, 0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF];
+// Adapted from Google's Snappy 1.2.2 DecompressBranchless.
+// Copyright 2011, Google Inc.
+// All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//     * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//     * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//     * Neither the name of Google Inc. nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 /// Decompresses a raw Snappy block directly into `output`'s spare capacity without zero-filling.
 ///
@@ -67,203 +95,239 @@ fn read_snappy_header(input: &[u8]) -> VortexResult<(usize, usize)> {
     vortex_bail!("Truncated or invalid Snappy uncompressed length header");
 }
 
-#[inline]
-fn decode_body(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> VortexResult<()> {
-    let dst_len = dst.len();
-    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
-    let mut s = 0usize;
-    let mut d = 0usize;
+// A literal has distance zero and a negative signed length, so the
+// overlap check passes. Extended tags encode a copy at distance zero,
+// which always falls through to the checked decoder.
+#[derive(Clone, Copy)]
+struct Tag {
+    mask: u16,
+    high: u8,
+    len: i8,
+}
 
+const TAG: [Tag; 256] = {
+    let mut entries = [Tag {
+        mask: 0,
+        high: 0,
+        len: 1,
+    }; 256];
+    let mut t = 0u8;
+    loop {
+        let n = t >> 2;
+        entries[t as usize] = match t & 3 {
+            0 if n < 60 => Tag {
+                mask: 0,
+                high: 0,
+                len: (n as i8 + 1) | i8::MIN,
+            },
+            1 => Tag {
+                mask: 255,
+                high: n >> 3,
+                len: 4 + (n as i8 & 7),
+            },
+            2 => Tag {
+                mask: 65535,
+                high: 0,
+                len: n as i8 + 1,
+            },
+            _ => entries[t as usize],
+        };
+        if t == u8::MAX {
+            break;
+        }
+        t += 1;
+    }
+    entries
+};
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn shuffle(out: *mut MaybeUninit<u8>, distance: usize) {
+    const MASKS: [[[u8; 16]; 4]; 16] = {
+        let mut masks = [[[0; 16]; 4]; 16];
+        let mut n = 1u8;
+        while n < 16 {
+            let mut i = 0;
+            while i < 64 {
+                masks[n as usize][(i / 16) as usize][(i % 16) as usize] = 16 - n + i % n;
+                i += 1;
+            }
+            n += 1;
+        }
+        masks
+    };
+    // SAFETY: caller guarantees the previous 16 bytes are decoded,
+    // 64 writable bytes follow, and each mask is an initialized vector.
+    unsafe {
+        let seed = _mm_loadu_si128(out.sub(16).cast());
+        for (i, mask) in MASKS[distance].iter().enumerate() {
+            let v = _mm_shuffle_epi8(seed, _mm_loadu_si128(mask.as_ptr().cast()));
+            _mm_storeu_si128(out.add(i * 16).cast(), v);
+        }
+    }
+}
+
+// SAFETY: the previous distance bytes are decoded, 1 <= distance < 16,
+// and 64 writable bytes follow. VECTOR also requires AVX2 and 16 decoded bytes.
+#[inline(always)]
+unsafe fn repeat<const VECTOR: bool>(out: *mut MaybeUninit<u8>, distance: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if VECTOR {
+        // SAFETY: the caller provides a full initialized seed and AVX2.
+        return unsafe { shuffle(out, distance) };
+    }
+
+    // SAFETY: each overlapping copy doubles the initialized pattern at
+    // seed. Only its first span bytes need to be initialized before copying
+    // 16 MaybeUninit slots. All writes end within the 64-byte window.
+    unsafe {
+        let seed = out.sub(distance);
+        let mut span = distance;
+        while span < 16 {
+            ptr::copy(seed, seed.add(span), 16);
+            span *= 2;
+        }
+        ptr::copy(seed, out, 16);
+        // Read whole periods back. The first source starts at or after
+        // seed (stride < 16 + distance), and every source ends before
+        // the next unwritten byte because stride >= 16.
+        let stride = 16usize.div_ceil(distance) * distance;
+        for i in [16, 32, 48] {
+            ptr::copy_nonoverlapping(out.add(i).sub(stride), out.add(i), 16);
+        }
+    }
+}
+
+fn decode_body(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> VortexResult<()> {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the host supports AVX2, including SSSE3 shuffles.
+        return unsafe { vector(src, dst) };
+    }
+    // SAFETY: the portable path requires no optional CPU features.
+    unsafe { decode::<false>(src, dst) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vector(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> VortexResult<()> {
+    // SAFETY: this function requires AVX2.
+    unsafe { decode::<true>(src, dst) }
+}
+
+#[inline(always)]
+// SAFETY: VECTOR requires AVX2 on x86-64.
+unsafe fn decode<const VECTOR: bool>(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> VortexResult<()> {
+    let mut s = 0;
+    let mut d = 0;
     while s < src.len() {
-        // Inline literals consume at most 61 bytes and copies at most five,
-        // so a successful wide copy always leaves another tag for the tail.
-        while d >= 64 && src.len() - s >= 65 && dst_len - d >= 64 {
-            let token = TOKENS[usize::from(src[s])];
-            let len = usize::from(token.produced);
-            // SAFETY: The guard covers the tag and 64 following bytes.
-            let literal = unsafe { src.as_ptr().add(s + 1) };
-            // SAFETY: The four-byte trailer fits inside that same window.
-            let trailer = unsafe { u32::from_le(literal.cast::<u32>().read_unaligned()) };
-            let offset = ((trailer & token.trailer_mask) | u32::from(token.base)) as usize;
-            if (offset < len) | (offset > d) {
-                break;
-            }
-            // SAFETY: Both real and dummy offsets point within initialized history.
-            let history = unsafe { dst_ptr.add(d - offset).cast_const() };
-            let source = if token.trailer_mask == 0 {
-                literal
-            } else {
-                history
+        let mut tag = usize::from(src[s]);
+        let mut ip = src.as_ptr().wrapping_add(s + 1);
+        let stop = src.as_ptr().wrapping_add(src.len().saturating_sub(64));
+        let base = dst.as_mut_ptr();
+        let end = dst.len().saturating_sub(63);
+        // ip points just past the tag. Each tag emits at most 64 bytes here.
+        // The speculative next tag can be 65 bytes past this one.
+        while ip < stop && d < end {
+            let kind = tag & 3;
+            let literal = ip.wrapping_add(2 + (tag >> 2));
+            let copy = ip.wrapping_add(1 + kind);
+            let entry = TAG[tag];
+            let len = (entry.len & 127) as usize;
+            // SAFETY: both candidates and the trailer lie in the input
+            // window above. Volatile keeps both loads ahead of selection.
+            let (next, trailer) = unsafe {
+                let a = usize::from(literal.sub(1).read_volatile());
+                let b = usize::from(copy.sub(1).read_volatile());
+                // Keep LLVM from narrowing the selection to a byte and
+                // inserting a zero extension on the next tag's critical path.
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                std::arch::asm!("/* {} */", in(reg) b, options(nostack, nomem, preserves_flags));
+                let word = ip.cast::<u16>().read_unaligned();
+                (select_unpredictable(kind == 0, a, b), u16::from_le(word))
             };
-            // SAFETY: Both ranges fit because the history source starts before
-            // d and the guards cover 64 bytes at d and after the input tag.
-            // ptr::copy preserves initialization state even for overlapping
-            // ranges. Only the first len bytes become part of decoded history.
-            unsafe {
-                ptr::copy::<MaybeUninit<u8>>(source.cast(), dst_ptr.add(d).cast(), 64);
+            let distance = usize::from(trailer & entry.mask) | (usize::from(entry.high) << 8);
+            let Some(start) = d.checked_sub(distance) else {
+                break;
+            };
+            let op = base.wrapping_add(d);
+            let from = base.wrapping_add(start);
+            if (distance as isize) < entry.len as isize {
+                if distance == 0 {
+                    break;
+                }
+                // SAFETY: d >= distance and 64 bytes fit. Each 16-byte
+                // chunk reads only decoded bytes including earlier chunks.
+                unsafe {
+                    if distance >= 16 {
+                        for i in [0, 16, 32, 48] {
+                            ptr::copy_nonoverlapping(from.add(i), op.add(i), 16);
+                        }
+                    } else {
+                        if VECTOR && d < 16 {
+                            break;
+                        }
+                        // VECTOR guarantees AVX2 and the preceding 16 bytes are decoded.
+                        repeat::<VECTOR>(op, distance);
+                    }
+                }
+            } else {
+                // SAFETY: input and output each have 64 bytes available.
+                // A copy starts in the decoded prefix and distance >= len.
+                // ptr::copy permits overlap and preserves initialization
+                // of MaybeUninit padding. Only the first len bytes count.
+                unsafe {
+                    let from = select_unpredictable(kind == 0, ip.cast(), from);
+                    ptr::copy(from, op, 64);
+                }
             }
-            s += usize::from(token.consumed);
+            ip = select_unpredictable(kind == 0, literal, copy);
+            tag = next;
             d += len;
         }
+        s = ip.addr() - src.as_ptr().addr();
 
-        let tag = src[s];
-        s += 1;
-
-        if (tag & 0b11) == 0 {
-            let mut len = usize::from(tag >> 2) + 1;
-            if len <= 16 && s + 16 <= src.len() && d + 16 <= dst_len {
-                // SAFETY: Both `src[s..s+16]` and `dst[d..d+16]` are in bounds and non-overlapping.
-                // Bytes beyond `d + len` remain uninitialized until overwritten or truncated at `d`.
-                unsafe {
-                    ptr::copy_nonoverlapping(src.as_ptr().add(s), dst_ptr.add(d), 16);
-                }
-                s += len;
-                d += len;
-                continue;
-            }
-            if len >= 61 {
-                let byte_count = len - 60;
-                vortex_ensure!(
-                    src.len() - s >= byte_count,
-                    "Truncated Snappy literal length"
-                );
-                let raw_len = if src.len() - s >= 4 {
-                    let word = u32::from_le_bytes([src[s], src[s + 1], src[s + 2], src[s + 3]]);
-                    word as usize & WORD_MASK[byte_count]
-                } else {
-                    let mut acc = 0usize;
-                    for i in 0..byte_count {
-                        acc |= usize::from(src[s + i]) << (8 * i);
-                    }
-                    acc
-                };
-                len = raw_len
-                    .checked_add(1)
-                    .ok_or_else(|| vortex_err!("Snappy literal length overflow"))?;
-                s += byte_count;
-            }
+        // Decode one extended tag, short pattern without a vector seed,
+        // or tail tag exactly, then recheck the window.
+        let kind = tag & 3;
+        let n = tag >> 2;
+        let width = match kind {
+            0 => n.saturating_sub(59),
+            3 => 4,
+            _ => kind,
+        };
+        vortex_ensure!(src.len() - s >= width, "Truncated Snappy tag");
+        let mut bytes = [0; 4];
+        bytes[..width].copy_from_slice(&src[s..s + width]);
+        s += width;
+        let value = u32::from_le_bytes(bytes) as usize;
+        if kind == 0 {
+            let last = if width == 0 { n } else { value };
             vortex_ensure!(
-                src.len() - s >= len && dst_len - d >= len,
-                "Snappy literal out of bounds (len={len}, src_rem={}, dst_rem={})",
-                src.len() - s,
-                dst_len - d
+                last < src.len() - s && last < dst.len() - d,
+                "Invalid Snappy literal"
             );
-            // SAFETY: Bounds verified above; `src` and `dst` are disjoint allocations.
-            unsafe {
-                ptr::copy_nonoverlapping(src.as_ptr().add(s), dst_ptr.add(d), len);
-            }
+            let len = last + 1;
+            dst[d..d + len].write_copy_of_slice(&src[s..s + len]);
             s += len;
             d += len;
         } else {
-            let token = TOKENS[usize::from(tag)];
-            let num_bytes = usize::from(token.consumed) - 1;
-            let len = usize::from(token.produced);
-            let trailer = if s + 4 <= src.len() {
-                let word = u32::from_le_bytes([src[s], src[s + 1], src[s + 2], src[s + 3]]);
-                (word & token.trailer_mask) as usize
+            let (len, offset) = if kind == 1 {
+                (4 + (n & 7), value | ((n >> 3) << 8))
             } else {
-                vortex_ensure!(
-                    src.len() - s >= num_bytes,
-                    "Truncated Snappy copy offset ({num_bytes} bytes)"
-                );
-                match num_bytes {
-                    1 => usize::from(src[s]),
-                    2 => usize::from(u16::from_le_bytes([src[s], src[s + 1]])),
-                    4 => u32::from_le_bytes([src[s], src[s + 1], src[s + 2], src[s + 3]]) as usize,
-                    _ => unreachable!(),
-                }
+                (n + 1, value)
             };
-            s += num_bytes;
-
-            let offset = usize::from(token.base) | trailer;
             vortex_ensure!(
-                offset > 0 && offset <= d,
-                "Invalid Snappy copy offset {offset} at position {d}"
+                offset != 0 && offset <= d && len <= dst.len() - d,
+                "Invalid Snappy copy"
             );
-            let end = d
-                .checked_add(len)
-                .ok_or_else(|| vortex_err!("Snappy copy end overflow"))?;
-            vortex_ensure!(
-                end <= dst_len,
-                "Snappy copy overflows output buffer (end={end}, dst_len={dst_len})"
-            );
-
-            // Invariant: `dst[..d]` is strictly initialized. Every fast path below only reads
-            // from strictly `< d` (or bytes initialized by an earlier iteration in this copy).
-            if offset >= 8 && len <= 16 && d + 16 <= dst_len {
-                // SAFETY: `offset >= 8` and `offset <= d` ensure `[d-offset .. d-offset+8]` lies
-                // strictly in `[0..d)` (initialized). After the first 8-byte copy initializes
-                // `[d..d+8)`, `[d-offset+8 .. d-offset+16]` lies strictly in `[0..d+8)` (initialized).
-                unsafe {
-                    let dp = dst_ptr.add(d);
-                    let sp = dp.sub(offset);
-                    ptr::copy_nonoverlapping(sp, dp, 8);
-                    ptr::copy_nonoverlapping(sp.add(8), dp.add(8), 8);
-                }
-            } else if offset >= 16 && end + 16 <= dst_len {
-                // SAFETY: `offset >= 16` means every 16-byte load reads strictly from `< cur`
-                // (already initialized), and `end + 16 <= dst_len` keeps the final store in bounds.
-                unsafe {
-                    let mut cur = d;
-                    let mut dp = dst_ptr.add(d);
-                    let mut sp = dp.sub(offset);
-                    while cur < end {
-                        ptr::copy_nonoverlapping(sp, dp, 16);
-                        sp = sp.add(16);
-                        dp = dp.add(16);
-                        cur += 16;
-                    }
-                }
-            } else if offset == 1 {
-                // SAFETY: `d >= 1`, so `dst[d - 1]` is initialized; `d + len <= dst_len`.
-                unsafe {
-                    let byte = *dst_ptr.add(d - 1);
-                    ptr::write_bytes(dst_ptr.add(d), byte, len);
-                }
-            } else if offset < 16 && end + 16 <= dst_len {
-                // Grow the initialized repeating pattern from `offset` to `>= 16` bytes reading
-                // strictly initialized bytes, then copy 16 bytes at a time.
-                // SAFETY: Every iteration copies `step` bytes from `[d - offset .. d - offset + step]`
-                // where `step <= cur - (d - offset)`, so source is strictly `< cur` (initialized).
-                unsafe {
-                    let base = dst_ptr.add(d - offset);
-                    let mut cur = d;
-                    let mut span = offset;
-                    while span < 16 && cur < end {
-                        let copy_n = span.min(end - cur);
-                        ptr::copy_nonoverlapping(base, dst_ptr.add(cur), copy_n);
-                        cur += copy_n;
-                        span += copy_n;
-                    }
-                    let mut sp = dst_ptr.add(cur - span);
-                    let mut dp = dst_ptr.add(cur);
-                    while cur < end {
-                        ptr::copy_nonoverlapping(sp, dp, 16);
-                        sp = sp.add(16);
-                        dp = dp.add(16);
-                        cur += 16;
-                    }
-                }
-            } else {
-                // Tail fallback: strictly byte-by-byte from initialized `< cur`.
-                let mut cur = d;
-                while cur < end {
-                    // SAFETY: offset is in 1..=d, so each read precedes
-                    // cur in initialized history and cur < end <= dst_len.
-                    unsafe {
-                        *dst_ptr.add(cur) = *dst_ptr.add(cur - offset);
-                    }
-                    cur += 1;
-                }
+            for i in d..d + len {
+                dst[i] = dst[i - offset];
             }
-            d = end;
+            d += len;
         }
     }
-
-    vortex_ensure!(
-        d == dst_len,
-        "Snappy output length mismatch: decoded {d}, expected {dst_len}"
-    );
+    vortex_ensure!(d == dst.len(), "Snappy output length mismatch");
     Ok(())
 }
 

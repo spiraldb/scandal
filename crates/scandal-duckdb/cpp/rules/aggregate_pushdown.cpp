@@ -18,7 +18,7 @@ LogicalOperatorPtr WalkPushdown(ClientContext &context,
     // Visit the parent first. Replacing an inner aggregate with a GET must
     // never make an outer aggregate eligible in the same pass.
     if (plan->type == LOGICAL_AGGREGATE_AND_GROUP_BY) {
-        if (!TryPushdownGroupedAggregate(context, plan, before_split) && !before_split) {
+        if (!TryPushdownGroupedAggregate(optimizer, plan, before_split) && !before_split) {
             plan = TryReplaceAggregate(context, std::move(plan));
         }
     } else if (!before_split && plan->type == LOGICAL_DISTINCT) {

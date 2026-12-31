@@ -4,10 +4,35 @@ use smallvec::SmallVec;
 
 pub(super) type Order = SmallVec<[usize; 8]>;
 
+// Independent inputs share the longest delay, but each fresh read
+// occupies its own share of the reader pool. Decode work has neither.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Cost {
+    pub work: f64,
+    pub delay: f64,
+    pub service: f64,
+}
+
+impl Cost {
+    pub fn work(work: f64) -> Self {
+        Self {
+            work,
+            ..Default::default()
+        }
+    }
+
+    pub fn latency(self) -> f64 {
+        self.delay.max(self.service)
+    }
+
+    pub fn total(self) -> f64 {
+        self.work + self.latency()
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Test {
-    pub inputs: SmallVec<[(usize, f64); 2]>,
-    pub wait: f64,
+    pub inputs: SmallVec<[(usize, Cost); 2]>,
     pub cpu: f64,
     pub reject: f64,
     pub cut: f64,
@@ -19,17 +44,16 @@ pub(super) fn rest(tests: &[Test], order: &[usize], paid: &[usize], pass: Option
     let mut seen = SmallVec::<[usize; 16]>::from_slice(paid);
     for &k in order {
         let t = &tests[k];
-        let start = seen.len();
+        let mut unpaid = Cost::default();
         for &(key, cost) in &t.inputs {
             if !seen.contains(&key) {
                 seen.push(key);
-                total += pages * cost;
+                unpaid.work += cost.work;
+                unpaid.delay = unpaid.delay.max(cost.delay);
+                unpaid.service += cost.service;
             }
         }
-        if seen.len() != start {
-            total += pages * t.wait;
-        }
-        total += rows * t.cpu;
+        total += pages * unpaid.total() + rows * t.cpu;
         if pass != Some(k) {
             pages *= 1. - t.reject;
             rows *= 1. - t.cut;
