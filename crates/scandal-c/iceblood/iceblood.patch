@@ -77,22 +77,23 @@
          }
 --- a/pkg/scan/spec.blood
 +++ b/pkg/scan/spec.blood
-@@ -19,2 +19,4 @@
+@@ -19,2 +19,5 @@
  pub struct Column {
 +    pub scandal_expr: str = "",
 +    pub scandal_small: bool = false,
++    pub scandal_validate: bool = false,
      pub field_id: i32,
-@@ -234,2 +236,3 @@
+@@ -234,2 +237,3 @@
  pub struct ScanSpec {
 +    pub scandal_filters: Vec<str> = [],
      pub columns: Vec<Column>,
-@@ -1082,2 +1085,5 @@
+@@ -1082,2 +1086,5 @@
  pub fn ScanOptions.takes(o: ScanOptions, s: Shortcut) -> bool {
 +    // Joined winners, complete groups and sort elimination require additional
 +    // scan guarantees. Keep these operations in the executor.
 +    if s is .JoinedWinners | .CompleteGroups | .SortElim { return false }
      // Asked for every file, and going through the names copies them.
-@@ -1091,2 +1097,8 @@
+@@ -1091,2 +1098,8 @@
  pub struct ScanStats {
 +    pub scandal_files: u64 = 0,
 +    pub scandal_reads: u64 = 0,
@@ -101,7 +102,7 @@
 +    pub scandal_rows: u64 = 0,
 +
      pub files: u64 = 0,
-@@ -1171,2 +1183,7 @@
+@@ -1171,2 +1184,7 @@
      a.past_bar += b.past_bar
 +    a.scandal_files += b.scandal_files
 +    a.scandal_reads += b.scandal_reads
@@ -128,18 +129,28 @@
      w.sink.lift(shared, mut w.batch)
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
-@@ -393,2 +393,4 @@
+@@ -388,2 +388,9 @@
+
++/// Keep inputs that stray() must check before the pipeline can filter rows.
++pub fn scandal_validate(t: tabular.Table, f: tabular.Field) -> bool {
++    if f.id <= tabular.PLAIN_ID && !t.typed { return false }
++    f.nested.len() == 0 && f.declared.len() == 1 &&
++        (limits_told(f.typ, f.declared[0]) is .Some(_) || step_told(f.typ, f.declared[0]) > 0)
++}
++
+ /// The scan's columns as the table knows them now: found by name, then tracked by id.
+@@ -393,2 +400,4 @@
          if out.is_made(c) { continue }
 +        // Computed slots have no field in the physical table.
 +        if out.columns[c].scandal_expr.len() > 0 && out.columns[c].scandal_expr != "skip" { continue }
          let want: view Column = out.columns[c]
-@@ -594,2 +596,5 @@
+@@ -594,2 +603,5 @@
          if e.bounds.len() == 0 { continue }
 +        // A constant proved by Parquet bounds still has a physical column.
 +        // ScanDAL resolves that column from statistics or reads its values.
 +        if f.format == .Parquet { continue }
          let v: Const = match tabular.only_value(of, e) {
-@@ -1229,2 +1234,3 @@
+@@ -1229,2 +1241,3 @@
  priv fn blanks_if_counted(f: DataFile, t: tabular.Table, e: tabular.Entry, spec: ScanSpec, deletes: Vec<tabular.Entry>, preds: Vec<tabular.Pred>, some: bool) -> Option<Vec<u64>> {
 +    if spec.scandal_filters.len() > 0 || spec.columns.any(|c: Column| -> bool { c.scandal_expr.len() > 0 }) { return .None }
      let blanks: Vec<u64> = blanks_of(f, e, spec, deletes.len() == 0 && !some)?
@@ -180,6 +191,11 @@
      let .Scan { .. } = p.source else { return Ran { table: run_cut(mut cx, p, .None, flags_of(pool), out)?[0], stats: scan.ScanStats {} } }
 +    scandal_lower(mut p)
      if opt.part == 0 { fail wrong("a scan needs a positive part size") }
+@@ -674,3 +694,3 @@
+         if ids[c] is .Some(id) {
+-            read.columns[c].counted = only_counted(p, id)
++            read.columns[c].counted = !read.columns[c].scandal_validate && only_counted(p, id)
+             read.columns[c].once = if read.columns[c].kind == .Str { only_distinct(p, id) } else { only_values(p, id) }
 @@ -712,3 +732,3 @@
          if prog.order.len() == 0 && p.finish is .Top { limit, offset, .. } && !p.steps.any(|s: Step| -> bool { !(s is .Compute { .. }) }) {
 -            read.limit_exact = std.u64.saturating_add(limit, offset)
@@ -190,7 +206,7 @@
 -            read.limit_exact = n
 +            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
-@@ -1177 +1197,216 @@
+@@ -1177 +1197,227 @@
  }
 +
 +/// Bind expressions before compiling the pipeline, while all consumers still name
@@ -200,7 +216,8 @@
 +    priv ids: Vec<Option<u64>>,
 +    priv types: Vec<Type>,
 +    priv physical: u64,
-+    priv aliases: Vec<(u64, Ex)> = [],
++    // Each binding sees only definitions from preceding compute steps.
++    priv aliases: Vec<(u64, Ex, u64)> = [],
 +}
 +
 +priv fn scandal_integer(t: Type) -> bool {
@@ -209,14 +226,17 @@
 +
 +/// Two signed 32-bit operands cannot overflow a signed 64-bit result, even
 +/// when evaluated before a filter or in a branch that the host would skip.
-+priv fn ScandalBindings.small(b: ScandalBindings, e: Ex) -> bool {
++priv fn ScandalBindings.small(b: ScandalBindings, e: Ex, scope: u64) -> bool {
 +    if e.op == .Const { return e.s.len() == 0 && e.v >= -2147483648 && e.v <= 2147483647 }
-+    if e.op == .Cast && e.typ == .Int { return b.small(e.args[0]) }
++    if e.op == .Cast && e.typ == .Int { return b.small(e.args[0], scope) }
 +    if e.op == .Col {
++        for k in 0..scope {
++            let (id, x, prior) = b.aliases[scope - 1 - k]
++            if id == e.v.to_u64() { return b.small(x, prior) }
++        }
 +        for i in 0..b.physical {
 +            if b.ids[i] == .Some(e.v.to_u64()) { return b.spec.columns[i].scandal_small }
 +        }
-+        for (id, x) in b.aliases { if e.v.to_u64() == id { return b.small(x) } }
 +    }
 +    e.typ is .Whole(.I8 | .I16 | .I32 | .U8 | .U16)
 +}
@@ -225,11 +245,15 @@
 +/// for a cast or comparison introduced at each level of the tree.
 +priv const SCANDAL_DEPTH: u64 = (100 - 4) / 2
 +
-+priv fn ScandalBindings.encode(b: ScandalBindings, e: Ex, depth: u64 = 0) -> Option<str> {
++priv fn ScandalBindings.encode(b: ScandalBindings, e: Ex, depth: u64 = 0, end: u64 = std.u64.MAX) -> Option<str> {
++    let scope: u64 = std.num.min(end, b.aliases.len())
 +    if depth >= SCANDAL_DEPTH { return .None }
 +    if !scandal_integer(e.typ) && !(e.typ is .Bool | .Text | .Blob) { return .None }
 +    if e.op == .Col {
-+        for (id, x) in b.aliases { if e.v.to_u64() == id { return b.encode(x, depth + 1) } }
++        for k in 0..scope {
++            let (id, x, prior) = b.aliases[scope - 1 - k]
++            if id == e.v.to_u64() { return b.encode(x, depth + 1, prior) }
++        }
 +        for i in 0..b.physical {
 +            if b.ids[i] != .Some(e.v.to_u64()) || b.spec.is_made(i) { continue }
 +            let c: view scan.Column = b.spec.columns[i]
@@ -251,14 +275,14 @@
 +        return .None
 +    }
 +    if e.op == .In {
-+        let .Some(input) = b.encode(e.args[0], depth + 2) else { return .None }
++        let .Some(input) = b.encode(e.args[0], depth + 2, scope) else { return .None }
 +        let null: bool = e.v != 0
 +        let count: u64 = 0
 +        let values: str = ""
 +        for item in e.args[1..] {
 +            if item.op == .Null { null = true; continue }
 +            if item.op != .Const { return .None }
-+            let .Some(value) = b.encode(item, depth + 2) else { return .None }
++            let .Some(value) = b.encode(item, depth + 2, scope) else { return .None }
 +            values = "$values $value"
 +            count += 1
 +        }
@@ -268,14 +292,14 @@
 +    }
 +    // Bind a text literal against its column's actual Binary or Utf8 dtype.
 +    if e.op is .Eq | .NotEq | .Less | .LessEq && e.args[0].op == .Const && e.args[0].typ == .Text {
-+        let .Some(rhs) = b.encode(e.args[1], depth + 1) else { return .None }
-+        let .Some(lhs) = b.encode(e.args[0], depth + 1) else { return .None }
++        let .Some(rhs) = b.encode(e.args[1], depth + 1, scope) else { return .None }
++        let .Some(lhs) = b.encode(e.args[0], depth + 1, scope) else { return .None }
 +        let cmp: str = match e.op { .Eq => "eq", .NotEq => "ne", .Less => "gt", _ => "ge" }
 +        return .Some("$cmp $rhs $lhs")
 +    }
 +    let op: str = match e.op {
 +        .Add | .Sub | .Mul => {
-+            if e.typ != .Int || !b.small(e.args[0]) || !b.small(e.args[1]) { return .None }
++            if e.typ != .Int || !b.small(e.args[0], scope) || !b.small(e.args[1], scope) { return .None }
 +            match e.op { .Add => "add", .Sub => "sub", _ => "mul" }
 +        }
 +        .Eq => "eq", .NotEq => "ne", .Less => "lt", .LessEq => "le",
@@ -299,7 +323,7 @@
 +        for _ in 2..e.args.len() { wire = "$wire $op" }
 +    }
 +    for arg in e.args {
-+        let .Some(child) = b.encode(arg, depth + e.args.len()) else { return .None }
++        let .Some(child) = b.encode(arg, depth + e.args.len(), scope) else { return .None }
 +        wire = "$wire $child"
 +    }
 +    if e.op == .Case && e.args.len() % 2 == 0 {
@@ -340,7 +364,7 @@
 +    let .Scan { rel, spec, ids, types } = std.mem.replace<Source>(mut p.source, .One) else { return }
 +    let n: u64 = ids.len()
 +    let b = ScandalBindings { physical: n, spec: move spec, ids: move ids, types: move types }
-+    let early: bool = true
++    let early: bool = !b.spec.columns.any(|c: scan.Column| -> bool { c.scandal_validate })
 +    for step in move std.mem.take(mut p.steps) {
 +        match move step {
 +            .Filter { all } => {
@@ -357,12 +381,15 @@
 +                if rest.len() > 0 { p.steps.push(.Filter { all: move rest }) }
 +            }
 +            .Compute { items } => {
++                let prior: u64 = b.aliases.len()
++                let next: Vec<(u64, Ex, u64)> = []
 +                for x in mut items {
 +                    if x.1.risky() || x.1.draws() { early = false }
-+                    // Keep the compute's public id for its other consumers.
-+                    if b.encode(x.1) is .Some(_) { b.aliases.push((x.0, x.1.clone())) }
++                    // Unsupported expressions shadow older definitions too.
++                    next.push((x.0, x.1.clone(), prior))
 +                    b.rewrite(mut x.1)
 +                }
++                for binding in move next { b.aliases.push(move binding) }
 +                p.steps.push(.Compute { items: move items })
 +            }
 +            .Unnest { lists, ids: out, types: kinds, place, keep } => {
@@ -400,7 +427,7 @@
 +    // Preserve scan ordinals used by ranges, membership and place bindings.
 +    let after: Vec<u64> = read_after(p, 0)
 +    for i in 0..n {
-+        if b.ids[i] is .Some(id) && before.contains(id) && !after.contains(id) && !b.spec.members.any(|m: scan.Members| -> bool { m.col == i }) {
++        if b.ids[i] is .Some(id) && !b.spec.columns[i].scandal_validate && before.contains(id) && !after.contains(id) && !b.spec.members.any(|m: scan.Members| -> bool { m.col == i }) {
 +            b.spec.columns[i].scandal_expr = "skip"
 +            b.ids[i] = .None
 +        }
@@ -445,11 +472,12 @@
      all.len()
 --- a/pkg/engine/scan_plan.blood
 +++ b/pkg/engine/scan_plan.blood
-@@ -86,2 +86,3 @@
+@@ -86,2 +86,4 @@
              tally: columns[d.ids[i]].tally.clone(),
 +            scandal_small: t.fields[at[i]].typ == .Int,
++            scandal_validate: scan.scandal_validate(t, t.fields[at[i]]),
          })
-@@ -231,8 +232,15 @@
+@@ -231,8 +233,15 @@
 
 -/// Has the scan look for the text that every string must have to pass a `LIKE` or `contains` among `filter`: the longest one
 -/// of each column. `x <> ''` spares it the empty strings. The filter still runs on the rows that are left.
