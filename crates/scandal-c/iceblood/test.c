@@ -74,6 +74,24 @@ int main(int argc, char **argv) {
     assert(!n && stats[0] && stats[1] && stats[2] && rows && rows == stats[3]);
     ibsc_close(h);
     assert(found == 3 && positions[0] == 0);
+    // A place-only scan has no physical column to supply the row count.
+    const uint64_t selected[] = {0, 1, rows / 2, rows - 2, rows - 1};
+    const size_t count = sizeof(selected) / sizeof(selected[0]);
+    h = ibsc_open(session, argv[1], strlen(argv[1]));
+    assert(h && !ibsc_place(h));
+    assert(!ibsc_only(h, selected, count));
+    size_t emitted = 0;
+    while ((n = ibsc_next(h, 2)) != 0) {
+        if (n == -2) continue;
+        assert(n > 0 && n <= 2 && !ibsc_ints(h, 0, values, 2));
+        for (int64_t i = 0; i < n; ++i) {
+            assert(emitted < count && values[i] == (int64_t)selected[emitted]);
+            ++emitted;
+        }
+    }
+    assert(emitted == count);
+    ibsc_close(h);
+
     // Read all three, then just the first and last by exact text, then none.
     for (int mode = 0; mode < 3; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
