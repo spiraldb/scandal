@@ -64,7 +64,9 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     if spec.nearest is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.nearest") }
     if spec.emit_trim is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.emit_trim") }
     if spec.whole { fail unsupported(f.url, "ScanDAL: spec.whole") }
-    if spec.in_order { fail unsupported(f.url, "ScanDAL: spec.in_order") }
+    // by_line keeps a sorted Top sink. Its bar can skip later files, but
+    // ScanDAL batches within this file may arrive in any order.
+    if spec.in_order && spec.line() is .None { fail unsupported(f.url, "ScanDAL: spec.in_order") }
     if !plan.src[i].local { fail unsupported(f.url, "ScanDAL: !plan.src[i].local") }
     if f.format != .Parquet { fail unsupported(f.url, "ScanDAL: f.format") }
     if f.inline.len() > 0 { fail unsupported(f.url, "ScanDAL: f.inline") }
@@ -174,7 +176,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             fail .Cancelled
         }
         // An order hint permits pruning, but a full top-K can still improve.
-        if lock.with(|mut s: State| -> bool { s.error is .Some(_) || s.enough }) || (spec.order is .None && spec.brief && w.sink.full(shared)) {
+        if lock.with(|mut s: State| -> bool { s.error is .Some(_) || s.enough }) || (!spec.in_order && spec.order is .None && spec.brief && w.sink.full(shared)) {
             objstore.ScanDAL.sc_cancel(h)
             break
         }
