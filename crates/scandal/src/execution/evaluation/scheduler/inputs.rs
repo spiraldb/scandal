@@ -330,25 +330,37 @@ impl File {
         if !tests.iter().any(|c| c.local() || c.is_advice()) {
             return Ok(());
         }
-        let Some(test) = tests
-            .iter()
-            .find(|c| d.program.dictionary_column(c.id()) == Some(col))
-        else {
+        let eligible = |id| d.program.dictionary_column(id) == Some(col);
+        if !tests.iter().any(|c| eligible(c.id())) {
             return Ok(());
-        };
+        }
         let dict = {
-            let slot = self.inputs[col][j].lock();
-            let Some(input) = slot.input.as_ref().filter(|p| p.finer.is_none()) else {
-                return Ok(());
-            };
-            let Shape::Dict { values, .. } = input.plan.shape() else {
+            let mut slot = self.inputs[col][j].lock();
+            let Some(input) = slot.input.as_mut().filter(|p| p.finer.is_none()) else {
                 return Ok(());
             };
             let read = |s: &Address| io::bytes(&input.args, s);
             let at = Arrived::new(&read, &d.program.ctx, &self.scope);
+            // The page directory itself can live in the coalesced read.
+            // Only an exact dictionary covering the entire page is safe.
+            let resolved;
+            let plan = match input.plan.shape() {
+                Shape::Packed(cell) => {
+                    let Some(inner) = at.plan(cell)? else {
+                        return Ok(());
+                    };
+                    resolved = inner;
+                    &resolved
+                }
+                _ => &input.plan,
+            };
+            let Shape::Dict { values, .. } = plan.shape() else {
+                return Ok(());
+            };
             let Some(entries) = at.value(&values.entries().erase())? else {
                 return Ok(());
             };
+            input.held.extend(at.cells.take());
             entries.downcast::<Dictionary>().unwrap()
         };
         tests.refresh();
@@ -357,10 +369,13 @@ impl File {
             let strip = self.strip(i);
             let mut state = strip.state.lock();
             let (live, pending, seen, ..) = &mut *state;
-            if !pending.contains(&test.id()) || !live.overlaps_range(page.rows.clone()) {
+            if !live.overlaps_range(page.rows.clone()) {
                 continue;
             }
-            if self.joint_miss(d, i, test.id(), &dict) {
+            if pending
+                .iter()
+                .any(|&id| eligible(id) && self.joint_miss(d, i, id, &dict))
+            {
                 Event::zones_dict.add(1);
                 *live = live.difference(&RowSet::from_range(page.rows.clone()));
                 for mark in seen {
