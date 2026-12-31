@@ -221,3 +221,26 @@ fn copy2_run_stops_at_overlap_or_invalid_offset() -> VortexResult<()> {
     assert!(out.is_empty());
     Ok(())
 }
+
+#[test]
+fn truncated_final_copy2_after_wide_run() -> VortexResult<()> {
+    // A 64-byte seed and 43 full copies produce 2816 bytes. Even with
+    // both final offset bytes missing, 127 input bytes follow the seed.
+    let mut input = vec![128, 22, 240, 63];
+    input.extend(0..64);
+    for _ in 0..43 {
+        input.extend_from_slice(&[254, 64, 0]);
+    }
+
+    let mut out = BufferMut::empty();
+    out.extend_from_slice(b"prefix");
+    for missing in [1, 2] {
+        let truncated = &input[..input.len() - missing];
+        let result = decompress_into(truncated, &mut out, 2816);
+        assert!(result.is_err_and(|err| err.to_string().contains("Truncated Snappy copy offset")));
+        assert_eq!(&out[..], b"prefix");
+    }
+    decompress_into(&input, &mut out, 2816)?;
+    assert!(out[6..].iter().copied().eq((0..64).cycle().take(2816)));
+    Ok(())
+}
