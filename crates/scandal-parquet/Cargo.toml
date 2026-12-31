@@ -31,6 +31,7 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+snap = "1.1.2"
 parking_lot = { workspace = true }
 vortex-functions.workspace = true
 divan.workspace = true
