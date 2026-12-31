@@ -260,6 +260,22 @@ impl File {
             let at = Arrived::new(&read, &d.program.ctx, &self.scope);
             if let Some(entries) = at.value(&values.entries().erase())? {
                 let dict = entries.downcast::<Dictionary>().unwrap();
+                let query = &d.program.query;
+                if query.conditions.excludes_dictionary(
+                    test,
+                    &dict,
+                    |id| {
+                        let frozen = self.strip(i).frozen(query, 0);
+                        frozen.tests[id.0 as usize].as_ref()?.as_ref().ok().cloned()
+                    },
+                    &mut d.program.ctx.clone(),
+                ) {
+                    Event::zones_dict.add(1);
+                    tried += page.end - page.start;
+                    saved += page.end - page.start;
+                    *live = live.difference(&RowSet::from_range(page.clone()));
+                    continue;
+                }
                 let zone = self.tables.try_lock().and_then(|t| {
                     self.maps(i)
                         .flat_map(|m| t.bounds.at(&m.range))

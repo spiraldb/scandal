@@ -268,6 +268,7 @@ impl Conditions {
         &self,
         test: &Condition,
         dict: &Dictionary,
+        frozen: impl Fn(ConditionId) -> Option<Arc<Proofs>>,
         ctx: &mut ExecutionCtx,
     ) -> bool {
         let [field] = &test.fields[..] else {
@@ -277,15 +278,25 @@ impl Conditions {
             return false;
         }
         self.iter().any(|hint| {
-            if !hint.is_advice()
-                || hint.local()
-                || hint.decided_by() != Some(&field.path)
+            if !(hint.local() || hint.is_advice())
+                || hint.expands
+                || !matches!(&hint.fields[..], [other] if other.path == field.path)
                 || hint.input.columns != test.input.columns
+                || self.iter().any(|c| c.id != hint.id && c.can_fail())
             {
                 return false;
             }
-            let bound = hint.proofs();
-            if !bound.is_usable || self.iter().any(Condition::can_fail) {
+            // Required live expressions share their snapshot with output.
+            // Only a safe, concrete predicate can eliminate rows early.
+            let bound = if hint.local() {
+                let Some(proof) = frozen(hint.id) else {
+                    return false;
+                };
+                proof
+            } else {
+                hint.proofs()
+            };
+            if !bound.is_usable || may_fail(&bound.expr) || is_true(&bound.expr) {
                 return false;
             }
             let filter = test.proofs();

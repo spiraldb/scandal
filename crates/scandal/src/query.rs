@@ -34,7 +34,7 @@ pub(crate) enum Output {
 /// A single reading of all expressions in a strip or an independent
 /// output batch. Defer errors until the guard admits a row to that use.
 pub(crate) struct Frozen {
-    pub tests: Vec<Option<VortexResult<Proofs>>>,
+    pub tests: Vec<Option<VortexResult<Arc<Proofs>>>>,
     output: VortexResult<Output>,
 }
 
@@ -113,7 +113,7 @@ impl BoundQuery {
         let tests = self
             .conditions
             .iter()
-            .map(|c| c.local().then(|| c.freeze(&mut snapshot)))
+            .map(|c| c.local().then(|| c.freeze(&mut snapshot).map(Arc::new)))
             .collect();
         Arc::new(Frozen {
             tests,

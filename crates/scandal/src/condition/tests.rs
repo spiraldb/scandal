@@ -1346,6 +1346,13 @@ fn joint_dictionary_exclusion_tracks_the_live_text_bound() -> VortexResult<()> {
             }
         };
         let filter = predicate(nonempty.clone()).bind(&dtype)?;
+        let required = and(predicate(nonempty.clone()), predicate(cutoff.clone())).bind(&dtype)?;
+        let local = Conditions::build(
+            &mut Fields::new(&dtype),
+            Some(&required),
+            &[],
+            Reading::Strip,
+        )?;
         let advice = Advice::new(predicate(cutoff.clone()).bind(&dtype)?)?;
         let tests = Conditions::compile(&dtype, Some(&filter), &[advice])?;
         let test = tests.get(ConditionId(0));
@@ -1356,7 +1363,20 @@ fn joint_dictionary_exclusion_tracks_the_live_text_bound() -> VortexResult<()> {
             let right = hint.filter_column(&flat, None, &mut ctx)?;
             let empty = (&left & &right).all_false();
             assert_eq!(empty, generation == 1 && !allow_null);
-            assert_eq!(tests.excludes_dictionary(test, &dict, &mut ctx), empty);
+            assert_eq!(
+                tests.excludes_dictionary(test, &dict, |_| None, &mut ctx),
+                empty
+            );
+            let snapshot = Arc::new(local.get(ConditionId(1)).freeze(&mut Snapshot::default())?);
+            assert_eq!(
+                local.excludes_dictionary(
+                    local.get(ConditionId(0)),
+                    &dict,
+                    |_| Some(snapshot.clone()),
+                    &mut ctx,
+                ),
+                empty
+            );
         }
     }
     Ok(())

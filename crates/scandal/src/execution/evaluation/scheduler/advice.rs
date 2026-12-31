@@ -179,17 +179,6 @@ impl Program {
                 let (_, answer) = if let Some(hit) = answers.iter().find(|(key, _)| *key == id) {
                     hit
                 } else {
-                    // A joint miss says nothing about the filter alone.
-                    // Leave its shared answer vacant for neighbouring strips.
-                    if let Some(dict) = dictionary
-                        && self
-                            .query
-                            .conditions
-                            .excludes_dictionary(c, dict, &mut self.ctx.clone())
-                    {
-                        Event::zones_dict.add(1);
-                        continue;
-                    }
                     let mask = unary(&page.rows, array, dictionary.as_deref())?;
                     answers.push((id, rows.try_intersect_by_rank(&mask)?));
                     answers.last().unwrap()
