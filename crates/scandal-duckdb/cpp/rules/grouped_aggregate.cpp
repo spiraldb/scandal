@@ -296,16 +296,23 @@ bool TryPushdownGroupedAggregate(Optimizer &optimizer,
     if (agg.groups.empty() && agg.expressions.empty()) {
         return false;
     }
-    const auto distinct = std::count_if(agg.expressions.begin(), agg.expressions.end(), [](const auto &expr) {
-        return expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
-               expr->template Cast<BoundAggregateExpression>().IsDistinct();
-    });
-    if (before_split && (!distinct || idx_t(distinct) == agg.expressions.size())) { return false; }
+    auto count_distinct = [&]() {
+        return idx_t(std::count_if(agg.expressions.begin(), agg.expressions.end(), [](const auto &expr) {
+            return expr->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+                   expr->template Cast<BoundAggregateExpression>().IsDistinct();
+        }));
+    };
+    auto distinct = count_distinct();
+    if (before_split && (!distinct || distinct == agg.expressions.size())) { return false; }
     AggregateInput input;
     auto &context = optimizer.context;
     const bool rewrite = before_split && !optimizer.OptimizerDisabled(OptimizerType::EXPRESSION_REWRITER);
     auto *get = input.Find(agg, rewrite ? &optimizer.rewriter : nullptr);
     if (!get) { return false; }
+    // Rewriting drops DISTINCT where it has no effect, such as min(DISTINCT x).
+    // Without a mixed DISTINCT left, the later rule handles the aggregate.
+    distinct = count_distinct();
+    if (before_split && !distinct) { return false; }
     const auto *proj = input.projection;
     vector<unique_ptr<Expression>> keys;
     keys.reserve(agg.groups.size() + 1);
