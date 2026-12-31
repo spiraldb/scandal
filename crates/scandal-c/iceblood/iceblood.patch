@@ -1,6 +1,6 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,36 @@
+@@ -5,2 +5,37 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
@@ -8,7 +8,7 @@
 +    fn sc_cancel(h: u64) = "ibsc_cancel"
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
-+    fn sc_project(h: u64, name: [u8]) -> i32 = "ibsc_project"
++    fn sc_project(h: u64, name: [u8], measured: i32) -> i32 = "ibsc_project"
 +    fn sc_place(h: u64) -> i32 = "ibsc_place"
 +    fn sc_first(h: u64, rows: u64) -> i32 = "ibsc_first"
 +    fn sc_only(h: u64, rows: [u64]) -> i32 = "ibsc_only"
@@ -25,6 +25,7 @@
 +    fn sc_answer(h: u64, accept: i32) -> i32 = "ibsc_answer"
 +    fn sc_whole(h: u64) -> u64 = "ibsc_whole"
 +    fn sc_sum(h: u64, i: u64, mut high: i64, mut low: u64) -> i32 = "ibsc_sum"
++    fn sc_lengths(h: u64, i: u64, mut out: [u64]) -> i32 = "ibsc_lengths"
 +    fn sc_ints(h: u64, i: u64, mut out: [i64]) -> i32 = "ibsc_ints"
 +    fn sc_dictionaries(h: u64) -> i32 = "ibsc_dictionaries"
 +    fn sc_last(h: u64) -> i32 = "ibsc_last"

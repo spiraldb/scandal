@@ -9,6 +9,7 @@ use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
 use vortex_array::dtype::Nullability;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{col, pack, proto::ExprSerializeProtoExt};
+use vortex_functions::expr::byte_length;
 
 pub(super) fn check(err: *mut scandal_error) -> VortexResult<()> {
     if !err.is_null() {
@@ -70,11 +71,15 @@ impl Builder {
         let key_bytes;
         match mode {
             0 => {
-                let fields = self
-                    .names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| (format!("c{i}"), col(name.clone())));
+                let fields = self.names.iter().enumerate().map(|(i, name)| {
+                    let field = col(name.clone());
+                    let value = if self.measured[i] {
+                        byte_length(field)
+                    } else {
+                        field
+                    };
+                    (format!("c{i}"), value)
+                });
                 projection = pack(fields, Nullability::NonNullable)
                     .serialize_proto()?
                     .encode_to_vec();

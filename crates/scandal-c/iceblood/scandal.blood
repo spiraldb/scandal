@@ -1,5 +1,11 @@
 namespace scan
 
+/// Only this exact range is enforced by the nonempty predicate.
+priv fn scandal_nonempty(col: Column) -> bool {
+    col.filled && !col.within_or_null && col.within.len() == 1 &&
+            col.within[0].lo.len() == 1 && col.within[0].lo[0] == 0 && col.within[0].end is .None && col.within[0].shape is .None
+}
+
 /// Weighted delivery bypasses the ordinary scan filters and row limits.
 priv fn scandal_can_weight(spec: ScanSpec) -> bool {
     if !spec.totals || spec.columns.len() != 1 || spec.order is .Some(_) || spec.brief || spec.limit_exact != 0 ||
@@ -34,10 +40,7 @@ priv fn scandal_can_count_places(spec: ScanSpec, order: ScanOrder) -> bool {
        spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
-        // Only this exact range is enforced by the nonempty predicate.
-        let nonempty: bool = col.filled && !col.within_or_null && col.within.len() == 1 &&
-            col.within[0].lo.len() == 1 && col.within[0].lo[0] == 0 && col.within[0].end is .None && col.within[0].shape is .None
-        if col.counted || col.only_null || col.screened || col.screened_only || (col.within.len() > 0 && !nonempty) ||
+        if col.counted || col.only_null || col.screened || col.screened_only || (col.within.len() > 0 && !scandal_nonempty(col)) ||
            col.areas.len() > 0 || col.inside == .Some(true) || is_filtered(spec, c) || col.step > 0 ||
            (col.limits is .Some(_) && col.of is .None) { return false }
     }
@@ -91,6 +94,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
        !spec.columns.any(|c: Column| -> bool { c.filled || c.screened_only || c.inside == .Some(true) || c.step > 0 || (c.limits is .Some(_) && c.of is .None) }) {
         if objstore.ScanDAL.sc_first(h, spec.limit_exact) != 0 { fail bad_table(f.url, "ScanDAL row limit failed") }
     }
+    let measured: Vec<bool> = Vec.filled<bool>(spec.columns.len(), false)
     let aggregate: bool = !subset && spec.place is .None
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
@@ -102,7 +106,12 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
            spec.is_made(c) || col.kind == .Float || col.wide || (col.one_of.len() > 0 && col.kind != .Str) || col.known is .Some(_) || col.nested.len() > 0 || col.scale != 0 || col.tally.len() > 0 {
             fail unsupported(f.url, "ScanDAL unsupported column ${col.name}")
         }
-        if objstore.ScanDAL.sc_project(h, col.name) != 0 { fail bad_table(f.url, "ScanDAL projection failed") }
+        measured[c] = col.kind == .Str && col.measured && col.in_bytes && w.tables[c].measured &&
+            !col.counted && !col.only_null && !col.screened && !col.screened_only && !col.unread &&
+            col.dull_without is .None && (col.within.len() == 0 || scandal_nonempty(col)) && col.areas.len() == 0 &&
+            !is_filtered(spec, c) && !is_ordering(spec, c) && !is_in_either(spec, c) &&
+            spec.members.len() == 0 && spec.search.len() == 0 && spec.among.len() == 0 && spec.inside.len() == 0
+        if objstore.ScanDAL.sc_project(h, col.name, if measured[c] { 1 } else { 0 }) != 0 { fail bad_table(f.url, "ScanDAL projection failed") }
         for literal in col.one_of {
             if objstore.ScanDAL.sc_member(h, c, literal) != 0 { fail bad_table(f.url, "ScanDAL membership failed") }
         }
@@ -164,6 +173,8 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     w.batch.file = i
     let offsets: Vec<u64> = []
     let bytes: Vec<u8> = []
+    let sizes: Vec<u64> = []
+    let stand_in: Vec<u8> = []
     let lengths: Vec<i64> = []
     let first_slice: bool = true
     let ceded: Option<u64> = w.sink.borrows(shared)
@@ -242,6 +253,19 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
                     for j in 0..n { w.batch.ints[c][j] = place_of(f.number ?? i, w.batch.ints[c][j].to_u64()) }
                 }
             } else {
+                if measured[c] {
+                    if sizes.len() < n { sizes = Vec.filled<u64>(parquet.BATCH, 0) }
+                    if objstore.ScanDAL.sc_lengths(h, c, mut sizes.slice_mut(0, n)) != 0 {
+                        fail bad_table(f.url, "ScanDAL byte lengths failed")
+                    }
+                    // Iceblood interns the supplied slice itself above its measured-size cache.
+                    for j in 0..n {
+                        let size: u64 = sizes[j]
+                        if size > stand_in.len() { stand_in = Vec.filled<u8>(size, 'x') }
+                        w.batch.ids[c][j] = w.tables[c].measure(stand_in[0..size])
+                    }
+                    continue
+                }
                 let entries: i64 = objstore.ScanDAL.sc_codes(h, c)
                 if entries < 0 { fail unsupported(f.url, "ScanDAL expected text") }
                 let count: u64 = if entries > 0 { entries.to_u64() } else { n }

@@ -16,7 +16,7 @@ int32_t ibq_register(const scandal_session *);
 bool ibq_can_sum(const void *, const scandal_plan *);
 void *ibq_new(void);
 void ibq_free(void *);
-int32_t ibq_project(void *, const uint8_t *, size_t);
+int32_t ibq_project(void *, const uint8_t *, size_t, int32_t);
 int32_t ibq_only(void *, const uint64_t *, size_t);
 int32_t ibq_member(void *, size_t, const uint8_t *, size_t);
 int32_t ibq_nonempty(void *, size_t);
@@ -63,7 +63,7 @@ typedef struct {
     bool cancelled, offer, dictionaries_enabled, done;
     int32_t mode;
     uint64_t row, rows, n, total_rows, whole;
-    uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows;
+    uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows, measured_rows;
     size_t columns, place_slot; // Real width and one-based virtual slot (zero if absent).
     uint64_t *positions;
     size_t capacity;
@@ -147,6 +147,8 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
     if (getenv("SCANDAL_TRACE") && h->dictionaries)
         fprintf(stderr, "scandal dictionaries=%lu dictionary_rows=%lu entries=%lu dictionary_bytes=%lu file=%s\n",
                 h->dictionaries, h->dictionary_rows, h->dictionary_entries, h->dictionary_bytes, h->name);
+    if (getenv("SCANDAL_TRACE") && h->measured_rows)
+        fprintf(stderr, "scandal measured_rows=%lu file=%s\n", h->measured_rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->weighted_rows)
         fprintf(stderr, "scandal weighted_rows=%lu file=%s\n", h->weighted_rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->total_rows)
@@ -205,8 +207,8 @@ fail:
     return NULL;
 }
 
-int32_t ibsc_project(local *h, const uint8_t *name, size_t len) {
-    int32_t rc = ibq_project(h->builder, name, len);
+int32_t ibsc_project(local *h, const uint8_t *name, size_t len, int32_t measured) {
+    int32_t rc = ibq_project(h->builder, name, len, measured);
     if (!rc) h->columns++;
     return rc;
 }
@@ -412,6 +414,16 @@ uint64_t ibsc_whole(local *h) { return h->whole; }
 int32_t ibsc_sum(local *h, size_t i, int64_t *high, uint64_t *low) {
     i = column(h, i);
     return ibq_sum(h->builder, i, high, low);
+}
+
+int32_t ibsc_lengths(local *h, size_t i, uint64_t *out, size_t cap) {
+    i = column(h, i);
+    if (i >= h->columns || !h->n || cap < h->n) return -1;
+    scandal_iceblood_view v = h->views[i];
+    if (v.kind != 4) return -1;
+    memcpy(out, v.values + h->row * 8, h->n * 8);
+    h->measured_rows += h->n;
+    return 0;
 }
 
 int32_t ibsc_ints(local *h, size_t i, int64_t *out, size_t cap) {

@@ -22,6 +22,7 @@ enum Wanted {
 struct Builder {
     names: Vec<String>,
     counted: Vec<bool>,
+    measured: Vec<bool>,
     filters: Vec<Filter>,
     selection: Option<Vec<scandal_range>>,
     wanted: Wanted,
@@ -71,12 +72,13 @@ unsafe extern "C" fn ibq_free(p: *mut Builder) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ibq_project(b: &mut Builder, p: *const u8, len: usize) -> i32 {
+unsafe extern "C" fn ibq_project(b: &mut Builder, p: *const u8, len: usize, measured: i32) -> i32 {
     run(-1, || {
         // SAFETY: local.c lends the name bytes for this call.
         let name = std::str::from_utf8(unsafe { slice(p, len) }).map_err(|e| vortex_err!("{e}"))?;
         b.names.push(name.to_owned());
         b.counted.push(false);
+        b.measured.push(measured != 0);
         Ok(0)
     })
 }
