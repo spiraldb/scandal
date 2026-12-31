@@ -4,6 +4,7 @@ use scandal_c::ffi::*;
 use std::mem::MaybeUninit;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{Dict, PrimitiveArray, VarBinViewArray};
+use vortex_array::dtype::PType;
 use vortex_array::{ArrayRef, ExecutionCtx, match_each_integer_ptype};
 use vortex_buffer::{Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -26,7 +27,10 @@ impl Codes {
             vortex_bail!("dictionary row range out of bounds")
         };
         for (slot, &code) in out.iter_mut().zip(input) {
-            slot.write(map[code as usize]);
+            let Some(&id) = map.get(code as usize) else {
+                vortex_bail!("dictionary code out of bounds")
+            };
+            slot.write(id);
         }
         Ok(())
     }
@@ -37,35 +41,33 @@ impl Values {
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Self>> {
-        let (entries, indices) = if let Some(dict) = array.as_opt::<Dict>() {
-            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
-            if !codes.all_valid(ctx)? {
-                return Ok(None);
-            }
-            let mut out = BufferMut::with_capacity_in(codes.len(), ctx.allocator().clone());
-            let entries = dict.values();
-            match_each_integer_ptype!(codes.ptype(), |I| {
-                for &code in codes.as_slice::<I>() {
-                    let index = checked_code(code)?;
-                    if index as usize >= entries.len() {
-                        vortex_bail!("dictionary code out of bounds")
-                    }
-                    out.push(index);
-                }
-            });
-            (entries.clone(), Codes(out.freeze()))
-        } else {
+        let Some(dict) = array.as_opt::<Dict>() else {
             return Ok(None);
         };
-        let entries = entries.execute::<VarBinViewArray>(ctx)?;
+        let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+        if !codes.all_valid(ctx)? {
+            return Ok(None);
+        }
+        let entries = dict.values().clone().execute::<VarBinViewArray>(ctx)?;
         if !entries.all_valid(ctx)? || entries.len() > u32::MAX as usize {
             // An unused null entry need not imply a null output row.
             return Ok(None);
         }
+        let indices = if codes.ptype() == PType::U32 {
+            codes.to_buffer::<u32>()
+        } else {
+            let mut out = BufferMut::with_capacity_in(codes.len(), ctx.allocator().clone());
+            match_each_integer_ptype!(codes.ptype(), |I| {
+                for &code in codes.as_slice::<I>() {
+                    out.push(checked_code(code)?);
+                }
+            });
+            out.freeze()
+        };
         let Self::Bytes(bytes, offsets) = Self::pack(entries, ctx)? else {
             unreachable!()
         };
-        Ok(Some(Self::Dictionary(bytes, offsets, indices)))
+        Ok(Some(Self::Dictionary(bytes, offsets, Codes(indices))))
     }
 }
 
@@ -92,6 +94,9 @@ pub unsafe extern "C" fn scandal_iceblood_codes(
                 let count = offsets.len() - 1;
                 if !codes.is_null() {
                     let ids = &indices.0;
+                    if ids.iter().any(|&code| code as usize >= count) {
+                        vortex_bail!("dictionary code out of bounds")
+                    }
                     // SAFETY: the caller supplies writable storage. The batch owns ids.
                     codes.write(ids.as_ptr());
                 }
@@ -152,13 +157,105 @@ pub unsafe extern "C" fn scandal_iceblood_translate_codes(
 
 #[cfg(test)]
 mod tests {
-    use super::{Codes, Values, scandal_iceblood_translate_codes};
+    use super::{Codes, Values, scandal_iceblood_codes, scandal_iceblood_translate_codes};
     use crate::vectors::{Vectors, owned, scandal_error_free, scandal_iceblood_release};
     use std::mem::MaybeUninit;
     use std::ptr::null_mut;
     use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
     use vortex_array::{IntoArray, VortexSessionExecute};
     use vortex_buffer::buffer;
+
+    #[test]
+    fn raw_codes_retain_the_original_u32_slice() {
+        let mut ctx = scandal::session::new_scan_session().create_execution_ctx();
+        let codes = PrimitiveArray::from_iter([0u32, 1, 0, 1]);
+        let expected = codes.as_slice::<u32>()[1..].as_ptr();
+        let entries = VarBinViewArray::from_iter_nullable_bin([Some(&b"a"[..]), Some(b"b")]);
+        let dict = DictArray::try_new(
+            codes.into_array().slice(1..3).unwrap(),
+            entries.into_array(),
+        )
+        .unwrap()
+        .into_array();
+        let value = Values::dictionary(&dict, &mut ctx).unwrap().unwrap();
+        drop(dict);
+        let h = owned(Vectors {
+            failed: false,
+            batch: vec![value],
+        });
+        let mut ptr = std::ptr::null();
+        let mut count = 0;
+        // SAFETY: separate output slots and a live batch until the last read.
+        unsafe {
+            assert!(scandal_iceblood_codes(
+                h,
+                0,
+                &mut ptr,
+                &mut count,
+                null_mut()
+            ));
+            assert_eq!(count, 2);
+            assert_eq!(ptr, expected);
+            assert_eq!(std::slice::from_raw_parts(ptr, 2), &[1, 0]);
+            scandal_iceblood_release(h);
+        }
+    }
+
+    #[test]
+    fn invalid_code_is_checked_when_its_row_is_consumed() {
+        for raw in [false, true] {
+            let h = owned(Vectors {
+                failed: false,
+                batch: vec![Values::Dictionary(
+                    buffer![1u8],
+                    buffer![0u64, 1],
+                    Codes(buffer![0u32, u32::MAX]),
+                )],
+            });
+            let mut count = 0;
+            let mut ptr = std::ptr::null();
+            let mut out = [0; 2];
+            let map = [42u32];
+            // SAFETY: the map covers the sole entry and out holds both rows.
+            unsafe {
+                assert!(scandal_iceblood_codes(
+                    h,
+                    0,
+                    null_mut(),
+                    &mut count,
+                    null_mut()
+                ));
+                assert_eq!(count, 1);
+                let translate = |n, dst| {
+                    scandal_iceblood_translate_codes(
+                        h,
+                        0,
+                        0,
+                        map.as_ptr(),
+                        count,
+                        dst,
+                        n,
+                        null_mut(),
+                    )
+                };
+                assert!(translate(1, out.as_mut_ptr()));
+                assert_eq!(out[0], 42);
+                if raw {
+                    assert!(!scandal_iceblood_codes(
+                        h,
+                        0,
+                        &mut ptr,
+                        &mut count,
+                        null_mut()
+                    ));
+                    assert!(ptr.is_null());
+                } else {
+                    assert!(!translate(2, out.as_mut_ptr()));
+                }
+                scandal_iceblood_release(h);
+            }
+        }
+    }
 
     fn dictionary_batch() -> *mut Vectors {
         owned(Vectors {

@@ -27,11 +27,13 @@ scandal_iceblood_vectors *scandal_iceblood_vectors_export(
     scandal_batch *, size_t columns, bool dictionaries, scandal_error **err);
 bool scandal_iceblood_column(scandal_iceblood_vectors *, size_t column,
                              scandal_iceblood_view *, scandal_error **err);
-/* Kind 3 only. One index per row. Pass NULL for codes to get just the count. */
+/* Kind 3 only. One checked index per row. Pass NULL for codes to get just
+ * the entry count without validating indices. */
 bool scandal_iceblood_codes(scandal_iceblood_vectors *, size_t column,
                             const uint32_t **codes, size_t *entries, scandal_error **err);
 /* Translate n rows starting at start directly into Iceblood's ID vector.
- * The map contains exactly entries IDs and must be disjoint from out. */
+ * The map contains exactly entries IDs and must be disjoint from out.
+ * On failure discard out, which may be partially written. */
 bool scandal_iceblood_translate_codes(
     scandal_iceblood_vectors *, size_t column, size_t start, const uint32_t *map,
     size_t entries, uint32_t *out, size_t n, scandal_error **err);
