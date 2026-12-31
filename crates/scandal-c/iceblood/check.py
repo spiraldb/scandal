@@ -129,6 +129,22 @@ def unordered_groups(source):
             raise AssertionError(f"incomplete group: {(user, phrase, count)}")
 
 
+def check_distinct_text(directory):
+    path = pathlib.Path(directory) / "distinct.parquet"
+    query(args.native, "COPY (SELECT * FROM (VALUES ('a'), ('a'), (''), (''), (NULL), (NULL)) t(s)) "
+                       f"TO '{path}' (FORMAT PARQUET)")
+    for select, suffix, weighted_rows in [
+        ("COUNT(DISTINCT s)", "", 6),
+        ("COUNT(DISTINCT s)", "WHERE s <> ''", 0),
+        ("COUNT(DISTINCT s), COUNT(*)", "", None),
+    ]:
+        sql = f'SELECT {select} FROM "{path}" {suffix}'
+        expected = query(args.native, sql)
+        actual, counts = query(args.patched, sql, select, expected_files=[path.name])
+        if actual != expected or (weighted_rows is not None and counts["weighted_rows"] != weighted_rows):
+            raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
+
+
 def check_expressions(directory):
     # Exercise equal byte lengths, repeated long values, and Unicode case mappings.
     values = ["", "é", "é", "abc", "x" * 4096, "💡" * 1025, "y" * 4097,
@@ -224,6 +240,7 @@ def check_filtered_limit(directory):
 
 
 with tempfile.TemporaryDirectory() as directory:
+    check_distinct_text(directory)
     check_expressions(directory)
     check_scalar_subqueries(directory)
     check_filtered_limit(directory)
@@ -237,7 +254,7 @@ with tempfile.TemporaryDirectory() as directory:
             "FROM hits", f'FROM "{directory}/hits_*.parquet"')
         expected = query(args.native, sql)
         actual, counts = query(args.patched, sql, key)
-        if key in ("C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
+        if key in ("C5", "C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
             raise AssertionError(f"{key}: missing grouped counts: {counts}")
         if key == "C0":
             input_rows = int(expected.splitlines()[-1])
