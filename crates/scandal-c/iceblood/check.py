@@ -97,7 +97,7 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
             raise AssertionError(f"{key}: expected totals over {total_rows} rows: {counts}")
         if total_rows is not None or key in ("C2", "C3", "C29", "mixed totals"):
             if (sorted(pathlib.Path(os.fsdecode(p)).name for _, p in totals) != sorted(paths)
-                    or any(int(n) == 0 for n, _ in totals)
+                    or (total_rows is None and any(int(n) == 0 for n, _ in totals))
                     or counts["exported_rows"] or counts["batches"]):
                 raise AssertionError(f"expected aggregate pushdown: {result.stderr!r}")
         elif totals:
@@ -207,6 +207,11 @@ def check_expressions(directory):
     query(args.native, "COPY (SELECT CAST(i AS INTEGER) AS i, s FROM (VALUES "
                        "(0, ''), (1, 'é'), (2, NULL), (3, '💡é'), (4, NULL)) t(i, s)) "
                        f"TO '{path}' (FORMAT PARQUET)")
+    compare("COUNT(*)", "WHERE STRLEN(s) = 2", total_rows=1)
+    compare("COUNT(*)", "WHERE STRLEN(s) = 3", total_rows=0)
+    residual = compare("COUNT(*)", "WHERE s <> '' AND LENGTH(s) > 1")
+    if residual["exported_rows"] != 2:
+        raise AssertionError(f"expected two rows for the residual character length test: {residual}")
     compare("i, STRLEN(s)", "ORDER BY i", size)
     compare("i, s, STRLEN(s)", "ORDER BY i", size)
     compare("i, LOWER(s)", "ORDER BY i")
@@ -254,7 +259,7 @@ def check_filtered_files(directory):
     # Metadata proves both rows in the second file pass. Only the first
     # file needs a ScanDAL read, and both contribute to the count.
     sql = f'SELECT COUNT(*) FROM "{directory}/limit_*.parquet" WHERE i <> 0'
-    actual, _ = query(args.patched, sql, "mixed live count", expected_files=names[:1], workers=1)
+    actual, _ = query(args.patched, sql, "mixed live count", expected_files=names[:1], workers=1, total_rows=1)
     if int(actual.splitlines()[-1]) != 3:
         raise AssertionError(f"{sql}: {actual!r}")
 
@@ -262,7 +267,8 @@ def check_filtered_files(directory):
     for sql in (f"SELECT i {source} LIMIT 1", f"SELECT COUNT(*) {source}"):
         expected = query(args.native, sql, workers=1)
         actual, _ = query(args.patched, sql, sql, expected_files=names, workers=1,
-                          expressions=("filter=lt int 3 bytes col 1:s",))
+                          expressions=("filter=lt int 3 bytes col 1:s",),
+                          total_rows=1 if "COUNT(*)" in sql else None)
         if actual != expected:
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}")
 
@@ -285,7 +291,8 @@ with tempfile.TemporaryDirectory() as directory:
         sql = queries[key].replace("OCTET_LENGTH", "STRLEN").replace(
             "FROM hits", f'FROM "{directory}/hits_*.parquet"')
         expected = query(args.native, sql)
-        actual, counts = query(args.patched, sql, key)
+        filtered_count = int(expected.splitlines()[-1]) if key in ("C1", "C20") else None
+        actual, counts = query(args.patched, sql, key, total_rows=filtered_count)
         if key in ("C5", "C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
             raise AssertionError(f"{key}: missing grouped counts: {counts}")
         if key == "C12" and not (0 < counts["exported_rows"] < counts["weighted_rows"] == nonempty < input_rows):
@@ -299,10 +306,6 @@ with tempfile.TemporaryDirectory() as directory:
         if key == "C17" and args.full and args.workers < len(files):
             if not 0 < counts["exported_rows"] < input_rows:
                 raise AssertionError(f"missing grouped cutoff: {counts}")
-        if key in ("C1", "C20"):
-            matches = int(expected.splitlines()[-1])
-            if not 0 < matches == counts["exported_rows"] < input_rows:
-                raise AssertionError(f"expected only matching rows before export: {counts}")
         if actual != expected:
             raise AssertionError(f"{key}: {expected[:300]!r} != {actual[:300]!r}")
         if key == "C25" and args.full:
@@ -384,10 +387,14 @@ with tempfile.TemporaryDirectory() as directory:
     if actual != expected or not 0 < counts["exported_rows"] < input_rows:
         raise AssertionError(f"expected text candidates with ties: {counts}")
 
-    # The exact predicate is the only physical input. Its slot still carries
-    # the batch length when no host expression needs a column.
-    actual, counts = query(args.patched, nonempty_sql, "nonempty count")
-    if actual != nonempty_result or counts["exported_rows"] != nonempty:
+    sql = f'SELECT COUNT(*) {source} WHERE "RegionID" <> 0'
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "region count", total_rows=int(expected.splitlines()[-1]))
+    if actual != expected:
+        raise AssertionError(f"region count: {actual!r} != {expected!r}, {counts}")
+
+    actual, counts = query(args.patched, nonempty_sql, "nonempty count", total_rows=nonempty)
+    if actual != nonempty_result:
         raise AssertionError(f"filter-only count: {actual!r} != {nonempty_result!r}, {counts}")
 
     # The filtered and unfiltered scans cannot reuse each other's rows.
