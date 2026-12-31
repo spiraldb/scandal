@@ -6,7 +6,9 @@ The adapter matches expressions from the parent down. A host operation can consu
 
 The matcher projects integer and Boolean results over flat columns. It handles comparisons, Boolean logic, null tests, literal `IN` lists, integer casts, and integer or Boolean `CASE` and `COALESCE`. Addition, subtraction and multiplication require operands whose ranges the adapter can bound to avoid overflow. Text operations include byte length and searches with a literal needle (`STRPOS`, contains, prefix and suffix). The matcher accepts simple `LIKE` patterns with optional leading and trailing percent signs. Character length, nested fields and computed text results stay in Iceblood.
 
-For eligible unfiltered scans, Iceblood can accept per-file counts and integer sums over columns or projected expressions. For example, `SUM(STRLEN(s))` requests the byte-length expression and consumes its sum. The trace reports the number of input rows in `total_rows`. No row batches cross into Iceblood for an accepted total.
+Iceblood can accept a per-file total for an ungrouped `COUNT(*)` when ScanDAL enforces every filter exactly and the sink needs only the row count. ScanDAL reads filter columns such as `RegionID` in `WHERE RegionID <> 0` without exporting them. Joins, residual checks, scan limits, row selections and deletes rule out this path. Eligible unfiltered scans also support column counts and integer sums such as `SUM(STRLEN(s))`.
+
+Iceblood can combine counts proved by Parquet metadata with totals from scanned files. With `SCANDAL_TRACE=1`, each accepted scan reports qualifying rows in `total_rows`, including zero, with `batches=0` and `rows=0`. Files answered entirely by Iceblood from metadata produce no ScanDAL trace.
 
 ## Build and verify
 
