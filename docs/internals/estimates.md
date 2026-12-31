@@ -56,7 +56,7 @@ When ScanDAL estimates a removed condition, it also narrows distinct counts usin
 
 More accurate base-table estimates do not always yield a faster plan. Leis et al. [1] studied relational optimizers on multi-way joins and showed how assumptions of uniformity and independence distort cardinality estimates for intermediate results. When errors in base-table estimates and join-selectivity formulas cancel out, sharpening one base estimate can undo that cancellation and push the optimizer onto a slower join order.
 
-On TPC-DS at scale factor 10 on local Parquet, DuckDB takes longer with ScanDAL on Q17, Q25, Q29 and Q72. On Q72, median wall time rises from 410 ms to 1,123 ms, or 2.7 times as long; [Benchmarks](../reference/benchmarks.md) records every query in the suite.
+On TPC-DS at scale factor 10 on local Parquet, DuckDB takes longer with ScanDAL on Q17, Q25, Q29 and Q72. On Q72, median wall time rises from 434 ms to 1,064 ms, or 2.4 times as long; [Benchmarks](../reference/benchmarks.md) records every query in the suite.
 
 ## Limitations
 
