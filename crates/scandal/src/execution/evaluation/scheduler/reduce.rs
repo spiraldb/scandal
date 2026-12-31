@@ -85,13 +85,12 @@ impl File {
             // A live projection can have a different bound on every batch.
             // Keep only reusable expressions in the page and dictionary caches.
             if program.query.live() {
-                return Evaluated::new(child, ctx);
+                return Evaluated::new(child, ctx).map_err(Some);
             }
             for &page in &shared {
                 let mut slot = page.lock();
                 let source = slot.as_mut().unwrap();
                 let fund = |array: &ArrayRef, held: &[Backing]| {
-                    resume.as_ref()?;
                     d.output_credit(op, array, held, || resume.take().unwrap()())
                 };
                 if let Some(dictionary) = &source.dictionary
@@ -124,7 +123,7 @@ impl File {
                     fund,
                 );
             }
-            Evaluated::new(child, ctx)
+            Evaluated::new(child, ctx).map_err(Some)
         };
         match out {
             Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
@@ -154,8 +153,13 @@ impl File {
                     &mut seat.1,
                     &mut ctx,
                     &mut values,
-                )?;
-                let Some(park) = resume else { return Ok(false) };
+                );
+                let array = match array {
+                    Ok(array) => array,
+                    Err(None) => return Ok(false),
+                    Err(Some(error)) => return Err(error),
+                };
+                let park = resume.unwrap();
                 let elapsed = now().saturating_sub(started);
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
@@ -163,6 +167,8 @@ impl File {
                 if let Some(groups) = &program.query.groups {
                     groups.observe(&array, &mut ctx)?;
                 }
+                d.grouping
+                    .observe_morsel(batch.len() as u64, array.len() as u64);
                 d.records.group(array.len(), elapsed);
                 emitted = array.len() as u64;
                 d.enqueue(
@@ -180,10 +186,16 @@ impl File {
                         batch.apply(expr, ctx.allocator())?,
                         &mut ctx,
                         &mut values,
-                    )?
+                    )
                 } else {
-                    crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)?
+                    crate::recipes::apply_with(&batch.array, expr, &mut ctx, &mut values)
                 };
+                let array = match array {
+                    Ok(array) => array,
+                    Err(None) => return Ok(false),
+                    Err(Some(error)) => return Err(error),
+                };
+                let park = resume.unwrap();
                 // A slice shares its prepared page with the other batches.
                 // Charging the whole backing to each slice would copy it repeatedly.
                 let array = if detach && spans.is_empty() {
@@ -191,7 +203,6 @@ impl File {
                 } else {
                     array
                 };
-                let Some(park) = resume else { return Ok(false) };
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
                 };

@@ -20,18 +20,23 @@ impl AtomicGroupByCardinalityPolicy {
         scratch: &mut GroupScratch,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        self.partials_with(batch, keys, measures, scratch, ctx, &mut Evaluated::new)
+        let result =
+            self.partials_with(batch, keys, measures, scratch, ctx, &mut Evaluated::new)?;
+        self.observe_morsel(batch.len() as u64, result.len() as u64);
+        Ok(result)
     }
 
-    pub(crate) fn partials_with(
+    /// A scheduler can discard this attempt on memory pressure. It records
+    /// the reduction only when the funded result is ready for delivery.
+    pub(crate) fn partials_with<E: From<vortex_error::VortexError>>(
         &self,
         batch: &ArrayRef,
         keys: &[BoundExpression],
         measures: &[AggRequest],
         scratch: &mut GroupScratch,
         ctx: &mut ExecutionCtx,
-        values: &mut Values<'_>,
-    ) -> VortexResult<ArrayRef> {
+        values: &mut Values<'_, E>,
+    ) -> Result<ArrayRef, E> {
         if !self.should_group() && !keys.is_empty() && !batch.is_empty() {
             let columns = keys
                 .iter()
@@ -43,8 +48,8 @@ impl AtomicGroupByCardinalityPolicy {
                         Ok(array)
                     }
                 })
-                .collect::<VortexResult<_>>()?;
-            return singleton_groups(batch, columns, measures, ctx);
+                .collect::<Result<_, E>>()?;
+            return singleton_groups(batch, columns, measures, ctx).map_err(E::from);
         }
         let result = eval_group_by_chunk_inner(
             batch,
@@ -56,9 +61,7 @@ impl AtomicGroupByCardinalityPolicy {
             ctx,
         );
         scratch.release();
-        let result = result?;
-        self.observe_morsel(batch.len() as u64, result.len() as u64);
-        Ok(result)
+        result
     }
 }
 

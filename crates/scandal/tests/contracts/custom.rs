@@ -252,10 +252,18 @@ fn checked_values() -> VortexResult<ArrayRef> {
 fn dropped_divisor_is_unreachable_in_keys_and_projections() -> VortexResult<()> {
     let codes = PrimitiveArray::from_iter([0u32, 1, 2, 1, 2]);
     let dict = DictArray::try_new(codes.into_array(), checked_values()?)?;
-    let plan = group(vec![ColumnPlan::resident(dict.into_array()), ints(0..5)]);
+    let outer = DictArray::try_new(
+        PrimitiveArray::from_iter([0u32, 3, 4, 1, 2]).into_array(),
+        dict.clone().into_array(),
+    )?;
+    let plan = group(vec![
+        ColumnPlan::resident(dict.into_array()),
+        ints(0..5),
+        ColumnPlan::resident(outer.into_array()),
+    ]);
     let nested = pack([("k", col("a"))], Nullability::NonNullable);
     let keep = gt(col("b"), lit(0i64));
-    for expr in [col("a"), nested.clone()] {
+    for expr in [col("a"), nested.clone(), col("c")] {
         let emit = Emit::grouped_aggregate(vec![expr.bind(plan.dtype())?], vec![])?;
         let (rows, _) = run(plan.clone(), emit, Some(keep.clone()), Wanted::All);
         let keys = rows

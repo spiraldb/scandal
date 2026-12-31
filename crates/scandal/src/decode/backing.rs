@@ -145,22 +145,22 @@ pub(crate) struct Projections {
 impl Projections {
     /// Keep the physical result and its charge together. The expression
     /// includes the identity of its operands, even across chunk boundaries.
+    /// Err(None) means funding parked this attempt. Stop at this child.
     pub(crate) fn project(
         &mut self,
         expr: &ArrayRef,
         ctx: &mut ExecutionCtx,
         inputs: &mut Vec<Backing>,
         fund: impl FnOnce(&ArrayRef, &[Backing]) -> Option<Vec<Backing>>,
-    ) -> VortexResult<Evaluated> {
+    ) -> Result<Evaluated, Option<vortex_error::VortexError>> {
         if let Some((result, paid)) = self.projected.iter().find(|(v, _)| v.matches(expr)) {
             inputs.extend_from_slice(paid);
             return Ok(result.clone());
         }
         let result = Evaluated::new(expr, ctx)?;
-        if let Some(paid) = fund(result.result(), inputs) {
-            inputs.extend_from_slice(&paid);
-            self.projected.push((result.clone(), paid));
-        }
+        let paid = fund(result.result(), inputs).ok_or(None)?;
+        inputs.extend_from_slice(&paid);
+        self.projected.push((result.clone(), paid));
         Ok(result)
     }
 }

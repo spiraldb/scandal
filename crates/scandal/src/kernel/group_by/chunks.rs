@@ -11,11 +11,11 @@ use vortex_array::optimizer::ArrayOptimizer;
 
 /// Push a region slice or selection through to the codes. Execute them
 /// once for both grouping and gathering, sharing computed values across slices.
-pub(super) fn prepare(
+pub(super) fn prepare<E: From<vortex_error::VortexError>>(
     key: ArrayRef,
     ctx: &mut ExecutionCtx,
-    values: &mut Values<'_>,
-) -> VortexResult<ArrayRef> {
+    values: &mut Values<'_, E>,
+) -> Result<ArrayRef, E> {
     if key.is::<Constant>()
         || (key.is_canonical() && !crate::kernel::project::contains_scalar_fn(&key))
     {
@@ -36,7 +36,7 @@ pub(super) fn prepare(
         let chunks = parts
             .iter_chunks()
             .map(|c| prepare(c.clone(), ctx, values))
-            .collect::<VortexResult<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, E>>()?;
         if let [only] = chunks.as_slice() {
             return Ok(only.clone());
         }
