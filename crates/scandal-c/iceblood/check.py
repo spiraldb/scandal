@@ -179,7 +179,7 @@ def check_expressions(directory):
     compare("i, COALESCE(STRLEN(s), -1)", "ORDER BY i", "project=coalesce 2 bytes col 1:s int -1")
     compare("i, CASE WHEN s IS NULL THEN -1 WHEN STRLEN(s) = 0 THEN 4 ELSE 9 END", "ORDER BY i",
             "project=cases 2 isnull col 1:s int -1 eq bytes col 1:s int 0 int 4 int 9")
-    compare("i, STRLEN(s) IN (2, 3, NULL)", "ORDER BY i", "project=in 2 1 bytes col 1:s int 2 int 3")
+    compare("i, STRLEN(s) IN (2, 3, NULL)", "ORDER BY i", "project=or in 2 0 bytes col 1:s int 2 int 3 nullbool")
     compare("i, i + 1", "ORDER BY i", "project=add col 1:i int 1")
 
 
