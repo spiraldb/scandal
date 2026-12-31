@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::pages::{PageRangePlanner, SparseChunkReader};
-use crate::shredded_pack::{count_arrow_leaves, import_arrow_to_vortex, nested_pages};
+use crate::shredded_pack::{count_arrow_leaves, import_node, nested_pages};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef as ArrowArray, RecordBatch};
 use arrow_schema::{DataType, FieldRef};
@@ -24,11 +24,11 @@ use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::offset_index::PageLocation;
 use scandal::plan::{Buffer, Cell, ColumnPlan as Plan, PhysicalPath, Step};
+use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray};
 use vortex_buffer::BitBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
@@ -193,15 +193,6 @@ impl Pack {
             .collect::<VortexResult<_>>()?;
         Ok(window.plan(inputs, self.chunks.clone(), &[]))
     }
-
-    fn import(&self, batch: &RecordBatch) -> VortexResult<ArrayRef> {
-        import_arrow_to_vortex(
-            Arc::clone(descend(batch, self.depth)),
-            &self.field,
-            &self.dtype,
-            &self.footer.session,
-        )
-    }
 }
 
 struct Window {
@@ -268,7 +259,12 @@ impl Window {
             })
             .collect();
         let plan = Plan::array(rows, pack.dtype.clone(), batch, move |batch| {
-            pack.import(&batch)
+            import_node(
+                Arc::clone(descend(&batch, pack.depth)),
+                &pack.field,
+                &pack.dtype,
+                &pack.footer.session,
+            )
         });
         (plan, flags)
     }

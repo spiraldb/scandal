@@ -252,11 +252,10 @@ impl ParquetPageData {
         } else {
             array
         };
-        let array = if array.dtype() == dtype {
-            array
+        if array.dtype() == dtype {
+            Ok(array)
         } else {
-            array.cast(dtype.clone())?
-        };
-        scandal::session::import_array(array, ctx)
+            array.cast(dtype.clone())
+        }
     }
 }

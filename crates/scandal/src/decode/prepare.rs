@@ -10,7 +10,7 @@ use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd}
 use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
 use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
 use vortex_array::stats::{Stat, StatsProviderExt};
-use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBufferMut};
+use vortex_buffer::{Alignment, ByteBufferMut};
 
 /// Share boundary values and cut only the piecewise run indices.
 pub(crate) fn split_runs(
@@ -180,38 +180,25 @@ pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
     detach(array, ctx, Detach::Canonical)
 }
 
-/// Import values from a decoder that has no allocator hook. ScanDAL-owned
-/// decoders allocate directly in the session and never need this copy.
-pub fn import_array(array: ArrayRef, ctx: &ExecutionCtx) -> VortexResult<ArrayRef> {
-    if ctx.allocator().ptr_eq(BufferAllocatorRef::static_ref()) {
-        return Ok(array);
-    }
-    detach(array, &mut ctx.clone(), Detach::Import)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Detach {
     Canonical,
     Encoded,
-    Import,
 }
 
 fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult<ArrayRef> {
-    // Constants (including all-null validity) serialize an inline scalar
-    // on demand. There is no backing buffer to replace.
-    if mode != Detach::Canonical && array.is::<Constant>() {
-        return Ok(array);
-    }
-    let mut array = match array.dtype() {
-        _ if mode != Detach::Canonical => array,
-        DType::Utf8(_) | DType::Binary(_) => array
+    let mut array = match (mode, array.dtype()) {
+        // Constants serialize an inline scalar on demand.
+        (Detach::Encoded, _) if array.is::<Constant>() => return Ok(array),
+        (Detach::Encoded, _) => array,
+        (Detach::Canonical, DType::Utf8(_) | DType::Binary(_)) => array
             .execute::<VarBinViewArray>(ctx)?
             .compact_buffers(ctx)?
             .into_array(),
-        DType::List(..) => {
+        (Detach::Canonical, DType::List(..)) => {
             list_from_list_view(array.execute::<ListViewArray>(ctx)?, ctx)?.into_array()
         }
-        _ => array.execute::<Canonical>(ctx)?.into_array(),
+        (Detach::Canonical, _) => array.execute::<Canonical>(ctx)?.into_array(),
     };
     if !array.slots().is_empty() {
         let children = array
@@ -249,7 +236,7 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult
         } else {
             bytes.len().saturating_add(padding + FILTER_SLACK_BYTES)
         };
-        if mode == Detach::Import || bytes.backing_capacity() > detached {
+        if bytes.backing_capacity() > detached {
             *b = vortex_array::buffer::BufferHandle::new_host(
                 ByteBufferMut::copy_from_aligned_in(
                     bytes.as_slice(),

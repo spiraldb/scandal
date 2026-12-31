@@ -1,6 +1,5 @@
 //! ScanDAL scalar functions for Vortex sessions.
 
-pub use crate::decode::prepare::import_array;
 use crate::expr::Utf8PrefixIn;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;

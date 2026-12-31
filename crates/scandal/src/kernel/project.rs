@@ -9,7 +9,6 @@ use vortex_array::matcher::Matcher;
 use vortex_array::{ArrayEq, ArrayRef, ArraySlots, Canonical, EqMode, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
-use vortex_functions::list_sum::ListSum;
 use vortex_functions::list_transform::ListTransform;
 
 pub(crate) fn contains_scalar_fn(arr: &ArrayRef) -> bool {
@@ -58,10 +57,6 @@ pub fn execute_with(
     values: &mut dyn FnMut(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Evaluated>,
 ) -> VortexResult<ArrayRef> {
     let arr = if arr.is::<AnyScalarFn>() {
-        // Vortex finishes its grouped list accumulator without an execution context.
-        let grouped = arr
-            .as_opt::<ScalarFn>()
-            .is_some_and(|sf| sf.scalar_fn().is::<ListSum>());
         // Give ListTransform the actual list before it chooses its layout.
         let stepped = if let Some(sf) = arr.as_opt::<ScalarFn>()
             && sf.scalar_fn().is::<ListTransform>()
@@ -74,12 +69,7 @@ pub fn execute_with(
         } else {
             None
         };
-        let result = stepped.unwrap_or(arr).execute_until::<NonScalarFn>(ctx)?;
-        if grouped {
-            crate::session::import_array(result, ctx)?
-        } else {
-            result
-        }
+        stepped.unwrap_or(arr).execute_until::<NonScalarFn>(ctx)?
     } else {
         arr
     };

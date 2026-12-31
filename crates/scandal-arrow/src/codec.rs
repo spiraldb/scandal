@@ -8,10 +8,10 @@ use arrow_ipc::CompressionType;
 use arrow_schema::{DataType, Field, FieldRef};
 use lz4_flex::frame::FrameDecoder;
 use scandal::plan::{ColumnPlan as Plan, Handles, Span};
-use scandal::session::{import_array, read_frame};
+use scandal::session::read_frame;
+use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::memory::MemorySessionExt;
-use vortex_array::{ArrayRef, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -90,26 +90,8 @@ impl Column {
         session: &VortexSession,
         owned: bool,
     ) -> VortexResult<ArrayRef> {
-        self.import(
-            self.array(bytes, &session.allocator(), owned)?,
-            field,
-            session,
-        )
-    }
-
-    /// Hand the array built from this column to Vortex.
-    pub fn import(
-        &self,
-        array: ArrowArray,
-        field: &Field,
-        session: &VortexSession,
-    ) -> VortexResult<ArrayRef> {
-        let array = session.arrow().from_arrow_array(array, field)?;
-        if self.ty.is_decimal() {
-            // Vortex narrows these to the width of their precision.
-            return import_array(array, &session.create_execution_ctx());
-        }
-        Ok(array)
+        let array = self.array(bytes, &session.allocator(), owned)?;
+        session.arrow().from_arrow_array(array, field)
     }
 }
 

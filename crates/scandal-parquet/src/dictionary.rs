@@ -14,7 +14,6 @@ use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
 use scandal::kernel::FILTER_SLACK_BYTES;
 use scandal::plan::{Buffer, Cell, ColumnPlan, Span, Step};
-use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::builtins::ArrayBuiltins;
@@ -141,7 +140,6 @@ impl Dictionary {
             output.as_nonnullable(),
         );
         let allocator = session.allocator();
-        let session = session.clone();
         let values = ColumnPlan::read_entries(ty.clone(), page, move |page| {
             let mut array =
                 if PageLayout::classify(column.physical_type(), column.type_length(), &target)
@@ -150,13 +148,12 @@ impl Dictionary {
                     ParquetDictDecoder::decode_eager_values(&page, &column, &target, &allocator)?
                 } else {
                     let (bytes, n) = ParquetDictDecoder::dictionary_payload(&page)?;
-                    let array = decode_payload(
+                    decode_payload(
                         &column,
                         &target.as_nonnullable(),
                         Encoding::PLAIN,
                         PageValues::required(bytes.clone(), n),
-                    )?;
-                    scandal::session::import_array(array, &session.create_execution_ctx())?
+                    )?
                 };
             if array.dtype() != &ty {
                 array = array.cast(ty.clone())?;

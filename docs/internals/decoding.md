@@ -33,6 +33,6 @@ When elements are needed, late materialization repeats in element space. Pushed-
 
 ## Limitations
 
-Waiting for every overlapping stretch to finish filtering can delay a stretch whose trailing projected page crosses into its neighbour; we accept that wait to share the decode. Single-pass dictionary expansion requires non-null entries and codes, so pages with nulls use the ordinary decode path. Direct Zstd inflation applies only to non-nullable `PLAIN` pages where every row survives. With a custom host allocator, ScanDAL copies buffers from third-party decoders without an allocator hook into host memory.
+Waiting for every overlapping stretch to finish filtering can delay a stretch whose trailing projected page crosses into its neighbour; we accept that wait to share the decode. Single-pass dictionary expansion requires non-null entries and codes, so pages with nulls use the ordinary decode path. Direct Zstd inflation applies only to non-nullable `PLAIN` pages where every row survives. When a decoder allocates its own buffers, we pass them on unchanged and count them against the scan budget.
 
 Source: [`coverage.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/coverage.rs), [`dict_filter.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/dict_filter.rs), [`destination/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination), [`decode/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/decode).

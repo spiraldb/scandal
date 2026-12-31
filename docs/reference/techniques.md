@@ -100,5 +100,5 @@ ScanDAL shares these optimizations across formats and query engines (hosts); whi
 | Technique | What it does | When it doesn't help | Where |
 | --- | --- | --- | --- |
 | Deadlock-free memory borrowing | Lets scans share a memory budget while each scan's oldest unfinished row range can borrow past it to avoid deadlock. | Oversized pages or post-handoff queues. | [Memory](../internals/memory.md) |
-| Session allocation | Allocates pages, codes and values together so compatible output can borrow page storage. The host may reuse idle blocks by size and alignment. | External decoders without allocator hooks require an import for custom allocators. | [Memory](../internals/memory.md) |
+| Session allocation | Allocates pages, codes and values together so compatible output can borrow page storage. The host may reuse idle blocks by size and alignment. | Buffers allocated by outside decoders pass through unchanged and count against the scan budget. | [Memory](../internals/memory.md) |
 | Buffer compaction | Compacts sparse post-filter pages, out-of-line string-view buffers, and coalesced gaps once a row-position (`Gather`) stream closes. | High selectivity or open `Gather` streams. | [Positions](../internals/positions.md), [`prepare.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/decode/prepare.rs) |
