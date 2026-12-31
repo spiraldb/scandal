@@ -602,36 +602,29 @@ impl Scheduler {
             .saturating_sub(self.io.link.flying())
     }
 
-    // A reader gets first refusal on its next pull. For other seats,
-    // defer a switch while downstream work covers moving and landing a
-    // read. Queued wants count towards coverage only for the frontier.
+    // A worker with decode work ready defers a refill while the stock
+    // and the reads on their way cover moving over and landing a read.
     // An empty take always retries without the preference.
-    fn stay(&self, last: Option<Role>, next: Role) -> bool {
-        let Some(last) = last else { return false };
-        if last == next || self.workers == 1 {
+    fn stay(&self, last: Option<Role>) -> bool {
+        let stock = self.scan.stock();
+        if last != Some(Role::Cpu) || self.workers == 1 || stock == 0 {
             return false;
         }
-        let stock = self.scan.stock();
-        let moving = self.movement.load(Relaxed);
         let (turn, read) = self.cover();
-        let queued = self.io.count.load(Acquire);
         let draining = |n: usize, cost: u64| cost.saturating_mul(n as u64) / self.workers as u64;
-        let output = draining(self.output.len(), self.host.load(Relaxed));
-        let ready = draining(stock, turn).saturating_add(output);
-        let flights = draining(self.io.link.flying(), read);
-        let delay = self.io.link.mean_ns().saturating_add(moving);
-        match last {
-            Role::Cpu if stock != 0 => {
-                let incoming = flights.saturating_add(draining(queued, read));
-                ready.saturating_add(incoming) >= delay
-            }
-            Role::Frontier => {
-                !self.front.is_empty()
-                    && queued < self.need()
-                    && ready.saturating_add(flights) >= delay
-            }
-            _ => false,
-        }
+        [
+            draining(stock, turn),
+            draining(self.output.len(), self.host.load(Relaxed)),
+            draining(self.io.link.flying(), read),
+            draining(self.io.count.load(Acquire), read),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+            >= self
+                .io
+                .link
+                .mean_ns()
+                .saturating_add(self.movement.load(Relaxed))
     }
 
     // Refill together when demand exceeds queued spans. A bound can stop the next stretch.
@@ -654,7 +647,7 @@ impl Scheduler {
             && (!idle || self.io.link.flying() > 0
                 || (wants > 0 && self.io.memory.available() > 0 && self.io.has_subscriber()))
         {
-            if !idle && self.stay(last, Role::Frontier) {
+            if !idle && self.stay(last) {
                 return false;
             }
             if self.need() <= wants {
