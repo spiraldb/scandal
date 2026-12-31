@@ -87,11 +87,12 @@
 +    pub scandal_small: bool = false,
 +    pub scandal_validate: bool = false,
      pub field_id: i32,
-@@ -234,2 +237,3 @@
+@@ -234,2 +237,4 @@
  pub struct ScanSpec {
++    pub scandal_count: bool = false,
 +    pub scandal_filters: Vec<str> = [],
      pub columns: Vec<Column>,
-@@ -1082,2 +1086,5 @@
+@@ -1082,2 +1087,5 @@
  pub fn ScanOptions.takes(o: ScanOptions, s: Shortcut) -> bool {
 +    // Joined winners, complete groups and sort elimination require additional
 +    // scan guarantees. Keep these operations in the executor.
@@ -210,7 +211,11 @@
 -            read.limit_exact = n
 +            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
-@@ -1177 +1197,230 @@
+@@ -737,2 +757,3 @@
+     read.totals = opt.takes(.Totals)
++    read.scandal_count = read.totals && prog.totals_ok && prog.summed.len() == 0
+     read.members = move sets
+@@ -1177 +1198,230 @@
  }
 +
 +/// Bind expressions before compiling the pipeline, while all consumers still name
