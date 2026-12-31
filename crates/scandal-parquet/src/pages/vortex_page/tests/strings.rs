@@ -94,86 +94,34 @@ fn byte_order_checks_each_length_and_utf8() -> VortexResult<()> {
 }
 
 #[test]
-fn plain_like_keeps_matches_inside_values() -> VortexResult<()> {
-    let session = new_scan_session();
-    initialize_session(&session);
-    let mut ctx = ExecutionCtx::new(session);
-    let rows = ["skip", "", "ab", "c", "abcabc", "é\0\0", "\0\0\0", "xyz"];
-    let payload = plain_byte_array_bytes(&rows.map(str::as_bytes));
-    let mut data = ParquetPageData::new(
-        payload,
-        Encoding::PLAIN,
-        PhysicalType::BYTE_ARRAY,
-        0,
-        rows.len(),
-    );
-    data.slice_offset = 1;
-    let selected = &rows[1..rows.len() - 1];
-    let array = ParquetPage::try_new(data, DType::Utf8(Nullability::NonNullable), selected.len())?
-        .cast(DType::Utf8(Nullability::Nullable))?
-        .optimize_ctx(&ctx)?;
-    assert!(array.dtype().is_nullable());
-    for needle in ["abc", "é", "\0\0\0", "b\x01", "xyz", "c"] {
-        let pattern =
-            ConstantArray::new(format!("%{needle}%").as_str(), selected.len()).into_array();
-        for negated in [false, true] {
-            let result = ParquetPage::like(
-                array.as_opt::<ParquetPage>().unwrap(),
-                &pattern,
-                LikeOptions {
-                    negated,
-                    case_insensitive: false,
-                },
-                &mut ctx,
-            )?
-            .unwrap();
-            let actual = result
-                .execute::<BoolArray>(&mut ctx)?
-                .to_mask_fill_null_false(&mut ctx)?;
-            let expected: Mask = selected
-                .iter()
-                .map(|s| s.contains(needle) ^ negated)
-                .collect();
-            assert_eq!(actual, expected);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn plain_lengths_respect_slices_and_validate_selected_strings() -> VortexResult<()> {
+fn plain_slices_validate_selected_strings() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(test_session());
     let bytes = plain_byte_array_bytes(&[b"skip", b"", "é".as_bytes(), &[b'x'; 128], &[0xff]]);
-    let page = |bytes, ty, start, len| {
-        let mut data = ParquetPageData::new(bytes, Encoding::PLAIN, PhysicalType::BYTE_ARRAY, 0, 5);
-        data.slice_offset = start;
-        ParquetPage::try_new(data, ty, len)
-    };
-    let mut lengths = |array: ArrayRef| -> VortexResult<_> {
-        let page = array
-            .as_opt::<ParquetPage>()
-            .ok_or_else(|| vortex_err!("expected Parquet page"))?;
-        let values = ParquetPage::byte_length(page, &mut ctx)?
-            .ok_or_else(|| vortex_err!("missing PLAIN length kernel"))?;
-        Ok(values
-            .execute::<PrimitiveArray>(&mut ctx)?
-            .as_slice::<u64>()
-            .to_vec())
+    let mut decode = |bytes, ty: &DType, rows| {
+        ParquetPageData::new(bytes, Encoding::PLAIN, PhysicalType::BYTE_ARRAY, 0, 5)
+            .decode(ty, rows, None, &mut ctx)
     };
     let text = DType::Utf8(Nullability::Nullable);
-    assert_eq!(
-        lengths(page(bytes.clone(), text.clone(), 1, 3)?)?,
-        [0, 2, 128]
-    );
-    assert!(lengths(page(bytes.clone(), text, 4, 1)?).is_err());
+    let strings = decode(bytes.clone(), &text, 1..4)?;
+    assert!(decode(bytes.clone(), &text, 4..5).is_err());
     let binary = DType::Binary(Nullability::NonNullable);
-    assert_eq!(lengths(page(bytes.clone(), binary.clone(), 4, 1)?)?, [1]);
-    assert!(lengths(page(bytes.slice(..bytes.len() - 1), binary, 4, 1)?).is_err());
+    let raw = decode(bytes.clone(), &binary, 4..5)?;
+    assert!(decode(bytes.slice(..bytes.len() - 1), &binary, 4..5).is_err());
+    let strings = strings.execute::<VarBinViewArray>(&mut ctx)?;
+    assert_eq!(strings.bytes_at(0).as_slice(), b"");
+    assert_eq!(strings.bytes_at(1).as_slice(), "é".as_bytes());
+    assert_eq!(strings.bytes_at(2).as_slice(), &[b'x'; 128]);
+    assert_eq!(
+        raw.execute::<VarBinViewArray>(&mut ctx)?
+            .bytes_at(0)
+            .as_slice(),
+        &[0xff]
+    );
     Ok(())
 }
 
 #[test]
-fn optional_string_kernels_rank_the_slice_in_the_page() -> VortexResult<()> {
+fn optional_string_slice_starts_on_a_null() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(test_session().with_allocator(BufferAllocatorRef::new(Global)));
     let field = Type::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
         .build()
@@ -213,42 +161,10 @@ fn optional_string_kernels_rank_the_slice_in_the_page() -> VortexResult<()> {
             }
         };
         let data = ParquetPageData::from_page(page, &column)?;
-        let array = ParquetPage::try_new(data, ty.clone(), 6)?
-            .slice(1..5)?
-            .optimize_ctx(&ctx)?;
-        let page = array.as_opt::<ParquetPage>().unwrap();
-        let pattern = ConstantArray::new("%y%", 4).into_array();
-        let like = ParquetPage::like(
-            page,
-            &pattern,
-            LikeOptions {
-                negated: true,
-                case_insensitive: false,
-            },
-            &mut ctx,
-        )?
-        .unwrap();
-        let lengths = ParquetPage::byte_length(page, &mut ctx)?.unwrap();
-        let levels = array.validity()?.execute_mask(4, &mut ctx)?.to_bit_buffer();
-        for a in [&like, &lengths] {
-            let bits = a.validity()?.execute_mask(4, &mut ctx)?.to_bit_buffer();
-            assert_ne!(bits.inner().as_ptr(), levels.inner().as_ptr());
-            assert_eq!(bits, levels);
-            assert_eq!(
-                a.validity()?.execute_mask(4, &mut ctx)?,
-                Mask::from_iter([false, true, false, true])
-            );
-        }
+        let array = data.decode(&ty, 1..5, None, &mut ctx)?;
         assert_eq!(
-            lengths
-                .execute::<PrimitiveArray>(&mut ctx)?
-                .as_slice::<u64>(),
-            &[0, 1, 0, 2]
-        );
-        assert_eq!(
-            like.execute::<BoolArray>(&mut ctx)?
-                .to_mask_fill_null_false(&mut ctx)?,
-            Mask::from_iter([false, true, false, false])
+            array.validity()?.execute_mask(4, &mut ctx)?,
+            Mask::from_iter([false, true, false, true])
         );
         assert!(array.execute_scalar(0, &mut ctx)?.is_null());
         assert_eq!(

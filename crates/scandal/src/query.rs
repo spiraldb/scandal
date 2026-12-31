@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::fields::ScanMasks;
 use crate::kernel::unnest::Expansion;
 use crate::kernel::{AccumulatorSet, RowSet};
-use crate::plan::{AggRequest, Decode, Emit, UnnestSpec};
+use crate::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 
@@ -391,33 +391,4 @@ pub(crate) fn integer_storage(dtype: &DType) -> bool {
         || dtype
             .as_extension_opt()
             .is_some_and(|ext| ext.storage_dtype().is_int())
-}
-
-impl BoundQuery {
-    pub(crate) fn decodes(&self) -> Vec<Decode> {
-        (0..self.columns.len()).map(|i| self.decode(i)).collect()
-    }
-
-    /// Tests and byte lengths can read a page as it is stored.
-    fn decode(&self, i: usize) -> Decode {
-        let column = &self.columns[i];
-        let mut tests = self
-            .conditions
-            .iter()
-            .filter(|t| t.input.columns.contains(&i))
-            .peekable();
-        // Row tests take independent selections, possibly in several
-        // stretches. Give them addressable values from one decode.
-        if tests.peek().is_some() {
-            return if tests.all(|t| t.page_test().is_some()) {
-                Decode::Bytes
-            } else {
-                Decode::Default
-            };
-        }
-        match self.output() {
-            Output::Project(e) if column.reads_byte_length(e) => Decode::Bytes,
-            _ => Decode::Default,
-        }
-    }
 }

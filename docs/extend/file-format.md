@@ -338,7 +338,7 @@ Every reader must uphold four invariants that ScanDAL trusts at query time:
 
 ## Going further
 
-A [`Codec`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) decodes selected values straight into the output with [`Destination`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/mod.rs). When the scan asks for a page to test, the codec can return the page as it is encoded instead, as a Vortex array type of the format's own. The kernels that you register for that type then filter and compare values without decoding the page first. [`ParquetPage`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/pages/vortex_page/mod.rs) is the example to follow.
+A [`Codec`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) decodes selected values straight into the output with [`Destination`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/mod.rs). For Parquet value pages, the codec decodes the selected values before the scan evaluates expressions. A dictionary column exposes its entries and codes separately, so the scan can test each entry once.
 
 Under nullable structs, a child [`ZoneTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) excludes ancestor nulls unless you call `ZoneTable::including_parent_nulls` (as in Parquet). If a nullable struct's validity is repeated across descendant streams, pass those relative paths to [`ColumnPlan::struct_flags`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/file.rs) so ScanDAL reads flags from a projected child.
 

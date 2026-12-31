@@ -13,8 +13,8 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{
-    Cell, Children, ColumnPlan, Cuts, Decode, ErasedCodec, Fact, FieldMapping, FieldOrdinal,
-    FieldPath, FieldZones, Inputs, Opened, Order, Piece, Plan, SchemaEvolution, Shape, Step,
+    Cell, Children, ColumnPlan, Cuts, ErasedCodec, Fact, FieldMapping, FieldOrdinal, FieldPath,
+    FieldZones, Inputs, Opened, Order, Piece, Plan, SchemaEvolution, Shape, Step,
 };
 
 type Mapping = [FieldMapping];
@@ -310,14 +310,13 @@ impl ErasedCodec for Convert {
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.inner.open_erased(part, layout, inputs)
     }
-    fn decode_projected(
+    fn decode_erased(
         &self,
         run: &[Piece<Opened, RowSet>],
-        decode: Decode,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         project_array(
-            self.inner.decode_projected(run, decode, ctx)?,
+            self.inner.decode_erased(run, ctx)?,
             &self.target,
             &self.fields,
             ctx,

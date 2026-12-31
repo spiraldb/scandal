@@ -22,7 +22,7 @@ use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterProperties;
 use parquet::file::serialized_reader::SerializedPageReader;
 use scandal::session::new_scan_session;
-use scandal_parquet::bench::{ParquetDictDecoder, ParquetPage, ParquetPageData};
+use scandal_parquet::bench::{ParquetDictDecoder, ParquetPageData};
 use scandal_parquet::initialize_session;
 use vortex_array::arrays::DictArray;
 use vortex_array::dtype::{DType, Nullability, PType};
@@ -152,13 +152,7 @@ impl Column {
                     .unwrap()
                     .into_array()
             } else {
-                ParquetPage::try_new(data, ty, PAGE)
-                    .unwrap()
-                    .filter(rows.clone())
-                    .unwrap()
-                    .execute::<Canonical>(ctx)
-                    .unwrap()
-                    .into_array()
+                data.decode(&ty, 0..PAGE, Some(rows), ctx).unwrap()
             };
             let options = ArrowExportOptions::default().with(CompactBuffers(compact));
             output.push(

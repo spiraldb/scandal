@@ -6737,7 +6737,6 @@ dependencies = [
  "bytes",
  "crc32fast",
  "divan",
- "memchr",
  "parking_lot 0.12.5",
  "parquet",
  "scandal",

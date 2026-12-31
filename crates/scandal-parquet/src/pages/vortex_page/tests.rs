@@ -23,28 +23,22 @@ use scandal::plan::{Children, ColumnPlan, Plan, RowSet};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::DictArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::arrays::filter::FilterArray;
-use vortex_array::arrays::slice::SliceArray;
 use vortex_array::arrays::{
-    BoolArray, ConstantArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
+    BoolArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
 };
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
 use vortex_array::memory::MemorySessionExt;
-use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::stats::{Precision, Stat, StatsProviderExt};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_err};
-use vortex_functions::byte_length::ByteLengthKernel;
-use vortex_functions::like::{LikeKernel, LikeOptions};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::decode::{PageAccumulator, PageLayout};
-use super::{PageValues, ParquetPage, ParquetPageData, initialize_session};
+use super::{PageValues, ParquetPageData, initialize_session};
 use crate::dictionary::CodeRun;
 use crate::metadata::ParquetSchemaMap;
 use crate::pages::PlainDecoder;
@@ -130,66 +124,58 @@ fn bit_packed_codes(bit_width: u8, codes: &[u32]) -> Bytes {
 }
 
 #[test]
-fn plain_i32_execute_filter_take_slice() -> VortexResult<()> {
+fn plain_i32_dense_masked_and_sliced() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(test_session());
     let src = [10_i32, 20, 30, 40, 50, 60];
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let data = ParquetPageData::new(
-        plain_i32_bytes(&src),
-        Encoding::PLAIN,
-        PhysicalType::INT32,
-        0,
-        src.len(),
-    );
-    let words = data.payload.as_ptr().cast::<i32>();
-    let page = ParquetPage::try_new(data, dtype.clone(), src.len())?;
-
-    // Dense execute
-    let dense = page
-        .clone()
-        .execute::<Canonical>(&mut ctx)?
-        .into_primitive();
+    let bytes = plain_i32_bytes(&src);
+    let words = bytes.as_ptr().cast::<i32>();
+    let data = ParquetPageData::new(bytes, Encoding::PLAIN, PhysicalType::INT32, 0, src.len());
+    let dense = data
+        .decode(&dtype, 0..src.len(), None, &mut ctx)?
+        .execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(dense.as_slice::<i32>(), &src);
     if cfg!(target_endian = "little") && words.is_aligned() {
         assert_eq!(dense.as_slice::<i32>().as_ptr(), words);
     }
 
     // Filter AllFalse -> empty
-    let empty = FilterArray::try_new(page.clone(), Mask::AllFalse(src.len()))?
-        .into_array()
-        .execute::<Canonical>(&mut ctx)?;
+    let empty = data.decode(
+        &dtype,
+        0..src.len(),
+        Some(&Mask::AllFalse(src.len())),
+        &mut ctx,
+    )?;
     assert_eq!(empty.len(), 0);
     assert_eq!(empty.dtype(), &dtype);
 
     // Filter AllTrue -> all
-    let all = FilterArray::try_new(page.clone(), Mask::AllTrue(src.len()))?
-        .into_array()
-        .execute::<Canonical>(&mut ctx)?
-        .into_primitive();
+    let all = data
+        .decode(
+            &dtype,
+            0..src.len(),
+            Some(&Mask::AllTrue(src.len())),
+            &mut ctx,
+        )?
+        .execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(all.as_slice::<i32>(), &src);
 
     // Filter Values
     let mask = Mask::from_buffer(BitBuffer::from_iter([
         true, false, true, false, false, true,
     ]));
-    let filtered = FilterArray::try_new(page.clone(), mask)?
-        .into_array()
-        .execute::<Canonical>(&mut ctx)?
-        .into_primitive();
+    let filtered = data
+        .decode(&dtype, 0..src.len(), Some(&mask), &mut ctx)?
+        .execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(filtered.as_slice::<i32>(), &[10, 30, 60]);
 
-    // Slice (O(1) offset/len) -> chained Slice -> Filter
-    let sliced = SliceArray::new(page, 1..5).into_array();
-    let sliced_again = SliceArray::new(sliced, 1..4).into_array();
-    let sliced_vals = sliced_again
-        .clone()
-        .execute::<Canonical>(&mut ctx)?
-        .into_primitive();
+    let sliced = data.decode(&dtype, 2..5, None, &mut ctx)?;
+    let sliced_vals = sliced.clone().execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(sliced_vals.as_slice::<i32>(), &[30, 40, 50]);
 
     // Take on sliced page
     let indices: ArrayRef = PrimitiveArray::from_iter([2_u32, 0, 2]).into_array();
-    let taken = DictArray::try_new(indices, sliced_again)?
+    let taken = DictArray::try_new(indices, sliced)?
         .into_array()
         .execute::<Canonical>(&mut ctx)?
         .into_primitive();
@@ -261,8 +247,9 @@ fn flba_decimal128_negative_and_overflow_rejection() -> VortexResult<()> {
         10,
         2,
     );
-    let page = ParquetPage::try_new(data, dtype, 2)?;
-    let dec: DecimalArray = page.execute::<Canonical>(&mut ctx)?.into_decimal();
+    let dec = data
+        .decode(&dtype, 0..2, None, &mut ctx)?
+        .execute::<DecimalArray>(&mut ctx)?;
     assert_eq!(dec.buffer::<i128>().as_slice(), &[-1_i128, 42_i128]);
 
     // Out-of-precision Decimal32 (precision 5 max is 99_999, value 100_000 must error).
@@ -274,8 +261,7 @@ fn flba_decimal128_negative_and_overflow_rejection() -> VortexResult<()> {
         0,
         2,
     );
-    let bad_page = ParquetPage::try_new(bad_data, tight_dt, 2)?;
-    assert!(bad_page.execute::<Canonical>(&mut ctx).is_err());
+    assert!(bad_data.decode(&tight_dt, 0..2, None, &mut ctx).is_err());
     Ok(())
 }
 
@@ -285,17 +271,14 @@ fn nullable_take_and_unsorted_duplicate_take() -> VortexResult<()> {
 
     // 1. Nullable Take on Decimal32 (null slot must zero-fill & pass checked_decimal)
     let dec_dt = DType::Decimal(DecimalDType::new(5, 0), Nullability::NonNullable);
-    let dec_page = ParquetPage::try_new(
-        ParquetPageData::new(
-            plain_i32_bytes(&[10, 20, 30]),
-            Encoding::PLAIN,
-            PhysicalType::INT32,
-            0,
-            3,
-        ),
-        dec_dt,
+    let dec_page = ParquetPageData::new(
+        plain_i32_bytes(&[10, 20, 30]),
+        Encoding::PLAIN,
+        PhysicalType::INT32,
+        0,
         3,
-    )?;
+    )
+    .decode(&dec_dt, 0..3, None, &mut ctx)?;
     assert!(matches!(
         dec_page.validity()?,
         vortex_array::validity::Validity::NonNullable
@@ -327,17 +310,14 @@ fn nullable_take_and_unsorted_duplicate_take() -> VortexResult<()> {
 
     // 3. Unsorted & duplicate Take on PLAIN BYTE_ARRAY
     let utf8_dt = DType::Utf8(Nullability::NonNullable);
-    let ba_page = ParquetPage::try_new(
-        ParquetPageData::new(
-            plain_byte_array_bytes(&[b"aa", b"bb", b"cc_longer_than_12"]),
-            Encoding::PLAIN,
-            PhysicalType::BYTE_ARRAY,
-            0,
-            3,
-        ),
-        utf8_dt,
+    let ba_page = ParquetPageData::new(
+        plain_byte_array_bytes(&[b"aa", b"bb", b"cc_longer_than_12"]),
+        Encoding::PLAIN,
+        PhysicalType::BYTE_ARRAY,
+        0,
         3,
-    )?;
+    )
+    .decode(&utf8_dt, 0..3, None, &mut ctx)?;
     let dup_idx: ArrayRef = PrimitiveArray::from_iter([2_u32, 0, 2, 0]).into_array();
     let taken_ba = DictArray::try_new(dup_idx, ba_page)?
         .into_array()

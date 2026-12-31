@@ -22,7 +22,6 @@ pub(crate) struct Wanted<'a> {
     pub visible: Option<&'a RowSet>,
     pub keep: Option<&'a Keep>,
     pub(crate) limit: Option<u64>,
-    pub decode: crate::plan::Decode,
     pub validity_only: bool,
     pub membership: Option<&'a Membership>,
 }

@@ -1,7 +1,5 @@
 //! Expression safety and UTF-8 prefix comparisons.
 
-use vortex_functions::like::LikeOptions;
-
 pub mod utf8_prefix_in;
 
 pub use utf8_prefix_in::{Utf8PrefixIn, Utf8PrefixInOptions, next_utf8_prefix};
@@ -30,15 +28,4 @@ pub(crate) fn infallible_cast(node: &BoundExpression) -> bool {
 /// Hoisting an expression must not expose errors on previously guarded rows.
 pub(crate) fn is_infallible_expr(expr: &BoundExpression) -> bool {
     is_infallible_node(expr) && expr.children().iter().all(is_infallible_expr)
-}
-
-/// A case-sensitive substring that can be searched verbatim in UTF-8 bytes.
-pub fn like_substring(options: LikeOptions, pattern: &str) -> Option<&str> {
-    if options.case_insensitive {
-        return None;
-    }
-    pattern
-        .strip_prefix('%')?
-        .strip_suffix('%')
-        .filter(|s| !s.is_empty() && !s.contains(['%', '_', '\\']))
 }

@@ -18,7 +18,6 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::{get_item, pack, root};
-use vortex_functions::byte_length::ByteLength;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::list_length::ListLength;
 use vortex_functions::list_transform::{ListTransform, ListTransformOptions};
@@ -135,14 +134,6 @@ impl Field {
                 }
             })
             .collect()
-    }
-
-    pub(crate) fn reads_byte_length(&self, expr: &BoundExpression) -> bool {
-        (expr.is::<ByteLength>() && self.matches(expr.child(0)))
-            || expr
-                .children()
-                .iter()
-                .any(|child| self.reads_byte_length(child))
     }
 
     /// Every use of this list only asks which elements are null.

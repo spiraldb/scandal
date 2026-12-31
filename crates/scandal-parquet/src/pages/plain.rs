@@ -1,7 +1,6 @@
 //! PLAIN dictionary values and byte-array kernels.
 
 use bytes::Bytes;
-use memchr::memmem::Finder;
 use parquet::basic::Type as PhysicalType;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::decimal::check_precision;
@@ -9,7 +8,7 @@ use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::dtype::{DType, DecimalDType, NativeDecimalType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferAllocatorRef, BufferMut};
+use vortex_buffer::{BitBuffer, Buffer, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
@@ -476,66 +475,6 @@ impl PlainDecoder {
         }
         cursor.validate_run(cursor.offset)?;
         Ok(cursor.has_non_inlined)
-    }
-
-    /// Visit one length-prefixed value per present row. Nulls consume no bytes.
-    fn visit_bytes(
-        page: &PageValues,
-        check_utf8: bool,
-        mut visit: impl FnMut(Option<(usize, usize)>),
-    ) -> VortexResult<()> {
-        let mut cursor = PlainByteArrays::new(&page.bytes, check_utf8);
-        let valid = match &page.validity {
-            PageValidity::Nullable { valid, .. } => Some(valid),
-            _ => None,
-        };
-        let start = valid.map_or(page.rows.start, |v| v.count_range(0, page.rows.start));
-        for _ in 0..start {
-            cursor.advance(false)?;
-        }
-        cursor.run_start = cursor.offset;
-        for i in page.rows.clone() {
-            if valid.is_some_and(|bits| !bits.value(i)) {
-                visit(None);
-            } else {
-                let (at, _) = cursor.advance(true)?;
-                visit(Some((at, cursor.offset)));
-            }
-        }
-        cursor.validate_run(cursor.offset)
-    }
-
-    pub(super) fn plain_lengths(
-        page: &PageValues,
-        check_utf8: bool,
-        out: &mut BufferMut<u64>,
-    ) -> VortexResult<()> {
-        Self::visit_bytes(page, check_utf8, |span| {
-            out.push(span.map_or(0, |(start, end)| (end - start) as u64))
-        })
-    }
-
-    /// A hit must lie inside one value, clear of every length prefix.
-    pub(super) fn contains(
-        page: &PageValues,
-        needle: &[u8],
-        negated: bool,
-        allocator: &BufferAllocatorRef,
-    ) -> VortexResult<BitBuffer> {
-        let finder = Finder::new(needle);
-        let mut next = 0;
-        let mut result = BitBufferMut::with_capacity_in(page.rows.len(), allocator.clone());
-        Self::visit_bytes(page, true, |span| {
-            result.append(span.is_some_and(|(at, end)| {
-                if next < at {
-                    next = finder
-                        .find(&page.bytes[at..])
-                        .map_or(usize::MAX, |pos| at + pos);
-                }
-                negated ^ (next.saturating_add(needle.len()) <= end)
-            }));
-        })?;
-        Ok(result.freeze())
     }
 
     #[cfg(test)]

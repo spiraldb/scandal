@@ -710,23 +710,16 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first
-                    .codec()
-                    .decode_projected(&pieces, wanted.decode, ctx)?;
+                let array = first.codec().decode_erased(&pieces, ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(
-                    if anywhere
-                        || matches!(wanted.decode, plan::Decode::Bytes)
-                        || wanted.validity_only
-                    {
-                        array
-                    } else {
-                        array.execute::<Canonical>(ctx)?.into_array()
-                    },
-                )
+                Some(if anywhere || wanted.validity_only {
+                    array
+                } else {
+                    array.execute::<Canonical>(ctx)?.into_array()
+                })
             }
             Shape::List { .. } => self.lists(plan, *base, rows, wanted, ctx)?,
             Shape::Struct { .. } => self.fields(plan, *base, rows, wanted, ctx)?,

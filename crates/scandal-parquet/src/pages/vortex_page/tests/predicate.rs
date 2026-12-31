@@ -5,7 +5,6 @@
 #[path = "../../../../../scandal/tests/support/image.rs"]
 mod image;
 
-use super::super::predicate::PLAIN;
 use super::*;
 use crate::pages::hybrid_codes::UNPACKED;
 use scandal::plan::Emit;
@@ -13,17 +12,12 @@ use scandal::scan::{Query, Wanted};
 use scandal::seam::load;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::dtype::NativePType;
-use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use vortex_buffer::ByteBuffer;
 use vortex_expr::{Expression, col, gt, lit, not, root};
-use vortex_functions::between::{Between, BetweenOptions, StrictComparison};
 use vortex_functions::expr::is_null;
 
 #[test]
-fn scan_tests_the_page_once_before_projecting_small_batches() -> VortexResult<()> {
+fn filtered_small_batches_unpack_each_code_once() -> VortexResult<()> {
     let session = new_scan_session();
     for (dictionary, bound, domain) in [
         (true, 3, 19),
@@ -62,7 +56,6 @@ fn scan_tests_the_page_once_before_projecting_small_batches() -> VortexResult<()
             ordered: true,
             wanted: Wanted::All,
         };
-        PLAIN.set(0);
         UNPACKED.set(0);
         let out = image::scan(Arc::clone(&plan), query, &session, setup, |_, r| {
             Ok(ByteBuffer::from(
@@ -85,96 +78,7 @@ fn scan_tests_the_page_once_before_projecting_small_batches() -> VortexResult<()
                 .eq(values.iter().flatten().copied().filter(|&v| v > bound))
         );
         let present = values.iter().flatten().count();
-        let read = (UNPACKED.take(), PLAIN.take());
-        let expected = if dictionary {
-            (present, 0)
-        } else {
-            (0, present)
-        };
-        assert_eq!(read, expected, "dictionary={dictionary} {bound}");
-    }
-    Ok(())
-}
-
-#[test]
-fn plain_predicates_follow_vortex_on_slices_and_selections() -> VortexResult<()> {
-    let session = new_scan_session();
-    initialize_session(&session);
-    let mut ctx = session.create_execution_ctx();
-    let values = [
-        f64::NEG_INFINITY,
-        -f64::NAN,
-        -0.0,
-        0.0,
-        1.0,
-        f64::NAN,
-        f64::INFINITY,
-    ];
-    let values: Vec<_> = values.into_iter().cycle().take(139).collect();
-    let bytes = values
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect::<Vec<_>>();
-    let data = ParquetPageData::new(
-        bytes.into(),
-        Encoding::PLAIN,
-        PhysicalType::DOUBLE,
-        -1,
-        values.len(),
-    );
-    let reference = PrimitiveArray::from_iter(values).into_array();
-    let page = ParquetPage::try_new(data, reference.dtype().clone(), reference.len())?;
-    for stride in [1, 3] {
-        let select = Mask::from_iter((0..131).map(|i| i % stride == 0));
-        let rows = |a: &ArrayRef| a.slice(3..134)?.filter(select.clone());
-        let page = rows(&page)?.optimize_ctx(&ctx)?;
-        let reference = rows(&reference)?
-            .execute::<PrimitiveArray>(&mut ctx)?
-            .into_array();
-        let bound = |v: f64| ConstantArray::new(v, page.len()).into_array();
-        for order in [
-            FloatOrder::TotalOrder,
-            FloatOrder::Canonical,
-            FloatOrder::ZerosEqual,
-            FloatOrder::Ieee754,
-        ] {
-            let test = |array: ArrayRef, ctx: &mut ExecutionCtx| {
-                Compare::try_new(
-                    bound(-0.0),
-                    array,
-                    CompareOperator::Lt,
-                    CompareMode::new(order),
-                )?
-                .into_array()
-                .execute::<BoolArray>(ctx)?
-                .to_mask_fill_null_false(ctx)
-            };
-            PLAIN.set(0);
-            assert_eq!(
-                test(page.clone(), &mut ctx)?,
-                test(reference.clone(), &mut ctx)?
-            );
-            assert_eq!(PLAIN.take(), 131);
-        }
-        let range = |array: ArrayRef, ctx: &mut ExecutionCtx| {
-            Between::try_new(
-                array,
-                bound(-0.0),
-                bound(1.0),
-                BetweenOptions {
-                    lower_strict: StrictComparison::Strict,
-                    upper_strict: StrictComparison::NonStrict,
-                },
-            )?
-            .into_array()
-            .execute::<BoolArray>(ctx)?
-            .to_mask_fill_null_false(ctx)
-        };
-        PLAIN.set(0);
-        assert_eq!(range(page.clone(), &mut ctx)?, range(reference, &mut ctx)?);
-        if stride == 1 {
-            assert_eq!(PLAIN.take(), page.len());
-        }
+        assert_eq!(UNPACKED.take(), if dictionary { present } else { 0 });
     }
     Ok(())
 }
@@ -301,8 +205,8 @@ fn an_empty_dictionary_does_not_make_nulls() -> VortexResult<()> {
     Ok(())
 }
 
-/// One optional INT32 page with the given declared type.
-fn plain_page(values: &[Option<i32>], dtype: DType) -> VortexResult<ArrayRef> {
+/// One optional INT32 page.
+fn plain_page(values: &[Option<i32>]) -> VortexResult<ParquetPageData> {
     let n = values.len();
     let valid = BitBuffer::from_iter(values.iter().map(Option::is_some));
     let mut bytes = vec![((n.div_ceil(8) << 1) | 1) as u8];
@@ -313,7 +217,7 @@ fn plain_page(values: &[Option<i32>], dtype: DType) -> VortexResult<ArrayRef> {
         .build()
         .unwrap();
     let column = ColumnDescriptor::new(Arc::new(node), 1, 0, ColumnPath::from("x"));
-    let data = ParquetPageData::from_page(
+    ParquetPageData::from_page(
         Page::DataPageV2 {
             buf: bytes.into(),
             num_values: n as u32,
@@ -326,91 +230,54 @@ fn plain_page(values: &[Option<i32>], dtype: DType) -> VortexResult<ArrayRef> {
             statistics: None,
         },
         &Arc::new(column),
-    )?;
-    ParquetPage::try_new(data, dtype, n)
-}
-
-fn equals(
-    array: ArrayRef,
-    bound: ConstantArray,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<BoolArray> {
-    Compare::try_new(
-        array,
-        bound.into_array(),
-        CompareOperator::Eq,
-        CompareMode::new(FloatOrder::TotalOrder),
-    )?
-    .into_array()
-    .execute(ctx)
+    )
 }
 
 #[test]
-fn narrow_and_nullable_plain_pages_compare_like_their_values() -> VortexResult<()> {
-    let session = new_scan_session();
-    initialize_session(&session);
-    let mut ctx = session.create_execution_ctx();
-    macro_rules! check {
-        ($t:ty) => {{
-            let dtype = DType::Primitive(<$t>::PTYPE, Nullability::Nullable);
-            let mut values: Vec<_> = (0..79).map(|i| (i % 5 != 0).then_some(i % 7)).collect();
-            for outside in [false, true] {
-                if outside {
-                    // An unselected value may be outside the declared type.
-                    values[1] = Some(1 << 20);
-                }
-                let page = plain_page(&values, dtype.clone())?;
-                let keep = Mask::from_iter((0..values.len()).map(|i| i != 1 && i % 3 != 0));
-                let bound = ConstantArray::new(3 as $t, keep.true_count());
-                PLAIN.set(0);
-                let rows = page.filter(keep.clone())?.optimize_ctx(&ctx)?;
-                let got = equals(rows, bound, &mut ctx)?;
-                // Values outside the type leave the page to the ordinary decoder.
-                let tested = if outside {
-                    0
-                } else {
-                    values.iter().flatten().count()
-                };
-                assert_eq!(PLAIN.take(), tested);
-                let kept = values.iter().zip(keep.iter()).filter(|(_, k)| *k);
-                let kept: Vec<_> = kept.map(|(v, _)| *v).collect();
-                assert_eq!(
-                    got.validity()?.execute_mask(kept.len(), &mut ctx)?,
-                    Mask::from_iter(kept.iter().map(Option::is_some))
-                );
-                assert_eq!(
-                    got.to_mask_fill_null_false(&mut ctx)?,
-                    Mask::from_iter(kept.iter().map(|v| *v == Some(3)))
-                );
-                if outside {
-                    let whole = ConstantArray::new(3 as $t, values.len());
-                    assert!(equals(page, whole, &mut ctx).is_err());
-                }
+fn narrow_nullable_plain_pages_check_selected_values() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(test_session());
+    for ty in [PType::I8, PType::U8, PType::I16, PType::U16] {
+        let dtype = DType::Primitive(ty, Nullability::Nullable);
+        let mut values: Vec<_> = (0..79).map(|i| (i % 5 != 0).then_some(i % 7)).collect();
+        for outside in [false, true] {
+            if outside {
+                values[1] = Some(1 << 20);
             }
-        }};
+            let page = plain_page(&values)?;
+            let keep = Mask::from_iter((0..values.len()).map(|i| i != 1 && i % 3 != 0));
+            let rows = page.decode(&dtype, 0..values.len(), Some(&keep), &mut ctx)?;
+            let kept = values.iter().zip(keep.iter()).filter(|(_, k)| *k);
+            assert_eq!(rows.len(), keep.true_count());
+            for (i, (expected, _)) in kept.enumerate() {
+                assert_eq!(
+                    rows.execute_scalar(i, &mut ctx)?
+                        .as_primitive()
+                        .as_::<i32>(),
+                    *expected
+                );
+            }
+            if outside {
+                assert!(
+                    page.decode(&dtype, 0..values.len(), None, &mut ctx)
+                        .is_err()
+                );
+            }
+        }
     }
-    check!(i8);
-    check!(u8);
-    check!(i16);
-    check!(u16);
     Ok(())
 }
 
 #[test]
 fn a_selected_null_in_a_required_column_is_an_error() -> VortexResult<()> {
-    let session = new_scan_session();
-    initialize_session(&session);
-    let mut ctx = session.create_execution_ctx();
+    let mut ctx = ExecutionCtx::new(test_session());
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let page = plain_page(&[None, Some(5), Some(6)], dtype)?;
-    for bound in [Scalar::from(5i32), Scalar::from(Some(5i32))] {
-        let bound = |n| ConstantArray::new(bound.clone(), n);
-        assert!(equals(page.clone(), bound(3), &mut ctx).is_err());
-        let rows = page
-            .filter(Mask::from_iter([false, true, true]))?
-            .optimize_ctx(&ctx)?;
-        let hits = equals(rows, bound(2), &mut ctx)?.to_mask_fill_null_false(&mut ctx)?;
-        assert_eq!(hits, Mask::from_iter([true, false]));
-    }
+    let page = plain_page(&[None, Some(5), Some(6)])?;
+    assert!(page.decode(&dtype, 0..3, None, &mut ctx).is_err());
+    let keep = Mask::from_iter([false, true, true]);
+    let rows = page.decode(&dtype, 0..3, Some(&keep), &mut ctx)?;
+    assert_eq!(
+        rows.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>(),
+        &[5, 6]
+    );
     Ok(())
 }

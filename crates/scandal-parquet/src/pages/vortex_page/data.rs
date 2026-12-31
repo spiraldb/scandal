@@ -8,17 +8,11 @@ use parquet::column::page::Page;
 use parquet::schema::types::ColumnDescPtr;
 #[cfg(test)]
 use parquet::schema::types::{ColumnDescriptor, ColumnPath, Type};
-use std::fmt::{self, Display, Formatter};
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
-use vortex_array::dtype::Nullability;
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayEq, ArrayHash, EqMode};
-use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef, ByteBuffer};
+use vortex_buffer::{BitBuffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Levels {
     Required,
     RleV1,
@@ -26,17 +20,11 @@ enum Levels {
     RleV2 { bytes: usize, present: usize },
 }
 
-/// Per-array metadata and payload owned by [`super::ParquetPage`].
-#[derive(Clone, Debug)]
+/// A single page and its schema for decoding tests and benchmarks.
 pub struct ParquetPageData {
-    pub(crate) payload: Bytes,
-    pub(crate) encoding: Encoding,
+    pub(super) values: PageValues,
+    pub(super) encoding: Encoding,
     pub(super) column: ColumnDescPtr,
-    pub(crate) page_rows: usize,
-    pub(crate) slice_offset: usize,
-    levels: Levels,
-    pub(super) validity: PageValidity,
-    values_offset: usize,
 }
 
 impl ParquetPageData {
@@ -54,7 +42,7 @@ impl ParquetPageData {
             .build()
             .unwrap();
         Self {
-            payload,
+            values: PageValues::required(payload, page_rows),
             encoding,
             column: Arc::new(ColumnDescriptor::new(
                 Arc::new(field),
@@ -62,62 +50,42 @@ impl ParquetPageData {
                 0,
                 ColumnPath::from("value"),
             )),
-            page_rows,
-            slice_offset: 0,
-            levels: Levels::Required,
-            validity: PageValidity::NonNullable(page_rows),
-            values_offset: 0,
         }
     }
 
-    pub(crate) fn sliced(mut self, extra_offset: usize) -> Self {
-        self.slice_offset += extra_offset;
-        self
-    }
-}
-
-impl Display for ParquetPageData {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "encoding={:?}, phys={:?}, rows={}, slice_offset={}, bytes={}",
-            self.encoding,
-            self.column.physical_type(),
-            self.page_rows,
-            self.slice_offset,
-            self.payload.len()
-        )
-    }
-}
-
-impl ArrayHash for ParquetPageData {
-    fn array_hash<H: Hasher>(&self, state: &mut H, _accuracy: EqMode) {
-        self.levels.hash(state);
-        self.payload.hash(state);
-        (self.encoding as i32).hash(state);
-        (self.column.physical_type() as i32).hash(state);
-        self.column.type_length().hash(state);
-        self.page_rows.hash(state);
-        self.slice_offset.hash(state);
-    }
-}
-
-impl ArrayEq for ParquetPageData {
-    fn array_eq(&self, other: &Self, _accuracy: EqMode) -> bool {
-        self.encoding == other.encoding
-            && self.column.physical_type() == other.column.physical_type()
-            && self.column.type_length() == other.column.type_length()
-            && self.page_rows == other.page_rows
-            && self.slice_offset == other.slice_offset
-            && self.payload == other.payload
-            && self.levels == other.levels
-    }
-}
-
-impl ParquetPageData {
     pub fn from_page(page: Page, column: &ColumnDescPtr) -> VortexResult<Self> {
+        Ok(Self {
+            encoding: page.encoding(),
+            column: Arc::clone(column),
+            values: PageValues::from_page(page, column)?,
+        })
+    }
+
+    pub(crate) fn into_values(self, rows: Range<usize>) -> VortexResult<PageValues> {
+        self.values.select(rows)
+    }
+}
+
+/// A page with its levels opened once, also used by the nested level reader.
+/// The slice is in logical rows. Physical values are ranked from row zero.
+#[derive(Clone)]
+pub(crate) struct PageValues {
+    pub bytes: Bytes,
+    pub validity: PageValidity,
+    pub rows: Range<usize>,
+}
+
+impl PageValues {
+    pub(crate) fn required(bytes: Bytes, n: usize) -> Self {
+        Self {
+            bytes,
+            validity: PageValidity::NonNullable(n),
+            rows: 0..n,
+        }
+    }
+
+    pub(crate) fn from_page(page: Page, column: &ColumnDescPtr) -> VortexResult<Self> {
         let page_rows = usize::try_from(page.num_values())?;
-        let encoding = page.encoding();
         let required = column.max_def_level() == 0;
         vortex_ensure!(
             column.max_rep_level() == 0 && (0..=1).contains(&column.max_def_level()),
@@ -170,39 +138,22 @@ impl ParquetPageData {
                 (buf, levels)
             }
         };
-        let mut bytes = payload.clone();
+        let mut bytes = payload;
         let validity = levels.decode(&mut bytes, page_rows)?;
         Ok(Self {
-            values_offset: payload.len() - bytes.len(),
+            bytes,
             validity,
-            payload,
-            encoding,
-            column: Arc::clone(column),
-            page_rows,
-            slice_offset: 0,
-            levels,
+            rows: 0..page_rows,
         })
     }
 
-    pub(super) fn values(&self, len: usize) -> VortexResult<PageValues> {
-        self.clone().into_values(0..len)
-    }
-
-    pub(crate) fn into_values(self, rows: Range<usize>) -> VortexResult<PageValues> {
+    pub(crate) fn select(mut self, rows: Range<usize>) -> VortexResult<Self> {
         vortex_ensure!(
-            rows.start <= rows.end
-                && self
-                    .slice_offset
-                    .checked_add(rows.end)
-                    .is_some_and(|end| end <= self.page_rows),
+            rows.start <= rows.end && rows.end <= self.validity.logical_len(),
             "Invalid Parquet page slice"
         );
-        let rows = self.slice_offset + rows.start..self.slice_offset + rows.end;
-        Ok(PageValues {
-            bytes: self.payload.slice(self.values_offset..),
-            validity: self.validity,
-            rows,
-        })
+        self.rows = rows;
+        Ok(self)
     }
 }
 
@@ -238,48 +189,5 @@ impl Levels {
         );
         buf.advance(end);
         Ok(validity)
-    }
-}
-
-/// A page with its levels opened once, also used by the nested level reader.
-/// The slice is in logical rows. Physical values are ranked from row zero.
-pub(crate) struct PageValues {
-    pub bytes: Bytes,
-    pub validity: PageValidity,
-    pub rows: Range<usize>,
-}
-
-impl PageValues {
-    pub(crate) fn required(bytes: Bytes, n: usize) -> Self {
-        Self {
-            bytes,
-            validity: PageValidity::NonNullable(n),
-            rows: 0..n,
-        }
-    }
-
-    /// A validity query borrows the bitmap. Kernel results own their bits so
-    /// a small output never pins the page and the host accounts for them.
-    pub(super) fn validity(
-        &self,
-        nullability: Nullability,
-        output: Option<&BufferAllocatorRef>,
-    ) -> VortexResult<Validity> {
-        if let PageValidity::Nullable { valid, .. } = &self.validity {
-            let bits = valid.slice(self.rows.clone());
-            if bits.true_count() != bits.len() {
-                vortex_ensure!(
-                    nullability == Nullability::Nullable,
-                    "Null in required Parquet page"
-                );
-                return Ok(Validity::from(match output {
-                    Some(allocator) => {
-                        BitBufferMut::copy_from_in(&bits, allocator.clone()).freeze()
-                    }
-                    None => bits,
-                }));
-            }
-        }
-        Ok(Validity::from(nullability))
     }
 }

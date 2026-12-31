@@ -235,17 +235,12 @@ fn plain_narrow_checks_only_selected_words() -> VortexResult<()> {
                 0,
                 src.len(),
             );
-            let page = ParquetPage::try_new(
-                data,
-                DType::Primitive(ty, Nullability::NonNullable),
-                src.len(),
-            )?;
-            assert!(page.clone().execute::<Canonical>(&mut ctx).is_err());
+            let dtype = DType::Primitive(ty, Nullability::NonNullable);
+            assert!(data.decode(&dtype, 0..src.len(), None, &mut ctx).is_err());
             let mask = Mask::from_iter((0..src.len()).map(|i| i != 31));
-            let filtered = FilterArray::try_new(page, mask)?
-                .into_array()
-                .execute::<Canonical>(&mut ctx)?
-                .into_primitive();
+            let filtered = data
+                .decode(&dtype, 0..src.len(), Some(&mask), &mut ctx)?
+                .execute::<PrimitiveArray>(&mut ctx)?;
             assert_eq!(filtered.len(), 64);
             for (i, expected) in [(0, lo), (63, hi)] {
                 assert_eq!(

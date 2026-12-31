@@ -153,6 +153,6 @@ fn wrap_fixed_buffer(
                 )
             })
         }
-        other => vortex_bail!("Unsupported ParquetPage fixed dtype {other}"),
+        other => vortex_bail!("Unsupported fixed Parquet dtype {other}"),
     }
 }

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::pages::array_reader;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
+use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout, is_supported_encoding};
-use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
 use crate::pages::{PageRangePlanner, ParquetPageDecoder};
 use bytes::Bytes;
 use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
@@ -454,11 +454,8 @@ impl Codec for Pages {
         let compression = chunk.meta().compression();
         let mut codes = self.codes.then(|| CodeRun::new(selected, ctx.allocator()));
         let mut acc = None;
-        let mut retained = vec![];
-        let encoded = !self.codes && run.reads_page_bytes();
         let direct = matches!(compression, Compression::ZSTD(_))
             && chunk.column.max_def_level() == 0
-            && !encoded
             && (matches!(layout, PageLayout::ByteArray { .. })
                 || (cfg!(target_endian = "little")
                     && matches!(layout, PageLayout::Fixed4 | PageLayout::Fixed8)));
@@ -484,14 +481,10 @@ impl Codec for Pages {
             let decoded = opened
                 .head
                 .decode(&opened.raw, chunk.data_start, compression)?;
-            let page = ParquetPageData::from_page(decoded, &chunk.column)?;
             let from = usize::try_from(rows.start)?;
-            if encoded {
-                retained.push(Ok((page.sliced(from), mask)));
-                continue;
-            }
             let filter = (!mask.all_true()).then_some(&mask);
-            let page = page.into_values(from..from + mask.len())?;
+            let page =
+                PageValues::from_page(decoded, &chunk.column)?.select(from..from + mask.len())?;
             if let Some(codes) = &mut codes {
                 codes.append(&page, filter)?;
                 continue;
@@ -504,9 +497,6 @@ impl Codec for Pages {
             }
             acc.get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()))
                 .append_page(&page, filter)?;
-        }
-        if encoded {
-            return chunk.promote(ParquetPage::run(retained, &chunk.dtype)?);
         }
         if let Some(codes) = codes {
             return codes.finish(&self.dtype);

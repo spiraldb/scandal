@@ -1,4 +1,4 @@
-//! Differential tests comparing native `ParquetPageDecoder` bit-for-bit
+//! Differential tests comparing native page decoding bit-for-bit
 //! against `parquet-rs` across `PLAIN`, `RLE_DICTIONARY`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`,
 //! `UNCOMPRESSED`/`SNAPPY`/`ZSTD`, required/optional-all-valid/nullable, and `1%`/`10%`/`50%`/`100%`
 //! `RowSet` selectivities (`#152`).
@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::SparseChunkReader;
 use super::array_reader::PooledColumnPageReader;
-use super::vortex_page::{ParquetPage, ParquetPageData, initialize_session};
+use super::vortex_page::{ParquetPageData, initialize_session};
 use crate::chunk::uses_dictionary;
 use crate::dictionary::CodeRun;
 use crate::metadata::pq_err;
@@ -58,7 +58,7 @@ fn optional_column() -> ColumnDescPtr {
     ))
 }
 
-/// Exercise the array, slice and filter on the actual pages requested by each fixture.
+/// Decode the selected rows on the actual pages requested by each fixture.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn read_pages(
     allocator: &BufferAllocatorRef,
@@ -130,8 +130,7 @@ pub(super) fn read_pages(
             let ty = DType::Primitive(PType::U32, dtype.nullability());
             DictArray::try_new(codes.finish(&ty)?, values.clone().unwrap())?.into_array()
         } else {
-            let array = ParquetPage::try_new(data, dtype.clone(), n)?;
-            array.slice(window)?.filter(mask)?
+            data.decode(dtype, window, Some(&mask), &mut ctx)?
         });
     }
     Ok(ChunkedArray::try_new(pieces, dtype.clone())?

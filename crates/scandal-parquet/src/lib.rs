@@ -45,7 +45,7 @@ pub use pages::vortex_page::initialize_session;
 #[doc(hidden)]
 pub mod bench {
     pub use crate::pages::ParquetDictDecoder;
-    pub use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
+    pub use crate::pages::vortex_page::ParquetPageData;
     use vortex_array::{ArrayRef, dtype::DType};
     use vortex_buffer::BufferAllocatorRef;
     use vortex_error::VortexResult;

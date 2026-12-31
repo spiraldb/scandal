@@ -204,18 +204,23 @@ impl PageAccumulator {
 }
 
 impl ParquetPageData {
-    pub(super) fn decode(
+    pub fn decode(
         &self,
         dtype: &DType,
         rows: Range<usize>,
         mask: Option<&Mask>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let selected = mask.map_or(rows.len(), Mask::true_count);
+        vortex_ensure!(
+            mask.is_none_or(|mask| mask.len() == rows.len()),
+            "Selection length does not match the page slice"
+        );
+        let mask = mask.filter(|mask| !mask.all_true());
+        let page = self.values.clone().select(rows)?;
+        let selected = mask.map_or(page.rows.len(), Mask::true_count);
         if selected == 0 {
             return Ok(Canonical::empty(dtype).into_array());
         }
-        let page = self.clone().into_values(rows)?;
         let allocator = ctx.allocator();
         if self.encoding == Encoding::PLAIN {
             let layout = PageLayout::classify(

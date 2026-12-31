@@ -3,7 +3,6 @@
 
 pub mod array_reader;
 pub mod buffer_pool;
-mod compare;
 pub mod decompress;
 pub mod dict;
 pub mod hybrid_codes;
