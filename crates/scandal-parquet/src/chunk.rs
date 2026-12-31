@@ -455,7 +455,8 @@ impl Codec for Pages {
         let chunk = &self.chunk;
         let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
         let compression = chunk.meta().compression();
-        let encoded = self.codes && run.iter().all(|piece| piece.mask.all_true());
+        // Ordinary scans append into one output and release each page immediately.
+        let encoded = self.codes && run.prefer_encoded() && run.all_selected();
         let mut code_pages = Vec::new();
         let mut codes = (self.codes && !encoded).then(|| CodeRun::new(selected, ctx.allocator()));
         let mut acc = None;
