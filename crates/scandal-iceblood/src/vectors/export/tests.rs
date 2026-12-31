@@ -13,7 +13,7 @@ use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::{
-    ConstantArray, DictArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
+    BoolArray, ConstantArray, DictArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
 };
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::scalar::Scalar;
@@ -295,5 +295,27 @@ fn borrowed_dictionary_retains_host_buffers_until_release() {
         assert!(buffers.iter().all(|&(p, n)| tracked(p, n)));
         scandal_iceblood_release(h);
         assert!(buffers.iter().all(|&(p, n)| !tracked(p, n)));
+    }
+}
+
+#[test]
+fn physical_and_negated_booleans_share_integer_validity() {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = session.create_execution_ctx();
+    let b = BoolArray::from_iter([Some(true), None, Some(false)]).into_array();
+    let input = StructArray::from_fields(&[("b", b.clone())])
+        .unwrap()
+        .into_array();
+    let negated = crate::descriptor::project(b"not col 1:b", input.dtype()).unwrap();
+    let rows = StructArray::from_fields(&[("b", b), ("negated", input.apply(&negated).unwrap())])
+        .unwrap()
+        .into_array();
+    let out = super::batch(rows, 2, false, None, &mut ctx).unwrap();
+    for (column, expected) in out.iter().zip([[1, 0], [0, 1]]) {
+        let Values::Nullable(data, valid) = column else {
+            panic!()
+        };
+        assert_eq!(valid.as_slice(), &[0b101]);
+        assert_eq!([data[0], data[2]], expected);
     }
 }

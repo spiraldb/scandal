@@ -3,7 +3,7 @@ pub(crate) mod dictionary;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{
-    Constant, ExtensionArray, PrimitiveArray, StructArray, VarBinViewArray,
+    BoolArray, Constant, ExtensionArray, PrimitiveArray, StructArray, VarBinViewArray,
 };
 use vortex_array::dtype::{DType, NativePType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -64,6 +64,21 @@ impl Values {
                     return Self::pack_rows(array, ctx, true, |i| valid.value(i));
                 }
                 return Self::pack(array, ctx);
+            }
+            DType::Bool(_) => {
+                let values = array.execute::<BoolArray>(ctx)?;
+                let valid = values.validity()?.execute_mask(values.len(), ctx)?;
+                let mut out = BufferMut::with_capacity_in(values.len(), ctx.allocator().clone());
+                let bits = values.into_bit_buffer();
+                for i in 0..bits.len() {
+                    out.push(i64::from(bits.value(i)));
+                }
+                return Ok(Self::signed(
+                    out.freeze(),
+                    valid.all_true(),
+                    |i| valid.value(i),
+                    ctx,
+                ));
             }
             DType::Primitive(..) => 1,
             DType::Extension(ext) if ext.is::<Timestamp>() => {
@@ -175,10 +190,22 @@ impl Values {
         let Self::Int(data) = result else {
             vortex_bail!("null unsigned 64-bit values unsupported");
         };
+        Ok(Self::signed(data, false, |i| valid.value(i), ctx))
+    }
+
+    fn signed(
+        data: Buffer<i64>,
+        all_valid: bool,
+        valid: impl Fn(usize) -> bool,
+        ctx: &ExecutionCtx,
+    ) -> Self {
+        if all_valid {
+            return Self::Int(data);
+        }
         let mut words =
             BufferMut::with_capacity_in(data.len().div_ceil(64), ctx.allocator().clone());
-        Self::append_validity(&mut words, data.len(), |i| valid.value(i));
-        Ok(Self::Nullable(data, words.freeze()))
+        Self::append_validity(&mut words, data.len(), valid);
+        Self::Nullable(data, words.freeze())
     }
 
     fn append_validity(words: &mut BufferMut<u64>, len: usize, valid: impl Fn(usize) -> bool) {

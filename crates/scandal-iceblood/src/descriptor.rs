@@ -104,6 +104,28 @@ impl<'a> Reader<'a> {
         Ok(n)
     }
 
+    // COALESCE is associative. Collect its leaves before constructing CASE
+    // so a nested first argument is never copied into both branches recursively.
+    fn coalesce_args(
+        &mut self,
+        depth: usize,
+        expected: Option<&DType>,
+        args: &mut Vec<Expression>,
+    ) -> VortexResult<()> {
+        vortex_ensure!(depth < 100, "expression too deep");
+        let n = self.arity()?;
+        vortex_ensure!(n > 0, "empty coalesce");
+        for _ in 0..n {
+            if let Some(rest) = self.wire.strip_prefix(b"coalesce ") {
+                self.wire = rest;
+                self.coalesce_args(depth + 1, expected, args)?;
+            } else {
+                args.push(self.node(depth + 1, expected)?);
+            }
+        }
+        Ok(())
+    }
+
     fn node(&mut self, depth: usize, expected: Option<&DType>) -> VortexResult<Expression> {
         vortex_ensure!(depth < 100, "expression too deep");
         let op = self.token()?;
@@ -127,21 +149,20 @@ impl<'a> Reader<'a> {
                 return try_nested_case_when(pairs, Some(self.node(next, expected)?));
             }
             "coalesce" => {
-                let n = self.arity()?;
-                vortex_ensure!(n > 0, "empty coalesce");
                 let mut args = Vec::new();
-                for _ in 1..n {
-                    args.push(self.node(next, expected)?);
+                self.coalesce_args(depth, expected, &mut args)?;
+                let fallback = args.pop().ok_or_else(|| vortex_err!("empty coalesce"))?;
+                if args.is_empty() {
+                    return Ok(fallback);
                 }
-                let mut value = self.node(next, expected)?;
-                for arg in args.into_iter().rev() {
-                    value = if value.as_opt::<Literal>().is_some_and(|s| !s.is_null()) {
-                        fill_null(arg, value)
-                    } else {
-                        case_when(is_null(arg.clone()), value, arg)
-                    };
+                if args.len() == 1 && fallback.as_opt::<Literal>().is_some_and(|s| !s.is_null()) {
+                    return Ok(fill_null(args.remove(0), fallback));
                 }
-                return Ok(value);
+                let pairs = args
+                    .into_iter()
+                    .map(|arg| (vortex_expr::is_not_null(arg.clone()), arg))
+                    .collect();
+                return try_nested_case_when(pairs, Some(fallback));
             }
             "in" => {
                 let n = self.arity()?;
@@ -277,6 +298,25 @@ mod tests {
     use vortex_array::{IntoArray, VortexSessionExecute};
     use vortex_error::VortexResult;
     use vortex_expr::{ArrayExprExt, Expression, proto::ExprSerializeProtoExt};
+
+    #[test]
+    fn left_nested_coalesce_has_the_same_encoding_as_flat() -> VortexResult<()> {
+        let input = StructArray::from_fields(&[(
+            "i",
+            PrimitiveArray::from_option_iter([None, Some(1_i64)]).into_array(),
+        )])?;
+        let nested = format!(
+            "{}col 1:i{}",
+            "coalesce 2 ".repeat(30),
+            " col 1:i".repeat(30)
+        );
+        let flat = format!("coalesce 31{}", " col 1:i".repeat(31));
+        assert_eq!(
+            project(nested.as_bytes(), input.dtype())?.serialize_proto()?,
+            project(flat.as_bytes(), input.dtype())?.serialize_proto()?
+        );
+        Ok(())
+    }
 
     #[test]
     fn nested_projection_round_trips_with_binary_literals_and_unsigned_inputs() -> VortexResult<()>
