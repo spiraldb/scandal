@@ -144,6 +144,15 @@ def check_distinct_text(directory):
         if actual != expected or (weighted_rows is not None and counts["weighted_rows"] != weighted_rows):
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
 
+    # With no empty string in the file, mapping NULL to '' would add a second key.
+    path = pathlib.Path(directory) / "distinct_nulls.parquet"
+    query(args.native, "COPY (SELECT * FROM (VALUES ('a'), ('a'), (NULL), (NULL)) t(s)) "
+                       f"TO '{path}' (FORMAT PARQUET)")
+    sql = f'SELECT COUNT(DISTINCT s) FROM "{path}"'
+    actual, counts = query(args.patched, sql, "distinct nulls", expected_files=[path.name])
+    if int(actual.splitlines()[-1]) != 1 or counts["weighted_rows"] != 4:
+        raise AssertionError(f"expected one non-null histogram key: {actual!r}, {counts}")
+
 
 def check_expressions(directory):
     # Exercise equal byte lengths, repeated long values, and Unicode case mappings.
