@@ -7,7 +7,8 @@ mod image;
 
 use super::*;
 use crate::pages::hybrid_codes::UNPACKED;
-use scandal::plan::{AggRequest, Emit};
+use scandal::kernel::RowSet;
+use scandal::plan::{AggRequest, Cell, Directory, Emit, Plan};
 use scandal::scan::{Query, Wanted};
 use scandal::seam::load;
 use vortex_array::arrays::StructArray;
@@ -285,19 +286,17 @@ fn a_selected_null_in_a_required_column_is_an_error() -> VortexResult<()> {
 #[test]
 fn grouped_count_keeps_compressed_dictionary_codes_packed() -> VortexResult<()> {
     let session = new_scan_session();
-    let mut expected = [0u64; 18];
+    let key = |i: usize| {
+        if i.is_multiple_of(19) {
+            17
+        } else if i % 128 < 64 {
+            0
+        } else {
+            i % 17
+        }
+    };
     let values = (0..4096)
-        .map(|i| {
-            let key = if i % 19 == 0 {
-                17
-            } else if i % 128 < 64 {
-                0
-            } else {
-                i % 17
-            };
-            expected[key] += 1;
-            (key != 17).then(|| format!("mobile model {key}"))
-        })
+        .map(|i| (key(i) != 17).then(|| format!("mobile model {}", key(i))))
         .collect::<Vec<_>>();
     let batch =
         RecordBatch::try_from_iter([("x", Arc::new(StringArray::from(values)) as ArrowArrayRef)])
@@ -315,54 +314,63 @@ fn grouped_count_keeps_compressed_dictionary_codes_packed() -> VortexResult<()> 
             let start = s.offset as usize;
             Ok(ByteBuffer::from(bytes.slice(start..start + s.len as usize)))
         })?;
-        let query = Query {
-            rows: None,
-            filter: None,
-            emit: Emit::grouped_aggregate(
-                vec![col("x").bind(plan.dtype())?],
-                vec![AggRequest::row_count()],
-            )?,
-            ordered: false,
-            wanted: Wanted::All,
-        };
-        let setup = image::Setup {
-            sources: image::one(b"counts"),
-            ..Default::default()
-        };
-        UNPACKED.set(0);
-        let out = image::scan(Arc::clone(&plan), query, &session, setup, |_, r| {
-            Ok(ByteBuffer::from(
-                bytes.slice(r.start as usize..r.end as usize),
-            ))
-        })?;
-        assert_eq!(UNPACKED.take(), 0);
-        let mut ctx = session.create_execution_ctx();
-        let mut got = [0u64; 18];
-        for batch in out.batches {
-            let rows = batch.array.execute::<StructArray>(&mut ctx)?;
-            for i in 0..rows.len() {
-                let key = rows
-                    .unmasked_field(0)
-                    .execute_scalar(i, &mut ctx)?
-                    .as_utf8()
-                    .value()
-                    .map_or(17, |s| {
-                        s.as_str()
-                            .strip_prefix("mobile model ")
-                            .unwrap()
-                            .parse::<usize>()
-                            .unwrap()
-                    });
-                got[key] += rows
-                    .unmasked_field(1)
-                    .execute_scalar(i, &mut ctx)?
-                    .as_primitive()
-                    .as_opt::<u64>()
-                    .unwrap()
-                    .unwrap();
+        let plan = Arc::clone(plan.as_ref());
+        // A table opens its files during the scan, so it may turn out to have deletes.
+        let table = Directory::plan(plan.dtype().clone(), vec![cell]);
+        let first = Cell::ready(RowSet::from_range(0..3));
+        let deletes = Plan::deleting(Arc::clone(&plan), first)?;
+        for (plan, deleted) in [(plan, 0), (Arc::new(table), 0), (Arc::new(deletes), 3)] {
+            let query = Query {
+                rows: None,
+                filter: None,
+                emit: Emit::grouped_aggregate(
+                    vec![col("x").bind(plan.dtype())?],
+                    vec![AggRequest::row_count()],
+                )?,
+                ordered: false,
+                wanted: Wanted::All,
+            };
+            let setup = image::Setup {
+                sources: image::one(b"counts"),
+                ..Default::default()
+            };
+            UNPACKED.set(0);
+            let out = image::scan(plan, query, &session, setup, |_, r| {
+                Ok(ByteBuffer::from(
+                    bytes.slice(r.start as usize..r.end as usize),
+                ))
+            })?;
+            assert_eq!(UNPACKED.take() == 0, deleted == 0);
+            let mut ctx = session.create_execution_ctx();
+            let mut got = [0u64; 18];
+            for batch in out.batches {
+                let rows = batch.array.execute::<StructArray>(&mut ctx)?;
+                for i in 0..rows.len() {
+                    let key = rows
+                        .unmasked_field(0)
+                        .execute_scalar(i, &mut ctx)?
+                        .as_utf8()
+                        .value()
+                        .map_or(17, |s| {
+                            s.as_str()
+                                .strip_prefix("mobile model ")
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap()
+                        });
+                    got[key] += rows
+                        .unmasked_field(1)
+                        .execute_scalar(i, &mut ctx)?
+                        .as_primitive()
+                        .as_opt::<u64>()
+                        .unwrap()
+                        .unwrap();
+                }
             }
+            let mut expected = [0u64; 18];
+            (deleted..4096).for_each(|i| expected[key(i)] += 1);
+            assert_eq!(got, expected);
         }
-        assert_eq!(got, expected);
     }
     Ok(())
 }

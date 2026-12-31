@@ -745,8 +745,7 @@ impl Program {
         (self.query.rows.is_none()
             && self.limit == u64::MAX
             && self.query.top.is_none()
-            && self.query.conditions.is_empty()
-            && !self.query.deletes
+            && self.query.conditions.len() == usize::from(self.query.deletes)
             && (key.is_root() || key.pure_field_path().is_some())
             && key.dtype() == &self.query.columns[*index].dtype
             && !requests.is_empty()
