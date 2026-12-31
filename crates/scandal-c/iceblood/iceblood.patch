@@ -1,6 +1,6 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,35 @@
+@@ -5,2 +5,36 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
@@ -10,6 +10,7 @@
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
 +    fn sc_project(h: u64, name: [u8]) -> i32 = "ibsc_project"
 +    fn sc_place(h: u64) -> i32 = "ibsc_place"
++    fn sc_first(h: u64, rows: u64) -> i32 = "ibsc_first"
 +    fn sc_only(h: u64, rows: [u64]) -> i32 = "ibsc_only"
 +    fn sc_member(h: u64, i: u64, bytes: [u8]) -> i32 = "ibsc_member"
 +    fn sc_contains(h: u64, i: u64, literal: [u8]) -> i32 = "ibsc_contains"
@@ -146,6 +147,13 @@
  priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> Option<scan.ScanOrder> {
 +    if !scandal_can_prune(p) { return .None }
      let .Some(l) = wanted_order(p) else { return .None }
+@@ -715,5 +734,5 @@
+         if by_line(p, read, ids) is .Some(n) {
+             read.in_order = true
+             read.brief = true
+-            read.limit_exact = n
++            read.limit_exact = if scandal_can_prune(p) { n } else { 0 }
+         }
 --- a/pkg/exec/extreme_bar.blood
 +++ b/pkg/exec/extreme_bar.blood
 @@ -10,2 +10,3 @@
