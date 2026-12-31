@@ -20,19 +20,15 @@ priv fn scandal_can_group(spec: ScanSpec) -> bool {
         col.inside != .Some(true) && !is_filtered(spec, 0)
 }
 
-/// The compiled program consumes only cardinality. Every remaining scan
-/// predicate must be enforced by the physical bindings below.
+/// totals_ok excludes residual filters. Pruning hints need no row checks:
+/// ranges, membership literals, nonempty tests and expressions bind below.
+/// Dynamic membership and value validation still need individual rows.
 priv fn scandal_can_count(spec: ScanSpec) -> bool {
     if !spec.scandal_count || spec.members.len() > 0 || spec.order is .Some(_) || spec.brief ||
-       spec.limit_exact != 0 || spec.numbers is .Some(_) || spec.inside.len() > 0 ||
-       spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
-    // spec.either only prunes. sc_range enforces r.but, and totals_ok
-    // rules out any OR that still needs evaluation in the sink.
-    // only_counted also holds for unused inputs. This program has no column aggregates.
+       spec.limit_exact != 0 || spec.numbers is .Some(_) { return false }
     for col in spec.columns {
-        if col.scandal_validate || col.only_null || col.screened || col.screened_only ||
-           (col.holds is .Some(_) && spec.scandal_filters.len() == 0) || col.areas.len() > 0 || col.inside == .Some(true) || col.step > 0 ||
-           (col.limits is .Some(_) && col.of is .None) || (col.within.len() > 0 && !scandal_nonempty(col)) ||
+        if col.scandal_validate || col.screened || col.screened_only || col.inside == .Some(true) ||
+           col.step > 0 || (col.limits is .Some(_) && col.of is .None) ||
            (col.scandal_expr.len() > 0 && col.scandal_expr != "skip") { return false }
     }
     true
@@ -116,7 +112,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         if objstore.ScanDAL.sc_first(h, spec.limit_exact) != 0 { fail bad_table(f.url, "ScanDAL row limit failed") }
     }
     let aggregate: bool = !subset && spec.place is .None
-    let count_rows: bool = aggregate && scandal_can_count(spec) && w.sink.totals(shared, 1, .Offer)
+    let count_rows: bool = aggregate && scandal_can_count(spec)
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
         if spec.place == .Some(c) {
@@ -127,14 +123,14 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
            spec.is_made(c) || col.kind == .Float || col.wide || (col.one_of.len() > 0 && col.kind != .Str) || col.known is .Some(_) || col.nested.len() > 0 || col.scale != 0 || col.tally.len() > 0 {
             fail unsupported(f.url, "ScanDAL unsupported column ${col.name}")
         }
-        if objstore.ScanDAL.sc_project(h, col.name, if count_rows { "skip" } else { col.scandal_expr }) != 0 { fail bad_table(f.url, "ScanDAL projection failed") }
+        if objstore.ScanDAL.sc_project(h, col.name, col.scandal_expr) != 0 { fail bad_table(f.url, "ScanDAL projection failed") }
         for literal in col.one_of {
             if objstore.ScanDAL.sc_member(h, c, literal) != 0 { fail bad_table(f.url, "ScanDAL membership failed") }
         }
-        if !count_rows && col.counted && objstore.ScanDAL.sc_count_only(h, c) != 0 { fail bad_table(f.url, "ScanDAL count binding failed") }
+        if col.counted && objstore.ScanDAL.sc_count_only(h, c) != 0 { fail bad_table(f.url, "ScanDAL count binding failed") }
         if col.filled && objstore.ScanDAL.sc_nonempty(h, c) != 0 { fail bad_table(f.url, "ScanDAL nonempty filter failed") }
         // holds is a necessary literal. The complete predicate runs in sc_filter or the sink.
-        if col.holds is .Some(needle) && objstore.ScanDAL.sc_contains(h, c, needle.bytes) != 0 { fail bad_table(f.url, "ScanDAL substring failed") }
+        if !count_rows && col.holds is .Some(needle) && objstore.ScanDAL.sc_contains(h, c, needle.bytes) != 0 { fail bad_table(f.url, "ScanDAL substring failed") }
     }
     for expr in spec.scandal_filters {
         if objstore.ScanDAL.sc_filter(h, expr) != 0 { fail bad_table(f.url, "ScanDAL predicate failed") }
@@ -184,7 +180,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             }
         }
     }
-    if (count_rows || (aggregate && spec.scandal_filters.len() == 0 && scandal_can_sum(spec))) && objstore.ScanDAL.sc_request(h) != 0 {
+    if (count_rows || (aggregate && spec.scandal_filters.len() == 0 && scandal_can_sum(spec))) && objstore.ScanDAL.sc_request(h, if count_rows { 1 } else { 0 }) != 0 {
         fail bad_table(f.url, "ScanDAL totals request failed")
     }
     if objstore.ScanDAL.sc_dictionaries(h) != 0 { fail bad_table(f.url, "ScanDAL dictionary binding failed") }
@@ -273,7 +269,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         first_slice = last
         let consumed: bool = false
         for c in 0..spec.columns.len() {
-            if count_rows || spec.columns[c].scandal_expr == "skip" { continue }
+            if spec.columns[c].scandal_expr == "skip" { continue }
             if w.batch.valid[c].len() == 0 { w.batch.valid[c] = zero_words() }
             let valid: i32 = objstore.ScanDAL.sc_valid(h, c, mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS))
             if valid < 0 { fail bad_table(f.url, "ScanDAL validity failed") }
