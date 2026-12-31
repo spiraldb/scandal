@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "examples/file-format",
+    "examples/engine",
+    "examples/table-format",
     "python/scandal",
     "crates/scandal-polars",
     "crates/scandal-snappy",

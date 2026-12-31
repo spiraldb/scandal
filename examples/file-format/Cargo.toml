@@ -1,0 +1,29 @@
+[package]
+name = "tutorial-file-format"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "step5"
+required-features = ["datafusion"]
+
+[features]
+datafusion = ["dep:scandal-datafusion", "dep:datafusion", "dep:tokio", "dep:tempfile"]
+
+[dependencies]
+datafusion = { workspace = true, features = ["sql", "string_expressions"], optional = true }
+scandal = { path = "../../crates/scandal", features = ["audit"] }
+scandal-datafusion = { path = "../../crates/scandal-datafusion", optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"], optional = true }
+vortex-array.workspace = true
+vortex-buffer.workspace = true
+vortex-error.workspace = true
+vortex-expr.workspace = true
+vortex-mask.workspace = true
+vortex-session.workspace = true
+
+[lints]
+workspace = true

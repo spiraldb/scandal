@@ -7767,6 +7767,63 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tutorial-engine"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "object_store 0.14.2",
+ "parking_lot 0.12.5",
+ "parquet",
+ "scandal",
+ "scandal-parquet",
+ "tempfile",
+ "tokio",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
+name = "tutorial-file-format"
+version = "0.1.0"
+dependencies = [
+ "datafusion 56.0.0",
+ "scandal",
+ "scandal-datafusion",
+ "tempfile",
+ "tokio",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "tutorial-table-format"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "parquet",
+ "scandal",
+ "scandal-parquet",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-session",
+]
+
+[[package]]
 name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
