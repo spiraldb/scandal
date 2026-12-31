@@ -1255,6 +1255,19 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
             .collect();
         let stream = pack_lsb_stream(&expected, usize::from(bw));
 
+        let mut encoded = vec![bw];
+        encoded.extend_from_slice(&stream);
+        for rows in [0..count, 29..count - 5, 63..65] {
+            let mut bins = vec![0u64; max_val];
+            let mut oracle = bins.clone();
+            for &code in &expected[rows.clone()] {
+                oracle[code as usize] += 1;
+            }
+            super::hybrid_codes::SelectedCodes::new(&encoded, count)?
+                .histogram(rows, &mut bins)?;
+            assert_eq!(bins, oracle, "histogram width {bw}");
+        }
+
         let decoded = HybridRleDecoder::decode_u32_checked(&stream, bw, count, Some(max_val))?;
         vortex_ensure!(
             decoded.as_slice() == expected.as_slice(),

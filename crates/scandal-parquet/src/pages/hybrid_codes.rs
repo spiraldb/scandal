@@ -2,6 +2,7 @@
 //! and flat definition-level validity splitter (including single-present-run 0-alloc fast path).
 
 use std::mem::MaybeUninit;
+use std::ops::Range;
 
 use parquet::util::bit_util::BitPacking;
 #[cfg(test)]
@@ -113,7 +114,46 @@ impl<'a> SelectedCodes<'a> {
         })
     }
 
-    pub(super) fn code(&mut self, index: usize) -> VortexResult<u32> {
+    /// Count a contiguous range in physical (non-null) coordinates.
+    /// The cursor skips whole runs and touches only intersecting packed blocks.
+    pub(super) fn histogram(mut self, rows: Range<usize>, counts: &mut [u64]) -> VortexResult<()> {
+        let mut index = rows.start;
+        while index < rows.end {
+            self.advance(index)?;
+            let end = self.end.min(rows.end);
+            match self.run {
+                Run::Repeated(code) => {
+                    let bin = counts.get_mut(code as usize)
+                        .ok_or_else(|| vortex_err!("Dictionary code {code} out of bounds"))?;
+                    *bin += (end - index) as u64;
+                }
+                Run::Packed(bytes) => {
+                    let first = (index - self.start) / 32;
+                    let stride = self.width * 4;
+                    let mut skip = (index - self.start) % 32;
+                    let mut left = end - index;
+                    for bytes in bytes[first * stride..].chunks(stride) {
+                        HybridRleDecoder::unpack_block(bytes, self.width, &mut self.block);
+                        let take = left.min(32 - skip);
+                        for &code in &self.block[skip..skip + take] {
+                            let bin = counts.get_mut(code as usize)
+                                .ok_or_else(|| vortex_err!("Dictionary code {code} out of bounds"))?;
+                            *bin += 1;
+                        }
+                        left -= take;
+                        if left == 0 {
+                            break;
+                        }
+                        skip = 0;
+                    }
+                }
+            }
+            index = end;
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, index: usize) -> VortexResult<()> {
         vortex_ensure!(
             index >= self.start && index < self.count,
             "Invalid dictionary index position"
@@ -125,6 +165,11 @@ impl<'a> SelectedCodes<'a> {
             self.run = run;
             self.end += n;
         }
+        Ok(())
+    }
+
+    pub(super) fn code(&mut self, index: usize) -> VortexResult<u32> {
+        self.advance(index)?;
         match &self.run {
             Run::Repeated(value) => Ok(*value),
             Run::Packed(bytes) => {
