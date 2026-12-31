@@ -7,7 +7,7 @@ use vortex_array::arrays::{
 };
 use vortex_array::dtype::{DType, NativePType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
-use vortex_buffer::{Buffer, BufferMut, ByteBuffer};
+use vortex_buffer::{Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::{TimeUnit, Timestamp};
 
@@ -118,6 +118,12 @@ impl Values {
             PType::U8 => Ok(Self::widen::<u8>(&values, ctx)),
             PType::U16 => Ok(Self::widen::<u16>(&values, ctx)),
             PType::U32 => Ok(Self::widen::<u32>(&values, ctx)),
+            // Vortex byte_length can materialize a static buffer. Primitive
+            // arrays do not expose allocator provenance at this boundary.
+            PType::U64 if !ctx.allocator().ptr_eq(BufferAllocatorRef::static_ref()) => {
+                let lengths = ctx.allocator().copy_from(values.as_slice::<u64>());
+                Ok(Self::UInt(lengths.freeze()))
+            }
             PType::U64 => Ok(Self::UInt(values.into_buffer::<u64>())),
             PType::I64 if scale == 1 => Ok(Self::Int(values.into_buffer::<i64>())),
             PType::I64 => {
@@ -184,6 +190,8 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_array::{IntoArray, VortexSessionExecute};
     use vortex_buffer::BufferAllocatorRef;
+    use vortex_expr::{ArrayExprExt, root};
+    use vortex_functions::expr::byte_length;
     use vortex_temporal::datetime::{TimeUnit, Timestamp, TimestampOptions};
 
     #[derive(Clone, Debug, Default)]
@@ -210,6 +218,33 @@ mod tests {
             // SAFETY: ptr and layout came from the corresponding Global allocation.
             unsafe { Global.deallocate(ptr, layout) };
         }
+    }
+
+    #[test]
+    fn projected_byte_lengths_live_in_host_storage_until_release() {
+        let tracking = Tracking::default();
+        let session = scandal::session::new_scan_session()
+            .with_allocator(BufferAllocatorRef::new(tracking.clone()));
+        let mut ctx = session.create_execution_ctx();
+        let strings = VarBinViewArray::from_iter_str(["", "é", "é", "💡"]).into_array();
+        let lengths = strings.apply(&byte_length(root())).unwrap();
+        let Values::UInt(out) = Values::export(lengths, &mut ctx).unwrap() else {
+            panic!()
+        };
+        assert_eq!(out.as_slice(), &[0, 2, 2, 4]);
+        let start = out.as_ptr() as usize;
+        let end = start + size_of_val(out.as_slice());
+        let live = || {
+            tracking
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|range| range.start <= start && end <= range.end)
+        };
+        assert!(live());
+        drop(out);
+        assert!(!live());
     }
 
     #[test]

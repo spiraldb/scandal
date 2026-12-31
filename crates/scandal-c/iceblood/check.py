@@ -120,7 +120,9 @@ def unordered_groups(source):
 
 def check_lengths(directory):
     # Use Iceblood's writer so this fixture needs no Python Parquet dependency.
-    values = ["", "é", "é", "abc", "x" * 4096, "💡" * 1025]
+    # Interleave repeated long sizes, including different text of equal byte length.
+    values = ["", "é", "é", "abc", "x" * 4096, "💡" * 1025, "y" * 4097,
+              "z" * 4100, "y" * 4097, "💡" * 1025]
     rows = ", ".join(f"({i}, '{v}')" for i, v in enumerate(values))
     path = pathlib.Path(directory) / "lengths.parquet"
     query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) TO '{path}' (FORMAT PARQUET)")
