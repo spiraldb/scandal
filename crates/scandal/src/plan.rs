@@ -393,6 +393,7 @@ impl Retained {
 /// Rows are addresses. A dense node has a record at every address. A node with no shape above the
 /// struct level may overstate its rows, and its refinement says how many there are. The addresses
 /// between that and what it stated hold none.
+#[derive(Clone)]
 pub struct Plan<const ROWS: bool = true> {
     rows: u64,
     dtype: DType,
@@ -410,6 +411,7 @@ pub struct Plan<const ROWS: bool = true> {
 /// Fields and all their descendants, including refinements, cannot carry deletes.
 pub type ColumnPlan = Plan<false>;
 
+#[derive(Clone)]
 pub enum Shape<const ROWS: bool> {
     Dict {
         codes: Arc<ColumnPlan>,

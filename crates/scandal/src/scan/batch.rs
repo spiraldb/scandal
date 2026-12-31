@@ -80,6 +80,9 @@ impl Batch {
 
     /// Materialize the virtual address column only when requested by a host.
     pub fn positions(&self) -> Vec<u64> {
+        if self.rows.is_empty() {
+            return Vec::new();
+        }
         let mut ids = Vec::with_capacity(self.array.len());
         if let Some((ends, offset)) = &self.rows.runs {
             let mut i = run_index(ends, *offset);

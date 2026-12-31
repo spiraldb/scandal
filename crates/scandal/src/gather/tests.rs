@@ -222,7 +222,7 @@ fn exercise(seed: usize, with_deletes: bool) {
                     .with_store(
                         config.store.clone(),
                         Estimate::LOCAL_DISK,
-                        || 0,
+                        Arc::new(|| 0),
                         Default::default(),
                     )
                     .run(|_| Ok(vec![12, 13, 14].into()), || unreachable!())

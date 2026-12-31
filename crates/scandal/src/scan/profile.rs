@@ -1,6 +1,7 @@
 //! A poll is synchronous. Accumulate on the calling thread and publish to
 //! that seat alone on return, even if the host moves it to another thread.
 use super::Stats;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -68,9 +69,17 @@ impl WorkerTotals {
     }
 }
 
+fn indexed(name: &'static str, values: &[u64]) -> impl Iterator<Item = (Cow<'static, str>, u64)> {
+    values
+        .iter()
+        .enumerate()
+        .map(move |(i, &n)| (format!("{name}_{i}").into(), n))
+}
+
 impl Stats {
-    /// Scan counters in display order. Optional work is omitted when absent.
-    pub fn metrics(&self) -> impl Iterator<Item = (std::borrow::Cow<'static, str>, u64)> {
+    /// Counters, gauges and indexed work in display order. Omit absent
+    /// optional work and test order when there is no choice of order.
+    pub fn metrics(&self) -> impl Iterator<Item = (Cow<'static, str>, u64)> {
         [
             ("files", self.files),
             ("files_opened", self.files_opened),
@@ -101,7 +110,7 @@ impl Stats {
             .into_iter()
             .filter(|(_, n)| *n != 0),
         )
-        .map(|(name, n)| (std::borrow::Cow::Borrowed(name), n))
+        .map(|(name, n)| (Cow::Borrowed(name), n))
         .chain(
             self.filter_order
                 .iter()
@@ -109,5 +118,29 @@ impl Stats {
                 .filter(|_| self.filter_order.len() > 1)
                 .map(|(i, id)| (format!("test_{}", i + 1).into(), *id as u64)),
         )
+        .chain([
+            ("peak_bytes".into(), self.peak_bytes as u64),
+            ("debt_bytes".into(), self.debt_bytes as u64),
+            ("link_bytes_per_s".into(), self.link_bytes_per_s),
+            ("link_latency_ns".into(), self.link_latency_ns),
+            ("queued_bytes".into(), self.queued_bytes as u64),
+            ("bytes_in_flight".into(), self.bytes_in_flight as u64),
+            ("ready".into(), self.ready as u64),
+            ("bytes_bridged".into(), self.bytes_bridged),
+            ("bytes_overlapping".into(), self.bytes_overlapping),
+            ("needs_withdrawn".into(), self.needs_withdrawn),
+            ("late_rejections".into(), self.late_rejections),
+            ("max_pages_per_column".into(), self.max_pages_per_column),
+            ("files_visited".into(), self.files_visited),
+        ])
+        .chain(indexed("rows_decoded", &self.rows_decoded))
+        .chain(indexed("late_tests", &self.late_tests))
+        .chain(self.column_work.iter().enumerate().flat_map(|(i, column)| {
+            column
+                .iter()
+                .enumerate()
+                .map(move |(j, &n)| (format!("column_work_{i}_{j}").into(), n))
+        }))
+        .chain(indexed("aggregate_work", &self.aggregate_work))
     }
 }

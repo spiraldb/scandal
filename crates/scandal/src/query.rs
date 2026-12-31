@@ -20,6 +20,31 @@ use crate::fields::{Field, Fields, Input};
 use crate::scan::{Query, Wanted};
 use vortex_expr::bound::{and_collect, or_collect};
 
+impl Query {
+    /// Bind the complete request as at scan open and report its batch type.
+    pub fn dtype(self, root: &DType) -> VortexResult<DType> {
+        let (bound, _) = BoundQuery::bind(root, self)?;
+        Ok(match bound.output() {
+            Output::Project(expr) => expr.dtype().clone(),
+            Output::Unnest(expansion) => expansion
+                .projection
+                .as_ref()
+                .map_err(Clone::clone)?
+                .dtype()
+                .clone(),
+            Output::Aggregate { keys, requests } => {
+                let names =
+                    crate::kernel::group_by::group_by_field_names(keys.len(), requests.len());
+                let mut types: Vec<_> = keys.iter().map(|key| key.dtype().clone()).collect();
+                types.extend(
+                    AccumulatorSet::expected_partial_dtypes(requests).expect("checked at binding"),
+                );
+                DType::Struct(StructFields::new(names, types), Nullability::NonNullable)
+            }
+        })
+    }
+}
+
 pub(crate) enum Output {
     Project(BoundExpression),
     Unnest(Arc<Expansion>),

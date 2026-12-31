@@ -2,7 +2,8 @@
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::{ScalarFnRef, ScalarFnVTableExt};
+use vortex_expr::BoundLambda;
 use vortex_expr::bound::{compare_with_mode as bound_cmp_mode, lit as bound_lit};
 use vortex_expr::traversal::{NodeExt, Transformed, TraversalOrder};
 use vortex_functions::dynamic::{DynamicComparison, DynamicComparisonExpr};
@@ -19,6 +20,34 @@ pub(crate) fn is_dynamic(expr: &BoundExpression) -> bool {
         || expr.is::<DynamicExpression>()
         || matches!(expr.as_opt::<ListTransform>(), Some(ListTransformOptions::Bound(lambda)) if is_dynamic(lambda.body()))
         || expr.children().iter().any(is_dynamic)
+}
+
+// Vortex caches a source's current expression in the options of each use.
+// Give a reader its own caches so a stored body cannot retain an obsolete
+// dependency and form an ownership cycle.
+pub(super) fn for_reader(expr: BoundExpression) -> VortexResult<BoundExpression> {
+    if !is_dynamic(&expr) {
+        return Ok(expr);
+    }
+    expr.transform_down(|node| {
+        let function = if let Some(options) = node.as_opt::<DynamicExpression>() {
+            DynamicExpression.bind(DynamicExpressionOptions::new(options.source().clone()))
+        } else if let Some(ListTransformOptions::Bound(lambda)) = node.as_opt::<ListTransform>() {
+            list_transform(lambda, &for_reader(lambda.body().clone())?)?
+        } else {
+            return Ok(Transformed::no(node));
+        };
+        Ok(Transformed::yes(BoundExpression::try_new(
+            function,
+            node.children().iter().cloned(),
+        )?))
+    })
+    .map(Transformed::into_inner)
+}
+
+fn list_transform(lambda: &BoundLambda, body: &BoundExpression) -> VortexResult<ScalarFnRef> {
+    let function = crate::fields::mask::unbind_lambda(lambda, body)?;
+    Ok(ListTransform.bind(ListTransformOptions::Lambda(function)))
 }
 
 /// Freeze every live input, including those supplied by another source.
@@ -161,11 +190,7 @@ impl Snapshot {
         }
         if let Some(ListTransformOptions::Bound(lambda)) = node.as_opt::<ListTransform>() {
             let body = self.node(lambda.body(), advice)?;
-            let function = crate::fields::mask::unbind_lambda(lambda, &body)?;
-            return BoundExpression::try_new(
-                ListTransform.bind(ListTransformOptions::Lambda(function)),
-                children,
-            );
+            return BoundExpression::try_new(list_transform(lambda, &body)?, children);
         }
         if children.is_empty() {
             return Ok(node.clone());

@@ -6414,21 +6414,45 @@ name = "scandal-c"
 version = "0.1.0"
 dependencies = [
  "allocator-api2",
- "arrow-array 60.2.0",
- "arrow-schema 60.2.0",
- "memchr",
- "parking_lot 0.12.5",
- "parquet",
+ "bytes",
  "prost",
  "scandal",
- "scandal-parquet",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
  "vortex-functions",
  "vortex-session",
- "vortex-temporal",
+]
+
+[[package]]
+name = "scandal-c-arrow"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "scandal",
+ "scandal-c",
+ "vortex-arrow",
+ "vortex-error",
+]
+
+[[package]]
+name = "scandal-c-bundle"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "parquet",
+ "scandal",
+ "scandal-c",
+ "scandal-c-arrow",
+ "scandal-formats",
+ "tempfile",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-file",
+ "vortex-io",
+ "vortex-layout",
 ]
 
 [[package]]
@@ -6612,6 +6636,20 @@ dependencies = [
  "vortex-io",
  "vortex-layout",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-c-vectors"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "scandal",
+ "scandal-c",
+ "scandal-parquet",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-temporal",
 ]
 
 [[package]]

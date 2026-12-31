@@ -539,7 +539,7 @@ fn page_zones_rebind_both_physical_indexes() {
             .with_store(
                 Some(store.clone()),
                 scandal::scan::LinkEstimate::LOCAL_DISK,
-                || 0,
+                Arc::new(|| 0),
                 Default::default(),
             )
             .run(

@@ -205,6 +205,29 @@ impl Formats {
         }
         Ok(())
     }
+    /// Keep the selected sources in registration order, recomputing names
+    /// because a file and table can share the same stem.
+    pub fn select(&self, indices: &[usize]) -> VortexResult<Self> {
+        let mut chosen = BTreeSet::new();
+        for &index in indices {
+            vortex_ensure!(chosen.insert(index), "duplicate source index {index}");
+        }
+        let sources = self.functions()?;
+        let mut selected = Self::new();
+        for index in chosen {
+            match sources
+                .get(index)
+                .ok_or_else(|| vortex_err!("unknown source {index}"))?
+                .1
+            {
+                Source::Table(ref t) => Arc::make_mut(&mut selected.tables).push(t.clone()),
+                Source::File(ref f) => Arc::make_mut(&mut selected.readers).push(f.clone()),
+            }
+        }
+        selected.functions()?;
+        Ok(selected)
+    }
+
     pub fn all(&self) -> impl Iterator<Item = Arc<dyn FileFormat>> + '_ {
         self.readers.iter().cloned()
     }

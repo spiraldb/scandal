@@ -5,28 +5,17 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[lib]
-crate-type = ["cdylib"]
-
 [dependencies]
-memchr = "2"
-parking_lot.workspace = true
+bytes.workspace = true
 prost.workspace = true
 vortex-expr.workspace = true
 vortex-functions.workspace = true
 allocator-api2 = "0.2.21"
 scandal = { path = "../scandal" }
-scandal-parquet = { path = "../scandal-parquet" }
 vortex-array.workspace = true
 vortex-session.workspace = true
 vortex-buffer.workspace = true
 vortex-error.workspace = true
-vortex-temporal.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-arrow-array.workspace = true
-arrow-schema.workspace = true
-parquet.workspace = true

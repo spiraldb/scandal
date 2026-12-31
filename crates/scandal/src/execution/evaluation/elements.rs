@@ -232,7 +232,7 @@ impl<W> crate::decode::Arrived<'_, W> {
                 break;
             }
             let start = at.missing.borrow().len();
-            let clock = at.scope.clock;
+            let clock = &at.scope.clock;
             let bought = pending.as_ref().is_some_and(|p| p.index == i);
             let began = if bought { clock() } else { 0 };
             let value = at.value(&cell);

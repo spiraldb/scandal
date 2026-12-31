@@ -748,7 +748,7 @@ impl Files {
         let load = load.with_link(
             Some(Arc::clone(&self.1)),
             Arc::clone(&self.2),
-            now,
+            Arc::new(now),
             Arc::clone(&self.0.pinned),
         );
         (load, progress)

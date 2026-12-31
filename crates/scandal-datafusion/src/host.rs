@@ -133,7 +133,7 @@ impl Host {
             workers,
             store: Some(Arc::clone(&files.1)),
             objects: scandal::scan::Sources::Pinned(Arc::clone(&files.0.pinned)),
-            clock: now,
+            clock: Arc::new(now),
             ..Config::new(session.clone())
         };
         // Metadata prefetch is a planning option. Neither transport

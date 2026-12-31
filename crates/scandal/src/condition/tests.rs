@@ -11,6 +11,7 @@ use vortex_array::validity::Validity;
 use vortex_expr::{
     Expression, ScalarFnExprExt, and, binary, cast, col, compare_with_mode, eq, lit, not, or,
 };
+use vortex_functions::dynamic_expression::DynamicExpressionSource;
 use vortex_functions::expr::{dynamic, is_null};
 use vortex_functions::list_contains::{InList, ListContains};
 
@@ -1540,6 +1541,29 @@ impl vortex_functions::dynamic_expression::DynamicExpressionSource for Nested {
         )
         .bind(scope)
     }
+}
+
+#[test]
+fn predicate_readers_release_cached_leaf_bodies() -> VortexResult<()> {
+    let n = Arc::new(AtomicI32::new(12));
+    let dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let predicate = Predicate::new(&[DType::List(Arc::new(dt), Nullability::NonNullable)]);
+    let leaf = vortex_functions::expr::dynamic_expression(
+        Arc::new(Nested(n.clone())),
+        vec![vortex_expr::var("x")],
+    );
+    let lambda = vortex_expr::Lambda::new(["x"], leaf)?;
+    let checks = vortex_functions::expr::list_transform(col("0"), lambda);
+    let any = vortex_functions::expr::in_list(lit(true), checks);
+    predicate.set(any.bind(predicate.scope())?, vec![])?;
+    let owners = Arc::strong_count(&n);
+    let reader = predicate.current(predicate.scope())?;
+    snapshot_dynamic_expr(&reader)?;
+    // The cached comparison holds the limit only for the reader's lifetime.
+    assert!(Arc::strong_count(&n) > owners);
+    drop(reader);
+    assert_eq!(Arc::strong_count(&n), owners);
+    Ok(())
 }
 
 #[test]

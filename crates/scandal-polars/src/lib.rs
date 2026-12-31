@@ -268,7 +268,7 @@ impl Table {
         let wake = Arc::new(Notify::new());
         let signal = Arc::clone(&wake);
         let mut config = Config::new(host.session.clone());
-        config.clock = now;
+        config.clock = Arc::new(now);
         config.bank = Some(Arc::clone(&host.bank));
         config.store = Some(Arc::clone(&input.1));
         config.workers = host.workers;

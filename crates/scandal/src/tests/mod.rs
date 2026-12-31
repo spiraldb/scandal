@@ -506,3 +506,70 @@ fn directory_statistics_count_records_without_changing_exclusion_coordinates() {
     assert!(proof.covers(plan.rows()));
     assert_eq!(proof.null_counts().unwrap()[0], Some(Directory::STRIDE));
 }
+
+#[test]
+fn shared_directory_derivation_preserves_lazy_layout_and_independent_facts() {
+    let session = session();
+    let original = Arc::new(
+        Directory::lazy(root(1), 2, |_| panic!("opened a file"))
+            .with_counts(vec![Count::new(3), Count::new(1)])
+            .unwrap(),
+    );
+    let cached = original.clone();
+    let object = Object {
+        name: b"a".to_vec(),
+        revision: vec![1],
+    };
+    let named = Arc::unwrap_or_clone(original)
+        .with_objects([(7, object.clone())])
+        .unwrap();
+    let updated = named
+        .clone()
+        .with_counts(vec![Count::new(3), Count::new(6)])
+        .unwrap();
+    assert_eq!(named.count(&session).exact(), Some(4));
+    assert_eq!(updated.count(&session).exact(), Some(9));
+    assert_eq!(updated.objects().as_ref(), &[(7, object.clone())]);
+    assert!(cached.objects().is_empty());
+    let Shape::Concat {
+        row_ends: a,
+        children: Children::Lazy(left),
+    } = cached.shape()
+    else {
+        panic!()
+    };
+    let Shape::Concat {
+        row_ends: b,
+        children: Children::Lazy(right),
+    } = updated.shape()
+    else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(a, b) && Arc::ptr_eq(left, right));
+    assert!(
+        updated
+            .clone()
+            .with_objects([(7, object.clone()), (7, object)])
+            .is_err()
+    );
+    for count in [
+        Count {
+            physical: 2,
+            lower: 2,
+            upper: 1,
+        },
+        Count {
+            physical: 2,
+            lower: 1,
+            upper: 3,
+        },
+        Count::new(Directory::STRIDE + 1),
+    ] {
+        assert!(
+            updated
+                .clone()
+                .with_counts(vec![Count::new(3), count])
+                .is_err()
+        );
+    }
+}

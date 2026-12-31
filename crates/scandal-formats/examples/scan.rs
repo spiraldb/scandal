@@ -171,7 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let plan = Plan::concat(plans[0].dtype().clone(), plans)?;
         let query = query(&name, plan.dtype())?;
         let mut config = Config::new(session.clone());
-        config.clock = now;
+        config.clock = Arc::new(now);
         let scan = Scan::open(Arc::new(plan), query, config)?;
         let mut worker = scan.worker();
         loop {

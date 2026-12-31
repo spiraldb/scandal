@@ -23,6 +23,11 @@ pub fn register_scan_plugins(session: &VortexSession) {
     vortex_uuid::initialize(session);
     session.register_scalar_fn(crate::kernel::decimal::DecimalMath);
     session.register_scalar_fn(crate::kernel::minute::Minute);
+    let aggregates = session.get::<AggregateFnSession>();
+    aggregates.register(crate::plan::IntegerSum);
+    aggregates.register(crate::plan::NullableSum);
+    aggregates.register(crate::plan::TotalOrderFloatExtremum);
+    aggregates.register(crate::plan::CanonicalFloatExtremum);
     session.kernels().register_scalar_fn(Utf8PrefixIn);
 }
 

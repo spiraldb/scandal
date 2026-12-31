@@ -87,6 +87,18 @@ impl Memory {
         Self::create(total, None)
     }
 
+    /// A private bank with host accounting, shared by cloning its handle.
+    pub fn accounted(total: usize, account: impl MemoryAccount + 'static) -> Arc<Self> {
+        Self::create(total, Some(Box::new(account)))
+    }
+
+    /// Keep outstanding charges and retry waiters when capacity grows.
+    pub fn resize(&self, total: usize) {
+        if self.total.swap(total, AcqRel) < total {
+            self.refund(0);
+        }
+    }
+
     fn create(total: usize, account: Option<Box<dyn MemoryAccount>>) -> Arc<Self> {
         Arc::new(Self {
             account,
@@ -123,13 +135,8 @@ impl Memory {
             .iter()
             .find_map(|(id, w)| (*id == pool).then(|| w.upgrade()).flatten())
         {
-            // Keep outstanding credit in the same ledger. Increasing
-            // capacity can satisfy a waiter just like a refund.
-            let old = bank.total.swap(total, AcqRel);
             drop(pools);
-            if total > old {
-                bank.refund(0);
-            }
+            bank.resize(total);
             return bank;
         }
         let bank = Self::create(total, account);

@@ -130,13 +130,16 @@ mod tests {
     use super::Values;
     use super::dictionary::scandal_codes;
     use crate::{
-        Column, scandal_cancel, scandal_close, scandal_column, scandal_open, scandal_release,
+        Column, owned, scandal_batch, scandal_column, scandal_release, scandal_vectors_export,
     };
     use allocator_api2::alloc::{AllocError, Allocator, Global};
+    use scandal::{kernel::RowSet, scan::Batch};
     use std::alloc::Layout;
     use std::ops::Range;
     use std::ptr::NonNull;
+    use std::ptr::null_mut;
     use std::sync::{Arc, Mutex};
+    use vortex_array::arrays::StructArray;
     use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, VarBinViewArray};
     use vortex_array::memory::MemorySessionExt;
     use vortex_array::scalar::Scalar;
@@ -207,28 +210,32 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_dictionary_survives_cancel_and_releases_host_buffers() {
+    fn borrowed_dictionary_retains_host_buffers_until_release() {
         let tracking = Tracking::default();
         let session = scandal::session::new_scan_session()
             .with_allocator(BufferAllocatorRef::new(tracking.clone()));
-        let mut ctx = session.create_execution_ctx();
         let strings = VarBinViewArray::from_iter_nullable_bin([Some(&b"x"[..]), Some(b"yz")]);
         let codes = PrimitiveArray::from_iter([1u8, 0, 1]);
         let input = DictArray::try_new(codes.into_array(), strings.into_array())
             .unwrap()
             .into_array();
-        let values = Values::dictionary(&input, &mut ctx).unwrap().unwrap();
+        let array = StructArray::from_fields(&[("x", input)])
+            .unwrap()
+            .into_array();
+        let batch = owned(scandal_batch {
+            session,
+            batch: Batch::new(0, RowSet::empty(), array),
+        });
         // SAFETY: this handle is exclusive, outputs are disjoint and we only
         // dereference borrowed pointers before releasing the batch.
         unsafe {
-            let h = &mut *scandal_open(1000);
-            h.batch.push(values);
+            let h = scandal_vectors_export(batch, 1, 1, null_mut());
+            assert!(!h.is_null());
             let mut view = Column::default();
             let mut indices = std::ptr::null();
             let mut entries = 0;
-            assert_eq!(scandal_column(h, 0, &mut view), 0);
-            assert_eq!(scandal_codes(h, 0, &mut indices, &mut entries), 0);
-            scandal_cancel(h);
+            assert!(scandal_column(h, 0, &mut view, null_mut()));
+            assert!(scandal_codes(h, 0, &mut indices, &mut entries, null_mut()));
             assert_eq!((view.kind, entries, view.bytes), (3, 2, 3));
             assert_eq!(std::slice::from_raw_parts(indices, 3), &[1, 0, 1]);
             assert_eq!(std::slice::from_raw_parts(view.offsets, 3), &[0, 1, 3]);
@@ -249,7 +256,6 @@ mod tests {
             assert!(buffers.iter().all(|&(p, n)| tracked(p, n)));
             scandal_release(h);
             assert!(buffers.iter().all(|&(p, n)| !tracked(p, n)));
-            scandal_close(h);
         }
     }
 }
