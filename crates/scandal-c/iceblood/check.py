@@ -1,5 +1,7 @@
 """Compare Iceblood 0.4.2 and the patched CLI on all ClickBench queries."""
 import argparse
+import csv
+import io
 import os
 import re
 import pathlib
@@ -31,22 +33,32 @@ def query(binary, sql, key=None, *, options=()):
         raise RuntimeError(result.stderr.decode(errors="replace"))
     if key:
         records = re.findall(rb"scandal reads=(\d+) bytes=(\d+) batches=(\d+) rows=(\d+) file=(.+)", result.stderr)
-        paths = sorted(pathlib.Path(os.fsdecode(r[4])).name for r in records)
+        paths = list(pathlib.Path(os.fsdecode(r[4])).name for r in records)
         # Iceblood can finish COUNT(*) and MIN/MAX from footer statistics.
         if not records and key in ("C0", "C6"):
             print(key, "metadata only")
             return result.stdout, {}
         # Bounds can prune files before worker dispatch for ordered or
-        # filtered scans. Every dispatched file must do real work once.
+        # filtered scans. Winners and unordered groups can revisit a file.
+        passes = {}
+        for path, record in zip(paths, records):
+            passes.setdefault(path, []).append(int(record[3]))
+        max_passes = 2 if key in ("C23", "unordered C17") else 1
         may_prune = key in {"ordered page", "C17", "C19", "C23", "C24", "C25", "C26",
                             "C36", "C37", "C38", "C39", "C40", "C41", "C42", "first page"}
-        if (not paths or len(paths) != len(set(paths)) or not set(paths) <= set(files)
+        if (not paths or any(len(v) > max_passes for v in passes.values()) or not set(paths) <= set(files)
                 or any(int(v) == 0 for r in records for v in r[:2])
-                or (not may_prune and paths != sorted(files))):
+                or (not may_prune and set(paths) != set(files))):
             raise AssertionError(f"missing ScanDAL work: {result.stderr!r}")
         counts = dict(zip(("reads", "bytes", "batches", "exported_rows"),
                           (sum(int(r[i]) for r in records) for i in range(4))))
-        counts["files"] = len(paths)
+        counts["files"] = len(passes)
+        if key == "C23":
+            # Iceblood finishes ranking before opening the late columns.
+            payload = [v[1] for v in passes.values() if len(v) == 2]
+            counts["payload_rows"] = sum(payload)
+            if sum(payload) != 10 or any(n <= 0 for n in payload):
+                raise AssertionError(f"expected ten winner payload rows: {passes}")
         offers = re.findall(rb"scandal topn=0 column=\d+ descending=(\d) nulls_first=\d want=(\d+) file=", result.stderr)
         if key == "text page" and offers != [(b"1", b"13")] * len(paths):
             raise AssertionError(f"missing text Top-N request: {offers}")
@@ -56,7 +68,7 @@ def query(binary, sql, key=None, *, options=()):
         # can rank the filtered rows, retaining ties for any trailing key.
         if key in ("C24", "C25", "C26") and offers != [(b"0", b"10")] * len(paths):
             raise AssertionError(f"missing filtered Top-N for {key}: {offers}")
-        if key in ("C17", "C23", "residual text order") and offers:
+        if key in ("C17", "unordered C17", "C23", "residual text order") and offers:
             raise AssertionError(f"unsafe row limit for {key}: {offers}")
         totals = re.findall(rb"scandal total_rows=(\d+) file=(.+)", result.stderr)
         counts["total_rows"] = sum(int(n) for n, _ in totals)
@@ -67,7 +79,7 @@ def query(binary, sql, key=None, *, options=()):
         if key in ("C18", "C27") and not 0 < counts["entries"] < counts["dictionary_rows"]:
             raise AssertionError(f"{key}: expected repeated dictionary values: {counts}")
         if key in ("C2", "C3", "C29", "mixed totals"):
-            if (sorted(pathlib.Path(os.fsdecode(p)).name for _, p in totals) != paths
+            if (sorted(pathlib.Path(os.fsdecode(p)).name for _, p in totals) != sorted(paths)
                     or any(int(n) == 0 for n, _ in totals)
                     or counts["exported_rows"] or counts["batches"]):
                 raise AssertionError(f"expected aggregate pushdown: {result.stderr!r}")
@@ -78,10 +90,35 @@ def query(binary, sql, key=None, *, options=()):
     return result.stdout
 
 
+def groups(output):
+    rows = csv.reader(io.StringIO(output.decode(), newline=""))
+    next(rows)  # CLI header
+    return [(int(user), phrase, int(count)) for user, phrase, count in rows]
+
+
+def unordered_groups(source):
+    # Any ten keys are legal. Recount every phrase for their users so that
+    # arbitrary text from the result never needs interpolation into SQL.
+    select = f'SELECT "UserID", "SearchPhrase", COUNT(*) {source}'
+    group = 'GROUP BY "UserID", "SearchPhrase"'
+    output, _ = query(args.patched, f"{select} {group} LIMIT 10", "unordered C17")
+    actual = groups(output)
+    keys = {(user, phrase) for user, phrase, _ in actual}
+    if len(actual) != 10 or len(keys) != 10:
+        raise AssertionError(f"expected ten distinct groups: {actual}")
+    users = ",".join(str(user) for user in sorted({u for u, _ in keys}))
+    recount = query(args.native, f'{select} WHERE "UserID" IN ({users}) {group}')
+    expected = {(u, p): n for u, p, n in groups(recount)}
+    for user, phrase, count in actual:
+        if expected.get((user, phrase)) != count:
+            raise AssertionError(f"incomplete group: {(user, phrase, count)}")
+
+
 with tempfile.TemporaryDirectory() as directory:
     for name in files:
         item = args.data / "parquet" / name
         (pathlib.Path(directory) / item.name).symlink_to(item.resolve(strict=True))
+    unordered_groups(f'FROM "{directory}/hits_*.parquet"')
     for i in range(43):
         key = f"C{i}"
         sql = queries[key].replace("OCTET_LENGTH", "STRLEN").replace(

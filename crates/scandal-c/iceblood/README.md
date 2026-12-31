@@ -17,3 +17,7 @@ python3 -B "$adapter/measure.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS
 ```
 
 The correctness check compares CLI output byte for byte and inspects trace counters. Iceblood can finish C0 and C6 from metadata. Both commands use the same SQL translation for byte length. The timing command disables tracing, alternates which engine runs first, records engine time and process CPU time, and checks output digests. A first pair differing by more than 10% gets two further pairs. Use the median per engine per query. The compiler flag samples process names at each end of a run and can miss short builds.
+
+The C integration test uses three distinct search phrases from a full scan. It projects the zero-based file row with `ibsc_place` between two physical columns and checks sparse reads against the original user IDs. Repeated `ibsc_member` calls on the phrase column form an exact IN list. An empty `ibsc_only` selection returns no rows.
+
+For C23 the check counts each file once and includes both passes in the work totals. The second pass must fetch exactly ten winning rows across all files. The original unordered C17 runs separately from the ordered benchmark. Any ten distinct groups qualify, and native Iceblood recounts all phrases for the selected users across the input to verify each group's full count.

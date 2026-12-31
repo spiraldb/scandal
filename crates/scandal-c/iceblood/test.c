@@ -33,6 +33,12 @@ int main(int argc, char **argv) {
     int64_t values[127];
     uint64_t ends[127], rows = 0, flat_bytes = 0;
     int64_t n;
+    // Keep the first three distinct phrases and their physical rows as an
+    // independent reference for sparse reads and membership filtering.
+    uint64_t positions[3];
+    int64_t users[3];
+    char *phrases[3];
+    size_t found = 0;
     __int128 expected = 0;
     while ((n = ibsc_next(h, 127)) != 0) {
         if (n == -2) continue;
@@ -43,6 +49,23 @@ int main(int argc, char **argv) {
         int64_t bytes = ibsc_text(h, 1, ends, 127);
         assert(bytes >= 0 && ends[n-1] == (uint64_t)bytes);
         for (int j = 1; j < n; j++) assert(ends[j-1] <= ends[j]);
+        if (found < 3) {
+            uint8_t *data = malloc(bytes + 1);
+            assert(data && !ibsc_copy(h, 1, data, bytes));
+            for (int64_t i = 0; i < n && found < 3; ++i) {
+                size_t start = i ? ends[i - 1] : 0, len = ends[i] - start;
+                size_t j = 0;
+                while (j < found && (strlen(phrases[j]) != len ||
+                       memcmp(phrases[j], data + start, len))) ++j;
+                if (j < found) continue;
+                positions[found] = rows + i;
+                users[found] = values[i];
+                phrases[found] = strndup((const char *)data + start, len);
+                assert(phrases[found]);
+                ++found;
+            }
+            free(data);
+        }
         flat_bytes += bytes;
         rows += n;
     }
@@ -50,6 +73,34 @@ int main(int argc, char **argv) {
     ibsc_stats(h, stats, 4);
     assert(!n && stats[0] && stats[1] && stats[2] && rows && rows == stats[3]);
     ibsc_close(h);
+    assert(found == 3 && positions[0] == 0);
+    // Read all three, then just the first and last by exact text, then none.
+    for (int mode = 0; mode < 3; ++mode) {
+        h = ibsc_open(session, argv[1], strlen(argv[1]));
+        assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6));
+        assert(!ibsc_place(h));
+        assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12));
+        assert(!ibsc_only(h, positions, mode == 2 ? 0 : 3));
+        if (mode == 1) {
+            for (size_t i = 0; i < 3; i += 2)
+                assert(!ibsc_member(h, 2, (const uint8_t *)phrases[i], strlen(phrases[i])));
+        }
+        size_t seen = 0;
+        while ((n = ibsc_next(h, 1)) != 0) {
+            if (n == -2) continue;
+            size_t i = mode == 1 ? 2 * seen : seen;
+            int64_t place, user;
+            assert(n == 1 && i < 3 && mode != 2);
+            assert(!ibsc_ints(h, 1, &place, 1) && place == (int64_t)positions[i]);
+            assert(!ibsc_ints(h, 0, &user, 1) && user == users[i]);
+            assert(ibsc_text(h, 2, ends, 1) == (int64_t)strlen(phrases[i]));
+            ++seen;
+        }
+        assert(seen == (mode == 2 ? 0 : 3 - (size_t)mode));
+        ibsc_close(h);
+    }
+    for (size_t i = 0; i < 3; ++i) free(phrases[i]);
+
     // Map each entry to its byte length. Translation across short slices
     // must reconstruct the same total as the flat scan above.
     h = ibsc_open(session, argv[1], strlen(argv[1]));
