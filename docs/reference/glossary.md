@@ -9,7 +9,7 @@
 | <a id="evidence"></a>Evidence | What we know about a row and a condition: it passes (`in`), it fails (`out`), or it has to be tested (`maybe`). |
 | <a id="fact"></a>Fact | Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter. |
 | <a id="host"></a>Host | The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop. |
-| <a id="page"></a>Page | The smallest piece of a column that can be decoded on its own. The word is Parquet's, and we use it for every format. |
+| <a id="page"></a>Page | A run of values in a column that is decoded together. The word is Parquet's, and we use it for every format. |
 | <a id="plan"></a>Plan | The tree with which a format describes a file or a table. |
 | <a id="refinement"></a>Refinement | A finer layout of rows that a plan already describes, such as the pages listed in a Parquet offset index. |
 | <a id="runtime-filter"></a>Runtime filter | A filter that a join or a Top-N produces while the scan is running. |
