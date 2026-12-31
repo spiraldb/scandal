@@ -15,6 +15,19 @@ static void untrack(void *ctx, void *p, size_t size, size_t align) {
     release(ctx, p, size, align);
 }
 
+static int compare_positions(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static size_t mark_once(const uint64_t *positions, size_t count, int64_t place, unsigned *seen) {
+    size_t i = 0;
+    while (i < count && positions[i] != (uint64_t)place) ++i;
+    assert(i < count && !(*seen & (1u << i)));
+    *seen |= 1u << i;
+    return i;
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     ib_session *session = ibsc_session(1 << 24);
@@ -30,6 +43,7 @@ int main(int argc, char **argv) {
     local *h = ibsc_open(session, argv[1], strlen(argv[1]));
     assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6));
     assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12));
+    assert(!ibsc_place(h));
     int64_t values[127];
     uint64_t ends[127], rows = 0, flat_bytes = 0;
     int64_t n;
@@ -50,6 +64,8 @@ int main(int argc, char **argv) {
         assert(bytes >= 0 && ends[n-1] == (uint64_t)bytes);
         for (int j = 1; j < n; j++) assert(ends[j-1] <= ends[j]);
         if (found < 3) {
+            int64_t places[127];
+            assert(!ibsc_ints(h, 2, places, 127));
             uint8_t *data = malloc(bytes + 1);
             assert(data && !ibsc_copy(h, 1, data, bytes));
             for (int64_t i = 0; i < n && found < 3; ++i) {
@@ -58,7 +74,7 @@ int main(int argc, char **argv) {
                 while (j < found && (strlen(phrases[j]) != len ||
                        memcmp(phrases[j], data + start, len))) ++j;
                 if (j < found) continue;
-                positions[found] = rows + i;
+                positions[found] = places[i];
                 users[found] = values[i];
                 phrases[found] = strndup((const char *)data + start, len);
                 assert(phrases[found]);
@@ -73,23 +89,25 @@ int main(int argc, char **argv) {
     ibsc_stats(h, stats, 4);
     assert(!n && stats[0] && stats[1] && stats[2] && rows && rows == stats[3]);
     ibsc_close(h);
-    assert(found == 3 && positions[0] == 0);
+    assert(found == 3);
+    uint64_t requested[3];
+    memcpy(requested, positions, sizeof(requested));
+    qsort(requested, 3, sizeof(*requested), compare_positions);
+    assert(requested[0] < requested[1] && requested[1] < requested[2] && requested[2] < rows);
     // A place-only scan has no physical column to supply the row count.
     const uint64_t selected[] = {0, 1, rows / 2, rows - 2, rows - 1};
     const size_t count = sizeof(selected) / sizeof(selected[0]);
     h = ibsc_open(session, argv[1], strlen(argv[1]));
     assert(h && !ibsc_place(h));
     assert(!ibsc_only(h, selected, count));
-    size_t emitted = 0;
+    unsigned emitted = 0;
     while ((n = ibsc_next(h, 2)) != 0) {
         if (n == -2) continue;
         assert(n > 0 && n <= 2 && !ibsc_ints(h, 0, values, 2));
-        for (int64_t i = 0; i < n; ++i) {
-            assert(emitted < count && values[i] == (int64_t)selected[emitted]);
-            ++emitted;
-        }
+        for (int64_t i = 0; i < n; ++i)
+            mark_once(selected, count, values[i], &emitted);
     }
-    assert(emitted == count);
+    assert(emitted == (1u << count) - 1);
     ibsc_close(h);
 
     // Read all three, then just the first and last by exact text, then none.
@@ -98,23 +116,21 @@ int main(int argc, char **argv) {
         assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6));
         assert(!ibsc_place(h));
         assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12));
-        assert(!ibsc_only(h, positions, mode == 2 ? 0 : 3));
+        assert(!ibsc_only(h, requested, mode == 2 ? 0 : 3));
         if (mode == 1) {
             for (size_t i = 0; i < 3; i += 2)
                 assert(!ibsc_member(h, 2, (const uint8_t *)phrases[i], strlen(phrases[i])));
         }
-        size_t seen = 0;
+        unsigned seen = 0;
         while ((n = ibsc_next(h, 1)) != 0) {
             if (n == -2) continue;
-            size_t i = mode == 1 ? 2 * seen : seen;
             int64_t place, user;
-            assert(n == 1 && i < 3 && mode != 2);
-            assert(!ibsc_ints(h, 1, &place, 1) && place == (int64_t)positions[i]);
+            assert(n == 1 && !ibsc_ints(h, 1, &place, 1));
+            size_t i = mark_once(positions, 3, place, &seen);
             assert(!ibsc_ints(h, 0, &user, 1) && user == users[i]);
             assert(ibsc_text(h, 2, ends, 1) == (int64_t)strlen(phrases[i]));
-            ++seen;
         }
-        assert(seen == (mode == 2 ? 0 : 3 - (size_t)mode));
+        assert(seen == (mode == 0 ? 7u : mode == 1 ? 5u : 0u));
         ibsc_close(h);
     }
     for (size_t i = 0; i < 3; ++i) free(phrases[i]);
