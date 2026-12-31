@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::{Primitive, VarBinViewArray};
 use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
 use vortex_array::stats::{Stat, StatsProvider};
 use vortex_mask::Mask;
 
 use super::*;
+use crate::kernel::histogram::Counts;
 
 pub(super) struct DictionaryCodes {
     codes: PrimitiveArray,
@@ -339,7 +340,7 @@ pub(crate) fn count_partial(
     batch: &ArrayRef,
     key: &BoundExpression,
     requests: &[AggRequest],
-    counts: &[u64],
+    counts: &Counts,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let array = eval_expr_preserving_encoding(batch, key)?;
@@ -347,26 +348,41 @@ pub(crate) fn count_partial(
         return Ok(None);
     };
     let entries = dict.values().len();
-    let hits = counts[..entries]
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &c)| (c != 0).then_some(i as u32))
-        .collect::<Vec<_>>();
-    let keys = materialize_dict_hit_keys(
-        dict.values(),
-        &hits,
-        counts[entries] != 0,
-        key.dtype(),
-        ctx.allocator(),
-    )?;
+    let saw_null = counts[entries] != 0;
+    let dense = !saw_null && !counts[..entries].contains(&0);
+    let (keys, counts) = if dense {
+        let mut keys = dict.values().clone();
+        if keys.dtype() != key.dtype() {
+            keys = keys.cast(key.dtype().clone())?;
+        }
+        let counts = PrimitiveArray::new(counts.slice(0..entries), Validity::NonNullable);
+        (keys, counts.into_array())
+    } else {
+        let hits = counts[..entries]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c != 0).then_some(i as u32))
+            .collect::<Vec<_>>();
+        let keys = materialize_dict_hit_keys(
+            dict.values(),
+            &hits,
+            saw_null,
+            key.dtype(),
+            ctx.allocator(),
+        )?;
+        let counts = output::primitive(
+            ctx.allocator(),
+            hits.iter()
+                .map(|&i| counts[i as usize])
+                .chain(saw_null.then_some(counts[entries])),
+        )
+        .into_array();
+        (keys, counts)
+    };
     let n = keys.len();
-    let counts = output::primitive(
-        ctx.allocator(),
-        hits.iter()
-            .map(|&i| counts[i as usize])
-            .chain((counts[entries] != 0).then_some(counts[entries])),
-    )
-    .into_array();
+    // A cast can be lazy and even a fully referenced string dictionary
+    // can retain unrelated bytes in its backing buffers.
+    let ready = dense && keys.as_opt::<Primitive>().is_some();
     let mut fields = vec![keys];
     fields.resize(requests.len() + 1, counts);
     let out = StructArray::try_new(
@@ -376,5 +392,9 @@ pub(crate) fn count_partial(
         Validity::NonNullable,
     )?
     .into_array();
-    adaptive::compact(out, 1, ctx).map(Some)
+    if ready {
+        Ok(Some(out))
+    } else {
+        adaptive::compact(out, 1, ctx).map(Some)
+    }
 }
