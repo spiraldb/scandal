@@ -1,9 +1,14 @@
 //! Evaluate a projected array for either scan engine, preserving encoded children.
 
+use vortex_array::TypedArrayRef;
+use vortex_array::arrays::dict::{DictArrayExt, DictArraySlotsExt};
+use vortex_array::arrays::listview::{ListViewArraySlotsExt, ListViewRebuildMode};
+use vortex_array::arrays::runend::RunEndArraySlotsExt;
 use vortex_array::arrays::scalar_fn::{AnyScalarFn, ScalarFnArrayExt};
 use vortex_array::arrays::{
     Dict, FixedSizeList, List, ListView, RunEnd, ScalarFn, ScalarFnArray, Struct,
 };
+use vortex_array::arrays::{DictArray, ListViewArray};
 use vortex_array::expr::BoundExpression;
 use vortex_array::matcher::Matcher;
 use vortex_array::{ArrayEq, ArrayRef, ArraySlots, Canonical, EqMode, ExecutionCtx, IntoArray};
@@ -13,6 +18,13 @@ use vortex_functions::list_transform::ListTransform;
 
 pub(crate) fn contains_scalar_fn(arr: &ArrayRef) -> bool {
     arr.is::<AnyScalarFn>() || arr.children_iter().any(contains_scalar_fn)
+}
+
+fn fallible(array: &ArrayRef) -> bool {
+    array
+        .as_opt::<ScalarFn>()
+        .is_some_and(|f| !f.scalar_fn().signature().is_infallible())
+        || array.children_iter().any(fallible)
 }
 
 struct NonScalarFn;
@@ -76,6 +88,47 @@ pub fn execute_with(
     if !contains_scalar_fn(&arr) {
         return Ok(arr);
     }
+    // Select before executing a fallible child. A scalar step can itself
+    // produce an encoding, and each nested encoding has its own selection.
+    if let Some(dict) = arr.as_opt::<Dict>()
+        && !dict.has_all_values_referenced()
+        && fallible(dict.values())
+    {
+        return Ok(arr.execute::<Canonical>(ctx)?.into_array());
+    }
+    if let Some(runs) = arr.as_opt::<RunEnd>()
+        && fallible(runs.values())
+    {
+        let dict = TypedArrayRef::to_owned(&runs).to_dict(ctx)?;
+        return execute_with(dict.into_array(), ctx, values);
+    }
+    let arr = if let Some(view) = arr.as_opt::<ListView>()
+        && fallible(view.elements())
+    {
+        // Rebuild positions, not the lazy values. A take of a scalar
+        // expression could execute its entire input before gathering.
+        let elements = view.elements();
+        let positions = super::output::primitive(ctx.allocator(), 0..elements.len() as u64);
+        let selected = ListViewArray::try_new(
+            positions.into_array(),
+            view.offsets().clone(),
+            view.sizes().clone(),
+            arr.validity()?,
+            ctx,
+        )?
+        .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?;
+        let dict = DictArray::try_new(selected.elements().clone(), elements.clone())?;
+        ListViewArray::try_new(
+            dict.into_array(),
+            selected.offsets().clone(),
+            selected.sizes().clone(),
+            selected.validity()?,
+            ctx,
+        )?
+        .into_array()
+    } else {
+        arr
+    };
     let encoded = arr.is::<Dict>() || arr.is::<RunEnd>() || arr.is::<ListView>();
     if !encoded && !arr.is::<Struct>() && !arr.is::<List>() && !arr.is::<FixedSizeList>() {
         return Ok(arr.execute::<Canonical>(ctx)?.into_array());
