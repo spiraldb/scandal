@@ -1,6 +1,8 @@
 # How a scan runs
 
-ScanDAL defers the order of work in a scan until a thread or a read slot is free, deciding from what the scan has measured so far. Most readers instead fix a pipeline that reads a footer, prunes, filters, and fetches the remaining columns, one row group at a time. On object storage, each stage in that sequence can stall on a round trip. We constrain order across columns and across files only at real dependencies: a footer before the pages it describes, bytes before decoding, a filter before we know which rows to return, and a `LIMIT` or an ordered result joining files at the end.
+Most file readers run a fixed sequence. They read the footer, then prune, filter, and fetch the remaining columns for one row group after another. On object storage, each stage can wait for a round trip. Putting those stages in series stalls reads and decoding that could already run.
+
+In ScanDAL, we drop that sequence and keep only the order the work depends on. A footer must be read before the pages it describes. A filter must finish before we know which rows to return, though other columns can be fetched earlier. Files wait for each other only when a `LIMIT` or an ordered result ties them together at the end. We decide the rest when a thread or a read slot is free, from what the scan has measured so far.
 
 ## Separating description from execution
 
