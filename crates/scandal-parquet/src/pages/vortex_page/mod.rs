@@ -1,4 +1,5 @@
 //! A flat Parquet data page of values. Indices decode to the codes of a Vortex Dict.
+pub(crate) mod codes;
 mod data;
 pub mod decode;
 pub mod dict_array;
@@ -38,5 +39,6 @@ pub fn initialize_session(session: &VortexSession) {
     marker.initialized.call_once(|| {
         vortex_parquet_variant::initialize(session);
         vortex_uuid::initialize(session);
+        codes::register(session);
     });
 }

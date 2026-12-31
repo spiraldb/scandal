@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::pages::array_reader;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
 use crate::pages::vortex_page::PageValues;
+use crate::pages::vortex_page::codes::CodePages;
 use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout, is_supported_encoding};
 use crate::pages::{PageRangePlanner, ParquetPageDecoder};
 use bytes::Bytes;
@@ -454,7 +455,9 @@ impl Codec for Pages {
         let chunk = &self.chunk;
         let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
         let compression = chunk.meta().compression();
-        let mut codes = self.codes.then(|| CodeRun::new(selected, ctx.allocator()));
+        let encoded = self.codes && run.iter().all(|piece| piece.mask.all_true());
+        let mut code_pages = Vec::new();
+        let mut codes = (self.codes && !encoded).then(|| CodeRun::new(selected, ctx.allocator()));
         let mut acc = None;
         let direct = matches!(compression, Compression::ZSTD(_))
             && chunk.column.max_def_level() == 0
@@ -488,6 +491,10 @@ impl Codec for Pages {
             let filter = (!mask.all_true()).then_some(&mask);
             let page =
                 PageValues::from_page(decoded, &chunk.column)?.select(from..from + mask.len())?;
+            if encoded {
+                code_pages.push(page);
+                continue;
+            }
             if let Some(codes) = &mut codes {
                 codes.append(&page, filter)?;
                 continue;
@@ -500,6 +507,9 @@ impl Codec for Pages {
             }
             acc.get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()))
                 .append_page(&page, filter)?;
+        }
+        if encoded {
+            return CodePages::array(code_pages, &self.dtype, ctx.allocator());
         }
         if let Some(codes) = codes {
             return codes.finish(&self.dtype);

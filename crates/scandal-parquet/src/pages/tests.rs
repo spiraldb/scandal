@@ -174,7 +174,7 @@ fn flat_v2_requires_header_and_definition_levels_to_agree() {
     }
 }
 
-fn write_test_parquet(
+pub(super) fn write_test_parquet(
     batch: &RecordBatch,
     compression: Compression,
     writer_version: WriterVersion,
@@ -1263,8 +1263,7 @@ fn differential_all_bit_widths_unpack_and_bounds_check() -> VortexResult<()> {
             for &code in &expected[rows.clone()] {
                 oracle[code as usize] += 1;
             }
-            super::hybrid_codes::SelectedCodes::new(&encoded, count)?
-                .histogram(rows, &mut bins)?;
+            super::hybrid_codes::SelectedCodes::new(&encoded, count)?.histogram(rows, &mut bins)?;
             assert_eq!(bins, oracle, "histogram width {bw}");
         }
 

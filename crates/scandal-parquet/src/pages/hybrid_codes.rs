@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use super::packed as packed_groups;
 
 /// Decoded validity representation of a flat Parquet data page (`max_rep_level == 0`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PageValidity {
     /// Required column (`max_def_level == 0`) with `len` rows.
     NonNullable(usize),
@@ -123,7 +123,8 @@ impl<'a> SelectedCodes<'a> {
             let end = self.end.min(rows.end);
             match self.run {
                 Run::Repeated(code) => {
-                    let bin = counts.get_mut(code as usize)
+                    let bin = counts
+                        .get_mut(code as usize)
                         .ok_or_else(|| vortex_err!("Dictionary code {code} out of bounds"))?;
                     *bin += (end - index) as u64;
                 }
@@ -136,8 +137,9 @@ impl<'a> SelectedCodes<'a> {
                         HybridRleDecoder::unpack_block(bytes, self.width, &mut self.block);
                         let take = left.min(32 - skip);
                         for &code in &self.block[skip..skip + take] {
-                            let bin = counts.get_mut(code as usize)
-                                .ok_or_else(|| vortex_err!("Dictionary code {code} out of bounds"))?;
+                            let bin = counts.get_mut(code as usize).ok_or_else(|| {
+                                vortex_err!("Dictionary code {code} out of bounds")
+                            })?;
                             *bin += 1;
                         }
                         left -= take;
