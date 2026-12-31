@@ -205,10 +205,10 @@ with tempfile.TemporaryDirectory() as directory:
             nonempty = int(matches.splitlines()[-1])
             if not 0 < counts["exported_rows"] < nonempty:
                 raise AssertionError(f"missing text cutoff: {counts}")
-            # A remaining host test precludes a per-file row limit. Only
+            # Character counting stays in Iceblood, so only
             # the sink can supply the cutoff once the rows pass that test.
             residual = (f'SELECT "SearchPhrase" {source} '
-                        """WHERE "SearchPhrase" <> '' AND STRLEN("SearchPhrase") > 12 """
+                        """WHERE "SearchPhrase" <> '' AND LENGTH("SearchPhrase") > 12 """
                         'ORDER BY "SearchPhrase" LIMIT 10')
             reference = query(args.native, residual)
             page, observed = query(args.patched, residual, "residual text order")
