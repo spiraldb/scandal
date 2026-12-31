@@ -191,7 +191,7 @@ impl Program {
                     bins_tested =
                         filter.entries.len() as u64 + u64::from(counts[filter.entries.len()] != 0);
                     if filter.rows != 0 {
-                        assert!(strip.bins.set(filter).is_ok());
+                        strip.bins.get_or_init(|| filter);
                         hits.push(under.clone());
                     }
                     break;
@@ -316,7 +316,8 @@ impl File {
         // and its survivors change together, under this stretch alone.
         let strip = self.strip(i);
         let mut facts = strip.state.lock();
-        if !d.speculative
+        if strip.bins.get().is_some()
+            || !d.speculative
             || d.top.is_some()
             || (goal != Goal::Advice && strip.decision.decided().is_none())
             || facts.0.is_empty()

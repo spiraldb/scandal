@@ -783,14 +783,21 @@ impl Condition {
         let [field] = self.fields.as_slice() else {
             return Ok(None);
         };
-        if field.dtype.is_struct() {
+        let Some((&nulls, bins)) = counts.split_last() else {
+            return Ok(None);
+        };
+        if self.page_test().is_none()
+            || field.dtype.is_struct()
+            || (nulls != 0 && !field.dtype.is_nullable())
+            || bins.len() != dictionary.array.len()
+            || !field.dtype.eq_ignore_nullability(dictionary.array.dtype())
+        {
             return Ok(None);
         }
         let p = self.proofs();
         let Some((entries, _)) = dictionary.mask(self, &p, ctx)? else {
             return Ok(None);
         };
-        let (&nulls, bins) = counts.split_last().unwrap();
         let null = if nulls == 0 {
             false
         } else if let Some(pass) = self.null_passes(&p, 0, ctx) {

@@ -157,9 +157,20 @@ impl File {
                     )? {
                     partial
                 } else {
-                    assert!(filter.is_none(), "filtered histogram lost its dictionary");
+                    // If evaluating the key changed its encoding, the batch
+                    // still contains the original rows. Apply the exact test.
+                    let selected;
+                    let batch = if filter.is_some() {
+                        let test = program.query.conditions.get(ConditionId(0));
+                        let mask = test.filter(&batch, &mut ctx)?;
+                        Event::values_tested.add(batch.len() as u64);
+                        selected = batch.filter(mask)?;
+                        &selected
+                    } else {
+                        &batch
+                    };
                     match d.grouping.partials_with(
-                        &batch,
+                        batch,
                         keys,
                         requests,
                         &mut seat.1,

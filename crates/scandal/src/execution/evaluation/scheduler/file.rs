@@ -1212,6 +1212,12 @@ impl File {
                         program.publish_samples(&mut seat.2);
                     }
                     let mut guard = state.lock();
+                    // The histogram decided the sole exact predicate. A map
+                    // published during the test cannot refine that result.
+                    if self.strip(i).bins.get().is_some() {
+                        self.settle(d, push, fields, i, guard)?;
+                        continue;
+                    }
                     if under.len() != hits.len() {
                         guard.0 = guard.0.difference(&under.difference(&hits));
                     }
