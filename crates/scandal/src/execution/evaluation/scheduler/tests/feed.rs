@@ -1439,6 +1439,11 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
         // Explicit positions force ordinary row selection on the same codes.
         for positions in [None, Some(RowSet::from_range(0..rows as u64))] {
             let direct = positions.is_none();
+            // Row six has key zero. A late map can reject that row for
+            // every filter here, but must not split an already counted page.
+            if direct && filter.is_some() {
+                LATE_REJECT.set(Some(6..7));
+            }
             CALLS.set(0);
             let query = Query {
                 rows: positions,
@@ -1491,6 +1496,7 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
                     _ => panic!("resident scan stalled"),
                 }
             }
+            assert_eq!(LATE_REJECT.take(), None);
             assert_eq!(totals, expected.map(|n| n * 8192));
             assert_eq!(CALLS.get(), usize::from(direct));
             if direct {

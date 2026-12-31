@@ -1207,6 +1207,14 @@ impl File {
                         }
                         hits => hits?,
                     };
+                    #[cfg(test)]
+                    if let Some(range) = super::tests::LATE_REJECT.take() {
+                        // Publish a neighbouring worker's proof before reacquiring state.
+                        let mut next = self.proofs.load_full().unwrap();
+                        Arc::make_mut(&mut next)[id.0 as usize].0.reject =
+                            RowSet::from_range(range);
+                        self.proofs.store(Some(next));
+                    }
                     // A successful hint can leave no output to publish its sample.
                     if c.is_advice() {
                         program.publish_samples(&mut seat.2);
