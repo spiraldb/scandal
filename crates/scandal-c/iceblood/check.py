@@ -146,6 +146,16 @@ def check_distinct_text(directory):
         if actual != expected or (weighted_rows is not None and counts["weighted_rows"] != weighted_rows):
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
 
+    # Only nonempty, non-null rows contribute weights. Character length
+    # stays in Iceblood and requires individual rows at the sink.
+    for residual, weight in [("", 2), (" AND LENGTH(s) > 1", 0)]:
+        sql = (f'SELECT s, COUNT(*) FROM "{path}" '
+               f"WHERE s <> ''{residual} GROUP BY s ORDER BY s")
+        expected = query(args.native, sql)
+        actual, counts = query(args.patched, sql, "filtered groups", expected_files=[path.name])
+        if actual != expected or counts["weighted_rows"] != weight:
+            raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
+
     # With no empty string in the file, mapping NULL to '' would add a second key.
     path = pathlib.Path(directory) / "distinct_nulls.parquet"
     query(args.native, "COPY (SELECT * FROM (VALUES ('a'), ('a'), (NULL), (NULL)) t(s)) "
@@ -258,7 +268,11 @@ with tempfile.TemporaryDirectory() as directory:
     for name in files:
         item = args.data / "parquet" / name
         (pathlib.Path(directory) / item.name).symlink_to(item.resolve(strict=True))
-    unordered_groups(f'FROM "{directory}/hits_*.parquet"')
+    source = f'FROM "{directory}/hits_*.parquet"'
+    unordered_groups(source)
+    nonempty_sql = f"""SELECT COUNT(*) {source} WHERE "SearchPhrase" <> ''"""
+    nonempty_result = query(args.native, nonempty_sql)
+    nonempty = int(nonempty_result.splitlines()[-1])
     for i in range(43):
         key = f"C{i}"
         sql = queries[key].replace("OCTET_LENGTH", "STRLEN").replace(
@@ -267,6 +281,8 @@ with tempfile.TemporaryDirectory() as directory:
         actual, counts = query(args.patched, sql, key)
         if key in ("C5", "C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
             raise AssertionError(f"{key}: missing grouped counts: {counts}")
+        if key == "C12" and not (0 < counts["exported_rows"] < counts["weighted_rows"] == nonempty < input_rows):
+            raise AssertionError(f"expected grouped counts over {nonempty} qualifying rows: {counts}")
         if key == "C0":
             input_rows = int(expected.splitlines()[-1])
         if key in ("C2", "C3", "C29") and counts["total_rows"] != input_rows:
@@ -283,11 +299,6 @@ with tempfile.TemporaryDirectory() as directory:
         if actual != expected:
             raise AssertionError(f"{key}: {expected[:300]!r} != {actual[:300]!r}")
         if key == "C25" and args.full:
-            # Count all matches separately. A full scan with only the static
-            # nonempty predicate also returns the correct ten strings.
-            source = f'FROM "{directory}/hits_*.parquet"'
-            matches = query(args.native, f"""SELECT COUNT(*) {source} WHERE "SearchPhrase" <> ''""")
-            nonempty = int(matches.splitlines()[-1])
             if not 0 < counts["exported_rows"] < nonempty:
                 raise AssertionError(f"missing text cutoff: {counts}")
             # Character counting stays in Iceblood, so only
@@ -368,11 +379,9 @@ with tempfile.TemporaryDirectory() as directory:
 
     # The exact predicate is the only physical input. Its slot still carries
     # the batch length when no host expression needs a column.
-    sql = f"""SELECT COUNT(*) FROM "{directory}/hits_*.parquet" WHERE "SearchPhrase" <> ''"""
-    expected = query(args.native, sql)
-    actual, counts = query(args.patched, sql, "nonempty count")
-    if actual != expected or counts["exported_rows"] != int(expected.splitlines()[-1]):
-        raise AssertionError(f"filter-only count: {actual!r} != {expected!r}, {counts}")
+    actual, counts = query(args.patched, nonempty_sql, "nonempty count")
+    if actual != nonempty_result or counts["exported_rows"] != nonempty:
+        raise AssertionError(f"filter-only count: {actual!r} != {nonempty_result!r}, {counts}")
 
     # The filtered and unfiltered scans cannot reuse each other's rows.
     whole = f'SELECT SUM("ResolutionWidth") AS c FROM "{directory}/hits_*.parquet"'
