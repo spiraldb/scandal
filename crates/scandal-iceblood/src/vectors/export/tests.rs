@@ -1,7 +1,7 @@
 use super::Values;
 use super::dictionary::scandal_iceblood_codes;
 use crate::vectors::{
-    Column, owned, scandal_batch, scandal_iceblood_column, scandal_iceblood_release,
+    Column, ibq_vectors, owned, scandal_batch, scandal_iceblood_column, scandal_iceblood_release,
     scandal_iceblood_vectors_export,
 };
 use allocator_api2::alloc::{AllocError, Allocator, Global};
@@ -76,26 +76,42 @@ fn nullable_integer_view_packs_validity_across_words() {
     let input = PrimitiveArray::from_option_iter(
         (0..67_i32).map(|i| matches!(i, 0 | 63 | 65).then_some(i)),
     );
+    let ptr = input.as_slice::<i32>().as_ptr();
     let array = StructArray::from_fields(&[("x", input.into_array())])
         .unwrap()
         .into_array();
-    let batch = owned(scandal_batch {
-        session,
-        batch: Batch::new(0, RowSet::empty(), array),
-    });
-    // SAFETY: the view borrows buffers until the exclusive handle is released.
-    unsafe {
-        let h = scandal_iceblood_vectors_export(batch, 1, false, null_mut());
-        assert!(!h.is_null());
-        let mut view = Column::default();
-        assert!(scandal_iceblood_column(h, 0, &mut view, null_mut()));
-        assert_eq!(view.kind, 1);
-        assert_eq!(
-            std::slice::from_raw_parts(view.offsets, 2),
-            &[1 | (1 << 63), 2]
-        );
-        assert_eq!(*view.values.cast::<i64>().add(65), 65);
-        scandal_iceblood_release(h);
+    let mut request = crate::Builder::default();
+    request.projections.push(Vec::new());
+    for (physical, array) in [(false, array.clone()), (true, array)] {
+        let batch = owned(scandal_batch {
+            session: session.clone(),
+            batch: Batch::new(0, RowSet::empty(), array),
+        });
+        // SAFETY: the view borrows buffers until the exclusive handle is released.
+        unsafe {
+            let h = if physical {
+                ibq_vectors(Some(&request), batch, 1, false, null_mut())
+            } else {
+                scandal_iceblood_vectors_export(batch, 1, false, null_mut())
+            };
+            assert!(!h.is_null());
+            let mut view = Column::default();
+            assert!(scandal_iceblood_column(h, 0, &mut view, null_mut()));
+            assert!(!view.offsets.is_null());
+            assert_eq!(
+                std::slice::from_raw_parts(view.offsets, 2),
+                &[1 | (1 << 63), 2]
+            );
+            if physical {
+                assert_eq!((view.kind, view.bytes), (8, 67 * 4));
+                assert_eq!(view.values, ptr.cast());
+                assert_eq!(*view.values.cast::<i32>().add(65), 65);
+            } else {
+                assert_eq!((view.kind, view.bytes), (1, 67 * 8));
+                assert_eq!(*view.values.cast::<i64>().add(65), 65);
+            }
+            scandal_iceblood_release(h);
+        }
     }
 }
 
