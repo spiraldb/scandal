@@ -127,13 +127,18 @@
      w.sink.lift(shared, mut w.batch)
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
-@@ -594,2 +594,5 @@
+@@ -393,2 +393,4 @@
+         if out.is_made(c) { continue }
++        // Computed slots have no field in the physical table.
++        if out.columns[c].scandal_expr.len() > 0 && out.columns[c].scandal_expr != "skip" { continue }
+         let want: view Column = out.columns[c]
+@@ -594,2 +596,5 @@
          if e.bounds.len() == 0 { continue }
 +        // A constant proved by Parquet bounds still has a physical column.
 +        // ScanDAL resolves that column from statistics or reads its values.
 +        if f.format == .Parquet { continue }
          let v: Const = match tabular.only_value(of, e) {
-@@ -1229,2 +1232,3 @@
+@@ -1229,2 +1234,3 @@
  priv fn blanks_if_counted(f: DataFile, t: tabular.Table, e: tabular.Entry, spec: ScanSpec, deletes: Vec<tabular.Entry>, preds: Vec<tabular.Pred>, some: bool) -> Option<Vec<u64>> {
 +    if spec.scandal_filters.len() > 0 || spec.columns.any(|c: Column| -> bool { c.scandal_expr.len() > 0 }) { return .None }
      let blanks: Vec<u64> = blanks_of(f, e, spec, deletes.len() == 0 && !some)?
@@ -184,7 +189,7 @@
 -            read.limit_exact = n
 +            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
-@@ -1177 +1197,172 @@
+@@ -1177 +1197,179 @@
  }
 +
 +/// Bind expressions before compiling the pipeline, while all consumers still name
@@ -208,8 +213,12 @@
 +    e.typ is .Whole(.I8 | .I16 | .I32 | .U8 | .U16)
 +}
 +
++/// Prost permits 100 nested messages. Leave space for the projection and
++/// for a cast or comparison introduced at each level of the tree.
++priv const SCANDAL_DEPTH: u64 = (100 - 4) / 2
++
 +priv fn ScandalBindings.encode(b: ScandalBindings, e: Ex, depth: u64 = 0) -> Option<str> {
-+    if depth >= 128 { return .None }
++    if depth >= SCANDAL_DEPTH { return .None }
 +    if !scandal_integer(e.typ) && !(e.typ is .Bool | .Text | .Blob) { return .None }
 +    if e.op == .Col {
 +        for i in 0..b.physical {
@@ -234,7 +243,10 @@
 +        return .Some("$cmp $rhs $lhs")
 +    }
 +    let op: str = match e.op {
-+        .Add | .Sub | .Mul if e.typ == .Int && e.args.all(scandal_small) => match e.op { .Add => "add", .Sub => "sub", _ => "mul" },
++        .Add | .Sub | .Mul => {
++            if e.typ != .Int || !e.args.all(scandal_small) { return .None }
++            match e.op { .Add => "add", .Sub => "sub", _ => "mul" }
++        }
 +        .Eq => "eq", .NotEq => "ne", .Less => "lt", .LessEq => "le",
 +        .IsNull => "isnull", .Not => "not",
 +        .And => "and", .Or => "or",
@@ -250,7 +262,7 @@
 +    let wire: str = op.clone()
 +    if e.op is .And | .Or {
 +        if e.args.len() < 2 { return .None }
-+        if depth + e.args.len() > 128 { return .None }
++        if depth + e.args.len() > SCANDAL_DEPTH { return .None }
 +        for _ in 2..e.args.len() { wire = "$wire $op" }
 +    }
 +    for arg in e.args {
@@ -388,6 +400,11 @@
 +    if spec.scandal_filters != want.scandal_filters { return false }
 +    if spec.columns.any(|c: scan.Column| -> bool { c.scandal_expr.len() > 0 }) || want.columns.any(|c: scan.Column| -> bool { c.scandal_expr.len() > 0 }) { return false }
      if spec.ranges.len() != want.ranges.len() { return false }
+@@ -153,3 +155,3 @@
+ priv fn place_of_column(all: Vec<scan.Column>, c: scan.Column) -> u64 {
+-    for i in 0..all.len() { if all[i].field_id == c.field_id && all[i].name == c.name { return i } }
++    for i in 0..all.len() { if all[i].field_id == c.field_id && all[i].name == c.name && all[i].scandal_expr == c.scandal_expr { return i } }
+     all.len()
 --- a/pkg/engine/scan_plan.blood
 +++ b/pkg/engine/scan_plan.blood
 @@ -231,8 +231,15 @@
