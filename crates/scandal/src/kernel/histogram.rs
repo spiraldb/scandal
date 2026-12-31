@@ -6,6 +6,14 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::{ArcSwapMap, SessionExt, SessionVar, VortexSession, registry::Id};
 
 pub(crate) type Counts = vortex_buffer::Buffer<u64>;
+/// The final bin represents null codes, independently of null entries.
+#[derive(Clone)]
+pub(crate) struct BinFilter {
+    pub entries: std::sync::Arc<vortex_mask::Mask>,
+    pub null: bool,
+    pub rows: u64,
+}
+
 pub(crate) type HistogramSlot = std::cell::Cell<Option<(ArrayRef, Counts)>>;
 
 type Kernel = fn(&ArrayRef, &mut [u64], &mut ExecutionCtx) -> VortexResult<bool>;

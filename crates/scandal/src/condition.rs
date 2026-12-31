@@ -774,6 +774,43 @@ impl Condition {
         }
     }
 
+    pub(crate) fn filter_bins(
+        &self,
+        dictionary: &Dictionary,
+        counts: &crate::kernel::histogram::Counts,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<crate::kernel::histogram::BinFilter>> {
+        let [field] = self.fields.as_slice() else {
+            return Ok(None);
+        };
+        if field.dtype.is_struct() {
+            return Ok(None);
+        }
+        let p = self.proofs();
+        let Some((entries, _)) = dictionary.mask(self, &p, ctx)? else {
+            return Ok(None);
+        };
+        let (&nulls, bins) = counts.split_last().unwrap();
+        let null = if nulls == 0 {
+            false
+        } else if let Some(pass) = self.null_passes(&p, 0, ctx) {
+            pass
+        } else {
+            return Ok(None);
+        };
+        let rows = bins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &n)| entries.value(i).then_some(n))
+            .sum::<u64>()
+            + if null { nulls } else { 0 };
+        Ok(Some(crate::kernel::histogram::BinFilter {
+            entries,
+            null,
+            rows,
+        }))
+    }
+
     /// A single input can stay encoded through the test. Unreferenced
     /// entries must never trigger a fallible expression.
     pub(crate) fn filter_column(

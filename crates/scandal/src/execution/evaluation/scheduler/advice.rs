@@ -151,6 +151,10 @@ impl Program {
             super::super::tests::FULL.set(super::super::tests::FULL.get() + 1);
         }
         let version = c.revision();
+        // With one exact test and one counted page, the only consumer
+        // needs multiplicities. Keep the page intact for reduction.
+        let mut accepted = None;
+        let mut bins_tested = 0;
         let mut evaluated = 0;
         let mut unary = |rows: &Range<u64>, array: &ArrayRef, entries: Option<&Dictionary>| {
             evaluated += array.len() as u64;
@@ -174,8 +178,24 @@ impl Program {
                     array,
                     answers,
                     dictionary,
+                    histogram,
                     ..
                 } = value.as_mut().unwrap();
+                if let (Some(counts), Some(dict)) = (histogram, dictionary.as_deref())
+                    && page.rows == *span
+                    && rows == under
+                    && under.len() == span.end - span.start
+                    && let Some(filter) = c.filter_bins(dict, counts, &mut self.ctx.clone())?
+                {
+                    accepted = Some(filter.rows);
+                    bins_tested =
+                        filter.entries.len() as u64 + u64::from(counts[filter.entries.len()] != 0);
+                    if filter.rows != 0 {
+                        assert!(strip.bins.set(filter).is_ok());
+                        hits.push(under.clone());
+                    }
+                    break;
+                }
                 let (_, answer) = if let Some(hit) = answers.iter().find(|(key, _)| *key == id) {
                     hit
                 } else {
@@ -200,10 +220,11 @@ impl Program {
             evaluated = batch.len() as u64;
             under.try_intersect_by_rank(&self.test_batch(id, file, strip, under, batch)?)?
         };
+        evaluated += bins_tested;
         Event::values_tested.add(evaluated);
         let (n, cut, full, ns) = (
             under.len(),
-            under.len() - hits.len(),
+            under.len() - accepted.unwrap_or_else(|| hits.len()),
             span.end - span.start,
             now().saturating_sub(start),
         );

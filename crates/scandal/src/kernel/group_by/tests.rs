@@ -418,9 +418,16 @@ fn dense_dictionary_counts_share_views_payload_and_bins() -> VortexResult<()> {
     .into_array();
     let key = get_item("url", root()).bind(batch.dtype())?;
     let bins = ctx.allocator().copy_from([1u64, 2, 0]).freeze();
-    let partial = count_partial(&batch, &key, &[AggRequest::row_count()], &bins, &mut ctx)?
-        .ok_or_else(|| vortex_err!("expected dictionary partial"))?
-        .execute::<StructArray>(&mut ctx)?;
+    let partial = count_partial(
+        &batch,
+        &key,
+        &[AggRequest::row_count()],
+        &bins,
+        None,
+        &mut ctx,
+    )?
+    .ok_or_else(|| vortex_err!("expected dictionary partial"))?
+    .execute::<StructArray>(&mut ctx)?;
     let keys = partial
         .unmasked_field(0)
         .clone()

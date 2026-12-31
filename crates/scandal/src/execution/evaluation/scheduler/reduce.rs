@@ -149,12 +149,14 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
+                let filter = self.strip(index).bins.get();
                 let array = if let Some(counts) = histogram
                     && let Some(partial) = crate::kernel::group_by::count_partial(
-                        &batch, &keys[0], requests, &counts, &mut ctx,
+                        &batch, &keys[0], requests, &counts, filter, &mut ctx,
                     )? {
                     partial
                 } else {
+                    assert!(filter.is_none(), "filtered histogram lost its dictionary");
                     match d.grouping.partials_with(
                         &batch,
                         keys,
@@ -176,8 +178,10 @@ impl File {
                 if let Some(groups) = &program.query.groups {
                     groups.observe(&array, &mut ctx)?;
                 }
-                d.grouping
-                    .observe_morsel(batch.len() as u64, array.len() as u64);
+                d.grouping.observe_morsel(
+                    filter.map_or(batch.len() as u64, |f| f.rows),
+                    array.len() as u64,
+                );
                 d.records.group(array.len(), elapsed);
                 emitted = array.len() as u64;
                 d.enqueue(

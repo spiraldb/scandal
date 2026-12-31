@@ -341,6 +341,7 @@ pub(crate) fn count_partial(
     key: &BoundExpression,
     requests: &[AggRequest],
     counts: &Counts,
+    filter: Option<&crate::kernel::histogram::BinFilter>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let array = eval_expr_preserving_encoding(batch, key)?;
@@ -348,10 +349,13 @@ pub(crate) fn count_partial(
         return Ok(None);
     };
     let entries = dict.values().len();
-    let saw_null = counts[entries] != 0;
+    let saw_null = counts[entries] != 0 && filter.is_none_or(|f| f.null);
     // All entries survive in dictionary order. Keep the dictionary's owned
     // view and payload buffers and only drop the histogram's null slot.
-    let dense = dict.values().is::<VarBinView>() && !saw_null && !counts[..entries].contains(&0);
+    let dense = dict.values().is::<VarBinView>()
+        && !saw_null
+        && filter.is_none_or(|f| f.entries.all_true())
+        && !counts[..entries].contains(&0);
     let (keys, counts) = if dense {
         let mut keys = dict.values().clone();
         if keys.dtype() != key.dtype() {
@@ -366,7 +370,9 @@ pub(crate) fn count_partial(
         let hits = counts[..entries]
             .iter()
             .enumerate()
-            .filter_map(|(i, &c)| (c != 0).then_some(i as u32))
+            .filter_map(|(i, &c)| {
+                (c != 0 && filter.is_none_or(|f| f.entries.value(i))).then_some(i as u32)
+            })
             .collect::<Vec<_>>();
         let keys = materialize_dict_hit_keys(
             dict.values(),
