@@ -117,22 +117,31 @@ impl<'a> SelectedCodes<'a> {
     /// Count a contiguous range in physical (non-null) coordinates.
     /// The cursor skips whole runs and touches only intersecting packed blocks.
     pub(super) fn histogram(mut self, rows: Range<usize>, counts: &mut [u64]) -> VortexResult<()> {
-        let mut index = rows.start;
-        while index < rows.end {
-            self.advance(index)?;
-            let end = self.end.min(rows.end);
-            match self.run {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        vortex_ensure!(rows.end <= self.count, "Invalid dictionary index position");
+        // Seek once. Every subsequent run starts exactly where counting stopped.
+        self.advance(rows.start)?;
+        let mut run = self.run;
+        let mut offset = rows.start - self.start;
+        let mut len = self.end - self.start;
+        let mut remaining = self.count - self.start;
+        let mut left = rows.len();
+        loop {
+            let take = (len - offset).min(left);
+            match run {
                 Run::Repeated(code) => {
                     let bin = counts
                         .get_mut(code as usize)
                         .ok_or_else(|| vortex_err!("Dictionary code {code} out of bounds"))?;
-                    *bin += (end - index) as u64;
+                    *bin += take as u64;
                 }
                 Run::Packed(bytes) => {
-                    let first = (index - self.start) / 32;
+                    let first = offset / 32;
                     let stride = self.width * 4;
-                    let mut skip = (index - self.start) % 32;
-                    let mut left = end - index;
+                    let mut skip = offset % 32;
+                    let mut left = take;
                     for bytes in bytes[first * stride..].chunks(stride) {
                         HybridRleDecoder::unpack_block(bytes, self.width, &mut self.block);
                         let take = left.min(32 - skip);
@@ -150,9 +159,14 @@ impl<'a> SelectedCodes<'a> {
                     }
                 }
             }
-            index = end;
+            left -= take;
+            if left == 0 {
+                return Ok(());
+            }
+            remaining -= len;
+            offset = 0;
+            (run, len) = HybridRleDecoder::read_run(&mut self.input, self.width, remaining)?;
         }
-        Ok(())
     }
 
     fn advance(&mut self, index: usize) -> VortexResult<()> {
