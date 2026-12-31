@@ -1393,9 +1393,10 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
     thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
+    let pattern = [Some(2u32), None, Some(0), Some(2), Some(1), None];
+    let rows = pattern.len() * 8192;
     let codes =
-        PrimitiveArray::from_option_iter([Some(2u32), None, Some(0), Some(2), Some(1), None])
-            .into_array();
+        PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(rows)).into_array();
     crate::kernel::register_code_histogram(&session, codes.encoding_id(), |codes, counts, ctx| {
         CALLS.set(CALLS.get() + 1);
         for i in 0..codes.len() {
@@ -1418,7 +1419,7 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
         StructFields::new(["x"].into(), vec![column.dtype().clone()]),
         NonNullable,
     );
-    let plan = Plan::group(6, root.clone(), Children::resident(vec![column]))?;
+    let plan = Plan::group(rows as u64, root.clone(), Children::resident(vec![column]))?;
     let query = Query {
         rows: None,
         filter: None,
@@ -1426,12 +1427,21 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
         wanted: Wanted::All,
         emit: Emit::grouped_aggregate(vec![col("x").bind(&root)?], vec![AggRequest::row_count()])?,
     };
-    let scan = scan::Scan::open(Arc::new(plan), query, Config::new(session))?;
+    let scan = scan::Scan::open(
+        Arc::new(plan),
+        query,
+        Config {
+            workers: 8,
+            ..Config::new(session)
+        },
+    )?;
     let mut worker = scan.worker();
+    let mut batches = 0;
     let mut totals = [0u64; 2];
     loop {
         match advance(&mut worker)? {
             Progress::Output(batch) => {
+                batches += 1;
                 let out = batch.array.execute::<StructArray>(&mut ctx)?;
                 let fields = out.iter_unmasked_fields().collect::<Vec<_>>();
                 for i in 0..out.len() {
@@ -1454,6 +1464,10 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
         }
     }
     assert_eq!(CALLS.get(), 1);
-    assert_eq!(totals, [3, 3]);
+    assert_eq!(
+        batches, 1,
+        "splitting a counted page discards its histogram"
+    );
+    assert_eq!(totals, [rows as u64 / 2; 2]);
     Ok(())
 }

@@ -92,7 +92,13 @@ pub(super) fn select<'a>(
             } = value.as_mut().unwrap();
             if wanted == *under {
                 let shared = column.2.len() > 1 && matches!(column.1.shape(), Shape::Dict { .. });
-                keep(held, shared.then_some(slot), histogram.as_ref());
+                // A page histogram describes the whole reduction only when
+                // it supplies every requested row by itself.
+                keep(
+                    held,
+                    shared.then_some(slot),
+                    histogram.as_ref().filter(|_| under == rows),
+                );
                 parts.push(array.clone());
                 continue;
             }

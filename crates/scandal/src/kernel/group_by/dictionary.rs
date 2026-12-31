@@ -369,13 +369,12 @@ pub(crate) fn count_partial(
     .into_array();
     let mut fields = vec![keys];
     fields.resize(requests.len() + 1, counts);
-    Ok(Some(
-        StructArray::try_new(
-            group_by_field_names(1, requests.len()),
-            fields,
-            n,
-            Validity::NonNullable,
-        )?
-        .into_array(),
-    ))
+    let out = StructArray::try_new(
+        group_by_field_names(1, requests.len()),
+        fields,
+        n,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    adaptive::compact(out, 1, ctx).map(Some)
 }

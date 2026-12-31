@@ -529,6 +529,7 @@ pub trait ErasedCodec: Any + Send + Sync {
     fn decode_erased(
         &self,
         run: &[Piece<Opened, RowSet>],
+        prefer_encoded: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef>;
 }
@@ -587,9 +588,21 @@ pub trait Codec: Send + Sync + 'static {
 pub type Bound<'a, R> = <R as Requests>::Bound<'a>;
 pub type Opening<C> = Step<<C as Codec>::Opened, <<C as Codec>::Inputs as Requests>::More>;
 
-pub struct Run<'a, T>(&'a [Piece<Opened, RowSet>], PhantomData<T>);
+pub struct Run<'a, T>(&'a [Piece<Opened, RowSet>], PhantomData<T>, bool);
 
 impl<'a, T: 'static> Run<'a, T> {
+    /// The consumer can process an encoded array before ordinary execution.
+    pub fn prefer_encoded(&self) -> bool {
+        self.2
+    }
+
+    /// Every row in each requested span survives the selection.
+    pub fn all_selected(&self) -> bool {
+        self.0
+            .iter()
+            .all(|piece| piece.mask.len() == piece.rows.end - piece.rows.start)
+    }
+
     pub fn selected(&self) -> usize {
         self.0.iter().map(|piece| piece.mask.len() as usize).sum()
     }
@@ -660,9 +673,10 @@ impl<C: Codec> ErasedCodec for C {
     fn decode_erased(
         &self,
         run: &[Piece<Opened, RowSet>],
+        prefer_encoded: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let array = self.decode(Run(run, PhantomData), ctx)?;
+        let array = self.decode(Run(run, PhantomData, prefer_encoded), ctx)?;
         let expected = self.dtype();
         vortex_ensure!(
             array.dtype() == &expected,
@@ -711,9 +725,10 @@ impl ErasedCodec for Whole {
     fn decode_erased(
         &self,
         run: &[Piece<Opened, RowSet>],
+        prefer_encoded: bool,
         _: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let run = Run(run, PhantomData::<ArrayRef>);
+        let run = Run(run, PhantomData::<ArrayRef>, prefer_encoded);
         let mut pieces = run.iter();
         let select = |piece: Piece<&ArrayRef>| {
             let array = piece

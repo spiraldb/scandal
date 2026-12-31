@@ -657,16 +657,7 @@ impl<'a, W> Arrived<'a, W> {
                         codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
                 }
-                let selected = if let Some(slot) = wanted.histogram
-                    && let Some(counts) =
-                        crate::kernel::histogram::count(&codes, dict.array.len(), ctx)?
-                {
-                    let array = dict.bind_checked(codes)?;
-                    slot.set(Some((array.clone(), counts)));
-                    array
-                } else {
-                    dict.bind(codes, ctx)?
-                };
+                let selected = dict.bind_with_histogram(codes, wanted.histogram, ctx)?;
                 self.dictionary.set(Some(dict));
                 Some(selected)
             }
@@ -719,7 +710,10 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first.codec().decode_erased(&pieces, ctx)?;
+                let array =
+                    first
+                        .codec()
+                        .decode_erased(&pieces, wanted.histogram.is_some(), ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"

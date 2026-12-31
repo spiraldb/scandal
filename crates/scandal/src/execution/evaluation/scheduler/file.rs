@@ -1267,6 +1267,20 @@ impl File {
                         let work = Remaining::Assembly(now().saturating_sub(fields.at));
                         lanes = d.shares(lanes, work)(live.len());
                     }
+                    // A completed histogram already reduced every row on this page.
+                    // Splitting it would force every lane to decode its codes again.
+                    if lanes > 1
+                        && let Output::Aggregate { .. } = out
+                        && let [col] = program.query.input.columns.as_slice()
+                        && let Some(j) = self.live_pages(*col, &strip.decision.rows, &live).next()
+                        && let Some(page) = self.cols[*col].2[j].get()
+                        && page
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|p| p.histogram.is_some() && p.rows == live)
+                    {
+                        lanes = 1;
+                    }
                     let batch = if matches!(out, Output::Project(_)) {
                         d.batch(live.len(), lanes)
                     } else {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::decode::{Arrived, scope::Scope};
 use crate::kernel::RowSet;
+use crate::kernel::histogram::{self, HistogramSlot};
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, ScalarFn};
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
@@ -173,7 +174,7 @@ impl ColumnPlan {
                         mask: RowSet::from_range(0..rows),
                     };
                     let mut ctx = Self::context(session);
-                    let array = leaf.codec.decode_erased(&[piece], &mut ctx)?;
+                    let array = leaf.codec.decode_erased(&[piece], false, &mut ctx)?;
                     vortex_ensure!(array.len() as u64 == rows, "wrong dictionary length");
                     Dictionary::finish(array)
                 })
@@ -289,12 +290,28 @@ impl Dictionary {
 
     /// Check the indices and join them to the entries.
     pub fn bind(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let codes = checked_codes(codes, self.array.len(), ctx)?;
-        self.bind_checked(codes)
+        self.bind_with_histogram(codes, None, ctx)
     }
 
-    /// The caller has checked every non-null index, including when counting.
-    pub(crate) fn bind_checked(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
+    /// A successful histogram validates every non-null index. Only the
+    /// exact array we bind here can use those counts during reduction.
+    pub(crate) fn bind_with_histogram(
+        &self,
+        codes: ArrayRef,
+        slot: Option<&HistogramSlot>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        if let Some(slot) = slot
+            && let Some(counts) = histogram::count(&codes, self.array.len(), ctx)?
+        {
+            let array = self.bind_checked(codes)?;
+            slot.set(Some((array.clone(), counts)));
+            return Ok(array);
+        }
+        self.bind_checked(checked_codes(codes, self.array.len(), ctx)?)
+    }
+
+    fn bind_checked(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
         if self.array.is_empty() {
             return Ok(ConstantArray::new(
                 Scalar::null(self.array.dtype().as_nullable()),
@@ -327,6 +344,24 @@ mod tests {
 
     use super::*;
     use crate::condition::{BITMAP_EVALS, Conditions};
+
+    #[test]
+    fn declining_histogram_cannot_hide_an_invalid_code() {
+        let session = crate::session::new_scan_session();
+        let dictionary = Dictionary::new(Arc::new(PrimitiveArray::from_iter([7i64]).into_array()));
+        let codes = PrimitiveArray::from_iter([0u32, 1]).into_array();
+        let slot = HistogramSlot::default();
+        crate::kernel::register_code_histogram(&session, codes.encoding_id(), |_, counts, _| {
+            counts[0] = 2;
+            Ok(false)
+        });
+        let mut ctx = ExecutionCtx::new(session);
+        let error = dictionary
+            .bind_with_histogram(codes, Some(&slot), &mut ctx)
+            .unwrap_err();
+        assert!(error.to_string().contains("dictionary code outside"));
+        assert!(slot.take().is_none());
+    }
 
     #[test]
     fn whole_list_views_keep_overlapping_values_and_parent_validity() -> VortexResult<()> {

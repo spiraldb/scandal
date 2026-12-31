@@ -313,10 +313,11 @@ impl ErasedCodec for Convert {
     fn decode_erased(
         &self,
         run: &[Piece<Opened, RowSet>],
+        prefer_encoded: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         project_array(
-            self.inner.decode_erased(run, ctx)?,
+            self.inner.decode_erased(run, prefer_encoded, ctx)?,
             &self.target,
             &self.fields,
             ctx,
