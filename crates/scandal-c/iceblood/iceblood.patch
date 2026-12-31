@@ -147,9 +147,7 @@
  priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> Option<scan.ScanOrder> {
 +    if !scandal_can_prune(p) { return .None }
      let .Some(l) = wanted_order(p) else { return .None }
-@@ -715,5 +734,5 @@
-         if by_line(p, read, ids) is .Some(n) {
-             read.in_order = true
+@@ -717,3 +736,3 @@
              read.brief = true
 -            read.limit_exact = n
 +            read.limit_exact = if scandal_can_prune(p) { n } else { 0 }
