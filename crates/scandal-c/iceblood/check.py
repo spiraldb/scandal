@@ -1,0 +1,196 @@
+"""Compare Iceblood 0.4.2 and the patched CLI on all ClickBench queries."""
+import argparse
+import os
+import re
+import pathlib
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "benchmarks"))
+import run
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("native")
+parser.add_argument("patched")
+parser.add_argument("data", type=pathlib.Path)
+parser.add_argument("--full", action="store_true", help="read all 100 partitions instead of two")
+parser.add_argument("--workers", type=int, default=2)
+args = parser.parse_args()
+files = [f"hits_{i}.parquet" for i in range(100 if args.full else 2)]
+queries = run.queries(SimpleNamespace(data=args.data, workers=args.workers, format="parquet",
+                                      suite="clickbench"), None)
+
+
+def query(binary, sql, key=None, *, options=()):
+    result = subprocess.run([binary, "--no-init", "--workers", str(args.workers), *options, sql],
+                            capture_output=True, timeout=180,
+                            env={**os.environ, "SCANDAL_TRACE": "1"})
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode(errors="replace"))
+    if key:
+        records = re.findall(rb"scandal reads=(\d+) bytes=(\d+) batches=(\d+) rows=(\d+) file=(.+)", result.stderr)
+        paths = sorted(pathlib.Path(os.fsdecode(r[4])).name for r in records)
+        # Iceblood can finish COUNT(*) and MIN/MAX from footer statistics.
+        if not records and key in ("C0", "C6"):
+            print(key, "metadata only")
+            return result.stdout, {}
+        # Bounds can prune files before worker dispatch for ordered or
+        # filtered scans. Every dispatched file must do real work once.
+        may_prune = key in {"ordered page", "C17", "C19", "C23", "C24", "C25", "C26",
+                            "C36", "C37", "C38", "C39", "C40", "C41", "C42", "first page"}
+        if (not paths or len(paths) != len(set(paths)) or not set(paths) <= set(files)
+                or any(int(v) == 0 for r in records for v in r[:2])
+                or (not may_prune and paths != sorted(files))):
+            raise AssertionError(f"missing ScanDAL work: {result.stderr!r}")
+        counts = dict(zip(("reads", "bytes", "batches", "exported_rows"),
+                          (sum(int(r[i]) for r in records) for i in range(4))))
+        counts["files"] = len(paths)
+        offers = re.findall(rb"scandal topn=1 column=\d+ descending=(\d) nulls_first=\d want=(\d+) file=", result.stderr)
+        if key == "text page" and offers != [(b"1", b"13")] * len(paths):
+            raise AssertionError(f"missing text Top-N request: {offers}")
+        if key == "ordered page" and offers != [(b"1", b"17")] * len(paths):
+            raise AssertionError(f"missing ordered limit with offset: {result.stderr!r}")
+        # The nonempty predicate is exact. Both timestamp and text keys
+        # can rank the filtered rows, retaining ties for any trailing key.
+        if key in ("C24", "C25", "C26") and offers != [(b"0", b"10")] * len(paths):
+            raise AssertionError(f"missing filtered Top-N for {key}: {offers}")
+        if key in ("C17", "C23", "residual text order") and offers:
+            raise AssertionError(f"unsafe row limit for {key}: {offers}")
+        totals = re.findall(rb"scandal total_rows=(\d+) file=(.+)", result.stderr)
+        counts["total_rows"] = sum(int(n) for n, _ in totals)
+        dictionaries = re.findall(rb"scandal dictionaries=(\d+) dictionary_rows=(\d+) entries=(\d+) dictionary_bytes=(\d+)", result.stderr)
+        counts["dictionary_rows"] = sum(int(r[1]) for r in dictionaries)
+        counts["weighted_rows"] = sum(map(int, re.findall(rb"scandal weighted_rows=(\d+)", result.stderr)))
+        counts["entries"] = sum(int(r[2]) for r in dictionaries)
+        if key in ("C18", "C27", "C33", "C34") and not 0 < counts["entries"] < counts["dictionary_rows"]:
+            raise AssertionError(f"{key}: expected repeated dictionary values: {counts}")
+        if key in ("C2", "C3", "C29", "mixed totals"):
+            if (sorted(pathlib.Path(os.fsdecode(p)).name for _, p in totals) != paths
+                    or any(int(n) == 0 for n, _ in totals)
+                    or counts["exported_rows"] or counts["batches"]):
+                raise AssertionError(f"expected aggregate pushdown: {result.stderr!r}")
+        elif totals:
+            raise AssertionError(f"unexpected aggregate pushdown: {result.stderr!r}")
+        print(key, counts)
+        return result.stdout, counts
+    return result.stdout
+
+
+with tempfile.TemporaryDirectory() as directory:
+    for name in files:
+        item = args.data / "parquet" / name
+        (pathlib.Path(directory) / item.name).symlink_to(item.resolve(strict=True))
+    for i in range(43):
+        key = f"C{i}"
+        sql = queries[key].replace("OCTET_LENGTH", "STRLEN").replace(
+            "FROM hits", f'FROM "{directory}/hits_*.parquet"')
+        expected = query(args.native, sql)
+        actual, counts = query(args.patched, sql, key)
+        if key == "C0":
+            input_rows = int(expected.splitlines()[-1])
+        if key in ("C2", "C3", "C29") and counts["total_rows"] != input_rows:
+            raise AssertionError(f"wrong aggregate row count: {counts}")
+        # Distinct leading keys must establish a cross-file cutoff. With
+        # one file per worker there may be no subsequent scan to prune.
+        if key == "C17" and args.full and args.workers < len(files):
+            if not 0 < counts["exported_rows"] < input_rows:
+                raise AssertionError(f"missing grouped cutoff: {counts}")
+        if key in ("C1", "C20"):
+            matches = int(expected.splitlines()[-1])
+            if not 0 < matches == counts["exported_rows"] < input_rows:
+                raise AssertionError(f"expected only matching rows before export: {counts}")
+        if actual != expected:
+            raise AssertionError(f"{key}: {expected[:300]!r} != {actual[:300]!r}")
+        if key == "C25" and args.full:
+            # Count all matches separately. A full scan with only the static
+            # nonempty predicate also returns the correct ten strings.
+            source = f'FROM "{directory}/hits_*.parquet"'
+            matches = query(args.native, f"""SELECT COUNT(*) {source} WHERE "SearchPhrase" <> ''""")
+            nonempty = int(matches.splitlines()[-1])
+            if not 0 < counts["exported_rows"] < nonempty:
+                raise AssertionError(f"missing text cutoff: {counts}")
+            # A remaining host test precludes a per-file row limit. Only
+            # the sink can supply the cutoff once the rows pass that test.
+            residual = (f'SELECT "SearchPhrase" {source} '
+                        """WHERE "SearchPhrase" <> '' AND STRLEN("SearchPhrase") > 12 """
+                        'ORDER BY "SearchPhrase" LIMIT 10')
+            reference = query(args.native, residual)
+            page, observed = query(args.patched, residual, "residual text order")
+            if page != reference or not 0 < observed["exported_rows"] < nonempty:
+                raise AssertionError(f"missing post-filter text cutoff: {observed}")
+            # Exercise scan dictionary retirement as well as Top-N compaction.
+            # The default memory budget can keep every scan ID alive.
+            limited = query(args.patched, sql, options=("--memory", "2048"))
+            if limited != expected:
+                raise AssertionError("string ordering changed after dictionary retirement")
+            # Reused scan IDs must also see the new length in a computed key.
+            lengths = (f'SELECT STRLEN("SearchPhrase") AS n, "SearchPhrase" '
+                       f'FROM "{directory}/hits_*.parquet" '
+                       """WHERE "SearchPhrase" <> '' ORDER BY n DESC, "SearchPhrase" LIMIT 10""")
+            if query(args.patched, lengths, options=("--memory", "2048")) != query(args.native, lengths):
+                raise AssertionError("stale length or comparison after dictionary retirement")
+        if key == "C41":
+            # The two-file fixture can have fewer groups than the requested offset.
+            first = sql.removesuffix(" OFFSET 10000")
+            reference = query(args.native, first)
+            page, _ = query(args.patched, first, "first page")
+            if page != reference or len(page.splitlines()) < 2:
+                raise AssertionError(f"expected a nonempty first page: {page!r}")
+        print(key, "passed", flush=True)
+
+    sql = (f'SELECT COUNT("ResolutionWidth"), SUM("AdvEngineID") '
+           f'FROM "{directory}/hits_*.parquet"')
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "mixed totals")
+    if actual != expected or counts["total_rows"] != input_rows:
+        raise AssertionError(f"mixed count and sum mismatch: {actual!r} {counts}")
+
+    sql = (f'SELECT "MobilePhoneModel", COUNT(*) FROM "{directory}/hits_*.parquet" '
+           'GROUP BY 1 ORDER BY 1')
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "weighted groups")
+    if actual != expected or not 0 < counts["weighted_rows"] == counts["dictionary_rows"] <= input_rows:
+        raise AssertionError(f"expected weighted dictionary groups: {counts}")
+
+    # The required literal is necessary but cannot enforce piece order.
+    sql = (f'SELECT COUNT(*) FROM "{directory}/hits_*.parquet" '
+           """WHERE "URL" LIKE '%google%com%'""")
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "multi-piece LIKE")
+    if actual != expected or not 0 < int(expected.splitlines()[-1]) < counts["exported_rows"] < input_rows:
+        raise AssertionError(f"expected pushdown and residual filtering: {actual!r} {counts}")
+
+    sql = (f'SELECT SUM("ResolutionWidth"), COUNT(*) FROM "{directory}/hits_*.parquet" '
+           'WHERE "AdvEngineID" > 1')
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "integer range")
+    survivors = int(expected.splitlines()[-1].split(b",")[1])
+    if actual != expected or not 0 < survivors == counts["exported_rows"] < input_rows:
+        raise AssertionError(f"expected range pushdown: {actual!r} {counts}")
+
+    # Multiple hits can share a user. Keep ties for the secondary sort.
+    sql = (f'SELECT "UserID", "WatchID" FROM "{directory}/hits_*.parquet" '
+           'ORDER BY "UserID" DESC, "WatchID" LIMIT 10 OFFSET 7')
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "ordered page")
+    if not 0 < counts["exported_rows"] < input_rows:
+        raise AssertionError(f"missing candidate reduction: {counts}")
+    if actual != expected:
+        raise AssertionError(f"ordered page mismatch: {actual!r} != {expected!r}")
+
+    sql = (f'SELECT "SearchPhrase" FROM "{directory}/hits_*.parquet" '
+           'ORDER BY "SearchPhrase" DESC LIMIT 10 OFFSET 3')
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "text page")
+    if actual != expected or not 0 < counts["exported_rows"] < input_rows:
+        raise AssertionError(f"expected text candidates with ties: {counts}")
+
+    # The filtered and unfiltered scans cannot reuse each other's rows.
+    whole = f'SELECT SUM("ResolutionWidth") AS c FROM "{directory}/hits_*.parquet"'
+    filtered = whole + """ WHERE "SearchPhrase" <> ''"""
+    for lhs, rhs in ((whole, filtered), (filtered, whole)):
+        sql = f"SELECT c FROM ({lhs} UNION ALL {rhs}) AS u ORDER BY c"
+        if query(args.native, sql) != query(args.patched, sql):
+            raise AssertionError("nonempty condition lost across reused scans")

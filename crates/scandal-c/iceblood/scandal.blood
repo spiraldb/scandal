@@ -1,0 +1,349 @@
+namespace scan
+
+/// Weighted delivery bypasses the ordinary scan filters and row limits.
+priv fn scandal_can_weight(spec: ScanSpec) -> bool {
+    if !spec.totals || spec.columns.len() != 1 || spec.order is .Some(_) || spec.brief || spec.limit_exact != 0 ||
+       spec.numbers is .Some(_) || spec.members.len() > 0 || spec.either.len() > 0 || spec.inside.len() > 0 ||
+       spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
+    let col: view Column = spec.columns[0]
+    col.kind == .Str && col.output && !col.counted && !col.only_null && !col.filled && !col.screened &&
+        !col.screened_only && !col.measured && !col.unread && col.dull_without is .None &&
+        col.within.len() == 0 && col.areas.len() == 0 && col.inside != .Some(true) && !is_filtered(spec, 0)
+}
+
+/// Only unfiltered sums and counts that require no per-row checks.
+/// File-level guards below exclude deletes, constants and row subsets.
+priv fn scandal_can_sum(spec: ScanSpec) -> bool {
+    if spec.members.len() > 0 || spec.order is .Some(_) || !spec.totals || spec.brief || spec.limit_exact != 0 || spec.numbers is .Some(_) ||
+       spec.either.len() > 0 || spec.inside.len() > 0 || spec.among.len() > 0 || spec.search.len() > 0 { return false }
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if (!col.counted && (col.kind != .Int || col.unit != .None || col.step > 0 || col.uuid)) || col.only_null || col.filled ||
+           col.screened || col.screened_only || col.within.len() > 0 || is_filtered(spec, c) ||
+           (!col.counted && col.limits is .Some(_) && col.of is .None) { return false }
+    }
+    true
+}
+
+/// exec.scan_order counts LIMIT plus OFFSET only through row-preserving
+/// steps. Scan filters run below those steps and must be ruled out separately.
+/// Keep every tie on the first key for the sink to resolve with later keys.
+priv fn scandal_can_count_places(spec: ScanSpec, order: ScanOrder) -> bool {
+    if !spec.brief || order.want == 0 || spec.limit_exact != 0 || spec.numbers is .Some(_) ||
+       spec.members.len() > 0 || spec.either.len() > 0 || spec.inside.len() > 0 || spec.among.len() > 0 ||
+       spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        // Only this exact range is enforced by the nonempty predicate.
+        let nonempty: bool = col.filled && !col.within_or_null && col.within.len() == 1 &&
+            col.within[0].lo.len() == 1 && col.within[0].lo[0] == 0 && col.within[0].end is .None && col.within[0].shape is .None
+        if col.counted || col.only_null || col.screened || col.screened_only || (col.within.len() > 0 && !nonempty) ||
+           col.areas.len() > 0 || col.inside == .Some(true) || is_filtered(spec, c) || col.step > 0 ||
+           (col.limits is .Some(_) && col.of is .None) { return false }
+    }
+    true
+}
+
+/// Range binding uses signed integers and timestamps in microseconds.
+priv fn scandal_order_key(key: Column) -> bool {
+    if key.limits is .Some((lo, _)) && lo >= 0 { return false }
+    key.kind == .Int && !key.uuid && !key.counted && (key.unit is .None | .Micros)
+}
+
+/// Each worker drives its file to completion on the calling thread.
+priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, session: u64)
+    needs { std.sys.Fs, objstore.ScanDAL } fails { ScanError }
+{
+    let f: view DataFile = plan.files[i]
+    let spec: view ScanSpec = plan.spec
+    if f.live is .Some(_) { fail unsupported(f.url, "ScanDAL: f.live") }
+    if f.beside != 0 { fail unsupported(f.url, "ScanDAL: f.beside") }
+    if f.same.any(|v: bool| -> bool { v }) { fail unsupported(f.url, "ScanDAL: f.same") }
+    if f.tallies.len() > 0 { fail unsupported(f.url, "ScanDAL: f.tallies") }
+    if f.fars.len() > 0 { fail unsupported(f.url, "ScanDAL: f.fars") }
+    if spec.nearest is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.nearest") }
+    if spec.emit_trim is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.emit_trim") }
+    if spec.whole { fail unsupported(f.url, "ScanDAL: spec.whole") }
+    if spec.place is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.place") }
+    if spec.in_order { fail unsupported(f.url, "ScanDAL: spec.in_order") }
+    if !plan.src[i].local { fail unsupported(f.url, "ScanDAL: !plan.src[i].local") }
+    if f.format != .Parquet { fail unsupported(f.url, "ScanDAL: f.format") }
+    if f.inline.len() > 0 { fail unsupported(f.url, "ScanDAL: f.inline") }
+    if f.encryption_key.len() > 0 { fail unsupported(f.url, "ScanDAL: f.encryption_key") }
+    if !f.deleted.is_empty() { fail unsupported(f.url, "ScanDAL: !f.deleted.is_empty()") }
+    if f.keyed.len() > 0 { fail unsupported(f.url, "ScanDAL: f.keyed") }
+    if f.keep.len() > 0 { fail unsupported(f.url, "ScanDAL: f.keep") }
+    if spec.sieves.len() > 0 { fail unsupported(f.url, "ScanDAL: spec.sieves") }
+    if spec.only is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only") }
+    if spec.emit_ordered { fail unsupported(f.url, "ScanDAL: spec.emit_ordered") }
+    if spec.only_groups is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.only_groups") }
+    if spec.parted is .Some(_) { fail unsupported(f.url, "ScanDAL: spec.parted") }
+    if spec.columns.len() == 0 { fail unsupported(f.url, "ScanDAL: spec.columns") }
+    let h: u64 = objstore.ScanDAL.sc_open(session, plan.src[i].at)
+    if h == 0 { fail bad_table(f.url, "ScanDAL open failed") }
+    defer objstore.ScanDAL.sc_close(h)
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if col.mapped || col.aliases.len() > 0 || col.inherits || col.paths.len() > 0 || col.part is .Some(_) || col.near is .Some(_) || col.flat is .Some(_) ||
+           spec.is_made(c) || col.kind == .Float || col.wide || col.one_of.len() > 0 || col.known is .Some(_) || col.nested.len() > 0 || col.scale != 0 || col.tally.len() > 0 {
+            fail unsupported(f.url, "ScanDAL unsupported column ${col.name}")
+        }
+        if objstore.ScanDAL.sc_project(h, col.name) != 0 { fail bad_table(f.url, "ScanDAL projection failed") }
+        if col.counted && objstore.ScanDAL.sc_count_only(h, c) != 0 { fail bad_table(f.url, "ScanDAL count binding failed") }
+        if col.filled && objstore.ScanDAL.sc_nonempty(h, c) != 0 { fail bad_table(f.url, "ScanDAL nonempty filter failed") }
+        // holds is a necessary literal. Iceblood still checks the complete predicate.
+        if col.holds is .Some(needle) && objstore.ScanDAL.sc_contains(h, c, needle.bytes) != 0 { fail bad_table(f.url, "ScanDAL substring failed") }
+    }
+    // Iceblood expresses timestamp bounds in microseconds. Membership sets
+    // can have holes inside the range, so delivery checks them separately.
+    for r in spec.ranges {
+        let col: view Column = spec.columns[r.col]
+        if r.or_null || col.kind != .Int || !(col.unit is .None | .Micros) {
+            fail unsupported(f.url, "ScanDAL range on ${col.name}")
+        }
+        if objstore.ScanDAL.sc_range(h, r.col, r.lo, r.hi, if r.but is .Some(_) { 1 } else { 0 }, r.but ?? 0) != 0 {
+            fail bad_table(f.url, "ScanDAL range binding failed")
+        }
+    }
+    // The scheduler has already exchanged sink cutoffs before dispatch.
+    // A byte range rejects nulls and must keep ties for later sort keys.
+    let text_order: Option<ScanOrder> = .None
+    if spec.order is .Some(o) {
+        let key: view Column = spec.columns[o.col]
+        if key.kind == .Str && !key.counted && !key.uuid && !key.only_null {
+            if !o.nulls_first { text_order = .Some(o) }
+            if !o.distinct && scandal_can_count_places(spec, o) {
+                let rc: i32 = objstore.ScanDAL.sc_topn(h, o.col, if o.descending { 1 } else { 0 }, if o.nulls_first { 1 } else { 0 }, o.want)
+                if rc < 0 { fail bad_table(f.url, "ScanDAL text TopN request failed") }
+            }
+        }
+    }
+    let sent: Option<Vec<u8>> = .None
+    let registered: bool = false
+    let distinct: Option<ScanOrder> = .None
+    if spec.order is .Some(o) && scandal_order_key(spec.columns[o.col]) {
+        // The scheduler exchanges worker bars before dispatch. The sink can
+        // also prove a cutoff after residual filters, even when want is zero.
+        // Ranges reject nulls and must retain every row tied at the cutoff.
+        if !o.nulls_first && lower_bar(w.bar, w.sink.bar(shared)) is .Some(b) {
+            let lo: i64 = if o.descending { o.place(b) } else { std.i64.MIN }
+            let hi: i64 = if o.descending { std.i64.MAX } else { b }
+            if objstore.ScanDAL.sc_range(h, o.col, lo, hi, 0, 0) != 0 { fail bad_table(f.url, "ScanDAL order range failed") }
+        }
+        if scandal_can_count_places(spec, o) {
+            if o.distinct {
+                distinct = .Some(o)
+            } else {
+                let rc: i32 = objstore.ScanDAL.sc_topn(h, o.col, if o.descending { 1 } else { 0 }, if o.nulls_first { 1 } else { 0 }, o.want)
+                if rc < 0 { fail bad_table(f.url, "ScanDAL TopN request failed") }
+            }
+        }
+    }
+    if scandal_can_sum(spec) && objstore.ScanDAL.sc_request(h) != 0 {
+        fail bad_table(f.url, "ScanDAL totals request failed")
+    }
+    if objstore.ScanDAL.sc_dictionaries(h) != 0 { fail bad_table(f.url, "ScanDAL dictionary binding failed") }
+    let remap: Vec<Vec<u32>> = [[] for _ in 0..spec.columns.len()]
+    w.batch.file = i
+    let offsets: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let lengths: Vec<i64> = []
+    let first_slice: bool = true
+    let ceded: Option<u64> = w.sink.borrows(shared)
+    let weighted: bool = ceded is .None && scandal_can_weight(spec)
+    let counts_by_code: Vec<u64> = []
+    if ceded is .Some(c) { w.tables[c].ceded = w.tables[c].loose }
+    loop {
+        if pool.stopped() {
+            objstore.ScanDAL.sc_cancel(h)
+            fail .Cancelled
+        }
+        // An order hint permits pruning, but a full top-K can still improve.
+        if lock.with(|mut s: State| -> bool { s.error is .Some(_) || s.enough }) || (spec.order is .None && spec.brief && w.sink.full(shared)) {
+            objstore.ScanDAL.sc_cancel(h)
+            break
+        }
+        if first_slice && text_order is .Some(o) {
+            let tighter: bool = if sent is .Some(old) { o.compare(w.bar_text, old) == .Less } else { w.bar is .Some(_) }
+            if !registered || tighter {
+                let present: i32 = if w.bar is .Some(_) { 1 } else { 0 }
+                if objstore.ScanDAL.sc_text_bound(h, o.col, if o.descending { 1 } else { 0 }, present, w.bar_text) < 0 {
+                    fail bad_table(f.url, "ScanDAL text bound failed")
+                }
+                if present != 0 { sent = .Some(w.bar_text.clone()) }
+                registered = true
+            }
+        }
+        let got: i64 = objstore.ScanDAL.sc_next(h, parquet.BATCH)
+        if got == -2 { continue }
+        if got == -3 {
+            let rows: u64 = objstore.ScanDAL.sc_whole(h)
+            let accept: bool = rows > 0 && rows <= std.i64.MAX.to_u64() && w.sink.totals(shared, rows, .Offer)
+            if objstore.ScanDAL.sc_answer(h, if accept { 1 } else { 0 }) != 0 { fail bad_table(f.url, "ScanDAL totals binding failed") }
+            continue
+        }
+        if got == -4 {
+            let rows: u64 = objstore.ScanDAL.sc_whole(h)
+            if rows == 0 || rows > std.i64.MAX.to_u64() { fail bad_table(f.url, "invalid ScanDAL partial size") }
+            let of: Vec<parquet.Total> = []
+            for c in 0..spec.columns.len() {
+                let high: i64 = 0
+                let low: u64 = 0
+                if objstore.ScanDAL.sc_sum(h, c, mut high, mut low) != 0 { fail bad_table(f.url, "ScanDAL integer sum failed") }
+                of.push(parquet.Total { count: rows, high: high, low: low })
+            }
+            if !w.sink.totals(shared, rows, .Values(move of)) {
+                fail parquet_error(f.url, .InvalidQuery { msg: "a sink accepted ScanDAL totals but did not consume them" })
+            }
+            w.stats.rows_in += rows
+            w.stats.rows_out += rows
+            continue
+        }
+        if got < 0 { fail bad_table(f.url, "ScanDAL read or decode failed") }
+        if got == 0 { break }
+        let n: u64 = got.to_u64()
+        // Only a new ScanDAL batch has no outstanding dictionary remaps.
+        if first_slice {
+            let borrowing: bool = if ceded is .Some(c) { w.tables[c].ceded } else { false }
+            drop_outgrown(mut w, shared)
+            if ceded is .Some(c) { w.tables[c].ceded = borrowing }
+        }
+        let last: bool = objstore.ScanDAL.sc_last(h) != 0
+        first_slice = last
+        let consumed: bool = false
+        for c in 0..spec.columns.len() {
+            if spec.columns[c].kind == .Int {
+                if objstore.ScanDAL.sc_ints(h, c, mut w.batch.ints[c].slice_mut(0, parquet.BATCH)) != 0 { fail unsupported(f.url, "ScanDAL expected integer") }
+            } else {
+                let entries: i64 = objstore.ScanDAL.sc_codes(h, c)
+                if entries < 0 { fail unsupported(f.url, "ScanDAL expected text") }
+                let count: u64 = if entries > 0 { entries.to_u64() } else { n }
+                if remap[c].len() == 0 {
+                    // A retained dictionary and a later flat slice share the
+                    // same ID space. NULL_ID and NO_ID are reserved by Iceblood.
+                    if w.tables[c].len() + count > parquet.NULL_ID.to_u64() {
+                        fail unsupported(f.url, "ScanDAL string table exceeds Iceblood ID space")
+                    }
+                    // Leave the leading zero in place for intern_run.
+                    if count + 1 > offsets.len() { offsets = Vec.filled<u64>(count + 1, 0) }
+                    let size: i64 = objstore.ScanDAL.sc_text(h, c, mut offsets.slice_mut(1, count + 1))
+                    if size < 0 { fail unsupported(f.url, "ScanDAL expected text") }
+                    let len: u64 = size.to_u64()
+                    if len > bytes.len() { bytes = Vec.filled<u8>(len, 0) }
+                    if len > 0 && objstore.ScanDAL.sc_copy(h, c, mut bytes.slice_mut(0, len)) != 0 { fail bad_table(f.url, "ScanDAL text transfer failed") }
+                    if entries > 0 { remap[c].reserve(count) }
+                    let measure: bool = w.tables[c].measured && !is_filtered(spec, c) && spec.members.len() == 0 && spec.search.len() == 0
+                    if entries > 0 && !w.tables[c].loose && w.tables[c].is_flat() && !w.tables[c].holds &&
+                       !w.tables[c].is_frozen() && !w.tables[c].is_blind() && !w.tables[c].is_fixed() {
+                        w.tables[c].note_asked(count)
+                        w.tables[c].intern_run(bytes[0..len], offsets[0..count + 1], [], mut remap[c])
+                    } else if entries > 0 && w.tables[c].loose && w.tables[c].is_flat() && !measure &&
+                              ceded != .Some(c) && !w.tables[c].holds && !w.tables[c].is_frozen() &&
+                              !w.tables[c].is_blind() && !w.tables[c].is_fixed() {
+                        // Stable IDs let the sink reuse copies across slices of this dictionary.
+                        w.tables[c].add_run(bytes[0..len], offsets[0..count + 1], [], mut remap[c])
+                    } else if w.tables[c].loose && w.tables[c].is_flat() && !measure {
+                        if count > lengths.len() { lengths = Vec.filled<i64>(count, 0) }
+                        for j in 0..count {
+                            lengths[j] = (offsets[j + 1] - offsets[j]).to_i64()
+                        }
+                        let first: u32 = w.tables[c].add_all(bytes[0..len], lengths[0..count])
+                        if entries > 0 {
+                            for j in 0..count { remap[c].push(first + j.to_u32()) }
+                        } else {
+                            for j in 0..n { w.batch.ids[c][j] = first + j.to_u32() }
+                        }
+                    } else {
+                        for j in 0..count {
+                            let value: [u8] = bytes[offsets[j]..offsets[j + 1]]
+                            let id: u32 = if measure { w.tables[c].measure(value) } else { w.tables[c].intern(value) }
+                            if entries > 0 { remap[c].push(id) } else { w.batch.ids[c][j] = id }
+                        }
+                    }
+                }
+                if entries > 0 && weighted && w.batch.tested.len() > 0 {
+                    w.batch.tested[0] = false
+                    let empty: [u64; 0] = []
+                    if w.sink.weighted(shared, w.batch, w.tables, empty[0..0]) {
+                        if counts_by_code.len() < count { counts_by_code = Vec.filled<u64>(count, 0) }
+                        let rows: i64 = objstore.ScanDAL.sc_weights(h, mut counts_by_code.slice_mut(0, count))
+                        if rows <= 0 { fail bad_table(f.url, "ScanDAL dictionary counts failed") }
+                        if w.weights.len() < parquet.BATCH { w.weights = Vec.filled<u64>(parquet.BATCH, 0) }
+                        let j: u64 = 0
+                        while j < count {
+                            let k: u64 = 0
+                            while j < count && k < parquet.BATCH {
+                                if counts_by_code[j] > 0 {
+                                    w.batch.ids[0][k] = remap[0][j]
+                                    w.weights[k] = counts_by_code[j]
+                                    k += 1
+                                }
+                                j += 1
+                            }
+                            if k > 0 {
+                                deliver_weighted_batch(mut w, shared, spec, k, false) catch { e => fail parquet_error(f.url, e) }
+                            }
+                        }
+                        w.stats.rows_in += rows.to_u64()
+                        w.stats.rows_out += rows.to_u64()
+                        remap[0].clear()
+                        first_slice = true
+                        consumed = true
+                    }
+                }
+                if entries > 0 && !consumed {
+                    if objstore.ScanDAL.sc_translate(h, c, remap[c][0..count], mut w.batch.ids[c].slice_mut(0, n)) != 0 {
+                        fail bad_table(f.url, "ScanDAL dictionary translation failed")
+                    }
+                    if last { remap[c].clear() }
+                }
+            }
+        }
+        if !consumed {
+            w.stats.rows_in += n
+            deliver_values(mut w, shared, spec, n, .None, spec.members, distinct) catch { e => fail parquet_error(f.url, e) }
+        }
+        // share_words asks the sink for text_bar after residual filters, even
+        // when the scan cannot count places itself (want == 0).
+        if last && text_order is .Some(o) { let _ = share_words(mut w, shared, lock, o) }
+        // Borrowed dictionary ids can name temporary strings until the final slice.
+        // Defer ceding the table for the same lifetime.
+        if ceded is .Some(c) {
+            if remap[c].len() == 0 && w.tables[c].ceded && w.tables[c].used() > CEDED_BYTES {
+                take_ceded(mut w, shared, .Copies)
+                w.tables[c].next_batch()
+                w.tables[c].ceded = false
+            }
+        }
+        for c in 0..w.tables.len() {
+            if c >= remap.len() || remap[c].len() == 0 { w.tables[c].next_batch() }
+        }
+    }
+    // Finish a partial dictionary while borrowed IDs are still marked
+    // ceded. The sink may defer its .Due handoff until worker shutdown.
+    for c in 0..remap.len() {
+        if remap[c].len() > 0 { w.tables[c].next_batch() }
+    }
+    if ceded is .Some(c) {
+        w.tables[c].ceded = false
+        take_ceded(mut w, shared, .Due)
+    }
+    let counts: Vec<u64> = Vec.filled<u64>(4, 0)
+    objstore.ScanDAL.sc_stats(h, mut counts.slice_mut(0, 4))
+    w.stats.scandal_files += 1
+    w.stats.scandal_reads += counts[0]
+    w.stats.scandal_bytes += counts[1]
+    w.stats.scandal_batches += counts[2]
+    w.stats.scandal_rows += counts[3]
+    pool.note_local(counts[1])
+    pool.progress.plan(0, true)
+    let done: bool = lock.with(|mut s: State| -> bool {
+        s.footers -= 1
+        s.open -= 1
+        s.settled.add(i << 32, 1)
+        s.settled.done(i << 32)
+        s.settled.plan(i)
+        s.open == 0
+    })
+    if done { pool.crew.wake_all() }
+}

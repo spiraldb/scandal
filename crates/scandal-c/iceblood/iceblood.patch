@@ -1,0 +1,213 @@
+--- a/pkg/objstore/machine.blood
++++ b/pkg/objstore/machine.blood
+@@ -5,2 +5,31 @@
+ // All may be called from several threads at once.
++pub shareable extern service ScanDAL {
++    fn sc_session(budget: u64) -> u64 = "ibsc_session"
++    fn sc_free(session: u64) = "ibsc_free"
++    fn sc_cancel(h: u64) = "ibsc_cancel"
++    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
++    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
++    fn sc_project(h: u64, name: [u8]) -> i32 = "ibsc_project"
++    fn sc_contains(h: u64, i: u64, literal: [u8]) -> i32 = "ibsc_contains"
++    fn sc_range(h: u64, i: u64, lo: i64, hi: i64, has_exclusion: i32, excluded: i64) -> i32 = "ibsc_range"
++    fn sc_next(h: u64, cap: u64) -> i64 = "ibsc_next"
++    fn sc_nonempty(h: u64, i: u64) -> i32 = "ibsc_nonempty"
++    fn sc_text_bound(h: u64, i: u64, descending: i32, present: i32, bytes: [u8]) -> i32 = "ibsc_text_bound"
++    fn sc_topn(h: u64, i: u64, descending: i32, nulls_first: i32, want: u64) -> i32 = "ibsc_topn"
++    fn sc_request(h: u64) -> i32 = "ibsc_request"
++    fn sc_count_only(h: u64, i: u64) -> i32 = "ibsc_count_only"
++    fn sc_answer(h: u64, accept: i32) -> i32 = "ibsc_answer"
++    fn sc_whole(h: u64) -> u64 = "ibsc_whole"
++    fn sc_sum(h: u64, i: u64, mut high: i64, mut low: u64) -> i32 = "ibsc_sum"
++    fn sc_ints(h: u64, i: u64, mut out: [i64]) -> i32 = "ibsc_ints"
++    fn sc_dictionaries(h: u64) -> i32 = "ibsc_dictionaries"
++    fn sc_last(h: u64) -> i32 = "ibsc_last"
++    fn sc_codes(h: u64, i: u64) -> i64 = "ibsc_codes"
++    fn sc_weights(h: u64, mut counts: [u64]) -> i64 = "ibsc_weights"
++    fn sc_translate(h: u64, i: u64, ids: [u32], mut out: [u32]) -> i32 = "ibsc_translate"
++    fn sc_text(h: u64, i: u64, mut ends: [u64]) -> i64 = "ibsc_text"
++    fn sc_copy(h: u64, i: u64, mut out: [u8]) -> i32 = "ibsc_copy"
++    fn sc_close(h: u64) = "ibsc_close"
++}
++
+ pub shareable extern service Machine {
+--- a/pkg/objstore/package.blood
++++ b/pkg/objstore/package.blood
+@@ -17,3 +17,3 @@
+     test_deps: [Dep { name: "verify", source: .Blood }]
+-    ffi: Ffi { symbols: ["statvfs", "GetDiskFreeSpaceExA", "sysctlbyname", "GlobalMemoryStatusEx", "madvise", "malloc_trim", "mallopt", "setenv", "malloc_zone_pressure_relief", "malloc_default_zone", "malloc_zone_malloc", "malloc_zone_free", "_NSGetExecutablePath", "proc_pid_rusage", "getpid", "mach_host_self", "host_statistics64", "K32GetProcessMemoryInfo", "getrlimit", "setrlimit", "setpriority", "pthread_sigmask", "signal"] }
++    ffi: Ffi { linux: Link { c_sources: ["local.c"], libs: ["scandal_c"], lib_dirs: ["lib"] }, symbols: ["ibsc_*", "statvfs", "GetDiskFreeSpaceExA", "sysctlbyname", "GlobalMemoryStatusEx", "madvise", "malloc_trim", "mallopt", "setenv", "malloc_zone_pressure_relief", "malloc_default_zone", "malloc_zone_malloc", "malloc_zone_free", "_NSGetExecutablePath", "proc_pid_rusage", "getpid", "mach_host_self", "host_statistics64", "K32GetProcessMemoryInfo", "getrlimit", "setrlimit", "setpriority", "pthread_sigmask", "signal"] }
+ }
+--- a/pkg/objstore/net.blood
++++ b/pkg/objstore/net.blood
+@@ -9,3 +9,3 @@
+ pub bundle objstore.Host = {
+-    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemProcess, NoFiles
++    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemProcess, NoFiles, ScanDAL
+ }
+--- a/pkg/scan/sched.blood
++++ b/pkg/scan/sched.blood
+@@ -49,2 +49,3 @@
+ priv struct Local {
++    priv scandal_session: u64 = 0,
+     priv parked: Vec<Option<Parked>>,
+@@ -606,2 +607,5 @@
+ {
++    let session: u64 = objstore.ScanDAL.sc_session(if plans.len() > 0 { plans[0].opt.memory } else { 0 })
++    if session == 0 { fail bad_table("", "ScanDAL session allocation failed") }
++    defer objstore.ScanDAL.sc_free(session)
+     let states: Vec<State> = Vec.new_linear<State>()
+@@ -641,3 +645,3 @@
+         pool.with<()>(k, |mut io: objstore.Loop| {
+-            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
++            let net = Local { scandal_session: session, parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), walked: Vec.new_linear<std.sync.Shared<parquet.WalkedMap>>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
+             io.begin()
+@@ -1018,3 +1022,3 @@
+         .File(i) => {
+-            try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => abort_scan(lock, pool.crew, e) }
++            try { scandal_file(mut w, shared, lock, plan, pool, i, net.scandal_session)? } catch { e => abort_scan(lock, pool.crew, e) }
+         }
+--- a/pkg/scan/spec.blood
++++ b/pkg/scan/spec.blood
+@@ -1082,2 +1082,5 @@
+ pub fn ScanOptions.takes(o: ScanOptions, s: Shortcut) -> bool {
++    // ScanDAL returns batches without physical row positions, group boundaries
++    // or guaranteed delivery order. Keep these operations in the executor.
++    if s is .Winners | .JoinedWinners | .CompleteGroups | .SortElim { return false }
+     // Asked for every file, and going through the names copies them.
+@@ -1091,2 +1094,8 @@
+ pub struct ScanStats {
++    pub scandal_files: u64 = 0,
++    pub scandal_reads: u64 = 0,
++    pub scandal_bytes: u64 = 0,
++    pub scandal_batches: u64 = 0,
++    pub scandal_rows: u64 = 0,
++
+     pub files: u64 = 0,
+@@ -1171,2 +1180,7 @@
+     a.past_bar += b.past_bar
++    a.scandal_files += b.scandal_files
++    a.scandal_reads += b.scandal_reads
++    a.scandal_bytes += b.scandal_bytes
++    a.scandal_batches += b.scandal_batches
++    a.scandal_rows += b.scandal_rows
+     a.rows_in += b.rows_in
+--- a/pkg/scan/exec.blood
++++ b/pkg/scan/exec.blood
+@@ -1336,6 +1336,10 @@
+-priv fn deliver_values<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, n: u64, maps: Option<[std.ReadMap]> = .None) needs { std.sys.Fs } fails { parquet.Error } {
++priv fn deliver_values<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, n: u64, maps: Option<[std.ReadMap]> = .None, members: [Members] = [], distinct: Option<ScanOrder> = .None) needs { std.sys.Fs } fails { parquet.Error } {
+     parquet.sel_all(n, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
++    for m in members { m.keep(w.batch.ints[m.col], n, mut w.batch.sel) }
++    let kept: u64 = if members.len() == 0 { n } else { count_bits(w.batch.sel) }
++    if kept == 0 { return }
+     w.batch.n = n
+     w.batch.screened = false
+-    w.stats.rows_out += n
++    w.stats.rows_out += kept
+     if stray(spec, w.batch) is .Some(c) { fail stray_error(spec, c) }
++    if distinct is .Some(o) { note_places(mut w, o) }
+--- a/pkg/scan/table.blood
++++ b/pkg/scan/table.blood
+@@ -594,2 +594,5 @@
+         if e.bounds.len() == 0 { continue }
++        // A constant proved by Parquet bounds still has a physical column.
++        // ScanDAL resolves that column from statistics or reads its values.
++        if f.format == .Parquet { continue }
+         let v: Const = match tabular.only_value(of, e) {
+--- a/pkg/exec/run.blood
++++ b/pkg/exec/run.blood
+@@ -95,1 +95,19 @@
++/// Pruning may skip evaluations or change the sequence of random draws.
++priv fn scandal_can_prune(p: Pipeline) -> bool {
++    for s in p.steps {
++        match s {
++            .Compute { items } => { if items.any(|x: (u64, Ex)| -> bool { x.1.risky() || x.1.draws() }) { return false } }
++            .Filter { all } => { if all.any(|e: Ex| -> bool { e.risky() || e.draws() }) { return false } }
++            .Join { .. } | .Unnest { .. } => return false,
++        }
++    }
++    if p.finish is .Aggregate { aggs, .. } {
++        for a in aggs {
++            for e in a.arg { if e.risky() || e.draws() { return false } }
++            for e in a.filter { if e.risky() || e.draws() { return false } }
++        }
++    }
++    true
++}
++
+ /// The column of the scan that [[wanted_order]] is about, if it is one whose bounds are known to order
+@@ -97,2 +115,3 @@
+ priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> Option<scan.ScanOrder> {
++    if !scandal_can_prune(p) { return .None }
+     let .Some(l) = wanted_order(p) else { return .None }
+--- a/pkg/exec/extreme_bar.blood
++++ b/pkg/exec/extreme_bar.blood
+@@ -10,2 +10,3 @@
+ priv fn extreme_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> Option<scan.ScanOrder> {
++    if !scandal_can_prune(p) { return .None }
+     let .Aggregate { aggs, .. } = p.finish else { return .None }
+--- a/pkg/exec/spill.blood
++++ b/pkg/exec/spill.blood
+@@ -1825,7 +1825,12 @@
+             for k in 0..w.parts.len() { move_ids(mut w.parts[k].states[s].a.slice_mut(0, w.parts[k].states[s].a.len()), live) }
+         }
+     }
+-    for k in 0..w.caches.len() { w.caches[k] = Cache { state: [], vals: [] } }
++    // fill_all stores only comparisons with literals and lengths. Scan ids stay valid
++    // until renumbered, even when the worker compacts its own dictionaries.
++    for k in 0..w.caches.len() {
++        if w.caches[k].filled > 0 && p.calls[k].args.any(|a: TextArg| -> bool { a.reg is .Some(_) && a.names is .Scan(_) }) { continue }
++        w.caches[k] = Cache { state: [], vals: [] }
++    }
+     for k in 0..w.listed.len() { if !spread[k] { w.listed[k] = Listed {} } }
+     w.past_bar = []
+     w.forget_states_compared()
+--- a/pkg/engine/scan_plan.blood
++++ b/pkg/engine/scan_plan.blood
+@@ -232,8 +232,15 @@
+-/// Has the scan look for the text that every string must have to pass a `LIKE` or `contains` among `filter`: the longest one
+-/// of each column. `x <> ''` spares it the empty strings. The filter still runs on the rows that are left.
++/// A necessary substring leaves the original test in the sink. A nonempty
++/// predicate is exact when the scan accepts it.
++priv fn scandal_nonempty_column(d: ScanDraft, e: exec.Ex) -> Option<u64> {
++    if e.op == .NotEq && e.args[0].op == .Col && e.args[0].typ is .Text | .Blob && is_text(e.args[1]) && e.args[1].s.len() == 0 {
++        if d.at(e.args[0].v.to_u64()) is .Some(c) { if is_plain_text(d.spec.columns[c]) { return .Some(c) } }
++    }
++    .None
++}
++
+ priv fn search_texts(mut d: ScanDraft, filter: Vec<exec.Ex>) {
+     for e in filter {
+-        if e.op == .NotEq && e.args[0].op == .Col && e.args[0].typ is .Text | .Blob && is_text(e.args[1]) && e.args[1].s.len() == 0 {
+-            if d.at(e.args[0].v.to_u64()) is .Some(c) { if is_plain_text(d.spec.columns[c]) { d.spec.columns[c].filled = true } }
++        if scandal_nonempty_column(d, e) is .Some(c) {
++            d.spec.columns[c].filled = true
+             continue
+         }
+--- a/pkg/engine/lower.blood
++++ b/pkg/engine/lower.blood
+@@ -712,3 +712,3 @@
+             let o: view scan.Column = k.scan.spec.columns[j]
+-            if o.field_id == c.field_id && o.name == c.name && o.kind == c.kind && o.scale == c.scale && o.unit == c.unit && o.one_of == c.one_of && o.tally == c.tally && o.paths == c.paths && (c.sought || !o.sought) && k.scan.types[j] == d.types[i] { found = .Some(j) }
++            if o.field_id == c.field_id && o.name == c.name && o.kind == c.kind && o.scale == c.scale && o.unit == c.unit && o.one_of == c.one_of && o.filled == c.filled && o.tally == c.tally && o.paths == c.paths && (c.sought || !o.sought) && k.scan.types[j] == d.types[i] { found = .Some(j) }
+         }
+@@ -719,3 +719,3 @@
+     // A column that the other scan filters by its strings must be one of these too.
+-    for j in 0..k.scan.ids.len() { if k.scan.spec.columns[j].one_of.len() > 0 && !at.contains(j) { return .None } }
++    for j in 0..k.scan.ids.len() { if (k.scan.spec.columns[j].one_of.len() > 0 || k.scan.spec.columns[j].filled) && !at.contains(j) { return .None } }
+     // Both ways, as either may say the same thing twice.
+@@ -1064,4 +1064,11 @@
+     d.spec.whole = r.tables[table].whole && rest.len() == 0
++    // An exact scan filter still precludes a whole-file metadata answer.
++    // TextSearch may have disabled the predicate after drafting the scan.
++    let residual: Vec<exec.Ex> = []
++    for e in rest {
++        if scandal_nonempty_column(d, e) is .Some(c) && d.spec.columns[c].filled { continue }
++        residual.push(e.clone())
++    }
+     let out = Pipe { source: .Scan(move d), steps: [] }
+-    with_filter(mut out, rest)
++    with_filter(mut out, residual)
+     out
