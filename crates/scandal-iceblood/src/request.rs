@@ -4,12 +4,27 @@ use super::{Builder, Wanted, expr};
 use prost::Message;
 use scandal::plan::{IntegerSum, SumWidth};
 use scandal_c::*;
+use std::io::{self, Write};
 use std::ptr::null_mut;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::count::Count};
 use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, col, pack, proto::ExprSerializeProtoExt};
+
+// C workers also write to stderr. Submit each complete record in one write.
+fn trace_expression(kind: &str, wire: &[u8]) {
+    let mut line = format!("scandal {kind}=");
+    for ch in String::from_utf8_lossy(wire).chars() {
+        if ch.is_control() {
+            line.extend(ch.escape_default());
+        } else {
+            line.push(ch);
+        }
+    }
+    line.push('\n');
+    let _ = io::stderr().write_all(line.as_bytes());
+}
 
 pub(super) fn check(err: *mut scandal_error) -> VortexResult<()> {
     if !err.is_null() {
@@ -186,12 +201,12 @@ impl Builder {
             if std::env::var_os("SCANDAL_TRACE").is_some() {
                 for wire in &self.projections {
                     if !wire.is_empty() && wire != b"skip" {
-                        eprintln!("scandal project={}", String::from_utf8_lossy(wire));
+                        trace_expression("project", wire);
                     }
                 }
                 for filter in &self.filters {
                     if let expr::Filter::Expression(wire) = filter {
-                        eprintln!("scandal filter={}", String::from_utf8_lossy(wire));
+                        trace_expression("filter", wire);
                     }
                 }
             }
