@@ -40,10 +40,7 @@ impl Builder {
         mode: i32,
     ) -> VortexResult<*mut scandal_scan> {
         let root = plan.plan.dtype();
-        vortex_ensure!(
-            self.dtype.is_none() && !self.names.is_empty(),
-            "invalid request"
-        );
+        vortex_ensure!(self.dtype.is_none(), "invalid request");
         let (filter, dynamic) = expr::filters(session, root, &self.names, &self.filters)?;
         self.dynamic = dynamic;
         self.dtype = Some(root.clone());
@@ -56,6 +53,14 @@ impl Builder {
             dynamics_len: usize::from(!dynamic.is_null()),
             ..Default::default()
         };
+        let selection;
+        if let Some(ranges) = &self.selection {
+            selection = scandal_rows {
+                ranges: ranges.as_ptr(),
+                len: ranges.len(),
+            };
+            query.rows = &selection;
+        }
         let projection;
         let inputs;
         let mut measures = Vec::new();
@@ -77,7 +82,7 @@ impl Builder {
             }
             1 => {
                 vortex_ensure!(
-                    filter.is_empty() && self.top.is_none(),
+                    filter.is_empty() && self.top.is_none() && self.selection.is_none(),
                     "totals require all rows"
                 );
                 count = Count

@@ -15,6 +15,7 @@ struct Builder {
     names: Vec<String>,
     counted: Vec<bool>,
     filters: Vec<Filter>,
+    selection: Option<Vec<scandal_range>>,
     top: Option<(usize, bool, bool, u64)>,
     cutoff: Option<(usize, bool)>,
     bound: Option<Vec<u8>>,
@@ -71,6 +72,39 @@ unsafe extern "C" fn ibq_project(b: &mut Builder, p: *const u8, len: usize) -> i
         Ok(0)
     })
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_only(b: &mut Builder, rows: *const u64, n: usize) -> i32 {
+    // SAFETY: local.c lends the positions for this call, including an empty selection.
+    let rows = unsafe { slice(rows, n) };
+    b.selection = Some(
+        rows.iter()
+            .filter_map(|&start| {
+                Some(scandal_range {
+                    start,
+                    end: start.checked_add(1)?,
+                })
+            })
+            .collect(),
+    );
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_member(b: &mut Builder, i: usize, p: *const u8, len: usize) -> i32 {
+    // SAFETY: local.c lends the literal for this call.
+    let value = unsafe { slice(p, len) }.to_vec();
+    for filter in &mut b.filters {
+        if let Filter::Members(index, values) = filter
+            && *index == i
+        {
+            values.push(value);
+            return 0;
+        }
+    }
+    b.filters.push(Filter::Members(i, vec![value]));
+    0
+}
+
 // The host accepts or declines all totals together. Check before offering them.
 #[unsafe(no_mangle)]
 extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan) -> bool {
@@ -79,6 +113,9 @@ extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan) -> bool {
 
 impl Builder {
     fn can_sum(&self, schema: &DType) -> bool {
+        if self.selection.is_some() || !self.filters.is_empty() || self.top.is_some() {
+            return false;
+        }
         let fields = schema.as_struct_fields();
         self.names
             .iter()

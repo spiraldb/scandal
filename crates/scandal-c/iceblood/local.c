@@ -17,6 +17,8 @@ bool ibq_can_sum(const void *, const scandal_plan *);
 void *ibq_new(void);
 void ibq_free(void *);
 int32_t ibq_project(void *, const uint8_t *, size_t);
+int32_t ibq_only(void *, const uint64_t *, size_t);
+int32_t ibq_member(void *, size_t, const uint8_t *, size_t);
 int32_t ibq_nonempty(void *, size_t);
 int32_t ibq_contains(void *, size_t, const uint8_t *, size_t);
 int32_t ibq_range(void *, size_t, int64_t, int64_t, int32_t, int64_t);
@@ -61,7 +63,9 @@ typedef struct {
     int32_t mode;
     uint64_t row, rows, n, total_rows, whole;
     uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows;
-    size_t columns;
+    size_t columns, place_slot; // Real width and one-based virtual slot (zero if absent).
+    uint64_t *positions;
+    size_t capacity;
     scandal_iceblood_view *views;
     // The dictionary map and the IDs it names live until the final slice.
 } local;
@@ -162,6 +166,7 @@ void ibsc_close(local *h) {
     scandal_load_free(h->load);
     if (h->builder) ibq_free(h->builder);
     if (h->fd >= 0) close(h->fd);
+    release(NULL, h->positions, h->capacity * sizeof(uint64_t), _Alignof(uint64_t));
     free(h->views);
     free(h->name);
     free(h);
@@ -205,19 +210,48 @@ int32_t ibsc_project(local *h, const uint8_t *name, size_t len) {
     return rc;
 }
 
-int32_t ibsc_nonempty(local *h, size_t i) { return ibq_nonempty(h->builder, i); }
+int32_t ibsc_place(local *h) {
+    if (!h->load || h->place_slot || h->mode != PROJECT) return -1;
+    h->place_slot = h->columns + 1;
+    return 0;
+}
+
+int32_t ibsc_only(local *h, const uint64_t *rows, size_t n) {
+    return h->load ? ibq_only(h->builder, rows, n) : -1;
+}
+
+// Both the request builder and the exported vectors omit the virtual slot.
+static size_t column(const local *h, size_t i) {
+    if (!h->place_slot || i < h->place_slot - 1) return i;
+    return i == h->place_slot - 1 ? SIZE_MAX : i - 1;
+}
+
+int32_t ibsc_member(local *h, size_t i, const uint8_t *p, size_t len) {
+    i = column(h, i);
+    return i < h->columns ? ibq_member(h->builder, i, p, len) : -1;
+}
+
+int32_t ibsc_nonempty(local *h, size_t i) {
+    i = column(h, i);
+    return i < h->columns ? ibq_nonempty(h->builder, i) : -1;
+}
 
 int32_t ibsc_contains(local *h, size_t i, const uint8_t *literal, size_t len) {
+    i = column(h, i);
+    if (i >= h->columns) return -1;
     return ibq_contains(h->builder, i, literal, len);
 }
 
 int32_t ibsc_text_bound(local *h, size_t i, int32_t descending, int32_t present,
                         const uint8_t *bytes, size_t len) {
+    i = column(h, i);
     return ibq_text_bound(h->builder, i, descending, present, bytes, len);
 }
 
 int32_t ibsc_range(local *h, size_t i, int64_t lo, int64_t hi,
                    int32_t has_exclusion, int64_t excluded) {
+    i = column(h, i);
+    if (i >= h->columns) return -1;
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal range=%zu lo=%ld hi=%ld file=%s\n", i, lo, hi, h->name);
     return ibq_range(h->builder, i, lo, hi, has_exclusion, excluded);
@@ -265,11 +299,23 @@ static int64_t load_plan(local *h) {
         h->plan = scandal_load_finish(h->load, &h->error);
         h->load = NULL;
         if (!h->plan) return -1;
-        if (h->offer && ibq_can_sum(h->builder, h->plan) &&
+        if (h->offer && !h->place_slot && ibq_can_sum(h->builder, h->plan) &&
             (h->whole = scandal_plan_count(h->plan).physical)) return -3;
         return start(h) ? -1 : -2;
     default: return -1;
     }
+}
+
+static bool positions(local *h, const scandal_batch *batch) {
+    if (h->rows > h->capacity) {
+        if (h->rows > SIZE_MAX / sizeof(uint64_t)) return false;
+        uint64_t *p = allocate(NULL, h->rows * sizeof(*p), _Alignof(uint64_t));
+        if (!p) return false;
+        release(NULL, h->positions, h->capacity * sizeof(*p), _Alignof(uint64_t));
+        h->positions = p;
+        h->capacity = h->rows;
+    }
+    return scandal_batch_positions(batch, h->positions, h->rows, &h->error);
 }
 
 int64_t ibsc_next(local *h, uint64_t cap) {
@@ -298,6 +344,10 @@ int64_t ibsc_next(local *h, uint64_t cap) {
         case SCANDAL_OUTPUT:
             if (h->mode == TOTALS) return ibq_merge(h->builder, batch) ? -1 : -2;
             h->rows = scandal_batch_get_info(batch).rows;
+            if (h->place_slot && h->rows && !positions(h, batch)) {
+                scandal_batch_free(batch);
+                return -1;
+            }
             size_t width = h->mode == GROUPED ? 2 : h->columns;
             h->vectors = scandal_iceblood_vectors_export(batch, width,
                 h->mode == PROJECT && h->dictionaries_enabled, &h->error);
@@ -319,6 +369,7 @@ int64_t ibsc_next(local *h, uint64_t cap) {
 }
 
 int32_t ibsc_topn(local *h, size_t i, int32_t descending, int32_t nulls_first, uint64_t want) {
+    i = column(h, i);
     int32_t rc = ibq_topn(h->builder, i, descending, nulls_first, want);
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal topn=%d column=%zu descending=%d nulls_first=%d want=%lu file=%s\n",
@@ -333,12 +384,13 @@ int32_t ibsc_request(local *h) {
 }
 
 int32_t ibsc_group(local *h) {
-    if (!h->load || h->offer || h->columns != 1) return -1;
+    if (!h->load || h->offer || h->place_slot || h->columns != 1) return -1;
     h->mode = GROUPED;
     return 0;
 }
 
 int32_t ibsc_count_only(local *h, size_t i) {
+    i = column(h, i);
     return ibq_count_only(h->builder, i);
 }
 
@@ -352,10 +404,17 @@ int32_t ibsc_answer(local *h, int32_t accept) {
 uint64_t ibsc_whole(local *h) { return h->whole; }
 
 int32_t ibsc_sum(local *h, size_t i, int64_t *high, uint64_t *low) {
+    i = column(h, i);
     return ibq_sum(h->builder, i, high, low);
 }
 
 int32_t ibsc_ints(local *h, size_t i, int64_t *out, size_t cap) {
+    if (h->place_slot && i == h->place_slot - 1) {
+        if (!h->n || cap < h->n) return -1;
+        memcpy(out, h->positions + h->row, h->n * sizeof(*out));
+        return 0;
+    }
+    i = column(h, i);
     if (i >= h->columns || !h->n) return -1;
     scandal_iceblood_view v = h->views[i];
     if (cap < h->n || v.kind != 1) return -1;
@@ -372,6 +431,7 @@ int32_t ibsc_last(local *h) { return h->row + h->n == h->rows; }
 
 // Positive entry count for a dictionary slice, zero for ordinary text.
 int64_t ibsc_codes(local *h, size_t i) {
+    i = column(h, i);
     if (i >= h->columns || !h->n) return -1;
     if (h->views[i].kind == 2) return 0;
     size_t entries;
@@ -393,6 +453,7 @@ int64_t ibsc_weights(local *h, uint64_t *counts, size_t n) {
 
 int32_t ibsc_translate(local *h, size_t i, const uint32_t *map, size_t entries,
                        uint32_t *out, size_t cap) {
+    i = column(h, i);
     if (i >= h->columns || !h->n || cap < h->n) return -1;
     if (!scandal_iceblood_translate_codes(h->vectors, i, h->row, map, entries, out, h->n, &h->error)) return -1;
     h->dictionary_rows += h->n;
@@ -400,6 +461,7 @@ int32_t ibsc_translate(local *h, size_t i, const uint32_t *map, size_t entries,
 }
 
 int64_t ibsc_text(local *h, size_t i, uint64_t *ends, size_t cap) {
+    i = column(h, i);
     if (i >= h->columns || !h->n) return -1;
     scandal_iceblood_view v = h->views[i];
     if (v.kind == 3) {
@@ -418,6 +480,7 @@ int64_t ibsc_text(local *h, size_t i, uint64_t *ends, size_t cap) {
 }
 
 int32_t ibsc_copy(local *h, size_t i, uint8_t *out, size_t len) {
+    i = column(h, i);
     if (i >= h->columns || !h->n) return -1;
     scandal_iceblood_view v = h->views[i];
     if (v.kind == 3) {

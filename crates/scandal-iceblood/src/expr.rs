@@ -18,6 +18,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::{
     Expression, ScalarFnExprExt, and, and_collect, col, eq, gt_eq, is_not_null, lit, lt_eq, not_eq,
+    or_collect,
 };
 use vortex_functions::dynamic_expression::input_field_name;
 use vortex_functions::expr::like;
@@ -27,6 +28,7 @@ use vortex_temporal::datetime::{TimeUnit, Timestamp};
 
 pub enum Filter {
     Nonempty(usize),
+    Members(usize, Vec<Vec<u8>>),
     Contains(usize, Vec<u8>),
     Range(usize, i64, i64, Option<i64>),
     Cutoff(usize),
@@ -60,6 +62,7 @@ pub fn filters(
     for filter in filters {
         let i = match *filter {
             Filter::Nonempty(i)
+            | Filter::Members(i, _)
             | Filter::Contains(i, _)
             | Filter::Range(i, ..)
             | Filter::Cutoff(i) => i,
@@ -74,6 +77,13 @@ pub fn filters(
         terms.push(match filter {
             Filter::Nonempty(_) => not_eq(input, text(&dtype, &[])?),
             Filter::Range(_, lo, hi, excluded) => range(input, &dtype, *lo, *hi, *excluded)?,
+            Filter::Members(_, values) => {
+                let tests = values
+                    .iter()
+                    .map(|value| Ok(eq(input.clone(), text(&dtype, value)?)))
+                    .collect::<VortexResult<Vec<_>>>()?;
+                or_collect(tests).unwrap_or_else(|| lit(false))
+            }
             Filter::Contains(_, bytes) => {
                 vortex_ensure!(
                     matches!(dtype, DType::Binary(_) | DType::Utf8(_)),
