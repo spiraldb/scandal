@@ -206,7 +206,7 @@
 -            read.limit_exact = n
 +            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
-@@ -1177 +1197,227 @@
+@@ -1177 +1197,230 @@
  }
 +
 +/// Bind expressions before compiling the pipeline, while all consumers still name
@@ -425,9 +425,12 @@
 +        p.finish = .Aggregate { keys: keys.clone(), aggs: move out, sets: sets.clone(), grouping: grouping.clone() }
 +    }
 +    // Preserve scan ordinals used by ranges, membership and place bindings.
++    // Drafting removes exact nonempty tests before read_after sees them.
++    // Join bounds and forks can consume inputs outside read_after.
++    let no_join: bool = !p.steps.any(|s: Step| -> bool { s is .Join { .. } })
 +    let after: Vec<u64> = read_after(p, 0)
 +    for i in 0..n {
-+        if b.ids[i] is .Some(id) && !b.spec.columns[i].scandal_validate && before.contains(id) && !after.contains(id) && !b.spec.members.any(|m: scan.Members| -> bool { m.col == i }) {
++        if b.ids[i] is .Some(id) && !b.spec.columns[i].scandal_validate && (before.contains(id) || (no_join && b.spec.columns[i].filled)) && !after.contains(id) && !b.spec.members.any(|m: scan.Members| -> bool { m.col == i }) {
 +            b.spec.columns[i].scandal_expr = "skip"
 +            b.ids[i] = .None
 +        }
