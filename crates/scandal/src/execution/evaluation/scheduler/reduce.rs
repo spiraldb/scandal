@@ -130,23 +130,32 @@ impl File {
             Evaluated::new(child, ctx).map_err(Some)
         };
         match out {
-            Output::Aggregate { requests, .. } if let Some(serial) = &d.serial => {
-                let mut state = serial.lock();
-                state.accumulate_batch(requests, &batch, &mut ctx)?;
-                program.publish_extrema(&state);
-            }
             Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
-                // Reserve the batch when it first has rows. At the end a zero
-                // sequence then proves that even undrained seats are empty.
-                let (_, acc) = match &mut seat.0 {
-                    Some(state) => state,
-                    slot => slot.insert((
-                        d.sequence.fetch_add(1, Relaxed),
-                        AccumulatorSet::try_new(requests)?,
-                    )),
+                let mut accumulate = |acc: &mut AccumulatorSet| -> VortexResult<()> {
+                    if let Some(filter) = self.strip(index).bins.get() {
+                        debug_assert!(spans.is_empty());
+                        assembled = filter.rows;
+                        acc.add_row_count(filter.rows)?;
+                    } else {
+                        acc.accumulate_batch(requests, &batch, &mut ctx)?;
+                    }
+                    program.publish_extrema(acc);
+                    Ok(())
                 };
-                acc.accumulate_batch(requests, &batch, &mut ctx)?;
-                program.publish_extrema(acc);
+                if let Some(serial) = &d.serial {
+                    accumulate(&mut serial.lock())?;
+                } else {
+                    // Reserve the batch when it first has rows. At the end a zero
+                    // sequence then proves that even undrained seats are empty.
+                    let (_, acc) = match &mut seat.0 {
+                        Some(state) => state,
+                        slot => slot.insert((
+                            d.sequence.fetch_add(1, Relaxed),
+                            AccumulatorSet::try_new(requests)?,
+                        )),
+                    };
+                    accumulate(acc)?;
+                }
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();

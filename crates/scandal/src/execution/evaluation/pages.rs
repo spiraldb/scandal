@@ -738,23 +738,32 @@ impl Program {
         let Output::Aggregate { keys, requests } = self.query.output() else {
             return None;
         };
+        if self.query.rows.is_some()
+            || self.limit != u64::MAX
+            || self.query.top.is_some()
+            || requests.is_empty()
+            || !requests.iter().all(AggRequest::is_row_count)
+        {
+            return None;
+        }
+        let predicate = || {
+            if self.query.deletes || self.query.live() || self.query.conditions.len() != 1 {
+                return None;
+            }
+            self.query.conditions.iter().next()?.page_test()
+        };
+        if keys.is_empty() {
+            return predicate();
+        }
         let [key] = keys.as_slice() else { return None };
         let [index] = self.query.input.columns.as_slice() else {
             return None;
         };
-        (self.query.rows.is_none()
-            && self.limit == u64::MAX
-            && self.query.top.is_none()
-            && (self.query.conditions.len() == usize::from(self.query.deletes)
-                || (!self.query.deletes
-                    && !self.query.live()
-                    && self.query.conditions.len() == 1
-                    && self.query.conditions.iter().next()?.page_test() == Some(*index)))
+        ((self.query.conditions.len() == usize::from(self.query.deletes)
+            || predicate() == Some(*index))
             && (key.is_root() || key.pure_field_path().is_some())
-            && key.dtype() == &self.query.columns[*index].dtype
-            && !requests.is_empty()
-            && requests.iter().all(AggRequest::is_row_count))
-        .then_some(*index)
+            && key.dtype() == &self.query.columns[*index].dtype)
+            .then_some(*index)
     }
 
     pub(super) fn decode_page(

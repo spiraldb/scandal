@@ -1285,7 +1285,7 @@ impl File {
                         // The output ranks are known after expansion.
                         Output::Unnest(_) => false,
                     };
-                    let mut lanes = if d.prefix || !split {
+                    let mut lanes = if d.prefix || !split || strip.bins.get().is_some() {
                         1
                     } else {
                         // Only this projection is being split. Each queued
