@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 scandal-c = { path = "../scandal-c" }
-scandal-c-vectors = { path = "../scandal-c-vectors" }
+scandal-parquet = { path = "../scandal-parquet" }
 scandal = { path = "../scandal" }
 memchr = "2"
 prost.workspace = true
@@ -21,6 +21,9 @@ vortex-expr.workspace = true
 vortex-functions.workspace = true
 vortex-session.workspace = true
 vortex-temporal.workspace = true
+
+[dev-dependencies]
+allocator-api2 = "0.2.21"
 
 [lints]
 workspace = true

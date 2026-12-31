@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
         assert(entries >= 0);
         if (entries) {
             if (!lengths) {
-                const int32_t *offsets = h->views[0].offsets;
+                const uint64_t *offsets = h->views[0].offsets;
                 lengths = malloc(entries * sizeof(*lengths));
                 assert(lengths);
                 for (int64_t i = 0; i < entries; ++i)

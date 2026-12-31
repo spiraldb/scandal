@@ -10,12 +10,12 @@
 mod export;
 use export::Values;
 use scandal::format::Formats;
-pub use scandal_c::*;
+use scandal_c::*;
 use std::ptr::null_mut;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 #[unsafe(no_mangle)]
-pub extern "C" fn scandal_formats_default() -> *mut scandal_formats {
+pub extern "C" fn scandal_iceblood_formats_default() -> *mut scandal_formats {
     guard(|| owned(Formats::new().file(scandal_parquet::Parquet)))
 }
 
@@ -44,17 +44,17 @@ impl Vectors {
 /// # Safety
 /// Transfer a live owned batch once and provide a separate optional error slot.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scandal_vectors_export(
+pub unsafe extern "C" fn scandal_iceblood_vectors_export(
     batch: *mut scandal_batch,
     columns: usize,
-    dictionaries: u8,
+    dictionaries: bool,
     err: *mut *mut scandal_error,
 ) -> *mut Vectors {
     // SAFETY: take consumes the batch before any fallible conversion.
     unsafe {
         call(err, null_mut(), || {
             let (batch, mut ctx) = take(batch).into_parts();
-            let batch = export::batch(batch.array, columns, dictionaries != 0, &mut ctx)?;
+            let batch = export::batch(batch.array, columns, dictionaries, &mut ctx)?;
             Ok(owned(Vectors {
                 batch,
                 failed: false,
@@ -68,14 +68,14 @@ pub unsafe extern "C" fn scandal_vectors_export(
 pub struct Column {
     kind: u32,
     values: *const u8,
-    offsets: *const i32,
+    offsets: *const u64,
     bytes: u64,
 }
 
 /// # Safety
 /// Borrow the vectors exclusively and supply separate writable output slots.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scandal_column(
+pub unsafe extern "C" fn scandal_iceblood_column(
     h: *mut Vectors,
     i: usize,
     out: *mut Column,
@@ -119,7 +119,7 @@ pub unsafe extern "C" fn scandal_column(
 /// # Safety
 /// Return an owned vector handle once or pass null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scandal_release(h: *mut Vectors) {
+pub unsafe extern "C" fn scandal_iceblood_release(h: *mut Vectors) {
     // SAFETY: the host relinquishes the owner and all views.
     guard(|| {
         if !h.is_null() {

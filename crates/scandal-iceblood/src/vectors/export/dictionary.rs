@@ -1,5 +1,5 @@
 use super::Values;
-use crate::Vectors;
+use crate::vectors::Vectors;
 use scandal_c::ffi::*;
 use std::mem::MaybeUninit;
 use vortex_array::arrays::dict::DictArraySlotsExt;
@@ -72,14 +72,14 @@ impl Values {
 /// # Safety
 /// codes may be null. Non-null outputs must point to writable, aligned, non-overlapping storage.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scandal_codes(
+pub unsafe extern "C" fn scandal_iceblood_codes(
     h: *mut Vectors,
     i: usize,
     codes: *mut *const u32,
     entries: *mut usize,
     err: *mut *mut scandal_error,
 ) -> bool {
-    // SAFETY: exclusive vectors and separate output storage per scandal_vectors.h.
+    // SAFETY: exclusive vectors and separate output storage per scandal_iceblood.h.
     unsafe {
         call(err, false, || {
             get_mut(h).column(i, |value| {
@@ -107,7 +107,7 @@ pub unsafe extern "C" fn scandal_codes(
 /// Supply aligned, non-overlapping buffers for `entries` readable IDs and
 /// `n` writable IDs. Output may be uninitialized and must not alias the batch.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scandal_translate_codes(
+pub unsafe extern "C" fn scandal_iceblood_translate_codes(
     h: *mut Vectors,
     i: usize,
     start: usize,
@@ -117,7 +117,7 @@ pub unsafe extern "C" fn scandal_translate_codes(
     n: usize,
     err: *mut *mut scandal_error,
 ) -> bool {
-    // SAFETY: exclusive vectors and separate output storage per scandal_vectors.h.
+    // SAFETY: exclusive vectors and separate output storage per scandal_iceblood.h.
     unsafe {
         call(err, false, || {
             get_mut(h).column(i, |value| {
@@ -152,8 +152,8 @@ pub unsafe extern "C" fn scandal_translate_codes(
 
 #[cfg(test)]
 mod tests {
-    use super::{Codes, Values, scandal_translate_codes};
-    use crate::{Vectors, owned, scandal_error_free, scandal_release};
+    use super::{Codes, Values, scandal_iceblood_translate_codes};
+    use crate::vectors::{Vectors, owned, scandal_error_free, scandal_iceblood_release};
     use std::mem::MaybeUninit;
     use std::ptr::null_mut;
     use vortex_array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
@@ -165,7 +165,7 @@ mod tests {
             failed: false,
             batch: vec![Values::Dictionary(
                 buffer![1u8, 2, 3],
-                buffer![0i32, 1, 2, 3],
+                buffer![0u64, 1, 2, 3],
                 Codes(buffer![2u32, 1, 0, 1, 2]),
             )],
         })
@@ -179,7 +179,7 @@ mod tests {
         // SAFETY: separate buffers hold three IDs each. Success initializes out.
         unsafe {
             let dst = out.as_mut_ptr().cast();
-            assert!(scandal_translate_codes(
+            assert!(scandal_iceblood_translate_codes(
                 h,
                 0,
                 5,
@@ -189,7 +189,7 @@ mod tests {
                 0,
                 null_mut()
             ));
-            assert!(scandal_translate_codes(
+            assert!(scandal_iceblood_translate_codes(
                 h,
                 0,
                 1,
@@ -199,7 +199,7 @@ mod tests {
                 3,
                 null_mut()
             ));
-            scandal_release(h);
+            scandal_iceblood_release(h);
             assert_eq!(out.assume_init(), [u32::MAX, 99, u32::MAX]);
         }
     }
@@ -220,7 +220,7 @@ mod tests {
             unsafe {
                 let dst = out.as_mut_ptr();
                 let mut err = null_mut();
-                assert!(!scandal_translate_codes(
+                assert!(!scandal_iceblood_translate_codes(
                     h,
                     i,
                     start,
@@ -232,7 +232,7 @@ mod tests {
                 ));
                 assert!(!err.is_null());
                 scandal_error_free(err);
-                assert!(!scandal_translate_codes(
+                assert!(!scandal_iceblood_translate_codes(
                     h,
                     0,
                     0,
@@ -242,7 +242,7 @@ mod tests {
                     2,
                     null_mut()
                 ));
-                scandal_release(h);
+                scandal_iceblood_release(h);
             }
             assert_eq!(out, [0, 0]);
         }

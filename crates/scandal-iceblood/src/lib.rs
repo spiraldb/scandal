@@ -1,11 +1,11 @@
-//! Private query lowering for the Iceblood 0.4.2 host in scandal-c/iceblood.
+//! Private query lowering and vector export for the Iceblood 0.4.2 host in scandal-c/iceblood.
 //! local.c owns one builder per file. It lends pointers for the duration of each
 //! call and transfers each scalar partial once. No additional ScanDAL API.
 mod expr;
 mod request;
+mod vectors;
 use expr::Filter;
 use scandal_c::*;
-pub use scandal_c_vectors::scandal_formats_default;
 use std::ptr::null_mut;
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};

@@ -1,4 +1,4 @@
-//! Owners of the buffers borrowed by scandal_view until batch release.
+//! Owners of the buffers borrowed by scandal_iceblood_view until batch release.
 pub(crate) mod dictionary;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -12,10 +12,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::{TimeUnit, Timestamp};
 
 pub(super) enum Values {
-    Dictionary(ByteBuffer, Buffer<i32>, dictionary::Codes),
+    Dictionary(ByteBuffer, Buffer<u64>, dictionary::Codes),
     Int(Buffer<i64>),
     UInt(Buffer<u64>),
-    Bytes(ByteBuffer, Buffer<i32>),
+    Bytes(ByteBuffer, Buffer<u64>),
 }
 
 pub(super) fn batch(
@@ -144,10 +144,10 @@ impl Values {
     fn pack(array: VarBinViewArray, ctx: &ExecutionCtx) -> VortexResult<Self> {
         let mut offsets = BufferMut::with_capacity_in(array.len() + 1, ctx.allocator().clone());
         offsets.push(0);
-        let mut end = 0i32;
+        let mut end = 0u64;
         for view in array.views() {
             end = end
-                .checked_add_unsigned(view.len())
+                .checked_add(u64::from(view.len()))
                 .ok_or_else(|| vortex_err!("binary offset overflow"))?;
             offsets.push(end);
         }
@@ -163,9 +163,10 @@ impl Values {
 #[cfg(test)]
 mod tests {
     use super::Values;
-    use super::dictionary::scandal_codes;
-    use crate::{
-        Column, owned, scandal_batch, scandal_column, scandal_release, scandal_vectors_export,
+    use super::dictionary::scandal_iceblood_codes;
+    use crate::vectors::{
+        Column, owned, scandal_batch, scandal_iceblood_column, scandal_iceblood_release,
+        scandal_iceblood_vectors_export,
     };
     use allocator_api2::alloc::{AllocError, Allocator, Global};
     use scandal::{kernel::RowSet, scan::Batch};
@@ -312,13 +313,19 @@ mod tests {
         // SAFETY: this handle is exclusive, outputs are disjoint and we only
         // dereference borrowed pointers before releasing the batch.
         unsafe {
-            let h = scandal_vectors_export(batch, 1, 1, null_mut());
+            let h = scandal_iceblood_vectors_export(batch, 1, true, null_mut());
             assert!(!h.is_null());
             let mut view = Column::default();
             let mut indices = std::ptr::null();
             let mut entries = 0;
-            assert!(scandal_column(h, 0, &mut view, null_mut()));
-            assert!(scandal_codes(h, 0, &mut indices, &mut entries, null_mut()));
+            assert!(scandal_iceblood_column(h, 0, &mut view, null_mut()));
+            assert!(scandal_iceblood_codes(
+                h,
+                0,
+                &mut indices,
+                &mut entries,
+                null_mut()
+            ));
             assert_eq!((view.kind, entries, view.bytes), (3, 2, 3));
             assert_eq!(std::slice::from_raw_parts(indices, 3), &[1, 0, 1]);
             assert_eq!(std::slice::from_raw_parts(view.offsets, 3), &[0, 1, 3]);
@@ -333,11 +340,11 @@ mod tests {
             };
             let buffers = [
                 (indices as usize, 12),
-                (view.offsets as usize, 12),
+                (view.offsets as usize, 24),
                 (view.values as usize, 3),
             ];
             assert!(buffers.iter().all(|&(p, n)| tracked(p, n)));
-            scandal_release(h);
+            scandal_iceblood_release(h);
             assert!(buffers.iter().all(|&(p, n)| !tracked(p, n)));
         }
     }

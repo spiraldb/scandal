@@ -13,5 +13,5 @@ cp "$here/scandal.blood" "$2/pkg/scan/"
 obj="$2/pkg/objstore"
 mkdir "$obj/lib"
 cp "$3" "$obj/lib/libscandal_iceblood.so"
-cc -std=c11 -fPIC -shared -O3 -Wall -Wextra -Werror -I"$here/.." -I"$here/../../scandal-c-vectors" \
+cc -std=c11 -fPIC -shared -O3 -Wall -Wextra -Werror -I"$here/.." -I"$here/../../scandal-iceblood" \
     "$here/local.c" -L"$obj/lib" -lscandal_iceblood -Wl,-z,defs,-rpath,'$ORIGIN' -o "$obj/lib/libibscan.so"

@@ -8,7 +8,6 @@ members = [
     "crates/scandal-c",
     "crates/scandal-c-arrow",
     "crates/scandal-c-bundle",
-    "crates/scandal-c-vectors",
     "crates/scandal-iceblood",
     "crates/scandal-formats",
     "crates/scandal-tablet",

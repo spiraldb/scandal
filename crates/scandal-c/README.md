@@ -52,7 +52,7 @@ AddressSanitizer.
 | `scandal-c` | [scandal_table.h](scandal_table.h) | Format selection, options, tables and path lookups |
 | `scandal-c-arrow` | [scandal_arrow.h](../scandal-c-arrow/scandal_arrow.h) | Export to the Arrow C Data Interface |
 | `scandal-c-bundle` | [scandal_formats.h](../scandal-c-bundle/scandal_formats.h) | Link the core, default formats and Arrow exporter |
-| `scandal-c-vectors` | [scandal_vectors.h](../scandal-c-vectors/scandal_vectors.h) | Link the core, Parquet and an exporter to flat integer, byte and dictionary vectors |
+| `scandal-iceblood` | [scandal_iceblood.h](../scandal-iceblood/scandal_iceblood.h) | Link Parquet and export Iceblood integer, text and dictionary vectors |
 
 The core and Arrow exporter are Rust libraries. A host building its own final
 library can use `scandal_c::ffi` to borrow a session, return a validated set of

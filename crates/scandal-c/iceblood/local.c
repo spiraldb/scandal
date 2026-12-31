@@ -2,7 +2,7 @@
 // stay here. The Blood side consumes slices of at most parquet.BATCH rows.
 #define _POSIX_C_SOURCE 200809L
 #include "scandal_table.h"
-#include "scandal_vectors.h"
+#include "scandal_iceblood.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -55,16 +55,15 @@ typedef struct {
     scandal_plan *plan;
     scandal_scan *scan;
     scandal_worker *worker;
-    scandal_vectors *vectors;
+    scandal_iceblood_vectors *vectors;
     counts stats;
     bool cancelled, offer, dictionaries_enabled, done;
     int32_t mode;
     uint64_t row, rows, n, total_rows, whole;
     uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows;
     size_t columns;
-    scandal_view *views;
+    scandal_iceblood_view *views;
     // The dictionary map and the IDs it names live until the final slice.
-    uint32_t **mapped;
 } local;
 
 static uint64_t now(void *context) {
@@ -108,7 +107,7 @@ ib_session *ibsc_session(size_t budget) {
     s->session = scandal_session_new(&allocator, NULL);
     s->host = scandal_host_new(&callbacks, NULL);
     s->memory = scandal_memory_new(budget, NULL, NULL);
-    scandal_formats *formats = scandal_formats_default();
+    scandal_formats *formats = scandal_iceblood_formats_default();
     s->parquet = scandal_formats_named(formats, bytes("Parquet"), NULL);
     scandal_formats_free(formats);
     if (!s->session || !s->host || !s->memory || !s->parquet || ibq_register(s->session)) {
@@ -152,21 +151,11 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
                 c.reads, c.bytes, c.batches, c.rows, h->name);
 }
 
-static void release_mapped(local *h) {
-    if (!h->mapped) return;
-    for (size_t i = 0; i < h->columns; ++i) {
-        free(h->mapped[i]);
-        h->mapped[i] = NULL;
-    }
-}
-
 void ibsc_close(local *h) {
-    release_mapped(h);
-    free(h->mapped);
     if (!h->cancelled && h->error)
         fprintf(stderr, "ScanDAL: %s\n", scandal_error_message(h->error));
     scandal_error_free(h->error);
-    scandal_release(h->vectors);
+    scandal_iceblood_release(h->vectors);
     scandal_worker_free(h->worker);
     scandal_scan_free(h->scan);
     scandal_plan_free(h->plan);
@@ -291,8 +280,7 @@ int64_t ibsc_next(local *h, uint64_t cap) {
     h->row += h->n;
     h->n = 0;
     if (h->row == h->rows) {
-        release_mapped(h);
-        scandal_release(h->vectors);
+        scandal_iceblood_release(h->vectors);
         h->vectors = NULL;
         h->row = h->rows = 0;
         scandal_batch *batch = NULL;
@@ -311,13 +299,13 @@ int64_t ibsc_next(local *h, uint64_t cap) {
             if (h->mode == TOTALS) return ibq_merge(h->builder, batch) ? -1 : -2;
             h->rows = scandal_batch_get_info(batch).rows;
             size_t width = h->mode == GROUPED ? 2 : h->columns;
-            h->vectors = scandal_vectors_export(batch, width,
+            h->vectors = scandal_iceblood_vectors_export(batch, width,
                 h->mode == PROJECT && h->dictionaries_enabled, &h->error);
             if (!h->vectors) return -1;
             if (!h->views) h->views = calloc(width, sizeof(*h->views));
             if (!h->views && width) return -1;
             for (size_t i = 0; i < width; ++i)
-                if (!scandal_column(h->vectors, i, &h->views[i], &h->error)) return -1;
+                if (!scandal_iceblood_column(h->vectors, i, &h->views[i], &h->error)) return -1;
             h->stats.batches++;
             h->stats.rows += h->rows;
             if (!h->rows) return -2;
@@ -369,7 +357,7 @@ int32_t ibsc_sum(local *h, size_t i, int64_t *high, uint64_t *low) {
 
 int32_t ibsc_ints(local *h, size_t i, int64_t *out, size_t cap) {
     if (i >= h->columns || !h->n) return -1;
-    scandal_view v = h->views[i];
+    scandal_iceblood_view v = h->views[i];
     if (cap < h->n || v.kind != 1) return -1;
     memcpy(out, v.values + h->row * 8, h->n * 8);
     return 0;
@@ -387,7 +375,7 @@ int64_t ibsc_codes(local *h, size_t i) {
     if (i >= h->columns || !h->n) return -1;
     if (h->views[i].kind == 2) return 0;
     size_t entries;
-    if (!scandal_codes(h->vectors, i, NULL, &entries, &h->error) || !entries) return -1;
+    if (!scandal_iceblood_codes(h->vectors, i, NULL, &entries, &h->error) || !entries) return -1;
     return entries;
 }
 
@@ -406,53 +394,39 @@ int64_t ibsc_weights(local *h, uint64_t *counts, size_t n) {
 int32_t ibsc_translate(local *h, size_t i, const uint32_t *map, size_t entries,
                        uint32_t *out, size_t cap) {
     if (i >= h->columns || !h->n || cap < h->n) return -1;
-    if (h->n == h->rows) {
-        if (!scandal_translate_codes(h->vectors, i, 0, map, entries, out, h->rows, &h->error)) return -1;
-    } else {
-        // A page can span many host vectors. Translate once while decoding
-        // it, then copy successive slices of final IDs into the fixed vector.
-        if (!h->row) {
-            if (!h->mapped) h->mapped = calloc(h->columns, sizeof(*h->mapped));
-            if (!h->mapped || h->rows > SIZE_MAX / sizeof(*out)) return -1;
-            if (!h->mapped[i]) h->mapped[i] = malloc(h->rows * sizeof(*out));
-            if (!h->mapped[i] ||
-                !scandal_translate_codes(h->vectors, i, 0, map, entries, h->mapped[i], h->rows, &h->error)) return -1;
-        }
-        if (!h->mapped || !h->mapped[i]) return -1;
-        memcpy(out, h->mapped[i] + h->row, h->n * sizeof(*out));
-    }
+    if (!scandal_iceblood_translate_codes(h->vectors, i, h->row, map, entries, out, h->n, &h->error)) return -1;
     h->dictionary_rows += h->n;
     return 0;
 }
 
 int64_t ibsc_text(local *h, size_t i, uint64_t *ends, size_t cap) {
     if (i >= h->columns || !h->n) return -1;
-    scandal_view v = h->views[i];
+    scandal_iceblood_view v = h->views[i];
     if (v.kind == 3) {
         size_t entries;
-        if (h->row || !scandal_codes(h->vectors, i, NULL, &entries, &h->error) || cap < entries) return -1;
-        for (size_t j = 0; j < entries; ++j) ends[j] = v.offsets[j+1];
+        if (h->row || !scandal_iceblood_codes(h->vectors, i, NULL, &entries, &h->error) || cap < entries) return -1;
+        memcpy(ends, v.offsets + 1, entries * sizeof(*ends));
         h->dictionaries++;
         h->dictionary_entries += entries;
         h->dictionary_bytes += v.bytes;
         return v.bytes;
     }
     if (cap < h->n || v.kind != 2) return -1;
-    const int32_t *p = v.offsets + h->row;
+    const uint64_t *p = v.offsets + h->row;
     for (size_t j = 0; j < h->n; ++j) ends[j] = p[j+1] - p[0];
     return p[h->n] - p[0];
 }
 
 int32_t ibsc_copy(local *h, size_t i, uint8_t *out, size_t len) {
     if (i >= h->columns || !h->n) return -1;
-    scandal_view v = h->views[i];
+    scandal_iceblood_view v = h->views[i];
     if (v.kind == 3) {
         if (h->row || len != v.bytes) return -1;
         if (len) memcpy(out, v.values, len);
         return 0;
     }
     if (v.kind != 2) return -1;
-    const int32_t *p = v.offsets + h->row;
+    const uint64_t *p = v.offsets + h->row;
     if ((size_t)(p[h->n] - p[0]) != len) return -1;
     if (len) memcpy(out, v.values + p[0], len);
     return 0;

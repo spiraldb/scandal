@@ -6457,20 +6457,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-c-vectors"
-version = "0.1.0"
-dependencies = [
- "allocator-api2",
- "scandal",
- "scandal-c",
- "scandal-parquet",
- "vortex-array",
- "vortex-buffer",
- "vortex-error",
- "vortex-temporal",
-]
-
-[[package]]
 name = "scandal-core"
 version = "0.1.0"
 dependencies = [
@@ -6657,11 +6643,12 @@ dependencies = [
 name = "scandal-iceblood"
 version = "0.1.0"
 dependencies = [
+ "allocator-api2",
  "memchr",
  "prost",
  "scandal",
  "scandal-c",
- "scandal-c-vectors",
+ "scandal-parquet",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
