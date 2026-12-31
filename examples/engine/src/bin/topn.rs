@@ -3,8 +3,9 @@ use std::sync::Arc;
 use scandal::plan::FloatOrder;
 use scandal::scan::{OrderKey, Scan, TopN, Wanted};
 use scandal::session::new_scan_session;
-use tutorial_engine::{count_rows, local_config, open_orders, refunds};
-use vortex_error::VortexResult;
+use tutorial_engine::{count_rows, local_config, open_orders, refunds, run_serial};
+use vortex_array::ExecutionCtx;
+use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::col;
 
 fn main() -> VortexResult<()> {
@@ -35,9 +36,24 @@ fn main() -> VortexResult<()> {
     } else {
         Wanted::All
     };
-    let top = Scan::open(plan, query, local_config(session))?;
-    let top_rows = count_rows(&top, &file)?;
-    assert_eq!(top_rows, 5);
+    let top = Scan::open(plan, query, local_config(session.clone()))?;
+    let mut ctx = ExecutionCtx::new(session);
+    let mut amounts = Vec::new();
+    let top_rows = run_serial(&top, &file, |batch| {
+        for i in 0..batch.array.len() {
+            let row = batch.array.execute_scalar(i, &mut ctx)?;
+            let amount = row
+                .as_struct()
+                .field("amount")
+                .and_then(|v| v.as_primitive().as_::<i64>())
+                .ok_or_else(|| vortex_err!("missing amount"))?;
+            amounts.push(amount);
+        }
+        Ok(())
+    })?;
+    // The host still owns the final ordering.
+    amounts.sort_unstable();
+    assert_eq!(amounts, [10_060, 10_080, 10_080, 10_080, 10_080]);
     println!("first-10: {first_rows} rows; top-5 candidates: {top_rows} rows");
     Ok(())
 }

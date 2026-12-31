@@ -19,6 +19,8 @@ use vortex_buffer::{BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, col, eq, gt_eq, lit};
 
+use vortex_session::VortexSession;
+
 use fixture::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub enum Layout {
 struct File {
     object: u32,
     len: u64,
-    allocator: BufferAllocatorRef,
+    session: VortexSession,
 }
 
 fn schema() -> DType {

@@ -6,9 +6,10 @@ fn main() -> VortexResult<()> {
     let dir = Orders::Deletes.write()?;
     println!("=== filter day = 20260314 ===");
     let answer = scan(dir.path(), Some(eq(col("day"), lit(20260314_i64))))?;
+    answer.print();
     assert_eq!(answer.count, Some(Exact(5)));
     assert_eq!(
-        answer.files,
+        answer.files(),
         ["manifest.json", "part-1.del", "part-1.parquet"]
     );
     assert_eq!(

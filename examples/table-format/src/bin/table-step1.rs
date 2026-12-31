@@ -6,6 +6,7 @@ fn main() -> VortexResult<()> {
     let dir = Orders::Plain.write()?;
     println!("=== full scan ===");
     let full = scan(dir.path(), None)?;
+    full.print();
     assert_eq!(full.count, Some(Exact(6)));
     assert_eq!(
         full.rows,
@@ -21,9 +22,10 @@ fn main() -> VortexResult<()> {
 
     println!("\n=== filter day = 20260314 ===");
     let filtered = scan(dir.path(), Some(eq(col("day"), lit(20260314_i64))))?;
+    filtered.print();
     assert_eq!(filtered.rows, full.rows[3..]);
     assert_eq!(
-        filtered.files,
+        filtered.files(),
         ["manifest.json", "part-0.parquet", "part-1.parquet"]
     );
     Ok(())

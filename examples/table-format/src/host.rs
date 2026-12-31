@@ -5,7 +5,6 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::step1::Mini;
 use scandal::fields::Path as FieldPath;
 use scandal::format::{Cardinality, Formats, Options, TableFormat};
 use scandal::lookup::{Entry, Host, Parser, Value};
@@ -19,6 +18,8 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::Expression;
 use vortex_session::VortexSession;
+
+use crate::step1::Mini;
 
 struct LocalHost {
     session: VortexSession,
@@ -104,7 +105,7 @@ fn pread(path: &str, span: Span) -> VortexResult<ByteBuffer> {
 
 pub struct Answer {
     pub count: Option<Cardinality>,
-    pub files: Vec<String>,
+    reads: BTreeMap<String, (usize, u64)>,
     pub rows: Vec<String>,
 }
 
@@ -123,7 +124,6 @@ pub fn scan(dir: &Path, filter: Option<Expression>) -> VortexResult<Answer> {
             LinkEstimate::LOCAL_DISK,
         )?
         .run(&host)?;
-    println!("reported count: {:?}", table.count());
 
     let bound = filter.map(|f| f.bind(table.dtype())).transpose()?;
     let (plan, _) = table.plan(bound.as_ref())?.run(&host)?;
@@ -173,15 +173,29 @@ pub fn scan(dir: &Path, filter: Option<Expression>) -> VortexResult<Answer> {
         }
     }
 
-    for (file, (count, bytes)) in host.reads.borrow().iter() {
-        println!("read {file}: {count} read(s), {bytes} bytes");
-    }
-    for row in &rows {
-        println!("  ({row})");
-    }
     Ok(Answer {
         count: table.count(),
-        files: host.reads.into_inner().into_keys().collect(),
+        reads: host.reads.into_inner(),
         rows,
     })
+}
+
+impl Answer {
+    pub fn files(&self) -> Vec<&str> {
+        self.reads.keys().map(String::as_str).collect()
+    }
+
+    pub fn print(&self) {
+        println!("reported count: {:?}", self.count);
+        for (file, (count, bytes)) in &self.reads {
+            println!("read {file}: {count} read(s), {bytes} bytes");
+        }
+        self.print_rows();
+    }
+
+    pub fn print_rows(&self) {
+        for row in &self.rows {
+            println!("  ({row})");
+        }
+    }
 }

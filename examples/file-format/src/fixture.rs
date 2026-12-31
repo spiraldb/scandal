@@ -30,33 +30,32 @@ impl Layout {
 
     pub(crate) fn parse_footer(self, bytes: &[u8]) -> VortexResult<Footer> {
         let width = match self {
-            Self::Plain => 40,
-            Self::Statistics => 56,
-            Self::Dictionary | Self::Paged => 80,
+            Self::Plain => 5,
+            Self::Statistics => 7,
+            Self::Dictionary | Self::Paged => 10,
         };
-        vortex_ensure!(bytes.len().is_multiple_of(width), "truncated footer");
+        vortex_ensure!(bytes.len().is_multiple_of(width * 8), "truncated footer");
         let mut groups = Vec::new();
         let mut bounds = Vec::new();
-        for record in bytes.chunks_exact(width) {
-            let words = record.as_chunks::<8>().0;
-            let word = |i: usize| u64::from_le_bytes(words[i / 8]);
+        for words in bytes.as_chunks::<8>().0.chunks_exact(width) {
+            let word = |i: usize| u64::from_le_bytes(words[i]);
             let range = |i| Range {
                 off: word(i),
-                len: word(i + 8),
+                len: word(i + 1),
             };
-            let dictionary = self.dictionary().then(|| (range(24), word(40)));
+            let dictionary = self.dictionary().then(|| (range(3), word(5)));
             groups.push(Group {
                 rows: word(0),
-                ids: range(8),
+                ids: range(1),
                 statuses: if dictionary.is_some() {
-                    range(48)
+                    range(6)
                 } else {
-                    range(24)
+                    range(3)
                 },
                 dictionary,
             });
             if self != Self::Plain {
-                bounds.push((word(width - 16) as i64, word(width - 8) as i64));
+                bounds.push((word(width - 2) as i64, word(width - 1) as i64));
             }
         }
         Ok(Footer { groups, bounds })
@@ -95,7 +94,11 @@ impl Layout {
             let mut record = vec![rows, ids, statuses - ids];
             if self.dictionary() {
                 let start = data.len() as u64;
-                let count = if first == 40_000 { 4 } else { 3 };
+                let count = if (first..first + rows).contains(&40_500) {
+                    4
+                } else {
+                    3
+                };
                 for label in &labels[..count] {
                     write_string(&mut data, label)?;
                 }

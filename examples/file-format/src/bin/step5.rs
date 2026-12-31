@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::prelude::SessionContext;
+use datafusion::scalar::ScalarValue;
 use scandal::format::{FileFormat, Formats};
 use scandal::plan::{Cell, Plan, Span};
 use scandal_datafusion::register_table_functions_with;
@@ -38,9 +39,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         path.display().to_string().replace('\'', "''")
     );
     let batches = ctx.sql(&sql).await?.collect().await?;
-    let table = pretty_format_batches(&batches)?.to_string();
-    assert_eq!(table.lines().nth(3), Some("| 40500 | refunded |"));
-    assert_eq!(table.lines().count(), 5);
-    println!("{table}");
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    let row = batches.iter().find(|b| b.num_rows() > 0).ok_or("no rows")?;
+    assert_eq!(
+        ScalarValue::try_from_array(row.column(0), 0)?,
+        ScalarValue::Int64(Some(40_500))
+    );
+    assert_eq!(
+        ScalarValue::try_from_array(row.column(1), 0)?.to_string(),
+        "refunded"
+    );
+    println!("{}", pretty_format_batches(&batches)?);
     Ok(())
 }

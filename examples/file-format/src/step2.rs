@@ -11,7 +11,7 @@ use vortex_mask::Mask;
 use crate::File;
 
 impl File {
-    pub(crate) fn with_statistics(plan: Plan, bounds: &[(i64, i64)]) -> VortexResult<Plan> {
+    pub(crate) fn with_statistics(&self, plan: Plan, bounds: &[(i64, i64)]) -> VortexResult<Plan> {
         let Shape::Concat { row_ends, .. } = plan.shape() else {
             unreachable!()
         };
@@ -27,7 +27,7 @@ impl File {
                 max_exact: Some(Mask::new_true(bounds.len())),
                 ..Default::default()
             },
-            &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+            &mut ExecutionCtx::new(self.session.clone()),
         )?;
         let zones = Cell::ready(zones);
         Ok(plan.with_field_zones(move |path| {

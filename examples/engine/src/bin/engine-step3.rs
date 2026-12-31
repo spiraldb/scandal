@@ -1,12 +1,12 @@
-use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use parking_lot::{Condvar, Mutex};
 use scandal::scan::{Config, Progress, Scan};
 use scandal::session::new_scan_session;
 use tutorial_engine::{daily_refunds, now, open_orders, pread};
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
 
 #[derive(Default)]
 struct Bell {
@@ -92,10 +92,9 @@ fn main() -> VortexResult<()> {
             }));
         }
 
-        let result = handles.into_iter().try_for_each(|h| {
-            h.join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        });
+        let result = handles
+            .into_iter()
+            .try_for_each(|h| h.join().map_err(|_| vortex_err!("worker panicked"))?);
         done.store(true, Ordering::Release);
         read_bell.ring();
         result

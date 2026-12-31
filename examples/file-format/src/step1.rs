@@ -16,7 +16,7 @@ impl Layout {
         let file = File {
             object,
             len: file_len,
-            allocator: session.allocator(),
+            session: session.clone(),
         };
         Cell::read((tail, None::<Span>), move |(tail, prefix)| {
             vortex_ensure!(tail.len() >= TRAILER, "file too short");
@@ -30,6 +30,7 @@ impl Layout {
             let offset = (file_len - TRAILER as u64)
                 .checked_sub(size as u64)
                 .ok_or_else(|| vortex_err!("footer larger than file"))?;
+            // A large footer needs only the prefix missing from the tail.
             let footer = if size <= end {
                 self.parse_footer(&tail[end - size..end])?
             } else if let Some(prefix) = prefix {
@@ -71,7 +72,7 @@ impl File {
         if footer.bounds.is_empty() {
             return Ok(plan);
         }
-        Self::with_statistics(plan, &footer.bounds)
+        self.with_statistics(plan, &footer.bounds)
     }
 
     pub(crate) fn ids(&self, rows: u64, range: Range) -> VortexResult<ColumnPlan> {
@@ -79,7 +80,7 @@ impl File {
             rows.checked_mul(8) == Some(range.len),
             "wrong i64 byte length"
         );
-        let allocator = self.allocator.clone();
+        let allocator = self.session.allocator();
         Ok(ColumnPlan::array(
             rows,
             DType::Primitive(PType::I64, NonNullable),
@@ -89,7 +90,7 @@ impl File {
     }
 
     pub(crate) fn strings(&self, rows: u64, range: Range) -> VortexResult<ColumnPlan> {
-        let allocator = self.allocator.clone();
+        let allocator = self.session.allocator();
         Ok(ColumnPlan::array(
             rows,
             DType::Utf8(NonNullable),

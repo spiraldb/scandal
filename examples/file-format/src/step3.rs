@@ -4,6 +4,7 @@ use scandal::plan::ColumnPlan;
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_ensure};
@@ -24,7 +25,7 @@ impl File {
             rows.checked_mul(2) == Some(codes.len),
             "wrong u16 byte length"
         );
-        let allocator = self.allocator.clone();
+        let allocator = self.session.allocator();
         let codes = ColumnPlan::array(
             rows,
             DType::Primitive(PType::U16, NonNullable),

@@ -6,6 +6,7 @@ fn main() -> VortexResult<()> {
     let dir = Orders::Note.write()?;
     println!("=== full scan ===");
     let full = scan(dir.path(), None)?;
+    full.print();
     assert_eq!(full.count, Some(Exact(5)));
     assert_eq!(
         full.rows,
@@ -20,6 +21,7 @@ fn main() -> VortexResult<()> {
 
     println!("\n=== filter note = \"vip\" ===");
     let filtered = scan(dir.path(), Some(eq(col("note"), lit("vip"))))?;
+    filtered.print_rows();
     assert_eq!(filtered.rows, full.rows[4..]);
     Ok(())
 }
