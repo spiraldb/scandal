@@ -1,6 +1,7 @@
 //! Private query lowering and vector export for the Iceblood 0.4.2 host in scandal-c/iceblood.
 //! local.c owns one builder per file. It lends pointers for the duration of each
 //! call and transfers each scalar partial once. No additional ScanDAL API.
+mod descriptor;
 mod expr;
 mod request;
 mod vectors;
@@ -22,7 +23,7 @@ enum Wanted {
 struct Builder {
     names: Vec<String>,
     counted: Vec<bool>,
-    measured: Vec<bool>,
+    projections: Vec<Vec<u8>>,
     filters: Vec<Filter>,
     selection: Option<Vec<scandal_range>>,
     wanted: Wanted,
@@ -72,15 +73,29 @@ unsafe extern "C" fn ibq_free(p: *mut Builder) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ibq_project(b: &mut Builder, p: *const u8, len: usize, measured: i32) -> i32 {
+unsafe extern "C" fn ibq_project(
+    b: &mut Builder,
+    p: *const u8,
+    len: usize,
+    expr: *const u8,
+    n: usize,
+) -> i32 {
     run(-1, || {
         // SAFETY: local.c lends the name bytes for this call.
         let name = std::str::from_utf8(unsafe { slice(p, len) }).map_err(|e| vortex_err!("{e}"))?;
         b.names.push(name.to_owned());
         b.counted.push(false);
-        b.measured.push(measured != 0);
+        // SAFETY: the host lends the descriptor for this call.
+        b.projections.push(unsafe { slice(expr, n) }.to_vec());
         Ok(0)
     })
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_filter(b: &mut Builder, p: *const u8, n: usize) -> i32 {
+    // SAFETY: the host lends the descriptor for this call.
+    b.filters
+        .push(Filter::Expression(unsafe { slice(p, n) }.to_vec()));
+    0
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibq_only(b: &mut Builder, rows: *const u64, n: usize) -> i32 {
@@ -123,7 +138,8 @@ extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan) -> bool {
 
 impl Builder {
     fn can_sum(&self, schema: &DType) -> bool {
-        if self.selection.is_some()
+        if self.projections.iter().any(|p| !p.is_empty())
+            || self.selection.is_some()
             || !self.filters.is_empty()
             || !matches!(self.wanted, Wanted::All)
         {

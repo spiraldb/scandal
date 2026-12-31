@@ -12,8 +12,10 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_temporal::datetime::{TimeUnit, Timestamp};
 
 pub(super) enum Values {
+    Omitted,
     Dictionary(ByteBuffer, Buffer<u64>, dictionary::Codes),
     Int(Buffer<i64>),
+    Nullable(Buffer<i64>, Buffer<u64>),
     UInt(Buffer<u64>),
     Bytes(ByteBuffer, Buffer<u64>),
 }
@@ -22,6 +24,7 @@ pub(super) fn batch(
     array: ArrayRef,
     columns: usize,
     dictionaries: bool,
+    request: Option<&crate::Builder>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<Values>> {
     let rows = array.execute::<StructArray>(ctx)?;
@@ -29,20 +32,29 @@ pub(super) fn batch(
         vortex_bail!("invalid output struct")
     }
     rows.iter_unmasked_fields()
-        .map(|field| {
+        .enumerate()
+        .map(|(i, field)| {
             if dictionaries
                 && matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_))
                 && let Some(values) = Values::dictionary(field, ctx)?
             {
                 return Ok(values);
             }
-            Values::export(field.clone(), ctx)
+            let wire = request.and_then(|r| r.projections.get(i));
+            if wire.is_some_and(|w| w == b"skip") {
+                return Ok(Values::Omitted);
+            }
+            Values::export(field.clone(), wire.is_some_and(Vec::is_empty), ctx)
         })
         .collect()
 }
 
 impl Values {
-    pub(super) fn export(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+    pub(super) fn export(
+        array: ArrayRef,
+        physical: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
         let scale = match array.dtype() {
             DType::Binary(_) | DType::Utf8(_) => {
                 let array = array.execute::<VarBinViewArray>(ctx)?;
@@ -88,6 +100,7 @@ impl Values {
             )));
         }
         if let Some(constant) = storage.as_opt::<Constant>()
+            && constant.scalar().value().is_some()
             && matches!(
                 storage.dtype(),
                 DType::Primitive(PType::I64, _) | DType::Extension(_)
@@ -108,10 +121,8 @@ impl Values {
             )));
         }
         let values = storage.execute::<PrimitiveArray>(ctx)?;
-        if !values.all_valid(ctx)? {
-            vortex_bail!("null values unsupported")
-        }
-        match values.ptype() {
+        let valid = values.validity()?.execute_mask(values.len(), ctx)?;
+        let result: VortexResult<Self> = match values.ptype() {
             PType::I8 => Ok(Self::widen::<i8>(&values, ctx)),
             PType::I16 => Ok(Self::widen::<i16>(&values, ctx)),
             PType::I32 => Ok(Self::widen::<i32>(&values, ctx)),
@@ -125,10 +136,26 @@ impl Values {
                 Ok(Self::UInt(lengths.freeze()))
             }
             PType::U64 => Ok(Self::UInt(values.into_buffer::<u64>())),
+            // Scalar kernels (including casts) may allocate outside the session.
+            // The host can borrow a physical page, but computed values have no
+            // allocator provenance at this boundary.
+            PType::I64
+                if scale == 1
+                    && !physical
+                    && !ctx.allocator().ptr_eq(BufferAllocatorRef::static_ref()) =>
+            {
+                Ok(Self::Int(
+                    ctx.allocator().copy_from(values.as_slice::<i64>()).freeze(),
+                ))
+            }
             PType::I64 if scale == 1 => Ok(Self::Int(values.into_buffer::<i64>())),
             PType::I64 => {
                 let mut out = BufferMut::with_capacity_in(values.len(), ctx.allocator().clone());
-                for value in values.as_slice::<i64>() {
+                for (i, value) in values.as_slice::<i64>().iter().enumerate() {
+                    if !valid.value(i) {
+                        out.push(0);
+                        continue;
+                    }
                     out.push(
                         value
                             .checked_mul(scale)
@@ -138,7 +165,24 @@ impl Values {
                 Ok(Self::Int(out.freeze()))
             }
             other => vortex_bail!("unsupported type {other}"),
+        };
+        let result = result?;
+        if valid.all_true() {
+            return Ok(result);
         }
+        let Self::Int(data) = result else {
+            vortex_bail!("null unsigned 64-bit values unsupported");
+        };
+        let mut words =
+            BufferMut::with_capacity_in(data.len().div_ceil(64), ctx.allocator().clone());
+        for start in (0..data.len()).step_by(64) {
+            let mut word = 0;
+            for bit in 0..64.min(data.len() - start) {
+                word |= u64::from(valid.value(start + bit)) << bit;
+            }
+            words.push(word);
+        }
+        Ok(Self::Nullable(data, words.freeze()))
     }
 
     fn widen<T: NativePType + Into<i64>>(values: &PrimitiveArray, ctx: &ExecutionCtx) -> Self {
@@ -221,6 +265,71 @@ mod tests {
     }
 
     #[test]
+    fn nullable_integer_view_packs_validity_across_words() {
+        let session = scandal::session::new_scan_session();
+        let input = PrimitiveArray::from_option_iter(
+            (0..67_i32).map(|i| matches!(i, 0 | 63 | 65).then_some(i)),
+        );
+        let array = StructArray::from_fields(&[("x", input.into_array())])
+            .unwrap()
+            .into_array();
+        let batch = owned(scandal_batch {
+            session,
+            batch: Batch::new(0, RowSet::empty(), array),
+        });
+        // SAFETY: the view borrows buffers until the exclusive handle is released.
+        unsafe {
+            let h = scandal_iceblood_vectors_export(batch, 1, false, null_mut());
+            assert!(!h.is_null());
+            let mut view = Column::default();
+            assert!(scandal_iceblood_column(h, 0, &mut view, null_mut()));
+            assert_eq!(view.kind, 1);
+            assert_eq!(
+                std::slice::from_raw_parts(view.offsets, 2),
+                &[1 | (1 << 63), 2]
+            );
+            assert_eq!(*view.values.cast::<i64>().add(65), 65);
+            scandal_iceblood_release(h);
+        }
+    }
+
+    #[test]
+    fn signed_projection_buffers_use_the_host_allocator() {
+        let tracking = Tracking::default();
+        let session = scandal::session::new_scan_session()
+            .with_allocator(BufferAllocatorRef::new(tracking.clone()));
+        let mut ctx = session.create_execution_ctx();
+        let strings = VarBinViewArray::from_iter_str(["", "é", "é", "💡"]).into_array();
+        let input = StructArray::from_fields(&[("x", strings)])
+            .unwrap()
+            .into_array();
+        for (wire, expected) in [
+            ("bytes col 1:x", [0, 2, 2, 4]),
+            ("eq bytes col 1:x int 2", [0, 1, 1, 0]),
+        ] {
+            let expr = crate::descriptor::project(wire.as_bytes(), input.dtype()).unwrap();
+            let array = input.clone().apply(&expr).unwrap();
+            let Values::Int(out) = Values::export(array, false, &mut ctx).unwrap() else {
+                panic!()
+            };
+            assert_eq!(out.as_slice(), expected);
+            let start = out.as_ptr() as usize;
+            let end = start + size_of_val(out.as_slice());
+            let live = || {
+                tracking
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|range| range.start <= start && end <= range.end)
+            };
+            assert!(live(), "{wire}");
+            drop(out);
+            assert!(!live());
+        }
+    }
+
+    #[test]
     fn projected_byte_lengths_live_in_host_storage_until_release() {
         let tracking = Tracking::default();
         let session = scandal::session::new_scan_session()
@@ -228,7 +337,7 @@ mod tests {
         let mut ctx = session.create_execution_ctx();
         let strings = VarBinViewArray::from_iter_str(["", "é", "é", "💡"]).into_array();
         let lengths = strings.apply(&byte_length(root())).unwrap();
-        let Values::UInt(out) = Values::export(lengths, &mut ctx).unwrap() else {
+        let Values::UInt(out) = Values::export(lengths, false, &mut ctx).unwrap() else {
             panic!()
         };
         assert_eq!(out.as_slice(), &[0, 2, 2, 4]);
@@ -254,7 +363,7 @@ mod tests {
             .with_allocator(BufferAllocatorRef::new(tracking.clone()));
         let mut ctx = session.create_execution_ctx();
         let counts = ConstantArray::new(Scalar::from(u64::MAX), 3).into_array();
-        let Values::UInt(out) = Values::export(counts, &mut ctx).unwrap() else {
+        let Values::UInt(out) = Values::export(counts, false, &mut ctx).unwrap() else {
             panic!()
         };
         assert_eq!(out.as_slice(), &[u64::MAX; 3]);
@@ -280,7 +389,7 @@ mod tests {
             wrapped,
             ConstantArray::new(timestamp, 3).into_array(),
         ] {
-            let Values::Int(out) = Values::export(input, &mut ctx).unwrap() else {
+            let Values::Int(out) = Values::export(input, true, &mut ctx).unwrap() else {
                 panic!()
             };
             assert_eq!(out.as_slice(), &[-7; 3]);
@@ -310,7 +419,7 @@ mod tests {
         let ptr = page.as_ptr();
         let input = PrimitiveArray::new(page.slice(1..), Validity::NonNullable).into_array();
         drop(page);
-        let Values::Int(out) = Values::export(input, &mut ctx).unwrap() else {
+        let Values::Int(out) = Values::export(input, true, &mut ctx).unwrap() else {
             panic!()
         };
         assert_eq!(out.as_ptr(), ptr.wrapping_add(1));

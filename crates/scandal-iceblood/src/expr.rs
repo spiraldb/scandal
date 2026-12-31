@@ -27,6 +27,7 @@ use vortex_session::registry::CachedId;
 use vortex_temporal::datetime::{TimeUnit, Timestamp};
 
 pub enum Filter {
+    Expression(Vec<u8>),
     Nonempty(usize),
     Members(usize, Vec<Vec<u8>>),
     Contains(usize, Vec<u8>),
@@ -59,46 +60,44 @@ pub fn filters(
         .ok_or_else(|| vortex_err!("expected a struct"))?;
     let mut terms = Vec::new();
     let mut cutoff = None;
-    for filter in filters {
-        let i = match *filter {
-            Filter::Nonempty(i)
-            | Filter::Members(i, _)
-            | Filter::Contains(i, _)
-            | Filter::Range(i, ..)
-            | Filter::Cutoff(i) => i,
-        };
+    let column = |i: usize| -> VortexResult<_> {
         let name = names
             .get(i)
             .ok_or_else(|| vortex_err!("invalid column index {i}"))?;
         let dtype = fields
             .field(name)
             .ok_or_else(|| vortex_err!("missing column {name}"))?;
-        let input = col(name.clone());
+        Ok((col(name.clone()), dtype))
+    };
+    for filter in filters {
         terms.push(match filter {
-            Filter::Nonempty(_) => not_eq(input, text(&dtype, &[])?),
-            Filter::Range(_, lo, hi, excluded) => range(input, &dtype, *lo, *hi, *excluded)?,
-            Filter::Members(_, values) => {
+            Filter::Expression(wire) => super::descriptor::predicate(wire, root)?,
+            Filter::Nonempty(i) => {
+                let (input, dtype) = column(*i)?;
+                not_eq(input, text(&dtype, &[])?)
+            }
+            Filter::Range(i, lo, hi, excluded) => {
+                let (input, dtype) = column(*i)?;
+                range(input, &dtype, *lo, *hi, *excluded)?
+            }
+            Filter::Members(i, values) => {
+                let (input, dtype) = column(*i)?;
                 let tests = values
                     .iter()
                     .map(|value| Ok(eq(input.clone(), text(&dtype, value)?)))
                     .collect::<VortexResult<Vec<_>>>()?;
                 or_collect(tests).unwrap_or_else(|| lit(false))
             }
-            Filter::Contains(_, bytes) => {
+            Filter::Contains(i, bytes) => {
+                let (input, dtype) = column(*i)?;
                 vortex_ensure!(
                     matches!(dtype, DType::Binary(_) | DType::Utf8(_)),
                     "expected binary or UTF-8"
                 );
-                if matches!(dtype, DType::Utf8(_))
-                    && let Ok(s) = std::str::from_utf8(bytes)
-                    && !s.contains(['%', '_', '\\'])
-                {
-                    like(input, lit(format!("%{s}%")))
-                } else {
-                    Contains.new_expr(Literal(bytes.clone()), [input])
-                }
+                Match::Contains.expression(input, &dtype, bytes)
             }
-            Filter::Cutoff(_) => {
+            Filter::Cutoff(i) => {
+                let (input, dtype) = column(*i)?;
                 vortex_ensure!(cutoff.is_none(), "only one order bound is supported");
                 vortex_ensure!(
                     matches!(dtype, DType::Binary(_) | DType::Utf8(_)),
@@ -141,7 +140,7 @@ pub fn filters(
     Ok((expr.encode_to_vec(), dynamic))
 }
 
-fn text(dtype: &DType, bytes: &[u8]) -> VortexResult<Expression> {
+pub(super) fn text(dtype: &DType, bytes: &[u8]) -> VortexResult<Expression> {
     match dtype {
         DType::Binary(_) => Ok(lit(ByteBuffer::copy_from(bytes))),
         DType::Utf8(_) => Ok(lit(std::str::from_utf8(bytes)
@@ -232,7 +231,32 @@ fn range(
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct Literal(Vec<u8>);
+pub(super) struct Literal(Vec<u8>, Match);
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) enum Match {
+    Contains,
+    Starts,
+    Ends,
+}
+
+impl Match {
+    pub(super) fn expression(self, input: Expression, dtype: &DType, bytes: &[u8]) -> Expression {
+        if matches!(dtype, DType::Utf8(_))
+            && let Ok(s) = std::str::from_utf8(bytes)
+            && !s.contains(['%', '_', '\\'])
+        {
+            let pattern = match self {
+                Self::Contains => format!("%{s}%"),
+                Self::Starts => format!("{s}%"),
+                Self::Ends => format!("%{s}"),
+            };
+            like(input, lit(pattern))
+        } else {
+            Contains.new_expr(Literal(bytes.to_vec(), self), [input])
+        }
+    }
+}
 
 impl fmt::Display for Literal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -241,7 +265,7 @@ impl fmt::Display for Literal {
 }
 
 #[derive(Debug, Clone)]
-struct Contains;
+pub(super) struct Contains;
 impl ScalarFnVTable for Contains {
     type Options = Literal;
     fn id(&self) -> ScalarFnId {
@@ -249,10 +273,18 @@ impl ScalarFnVTable for Contains {
         *ID
     }
     fn serialize(&self, needle: &Literal) -> VortexResult<Option<Vec<u8>>> {
-        Ok(Some(needle.0.clone()))
+        let mut bytes = vec![needle.1 as u8];
+        bytes.extend_from_slice(&needle.0);
+        Ok(Some(bytes))
     }
     fn deserialize(&self, bytes: &[u8], _: &VortexSession) -> VortexResult<Literal> {
-        Ok(Literal(bytes.to_vec()))
+        let kind = match bytes.first() {
+            Some(0) => Match::Contains,
+            Some(1) => Match::Starts,
+            Some(2) => Match::Ends,
+            _ => vortex_bail!("invalid byte match"),
+        };
+        Ok(Literal(bytes[1..].to_vec(), kind))
     }
     fn arity(&self, _: &Literal) -> Arity {
         Arity::Exact(1)
@@ -287,7 +319,12 @@ impl ScalarFnVTable for Contains {
         let finder = Finder::new(&needle.0);
         let mut bits = BitBufferMut::with_capacity_in(array.len(), ctx.allocator().clone());
         for row in 0..array.len() {
-            bits.append(finder.find(views.bytes(row)).is_some());
+            let bytes = views.bytes(row);
+            bits.append(match needle.1 {
+                Match::Contains => finder.find(bytes).is_some(),
+                Match::Starts => bytes.starts_with(&needle.0),
+                Match::Ends => bytes.ends_with(&needle.0),
+            });
         }
         Ok(BoolArray::new(bits.freeze(), validity).into_array())
     }

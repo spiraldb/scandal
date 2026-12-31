@@ -12,11 +12,13 @@
 #include <time.h>
 #include <unistd.h>
 
+scandal_iceblood_vectors *ibq_vectors(const void *, scandal_batch *, size_t, bool, scandal_error **);
 int32_t ibq_register(const scandal_session *);
 bool ibq_can_sum(const void *, const scandal_plan *);
 void *ibq_new(void);
 void ibq_free(void *);
-int32_t ibq_project(void *, const uint8_t *, size_t, int32_t);
+int32_t ibq_project(void *, const uint8_t *, size_t, const uint8_t *, size_t);
+int32_t ibq_filter(void *, const uint8_t *, size_t);
 int32_t ibq_only(void *, const uint64_t *, size_t);
 int32_t ibq_member(void *, size_t, const uint8_t *, size_t);
 int32_t ibq_nonempty(void *, size_t);
@@ -63,7 +65,8 @@ typedef struct {
     bool cancelled, offer, dictionaries_enabled, done;
     int32_t mode;
     uint64_t row, rows, n, total_rows, whole;
-    uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows, measured_rows;
+    uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows;
+    bool expressions;
     size_t columns, place_slot; // Real width and one-based virtual slot (zero if absent).
     uint64_t *positions;
     size_t capacity;
@@ -147,8 +150,8 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
     if (getenv("SCANDAL_TRACE") && h->dictionaries)
         fprintf(stderr, "scandal dictionaries=%lu dictionary_rows=%lu entries=%lu dictionary_bytes=%lu file=%s\n",
                 h->dictionaries, h->dictionary_rows, h->dictionary_entries, h->dictionary_bytes, h->name);
-    if (getenv("SCANDAL_TRACE") && h->measured_rows)
-        fprintf(stderr, "scandal measured_rows=%lu file=%s\n", h->measured_rows, h->name);
+    if (getenv("SCANDAL_TRACE") && h->expressions)
+        fprintf(stderr, "scandal expression_rows=%lu file=%s\n", h->stats.rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->weighted_rows)
         fprintf(stderr, "scandal weighted_rows=%lu file=%s\n", h->weighted_rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->total_rows)
@@ -207,9 +210,19 @@ fail:
     return NULL;
 }
 
-int32_t ibsc_project(local *h, const uint8_t *name, size_t len, int32_t measured) {
-    int32_t rc = ibq_project(h->builder, name, len, measured);
+int32_t ibsc_project(local *h, const uint8_t *name, size_t len,
+                     const uint8_t *expr, size_t n) {
+    if (!h->load) return -1;
+    int32_t rc = ibq_project(h->builder, name, len, expr, n);
+    if (!rc && n) h->expressions = true;
     if (!rc) h->columns++;
+    return rc;
+}
+
+int32_t ibsc_filter(local *h, const uint8_t *expr, size_t n) {
+    if (!h->load || !n) return -1;
+    int32_t rc = ibq_filter(h->builder, expr, n);
+    if (!rc) h->expressions = true;
     return rc;
 }
 
@@ -352,7 +365,7 @@ int64_t ibsc_next(local *h, uint64_t cap) {
                 return -1;
             }
             size_t width = h->mode == GROUPED ? 2 : h->columns;
-            h->vectors = scandal_iceblood_vectors_export(batch, width,
+            h->vectors = ibq_vectors(h->mode == PROJECT ? h->builder : NULL, batch, width,
                 h->mode == PROJECT && h->dictionaries_enabled, &h->error);
             if (!h->vectors) return -1;
             if (!h->views) h->views = calloc(width, sizeof(*h->views));
@@ -416,14 +429,25 @@ int32_t ibsc_sum(local *h, size_t i, int64_t *high, uint64_t *low) {
     return ibq_sum(h->builder, i, high, low);
 }
 
-int32_t ibsc_lengths(local *h, size_t i, uint64_t *out, size_t cap) {
+// Return the validity of this host slice, which can start between words.
+int32_t ibsc_valid(local *h, size_t i, uint64_t *words, size_t cap) {
+    if (!h->n) return -1;
+    if (h->place_slot && i == h->place_slot - 1) return 0;
     i = column(h, i);
-    if (i >= h->columns || !h->n || cap < h->n) return -1;
+    if (i >= h->columns) return -1;
     scandal_iceblood_view v = h->views[i];
-    if (v.kind != 4) return -1;
-    memcpy(out, v.values + h->row * 8, h->n * 8);
-    h->measured_rows += h->n;
-    return 0;
+    if (v.kind != 1 || !v.offsets) return 0;
+    size_t n = (h->n + 63) / 64;
+    if (cap < n) return -1;
+    memset(words, 0, n * sizeof(*words));
+    bool nulls = false;
+    for (size_t j = 0; j < h->n; ++j) {
+        size_t k = h->row + j;
+        uint64_t bit = (v.offsets[k / 64] >> (k % 64)) & 1;
+        words[j / 64] |= bit << (j % 64);
+        nulls |= !bit;
+    }
+    return nulls;
 }
 
 int32_t ibsc_ints(local *h, size_t i, int64_t *out, size_t cap) {

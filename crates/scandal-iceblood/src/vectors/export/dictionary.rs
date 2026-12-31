@@ -270,7 +270,8 @@ mod tests {
                 else {
                     panic!("lost dictionary")
                 };
-                let Values::Bytes(flat, ends) = Values::export(slice, &mut ctx).unwrap() else {
+                let Values::Bytes(flat, ends) = Values::export(slice, true, &mut ctx).unwrap()
+                else {
                     panic!()
                 };
                 assert_eq!(ids.len(), end - start);

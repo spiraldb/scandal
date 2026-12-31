@@ -1,4 +1,5 @@
 //! Build a single ScanDAL request after the file's schema is known.
+use super::descriptor;
 use super::{Builder, Wanted, expr};
 use prost::Message;
 use scandal::plan::{IntegerSum, SumWidth};
@@ -9,7 +10,6 @@ use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
 use vortex_array::dtype::Nullability;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{col, pack, proto::ExprSerializeProtoExt};
-use vortex_functions::expr::byte_length;
 
 pub(super) fn check(err: *mut scandal_error) -> VortexResult<()> {
     if !err.is_null() {
@@ -69,17 +69,25 @@ impl Builder {
         let sum;
         let key;
         let key_bytes;
+        let values = self
+            .names
+            .iter()
+            .zip(&self.projections)
+            .map(|(name, wire)| {
+                if wire.is_empty() {
+                    Ok(col(name.clone()))
+                } else {
+                    descriptor::project(wire, root)
+                }
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
         match mode {
             0 => {
-                let fields = self.names.iter().enumerate().map(|(i, name)| {
-                    let field = col(name.clone());
-                    let value = if self.measured[i] {
-                        byte_length(field)
-                    } else {
-                        field
-                    };
-                    (format!("c{i}"), value)
-                });
+                let fields = values
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, value)| (format!("c{i}"), value));
                 projection = pack(fields, Nullability::NonNullable)
                     .serialize_proto()?
                     .encode_to_vec();
@@ -124,9 +132,7 @@ impl Builder {
                     self.names.len() == 1 && matches!(self.wanted, Wanted::All),
                     "expected one group key"
                 );
-                key_bytes = col(self.names[0].clone())
-                    .serialize_proto()?
-                    .encode_to_vec();
+                key_bytes = values[0].serialize_proto()?.encode_to_vec();
                 key = key_bytes.as_slice().into();
                 measures.push(scandal_agg_request::default());
                 query.emit.kind = SCANDAL_AGGREGATE;
@@ -145,9 +151,7 @@ impl Builder {
             query.wanted.kind = SCANDAL_FIRST;
             query.wanted.first = limit;
         } else if let Wanted::Top(i, desc, nulls, limit) = self.wanted {
-            order_expr = col(self.names[i].clone())
-                .serialize_proto()?
-                .encode_to_vec();
+            order_expr = values[i].serialize_proto()?.encode_to_vec();
             order = scandal_order_key {
                 expr: order_expr.as_slice().into(),
                 descending: desc.into(),
@@ -173,6 +177,18 @@ impl Builder {
             }
             let scan = scandal_scan_open(plan, &query, config, &mut err);
             check(err)?;
+            if std::env::var_os("SCANDAL_TRACE").is_some() {
+                for wire in &self.projections {
+                    if !wire.is_empty() && wire != b"skip" {
+                        eprintln!("scandal project={}", String::from_utf8_lossy(wire));
+                    }
+                }
+                for filter in &self.filters {
+                    if let expr::Filter::Expression(wire) = filter {
+                        eprintln!("scandal filter={}", String::from_utf8_lossy(wire));
+                    }
+                }
+            }
             Ok(scan)
         }
     }

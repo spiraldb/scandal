@@ -12,11 +12,13 @@ typedef struct scandal_iceblood_vectors scandal_iceblood_vectors;
 typedef struct scandal_iceblood_view {
     uint32_t kind; /* 1 signed 64-bit integers, 2 bytes, 3 dictionary entries, 4 unsigned 64-bit integers */
     const uint8_t *values;
-    const uint64_t *offsets; /* byte ranges [i, i+1) for kind 2 or 3 */
+    const uint64_t *offsets; /* Kinds 2 and 3 store byte ranges [i, i+1).
+        Kind 1 stores optional validity words, NULL if all valid. Bit i % 64
+        of word i / 64 is set for valid row i, least significant bit first. */
     uint64_t bytes;
 } scandal_iceblood_view;
 
-/* Consume one batch of non-null columns. Timestamps use microseconds.
+/* Consume one batch. Only signed integer outputs may have nulls. Timestamps use microseconds.
  * Allow kind 3 for byte columns by setting dictionaries. The result owns
  * every view and code array until release, including after cancellation.
  * After an error on the vectors only release them. */

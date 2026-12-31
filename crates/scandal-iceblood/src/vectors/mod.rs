@@ -50,11 +50,23 @@ pub unsafe extern "C" fn scandal_iceblood_vectors_export(
     dictionaries: bool,
     err: *mut *mut scandal_error,
 ) -> *mut Vectors {
+    // SAFETY: same ownership contract, with no known source columns.
+    unsafe { ibq_vectors(None, batch, columns, dictionaries, err) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_vectors(
+    request: Option<&crate::Builder>,
+    batch: *mut scandal_batch,
+    columns: usize,
+    dictionaries: bool,
+    err: *mut *mut scandal_error,
+) -> *mut Vectors {
     // SAFETY: take consumes the batch before any fallible conversion.
     unsafe {
         call(err, null_mut(), || {
             let (batch, mut ctx) = take(batch).into_parts();
-            let batch = export::batch(batch.array, columns, dictionaries, &mut ctx)?;
+            let batch = export::batch(batch.array, columns, dictionaries, request, &mut ctx)?;
             Ok(owned(Vectors {
                 batch,
                 failed: false,
@@ -86,6 +98,7 @@ pub unsafe extern "C" fn scandal_iceblood_column(
         call(err, false, || {
             get_mut(h).column(i, |a| {
                 let view = match a {
+                    Values::Omitted => Column::default(),
                     Values::Bytes(data, offsets) | Values::Dictionary(data, offsets, _) => Column {
                         kind: if matches!(a, Values::Dictionary(..)) {
                             3
@@ -100,6 +113,12 @@ pub unsafe extern "C" fn scandal_iceblood_column(
                         kind: 4,
                         values: data.as_ptr().cast(),
                         offsets: std::ptr::null(),
+                        bytes: data.len() as u64 * 8,
+                    },
+                    Values::Nullable(data, valid) => Column {
+                        kind: 1,
+                        values: data.as_ptr().cast(),
+                        offsets: valid.as_ptr(),
                         bytes: data.len() as u64 * 8,
                     },
                     Values::Int(data) => Column {

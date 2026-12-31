@@ -30,6 +30,13 @@ static size_t mark_once(const uint64_t *positions, size_t count, int64_t place, 
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    const uint64_t bits[] = {UINT64_C(1) << 63, 5, 1};
+    scandal_iceblood_view view = {.kind = 1, .offsets = bits};
+    local slice = {.columns = 1, .row = 63, .n = 66, .views = &view};
+    uint64_t words[2];
+    assert(ibsc_valid(&slice, 0, words, 1) == -1);
+    assert(ibsc_valid(&slice, 0, words, 2) == 1);
+    assert(words[0] == 11 && words[1] == 2);
     ib_session *session = ibsc_session(1 << 24);
     assert(session);
     scandal_session_free(session->session);
@@ -41,8 +48,8 @@ int main(int argc, char **argv) {
     assert(session->session && session->host);
     assert(session);
     local *h = ibsc_open(session, argv[1], strlen(argv[1]));
-    assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, 0));
-    assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, 0));
+    assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
+    assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
     assert(!ibsc_place(h));
     int64_t values[127];
     uint64_t ends[127], rows = 0, flat_bytes = 0;
@@ -90,6 +97,26 @@ int main(int argc, char **argv) {
     assert(!n && stats[0] && stats[1] && stats[2] && rows && rows == stats[3]);
     ibsc_close(h);
     assert(found == 3);
+
+    // Filter and project the same source without requesting its raw bytes.
+    h = ibsc_open(session, argv[1], strlen(argv[1]));
+    const uint8_t projection[] = "add bytes col 12:SearchPhrase int 1";
+    const uint8_t filter[] = "ne col 12:SearchPhrase str 0:";
+    assert(h && !ibsc_project(h, (const uint8_t *)"size", 4, projection, sizeof(projection) - 1));
+    assert(!ibsc_filter(h, filter, sizeof(filter) - 1));
+    uint64_t projected_bytes = 0;
+    while ((n = ibsc_next(h, 127)) != 0) {
+        if (n == -2) continue;
+        assert(n > 0 && !ibsc_ints(h, 0, values, 127));
+        assert(!ibsc_valid(h, 0, words, 2));
+        for (int64_t i = 0; i < n; ++i) {
+            assert(values[i] > 1);
+            projected_bytes += values[i] - 1;
+        }
+    }
+    ibsc_stats(h, stats, 4);
+    assert(stats[3] && stats[3] < rows && projected_bytes == flat_bytes);
+    ibsc_close(h);
     uint64_t requested[3];
     memcpy(requested, positions, sizeof(requested));
     qsort(requested, 3, sizeof(*requested), compare_positions);
@@ -131,9 +158,9 @@ int main(int argc, char **argv) {
     // Read all three, then just the first and last by exact text, then none.
     for (int mode = 0; mode < 3; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
-        assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, 0));
+        assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
         assert(!ibsc_place(h));
-        assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, 0));
+        assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
         assert(!ibsc_only(h, requested, mode == 2 ? 0 : 3));
         if (mode == 1) {
             for (size_t i = 0; i < 3; i += 2)
@@ -156,7 +183,7 @@ int main(int argc, char **argv) {
     // Map each entry to its byte length. Translation across short slices
     // must reconstruct the same total as the flat scan above.
     h = ibsc_open(session, argv[1], strlen(argv[1]));
-    assert(h && !ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, 0));
+    assert(h && !ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
     assert(!ibsc_dictionaries(h));
     uint32_t *lengths = NULL, ids[127];
     uint64_t translated = 0, seen = 0, encoded = 0;
@@ -191,7 +218,7 @@ int main(int argc, char **argv) {
 
     // Merge weighted lengths across partials and single-row host slices.
     h = ibsc_open(session, argv[1], strlen(argv[1]));
-    assert(h && !ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, 0));
+    assert(h && !ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
     assert(!ibsc_group(h));
     uint64_t weighted_bytes = 0;
     while ((n = ibsc_next(h, 1)) != 0) {
@@ -210,7 +237,7 @@ int main(int argc, char **argv) {
     // preserves the original slices. Acceptance never exports a row.
     for (int mode = 0; mode < 3; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
-        assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, 0));
+        assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
         if (mode) assert(!ibsc_request(h));
         __int128 actual = 0;
         int offers = 0;
