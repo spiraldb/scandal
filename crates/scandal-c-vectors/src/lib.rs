@@ -96,6 +96,12 @@ pub unsafe extern "C" fn scandal_column(
                         offsets: offsets.as_ptr(),
                         bytes: data.len() as u64,
                     },
+                    Values::UInt(data) => Column {
+                        kind: 4,
+                        values: data.as_ptr().cast(),
+                        offsets: std::ptr::null(),
+                        bytes: data.len() as u64 * 8,
+                    },
                     Values::Int(data) => Column {
                         kind: 1,
                         values: data.as_ptr().cast(),

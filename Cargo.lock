@@ -6654,6 +6654,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-iceblood"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "prost",
+ "scandal",
+ "scandal-c",
+ "scandal-c-vectors",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-session",
+ "vortex-temporal",
+]
+
+[[package]]
 name = "scandal-lance-file"
 version = "0.1.0"
 dependencies = [

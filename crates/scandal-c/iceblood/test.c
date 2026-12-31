@@ -3,21 +3,29 @@
 #include <assert.h>
 
 static size_t live, allocations, ticks;
-static uint64_t tick(void) { ticks++; return now(); }
-static void *tracked(size_t size, size_t align) {
-    void *p = allocate(size, align);
+static uint64_t tick(void *ctx) { ticks++; return now(ctx); }
+static void *tracked(void *ctx, size_t size, size_t align) {
+    void *p = allocate(ctx, size, align);
     if (p) { allocations++; live += size; }
     return p;
 }
-static void untrack(void *p, size_t size, size_t align) {
+static void untrack(void *ctx, void *p, size_t size, size_t align) {
     assert(live >= size);
     live -= size;
-    release(p, size, align);
+    release(ctx, p, size, align);
 }
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    scandal_session *session = scandal_session_new(1 << 24, tick, tracked, untrack);
+    ib_session *session = ibsc_session(1 << 24);
+    assert(session);
+    scandal_session_free(session->session);
+    scandal_host_free(session->host);
+    scandal_allocator allocator = {.allocate = tracked, .deallocate = untrack};
+    scandal_callbacks callbacks = {.clock = tick};
+    session->session = scandal_session_new(&allocator, NULL);
+    session->host = scandal_host_new(&callbacks, NULL);
+    assert(session->session && session->host);
     assert(session);
     local *h = ibsc_open(session, argv[1], strlen(argv[1]));
     assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6));
@@ -38,9 +46,9 @@ int main(int argc, char **argv) {
         flat_bytes += bytes;
         rows += n;
     }
-    scandal_counts stats;
-    scandal_stats(h->scan, &stats);
-    assert(!n && stats.reads && stats.bytes && stats.batches && rows && rows == stats.rows);
+    uint64_t stats[4];
+    ibsc_stats(h, stats, 4);
+    assert(!n && stats[0] && stats[1] && stats[2] && rows && rows == stats[3]);
     ibsc_close(h);
     // Map each entry to its byte length. Translation across short slices
     // must reconstruct the same total as the flat scan above.
@@ -78,40 +86,21 @@ int main(int argc, char **argv) {
     assert(encoded && encoded == h->dictionary_rows);
     ibsc_close(h);
 
-    // A histogram consumes the whole batch even with a one-row host slice.
-    // Check the weighted lengths against flat output, including mixed encodings.
+    // Merge weighted lengths across partials and single-row host slices.
     h = ibsc_open(session, argv[1], strlen(argv[1]));
     assert(h && !ibsc_project(h, (const uint8_t *)"SearchPhrase", 12));
-    assert(!ibsc_dictionaries(h));
-    uint64_t weighted_bytes = 0, weighted_rows = 0;
+    assert(!ibsc_group(h));
+    uint64_t weighted_bytes = 0;
     while ((n = ibsc_next(h, 1)) != 0) {
         if (n == -2) continue;
         assert(n == 1);
-        int64_t entries = ibsc_codes(h, 0);
-        assert(entries >= 0);
-        if (!entries) {
-            int64_t bytes = ibsc_text(h, 0, ends, 1);
-            assert(bytes >= 0);
-            weighted_bytes += bytes;
-            weighted_rows++;
-            continue;
-        }
-        uint64_t *counts = malloc(entries * sizeof(*counts));
-        assert(counts);
-        memset(counts, 0xff, entries * sizeof(*counts));
-        int64_t consumed = ibsc_weights(h, counts, entries);
-        assert(consumed > 0 && ibsc_last(h));
-        const int32_t *offsets = h->views[0].offsets;
-        uint64_t sum = 0;
-        for (int64_t j = 0; j < entries; j++) {
-            sum += counts[j];
-            weighted_bytes += counts[j] * (offsets[j + 1] - offsets[j]);
-        }
-        assert(sum == (uint64_t)consumed);
-        weighted_rows += sum;
-        free(counts);
+        uint64_t weight;
+        assert(ibsc_weights(h, &weight, 1) > 0);
+        int64_t len = ibsc_text(h, 0, ends, 1);
+        assert(len >= 0);
+        weighted_bytes += weight * len;
     }
-    assert(weighted_rows == rows && weighted_bytes == flat_bytes && h->weighted_rows == encoded);
+    assert(h->weighted_rows == rows && weighted_bytes == flat_bytes);
     ibsc_close(h);
 
     // The offer uses the footer count. Declining or skipping the offer
@@ -137,25 +126,17 @@ int main(int argc, char **argv) {
                 for (int64_t i = 0; i < n; ++i) actual += values[i];
             }
         }
-        scandal_stats(h->scan, &stats);
+        ibsc_stats(h, stats, 4);
         assert(offers == (mode != 0) && actual == expected);
-        assert(stats.rows == (mode == 2 ? 0 : rows));
-        assert(h->total_rows + stats.rows == rows);
+        assert(stats[3] == (mode == 2 ? 0 : rows));
+        assert(h->total_rows + stats[3] == rows);
         ibsc_close(h);
     }
+    h = ibsc_open(session, argv[1], strlen(argv[1]));
+    assert(h);
+    ibsc_cancel(h);
+    assert(ibsc_next(h, 1) < 0);
+    ibsc_close(h);
     ibsc_free(session);
     assert(allocations && ticks && !live);
-
-    scandal_handle *scan = scandal_open(1000);
-    scandal_event e;
-    assert(scan && scandal_step(scan, now(), &e) == SCANDAL_READ);
-    assert(scandal_complete(scan, now(), NULL, 0) == SCANDAL_ERROR);
-    assert(scandal_error(scan) && scandal_step(scan, now(), &e) == SCANDAL_ERROR);
-    scandal_close(scan);
-
-    scan = scandal_open(1000);
-    assert(scan && scandal_step(scan, now(), &e) == SCANDAL_READ);
-    scandal_cancel(scan);
-    assert(scandal_error(scan) && scandal_step(scan, now(), &e) == SCANDAL_ERROR);
-    scandal_close(scan);
 }

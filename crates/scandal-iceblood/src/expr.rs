@@ -29,7 +29,7 @@ pub enum Filter {
     Nonempty(usize),
     Contains(usize, Vec<u8>),
     Range(usize, i64, i64, Option<i64>),
-    Cutoff(usize, bool),
+    Cutoff(usize),
 }
 
 pub fn filters(
@@ -54,7 +54,7 @@ pub fn filters(
             Filter::Nonempty(i)
             | Filter::Contains(i, _)
             | Filter::Range(i, ..)
-            | Filter::Cutoff(i, _) => i,
+            | Filter::Cutoff(i) => i,
         };
         let name = names
             .get(i)
@@ -84,7 +84,7 @@ pub fn filters(
                     Contains.new_expr(Literal(bytes.clone()), [input])
                 }
             }
-            Filter::Cutoff(_, _) => {
+            Filter::Cutoff(_) => {
                 vortex_ensure!(cutoff.is_none(), "only one order bound is supported");
                 vortex_ensure!(
                     matches!(dtype, DType::Binary(_) | DType::Utf8(_)),

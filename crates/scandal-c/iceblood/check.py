@@ -47,7 +47,7 @@ def query(binary, sql, key=None, *, options=()):
         counts = dict(zip(("reads", "bytes", "batches", "exported_rows"),
                           (sum(int(r[i]) for r in records) for i in range(4))))
         counts["files"] = len(paths)
-        offers = re.findall(rb"scandal topn=1 column=\d+ descending=(\d) nulls_first=\d want=(\d+) file=", result.stderr)
+        offers = re.findall(rb"scandal topn=0 column=\d+ descending=(\d) nulls_first=\d want=(\d+) file=", result.stderr)
         if key == "text page" and offers != [(b"1", b"13")] * len(paths):
             raise AssertionError(f"missing text Top-N request: {offers}")
         if key == "ordered page" and offers != [(b"1", b"17")] * len(paths):
@@ -151,8 +151,8 @@ with tempfile.TemporaryDirectory() as directory:
            'GROUP BY 1 ORDER BY 1')
     expected = query(args.native, sql)
     actual, counts = query(args.patched, sql, "weighted groups")
-    if actual != expected or not 0 < counts["weighted_rows"] == counts["dictionary_rows"] <= input_rows:
-        raise AssertionError(f"expected weighted dictionary groups: {counts}")
+    if actual != expected or not (counts["weighted_rows"] == input_rows and 0 < counts["exported_rows"] < input_rows):
+        raise AssertionError(f"expected weighted group partials: {counts}")
 
     # The required literal is necessary but cannot enforce piece order.
     sql = (f'SELECT COUNT(*) FROM "{directory}/hits_*.parquet" '

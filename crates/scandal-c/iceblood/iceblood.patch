@@ -1,6 +1,6 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,31 @@
+@@ -5,2 +5,32 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
@@ -15,6 +15,7 @@
 +    fn sc_nonempty(h: u64, i: u64) -> i32 = "ibsc_nonempty"
 +    fn sc_text_bound(h: u64, i: u64, descending: i32, present: i32, bytes: [u8]) -> i32 = "ibsc_text_bound"
 +    fn sc_topn(h: u64, i: u64, descending: i32, nulls_first: i32, want: u64) -> i32 = "ibsc_topn"
++    fn sc_group(h: u64) -> i32 = "ibsc_group"
 +    fn sc_request(h: u64) -> i32 = "ibsc_request"
 +    fn sc_count_only(h: u64, i: u64) -> i32 = "ibsc_count_only"
 +    fn sc_answer(h: u64, accept: i32) -> i32 = "ibsc_answer"
@@ -37,7 +38,7 @@
 @@ -17,3 +17,3 @@
      test_deps: [Dep { name: "verify", source: .Blood }]
 -    ffi: Ffi { symbols: ["statvfs", "GetDiskFreeSpaceExA", "sysctlbyname", "GlobalMemoryStatusEx", "madvise", "malloc_trim", "mallopt", "setenv", "malloc_zone_pressure_relief", "malloc_default_zone", "malloc_zone_malloc", "malloc_zone_free", "_NSGetExecutablePath", "proc_pid_rusage", "getpid", "mach_host_self", "host_statistics64", "K32GetProcessMemoryInfo", "getrlimit", "setrlimit", "setpriority", "pthread_sigmask", "signal"] }
-+    ffi: Ffi { linux: Link { c_sources: ["local.c"], libs: ["scandal_c"], lib_dirs: ["lib"] }, symbols: ["ibsc_*", "statvfs", "GetDiskFreeSpaceExA", "sysctlbyname", "GlobalMemoryStatusEx", "madvise", "malloc_trim", "mallopt", "setenv", "malloc_zone_pressure_relief", "malloc_default_zone", "malloc_zone_malloc", "malloc_zone_free", "_NSGetExecutablePath", "proc_pid_rusage", "getpid", "mach_host_self", "host_statistics64", "K32GetProcessMemoryInfo", "getrlimit", "setrlimit", "setpriority", "pthread_sigmask", "signal"] }
++    ffi: Ffi { linux: Link { libs: ["ibscan"], lib_dirs: ["lib"] }, symbols: ["ibsc_*", "statvfs", "GetDiskFreeSpaceExA", "sysctlbyname", "GlobalMemoryStatusEx", "madvise", "malloc_trim", "mallopt", "setenv", "malloc_zone_pressure_relief", "malloc_default_zone", "malloc_zone_malloc", "malloc_zone_free", "_NSGetExecutablePath", "proc_pid_rusage", "getpid", "mach_host_self", "host_statistics64", "K32GetProcessMemoryInfo", "getrlimit", "setrlimit", "setpriority", "pthread_sigmask", "signal"] }
  }
 --- a/pkg/objstore/net.blood
 +++ b/pkg/objstore/net.blood

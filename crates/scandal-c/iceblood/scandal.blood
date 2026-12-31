@@ -150,8 +150,15 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     let lengths: Vec<i64> = []
     let first_slice: bool = true
     let ceded: Option<u64> = w.sink.borrows(shared)
-    let weighted: bool = ceded is .None && scandal_can_weight(spec)
-    let counts_by_code: Vec<u64> = []
+    let weighted: bool = false
+    if ceded is .None && scandal_can_weight(spec) && w.batch.tested.len() > 0 {
+        w.batch.tested[0] = false
+        let empty: [u64; 0] = []
+        if w.sink.weighted(shared, w.batch, w.tables, empty[0..0]) {
+            if objstore.ScanDAL.sc_group(h) != 0 { fail bad_table(f.url, "ScanDAL grouped count request failed") }
+            weighted = true
+        }
+    }
     if ceded is .Some(c) { w.tables[c].ceded = w.tables[c].loose }
     loop {
         if pool.stopped() {
@@ -261,35 +268,14 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
                         }
                     }
                 }
-                if entries > 0 && weighted && w.batch.tested.len() > 0 {
-                    w.batch.tested[0] = false
-                    let empty: [u64; 0] = []
-                    if w.sink.weighted(shared, w.batch, w.tables, empty[0..0]) {
-                        if counts_by_code.len() < count { counts_by_code = Vec.filled<u64>(count, 0) }
-                        let rows: i64 = objstore.ScanDAL.sc_weights(h, mut counts_by_code.slice_mut(0, count))
-                        if rows <= 0 { fail bad_table(f.url, "ScanDAL dictionary counts failed") }
-                        if w.weights.len() < parquet.BATCH { w.weights = Vec.filled<u64>(parquet.BATCH, 0) }
-                        let j: u64 = 0
-                        while j < count {
-                            let k: u64 = 0
-                            while j < count && k < parquet.BATCH {
-                                if counts_by_code[j] > 0 {
-                                    w.batch.ids[0][k] = remap[0][j]
-                                    w.weights[k] = counts_by_code[j]
-                                    k += 1
-                                }
-                                j += 1
-                            }
-                            if k > 0 {
-                                deliver_weighted_batch(mut w, shared, spec, k, false) catch { e => fail parquet_error(f.url, e) }
-                            }
-                        }
-                        w.stats.rows_in += rows.to_u64()
-                        w.stats.rows_out += rows.to_u64()
-                        remap[0].clear()
-                        first_slice = true
-                        consumed = true
-                    }
+                if weighted {
+                    if w.weights.len() < parquet.BATCH { w.weights = Vec.filled<u64>(parquet.BATCH, 0) }
+                    let rows: i64 = objstore.ScanDAL.sc_weights(h, mut w.weights.slice_mut(0, n))
+                    if rows <= 0 { fail bad_table(f.url, "ScanDAL grouped counts failed") }
+                    deliver_weighted_batch(mut w, shared, spec, n, false) catch { e => fail parquet_error(f.url, e) }
+                    w.stats.rows_in += rows.to_u64()
+                    w.stats.rows_out += rows.to_u64()
+                    consumed = true
                 }
                 if entries > 0 && !consumed {
                     if objstore.ScanDAL.sc_translate(h, c, remap[c][0..count], mut w.batch.ids[c].slice_mut(0, n)) != 0 {

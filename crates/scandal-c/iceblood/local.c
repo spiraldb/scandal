@@ -107,7 +107,7 @@ ib_session *ibsc_session(size_t budget) {
     s->host = scandal_host_new(&callbacks, NULL);
     s->memory = scandal_memory_new(budget, NULL, NULL);
     scandal_formats *formats = scandal_formats_default();
-    s->parquet = scandal_formats_named(formats, bytes("parquet"), NULL);
+    s->parquet = scandal_formats_named(formats, bytes("Parquet"), NULL);
     scandal_formats_free(formats);
     if (!s->session || !s->host || !s->memory || !s->parquet) {
         ibsc_free(s);
@@ -181,6 +181,7 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
     if (!h) return NULL;
     h->fd = -1;
     h->session = s->session;
+    h->config.reads = 1;
     h->alignment = scandal_format_alignment(s->parquet);
     h->name = strndup(path, len);
     struct stat st;

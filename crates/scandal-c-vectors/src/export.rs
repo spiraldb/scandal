@@ -14,6 +14,7 @@ use vortex_temporal::datetime::{TimeUnit, Timestamp};
 pub(super) enum Values {
     Dictionary(ByteBuffer, Buffer<i32>, dictionary::Codes),
     Int(Buffer<i64>),
+    UInt(Buffer<u64>),
     Bytes(ByteBuffer, Buffer<i32>),
 }
 
@@ -102,6 +103,7 @@ impl Values {
             PType::U8 => Ok(Self::widen::<u8>(&values, ctx)),
             PType::U16 => Ok(Self::widen::<u16>(&values, ctx)),
             PType::U32 => Ok(Self::widen::<u32>(&values, ctx)),
+            PType::U64 => Ok(Self::UInt(values.into_buffer::<u64>())),
             PType::I64 if scale == 1 => Ok(Self::Int(values.into_buffer::<i64>())),
             PType::I64 => {
                 let mut out = BufferMut::with_capacity_in(values.len(), ctx.allocator().clone());

@@ -10,7 +10,7 @@ scandal_formats *scandal_formats_default(void);
 
 typedef struct scandal_vectors scandal_vectors;
 typedef struct scandal_view {
-    uint32_t kind; /* 1 signed 64-bit integers, 2 bytes, 3 dictionary entries */
+    uint32_t kind; /* 1 signed 64-bit integers, 2 bytes, 3 dictionary entries, 4 unsigned 64-bit integers */
     const uint8_t *values;
     const int32_t *offsets; /* byte ranges [i, i+1) for kind 2 or 3 */
     uint64_t bytes;

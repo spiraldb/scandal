@@ -1,0 +1,183 @@
+//! Private query lowering for the Iceblood 0.4.2 host in scandal-c/iceblood.
+//! local.c owns one builder per file. It lends pointers for the duration of each
+//! call and transfers each scalar partial once. No additional ScanDAL API.
+mod expr;
+mod request;
+use expr::Filter;
+use scandal_c::*;
+pub use scandal_c_vectors::scandal_formats_default;
+use std::ptr::null_mut;
+use vortex_array::dtype::DType;
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+
+#[derive(Default)]
+struct Builder {
+    names: Vec<String>,
+    counted: Vec<bool>,
+    filters: Vec<Filter>,
+    top: Option<(usize, bool, bool, u64)>,
+    cutoff: Option<(usize, bool)>,
+    bound: Option<Vec<u8>>,
+    dtype: Option<DType>,
+    dynamic: *mut scandal_dynamic,
+    merger: *mut scandal_merger,
+    rows: u64,
+    sums: Vec<i128>,
+}
+
+impl Drop for Builder {
+    fn drop(&mut self) {
+        // SAFETY: both handles belong to this builder until consumed.
+        unsafe {
+            scandal_dynamic_free(self.dynamic);
+            scandal_merger_free(self.merger);
+        }
+    }
+}
+
+fn run<T: Copy>(fallback: T, f: impl FnOnce() -> VortexResult<T>) -> T {
+    let mut err = null_mut();
+    // SAFETY: fresh, exclusive error slot for the duration of the call.
+    let value = unsafe { call(&mut err, fallback, f) };
+    if !err.is_null() {
+        // SAFETY: the failed call transfers its error.
+        eprintln!(
+            "Iceblood request: {}",
+            unsafe { take(err) }.to_string_lossy()
+        );
+    }
+    value
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ibq_new() -> *mut Builder {
+    guard(|| owned(Builder::default()))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_free(p: *mut Builder) {
+    if !p.is_null() {
+        // SAFETY: local.c transfers its sole handle.
+        guard(|| drop(unsafe { take(p) }));
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_project(b: &mut Builder, p: *const u8, len: usize) -> i32 {
+    run(-1, || {
+        // SAFETY: local.c lends the name bytes for this call.
+        let name = std::str::from_utf8(unsafe { slice(p, len) }).map_err(|e| vortex_err!("{e}"))?;
+        b.names.push(name.to_owned());
+        b.counted.push(false);
+        Ok(0)
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn ibq_count_only(b: &mut Builder, i: usize) -> i32 {
+    if let Some(slot) = b.counted.get_mut(i) {
+        *slot = true;
+        0
+    } else {
+        -1
+    }
+}
+#[unsafe(no_mangle)]
+extern "C" fn ibq_nonempty(b: &mut Builder, i: usize) -> i32 {
+    b.filters.push(Filter::Nonempty(i));
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_contains(b: &mut Builder, i: usize, p: *const u8, len: usize) -> i32 {
+    // SAFETY: local.c lends the literal bytes for this call.
+    b.filters
+        .push(Filter::Contains(i, unsafe { slice(p, len) }.to_vec()));
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn ibq_range(b: &mut Builder, i: usize, lo: i64, hi: i64, exclude: i32, x: i64) -> i32 {
+    b.filters
+        .push(Filter::Range(i, lo, hi, (exclude != 0).then_some(x)));
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn ibq_topn(b: &mut Builder, i: usize, desc: i32, nulls: i32, n: u64) -> i32 {
+    if i >= b.names.len() || b.top.is_some() {
+        return -1;
+    }
+    b.top = Some((i, desc != 0, nulls != 0, n));
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_text_bound(
+    b: &mut Builder,
+    i: usize,
+    desc: i32,
+    present: i32,
+    p: *const u8,
+    len: usize,
+) -> i32 {
+    run(-1, || {
+        let descending = desc != 0;
+        if let Some(old) = b.cutoff {
+            vortex_ensure!(old == (i, descending), "changed order key");
+        } else {
+            vortex_ensure!(
+                i < b.names.len() && b.dtype.is_none(),
+                "invalid order registration"
+            );
+            b.cutoff = Some((i, descending));
+            b.filters.push(Filter::Cutoff(i));
+        }
+        if present != 0 {
+            // SAFETY: local.c lends the bound until return.
+            let bytes = unsafe { slice(p, len) };
+            if let Some(old) = &b.bound {
+                vortex_ensure!(
+                    if descending {
+                        bytes >= old.as_slice()
+                    } else {
+                        bytes <= old.as_slice()
+                    },
+                    "bound widened"
+                );
+            }
+            b.bound = Some(bytes.to_vec());
+            b.publish()?;
+        }
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_start(
+    b: &mut Builder,
+    session: *const scandal_session,
+    plan: &scandal_plan,
+    config: &scandal_config,
+    mode: i32,
+) -> *mut scandal_scan {
+    run(null_mut(), || b.start(session, plan, config, mode))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_merge(b: &mut Builder, batch: *mut scandal_batch) -> i32 {
+    run(-1, || {
+        let mut err = null_mut();
+        // SAFETY: the merger borrows this live partial before we release it.
+        unsafe {
+            scandal_merger_merge(b.merger, batch, &mut err);
+            scandal_batch_free(batch);
+        }
+        request::check(err)?;
+        Ok(0)
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn ibq_finish(b: &mut Builder) -> i32 {
+    run(-1, || b.finish().map(|()| 0))
+}
+#[unsafe(no_mangle)]
+extern "C" fn ibq_sum(b: &Builder, i: usize, hi: &mut i64, lo: &mut u64) -> i32 {
+    let Some(&v) = b.sums.get(i) else { return -1 };
+    *hi = (v >> 64) as i64;
+    *lo = v as u64;
+    0
+}
