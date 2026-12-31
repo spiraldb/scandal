@@ -5466,6 +5466,7 @@ dependencies = [
  "lz4_flex 0.14.2",
  "parquet",
  "scandal",
+ "scandal-snappy",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
@@ -5476,6 +5477,14 @@ dependencies = [
  "vortex-temporal",
  "vortex-uuid",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "scandal-snappy"
+version = "0.1.0"
+dependencies = [
+ "vortex-buffer",
+ "vortex-error",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ use adaptive::eval_grouped_partials;
 mod boolean;
 mod dense;
 mod dictionary;
+pub(crate) use dictionary::count_partial;
 mod fast;
 mod groups;
 mod hashed;

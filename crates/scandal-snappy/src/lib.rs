@@ -43,7 +43,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 ///
 /// Validates that the Snappy header's declared uncompressed length matches `expected_len` and
 /// that every byte of `expected_len` is written before advancing `output.len()`.
-pub(crate) fn decompress_into(
+pub fn decompress_into(
     input: &[u8],
     output: &mut BufferMut<u8>,
     expected_len: usize,

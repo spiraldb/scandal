@@ -66,13 +66,16 @@ impl File {
         let span = rows.bounds().unwrap();
         let mut inputs = Vec::new();
         let mut shared = smallvec::SmallVec::<[&Decoded; 2]>::new();
+        let mut histogram = None;
         let batch = input.build(rows.len() as usize, |col| {
-            let keep = |held: &[Backing], page| {
-                if !matches!(out, Output::Aggregate { keys, .. } if keys.is_empty()) {
-                    inputs.extend_from_slice(held);
-                    shared.extend(page);
-                }
-            };
+            let keep =
+                |held: &[Backing], page, counts: Option<&crate::kernel::histogram::Counts>| {
+                    histogram = counts.cloned();
+                    if !matches!(out, Output::Aggregate { keys, .. } if keys.is_empty()) {
+                        inputs.extend_from_slice(held);
+                        shared.extend(page);
+                    }
+                };
             planning::select(&cols[col], &span, &rows, keep)
         })?;
         // Fund the result once. No prefix may be visible if we have
@@ -146,18 +149,24 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
-                let array = d.grouping.partials_with(
-                    &batch,
-                    keys,
-                    requests,
-                    &mut seat.1,
-                    &mut ctx,
-                    &mut values,
-                );
-                let array = match array {
-                    Ok(array) => array,
-                    Err(None) => return Ok(false),
-                    Err(Some(error)) => return Err(error),
+                let array = if let Some(counts) = histogram
+                    && let Some(partial) = crate::kernel::group_by::count_partial(
+                        &batch, &keys[0], requests, &counts, &mut ctx,
+                    )? {
+                    partial
+                } else {
+                    match d.grouping.partials_with(
+                        &batch,
+                        keys,
+                        requests,
+                        &mut seat.1,
+                        &mut ctx,
+                        &mut values,
+                    ) {
+                        Ok(array) => array,
+                        Err(None) => return Ok(false),
+                        Err(Some(error)) => return Err(error),
+                    }
                 };
                 let park = resume.unwrap();
                 let elapsed = now().saturating_sub(started);
