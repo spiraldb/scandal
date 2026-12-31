@@ -310,14 +310,15 @@ impl ErasedCodec for Convert {
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.inner.open_erased(part, layout, inputs)
     }
-    fn decode_erased(
+    fn decode_with_preference(
         &self,
         run: &[Piece<Opened, RowSet>],
         prefer_encoded: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         project_array(
-            self.inner.decode_erased(run, prefer_encoded, ctx)?,
+            self.inner
+                .decode_with_preference(run, prefer_encoded, ctx)?,
             &self.target,
             &self.fields,
             ctx,

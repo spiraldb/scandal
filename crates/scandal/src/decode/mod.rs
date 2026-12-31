@@ -710,10 +710,11 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array =
-                    first
-                        .codec()
-                        .decode_erased(&pieces, wanted.histogram.is_some(), ctx)?;
+                let array = first.codec().decode_with_preference(
+                    &pieces,
+                    wanted.histogram.is_some(),
+                    ctx,
+                )?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
