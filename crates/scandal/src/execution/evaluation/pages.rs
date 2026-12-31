@@ -734,6 +734,26 @@ impl Program {
         at.value(cell).ok()??.downcast().ok()
     }
 
+    pub(super) fn histogram_column(&self) -> Option<usize> {
+        let Output::Aggregate { keys, requests } = self.query.output() else {
+            return None;
+        };
+        let [key] = keys.as_slice() else { return None };
+        let [index] = self.query.input.columns.as_slice() else {
+            return None;
+        };
+        (self.query.rows.is_none()
+            && self.limit == u64::MAX
+            && self.query.top.is_none()
+            && self.query.conditions.is_empty()
+            && !self.query.deletes
+            && (key.is_root() || key.pure_field_path().is_some())
+            && key.dtype() == &self.query.columns[*index].dtype
+            && !requests.is_empty()
+            && requests.iter().all(AggRequest::is_row_count))
+        .then_some(*index)
+    }
+
     pub(super) fn decode_page(
         &self,
         index: usize,
@@ -761,16 +781,8 @@ impl Program {
         let unrestricted =
             self.query.rows.is_none() && self.limit == u64::MAX && self.query.top.is_none();
         let all = unrestricted && self.query.conditions.len() == 1;
-        if unrestricted
-            && self.query.conditions.is_empty()
-            && !self.query.deletes
-            && self.query.input.columns.as_slice() == [index]
-            && let Output::Aggregate { keys, requests } = self.query.output()
-            && let [key] = keys.as_slice()
-            && (key.is_root() || key.pure_field_path().is_some())
-            && key.dtype() == plan.dtype()
-            && !requests.is_empty()
-            && requests.iter().all(AggRequest::is_row_count)
+        if self.histogram_column() == Some(index)
+            && self.query.columns[index].dtype == *plan.dtype()
         {
             wanted.histogram = Some(&histogram);
         }

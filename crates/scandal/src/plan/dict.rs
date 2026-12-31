@@ -290,7 +290,7 @@ impl Dictionary {
 
     /// Check the indices and join them to the entries.
     pub fn bind(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        self.bind_with_histogram(codes, None, ctx)
+        self.bind_checked(checked_codes(codes, self.array.len(), ctx)?)
     }
 
     /// A successful histogram validates every non-null index. Only the
@@ -308,7 +308,7 @@ impl Dictionary {
             slot.set(Some((array.clone(), counts)));
             return Ok(array);
         }
-        self.bind_checked(checked_codes(codes, self.array.len(), ctx)?)
+        self.bind(codes, ctx)
     }
 
     fn bind_checked(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {

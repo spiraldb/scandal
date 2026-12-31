@@ -520,7 +520,20 @@ impl Scheduler {
         // Every stretch gets this width. Rounding up prices a second
         // wave of work as if it ran alongside the first.
         let lanes = self.workers / self.spans(strips.len()).max(1);
-        if lanes > 1 && rows > 0 {
+        // A histogram covers one physical page. Defer splitting until assembly,
+        // when we know whether the codec could count the page directly.
+        if lanes > 1
+            && rows > 0
+            && !program.histogram_column().is_some_and(|index| {
+                matches!(
+                    cols[index].1.shape(),
+                    Shape::Dict { .. }
+                        | Shape::Packed(_)
+                        | Shape::Unopened(_)
+                        | Shape::Concat { .. }
+                )
+            })
+        {
             let share = self.shares(lanes, Remaining::Tests(elapsed()));
             strips = strips
                 .into_iter()
