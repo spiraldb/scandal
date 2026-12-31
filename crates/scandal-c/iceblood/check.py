@@ -396,9 +396,11 @@ with tempfile.TemporaryDirectory() as directory:
 
     sql = f'SELECT COUNT(*) {source} WHERE "RegionID" <> 0'
     expected = query(args.native, sql)
-    actual, counts = query(args.patched, sql, "region count", total_rows=int(expected.splitlines()[-1]))
+    # Footer bounds can answer some or all files. C1 and mixed live count
+    # check the totals trace where the files requiring a scan are known.
+    actual = query(args.patched, sql)
     if actual != expected:
-        raise AssertionError(f"region count: {actual!r} != {expected!r}, {counts}")
+        raise AssertionError(f"region count: {actual!r} != {expected!r}")
 
     actual, counts = query(args.patched, nonempty_sql, "nonempty count", total_rows=nonempty)
     if actual != nonempty_result:
