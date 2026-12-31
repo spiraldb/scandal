@@ -21,7 +21,6 @@ use vortex::error::VortexError;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
-use vortex::error::vortex_ensure_eq;
 use vortex::expr::Expression;
 use vortex::expr::ScalarFnExprExt;
 use vortex::expr::and;
@@ -102,16 +101,6 @@ pub(crate) fn grouped(
     fields: &[DuckdbField],
     scan: bool,
 ) -> VortexResult<Option<Expression>> {
-    if let Some([condition, yes, no]) = value.single_case() {
-        let (Some(test), Some(a), Some(b)) = (
-            grouped(condition, fields, scan)?,
-            grouped(yes, fields, scan)?,
-            grouped(no, fields, scan)?,
-        ) else {
-            return Ok(None);
-        };
-        return Ok(Some(vortex::expr::case_when(test, a, b)));
-    }
     term(value, ConvertCtx::Measure(fields, scan))
 }
 
@@ -193,6 +182,18 @@ fn try_from_expression_inner(
     value: &ExpressionRef,
     ctx: ConvertCtx<'_>,
 ) -> VortexResult<Option<Expression>> {
+    if matches!(ctx, ConvertCtx::Measure(_, _))
+        && let Some([condition, yes, no]) = value.single_case()
+    {
+        let (Some(test), Some(a), Some(b)) = (
+            try_from_expression_inner(condition, ctx)?,
+            try_from_expression_inner(yes, ctx)?,
+            try_from_expression_inner(no, ctx)?,
+        ) else {
+            return Ok(None);
+        };
+        return Ok(Some(vortex::expr::case_when(test, a, b)));
+    }
     let Some(class) = value.as_class() else {
         debug!(
             class_id = ?value.as_class_id(),
@@ -235,41 +236,7 @@ fn try_from_expression_inner(
             }
         }
         BoundBetween(between) => return try_from_between(&between, ctx),
-        ExpressionClass::BoundOperator(operator) => match operator.op {
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_NOT
-            | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NULL
-            | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NOT_NULL => {
-                let children: Vec<_> = operator.children().collect();
-                vortex_ensure_eq!(children.len(), 1);
-                let child = if operator.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_NOT
-                {
-                    term(children[0], ctx)?
-                } else {
-                    try_from_expression_inner(children[0], ctx)?
-                };
-                let Some(child) = child else {
-                    return Ok(None);
-                };
-                match operator.op {
-                    DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_NOT => not(child),
-                    DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NULL => is_null(child),
-                    DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NOT_NULL => {
-                        is_not_null(child)
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_IN => {
-                return try_from_compare_in(operator, ctx, false);
-            }
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_NOT_IN => {
-                return try_from_compare_in(operator, ctx, true);
-            }
-            _ => {
-                debug!(op=?operator.op, "cannot push down operator");
-                return Ok(None);
-            }
-        },
+        ExpressionClass::BoundOperator(operator) => return try_from_operator(operator, ctx),
         ExpressionClass::BoundFunction(func) => {
             return try_from_bound_function(&func, value.return_type(), ctx);
         }
@@ -362,6 +329,38 @@ fn try_from_between(
         },
         [array, lower, upper],
     )))
+}
+
+fn try_from_operator(
+    operator: BoundOperator,
+    ctx: ConvertCtx<'_>,
+) -> VortexResult<Option<Expression>> {
+    let unary = || -> VortexResult<_> {
+        let mut children = operator.children();
+        let (Some(child), None) = (children.next(), children.next()) else {
+            vortex_bail!("expected one operand for {:?}", operator.op);
+        };
+        Ok(child)
+    };
+    match operator.op {
+        DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_NOT => Ok(term(unary()?, ctx)?.map(not)),
+        DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NULL => {
+            Ok(try_from_expression_inner(unary()?, ctx)?.map(is_null))
+        }
+        DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NOT_NULL => {
+            Ok(try_from_expression_inner(unary()?, ctx)?.map(is_not_null))
+        }
+        DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_IN => {
+            try_from_compare_in(operator, ctx, false)
+        }
+        DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_NOT_IN => {
+            try_from_compare_in(operator, ctx, true)
+        }
+        _ => {
+            debug!(op=?operator.op, "cannot push down operator");
+            Ok(None)
+        }
+    }
 }
 
 fn try_from_compare_in(

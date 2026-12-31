@@ -372,13 +372,13 @@ fn mixed_distinct_rewrites_each_filter_term_before_pushdown() -> VortexResult<()
         file.display()
     ))?;
     let source = format!("scandal_parquet('{}')", file.display());
+    let explain = |query: &str| -> VortexResult<String> {
+        let sql = format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &source));
+        Ok(format!("{:?}", rows(&conn, &sql)?))
+    };
     let query = "SELECT avg(price), count(DISTINCT price) FROM {t} \
                  WHERE price BETWEEN 122 AND 122 + 10 OR substring(phone,1,2) IN ('13','31','42')";
-    let plan = rows(
-        &conn,
-        &format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &source)),
-    )?;
-    let plan = format!("{plan:?}");
+    let plan = explain(query)?;
     assert!(
         plan.contains("Grouped Keys") && plan.contains("decimal128(13200"),
         "{plan}"
@@ -390,6 +390,12 @@ fn mixed_distinct_rewrites_each_filter_term_before_pushdown() -> VortexResult<()
         "{plan}"
     );
     assert_same(&conn, &source, query)?;
+    let measure = "SELECT sum(CASE WHEN id < 100 THEN length(phone) ELSE length(reverse(phone)) END), \
+                   count(DISTINCT price) FROM {t}";
+    let plan = explain(measure)?;
+    assert_eq!(plan.matches("scandal.duckdb.scalar").count(), 1, "{plan}");
+    assert!(plan.contains("opts=CASE"), "{plan}");
+    assert_same(&conn, &source, measure)?;
     assert_same(
         &conn,
         &source,
