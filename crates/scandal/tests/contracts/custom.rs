@@ -4,9 +4,10 @@ use scandal::plan::{
     Arity, ChildName, ExecutionArgs, ScalarEmptyOptions, ScalarFnExecutionResult, ScalarFnExprExt,
     ScalarFnId, ScalarFnVTable,
 };
-use vortex_array::arrays::DictArray;
+use vortex_array::arrays::{DictArray, ScalarFnArray};
 use vortex_array::dtype::PType;
 use vortex_array::kernel::SupportsFn;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::validity::Validity;
 use vortex_array::{AnyColumnar, ArrayRef, require_input};
 use vortex_buffer::BitBufferMut;
@@ -217,6 +218,26 @@ fn duckdb_checked_div_rejected_from_dict_pushdown_and_safe_on_unreferenced_zero(
             let (rows, _) = run(table.clone(), project.clone(), Some(predicate), Wanted::All);
             assert_eq!(rows, indices.map(|i| vec![Scalar::from(i)]));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_lazy_dictionary_skips_unreferenced_divisor() -> VortexResult<()> {
+    let values = ScalarFnArray::try_new(
+        DuckDbCheckedDiv.bind(CheckedDivOpts {
+            dividend: 10,
+            gt_threshold: 3,
+        }),
+        [PrimitiveArray::from_iter([0i64, 2, 5]).into_array()],
+    )?;
+    let codes = PrimitiveArray::from_iter([1u32, 2, 1, 2]);
+    let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
+    let plan = group(vec![ColumnPlan::resident(dict.into_array())]);
+    let emit = Emit::grouped_aggregate(vec![col("a").bind(plan.dtype())?], vec![])?;
+    let (rows, _) = run(plan, emit, None, Wanted::All);
+    for value in [false, true] {
+        assert!(rows.contains(&vec![Scalar::from(value)]));
     }
     Ok(())
 }
