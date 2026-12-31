@@ -24,7 +24,7 @@
 +    fn sc_count_only(h: u64, i: u64) -> i32 = "ibsc_count_only"
 +    fn sc_answer(h: u64, accept: i32) -> i32 = "ibsc_answer"
 +    fn sc_whole(h: u64) -> u64 = "ibsc_whole"
-+    fn sc_sum(h: u64, i: u64, mut high: i64, mut low: u64) -> i32 = "ibsc_sum"
++    fn sc_sum(h: u64, i: u64, mut high: i64, mut low: u64, mut count: u64) -> i32 = "ibsc_sum"
 +    fn sc_valid(h: u64, c: u64, mut words: [u64]) -> i32 = "ibsc_valid"
 +    fn sc_filter(h: u64, expr: [u8]) -> i32 = "ibsc_filter"
 +    fn sc_ints(h: u64, i: u64, mut out: [i64]) -> i32 = "ibsc_ints"
@@ -77,21 +77,22 @@
          }
 --- a/pkg/scan/spec.blood
 +++ b/pkg/scan/spec.blood
-@@ -19,2 +19,3 @@
+@@ -19,2 +19,4 @@
  pub struct Column {
 +    pub scandal_expr: str = "",
++    pub scandal_small: bool = false,
      pub field_id: i32,
-@@ -234,2 +235,3 @@
+@@ -234,2 +236,3 @@
  pub struct ScanSpec {
 +    pub scandal_filters: Vec<str> = [],
      pub columns: Vec<Column>,
-@@ -1082,2 +1084,5 @@
+@@ -1082,2 +1085,5 @@
  pub fn ScanOptions.takes(o: ScanOptions, s: Shortcut) -> bool {
 +    // Joined winners, complete groups and sort elimination require additional
 +    // scan guarantees. Keep these operations in the executor.
 +    if s is .JoinedWinners | .CompleteGroups | .SortElim { return false }
      // Asked for every file, and going through the names copies them.
-@@ -1091,2 +1096,8 @@
+@@ -1091,2 +1097,8 @@
  pub struct ScanStats {
 +    pub scandal_files: u64 = 0,
 +    pub scandal_reads: u64 = 0,
@@ -100,7 +101,7 @@
 +    pub scandal_rows: u64 = 0,
 +
      pub files: u64 = 0,
-@@ -1171,2 +1182,7 @@
+@@ -1171,2 +1183,7 @@
      a.past_bar += b.past_bar
 +    a.scandal_files += b.scandal_files
 +    a.scandal_reads += b.scandal_reads
@@ -189,7 +190,7 @@
 -            read.limit_exact = n
 +            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
-@@ -1177 +1197,179 @@
+@@ -1177 +1197,216 @@
  }
 +
 +/// Bind expressions before compiling the pipeline, while all consumers still name
@@ -199,6 +200,7 @@
 +    priv ids: Vec<Option<u64>>,
 +    priv types: Vec<Type>,
 +    priv physical: u64,
++    priv aliases: Vec<(u64, Ex)> = [],
 +}
 +
 +priv fn scandal_integer(t: Type) -> bool {
@@ -207,9 +209,15 @@
 +
 +/// Two signed 32-bit operands cannot overflow a signed 64-bit result, even
 +/// when evaluated before a filter or in a branch that the host would skip.
-+priv fn scandal_small(e: Ex) -> bool {
++priv fn ScandalBindings.small(b: ScandalBindings, e: Ex) -> bool {
 +    if e.op == .Const { return e.s.len() == 0 && e.v >= -2147483648 && e.v <= 2147483647 }
-+    if e.op == .Cast && e.typ == .Int { return scandal_small(e.args[0]) }
++    if e.op == .Cast && e.typ == .Int { return b.small(e.args[0]) }
++    if e.op == .Col {
++        for i in 0..b.physical {
++            if b.ids[i] == .Some(e.v.to_u64()) { return b.spec.columns[i].scandal_small }
++        }
++        for (id, x) in b.aliases { if e.v.to_u64() == id { return b.small(x) } }
++    }
 +    e.typ is .Whole(.I8 | .I16 | .I32 | .U8 | .U16)
 +}
 +
@@ -221,6 +229,7 @@
 +    if depth >= SCANDAL_DEPTH { return .None }
 +    if !scandal_integer(e.typ) && !(e.typ is .Bool | .Text | .Blob) { return .None }
 +    if e.op == .Col {
++        for (id, x) in b.aliases { if e.v.to_u64() == id { return b.encode(x, depth + 1) } }
 +        for i in 0..b.physical {
 +            if b.ids[i] != .Some(e.v.to_u64()) || b.spec.is_made(i) { continue }
 +            let c: view scan.Column = b.spec.columns[i]
@@ -235,6 +244,28 @@
 +        if scandal_integer(e.typ) && e.s.len() == 0 { return .Some("int ${e.v}") }
 +        return .None
 +    }
++    if e.op == .Null {
++        if e.typ == .Bool { return .Some("nullbool") }
++        if e.typ == .Text { return .Some("nullstr") }
++        if scandal_integer(e.typ) { return .Some("nullint") }
++        return .None
++    }
++    if e.op == .In {
++        let .Some(input) = b.encode(e.args[0], depth + 2) else { return .None }
++        let null: bool = e.v != 0
++        let count: u64 = 0
++        let values: str = ""
++        for item in e.args[1..] {
++            if item.op == .Null { null = true; continue }
++            if item.op != .Const { return .None }
++            let .Some(value) = b.encode(item, depth + 2) else { return .None }
++            values = "$values $value"
++            count += 1
++        }
++        if count == 0 { return .None }
++        let flag: i64 = if null { 1 } else { 0 }
++        return .Some("in $count $flag $input$values")
++    }
 +    // Bind a text literal against its column's actual Binary or Utf8 dtype.
 +    if e.op is .Eq | .NotEq | .Less | .LessEq && e.args[0].op == .Const && e.args[0].typ == .Text {
 +        let .Some(rhs) = b.encode(e.args[1], depth + 1) else { return .None }
@@ -244,21 +275,23 @@
 +    }
 +    let op: str = match e.op {
 +        .Add | .Sub | .Mul => {
-+            if e.typ != .Int || !e.args.all(scandal_small) { return .None }
++            if e.typ != .Int || !b.small(e.args[0]) || !b.small(e.args[1]) { return .None }
 +            match e.op { .Add => "add", .Sub => "sub", _ => "mul" }
 +        }
 +        .Eq => "eq", .NotEq => "ne", .Less => "lt", .LessEq => "le",
 +        .IsNull => "isnull", .Not => "not",
 +        .And => "and", .Or => "or",
 +        .Cast if e.typ == .Int && scandal_integer(e.args[0].typ) => "cast",
-+        .Case if e.args.len() == 3 && e.typ is .Int | .Bool => "case",
++        .Case if e.typ is .Int | .Bool => "cases ${e.args.len() / 2}",
++        .Coalesce if e.typ is .Int | .Bool => "coalesce ${e.args.len()}",
++        .Call(.Word(.PlaceOf)) if e.args[0].typ == .Text => "strpos",
 +        .Call(.Word(.ByteCount)) if e.args[0].typ is .Text | .Blob => "bytes",
 +        .Call(.Length) if e.args[0].typ == .Blob => "bytes",
 +        .Call(.Contains) => "contains", .Call(.StartsWith) => "starts", .Call(.EndsWith) => "ends",
 +        .Like if e.w == 0 && e.v == 0 && !e.s.contains("_") && !e.s.contains("\\") => "like",
 +        _ => return .None,
 +    }
-+    if (op == "contains" || op == "starts" || op == "ends") && (e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Text) { return .None }
++    if (op == "strpos" || op == "contains" || op == "starts" || op == "ends") && (e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Text) { return .None }
 +    let wire: str = op.clone()
 +    if e.op is .And | .Or {
 +        if e.args.len() < 2 { return .None }
@@ -268,6 +301,9 @@
 +    for arg in e.args {
 +        let .Some(child) = b.encode(arg, depth + e.args.len()) else { return .None }
 +        wire = "$wire $child"
++    }
++    if e.op == .Case && e.args.len() % 2 == 0 {
++        wire = if e.typ == .Bool { "$wire nullbool" } else { "$wire nullint" }
 +    }
 +    if op == "like" {
 +        for i in 1..e.s.len() { if i + 1 < e.s.len() && e.s.byte(i) == '%' { return .None } }
@@ -323,6 +359,8 @@
 +            .Compute { items } => {
 +                for x in mut items {
 +                    if x.1.risky() || x.1.draws() { early = false }
++                    // Keep the compute's public id for its other consumers.
++                    if b.encode(x.1) is .Some(_) { b.aliases.push((x.0, x.1.clone())) }
 +                    b.rewrite(mut x.1)
 +                }
 +                p.steps.push(.Compute { items: move items })
@@ -407,7 +445,11 @@
      all.len()
 --- a/pkg/engine/scan_plan.blood
 +++ b/pkg/engine/scan_plan.blood
-@@ -231,8 +231,15 @@
+@@ -86,2 +86,3 @@
+             tally: columns[d.ids[i]].tally.clone(),
++            scandal_small: t.fields[at[i]].typ == .Int,
+         })
+@@ -231,8 +232,15 @@
 
 -/// Has the scan look for the text that every string must have to pass a `LIKE` or `contains` among `filter`: the longest one
 -/// of each column. `x <> ''` spares it the empty strings. The filter still runs on the rows that are left.
