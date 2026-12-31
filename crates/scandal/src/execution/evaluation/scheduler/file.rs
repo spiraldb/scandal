@@ -975,6 +975,9 @@ impl File {
                     let col = key;
                     let column = &cols[col];
                     let page = &column.2[i];
+                    if matches!(goal, Goal::Open(_)) {
+                        self.prune_arrived(d, col, i)?;
+                    }
                     let selected = self
                         .users(page)
                         .map(|j| {

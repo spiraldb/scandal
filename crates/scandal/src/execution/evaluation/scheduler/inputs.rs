@@ -260,16 +260,7 @@ impl File {
             let at = Arrived::new(&read, &d.program.ctx, &self.scope);
             if let Some(entries) = at.value(&values.entries().erase())? {
                 let dict = entries.downcast::<Dictionary>().unwrap();
-                let query = &d.program.query;
-                if query.conditions.excludes_dictionary(
-                    test,
-                    &dict,
-                    |id| {
-                        let frozen = self.strip(i).frozen(query, 0);
-                        frozen.tests[id.0 as usize].as_ref()?.as_ref().ok().cloned()
-                    },
-                    &mut d.program.ctx.clone(),
-                ) {
+                if self.joint_miss(d, i, id, &dict) {
                     Event::zones_dict.add(1);
                     tried += page.end - page.start;
                     saved += page.end - page.start;
@@ -318,6 +309,68 @@ impl File {
         before.difference(&tests[id.0 as usize].0.accept)
     }
 
+    fn joint_miss(&self, d: &Scheduler, i: usize, id: ConditionId, dict: &Dictionary) -> bool {
+        let query = &d.program.query;
+        query.conditions.excludes_dictionary(
+            query.conditions.get(id),
+            dict,
+            |id| {
+                let frozen = self.strip(i).frozen(query, 0);
+                frozen.tests[id.0 as usize].as_ref()?.as_ref().ok().cloned()
+            },
+            &mut d.program.ctx.clone(),
+        )
+    }
+
+    // Adjacent entries and codes travel together. Once the bytes land,
+    // check the exact domain for each strip before decompressing codes.
+    pub(super) fn prune_arrived(&self, d: &Scheduler, col: usize, j: usize) -> VortexResult<()> {
+        let query = &d.program.query;
+        let tests = &query.conditions;
+        if !tests.iter().any(|c| c.local() || c.is_advice()) {
+            return Ok(());
+        }
+        let Some(test) = tests
+            .iter()
+            .find(|c| d.program.dictionary_column(c.id()) == Some(col))
+        else {
+            return Ok(());
+        };
+        let dict = {
+            let slot = self.inputs[col][j].lock();
+            let Some(input) = slot.input.as_ref().filter(|p| p.finer.is_none()) else {
+                return Ok(());
+            };
+            let Shape::Dict { values, .. } = input.plan.shape() else {
+                return Ok(());
+            };
+            let read = |s: &Address| io::bytes(&input.args, s);
+            let at = Arrived::new(&read, &d.program.ctx, &self.scope);
+            let Some(entries) = at.value(&values.entries().erase())? else {
+                return Ok(());
+            };
+            entries.downcast::<Dictionary>().unwrap()
+        };
+        tests.refresh();
+        let page = &self.cols[col].2[j];
+        for i in self.users(page) {
+            let strip = self.strip(i);
+            let mut state = strip.state.lock();
+            let (live, pending, seen, ..) = &mut *state;
+            if !pending.contains(&test.id()) || !live.overlaps_range(page.rows.clone()) {
+                continue;
+            }
+            if self.joint_miss(d, i, test.id(), &dict) {
+                Event::zones_dict.add(1);
+                *live = live.difference(&RowSet::from_range(page.rows.clone()));
+                for mark in seen {
+                    mark.restrict(live);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_entries(
         &self,
         d: &Scheduler,
@@ -329,6 +382,7 @@ impl File {
         let id = ConditionId(buy.index as u32);
         let start = now();
         let mut state = strip.state.lock();
+        d.program.query.conditions.refresh();
         let hit = self.dictionary(d, i, id, &mut state.0)?;
         let seen = &mut state.2[id.0 as usize];
         seen.entries = true;

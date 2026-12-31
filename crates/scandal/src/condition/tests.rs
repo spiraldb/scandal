@@ -1328,7 +1328,11 @@ fn joint_dictionary_exclusion_tracks_the_live_text_bound() -> VortexResult<()> {
     let cutoff = dynamic(
         CompareOperator::Lte,
         move || {
-            let value = if live.load(Atomic::SeqCst) == 0 { "z" } else { "m" };
+            let value = if live.load(Atomic::SeqCst) == 0 {
+                "z"
+            } else {
+                "m"
+            };
             Scalar::from(value).into_value()
         },
         DType::Utf8(Nullability::NonNullable),
