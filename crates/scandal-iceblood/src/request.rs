@@ -7,9 +7,9 @@ use scandal_c::*;
 use std::ptr::null_mut;
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::count::Count};
 use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
-use vortex_array::dtype::Nullability;
+use vortex_array::dtype::{DType, Nullability};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_expr::{col, pack, proto::ExprSerializeProtoExt};
+use vortex_expr::{Expression, col, pack, proto::ExprSerializeProtoExt};
 
 pub(super) fn check(err: *mut scandal_error) -> VortexResult<()> {
     if !err.is_null() {
@@ -20,6 +20,20 @@ pub(super) fn check(err: *mut scandal_error) -> VortexResult<()> {
 }
 
 impl Builder {
+    pub(super) fn values(&self, root: &DType) -> VortexResult<Vec<Expression>> {
+        self.names
+            .iter()
+            .zip(&self.projections)
+            .map(|(name, wire)| {
+                if wire.is_empty() {
+                    Ok(col(name.clone()))
+                } else {
+                    descriptor::project(wire, root)
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn publish(&self) -> VortexResult<()> {
         if let (Some((i, descending)), Some(dtype), Some(bytes)) =
             (self.cutoff, &self.dtype, &self.bound)
@@ -46,7 +60,6 @@ impl Builder {
         self.dynamic = dynamic;
         self.dtype = Some(root.clone());
         self.publish()?;
-        self.rows = plan.plan.rows();
         let dynamics = [dynamic.cast_const()];
         let mut query = scandal_query {
             filter: filter.as_slice().into(),
@@ -69,18 +82,7 @@ impl Builder {
         let sum;
         let key;
         let key_bytes;
-        let values = self
-            .names
-            .iter()
-            .zip(&self.projections)
-            .map(|(name, wire)| {
-                if wire.is_empty() {
-                    Ok(col(name.clone()))
-                } else {
-                    descriptor::project(wire, root)
-                }
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
+        let values = self.values(root)?;
         match mode {
             0 => {
                 let fields = values
@@ -108,12 +110,16 @@ impl Builder {
                     .bind(SumWidth::Wide)
                     .serialize_proto()?
                     .encode_to_vec();
-                inputs = self
-                    .names
+                inputs = values
                     .iter()
-                    .map(|n| col(n.clone()).serialize_proto().map(|e| e.encode_to_vec()))
+                    .map(|n| n.serialize_proto().map(|e| e.encode_to_vec()))
                     .collect::<VortexResult<Vec<_>>>()?;
-                for (input, only_count) in inputs.iter().zip(&self.counted) {
+                for ((input, only_count), wire) in
+                    inputs.iter().zip(&self.counted).zip(&self.projections)
+                {
+                    if wire == b"skip" {
+                        continue;
+                    }
                     let mut measure = scandal_agg_request {
                         input: input.as_slice().into(),
                         function: count.as_slice().into(),
@@ -203,21 +209,27 @@ impl Builder {
         let (batch, mut ctx) = unsafe { take(result) }.into_parts();
         let fields = batch.array.execute::<StructArray>(&mut ctx)?;
         let mut i = 0;
-        for &only_count in &self.counted {
+        for (&only_count, wire) in self.counted.iter().zip(&self.projections) {
+            if wire == b"skip" {
+                self.sums.push((0, 0));
+                continue;
+            }
             let count = fields.unmasked_field(i).execute_scalar(0, &mut ctx)?;
-            vortex_ensure!(
-                count.as_primitive().as_::<u64>() == Some(self.rows),
-                "nulls in non-null Iceblood input"
-            );
+            let count = count
+                .as_primitive()
+                .as_::<u64>()
+                .ok_or_else(|| vortex_err!("missing count"))?;
             i += 1;
             let sum = if only_count {
                 0
             } else {
                 let value = fields.unmasked_field(i).execute_scalar(0, &mut ctx)?;
                 i += 1;
-                IntegerSum::wide_value(&value)?.ok_or_else(|| vortex_err!("missing sum"))?
+                let sum = IntegerSum::wide_value(&value)?;
+                vortex_ensure!(sum.is_some() || count == 0, "missing sum");
+                sum.unwrap_or_default()
             };
-            self.sums.push(sum);
+            self.sums.push((sum, count));
         }
         Ok(())
     }

@@ -32,8 +32,7 @@ struct Builder {
     dtype: Option<DType>,
     dynamic: *mut scandal_dynamic,
     merger: *mut scandal_merger,
-    rows: u64,
-    sums: Vec<i128>,
+    sums: Vec<(i128, u64)>,
 }
 
 impl Drop for Builder {
@@ -138,18 +137,17 @@ extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan) -> bool {
 
 impl Builder {
     fn can_sum(&self, schema: &DType) -> bool {
-        if self.projections.iter().any(|p| !p.is_empty())
-            || self.selection.is_some()
+        if self.selection.is_some()
             || !self.filters.is_empty()
             || !matches!(self.wanted, Wanted::All)
         {
             return false;
         }
-        let fields = schema.as_struct_fields();
-        self.names
-            .iter()
-            .zip(&self.counted)
-            .all(|(name, count)| *count || fields.field(name).is_some_and(|t| t.is_signed_int()))
+        self.values(schema).is_ok_and(|values| {
+            values.iter().zip(&self.counted).all(|(value, count)| {
+                *count || value.return_dtype(schema).is_ok_and(|t| t.is_signed_int())
+            })
+        })
     }
 }
 
@@ -266,8 +264,11 @@ extern "C" fn ibq_finish(b: &mut Builder) -> i32 {
     run(-1, || b.finish().map(|()| 0))
 }
 #[unsafe(no_mangle)]
-extern "C" fn ibq_sum(b: &Builder, i: usize, hi: &mut i64, lo: &mut u64) -> i32 {
-    let Some(&v) = b.sums.get(i) else { return -1 };
+extern "C" fn ibq_sum(b: &Builder, i: usize, hi: &mut i64, lo: &mut u64, count: &mut u64) -> i32 {
+    let Some(&(v, n)) = b.sums.get(i) else {
+        return -1;
+    };
+    *count = n;
     let bytes = v.to_le_bytes();
     let (words, _) = bytes.as_chunks::<8>();
     *lo = u64::from_le_bytes(words[0]);
@@ -291,6 +292,7 @@ mod tests {
         );
         let mut request = Builder::default();
         request.names.extend(["a".to_owned(), "b".to_owned()]);
+        request.projections.extend([vec![], vec![]]);
         request.counted.extend([false, false]);
         assert!(!request.can_sum(&schema));
         assert_eq!(ibq_count_only(&mut request, 1), 0);

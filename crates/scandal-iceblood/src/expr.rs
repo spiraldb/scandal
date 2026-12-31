@@ -5,7 +5,7 @@ use scandal_c::{
 };
 use std::fmt;
 use std::ptr::{null, null_mut};
-use vortex_array::arrays::{BoolArray, VarBinViewArray};
+use vortex_array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr::Expr;
@@ -13,7 +13,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_buffer::{BitBufferMut, ByteBuffer};
+use vortex_buffer::{BitBufferMut, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::{
@@ -238,6 +238,7 @@ pub(super) enum Match {
     Contains,
     Starts,
     Ends,
+    Position,
 }
 
 impl Match {
@@ -250,6 +251,7 @@ impl Match {
                 Self::Contains => format!("%{s}%"),
                 Self::Starts => format!("{s}%"),
                 Self::Ends => format!("%{s}"),
+                Self::Position => return vortex_functions::expr::strpos(input, lit(s.to_owned())),
             };
             like(input, lit(pattern))
         } else {
@@ -282,6 +284,7 @@ impl ScalarFnVTable for Contains {
             Some(0) => Match::Contains,
             Some(1) => Match::Starts,
             Some(2) => Match::Ends,
+            Some(3) => Match::Position,
             _ => vortex_bail!("invalid byte match"),
         };
         Ok(Literal(bytes[1..].to_vec(), kind))
@@ -298,8 +301,11 @@ impl ScalarFnVTable for Contains {
     fn is_infallible(&self, _: &Literal) -> bool {
         true
     }
-    fn return_dtype(&self, _: &Literal, args: &[DType]) -> VortexResult<DType> {
+    fn return_dtype(&self, needle: &Literal, args: &[DType]) -> VortexResult<DType> {
         match args {
+            [DType::Binary(n) | DType::Utf8(n)] if needle.1 == Match::Position => {
+                Ok(DType::Primitive(PType::I64, *n))
+            }
             [DType::Binary(n) | DType::Utf8(n)] => Ok(DType::Bool(*n)),
             _ => vortex_bail!("contains requires binary or UTF-8 input"),
         }
@@ -317,6 +323,18 @@ impl ScalarFnVTable for Contains {
         let validity = array.validity()?;
         let views = array.resolved_views();
         let finder = Finder::new(&needle.0);
+        // Iceblood Text may be stored as Binary. Its character positions
+        // count UTF-8 leading bytes and start at one, just like Vortex strpos.
+        if needle.1 == Match::Position {
+            let mut out = BufferMut::with_capacity_in(array.len(), ctx.allocator().clone());
+            for row in 0..array.len() {
+                let bytes = views.bytes(row);
+                out.push(finder.find(bytes).map_or(0_i64, |end| {
+                    1 + bytes[..end].iter().filter(|b| **b & 0xc0 != 0x80).count() as i64
+                }));
+            }
+            return Ok(PrimitiveArray::new(out.freeze(), validity).into_array());
+        }
         let mut bits = BitBufferMut::with_capacity_in(array.len(), ctx.allocator().clone());
         for row in 0..array.len() {
             let bytes = views.bytes(row);
@@ -324,6 +342,7 @@ impl ScalarFnVTable for Contains {
                 Match::Contains => finder.find(bytes).is_some(),
                 Match::Starts => bytes.starts_with(&needle.0),
                 Match::Ends => bytes.ends_with(&needle.0),
+                Match::Position => unreachable!(),
             });
         }
         Ok(BoolArray::new(bits.freeze(), validity).into_array())

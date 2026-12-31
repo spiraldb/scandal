@@ -40,7 +40,7 @@ impl Values {
         let (entries, indices) = if let Some(dict) = array.as_opt::<Dict>() {
             let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
             if !codes.all_valid(ctx)? {
-                vortex_bail!("null values unsupported")
+                return Ok(None);
             }
             let mut out = BufferMut::with_capacity_in(codes.len(), ctx.allocator().clone());
             let entries = dict.values();

@@ -32,7 +32,7 @@ scandal_scan *ibq_start(void *, const scandal_session *, const scandal_plan *,
                         const scandal_config *, int32_t);
 int32_t ibq_merge(void *, scandal_batch *);
 int32_t ibq_finish(void *);
-int32_t ibq_sum(void *, size_t, int64_t *, uint64_t *);
+int32_t ibq_sum(void *, size_t, int64_t *, uint64_t *, uint64_t *);
 
 typedef struct {
     scandal_session *session;
@@ -151,7 +151,7 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
         fprintf(stderr, "scandal dictionaries=%lu dictionary_rows=%lu entries=%lu dictionary_bytes=%lu file=%s\n",
                 h->dictionaries, h->dictionary_rows, h->dictionary_entries, h->dictionary_bytes, h->name);
     if (getenv("SCANDAL_TRACE") && h->expressions)
-        fprintf(stderr, "scandal expression_rows=%lu file=%s\n", h->stats.rows, h->name);
+        fprintf(stderr, "scandal expression_rows=%lu file=%s\n", h->stats.rows + h->total_rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->weighted_rows)
         fprintf(stderr, "scandal weighted_rows=%lu file=%s\n", h->weighted_rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->total_rows)
@@ -424,9 +424,9 @@ int32_t ibsc_answer(local *h, int32_t accept) {
 
 uint64_t ibsc_whole(local *h) { return h->whole; }
 
-int32_t ibsc_sum(local *h, size_t i, int64_t *high, uint64_t *low) {
+int32_t ibsc_sum(local *h, size_t i, int64_t *high, uint64_t *low, uint64_t *count) {
     i = column(h, i);
-    return ibq_sum(h->builder, i, high, low);
+    return ibq_sum(h->builder, i, high, low, count);
 }
 
 // Return the validity of this host slice, which can start between words.
@@ -436,14 +436,15 @@ int32_t ibsc_valid(local *h, size_t i, uint64_t *words, size_t cap) {
     i = column(h, i);
     if (i >= h->columns) return -1;
     scandal_iceblood_view v = h->views[i];
-    if (v.kind != 1 || !v.offsets) return 0;
+    const uint64_t *valid = v.kind == 5 ? v.offsets + h->rows + 1 : v.kind == 1 ? v.offsets : NULL;
+    if (!valid) return 0;
     size_t n = (h->n + 63) / 64;
     if (cap < n) return -1;
     memset(words, 0, n * sizeof(*words));
     bool nulls = false;
     for (size_t j = 0; j < h->n; ++j) {
         size_t k = h->row + j;
-        uint64_t bit = (v.offsets[k / 64] >> (k % 64)) & 1;
+        uint64_t bit = (valid[k / 64] >> (k % 64)) & 1;
         words[j / 64] |= bit << (j % 64);
         nulls |= !bit;
     }
@@ -475,7 +476,7 @@ int32_t ibsc_last(local *h) { return h->row + h->n == h->rows; }
 int64_t ibsc_codes(local *h, size_t i) {
     i = column(h, i);
     if (i >= h->columns || !h->n) return -1;
-    if (h->views[i].kind == 2) return 0;
+    if (h->views[i].kind == 2 || h->views[i].kind == 5) return 0;
     size_t entries;
     if (!scandal_iceblood_codes(h->vectors, i, NULL, &entries, &h->error) || !entries) return -1;
     return entries;
@@ -515,7 +516,7 @@ int64_t ibsc_text(local *h, size_t i, uint64_t *ends, size_t cap) {
         h->dictionary_bytes += v.bytes;
         return v.bytes;
     }
-    if (cap < h->n || v.kind != 2) return -1;
+    if (cap < h->n || (v.kind != 2 && v.kind != 5)) return -1;
     const uint64_t *p = v.offsets + h->row;
     for (size_t j = 0; j < h->n; ++j) ends[j] = p[j+1] - p[0];
     return p[h->n] - p[0];
@@ -530,7 +531,7 @@ int32_t ibsc_copy(local *h, size_t i, uint8_t *out, size_t len) {
         if (len) memcpy(out, v.values, len);
         return 0;
     }
-    if (v.kind != 2) return -1;
+    if (v.kind != 2 && v.kind != 5) return -1;
     const uint64_t *p = v.offsets + h->row;
     if ((size_t)(p[h->n] - p[0]) != len) return -1;
     if (len) memcpy(out, v.values + p[0], len);

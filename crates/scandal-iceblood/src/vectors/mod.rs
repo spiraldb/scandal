@@ -109,6 +109,12 @@ pub unsafe extern "C" fn scandal_iceblood_column(
                         offsets: offsets.as_ptr(),
                         bytes: data.len() as u64,
                     },
+                    Values::NullableBytes(data, offsets) => Column {
+                        kind: 5,
+                        values: data.as_ptr(),
+                        offsets: offsets.as_ptr(),
+                        bytes: data.len() as u64,
+                    },
                     Values::UInt(data) => Column {
                         kind: 4,
                         values: data.as_ptr().cast(),

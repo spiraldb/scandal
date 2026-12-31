@@ -2,13 +2,17 @@
 //! string literals carry a decimal byte count so arbitrary bytes round-trip.
 //! Bind after opening each file, when integer widths and text types are known.
 use super::expr::{self, Match};
+use vortex_array::dtype::Nullability::{NonNullable, Nullable};
 use vortex_array::dtype::{DType, PType};
-use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar::{NumericOperator, Scalar};
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{
-    Expression, and, cast, col, eq, gt, gt_eq, lit, lt, lt_eq, not, not_eq, numeric, or,
+    Expression, and, cast, col, eq, fill_null, gt, gt_eq, lit, lt, lt_eq, not, not_eq, numeric, or,
 };
-use vortex_functions::expr::{byte_length, case_when, is_null};
+use vortex_functions::expr::{
+    byte_length, case_when, in_list_of, is_null, strpos, try_nested_case_when,
+};
 
 pub(super) fn project(wire: &[u8], root: &DType) -> VortexResult<Expression> {
     if wire == b"skip" {
@@ -91,11 +95,78 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn arity(&mut self) -> VortexResult<usize> {
+        let n = self
+            .token()?
+            .parse::<usize>()
+            .map_err(|e| vortex_err!("{e}"))?;
+        vortex_ensure!(n <= self.wire.len(), "short argument list");
+        Ok(n)
+    }
+
     fn node(&mut self, depth: usize, expected: Option<&DType>) -> VortexResult<Expression> {
         vortex_ensure!(depth < 100, "expression too deep");
         let op = self.token()?;
         let next = depth + 1;
         match op {
+            "nullint" => return Ok(lit(Scalar::null(DType::Primitive(PType::I64, Nullable)))),
+            "nullbool" => return Ok(lit(Scalar::null(DType::Bool(Nullable)))),
+            "nullstr" => {
+                return Ok(lit(Scalar::null(
+                    expected
+                        .map(DType::as_nullable)
+                        .unwrap_or(DType::Utf8(Nullable)),
+                )));
+            }
+            "cases" => {
+                let n = self.arity()?;
+                let mut pairs = Vec::new();
+                for _ in 0..n {
+                    pairs.push((self.node(next, None)?, self.node(next, expected)?));
+                }
+                return try_nested_case_when(pairs, Some(self.node(next, expected)?));
+            }
+            "coalesce" => {
+                let n = self.arity()?;
+                vortex_ensure!(n > 0, "empty coalesce");
+                let mut args = Vec::new();
+                for _ in 1..n {
+                    args.push(self.node(next, expected)?);
+                }
+                let mut value = self.node(next, expected)?;
+                for arg in args.into_iter().rev() {
+                    value = if value.as_opt::<Literal>().is_some_and(|s| !s.is_null()) {
+                        fill_null(arg, value)
+                    } else {
+                        case_when(is_null(arg.clone()), value, arg)
+                    };
+                }
+                return Ok(value);
+            }
+            "in" => {
+                let n = self.arity()?;
+                let has_null = match self.token()? {
+                    "0" => false,
+                    "1" => true,
+                    _ => vortex_bail!("invalid null marker"),
+                };
+                let input = self.node(next, None)?;
+                let dtype = input.return_dtype(self.root)?;
+                let mut members = Vec::new();
+                for _ in 0..n {
+                    let member = self.node(next, Some(&dtype))?;
+                    members.push(
+                        member
+                            .as_opt::<Literal>()
+                            .ok_or_else(|| vortex_err!("expected IN literal"))?
+                            .clone(),
+                    );
+                }
+                if has_null {
+                    members.push(Scalar::null(dtype.as_nullable()));
+                }
+                return in_list_of(input, dtype, members);
+            }
             "col" => {
                 let name = std::str::from_utf8(self.bytes()?).map_err(|e| vortex_err!("{e}"))?;
                 let input = col(name.to_owned());
@@ -120,15 +191,22 @@ impl<'a> Reader<'a> {
             }
             "str" => {
                 let bytes = self.bytes()?;
-                return expr::text(
-                    expected.unwrap_or(&DType::Utf8(vortex_array::dtype::Nullability::NonNullable)),
-                    bytes,
-                );
+                return expr::text(expected.unwrap_or(&DType::Utf8(NonNullable)), bytes);
             }
             _ => {}
         }
         let a = self.node(next, None)?;
         match op {
+            "strpos" => {
+                vortex_ensure!(self.token()? == "str", "expected search literal");
+                let bytes = self.bytes()?;
+                let dtype = a.return_dtype(self.root)?;
+                return if matches!(dtype, DType::Utf8(_)) {
+                    Ok(strpos(a, expr::text(&dtype, bytes)?))
+                } else {
+                    Ok(Match::Position.expression(a, &dtype, bytes))
+                };
+            }
             "bytes" => return self.integer(byte_length(a)),
             "cast" => return self.integer(a),
             "isnull" => return Ok(is_null(a)),
@@ -210,6 +288,10 @@ mod tests {
             VarBinViewArray::from_iter_nullable_bin([Some(&b"a b%"[..]), Some(b"xyz"), None]);
         let input = StructArray::from_fields(&[
             ("a b", bytes.into_array()),
+            (
+                "s",
+                VarBinViewArray::from_iter_str(["éab", "é", "b"]).into_array(),
+            ),
             ("i", PrimitiveArray::from_iter([7_u16, 8, 9]).into_array()),
         ])?
         .into_array();
@@ -223,6 +305,18 @@ mod tests {
                 [1, 0, 1],
             ),
             ("lt mul col 1:i int 2 int 17", [1, 1, 0]),
+            ("strpos col 1:s str 1:b", [3, 0, 1]),
+            ("coalesce 2 strpos col 3:a b str 1:b int -1", [3, 0, -1]),
+            (
+                "cases 2 eq col 1:i int 7 int 4 eq col 1:i int 8 int 6 int 9",
+                [4, 6, 9],
+            ),
+            ("coalesce 3 nullint bytes col 3:a b col 1:i", [4, 3, 9]),
+            ("isnull in 2 1 bytes col 3:a b int 4 int 5", [0, 1, 1]),
+            (
+                "coalesce 2 in 2 0 bytes col 3:a b int 3 int 5 bool 1",
+                [0, 1, 1],
+            ),
         ] {
             let tree = project(wire.as_bytes(), input.dtype())?;
             let decoded = Expression::from_proto(&tree.serialize_proto()?, &session)?;

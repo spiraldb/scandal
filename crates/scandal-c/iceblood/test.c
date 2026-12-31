@@ -37,6 +37,15 @@ int main(int argc, char **argv) {
     assert(ibsc_valid(&slice, 0, words, 1) == -1);
     assert(ibsc_valid(&slice, 0, words, 2) == 1);
     assert(words[0] == 11 && words[1] == 2);
+    const uint64_t offsets[] = {0, 1, 1, 1, 3, 13};
+    view = (scandal_iceblood_view){.kind = 5, .values = (const uint8_t *)"xyz", .offsets = offsets};
+    slice = (local){.columns = 1, .row = 1, .n = 3, .rows = 4, .views = &view};
+    uint64_t text_ends[3];
+    uint8_t data[2];
+    assert(ibsc_valid(&slice, 0, words, 1) == 1 && words[0] == 6);
+    assert(!ibsc_codes(&slice, 0) && ibsc_text(&slice, 0, text_ends, 3) == 2);
+    assert(!text_ends[0] && !text_ends[1] && text_ends[2] == 2);
+    assert(!ibsc_copy(&slice, 0, data, 2) && !memcmp(data, "yz", 2));
     ib_session *session = ibsc_session(1 << 24);
     assert(session);
     scandal_session_free(session->session);
@@ -116,6 +125,22 @@ int main(int argc, char **argv) {
     }
     ibsc_stats(h, stats, 4);
     assert(stats[3] && stats[3] < rows && projected_bytes == flat_bytes);
+    ibsc_close(h);
+    // Totals retain host slot numbers when only a derived value is needed.
+    h = ibsc_open(session, argv[1], strlen(argv[1]));
+    const uint8_t measure[] = "case eq col 12:SearchPhrase str 0: nullint bytes col 12:SearchPhrase";
+    assert(h && !ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, (const uint8_t *)"skip", 4));
+    assert(!ibsc_project(h, (const uint8_t *)"size", 4, measure, sizeof(measure) - 1));
+    assert(!ibsc_request(h));
+    while ((n = ibsc_next(h, 127)) == -2) {}
+    assert(n == -3 && !ibsc_answer(h, 1));
+    while ((n = ibsc_next(h, 127)) == -2) {}
+    int64_t hi;
+    uint64_t lo, valid_rows;
+    assert(n == -4 && !ibsc_sum(h, 0, &hi, &lo, &valid_rows));
+    assert(!hi && !lo && !valid_rows);
+    assert(!ibsc_sum(h, 1, &hi, &lo, &valid_rows));
+    assert(!hi && lo == flat_bytes && valid_rows == stats[3]);
     ibsc_close(h);
     uint64_t requested[3];
     memcpy(requested, positions, sizeof(requested));
@@ -248,8 +273,8 @@ int main(int argc, char **argv) {
                 assert(!ibsc_answer(h, mode == 2));
             } else if (n == -4) {
                 int64_t high;
-                uint64_t low;
-                assert(mode == 2 && !ibsc_sum(h, 0, &high, &low));
+                uint64_t low, valid;
+                assert(mode == 2 && !ibsc_sum(h, 0, &high, &low, &valid) && valid == rows);
                 actual += (__int128)high * ((__int128)1 << 64) + low;
             } else {
                 assert(mode != 2 && n > 0 && !ibsc_ints(h, 0, values, 127));
