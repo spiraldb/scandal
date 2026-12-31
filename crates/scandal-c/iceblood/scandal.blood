@@ -6,15 +6,18 @@ priv fn scandal_nonempty(col: Column) -> bool {
             col.within[0].lo.len() == 1 && col.within[0].lo[0] == 0 && col.within[0].end is .None && col.within[0].shape is .None
 }
 
-/// Grouping before delivery requires every input row to qualify.
+/// ScanDAL applies filled and expression filters before counting. Only the
+/// weighted sink can confirm that no residual step needs individual rows.
 priv fn scandal_can_group(spec: ScanSpec) -> bool {
     if !spec.totals || spec.columns.len() != 1 || spec.order is .Some(_) || spec.brief || spec.limit_exact != 0 ||
        spec.numbers is .Some(_) || spec.members.len() > 0 || spec.either.len() > 0 || spec.inside.len() > 0 ||
        spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
     let col: view Column = spec.columns[0]
-    col.kind == .Str && col.output && !col.counted && !col.only_null && !col.filled && !col.screened &&
+    if col.once && (col.filled || spec.scandal_filters.len() > 0) { return false }
+    col.kind == .Str && col.output && !col.counted && !col.only_null && !col.screened &&
         !col.screened_only && !col.measured && !col.unread && col.dull_without is .None &&
-        col.within.len() == 0 && col.areas.len() == 0 && col.inside != .Some(true) && !is_filtered(spec, 0)
+        (col.within.len() == 0 || scandal_nonempty(col)) && col.areas.len() == 0 &&
+        col.inside != .Some(true) && !is_filtered(spec, 0)
 }
 
 /// Only unfiltered sums and counts that require no per-row checks.
@@ -95,7 +98,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
        !spec.columns.any(|c: Column| -> bool { c.filled || c.screened_only || c.inside == .Some(true) || c.step > 0 || (c.limits is .Some(_) && c.of is .None) }) {
         if objstore.ScanDAL.sc_first(h, spec.limit_exact) != 0 { fail bad_table(f.url, "ScanDAL row limit failed") }
     }
-    let aggregate: bool = spec.scandal_filters.len() == 0 && !subset && spec.place is .None
+    let aggregate: bool = !subset && spec.place is .None
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
         if spec.place == .Some(c) {
@@ -163,7 +166,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             }
         }
     }
-    if aggregate && scandal_can_sum(spec) && objstore.ScanDAL.sc_request(h) != 0 {
+    if aggregate && spec.scandal_filters.len() == 0 && scandal_can_sum(spec) && objstore.ScanDAL.sc_request(h) != 0 {
         fail bad_table(f.url, "ScanDAL totals request failed")
     }
     if objstore.ScanDAL.sc_dictionaries(h) != 0 { fail bad_table(f.url, "ScanDAL dictionary binding failed") }
@@ -307,7 +310,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
                         }
                     }
                 }
-                if entries > 0 && !weighted {
+                if entries > 0 {
                     if objstore.ScanDAL.sc_translate(h, c, remap[c][0..count], mut w.batch.ids[c].slice_mut(0, n)) != 0 {
                         fail bad_table(f.url, "ScanDAL dictionary translation failed")
                     }
