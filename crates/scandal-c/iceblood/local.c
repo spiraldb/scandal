@@ -31,7 +31,7 @@ int32_t ibq_topn(void *, size_t, int32_t, int32_t, uint64_t);
 scandal_scan *ibq_start(void *, const scandal_session *, const scandal_plan *,
                         const scandal_config *, int32_t);
 int32_t ibq_merge(void *, scandal_batch *);
-int32_t ibq_finish(void *);
+int32_t ibq_finish(void *, uint64_t *);
 int32_t ibq_sum(void *, size_t, int64_t *, uint64_t *, uint64_t *);
 
 typedef struct {
@@ -354,9 +354,9 @@ int64_t ibsc_next(local *h, uint64_t cap) {
         case SCANDAL_DONE:
             h->done = true;
             if (h->mode != TOTALS) return 0;
-            if (ibq_finish(h->builder)) return -1;
+            if (ibq_finish(h->builder, &h->whole)) return -1;
             h->total_rows = h->whole;
-            return -4;
+            return h->whole ? -4 : 0;
         case SCANDAL_OUTPUT:
             if (h->mode == TOTALS) return ibq_merge(h->builder, batch) ? -1 : -2;
             h->rows = scandal_batch_get_info(batch).rows;

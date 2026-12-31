@@ -136,11 +136,18 @@ extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan) -> bool {
 }
 
 impl Builder {
+    fn row_count(&self) -> bool {
+        self.projections.iter().all(|wire| wire == b"skip")
+    }
+
     fn can_sum(&self, schema: &DType) -> bool {
-        if self.selection.is_some()
-            || !self.filters.is_empty()
-            || !matches!(self.wanted, Wanted::All)
-        {
+        if self.selection.is_some() || !matches!(self.wanted, Wanted::All) {
+            return false;
+        }
+        if self.row_count() {
+            return true;
+        }
+        if !self.filters.is_empty() {
             return false;
         }
         self.values(schema).is_ok_and(|values| {
@@ -260,8 +267,8 @@ unsafe extern "C" fn ibq_merge(b: &mut Builder, batch: *mut scandal_batch) -> i3
     })
 }
 #[unsafe(no_mangle)]
-extern "C" fn ibq_finish(b: &mut Builder) -> i32 {
-    run(-1, || b.finish().map(|()| 0))
+extern "C" fn ibq_finish(b: &mut Builder, whole: &mut u64) -> i32 {
+    run(-1, || b.finish(whole).map(|()| 0))
 }
 #[unsafe(no_mangle)]
 extern "C" fn ibq_sum(b: &Builder, i: usize, hi: &mut i64, lo: &mut u64, count: &mut u64) -> i32 {

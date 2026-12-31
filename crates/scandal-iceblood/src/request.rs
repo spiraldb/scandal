@@ -110,6 +110,14 @@ impl Builder {
                     .encode_to_vec();
                 query.emit.projection = projection.as_slice().into();
             }
+            1 if self.row_count() => {
+                vortex_ensure!(
+                    matches!(self.wanted, Wanted::All) && self.selection.is_none(),
+                    "unexpected row selection for totals"
+                );
+                query.emit.kind = SCANDAL_AGGREGATE;
+                measures.push(scandal_agg_request::default());
+            }
             1 => {
                 vortex_ensure!(
                     filter.is_empty()
@@ -214,7 +222,7 @@ impl Builder {
         }
     }
 
-    pub(super) fn finish(&mut self) -> VortexResult<()> {
+    pub(super) fn finish(&mut self, whole: &mut u64) -> VortexResult<()> {
         let mut err = null_mut();
         let merger = std::mem::replace(&mut self.merger, null_mut());
         // SAFETY: finish takes ownership even on error.
@@ -223,6 +231,16 @@ impl Builder {
         // SAFETY: success transfers one owned scalar batch.
         let (batch, mut ctx) = unsafe { take(result) }.into_parts();
         let fields = batch.array.execute::<StructArray>(&mut ctx)?;
+        if self.row_count() {
+            *whole = fields
+                .unmasked_field(0)
+                .execute_scalar(0, &mut ctx)?
+                .as_primitive()
+                .as_::<u64>()
+                .ok_or_else(|| vortex_err!("missing row count"))?;
+            self.sums.resize(self.projections.len(), (0, 0));
+            return Ok(());
+        }
         let mut i = 0;
         for (&only_count, wire) in self.counted.iter().zip(&self.projections) {
             if wire == b"skip" {
