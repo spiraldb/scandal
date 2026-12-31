@@ -1389,7 +1389,7 @@ fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
 }
 
 #[test]
-fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
+fn registered_code_histogram_reaches_grouped_and_scalar_counts() -> VortexResult<()> {
     thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -1437,7 +1437,17 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
     ] {
         let filter = test.map(|expr| expr.bind(&root)).transpose()?;
         // Explicit positions force ordinary row selection on the same codes.
-        for positions in [None, Some(RowSet::from_range(0..rows as u64))] {
+        let all = Some(RowSet::from_range(0..rows as u64));
+        for (scalar, ordered, positions) in [
+            (false, false, None),
+            (false, false, all.clone()),
+            (true, false, None),
+            (true, true, None),
+            (true, false, all),
+        ] {
+            if scalar && filter.is_none() {
+                continue;
+            }
             let direct = positions.is_none();
             // Row six has key zero. A late map can reject that row for
             // every filter here, but must not split an already counted page.
@@ -1448,12 +1458,16 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
             let query = Query {
                 rows: positions,
                 filter: filter.clone(),
-                ordered: false,
+                ordered,
                 wanted: Wanted::All,
-                emit: Emit::grouped_aggregate(
-                    vec![col("x").bind(&root)?],
-                    vec![AggRequest::row_count()],
-                )?,
+                emit: if scalar {
+                    Emit::scalar_aggregate(vec![AggRequest::row_count()])
+                } else {
+                    Emit::grouped_aggregate(
+                        vec![col("x").bind(&root)?],
+                        vec![AggRequest::row_count()],
+                    )?
+                },
             };
             let scan = scan::Scan::open(
                 plan.clone(),
@@ -1473,6 +1487,16 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
                         let out = batch.array.execute::<StructArray>(&mut ctx)?;
                         let fields = out.iter_unmasked_fields().collect::<Vec<_>>();
                         for i in 0..out.len() {
+                            if scalar {
+                                assert!(batch.rows.is_empty());
+                                totals[0] += fields[0]
+                                    .execute_scalar(i, &mut ctx)?
+                                    .as_primitive()
+                                    .as_opt::<u64>()
+                                    .unwrap()
+                                    .unwrap();
+                                continue;
+                            }
                             let key = fields[0]
                                 .execute_scalar(i, &mut ctx)?
                                 .as_primitive()
@@ -1497,10 +1521,15 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
                 }
             }
             assert_eq!(LATE_REJECT.take(), None);
-            assert_eq!(totals, expected.map(|n| n * 8192));
+            if scalar {
+                assert!(batches > 0);
+                assert_eq!(totals[0], expected.iter().sum::<u64>() * 8192);
+            } else {
+                assert_eq!(totals, expected.map(|n| n * 8192));
+            }
             assert_eq!(CALLS.get(), usize::from(direct));
             if direct {
-                assert_eq!(batches, usize::from(expected != [0; 3]));
+                assert_eq!(batches, usize::from(scalar || expected != [0; 3]));
                 assert_eq!(
                     scan.stats().values_tested,
                     if filter.is_some() { 6 } else { 0 }
