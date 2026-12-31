@@ -42,7 +42,8 @@ use crate::native_io::{
 };
 use crate::scan_request::FileRows;
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
-use crate::{BindInput, DuckDbAllocator, cpp};
+use crate::{BindInput, cpp};
+use vortex::array::memory::MemorySessionExt;
 mod lookup;
 
 pub(super) struct Bound {
@@ -332,7 +333,7 @@ impl Bound {
             bank: Some(bank),
             store: Some(Arc::clone(&files.store)),
             objects: scandal::scan::Sources::Pinned(Arc::clone(&files.list.pinned)),
-            clock: now,
+            clock: Arc::new(now),
             ..Config::new(files.session.clone())
         }
     }
@@ -528,7 +529,7 @@ impl Drop for Drain {
 impl File {
     fn new(files: Arc<Files>, context: cpp::duckdb_client_context) -> Self {
         Self {
-            allocator: DuckDbAllocator::session_read(&files.session),
+            allocator: files.session.allocator(),
             handles: Vec::new(),
             opening: Mutex::default(),
             context: ClientContextPtr(context),
@@ -596,7 +597,7 @@ impl File {
             .with_store(
                 Some(Arc::clone(&files.store)),
                 link,
-                now,
+                Arc::new(now),
                 Arc::clone(&files.list.pinned),
             )
             .run(read, wait)?;
@@ -665,7 +666,7 @@ impl File {
         .with_store(
             Some(Arc::clone(&self.files.store)),
             link,
-            now,
+            Arc::new(now),
             Arc::clone(&self.files.list.pinned),
         );
         if self.files.list.locations.len() > 1

@@ -1,0 +1,269 @@
+#![allow(clippy::tests_outside_test_module, reason = "Integration test")]
+//! The C descriptor and a separately constructed Rust query see the same resident plan.
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "Fail tests on unexpected scan errors"
+)]
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::Arc;
+
+use prost::Message;
+use scandal::kernel::RowSet;
+use scandal::plan::{AggRequest, Children, ColumnPlan, Emit, Plan, UnnestNullHandling, UnnestSpec};
+use scandal::scan::{Batch, Config, Progress, Query, Scan, Wanted};
+use scandal::session::new_scan_session;
+use scandal_c::*;
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions, fns::first::First};
+use vortex_array::arrays::{FixedSizeListArray, PrimitiveArray};
+use vortex_array::dtype::{DType, FieldPath, Nullability, StructFields};
+use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
+use vortex_array::{ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex_expr::proto::ExprSerializeProtoExt;
+use vortex_expr::{Expression, col, gt, lit, root};
+
+fn encode(expr: Expression) -> Vec<u8> {
+    expr.serialize_proto().unwrap().encode_to_vec()
+}
+
+fn fixture() -> scandal_plan {
+    let ids = ColumnPlan::resident(PrimitiveArray::from_iter([8i64, 1, 6, 5, 0]).into_array());
+    let elements = PrimitiveArray::from_iter(0i64..10).into_array();
+    let lists = ColumnPlan::resident(
+        FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 5)
+            .unwrap()
+            .into_array(),
+    );
+    let dtype = DType::Struct(
+        StructFields::new(
+            ["id", "items"].into(),
+            vec![ids.dtype().clone(), lists.dtype().clone()],
+        ),
+        Nullability::NonNullable,
+    );
+    scandal_plan {
+        session: new_scan_session(),
+        plan: Arc::new(Plan::group(5, dtype, Children::resident(vec![ids, lists])).unwrap()),
+    }
+}
+
+extern "C" fn now(_: *mut c_void) -> u64 {
+    0
+}
+
+#[derive(Default, PartialEq, Debug)]
+struct ResultRows {
+    values: Vec<Scalar>,
+    positions: Vec<u64>,
+}
+
+impl ResultRows {
+    fn append(&mut self, batch: &Batch, ctx: &mut ExecutionCtx) {
+        self.values
+            .extend((0..batch.array.len()).map(|i| batch.array.execute_scalar(i, ctx).unwrap()));
+        self.positions.extend(batch.positions());
+    }
+}
+
+fn compare(plan: &scandal_plan, emit: Emit, descriptor: scandal_emit) {
+    let filter = gt(col("id"), lit(1i64));
+    let query = Query {
+        rows: Some(RowSet::from_ranges([1..4, 2..5])),
+        filter: Some(filter.bind(plan.plan.dtype()).unwrap()),
+        emit,
+        ordered: true,
+        wanted: Wanted::First(3),
+    };
+    let mut config = Config::new(plan.session.clone());
+    config.batch_rows = 2;
+    let scan = Scan::open(Arc::clone(&plan.plan), query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut expected = ResultRows::default();
+    let mut ctx = plan.session.create_execution_ctx();
+    loop {
+        match worker.step(|| 0).unwrap() {
+            Progress::Done => break,
+            Progress::Output(batch) => expected.append(&batch, &mut ctx),
+            Progress::Continue => {}
+            Progress::Idle => assert!(scan.next_read(0).is_none()),
+        }
+    }
+    assert!(!expected.values.is_empty());
+    let ranges = [
+        scandal_range { start: 2, end: 5 },
+        scandal_range { start: 1, end: 4 },
+    ];
+    let rows = scandal_rows {
+        ranges: ranges.as_ptr(),
+        len: ranges.len(),
+    };
+    let bytes = encode(filter);
+    let query = scandal_query {
+        rows: &rows,
+        filter: bytes.as_slice().into(),
+        emit: descriptor,
+        ordered: 1,
+        wanted: scandal_wanted {
+            kind: SCANDAL_FIRST,
+            first: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut actual = ResultRows::default();
+    // SAFETY: the request owns all borrowed messages through open and the
+    // test returns each handle once after the last use.
+    unsafe {
+        let mut err = null_mut();
+        let host = scandal_host_new(
+            &scandal_callbacks {
+                clock: Some(now),
+                ..Default::default()
+            },
+            &mut err,
+        );
+        let config = scandal_config {
+            resources: scandal_resources {
+                host,
+                ..Default::default()
+            },
+            batch_rows: 2,
+            ..Default::default()
+        };
+        let output = scandal_query_dtype(plan, &query, &mut err);
+        assert!(err.is_null(), "{:?}", get(err));
+        let scan = scandal_scan_open(plan, &query, &config, &mut err);
+        scandal_host_free(host);
+        assert!(err.is_null(), "{:?}", get(err));
+        let worker = scandal_scan_worker(scan, &mut err);
+        assert!(err.is_null(), "{:?}", get(err));
+        loop {
+            let mut batch = null_mut();
+            match scandal_worker_step(worker, &mut batch, &mut err) {
+                SCANDAL_DONE => break,
+                SCANDAL_CONTINUE => {}
+                SCANDAL_IDLE => assert!(scandal_scan_next_read(scan).is_null()),
+                SCANDAL_OUTPUT => {
+                    assert_eq!(
+                        get(output),
+                        &encode_dtype(get(batch).batch.array.dtype()).unwrap()
+                    );
+                    actual.append(&get(batch).batch, &mut ctx);
+                    scandal_batch_free(batch);
+                }
+                _ => panic!("worker failed: {:?}", err.as_ref()),
+            }
+        }
+        scandal_message_free(output);
+        scandal_worker_free(worker);
+        scandal_scan_free(scan);
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn all_emit_kinds_preserve_values_and_positions() {
+    let plan = fixture();
+    let dtype = plan.plan.dtype();
+    let id = encode(col("id"));
+    compare(
+        &plan,
+        Emit::Project(col("id").bind(dtype).unwrap()),
+        scandal_emit {
+            projection: id.as_slice().into(),
+            ..Default::default()
+        },
+    );
+    let count = scandal_agg_request::default();
+    compare(
+        &plan,
+        Emit::scalar_aggregate(vec![AggRequest::row_count()]),
+        scandal_emit {
+            kind: SCANDAL_AGGREGATE,
+            measures: &count,
+            measures_len: 1,
+            ..Default::default()
+        },
+    );
+    let key = id.as_slice().into();
+    compare(
+        &plan,
+        Emit::grouped_aggregate(
+            vec![col("id").bind(dtype).unwrap()],
+            vec![AggRequest::row_count()],
+        )
+        .unwrap(),
+        scandal_emit {
+            kind: SCANDAL_AGGREGATE,
+            keys: &key,
+            keys_len: 1,
+            measures: &count,
+            measures_len: 1,
+            ..Default::default()
+        },
+    );
+    let path = FieldPath::from_name("items");
+    let element = UnnestSpec::elem_dtype(dtype, &path).unwrap();
+    let row = UnnestSpec::virtual_row_dtype(dtype, &path, UnnestNullHandling::Drop).unwrap();
+    let filter = gt(root(), lit(0i64));
+    let unnest = UnnestSpec::new(path, col("items").bind(&row).unwrap())
+        .with_element_filter(filter.bind(&element).unwrap());
+    let name = "items".into();
+    let items = encode(col("items"));
+    let element_filter = encode(filter);
+    let spec = scandal_unnest {
+        list_path: &name,
+        list_path_len: 1,
+        element_filter: element_filter.as_slice().into(),
+        projection: items.as_slice().into(),
+        ..Default::default()
+    };
+    compare(
+        &plan,
+        Emit::unnest(unnest),
+        scandal_emit {
+            kind: SCANDAL_UNNEST,
+            unnest: &spec,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn equal_measures_have_independent_merge_permissions() {
+    let plan = fixture();
+    let id = encode(col("id"));
+    let first = First
+        .bind(EmptyOptions)
+        .serialize_proto()
+        .unwrap()
+        .encode_to_vec();
+    for permissions in [[1, 0], [0, 1], [2, 255]] {
+        let measures = permissions.map(|accept_reordered| scandal_agg_request {
+            input: id.as_slice().into(),
+            function: first.as_slice().into(),
+            accept_reordered,
+        });
+        let query = scandal_query {
+            ordered: 1,
+            emit: scandal_emit {
+                kind: SCANDAL_AGGREGATE,
+                measures: measures.as_ptr(),
+                measures_len: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: the plan and all descriptors outlive merger construction.
+        unsafe {
+            let mut err = null_mut();
+            let merger = scandal_merger_new(&plan, &query, &mut err);
+            assert_eq!(merger.is_null(), !permissions.iter().all(|&flag| flag != 0));
+            assert_ne!(merger.is_null(), err.is_null());
+            scandal_merger_free(merger);
+            scandal_error_free(err);
+        }
+    }
+}

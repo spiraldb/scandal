@@ -23,13 +23,13 @@ struct PhysicalField {
     bind: Box<Bind>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct FileMetadata {
     pub(super) orders: smallvec::SmallVec<[super::Order; 1]>,
     pub(super) counts: Option<Arc<[super::Count]>>,
     field_ids: Option<Vec<FieldIds>>,
     columns: Option<Vec<Option<usize>>>,
-    physical: Option<PhysicalField>,
+    physical: Option<Arc<PhysicalField>>,
     pub(super) validity_sources: Vec<(Vec<FieldOrdinal>, Arc<ColumnPlan>)>,
 }
 
@@ -81,7 +81,7 @@ impl Plan {
         file: T,
         bind: BindFields<T>,
     ) -> Self {
-        self.file_metadata.get_or_insert_default().physical = Some(PhysicalField {
+        self.file_metadata.get_or_insert_default().physical = Some(Arc::new(PhysicalField {
             file: Box::new(file),
             bind: Box::new(move |files, columns, target, depth| {
                 let mut inputs = Vec::with_capacity(columns.len());
@@ -99,7 +99,7 @@ impl Plan {
                 }
                 bind(&inputs, target, depth)
             }),
-        });
+        }));
         self
     }
 

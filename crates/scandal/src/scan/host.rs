@@ -36,6 +36,10 @@ pub struct Query {
 
 /// Which of the rows that pass the filter the host needs.
 pub enum Wanted {
+    /// For grouped partials the host guarantees every qualifying group
+    /// reaches the final sort (no residual predicate or HAVING) and that
+    /// dropping worse groups cannot hide aggregate or host errors. The scan
+    /// uses an inclusive grouping-key prefix and may return extra groups.
     TopN(TopN),
     All,
     /// Any so many, or the first ones of ordered output. Program applies
@@ -51,6 +55,9 @@ pub enum Wanted {
 
 #[cfg(any(test, feature = "audit"))]
 pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
+/// Host monotonic clock shared by a scan and its decoding scopes.
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 pub struct Config {
     pub session: VortexSession,
     /// Maximum number of live worker handles.
@@ -63,7 +70,7 @@ pub struct Config {
     /// Objects numbered from zero. The scan identifies reads by name and revision.
     pub objects: Sources,
     pub store: Option<Arc<crate::values::Store>>,
-    pub clock: fn() -> u64,
+    pub clock: Clock,
     /// Private byte limit when the host supplies no shared bank.
     pub memory: usize,
     /// Scans sharing a host pool use its bank in place of the private limit.
@@ -88,7 +95,8 @@ pub struct Config {
 }
 
 impl Config {
-    pub(crate) fn resources(&self) -> (Arc<super::Memory>, Arc<scandal_core::Link>) {
+    /// Resolve the shared or private memory bank and initial link for this client.
+    pub fn resources(&self) -> (Arc<super::Memory>, Arc<scandal_core::Link>) {
         let bank = self
             .bank
             .clone()
@@ -106,7 +114,7 @@ impl Config {
             reads: usize::MAX,
             objects: Sources::default(),
             store: None,
-            clock: || 0,
+            clock: Arc::new(|| 0),
             memory: Self::DEFAULT_MEMORY,
             bank: None,
             link: LinkEstimate::LOCAL_DISK,

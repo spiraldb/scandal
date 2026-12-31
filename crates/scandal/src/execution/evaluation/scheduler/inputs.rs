@@ -260,6 +260,13 @@ impl File {
             let at = Arrived::new(&read, &d.program.ctx, &self.scope);
             if let Some(entries) = at.value(&values.entries().erase())? {
                 let dict = entries.downcast::<Dictionary>().unwrap();
+                if self.joint_miss(d, i, id, &dict) {
+                    Event::zones_dict.add(1);
+                    tried += page.end - page.start;
+                    saved += page.end - page.start;
+                    *live = live.difference(&RowSet::from_range(page.clone()));
+                    continue;
+                }
                 let zone = self.tables.try_lock().and_then(|t| {
                     self.maps(i)
                         .flat_map(|m| t.bounds.at(&m.range))
@@ -302,6 +309,83 @@ impl File {
         before.difference(&tests[id.0 as usize].0.accept)
     }
 
+    fn joint_miss(&self, d: &Scheduler, i: usize, id: ConditionId, dict: &Dictionary) -> bool {
+        let query = &d.program.query;
+        query.conditions.excludes_dictionary(
+            query.conditions.get(id),
+            dict,
+            |id| {
+                let frozen = self.strip(i).frozen(query, 0);
+                frozen.tests[id.0 as usize].as_ref()?.as_ref().ok().cloned()
+            },
+            &mut d.program.ctx.clone(),
+        )
+    }
+
+    // Adjacent entries and codes travel together. Once the bytes land,
+    // check the exact domain for each strip before decompressing codes.
+    pub(super) fn prune_arrived(&self, d: &Scheduler, col: usize, j: usize) -> VortexResult<()> {
+        let query = &d.program.query;
+        let tests = &query.conditions;
+        if !tests.iter().any(|c| c.local() || c.is_advice()) {
+            return Ok(());
+        }
+        let eligible = |id| d.program.dictionary_column(id) == Some(col);
+        if !tests.iter().any(|c| eligible(c.id())) {
+            return Ok(());
+        }
+        let dict = {
+            let mut slot = self.inputs[col][j].lock();
+            let Some(input) = slot.input.as_mut().filter(|p| p.finer.is_none()) else {
+                return Ok(());
+            };
+            let read = |s: &Address| io::bytes(&input.args, s);
+            let at = Arrived::new(&read, &d.program.ctx, &self.scope);
+            // The page directory itself can live in the coalesced read.
+            // Only an exact dictionary covering the entire page is safe.
+            let resolved;
+            let plan = match input.plan.shape() {
+                Shape::Packed(cell) => {
+                    let Some(inner) = at.plan(cell)? else {
+                        return Ok(());
+                    };
+                    resolved = inner;
+                    &resolved
+                }
+                _ => &input.plan,
+            };
+            let Shape::Dict { values, .. } = plan.shape() else {
+                return Ok(());
+            };
+            let Some(entries) = at.value(&values.entries().erase())? else {
+                return Ok(());
+            };
+            input.held.extend(at.cells.take());
+            entries.downcast::<Dictionary>().unwrap()
+        };
+        tests.refresh();
+        let page = &self.cols[col].2[j];
+        for i in self.users(page) {
+            let strip = self.strip(i);
+            let mut state = strip.state.lock();
+            let (live, pending, seen, ..) = &mut *state;
+            if !live.overlaps_range(page.rows.clone()) {
+                continue;
+            }
+            if pending
+                .iter()
+                .any(|&id| eligible(id) && self.joint_miss(d, i, id, &dict))
+            {
+                Event::zones_dict.add(1);
+                *live = live.difference(&RowSet::from_range(page.rows.clone()));
+                for mark in seen {
+                    mark.restrict(live);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_entries(
         &self,
         d: &Scheduler,
@@ -313,6 +397,7 @@ impl File {
         let id = ConditionId(buy.index as u32);
         let start = now();
         let mut state = strip.state.lock();
+        d.program.query.conditions.refresh();
         let hit = self.dictionary(d, i, id, &mut state.0)?;
         let seen = &mut state.2[id.0 as usize];
         seen.entries = true;

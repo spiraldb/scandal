@@ -2,27 +2,25 @@
 
 use std::sync::Arc;
 
+use crate::pages::ParquetDictDecoder;
 use crate::pages::array_reader::decode_payload;
-use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
+use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageLayout, finalize_validity};
-use crate::pages::vortex_page::dict_array::{append_dict_codes, dense_codes};
-use crate::pages::{HybridRleDecoder, PageValidity, ParquetDictDecoder};
+use crate::pages::vortex_page::dict_array::append_dict_codes;
 use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
-use scandal::destination::{EncodedPage, Packed};
 use scandal::kernel::FILTER_SLACK_BYTES;
 use scandal::plan::{Buffer, Cell, ColumnPlan, Span, Step};
-use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut, ByteBuffer};
+use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexExpect, VortexResult, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -103,6 +101,7 @@ impl Dictionary {
         // has the same physical identity as a separately read page.
         let input = embedded.map_or(Buffer::Read(span), Buffer::Shared);
         let compression = meta.compression();
+        let allocator = session.allocator();
         let page = Cell::read(input, move |input| {
             let parsed;
             let (head, bytes) = match &input {
@@ -113,13 +112,13 @@ impl Dictionary {
                 }
                 Buffer::Shared(data) => (&data.0, data.1.clone()),
             };
-            let mut page = head.decode(&bytes, span.offset, compression)?;
+            let mut page = head.decode(&bytes, span.offset, compression, &allocator)?;
             // A compressed page owns its output. An uncompressed page
             // can point into a larger paid read.
             if let Page::DictionaryPage { buf, .. } = &mut page
                 && bytes.as_ptr_range().contains(&buf.as_ptr())
             {
-                *buf = Bytes::copy_from_slice(buf);
+                *buf = allocator.copy_from(buf.as_ref()).freeze().into_bytes();
             }
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
@@ -141,7 +140,6 @@ impl Dictionary {
             output.as_nonnullable(),
         );
         let allocator = session.allocator();
-        let session = session.clone();
         let values = ColumnPlan::read_entries(ty.clone(), page, move |page| {
             let mut array =
                 if PageLayout::classify(column.physical_type(), column.type_length(), &target)
@@ -150,22 +148,18 @@ impl Dictionary {
                     ParquetDictDecoder::decode_eager_values(&page, &column, &target, &allocator)?
                 } else {
                     let (bytes, n) = ParquetDictDecoder::dictionary_payload(&page)?;
-                    let array = decode_payload(
+                    decode_payload(
                         &column,
                         &target.as_nonnullable(),
                         Encoding::PLAIN,
-                        bytes.clone(),
-                        &PageValidity::NonNullable(n),
-                    )?;
-                    scandal::session::import_array(array, &session.create_execution_ctx())?
+                        PageValues::required(bytes.clone(), n),
+                    )?
                 };
             if array.dtype() != &ty {
                 array = array.cast(ty.clone())?;
             }
-            // Only the default allocator can share the page payload.
-            let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY
-                && allocator.ptr_eq(BufferAllocatorRef::static_ref())
-            {
+            // The page already pays for the string bytes borrowed by the views.
+            let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY {
                 array.len() * size_of::<BinaryView>()
             } else {
                 usize::try_from(array.nbytes()).vortex_expect("buffer fits the address space")
@@ -176,77 +170,8 @@ impl Dictionary {
     }
 }
 
-/// Keep projected dense codes packed until a piece needs addressable codes.
-pub(crate) struct CodeRun<'a> {
-    selected: usize,
-    projected: bool,
-    allocator: &'a BufferAllocatorRef,
-    packed: Vec<EncodedPage>,
-    codes: Option<Codes>,
-}
-
-impl<'a> CodeRun<'a> {
-    pub fn new(selected: usize, projected: bool, allocator: &'a BufferAllocatorRef) -> Self {
-        Self {
-            selected,
-            projected,
-            allocator,
-            packed: vec![],
-            codes: None,
-        }
-    }
-
-    pub fn append(
-        &mut self,
-        values: Bytes,
-        validity: &PageValidity,
-        from: usize,
-        mask: Mask,
-    ) -> VortexResult<()> {
-        if self.projected
-            && self.codes.is_none()
-            && validity.is_all_present()
-            && from == 0
-            && dense_codes(mask.true_count(), mask.len())
-        {
-            self.packed.push(EncodedPage {
-                bytes: ByteBuffer::from(values),
-                selection: mask,
-            });
-            return Ok(());
-        }
-        let out = self
-            .codes
-            .get_or_insert_with(|| Codes::new(self.selected, self.allocator));
-        for p in self.packed.drain(..) {
-            let m = &p.selection;
-            out.append(
-                &p.bytes,
-                &PageValidity::AllValid(m.len()),
-                0,
-                m.len(),
-                (!m.all_true()).then_some(m),
-            )?;
-        }
-        out.append(
-            &values,
-            validity,
-            from,
-            mask.len(),
-            (!mask.all_true()).then_some(&mask),
-        )
-    }
-
-    pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
-        match self.codes {
-            Some(out) => out.finish(dtype),
-            None => Packed::encode(HybridRleDecoder, self.packed, dtype.clone()),
-        }
-    }
-}
-
 /// Codes of the selected rows of consecutive pages.
-struct Codes {
+pub(crate) struct CodeRun {
     allocator: BufferAllocatorRef,
     codes: BufferMut<u32>,
     scratch: BufferMut<u32>,
@@ -254,40 +179,24 @@ struct Codes {
     expected: usize,
 }
 
-impl Codes {
+impl CodeRun {
     pub fn new(expected: usize, allocator: &BufferAllocatorRef) -> Self {
         // vortex_buffer::filter::append_filtered reserves one 64-byte SIMD
         // store past the selected rows. Leave it room on the last page so
         // the preceding pages never move to make space for that store.
         let capacity = expected + FILTER_SLACK_BYTES / size_of::<u32>();
-        let pooled = allocator.ptr_eq(BufferAllocatorRef::static_ref());
         Self {
             allocator: allocator.clone(),
-            codes: if pooled {
-                CodeStorage::acquire(capacity)
-            } else {
-                allocator.with_capacity(capacity)
-            },
-            scratch: BufferMut::empty(),
+            codes: allocator.with_capacity(capacity),
+            scratch: allocator.with_capacity(0),
             validity: None,
             expected,
         }
     }
 
-    pub fn append(
-        &mut self,
-        page: &[u8],
-        valid: &PageValidity,
-        from: usize,
-        len: usize,
-        mask: Option<&Mask>,
-    ) -> VortexResult<()> {
+    pub fn append(&mut self, page: &PageValues, mask: Option<&Mask>) -> VortexResult<()> {
         append_dict_codes(
             page,
-            valid.logical_len(),
-            valid,
-            from,
-            len,
             mask,
             self.expected,
             &self.allocator,
@@ -297,15 +206,10 @@ impl Codes {
         )
     }
 
+    /// Null rows hold code zero.
     pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
         let validity = finalize_validity(self.validity, dtype)?;
-        CodeStorage::release(self.scratch);
-        let values = if self.allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
-            CodeStorage::share(self.codes)
-        } else {
-            self.codes.freeze()
-        };
-        let codes = PrimitiveArray::new(values, validity);
+        let codes = PrimitiveArray::new(self.codes.freeze(), validity);
         Ok(codes.into_array())
     }
 }
@@ -327,13 +231,13 @@ mod tests {
     #[test]
     fn filtered_tail_keeps_the_first_pages_codes_in_place() {
         let ctx = ExecutionCtx::new(scandal::session::new_scan_session());
-        let mut out = Codes::new(192, ctx.allocator());
-        let valid = PageValidity::NonNullable(128);
+        let mut out = CodeRun::new(192, ctx.allocator());
+        let page = |bytes| PageValues::required(Bytes::from_static(bytes), 128);
         // Hybrid RLE, width one. A full page of zeros, then two runs of 64.
-        out.append(&[1, 128, 2, 0], &valid, 0, 128, None).unwrap();
+        out.append(&page(&[1, 128, 2, 0]), None).unwrap();
         let first = out.codes.as_ptr();
         let mask = Mask::from_iter((0..128).map(|i| i % 2 == 0));
-        out.append(&[1, 128, 1, 0, 128, 1, 1], &valid, 0, 128, Some(&mask))
+        out.append(&page(&[1, 128, 1, 0, 128, 1, 1]), Some(&mask))
             .unwrap();
         assert_eq!(first, out.codes.as_ptr());
         assert_eq!(

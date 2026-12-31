@@ -5,39 +5,38 @@ use std::sync::Arc;
 use crate::chunk::uses_dictionary;
 use crate::pages::PageValidity;
 use crate::pages::array_reader::decode_payload;
+use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout};
-use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
-use vortex_array::{ExecutionCtx, VortexSessionExecute};
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
-use vortex_session::VortexSession;
 
 use crate::dictionary::{CodeRun, Dictionary};
 
 pub(super) struct Values {
     pub column: ColumnDescPtr,
     pub dtype: DType,
-    pub session: VortexSession,
 }
 
 /// Payload ranges borrow the decompressed pages held by the level recipe.
 #[derive(Clone)]
 pub(super) struct Payload {
     pub encoding: Encoding,
-    pub bytes: Bytes,
-    pub inflate: Option<Arc<dyn Fn() -> VortexResult<Bytes> + Send + Sync>>,
+    pub bytes: ByteBuffer,
+    pub inflate: Option<Arc<dyn Fn() -> VortexResult<ByteBuffer> + Send + Sync>>,
     pub validity: PageValidity,
 }
 
 impl Payload {
-    fn data(&self) -> VortexResult<Bytes> {
+    fn data(&self) -> VortexResult<ByteBuffer> {
         self.inflate
             .as_ref()
             .map_or_else(|| Ok(self.bytes.clone()), |read| read())
@@ -125,14 +124,16 @@ impl Values {
         if page.validity.present_count() == 0 {
             return Ok(self.empty(page.validity.logical_len()));
         }
-        let array = decode_payload(
+        decode_payload(
             &self.column,
             &self.dtype,
             page.encoding,
-            page.data()?,
-            &page.validity,
-        )?;
-        scandal::session::import_array(array, &self.session.create_execution_ctx())
+            PageValues {
+                bytes: page.data()?,
+                validity: page.validity.clone(),
+                rows: 0..page.validity.logical_len(),
+            },
+        )
     }
 }
 
@@ -146,7 +147,7 @@ struct Selected {
 
 impl Codec for Selected {
     type Inputs = Vec<Span>;
-    type Opened = (usize, Bytes);
+    type Opened = (usize, ByteBuffer);
     fn dtype(&self) -> DType {
         self.dtype.clone()
     }
@@ -154,7 +155,7 @@ impl Codec for Selected {
         let i = part as usize;
         let bytes = self.pages[i].data()?;
         let weight = if self.pages[i].inflate.is_some() {
-            bytes.len()
+            bytes.backing_capacity()
         } else {
             0
         };
@@ -176,31 +177,29 @@ impl Codec for Selected {
         } else {
             self.dtype.clone()
         };
+        let page = |opened: &Self::Opened, start: u64, len: usize| -> VortexResult<PageValues> {
+            let from = usize::try_from(start)?;
+            Ok(PageValues {
+                bytes: opened.1.clone(),
+                validity: self.pages[opened.0].validity.clone(),
+                rows: from..from + len,
+            })
+        };
         let array = if let Some(layout) = self.layout {
             let mut out = PageAccumulator::new(layout, n, ctx.allocator());
             for p in run.iter() {
-                let v = &self.pages[p.opened.0];
                 out.append_page(
-                    &p.opened.1,
-                    v.encoding,
-                    v.validity.logical_len(),
-                    &v.validity,
-                    None,
-                    usize::try_from(p.rows.start)?,
-                    p.mask.len(),
+                    &page(p.opened, p.rows.start, p.mask.len())?,
                     (!p.mask.all_true()).then_some(&p.mask),
                 )?;
             }
-            out.finish(&dtype, None)?
+            out.finish(&dtype)?
         } else {
-            let mut out = CodeRun::new(n, run.projected() && !hidden, ctx.allocator());
+            let mut out = CodeRun::new(n, ctx.allocator());
             for p in run.iter() {
-                let v = &self.pages[p.opened.0];
                 out.append(
-                    p.opened.1.clone(),
-                    &v.validity,
-                    usize::try_from(p.rows.start)?,
-                    p.mask,
+                    &page(p.opened, p.rows.start, p.mask.len())?,
+                    (!p.mask.all_true()).then_some(&p.mask),
                 )?;
             }
             out.finish(&dtype)?

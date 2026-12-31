@@ -4,10 +4,10 @@ use arrow_array::{Array, ArrayRef as ArrowArrayRef};
 use arrow_schema::{DataType, Field, extension::EXTENSION_TYPE_NAME_KEY};
 use vortex_array::arrays::{FixedSizeListArray, ListArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, FieldNames, Nullability};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex_array::{ArrayRef, IntoArray};
 use vortex_arrow::{ArrowSessionExt, IntoVortexArray, level_validity};
-use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_parquet_variant::ParquetVariant;
 use vortex_session::VortexSession;
@@ -37,19 +37,7 @@ pub fn count_arrow_leaves(dt: &DataType) -> usize {
 /// Fast-paths clean `session.arrow().from_arrow_array(...)` when no plain `FixedSizeBinary(N) ->
 /// DType::Binary` or pruned-shredded `Variant` overrides are needed, and recursively handles
 /// arbitrary nesting of `FixedSizeBinary(N)`, `Map`, `List`, `FixedSizeList`, `Struct`, and `Variant`.
-pub fn import_arrow_to_vortex(
-    array: ArrowArrayRef,
-    arrow_field: &Field,
-    target_dtype: &DType,
-    session: &VortexSession,
-) -> VortexResult<ArrayRef> {
-    // The nested Arrow reader owns the backing data and validity. Transfer
-    // the complete tree once, including any offsets rebased during import.
-    let array = import_node(array, arrow_field, target_dtype, session)?;
-    scandal::session::import_array(array, &session.create_execution_ctx())
-}
-
-fn import_node(
+pub fn import_node(
     array: ArrowArrayRef,
     arrow_field: &Field,
     target_dtype: &DType,
@@ -119,10 +107,6 @@ fn import_custom_node(
     target_dtype: &DType,
     session: &VortexSession,
 ) -> VortexResult<ArrayRef> {
-    if !needs_custom_arrow_import(field, target_dtype) {
-        return session.arrow().from_arrow_array(array, field);
-    }
-
     match (field.data_type(), target_dtype) {
         (_, DType::Variant(nullability)) => {
             import_variant_struct(array, field, nullability.is_nullable(), session)
@@ -274,8 +258,8 @@ fn import_custom_node(
             )?
             .into_array();
             let len = map.len();
-            let mut offs = BufferMut::<i32>::with_capacity(len);
-            let mut sizes = BufferMut::<i32>::with_capacity(len);
+            let mut offs = session.allocator().with_capacity::<i32>(len);
+            let mut sizes = session.allocator().with_capacity::<i32>(len);
             let base = map.offsets()[0];
             for w in map.offsets().windows(2) {
                 offs.push(w[0] - base);
@@ -318,7 +302,7 @@ where
         raw_offs.clone().into_array()
     } else {
         let base = raw_offs[0];
-        let mut rebased = BufferMut::<O>::with_capacity(raw_offs.len());
+        let mut rebased = session.allocator().with_capacity::<O>(raw_offs.len());
         for &o in raw_offs.iter() {
             rebased.push(o - base);
         }

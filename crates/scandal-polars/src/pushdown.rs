@@ -45,6 +45,7 @@ enum Operation {
     },
     Aggregate {
         keys: Vec<Value>,
+        wanted: Option<Rows>,
         measures: Vec<(String, Option<Value>)>,
     },
     Rows {
@@ -119,6 +120,31 @@ impl Table {
             ),
         };
         let mut rows = None;
+        let top = |keys: Vec<(Value, bool, bool)>, limit, offset, stable: bool| {
+            let keys = keys
+                .into_iter()
+                .map(|(expr, descending, nulls_last)| {
+                    let key = OrderKey {
+                        expr: self.output(&expr)?.bind(dtype).ok()?,
+                        descending,
+                        nulls_first: !nulls_last,
+                    };
+                    key.supported().then_some(key)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if keys.is_empty() {
+                return None;
+            }
+            // A stable sort has an implicit final key, the input ordinal.
+            let wanted = Wanted::TopN(TopN {
+                keys,
+                limit,
+                offset,
+                complete: !stable,
+                float_order: FloatOrder::Canonical,
+            });
+            Some(wanted)
+        };
         let (emit, wanted, schema, ordered) = match req.operation {
             Operation::Gather { columns, positions } => {
                 // Polars indexes visible rows. Only a proven dense prefix has
@@ -193,7 +219,11 @@ impl Table {
                 let spec = UnnestSpec::new(path, projection).with_null_handling(policy);
                 (Emit::unnest(spec), Wanted::All, schema, true)
             }
-            Operation::Aggregate { keys, measures } => {
+            Operation::Aggregate {
+                keys,
+                measures,
+                wanted,
+            } => {
                 let keys = keys
                     .into_iter()
                     .map(|expr| self.output(&expr)?.bind(dtype).ok())
@@ -235,7 +265,16 @@ impl Table {
                 let schema = self.host.session.arrow().to_arrow_schema(&partials).ok()?;
                 (
                     Emit::Aggregate { keys, measures },
-                    Wanted::All,
+                    match wanted {
+                        Some(Rows::Top {
+                            keys,
+                            limit,
+                            offset,
+                            stable,
+                        }) => top(keys, limit, offset, stable)?,
+                        None => Wanted::All,
+                        _ => return None,
+                    },
                     schema,
                     false,
                 )
@@ -276,28 +315,7 @@ impl Table {
                         offset,
                         stable,
                     } => {
-                        let keys = keys
-                            .into_iter()
-                            .map(|(expr, descending, nulls_last)| {
-                                let key = OrderKey {
-                                    expr: self.output(&expr)?.bind(dtype).ok()?,
-                                    descending,
-                                    nulls_first: !nulls_last,
-                                };
-                                key.supported().then_some(key)
-                            })
-                            .collect::<Option<Vec<_>>>()?;
-                        if keys.is_empty() {
-                            return None;
-                        }
-                        // A stable sort has an implicit final key, the input ordinal.
-                        let wanted = Wanted::TopN(TopN {
-                            keys,
-                            limit,
-                            offset,
-                            complete: !stable,
-                            float_order: FloatOrder::Canonical,
-                        });
+                        let wanted = top(keys, limit, offset, stable)?;
                         (wanted, stable)
                     }
                 };

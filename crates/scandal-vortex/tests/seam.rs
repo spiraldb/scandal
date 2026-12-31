@@ -234,7 +234,7 @@ fn store_keeps_the_parsed_layout_but_releases_the_session() -> VortexResult<()> 
             .with_store(
                 Some(store.clone()),
                 scandal::scan::LinkEstimate::LOCAL_DISK,
-                || 0,
+                Arc::new(|| 0),
                 Default::default(),
             )
             .run(

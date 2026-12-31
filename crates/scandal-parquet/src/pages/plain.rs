@@ -1,20 +1,20 @@
 //! PLAIN dictionary values and byte-array kernels.
 
 use bytes::Bytes;
-use memchr::memmem::Finder;
-use parquet::basic::{Encoding, Type as PhysicalType};
+use parquet::basic::Type as PhysicalType;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::decimal::check_precision;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::dtype::{DType, DecimalDType, NativeDecimalType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{BitBuffer, BitBufferMut, Buffer, BufferAllocatorRef, BufferMut};
+use vortex_buffer::{BitBuffer, Buffer, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 use super::hybrid_codes::PageValidity;
-use super::vortex_page::decode::{PageAccumulator, PageLayout, try_decode_single_plain_zero_copy};
+use super::vortex_page::PageValues;
+use super::vortex_page::decode::{PageAccumulator, PageLayout};
 
 /// Physical values only. Null slots consume no bytes.
 struct PlainByteArrays<'a> {
@@ -135,15 +135,13 @@ impl PlainDecoder {
         }
         let layout = layout
             .ok_or_else(|| vortex_err!("Unsupported Parquet dictionary ({phys:?}, {dtype})"))?;
-        let valid = PageValidity::NonNullable(n);
-        if let Some(array) = try_decode_single_plain_zero_copy(
-            allocator, layout, values, n, &valid, dtype, 0, n, None,
-        )? {
+        let page = PageValues::required(values.clone(), n);
+        if let Some(array) = page.try_borrow(layout, dtype)? {
             return Ok(array);
         }
         let mut output = PageAccumulator::new(layout, n, allocator);
-        output.append_page(values, Encoding::PLAIN, n, &valid, None, 0, n, None)?;
-        output.finish(dtype, None)
+        output.append_page(&page, None)?;
+        output.finish(dtype)
     }
 
     #[inline]
@@ -172,6 +170,22 @@ impl PlainDecoder {
         parquet::utf8::check_valid_utf8(slice).is_ok()
     }
 
+    /// A candidate only. Every prefix must match before offsets are trusted.
+    fn stride(buffer: &[u8], count: usize, check_utf8: bool) -> Option<(&[u8; 4], u32, usize)> {
+        if let Some(header) = buffer.first_chunk::<4>()
+            && let len = u32::from_le_bytes(*header)
+            && len as usize > BinaryView::MAX_INLINED_SIZE
+            && (!check_utf8 || header.is_ascii())
+            && u32::try_from(buffer.len()).is_ok()
+            && let Some(stride) = (len as usize).checked_add(4)
+            && stride.checked_mul(count) == Some(buffer.len())
+        {
+            Some((header, len, stride))
+        } else {
+            None
+        }
+    }
+
     /// A contiguous slice needs no per-row selection. Offsets still address the whole page.
     pub(super) fn append_plain_range(
         buffer: &[u8],
@@ -193,13 +207,7 @@ impl PlainDecoder {
         // Equal-length records let us issue independent loads. Check every
         // header before committing the views or the cross-page order proof.
         if start == 0
-            && let Some(header) = buffer.first_chunk::<4>()
-            && let len = u32::from_le_bytes(*header)
-            && len as usize > BinaryView::MAX_INLINED_SIZE
-            && (!check_utf8 || header.is_ascii())
-            && u32::try_from(buffer.len()).is_ok()
-            && let Some(stride) = (len as usize).checked_add(4)
-            && stride.checked_mul(count) == Some(buffer.len())
+            && let Some((header, len, stride)) = Self::stride(buffer, count, check_utf8)
         {
             let mut previous = increasing.unwrap_or_default();
             let mut ordered = increasing.is_some();
@@ -322,34 +330,108 @@ impl PlainDecoder {
         Ok(cursor.has_non_inlined)
     }
 
-    /// Appends views for the strictly increasing physical positions yielded by `indices`.
-    /// Returns `true` iff any appended view references `buffer`.
+    #[inline]
+    fn selected_spans(
+        bits: &BitBuffer,
+        mut advance: impl FnMut(usize, usize) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        let mut full = 0;
+        for (i, mut word) in bits.chunks().iter_padded().enumerate() {
+            if word == u64::MAX {
+                full += 64;
+                continue;
+            }
+            let row = 64 * i;
+            if full != 0 {
+                advance(row - full, full)?;
+                full = 0;
+            }
+            while word != 0 {
+                advance(row + word.trailing_zeros() as usize, 1)?;
+                word &= word - 1;
+            }
+        }
+        if full != 0 {
+            advance(bits.len() - full, full)?;
+        }
+        Ok(())
+    }
+
+    /// Validate across gaps first. Only invalid spans need another walk
+    /// with validation restricted to the live strings.
     pub(super) fn append_selected_views(
         buffer: &[u8],
-        indices: impl IntoIterator<Item = usize>,
+        start: usize,
+        mask: &Mask,
         buf_index: u32,
         check_utf8: bool,
         views: &mut BufferMut<BinaryView>,
     ) -> VortexResult<bool> {
-        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
-        let mut pos = 0usize;
-        for target in indices {
-            vortex_ensure!(
-                target >= pos,
-                "append_selected_views requires strictly increasing indices (got {target} < {pos})"
-            );
-            if target > pos {
-                cursor.validate_run(cursor.offset)?;
-                for _ in pos..target {
-                    cursor.advance(false)?;
-                }
-                cursor.run_start = cursor.offset;
-            }
-            views.push(cursor.next_view(buf_index)?);
-            pos = target + 1;
+        let bits = mask.to_bit_buffer();
+        let base = views.len();
+        views.reserve(mask.true_count());
+        // Equal widths break the dependency between successive offsets.
+        // Verify even skipped lengths, then gather only the selected prefixes.
+        if start == 0
+            && let Some((header, len, stride)) = Self::stride(buffer, mask.len(), check_utf8)
+            && buffer
+                .chunks_exact(stride)
+                .all(|r| r.first_chunk() == Some(header))
+            && (!check_utf8 || Self::is_valid_utf8_slice(buffer))
+        {
+            let dst = views.spare_capacity_mut();
+            let mut written = 0;
+            bits.for_each_set_index(|i| {
+                let offset = i * stride + 4;
+                let prefix = &buffer[offset..];
+                dst[written].write(BinaryView::new_ref(
+                    len,
+                    [prefix[0], prefix[1], prefix[2], prefix[3]],
+                    buf_index,
+                    u32::try_from(offset).unwrap_or(u32::MAX),
+                ));
+                written += 1;
+            });
+            // SAFETY: every slot below written was initialized above.
+            unsafe { views.set_len(base + written) };
+            return Ok(true);
         }
-        cursor.validate_run(cursor.offset)?;
-        Ok(cursor.has_non_inlined)
+        let decode = |views: &mut BufferMut<BinaryView>, include_gaps: bool| {
+            let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+            let mut pos = 0;
+            let advance = |row: usize, count: usize| -> VortexResult<()> {
+                let target = start + row;
+                if target > pos {
+                    if !include_gaps {
+                        cursor.validate_run(cursor.offset)?;
+                    }
+                    for _ in pos..target {
+                        cursor.advance(include_gaps)?;
+                    }
+                    if !include_gaps {
+                        cursor.run_start = cursor.offset;
+                    }
+                }
+                let offset = views.len();
+                for slot in &mut views.spare_capacity_mut()[..count] {
+                    slot.write(cursor.next_view(buf_index)?);
+                }
+                // SAFETY: all count slots were written before publishing.
+                unsafe { views.set_len(offset + count) };
+                pos = target + count;
+                Ok(())
+            };
+            Self::selected_spans(&bits, advance)?;
+            cursor.validate_run(cursor.offset)?;
+            Ok(cursor.has_non_inlined)
+        };
+        match decode(views, true) {
+            Err(_) if check_utf8 => {
+                views.truncate(base);
+                decode(views, false)
+            }
+            result => result,
+        }
     }
 
     /// Appends views and validity bits for strictly increasing logical rows of a nullable `PLAIN`
@@ -395,57 +477,7 @@ impl PlainDecoder {
         Ok(cursor.has_non_inlined)
     }
 
-    /// Read only the lengths, with the same bounds and UTF-8 checks as view construction.
-    pub(super) fn plain_lengths(
-        buffer: &[u8],
-        check_utf8: bool,
-        start: usize,
-        count: usize,
-        out: &mut BufferMut<u64>,
-    ) -> VortexResult<()> {
-        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
-        for _ in 0..start {
-            cursor.advance(false)?;
-        }
-        cursor.run_start = cursor.offset;
-        for _ in 0..count {
-            out.push(u64::from(cursor.advance(true)?.1));
-        }
-        cursor.validate_run(cursor.offset)
-    }
-
-    /// Search across the payload in one stream. A candidate must lie
-    /// entirely inside one value, clear of every length prefix. Resume
-    /// at the next value even if a rejected hit overlaps its first bytes.
-    pub(super) fn contains(
-        buffer: &[u8],
-        start: usize,
-        count: usize,
-        needle: &[u8],
-        negated: bool,
-        allocator: &BufferAllocatorRef,
-    ) -> VortexResult<BitBuffer> {
-        let mut cursor = PlainByteArrays::new(buffer, true);
-        for _ in 0..start {
-            cursor.advance(false)?;
-        }
-        cursor.run_start = cursor.offset;
-        let finder = Finder::new(needle);
-        let mut next = 0;
-        let mut result = BitBufferMut::with_capacity_in(count, allocator.clone());
-        for _ in 0..count {
-            let (at, _) = cursor.advance(true)?;
-            if next < at {
-                next = finder
-                    .find(&buffer[at..])
-                    .map_or(usize::MAX, |pos| at + pos);
-            }
-            result.append(negated ^ (next.saturating_add(needle.len()) <= cursor.offset));
-        }
-        cursor.validate_run(cursor.offset)?;
-        Ok(result.freeze())
-    }
-
+    #[cfg(test)]
     /// Validates UTF-8 across `present_count` `PLAIN`-encoded `BYTE_ARRAY` items in `buffer`.
     pub fn validate_plain_utf8(buffer: &[u8], present_count: usize) -> VortexResult<()> {
         let mut cursor = PlainByteArrays::new(buffer, true);

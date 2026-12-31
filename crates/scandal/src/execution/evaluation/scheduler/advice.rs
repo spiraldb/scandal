@@ -4,16 +4,6 @@ use super::*;
 use crate::query::{BoundQuery, Template};
 use vortex_mask::Mask;
 
-impl crate::condition::Condition {
-    // Neighbours share the answer. Cutting a stretch cannot split this test.
-    pub(super) fn page_test(&self) -> Option<usize> {
-        match self.input.columns[..] {
-            [col] if !self.expands && !self.is_advice() && !self.can_fail() => Some(col),
-            _ => None,
-        }
-    }
-}
-
 impl Strip {
     // An expansion and any tests sharing sources with output bind at strip
     // granularity. Independent host batches may observe later values.

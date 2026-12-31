@@ -14,7 +14,6 @@ use vortex_array::memory::MemorySessionExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure};
-use vortex_session::VortexSession;
 
 use super::{Footer, Pack, Reader, Window, streams::Column, values::Values};
 use crate::dictionary::Dictionary;
@@ -52,7 +51,6 @@ impl Split {
     ) -> Option<Self> {
         let mut binding = Binding {
             group: footer.metadata.row_group(group),
-            session: &footer.session,
             leaves,
             nodes: ancestors,
             paths: Vec::new(),
@@ -66,7 +64,6 @@ impl Split {
 
 struct Binding<'a> {
     group: &'a RowGroupMetaData,
-    session: &'a VortexSession,
     leaves: &'a [usize],
     nodes: Vec<Node>,
     paths: Vec<Leaf>,
@@ -116,11 +113,7 @@ impl Binding<'_> {
                 self.paths.push(Leaf {
                     path,
                     first: depth,
-                    values: Arc::new(Values {
-                        column,
-                        dtype,
-                        session: self.session.clone(),
-                    }),
+                    values: Arc::new(Values { column, dtype }),
                 });
             }
         }

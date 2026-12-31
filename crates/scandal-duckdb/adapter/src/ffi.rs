@@ -258,6 +258,55 @@ pub unsafe extern "C-unwind" fn duckdb_vx_project(
     true
 }
 
+/// # Safety
+/// The optimizer exclusively owns the rewritten aggregate scan.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_group_topn_key(
+    bind: *mut c_void,
+    slot: usize,
+    descending: bool,
+    nulls_first: bool,
+    limit: u64,
+    offset: u64,
+    ordinal: usize,
+) -> bool {
+    let bind = unsafe { &mut *bind.cast::<BindState>() };
+    if !bind.pinned_reader || bind.aggregate_rows().is_some() || !bind.filters.advisory.is_empty() {
+        return false;
+    }
+    let Some(expr) = bind.grouped_agg().and_then(|g| g.keys.get(slot)) else {
+        return false;
+    };
+    let (Ok(bound), Ok(expr)) = (expr.bind(&bind.dtype), expr.serialize_proto()) else {
+        return false;
+    };
+    if !(OrderKey {
+        expr: bound,
+        descending,
+        nulls_first,
+    })
+    .supported()
+    {
+        return false;
+    }
+    if ordinal == 0 {
+        bind.top_n = Some(Ranking {
+            limit,
+            offset,
+            ..Default::default()
+        });
+    }
+    let Some(top) = bind.top_n.as_mut() else {
+        return false;
+    };
+    top.keys.push(SortKey {
+        expr,
+        descending,
+        nulls_first,
+    });
+    true
+}
+
 /// Append a leading key. A short prefix retains the whole boundary bucket.
 ///
 /// # Safety

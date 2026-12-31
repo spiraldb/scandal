@@ -222,6 +222,8 @@ Declines when:
 
 ### `PushTopN`
 
+For a pushed grouped aggregate, the rule follows column projections through one final merge with unchanged grouping slots. A remaining `HAVING`, a computed projection, or a slice below the aggregate prevents this rewrite. The [grouped cutoff](../internals/runtime-filters.md#grouped-top-n) keeps boundary ties for the final merge, sort and slice.
+
 Matches a global `ORDER BY ... LIMIT k` (including `OFFSET`, folded into `fetch`) above `ScandalExec` through optional projections or coalescers ([`topk.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/exec/topk.rs)). The scan uses min/max statistics to prioritize files and row groups. When the filter cannot fail, it skips files, row groups, and pages that cannot reach the top `k` plus the offset. DataFusion keeps `SortExec` for final order.
 
 ```sql

@@ -9,8 +9,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
 use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
+use vortex_array::arrays::{StructArray, VarBinView};
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::expr::BoundExpression;
@@ -25,7 +27,7 @@ use vortex_functions::expr::{bound_dynamic_expression, is_null};
 use vortex_row::{RowEncoder, RowSortField};
 
 use crate::condition::Advice;
-use crate::plan::FloatOrder;
+use crate::plan::{BoundFieldExt, FloatOrder};
 use crate::scan::TopN;
 
 #[derive(Debug)]
@@ -103,6 +105,20 @@ impl Order {
         if !self.prune {
             return Ok(());
         }
+        self.publish_key(key, || {
+            row.batch
+                .columns
+                .iter()
+                .map(|a| a.execute_scalar(row.index, ctx))
+                .collect()
+        })
+    }
+
+    fn publish_key(
+        &self,
+        key: &[u8],
+        mut values: impl FnMut() -> VortexResult<Vec<Scalar>>,
+    ) -> VortexResult<()> {
         let mut old = self.bound.load();
         loop {
             if old.as_ref().is_some_and(|c| c.key.as_slice() <= key) {
@@ -111,12 +127,7 @@ impl Order {
             let next = Cut {
                 generation: old.as_ref().map_or(1, |c| c.generation + 1),
                 key: key.to_vec(),
-                values: row
-                    .batch
-                    .columns
-                    .iter()
-                    .map(|a| a.execute_scalar(row.index, ctx))
-                    .collect::<VortexResult<_>>()?,
+                values: values()?,
             };
             let prev = self.bound.compare_and_swap(&old, Some(Arc::new(next)));
             if old.as_ref().map(Arc::as_ptr) == prev.as_ref().map(Arc::as_ptr) {
@@ -124,6 +135,178 @@ impl Order {
             }
             old = prev;
         }
+    }
+}
+
+/// Distinct order prefixes are a lower bound on the number of qualifying
+/// groups. A repeated partial or retried batch therefore cannot fill a seat.
+pub(crate) struct GroupOrder {
+    pub order: Arc<Order>,
+    indices: Vec<usize>,
+    best: Mutex<BTreeMap<Vec<u8>, Vec<Scalar>>>,
+}
+
+impl GroupOrder {
+    pub fn bind(
+        mut request: TopN,
+        root: &DType,
+        keys: &[BoundExpression],
+    ) -> VortexResult<(Option<Arc<Self>>, Vec<Advice>)> {
+        let indices = request
+            .keys
+            .iter()
+            .map_while(|order| {
+                // The host's grouping equivalence may collapse distinct float
+                // encodings, even when its sort distinguishes them.
+                if order.expr.dtype().is_float() || !order.supported() {
+                    return None;
+                }
+                let path = order.expr.pure_field_path()?;
+                keys.iter()
+                    .position(|key| key.pure_field_path().as_ref() == Some(&path))
+            })
+            .collect::<Vec<_>>();
+        if indices.is_empty() {
+            return Ok((None, vec![]));
+        }
+        request.keys.truncate(indices.len());
+        let (order, cut) = Order::bind(request, root, true)?;
+        Ok((
+            Some(Arc::new(Self {
+                order,
+                indices,
+                best: Default::default(),
+            })),
+            cut,
+        ))
+    }
+
+    // Vortex accumulates row widths in u32 even in its size-only pass.
+    // Charge against the whole buffer before invoking either encoder pass.
+    fn observation_prefix<I: Iterator<Item = u32>>(
+        rows: usize,
+        fixed_fields: usize,
+        mut footprint: u64,
+        lengths: impl Fn(usize) -> I,
+    ) -> usize {
+        // A decimal256 plus its sentinel bounds every supported fixed field.
+        let fixed = (fixed_fields as u64).saturating_mul(33);
+        let mut remaining = u64::from(u32::MAX);
+        (0..rows)
+            .take_while(|&i| {
+                let Some(mut left) = remaining.checked_sub(fixed) else {
+                    return false;
+                };
+                for len in lengths(i) {
+                    // One sentinel, then 32-byte blocks with one marker each.
+                    // A null view may overestimate, which only shortens the prefix.
+                    let bytes = 1 + u64::from(len).div_ceil(32) * 33;
+                    if bytes > footprint || bytes > left {
+                        return false;
+                    }
+                    footprint -= bytes;
+                    left -= bytes;
+                }
+                remaining = left;
+                true
+            })
+            .count()
+    }
+
+    pub fn observe(&self, partials: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let k = self.order.k();
+        if k == 0 || partials.is_empty() {
+            return Ok(());
+        }
+        // Missing a busy worker's batch only weakens the proof. Never wait
+        // for another worker or retain the backing arrays of partial states.
+        let Some(mut best) = self.best.try_lock() else {
+            return Ok(());
+        };
+        let batch = partials.clone().execute::<StructArray>(ctx)?;
+        let columns = self
+            .indices
+            .iter()
+            .map(|&i| {
+                batch
+                    .unmasked_field(i)
+                    .clone()
+                    .execute::<Canonical>(ctx)
+                    .map(IntoArray::into_array)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let mut normalized = columns
+            .iter()
+            .map(|a| normalize(a, self.order.request.float_order, ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
+        // Dictionary values may repeat enough to exceed the encoder's u32
+        // offsets. Observe just the prefix whose variable bytes fit in the
+        // input footprint. Missing witnesses only delays pruning.
+        let variable = normalized
+            .iter()
+            .filter_map(|a| a.as_opt::<VarBinView>())
+            .collect::<Vec<_>>();
+        let n = if variable.is_empty() {
+            // No per-row sizing pass needed for fixed-width keys.
+            partials
+                .len()
+                .min(u32::MAX as usize / 33 / normalized.len())
+        } else {
+            Self::observation_prefix(
+                partials.len(),
+                normalized.len() - variable.len(),
+                partials.nbytes(),
+                |i| variable.iter().map(move |a| a.views()[i].len()),
+            )
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        if n < partials.len() {
+            for column in &mut normalized {
+                *column = column.slice(0..n)?;
+            }
+        }
+        let Ok(encoded) = self.order.spec.encode(&normalized, ctx) else {
+            return Ok(());
+        };
+        let offsets = encoded.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+        let sizes = encoded.sizes().clone().execute::<PrimitiveArray>(ctx)?;
+        let bytes = encoded.elements().clone().execute::<PrimitiveArray>(ctx)?;
+        for i in 0..n {
+            let start = offsets.as_slice::<u32>()[i] as usize;
+            let size = sizes.as_slice::<u32>()[i] as usize;
+            let key = &bytes.as_slice::<u8>()[start..start + size];
+            if best.len() as u64 == k && key >= best.last_key_value().unwrap().0.as_slice()
+                || best.contains_key(key)
+            {
+                continue;
+            }
+            let values = columns
+                .iter()
+                .map(|a| {
+                    let v = a.execute_scalar(i, ctx)?;
+                    Ok(match v.dtype() {
+                        DType::Utf8(nulls) if !v.is_null() => {
+                            Scalar::utf8(v.as_utf8().value().unwrap().to_string(), *nulls)
+                        }
+                        DType::Binary(nulls) if !v.is_null() => {
+                            Scalar::binary(v.as_binary().value().unwrap().to_vec(), *nulls)
+                        }
+                        _ => v,
+                    })
+                })
+                .collect::<VortexResult<_>>()?;
+            best.insert(key.to_vec(), values);
+            if best.len() as u64 > k {
+                best.pop_last();
+            }
+        }
+        if best.len() as u64 == k {
+            let (key, values) = best.last_key_value().unwrap();
+            self.order.publish_key(key, || Ok(values.clone()))?;
+        }
+        Ok(())
     }
 }
 
@@ -587,5 +770,78 @@ mod bench {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod grouped_tests {
+    use super::*;
+    use crate::scan::OrderKey;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::validity::Validity;
+
+    #[test]
+    fn repeated_key_width_and_batch_offsets_are_checked_before_encoding() {
+        // Simulate repeated references without allocating their payloads.
+        let prefix = |rows, copies| {
+            GroupOrder::observation_prefix(rows, 1, u64::MAX, |_| {
+                std::iter::repeat_n(64 << 20, copies)
+            })
+        };
+        assert_eq!(prefix(1, 63), 0);
+        assert_eq!(prefix(2, 62), 1);
+        assert_eq!(prefix(63, 1), 62);
+        assert_eq!(
+            GroupOrder::observation_prefix(1, 0, u64::MAX, |_| std::iter::once(u32::MAX)),
+            0
+        );
+    }
+
+    #[test]
+    fn repeated_dictionary_witnesses_share_one_detached_cut() {
+        // Expanding these codes into row keys would exceed u32 offsets.
+        let text = "z".repeat(1 << 16);
+        let entries = VarBinViewArray::from_iter_str([text.as_str()]).into_array();
+        let codes = PrimitiveArray::from_iter(std::iter::repeat_n(0u8, 1 << 16)).into_array();
+        let dict = DictArray::try_new(codes, entries.clone())
+            .unwrap()
+            .into_array();
+        let batch = StructArray::try_new(["s"].into(), vec![dict], 1 << 16, Validity::NonNullable)
+            .unwrap()
+            .into_array();
+        let key = col("s").bind(batch.dtype()).unwrap();
+        let (groups, _) = GroupOrder::bind(
+            TopN {
+                keys: vec![OrderKey {
+                    expr: key.clone(),
+                    descending: false,
+                    nulls_first: false,
+                }],
+                limit: 1,
+                offset: 0,
+                complete: true,
+                float_order: FloatOrder::Canonical,
+            },
+            batch.dtype(),
+            &[key],
+        )
+        .unwrap();
+        let groups = groups.unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+                    start.wait();
+                    groups.observe(&batch, &mut ctx).unwrap();
+                });
+            }
+        });
+        let cut = groups.order.bound.load_full().unwrap();
+        let value = cut.values[0].as_utf8().value().unwrap();
+        assert_eq!(value.as_str(), text);
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let original = entries.execute_scalar(0, &mut ctx).unwrap();
+        assert_ne!(value.as_ptr(), original.as_utf8().value().unwrap().as_ptr());
     }
 }

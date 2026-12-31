@@ -186,6 +186,18 @@ async fn topn_preserves_winner_order_across_files() {
     )
     .unwrap();
     for (query, pushed) in [
+        (
+            "SELECT k, count(*) FROM t GROUP BY k ORDER BY k DESC LIMIT 3 OFFSET 2",
+            true,
+        ),
+        (
+            "SELECT k, count(*) FROM t GROUP BY k HAVING count(*) > 1 ORDER BY k LIMIT 3",
+            false,
+        ),
+        (
+            "SELECT k, count(*) FROM t GROUP BY k ORDER BY count(*) DESC LIMIT 3",
+            false,
+        ),
         ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", true),
         ("SELECT * FROM t ORDER BY k DESC LIMIT 1025", true),
         ("SELECT * FROM t WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
@@ -326,7 +338,7 @@ async fn a_limit_on_final_groups_allows_local_reduction() {
         ),
     )
     .unwrap();
-    for order in ["", "ORDER BY k, s"] {
+    for order in ["", "ORDER BY 1, 2"] {
         let sql = format!("SELECT k, s, count(*) FROM t GROUP BY k, s {order} LIMIT 3");
         let plan = ctx
             .sql(&sql)
@@ -338,6 +350,11 @@ async fn a_limit_on_final_groups_allows_local_reduction() {
         let text = displayable(plan.as_ref()).indent(false).to_string();
         assert!(
             text.contains("emit=group_by") && text.contains("FinalPartitioned"),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("top_n=3, keys=2"),
+            !order.is_empty(),
             "{text}"
         );
         let result = collect(plan, ctx.task_ctx()).await.unwrap();

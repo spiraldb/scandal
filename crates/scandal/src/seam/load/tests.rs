@@ -141,7 +141,7 @@ fn required_failures_keep_the_kind_source_and_cause() {
             .with_store(
                 Some(Store::new(1024)),
                 Estimate::LOCAL_DISK,
-                || 0,
+                Arc::new(|| 0),
                 Default::default(),
             )
             .run(|_| reply.clone(), || unreachable!())
@@ -191,6 +191,27 @@ fn more_can_use_another_revision_but_cannot_read_an_unknown_source() -> VortexRe
 }
 
 #[test]
+fn a_read_keeps_the_load_clock_until_completion() -> VortexResult<()> {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let clock = ticks.clone();
+    let cell = Cell::read(part(0, 1, 1), |bytes| Ok(Step::Ready(bytes[0], 1)));
+    let mut load = Load::new(&cell, &new_scan_session(), &[]).with_store(
+        None,
+        Estimate::LOCAL_DISK,
+        Arc::new(move || clock.fetch_add(1, SeqCst) as u64),
+        Default::default(),
+    );
+    assert!(load.step()?.is_none());
+    let read = load.next_read().unwrap();
+    drop(load);
+    assert_eq!(ticks.load(SeqCst), 1);
+    read.complete(0, Ok(vec![42].into()));
+    assert_eq!(ticks.load(SeqCst), 2);
+    assert_eq!(Arc::strong_count(&ticks), 1);
+    Ok(())
+}
+
+#[test]
 fn dropping_a_bind_read_returns_it_to_its_load() -> VortexResult<()> {
     let cell = Cell::read(part(0, 1, 1), |bytes| Ok(Step::Ready(bytes[0], 1)));
     let mut bind = Load::new(&cell, &new_scan_session(), &objects(1));
@@ -213,7 +234,7 @@ fn a_supplied_suffix_pays_memory_but_only_the_original_trip() -> VortexResult<()
     let mut load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {}).with_link(
         None,
         link.clone(),
-        || panic!("unexpected trip"),
+        Arc::new(|| panic!("unexpected trip")),
         Default::default(),
     );
     load.supply(suffix, vec![3, 4].into());
@@ -223,6 +244,27 @@ fn a_supplied_suffix_pays_memory_but_only_the_original_trip() -> VortexResult<()
     assert_eq!(bank.drawn(), 2);
     drop(view);
     assert_eq!(bank.drawn(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_failed_read_is_visible_when_its_refund_wakes_a_waiter() -> VortexResult<()> {
+    let cell = Cell::read(part(0, 0, 1), |_| Ok(Step::Ready((), 0)));
+    let bank = Memory::new(1);
+    let mut load = Load::with_bank(&cell, &new_scan_session(), &[], bank.clone(), || {});
+    assert!(load.step()?.is_none());
+    let read = load.next_read().unwrap();
+    let io = load.io.clone();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = wakes.clone();
+    let waiter: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let requests = io.try_lock().expect("refund under the requests lock");
+        assert!(requests.flying.is_empty() && requests.completed[0].1.is_err());
+        count.fetch_add(1, SeqCst);
+    });
+    assert!(!bank.available_or_wait(&waiter));
+    read.complete(0, Err(vortex_err!("read failed")));
+    assert_eq!(wakes.load(SeqCst), 1);
     Ok(())
 }
 
@@ -289,7 +331,7 @@ fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> Vort
             .with_store(
                 Some(store.clone()),
                 Estimate::LOCAL_DISK,
-                || 0,
+                Arc::new(|| 0),
                 Default::default(),
             )
             .run(
@@ -330,7 +372,7 @@ fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> Vortex
         .with_store(
             Some(store.clone()),
             Estimate::LOCAL_DISK,
-            || 0,
+            Arc::new(|| 0),
             Default::default(),
         )
     };
@@ -354,7 +396,7 @@ fn pinned_load_issues_the_revision_it_uses_for_reuse() -> VortexResult<()> {
     let mut load = Load::new(&root, &new_scan_session(), &[]).with_store(
         None,
         Estimate::LOCAL_DISK,
-        || 0,
+        Arc::new(|| 0),
         files.pinned.clone(),
     );
     assert!(load.step()?.is_none());

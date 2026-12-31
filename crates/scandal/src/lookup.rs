@@ -49,6 +49,30 @@ fn resume<A: Send + Sync + 'static, T>(
 }
 
 impl<T> Lookup<T> {
+    /// Transform the final result while preserving the host's questions.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U + Send + 'static) -> Lookup<U>
+    where
+        T: 'static,
+        U: 'static,
+    {
+        match self {
+            Self::Ready(value) => Lookup::Ready(f(value)),
+            Self::List(path, next) => Lookup::List(path, Box::new(move |a| Ok(next(a)?.map(f)))),
+            Self::Sizes(paths, next) => {
+                Lookup::Sizes(paths, Box::new(move |a| Ok(next(a)?.map(f))))
+            }
+            Self::Whole(path, parse, next) => {
+                Lookup::Whole(path, parse, Box::new(move |a| Ok(next(a)?.map(f))))
+            }
+            Self::Read(paths, cell, next, immutable) => Lookup::Read(
+                paths,
+                cell,
+                Box::new(move |a| Ok(next(a)?.map(f))),
+                immutable,
+            ),
+        }
+    }
+
     pub fn list(
         path: String,
         next: impl FnOnce(Vec<Entry>) -> VortexResult<Self> + Send + 'static,

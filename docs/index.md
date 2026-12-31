@@ -85,7 +85,7 @@ loop {
 }
 ```
 
-This is enough for one thread with blocking reads. An engine with more threads gives each of them a worker, and wakes them as reads complete. DuckDB's morsel-driven pipelines, DataFusion's streams on Tokio and Polars' streaming engine all run the same scan in this way. Batches are Vortex arrays, which export to Arrow. A C API for engines that aren't written in Rust is planned.
+This is enough for one thread with blocking reads. An engine with more threads gives each of them a worker, and wakes them as reads complete. DuckDB's morsel-driven pipelines, DataFusion's streams on Tokio and Polars' streaming engine all run the same scan in this way. Batches are Vortex arrays, which export to Arrow. The [C API](https://github.com/spiraldb/scandal/tree/develop/crates/scandal-c) offers the same scans, filters, aggregates and table formats to engines written in other languages, and is still experimental.
 
 The query can be as simple as a list of columns. Filters that an engine can't translate stay in the engine, and aggregates, Top-N, join filters and `UNNEST` can be handed over one at a time. Our integrations with DataFusion and DuckDB hand over nearly everything, and are 10,000 and 20,000 lines as a result. A first version needs very little of that, and can run beside the readers an engine already has until it replaces them. [Embed it in an engine](extend/engine.md) starts from the loop above.
 
@@ -97,19 +97,19 @@ Table 3 compares whole queries in the same host, with the existing integration a
 
 | Existing integration | TPC-H SF10 | TPC-DS SF10 | ClickBench 100M |
 | --- | ---: | ---: | ---: |
-| Iceberg Rust, DataFusion | 10.3 | – | 6.7 |
-| Lance, DataFusion | 3.4 | – | – |
-| `delta-rs`, DataFusion | 2.9 | – | – |
-| Lance, DuckDB | 1.6 | – | – |
+| Iceberg Rust, DataFusion | 11.0 | – | 6.7 |
+| Lance, DataFusion | 3.5 | – | – |
+| `delta-rs`, DataFusion | 3.0 | – | – |
+| Lance, DuckDB | 1.9 | – | – |
 | Vortex, DuckDB | 1.5 | 1.5 | 1.4 |
-| Vortex, DataFusion | 1.4 | 1.4 | 1.7 |
-| Parquet, DataFusion | 1.3 | 1.7 | 1.5 |
-| Parquet, DuckDB | 1.1 | 1.2 | 1.3 |
-| Parquet, Polars | 0.8 | – | – |
+| Vortex, DataFusion | 1.4 | 1.4 | 1.8 |
+| Parquet, DataFusion | 1.3 | 1.7 | 1.6 |
+| Parquet, DuckDB | 1.1 | 1.2 | 1.5 |
+| Parquet, Polars | 0.9 | – | – |
 
 *Table 3. Speedup in elapsed time, as the geometric mean over queries, with 8 workers and files in the local page cache. Iceberg, Lance and `delta-rs` run on the DataFusion versions they support, which are older than ours.*
 
-These are times for queries, and include the work that ScanDAL takes over from the engine, such as aggregates. Of the 829 individual comparisons behind these and one further Iceberg layout, 736 favour ScanDAL by more than 3% and 55 the existing reader. Polars' own Parquet reader won all 22 of its queries. TPC-DS Q72 on DuckDB takes 2.4 times as long with ScanDAL as without. [Benchmarks](reference/benchmarks.md) has every query and the method.
+These are times for queries, and include the work that ScanDAL takes over from the engine, such as aggregates. Of the 824 individual comparisons behind these and one further Iceberg layout, 739 favour ScanDAL by more than 3% and 50 the existing reader. Polars' own Parquet reader won 17 of its 22 queries. TPC-DS Q72 on DuckDB takes up to 2.7 times as long with ScanDAL as without. [Benchmarks](reference/benchmarks.md) has every query and the method.
 
 ## What is shared
 

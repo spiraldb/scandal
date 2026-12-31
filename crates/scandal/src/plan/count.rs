@@ -67,6 +67,10 @@ impl Plan {
         vortex_ensure!(row_ends.len() == counts.len(), "missing file count");
         let mut start = 0;
         for (c, &end) in counts.iter().zip(row_ends.iter()) {
+            vortex_ensure!(
+                c.lower <= c.upper && c.upper <= c.physical,
+                "invalid file count bounds"
+            );
             vortex_ensure!(c.physical <= end - start, "file exceeds address slot");
             start = end;
         }

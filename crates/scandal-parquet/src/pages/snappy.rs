@@ -1,11 +1,8 @@
-//! Zero-memset raw Snappy decompressor writing directly into `Vec<u8>` spare capacity.
-//!
-//! Avoids `parquet::compression::SnappyCodec`'s `output_buf.resize(offset + len, 0)` zero-fill
-//! before decompression by decoding directly into `&mut [MaybeUninit<u8>]` and calling
-//! `Vec::set_len` only after the exact declared byte count has been written.
+//! Decode directly into the spare capacity of the page buffer.
 
 use std::mem::MaybeUninit;
 use std::ptr;
+use vortex_buffer::BufferMut;
 
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
@@ -49,7 +46,7 @@ const WORD_MASK: [usize; 5] = [0, 0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF];
 /// that every byte of `expected_len` is written before advancing `output.len()`.
 pub(crate) fn decompress_into(
     input: &[u8],
-    output: &mut Vec<u8>,
+    output: &mut BufferMut<u8>,
     expected_len: usize,
 ) -> VortexResult<()> {
     vortex_ensure!(!input.is_empty(), "Empty Snappy input");
@@ -268,6 +265,7 @@ fn decode_body(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> VortexResult<()> {
 mod tests {
     use parquet::basic::Compression;
     use parquet::compression::{CodecOptionsBuilder, create_codec};
+    use vortex_buffer::BufferMut;
     use vortex_error::{VortexResult, vortex_err};
 
     use super::decompress_into;
@@ -316,7 +314,7 @@ mod tests {
             let compressed = compress_snappy(case)?;
             // Test with non-empty prefix (DataPageV2 levels prefix!) as well as empty output.
             for prefix in [&[][..], &[1u8, 2, 3, 4, 5][..]] {
-                let mut out = Vec::with_capacity(prefix.len() + case.len() + 32);
+                let mut out = BufferMut::with_capacity(prefix.len() + case.len() + 32);
                 out.extend_from_slice(prefix);
                 decompress_into(&compressed, &mut out, case.len())?;
                 assert_eq!(&out[..prefix.len()], prefix);
@@ -328,7 +326,7 @@ mod tests {
 
     #[test]
     fn snappy_rejects_corrupt_inputs() {
-        let mut out = Vec::new();
+        let mut out = BufferMut::empty();
         // Empty input
         assert!(decompress_into(&[], &mut out, 0).is_err());
         // Header mismatch

@@ -1,6 +1,6 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
-use crate::destination::{Column, Packed};
+use crate::destination::Column;
 use crate::kernel::FILTER_SLACK_BYTES;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
@@ -10,7 +10,7 @@ use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd}
 use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
 use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
 use vortex_array::stats::{Stat, StatsProviderExt};
-use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBufferMut};
+use vortex_buffer::{Alignment, ByteBufferMut};
 
 /// Share boundary values and cut only the piecewise run indices.
 pub(crate) fn split_runs(
@@ -19,7 +19,7 @@ pub(crate) fn split_runs(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     let Some(runs) = array.as_opt::<RunEnd>() else {
-        return prepare_packed(array, ctx);
+        return Ok(());
     };
     // Group integers directly. For projections expand just the run
     // numbers once, sharing the values across all output batches.
@@ -34,18 +34,15 @@ pub(crate) fn split_runs(
     Ok(())
 }
 
-/// A page used for both comparison and export, or split over several
-/// vectors, must resume without restarting a packed decoder.
-pub(crate) fn prepare_packed(array: &mut ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-    if array.is::<Packed>()
-        || (array.is::<Chunked>()
-            && array
-                .depth_first_traversal()
-                .any(|part| part.is::<Packed>()))
-    {
-        *array = array.clone().execute::<Canonical>(ctx)?.into_array();
-    }
-    Ok(())
+/// Keep the shared domain and walk a stream of indices once before
+/// independent consumers take their slices.
+fn selected_codes(
+    dict: vortex_array::ArrayView<'_, Dict>,
+    rows: vortex_mask::Mask,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let codes = dict.codes().filter(rows)?.execute::<PrimitiveArray>(ctx)?;
+    Ok(DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array())
 }
 
 /// A page serving several vectors can retain its prepared representation.
@@ -60,12 +57,18 @@ pub(crate) fn selected(
     let compact = if let Some(batch) = batch {
         // One or more workers will export several vectors from this page.
         // Resolve encoded strings once before any worker takes a slice.
-        if wanted.len() <= batch
-            || !matches!(
-                array.dtype(),
-                DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
-            )
-            || array.is_canonical()
+        if wanted.len() <= batch {
+            return Ok(None);
+        }
+        if let Some(dict) = array.as_opt::<Dict>()
+            && !dict.codes().is_canonical()
+        {
+            return selected_codes(dict, under.subset_positional_mask(wanted), ctx).map(Some);
+        }
+        if !matches!(
+            array.dtype(),
+            DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
+        ) || array.is_canonical()
             || array.is::<Constant>()
             || array.is::<Chunked>()
         {
@@ -83,13 +86,14 @@ pub(crate) fn selected(
         let mask = under.subset_positional_mask(wanted);
         // Preserve the domain for subsequent tests and dictionary export
         // when there is still at least one row per entry.
-        if let Some(dict) = array.as_opt::<Dict>()
-            && dict.values().len() as u64 <= wanted.len()
-        {
-            let codes = dict.codes().filter(mask)?.execute::<PrimitiveArray>(ctx)?;
-            return Ok(Some(
-                DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array(),
-            ));
+        if let Some(dict) = array.as_opt::<Dict>() {
+            let small = dict.values().len() as u64 <= wanted.len();
+            let compact = selected_codes(dict, mask, ctx)?;
+            return Ok(Some(if small {
+                compact
+            } else {
+                compact.execute::<Canonical>(ctx)?.into_array()
+            }));
         }
         // A contiguous filter can be a view pinning the entire page.
         // Gather that run explicitly. Otherwise pass the bitmap through.
@@ -148,7 +152,7 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         let encoded = logical.is_some_and(|n| visible < n as u64);
         let packed = if !encoded
             && (field.is::<Chunked>() || field.is::<Dict>())
-            && let Some(out) = Column(field, ctx.allocator()).native()
+            && let Some(out) = Column(field, ctx).native()
         {
             out?
         } else {
@@ -176,38 +180,25 @@ pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
     detach(array, ctx, Detach::Canonical)
 }
 
-/// Import values from a decoder that has no allocator hook. ScanDAL-owned
-/// decoders allocate directly in the session and never need this copy.
-pub fn import_array(array: ArrayRef, ctx: &ExecutionCtx) -> VortexResult<ArrayRef> {
-    if ctx.allocator().ptr_eq(BufferAllocatorRef::static_ref()) {
-        return Ok(array);
-    }
-    detach(array, &mut ctx.clone(), Detach::Import)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Detach {
     Canonical,
     Encoded,
-    Import,
 }
 
 fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult<ArrayRef> {
-    // Constants (including all-null validity) serialize an inline scalar
-    // on demand. There is no backing buffer to replace.
-    if mode != Detach::Canonical && array.is::<Constant>() {
-        return Ok(array);
-    }
-    let mut array = match array.dtype() {
-        _ if mode != Detach::Canonical => array,
-        DType::Utf8(_) | DType::Binary(_) => array
+    let mut array = match (mode, array.dtype()) {
+        // Constants serialize an inline scalar on demand.
+        (Detach::Encoded, _) if array.is::<Constant>() => return Ok(array),
+        (Detach::Encoded, _) => array,
+        (Detach::Canonical, DType::Utf8(_) | DType::Binary(_)) => array
             .execute::<VarBinViewArray>(ctx)?
             .compact_buffers(ctx)?
             .into_array(),
-        DType::List(..) => {
+        (Detach::Canonical, DType::List(..)) => {
             list_from_list_view(array.execute::<ListViewArray>(ctx)?, ctx)?.into_array()
         }
-        _ => array.execute::<Canonical>(ctx)?.into_array(),
+        (Detach::Canonical, _) => array.execute::<Canonical>(ctx)?.into_array(),
     };
     if !array.slots().is_empty() {
         let children = array
@@ -245,7 +236,7 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult
         } else {
             bytes.len().saturating_add(padding + FILTER_SLACK_BYTES)
         };
-        if mode == Detach::Import || bytes.backing_capacity() > detached {
+        if bytes.backing_capacity() > detached {
             *b = vortex_array::buffer::BufferHandle::new_host(
                 ByteBufferMut::copy_from_aligned_in(
                     bytes.as_slice(),

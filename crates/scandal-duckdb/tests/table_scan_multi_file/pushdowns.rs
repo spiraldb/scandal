@@ -151,6 +151,7 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
         "CREATE TABLE native AS \
          SELECT i::BIGINT AS id, \
                 (i % 7)::INTEGER AS other, \
+                ('long search phrase ' || (i % 23)::VARCHAR) AS phrase, \
                 CASE WHEN i % 100 = 0 THEN NULL ELSE (i * 0.5)::DOUBLE END AS val \
          FROM range(30000) t(i)",
     )?;
@@ -163,6 +164,22 @@ fn topk_zone_order_hint_and_null_order_parity() -> VortexResult<()> {
             ))?;
         }
         let source = format!("scandal_{format}('{path}/tk_*.{format}')");
+
+        let grouped = "SELECT other, count(*) FROM {t} WHERE id > 10 GROUP BY other ORDER BY other DESC LIMIT 2 OFFSET 1";
+        let explain = format!("EXPLAIN (FORMAT JSON) {}", grouped.replace("{t}", &source));
+        let plan = format!("{:?}", rows(&conn, &explain)?);
+        assert!(plan.contains("2 + 1, 1 keys"), "{plan}");
+        assert_same(&conn, &source, grouped)?;
+        let c17 = "SELECT id, phrase, count(*) FROM {t} GROUP BY id, phrase ORDER BY 1, 2 LIMIT 10";
+        let explain = format!("EXPLAIN (FORMAT JSON) {}", c17.replace("{t}", &source));
+        let plan = format!("{:?}", rows(&conn, &explain)?);
+        assert!(plan.contains("10 + 0, 2 keys"), "{plan}");
+        assert_same(&conn, &source, c17)?;
+        assert_same(
+            &conn,
+            &source,
+            "SELECT other, count(*) FROM {t} GROUP BY other HAVING count(*) < 4286 ORDER BY other LIMIT 2",
+        )?;
 
         for query in [
             "SELECT id, val FROM {t} ORDER BY val ASC NULLS FIRST, id ASC LIMIT 5",
@@ -300,6 +317,8 @@ fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
             "method ILIKE 'g%t'",
             "NOT (method ILIKE 'g%t')",
             "NOT (x IS NULL)",
+            "CAST(x AS TINYINT) = 1",
+            "NOT (CAST(x AS TINYINT) = 1)",
             "x = 1 OR method ILIKE 'g%t'",
             "id % 3 = 1 AND x = 1",
             "CAST(number AS TINYINT) < 0 AND method = 'GET'",
@@ -313,6 +332,12 @@ fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
             for metric in ["files_excluded: 2 ", "reads: 0 ", "rows_delivered: 0 "] {
                 assert!(plan.as_str().contains(metric), "{sql}: {}", plan.as_str());
             }
+        }
+        // DuckDB evaluates the first argument before the second can supply NULL.
+        for table in ["native", &source] {
+            let sql = format!("SELECT id FROM {table} WHERE CAST(number AS TINYINT) + x = 1");
+            let error = rows(&conn, &sql).unwrap_err().to_string();
+            assert!(error.contains("Conversion Error"), "{sql}: {error}");
         }
         for filter in [
             "x IS NULL",
@@ -328,5 +353,54 @@ fn all_null_files_are_excluded_from_the_footer() -> VortexResult<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn mixed_distinct_rewrites_each_filter_term_before_pushdown() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query(
+        "CREATE TABLE native AS SELECT i::DECIMAL(7,2) AS price, i::VARCHAR AS phone, \
+         i AS id FROM range(300) t(i)",
+    )?;
+    let file = dir.path().join("terms.parquet");
+    conn.query(&format!(
+        "COPY native TO '{}' (FORMAT PARQUET)",
+        file.display()
+    ))?;
+    let source = format!("scandal_parquet('{}')", file.display());
+    let explain = |query: &str| -> VortexResult<String> {
+        let sql = format!("EXPLAIN (FORMAT JSON) {}", query.replace("{t}", &source));
+        Ok(format!("{:?}", rows(&conn, &sql)?))
+    };
+    let query = "SELECT avg(price), count(DISTINCT price) FROM {t} \
+                 WHERE price BETWEEN 122 AND 122 + 10 OR substring(phone,1,2) IN ('13','31','42')";
+    let plan = explain(query)?;
+    assert!(
+        plan.contains("Grouped Keys") && plan.contains("decimal128(13200"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("scandal.duckdb.scalar")
+            && plan.contains(" IN (")
+            && !plan.contains("in_list"),
+        "{plan}"
+    );
+    assert_same(&conn, &source, query)?;
+    let measure = "SELECT sum(CASE WHEN id < 100 THEN length(phone) ELSE length(reverse(phone)) END), \
+                   count(DISTINCT price) FROM {t}";
+    let plan = explain(measure)?;
+    assert_eq!(plan.matches("scandal.duckdb.scalar").count(), 1, "{plan}");
+    assert!(plan.contains("opts=CASE"), "{plan}");
+    assert_same(&conn, &source, measure)?;
+    assert_same(
+        &conn,
+        &source,
+        "SELECT count(*), count(DISTINCT price) FROM {t} \
+         WHERE id < 120 + 8 AND CAST(id AS TINYINT) > 0",
+    )?;
     Ok(())
 }

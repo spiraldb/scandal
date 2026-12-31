@@ -657,13 +657,9 @@ impl<'a, W> Arrived<'a, W> {
                         codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
                 }
-                if let Some(array) = crate::destination::Packed::bind(&codes, &dict.array)? {
-                    Some(array)
-                } else {
-                    let selected = dict.select(dict.checked(codes, ctx)?)?;
-                    self.dictionary.set(Some(dict));
-                    Some(selected)
-                }
+                let selected = dict.bind(codes, ctx)?;
+                self.dictionary.set(Some(dict));
+                Some(selected)
             }
             Shape::Validity { .. } => {
                 let span = RowSet::from_range(*base..*base + plan.rows());
@@ -714,24 +710,16 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first
-                    .codec()
-                    .decode_projected(&pieces, wanted.decode, ctx)?;
+                let array = first.codec().decode_erased(&pieces, ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(
-                    if anywhere
-                        || matches!(wanted.decode, plan::Decode::Bytes)
-                        || wanted.validity_only
-                        || array.is::<crate::destination::Packed>()
-                    {
-                        array
-                    } else {
-                        array.execute::<Canonical>(ctx)?.into_array()
-                    },
-                )
+                Some(if anywhere || wanted.validity_only {
+                    array
+                } else {
+                    array.execute::<Canonical>(ctx)?.into_array()
+                })
             }
             Shape::List { .. } => self.lists(plan, *base, rows, wanted, ctx)?,
             Shape::Struct { .. } => self.fields(plan, *base, rows, wanted, ctx)?,

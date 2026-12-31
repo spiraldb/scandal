@@ -220,6 +220,12 @@ binaries unchanged. Use a new log after rebuilding or correcting an answer.
 An interrupted final line is discarded. Failed processes are logged and
 retried on resume. Mismatches stop publication and remain visible on resume.
 
+`--baselines FILE` takes the other readers' samples from the log of an earlier
+run and measures only ScanDAL, still comparing the answers. The baselines stay
+valid until their version, the data or the machine changes. Measure one suite
+with both sides again to see how far the machine has drifted, and name the date
+of the baselines in the run notes.
+
 `--records FILE` writes a standalone results document, replacing FILE.
 It also works on a completed log without rerunning queries. Vortex prints
 both comparisons and exports V2 because the site accepts one baseline per

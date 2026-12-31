@@ -9,11 +9,11 @@ use lance_encoding::compression::BlockDecompressor;
 #[cfg(test)]
 use lance_encoding::data::VariableWidthBlock;
 use lance_encoding::data::{DataBlock, FixedWidthDataBlock};
-use scandal::session::import_array;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::dtype::DType;
 #[cfg(test)]
 use vortex_array::dtype::PType;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::{Alignment, Buffer as TypedBuffer, ByteBuffer};
@@ -22,6 +22,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::external;
+use crate::page::Pages;
 
 /// Nulls are made only when there is one.
 #[derive(Default)]
@@ -85,9 +86,39 @@ pub(crate) fn raw_levels(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-/// Lance is on another release of Arrow. The bytes are shared, not copied.
-fn buffer(bytes: LanceBuffer) -> Buffer {
-    Buffer::from(Bytes::from_owner(bytes))
+// Bytes carries the visible length across the Arrow version boundary.
+// Release a larger backing allocation while its capacity is still known.
+fn resident(bytes: Bytes, capacity: usize, session: &VortexSession) -> Bytes {
+    let padding = Alignment::DEFAULT_ALIGNMENT.as_usize();
+    if capacity > bytes.len().saturating_add(padding) {
+        session.allocator().copy_from(&bytes).freeze().into_bytes()
+    } else {
+        bytes
+    }
+}
+
+impl Pages {
+    /// Stored values can borrow their input from a coalesced read.
+    pub(crate) fn resident(&self, bytes: &ByteBuffer) -> Bytes {
+        resident(
+            bytes.clone().into_bytes(),
+            bytes.backing_capacity(),
+            &self.session,
+        )
+    }
+}
+
+fn payload(bytes: LanceBuffer, session: &VortexSession) -> Bytes {
+    let mut buffer = bytes.into_buffer();
+    // A mini-block builder may reserve a whole page for a few rows.
+    // Unique allocations can shrink in place. Shared slices cannot.
+    buffer.shrink_to_fit();
+    let capacity = buffer.capacity();
+    resident(
+        Bytes::from_owner(LanceBuffer::from(buffer)),
+        capacity,
+        session,
+    )
 }
 
 fn data(
@@ -95,7 +126,9 @@ fn data(
     dtype: &DataType,
     len: usize,
     nulls: Option<NullBuffer>,
+    session: &VortexSession,
 ) -> VortexResult<ArrayData> {
+    let buffer = |bytes| Buffer::from(payload(bytes, session));
     let array = ArrayData::builder(dtype.clone())
         .len(len)
         .nulls(nulls.clone())
@@ -109,7 +142,7 @@ fn data(
             );
             let mut array = array;
             for (child, field) in block.children.into_iter().zip(fields) {
-                array = array.add_child_data(data(child, field.data_type(), len, None)?);
+                array = array.add_child_data(data(child, field.data_type(), len, None, session)?);
             }
             array
         }
@@ -119,6 +152,7 @@ fn data(
                 item.data_type(),
                 len * *size as usize,
                 None,
+                session,
             )?),
         // Only elements of vectors have their nulls with them.
         (DataBlock::AllNull(_), _) if nulls.is_none() => {
@@ -130,7 +164,7 @@ fn data(
                 "Lance validity does not cover {len} values"
             );
             let nulls = NullBuffer::new(BooleanBuffer::new(buffer(values.nulls), 0, len));
-            return data(*values.data, dtype, len, Some(nulls));
+            return data(*values.data, dtype, len, Some(nulls), session);
         }
         // Pages of large values are made of whole bytes.
         (DataBlock::FixedWidth(values), DataType::Boolean) if values.bits_per_value == 8 => {
@@ -188,7 +222,6 @@ pub(crate) fn array(
             .is_none_or(|nulls| field.is_nullable() && nulls.len() == len),
         "{len} Lance values without that many levels"
     );
-    let mut ctx = session.create_execution_ctx();
     let array = match block {
         DataBlock::AllNull(_) => new_null_array(field.data_type(), len),
         // Let the destination validate the offsets and UTF-8 together on the
@@ -204,7 +237,7 @@ pub(crate) fn array(
                     && (len + 1).checked_mul(width) == Some(values.offsets.len()),
                 "invalid Lance string offsets"
             );
-            let offsets = ByteBuffer::from(Bytes::from_owner(values.offsets));
+            let offsets = ByteBuffer::from(payload(values.offsets, session));
             let offsets = if wide {
                 TypedBuffer::<i64>::from_byte_buffer(offsets.aligned(Alignment::of::<i64>()))
                     .into_array()
@@ -215,12 +248,12 @@ pub(crate) fn array(
             let validity = vortex_arrow::convert::nulls(nulls.as_ref(), field.is_nullable())?;
             let strings = VarBinArray::try_new(
                 offsets,
-                ByteBuffer::from(Bytes::from_owner(values.data)),
+                ByteBuffer::from(payload(values.data, session)),
                 DType::Utf8(validity.nullability()),
                 validity,
-                &mut ctx,
+                &mut session.create_execution_ctx(),
             )?;
-            return import_array(strings.into_array(), &ctx);
+            return Ok(strings.into_array());
         }
         block => {
             vortex_ensure!(
@@ -228,14 +261,14 @@ pub(crate) fn array(
                 "{} Lance values, not {len}",
                 block.num_values()
             );
-            make_array(data(block, field.data_type(), len, nulls)?)
+            make_array(data(block, field.data_type(), len, nulls, session)?)
         }
     };
     vortex_ensure!(
         field.is_nullable() || array.null_count() == 0,
         "null in a required Lance column"
     );
-    import_array(session.arrow().from_arrow_array(array, field)?, &ctx)
+    session.arrow().from_arrow_array(array, field)
 }
 
 /// Preserve the decoded width of page indices.
@@ -318,4 +351,22 @@ fn dictionary_selection_keeps_index_width() {
         assert_eq!(result.len(), 1);
         assert_eq!(result.dtype(), &DType::Primitive(ptype, true.into()));
     }
+}
+
+#[test]
+fn nested_values_release_the_chunk_holding_their_levels() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let chunk = Bytes::from(vec![42u8; 65536]);
+    let values = LanceBuffer::from_bytes(chunk.clone(), 1).slice_with_length(chunk.len() - 8, 8);
+    let block = DataBlock::FixedWidth(FixedWidthDataBlock {
+        data: values,
+        bits_per_value: 8,
+        num_values: 8,
+        block_info: Default::default(),
+    });
+    let field = Field::new("item", DataType::UInt8, false);
+    let result = array(block, &field, 8, None, &session)?;
+    assert!(chunk.is_unique());
+    assert_eq!(result.buffer_handles()[0].as_host().as_slice(), &[42; 8]);
+    Ok(())
 }

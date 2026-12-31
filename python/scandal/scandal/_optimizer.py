@@ -185,7 +185,7 @@ def _measure_argument(v, agg):
     return _expr(v, i)
 
 
-def _aggregate(v, node, schema):
+def _aggregate(v, node, schema, top=None):
     keys = []
     if isinstance(node, ir.GroupBy):
         opts = node.options
@@ -236,7 +236,18 @@ def _aggregate(v, node, schema):
         finish.append(value.alias(agg.output_name))
     if not keys and not finish:
         raise Unsupported
-    frame = _batches(_prepare(v, node.input, {"Aggregate": dict(keys=keys, measures=measures)}))
+    request = dict(keys=keys, measures=measures)
+    if top is not None:
+        # Sort names refer to the final aggregate. Bind them to input keys.
+        inputs = {key.output_name: expr for key, expr in zip(node.keys, keys, strict=True)}
+        prefix = []
+        for expr, desc, last in top["keys"]:
+            if expr.get("Column") not in inputs:
+                break
+            prefix.append((inputs[expr["Column"]], desc, last))
+        if prefix:
+            request["wanted"] = {"Top": dict(top, keys=prefix)}
+    frame = _batches(_prepare(v, node.input, {"Aggregate": request}))
     if not keys:
         return frame.select(finish)
     groups = [pl.col(f"k{i}").alias(key.output_name) for i, key in enumerate(node.keys)]
@@ -378,9 +389,13 @@ def _rewrite(v, *, top_only=False):
         try:
             frame = _batches(_rows(v, node.input, schema, {"Top": top}))
         except Unsupported:
-            if top_only:
-                raise
             v.set_node(node.input)
-            frame = _rewrite(v)
+            child = v.view_current_node()
+            if isinstance(child, ir.GroupBy) and all("Column" in e for e in expressions):
+                frame = _aggregate(v, child, v.get_schema(), top)
+            elif top_only:
+                raise
+            else:
+                frame = _rewrite(v)
     frame = frame.sort(names, descending=descending, nulls_last=last, maintain_order=stable)
     return frame if node.slice is None else frame.slice(offset, limit)

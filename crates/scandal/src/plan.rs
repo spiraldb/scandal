@@ -393,6 +393,7 @@ impl Retained {
 /// Rows are addresses. A dense node has a record at every address. A node with no shape above the
 /// struct level may overstate its rows, and its refinement says how many there are. The addresses
 /// between that and what it stated hold none.
+#[derive(Clone)]
 pub struct Plan<const ROWS: bool = true> {
     rows: u64,
     dtype: DType,
@@ -410,6 +411,7 @@ pub struct Plan<const ROWS: bool = true> {
 /// Fields and all their descendants, including refinements, cannot carry deletes.
 pub type ColumnPlan = Plan<false>;
 
+#[derive(Clone)]
 pub enum Shape<const ROWS: bool> {
     Dict {
         codes: Arc<ColumnPlan>,
@@ -528,14 +530,6 @@ pub trait ErasedCodec: Any + Send + Sync {
         &self,
         run: &[Piece<Opened, RowSet>],
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        self.decode_projected(run, Decode::default(), ctx)
-    }
-    fn decode_projected(
-        &self,
-        run: &[Piece<Opened, RowSet>],
-        decode: Decode,
-        ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef>;
 }
 
@@ -593,29 +587,9 @@ pub trait Codec: Send + Sync + 'static {
 pub type Bound<'a, R> = <R as Requests>::Bound<'a>;
 pub type Opening<C> = Step<<C as Codec>::Opened, <<C as Codec>::Inputs as Requests>::More>;
 
-/// Work the consumer can perform directly on the page.
-#[derive(Clone, Copy, Default)]
-pub enum Decode {
-    #[default]
-    Default,
-    Bytes,
-    Projected,
-    Values,
-}
-pub struct Run<'a, T>(&'a [Piece<Opened, RowSet>], PhantomData<T>, Decode);
+pub struct Run<'a, T>(&'a [Piece<Opened, RowSet>], PhantomData<T>);
 
 impl<'a, T: 'static> Run<'a, T> {
-    /// A byte length or pattern test can use page bytes. A codec may retain its
-    /// original bytes to answer that expression, but must still support all reads.
-    pub fn reads_page_bytes(&self) -> bool {
-        matches!(self.2, Decode::Bytes)
-    }
-
-    /// The consumer accepts deferred output until it supplies a destination.
-    pub fn projected(&self) -> bool {
-        matches!(self.2, Decode::Projected | Decode::Values)
-    }
-
     pub fn selected(&self) -> usize {
         self.0.iter().map(|piece| piece.mask.len() as usize).sum()
     }
@@ -683,13 +657,12 @@ impl<C: Codec> ErasedCodec for C {
             },
         )
     }
-    fn decode_projected(
+    fn decode_erased(
         &self,
         run: &[Piece<Opened, RowSet>],
-        decode: Decode,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let array = self.decode(Run(run, PhantomData, decode), ctx)?;
+        let array = self.decode(Run(run, PhantomData), ctx)?;
         let expected = self.dtype();
         vortex_ensure!(
             array.dtype() == &expected,
@@ -735,13 +708,12 @@ impl ErasedCodec for Whole {
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.array.erase().parse(inputs)
     }
-    fn decode_projected(
+    fn decode_erased(
         &self,
         run: &[Piece<Opened, RowSet>],
-        decode: Decode,
         _: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let run = Run(run, PhantomData::<ArrayRef>, decode);
+        let run = Run(run, PhantomData::<ArrayRef>);
         let mut pieces = run.iter();
         let select = |piece: Piece<&ArrayRef>| {
             let array = piece

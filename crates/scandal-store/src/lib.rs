@@ -628,19 +628,15 @@ impl Files {
         alignment: Alignment,
     ) -> VortexResult<ByteBuffer> {
         let len = usize::try_from(result.range.end - result.range.start)?;
-        let bytes = if self.6.ptr_eq(BufferAllocatorRef::static_ref()) {
-            ByteBuffer::from(result.bytes().await.map_err(|e| url.error(e))?).aligned(alignment)
-        } else {
-            let mut body = result.into_stream();
-            let mut out = ByteBufferMut::with_capacity_aligned_in(len, alignment, self.6.clone());
-            while let Some(chunk) = body.try_next().await.map_err(|e| url.error(e))? {
-                if chunk.len() > len - out.len() {
-                    vortex_bail!("{url}: response exceeds {len} bytes")
-                }
-                out.extend_from_slice(&chunk);
+        let mut body = result.into_stream();
+        let mut out = ByteBufferMut::with_capacity_aligned_in(len, alignment, self.6.clone());
+        while let Some(chunk) = body.try_next().await.map_err(|e| url.error(e))? {
+            if chunk.len() > len - out.len() {
+                vortex_bail!("{url}: response exceeds {len} bytes")
             }
-            out.freeze()
-        };
+            out.extend_from_slice(&chunk);
+        }
+        let bytes = out.freeze();
         if bytes.len() != len {
             vortex_bail!("{url}: expected {len} bytes, got {}", bytes.len())
         }
@@ -748,7 +744,7 @@ impl Files {
         let load = load.with_link(
             Some(Arc::clone(&self.1)),
             Arc::clone(&self.2),
-            now,
+            Arc::new(now),
             Arc::clone(&self.0.pinned),
         );
         (load, progress)

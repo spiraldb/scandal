@@ -132,7 +132,7 @@ fn manifest_lookup_and_shared_readers() -> Result<()> {
             .with_store(
                 Some(Arc::clone(&store)),
                 LinkEstimate::OBJECT_STORE,
-                || 0,
+                Arc::new(|| 0),
                 Default::default(),
             )
             .run(

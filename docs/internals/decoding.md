@@ -17,7 +17,7 @@ If each stretch decoded every page it touched, a straddling page would decode on
 
 ## Writing into host memory
 
-Rows leave the scan in *batches* that can outlive the *workers* (host threads running the scan) producing them. When the host supplies its own allocator, our decoders allocate output buffers from it directly, so the host can account for memory at allocation and adopt compatible buffers without copying ([Memory and caching](memory.md)).
+Rows leave the scan in *batches* that can outlive the *workers* (host threads running the scan) producing them. We allocate stitched reads, decompressed pages, dictionary codes and output values through the session allocator. A batch can therefore borrow aligned Parquet `PLAIN` values directly from a read or a decompressed page. The last reference determines when the allocator can reuse the storage ([Memory and caching](memory.md)).
 
 Writing straight into host memory can also remove the temporary code array on dense dictionary pages. When the consumer accepts deferred decoding, each piece of a run of projected Parquet dictionary pages can keep its encoded form. Each piece must start at a page boundary, have no nulls and keep at least one row in 32. In that case, the Parquet reader leaves the codes bit-packed or run-length encoded alongside each page's selection bitmap. When assembling output or exporting to Arrow, ScanDAL can allocate one host buffer across compatible adjacent plain and dictionary pages and unpack those codes straight into it: selection, bounds checking, dictionary lookup and Arrow decimal widening happen in one pass. Hosts that prefer dictionary vectors unpack bounds-checked codes into host memory on demand.
 
@@ -33,6 +33,6 @@ When elements are needed, late materialization repeats in element space. Pushed-
 
 ## Limitations
 
-Waiting for every overlapping stretch to finish filtering can delay a stretch whose trailing projected page crosses into its neighbour; we accept that wait to share the decode. Single-pass dictionary expansion requires non-null entries and codes, so pages with nulls use the ordinary decode path. Direct Zstd inflation applies only to non-nullable `PLAIN` pages where every row survives. With a custom host allocator, ScanDAL copies buffers from third-party decoders without an allocator hook into host memory.
+Waiting for every overlapping stretch to finish filtering can delay a stretch whose trailing projected page crosses into its neighbour; we accept that wait to share the decode. Single-pass dictionary expansion requires non-null entries and codes, so pages with nulls use the ordinary decode path. Direct Zstd inflation applies only to non-nullable `PLAIN` pages where every row survives. When a decoder allocates its own buffers, we pass them on unchanged and count them against the scan budget.
 
 Source: [`coverage.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/coverage.rs), [`dict_filter.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/kernel/dict_filter.rs), [`destination/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination), [`decode/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/decode).

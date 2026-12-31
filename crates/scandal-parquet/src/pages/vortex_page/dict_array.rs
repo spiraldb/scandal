@@ -1,11 +1,11 @@
 //! Decode dictionary codes for the selected rows.
+use super::PageValues;
 use crate::pages::{HybridRleDecoder, PageValidity};
 use vortex_buffer::filter::append_filtered;
 use vortex_buffer::{BitBuffer, BitBufferMut, BufferAllocatorRef, BufferMut};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
-use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::hybrid_codes::{SelectedCodes, scatter_slice_into};
 
 /// At one survivor per unpack block, a cursor can touch every block.
@@ -17,22 +17,14 @@ fn unpack(encoded: &[u8], count: usize, scratch: &mut BufferMut<u32>) -> VortexR
     let (&width, stream) = encoded
         .split_first()
         .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
-    if scratch.capacity() < count {
-        *scratch = CodeStorage::acquire(count);
-    }
     scratch.clear();
     HybridRleDecoder::decode_u32_append(stream, width, count, None, scratch)
 }
 
 /// The engine validates codes when it binds the separately decoded dictionary.
 /// Appends the codes of selected rows of one dictionary-encoded page. Null rows get code zero.
-#[expect(clippy::too_many_arguments)]
-pub fn append_dict_codes(
-    encoded: &[u8],
-    page_rows: usize,
-    page_valid: &PageValidity,
-    slice_offset: usize,
-    slice_len: usize,
+pub(crate) fn append_dict_codes(
+    page: &PageValues,
     mask: Option<&Mask>,
     expected_count: usize,
     allocator: &BufferAllocatorRef,
@@ -40,6 +32,11 @@ pub fn append_dict_codes(
     scratch: &mut BufferMut<u32>,
     validity: &mut Option<BitBufferMut>,
 ) -> VortexResult<()> {
+    let encoded = &page.bytes;
+    let page_valid = &page.validity;
+    let page_rows = page_valid.logical_len();
+    let slice_offset = page.rows.start;
+    let slice_len = page.rows.len();
     let selected = mask.map_or(slice_len, Mask::true_count);
     if selected == 0 {
         return Ok(());
@@ -201,6 +198,8 @@ pub(super) fn gather_selected<T: Copy + Default + 'static>(
     let words = valid.chunks();
     let keep = selected.chunks();
     for (bits, mut rows) in words.iter_padded().zip(keep.iter_padded()) {
+        // Even a full selection word needs physical ranks when validity
+        // is mixed. The set-bit loop also skips empty words naturally.
         let n = rows.count_ones() as usize;
         let offset = first + count - out.len();
         let (slots, rest) = out.split_at_mut(n);

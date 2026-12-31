@@ -67,12 +67,13 @@ impl File {
         let mut inputs = Vec::new();
         let mut shared = smallvec::SmallVec::<[&Decoded; 2]>::new();
         let batch = input.build(rows.len() as usize, |col| {
-            planning::select(&cols[col], &span, &rows, |held, page| {
+            let keep = |held: &[Backing], page| {
                 if !matches!(out, Output::Aggregate { .. }) {
                     inputs.extend_from_slice(held);
                     shared.extend(page);
                 }
-            })
+            };
+            planning::select(&cols[col], &span, &rows, keep)
         })?;
         // Fund the result once. No prefix may be visible if we have
         // to discard this attempt and repeat the piece.
@@ -107,6 +108,9 @@ impl File {
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
                 };
+                if let Some(groups) = &program.query.groups {
+                    groups.observe(&array, &mut ctx)?;
+                }
                 d.records.group(array.len(), elapsed);
                 emitted = array.len() as u64;
                 d.enqueue(

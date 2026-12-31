@@ -12,7 +12,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use chrono::NaiveDate;
-use scandal::destination::Packed;
 use scandal::kernel::arrow::ScanArrowExt;
 use scandal::plan::{AggRequest, Emit, Plan, Span};
 use scandal::scan::{Config, Progress, Query, Scan, Wanted};
@@ -148,7 +147,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..reps {
         let mut kept = Vec::new();
         let mut indices = 0;
-        let mut packed = 0;
         let (u, s, f) = usage();
         let start = now();
         let files = paths
@@ -173,7 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let plan = Plan::concat(plans[0].dtype().clone(), plans)?;
         let query = query(&name, plan.dtype())?;
         let mut config = Config::new(session.clone());
-        config.clock = now;
+        config.clock = Arc::new(now);
         let scan = Scan::open(Arc::new(plan), query, config)?;
         let mut worker = scan.worker();
         loop {
@@ -184,9 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .default_arrow_export_field(batch.array.dtype())?;
                     let reference = if verify {
                         for part in batch.array.depth_first_traversal() {
-                            if part.is::<Packed>() {
-                                packed += part.len();
-                            } else if let Some(dict) = part.as_opt::<Dict>()
+                            if let Some(dict) = part.as_opt::<Dict>()
                                 && matches!(dict.codes().dtype(), DType::Primitive(PType::U32, _))
                             {
                                 indices += dict.codes().len();
@@ -226,7 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if verify {
             eprintln!(
-                "{name} verified {rows} rows in {batches} batches, {indices} u32 dictionary indices, {packed} packed rows"
+                "{name} verified {rows} rows in {batches} batches, {indices} u32 dictionary indices"
             );
             continue;
         }

@@ -338,7 +338,7 @@ Every reader must uphold four invariants that ScanDAL trusts at query time:
 
 ## Going further
 
-To avoid intermediate allocations on projected leaves, a [`Codec`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) can write selected values with [`Destination`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/mod.rs) or stream all-present dictionary codes via [`IndexStream`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/mod.rs) and [`destination::Packed::encode`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/packed.rs).
+A [`Codec`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) decodes selected values straight into the output with [`Destination`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/gather/destination/mod.rs). For Parquet value pages, the codec decodes the selected values before the scan evaluates expressions. A dictionary column exposes its entries and codes separately, so the scan can test each entry once.
 
 Under nullable structs, a child [`ZoneTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) excludes ancestor nulls unless you call `ZoneTable::including_parent_nulls` (as in Parquet). If a nullable struct's validity is repeated across descendant streams, pass those relative paths to [`ColumnPlan::struct_flags`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/file.rs) so ScanDAL reads flags from a projected child.
 

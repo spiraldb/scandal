@@ -3,26 +3,22 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
+use crate::pages::array_reader;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
-use crate::pages::vortex_page::decode::{
-    PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
-};
-use crate::pages::vortex_page::{ParquetPage, ParquetPageData};
-use crate::pages::{DefLevelSplitter, PageRangePlanner, ParquetPageDecoder};
+use crate::pages::vortex_page::PageValues;
+use crate::pages::vortex_page::decode::{PageAccumulator, PageLayout, is_supported_encoding};
+use crate::pages::{PageRangePlanner, ParquetPageDecoder};
 use bytes::Bytes;
 use parquet::basic::{Compression, Encoding, PageType, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
-use scandal::plan::RowSet;
 use scandal::plan::{
     Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Shape, Span, Step,
 };
-use vortex_array::arrays::ChunkedArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::memory::MemorySessionExt;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
@@ -353,23 +349,16 @@ impl Chunk {
 
     /// Encodings that the page decoder does not know.
     pub(crate) fn decode_whole(&self, raw: &Bytes) -> VortexResult<ArrayRef> {
-        let array = try_decode_flat_column_via_array_reader(
-            &self.footer.session.allocator(),
-            &Arc::new(self.meta().clone()),
-            &self.column,
+        let array = array_reader::decode_whole(
+            self.meta(),
             &self.dtype,
             self.footer.len,
             self.rows,
-            None,
-            &(0..self.rows),
-            &RowSet::from_range(0..self.rows),
-            &[(self.bytes.clone(), raw.clone())],
-        )?
-        .ok_or_else(|| vortex_err!("Parquet column {} cannot be decoded", self.column.path()))?;
-        scandal::session::import_array(
-            self.promote(array)?,
-            &self.footer.session.create_execution_ctx(),
-        )
+            self.bytes.clone(),
+            raw.clone(),
+            self.footer.session.allocator(),
+        )?;
+        self.promote(array)
     }
 
     fn promote(&self, array: ArrayRef) -> VortexResult<ArrayRef> {
@@ -462,16 +451,10 @@ impl Codec for Pages {
         let chunk = &self.chunk;
         let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
         let compression = chunk.meta().compression();
-        let mut codes = CodeRun::new(selected, run.projected(), ctx.allocator());
+        let mut codes = self.codes.then(|| CodeRun::new(selected, ctx.allocator()));
         let mut acc = None;
-        let mut chunks = vec![];
-        let byte_kernel = run.reads_page_bytes()
-            && !self.codes
-            && self.dtype == chunk.dtype
-            && matches!(layout, PageLayout::ByteArray { .. });
         let direct = matches!(compression, Compression::ZSTD(_))
             && chunk.column.max_def_level() == 0
-            && !byte_kernel
             && (matches!(layout, PageLayout::ByteArray { .. })
                 || (cfg!(target_endian = "little")
                     && matches!(layout, PageLayout::Fixed4 | PageLayout::Fixed8)));
@@ -494,84 +477,32 @@ impl Codec for Pages {
                     .inflate_plain(&body, opened.head.uncompressed_len, mask.len())?;
                 continue;
             }
-            let decoded = opened
-                .head
-                .decode(&opened.raw, chunk.data_start, compression)?;
-            let (values, validity) =
-                DefLevelSplitter::split_flat_page(decoded, chunk.column.max_def_level())?;
-            let n = validity.logical_len();
+            let decoded =
+                opened
+                    .head
+                    .decode(&opened.raw, chunk.data_start, compression, ctx.allocator())?;
             let from = usize::try_from(rows.start)?;
             let filter = (!mask.all_true()).then_some(&mask);
-            if self.codes {
-                codes.append(values, &validity, from, mask)?;
-                continue;
-            }
-            if byte_kernel
-                && encoding == Encoding::PLAIN
-                && validity.is_all_present()
-                && mask.true_count() == n
-            {
-                let data =
-                    ParquetPageData::new(values, encoding, PhysicalType::BYTE_ARRAY, 0, n, None);
-                chunks.push(ParquetPage::try_new(data, self.dtype.clone(), n)?);
+            let page =
+                PageValues::from_page(decoded, &chunk.column)?.select(from..from + mask.len())?;
+            if let Some(codes) = &mut codes {
+                codes.append(&page, filter)?;
                 continue;
             }
             if selected == mask.true_count()
-                && encoding == Encoding::PLAIN
-                && let Some(a) = try_decode_single_plain_zero_copy(
-                    ctx.allocator(),
-                    layout,
-                    &values,
-                    n,
-                    &validity,
-                    &chunk.dtype,
-                    from,
-                    mask.len(),
-                    filter,
-                )?
+                && filter.is_none()
+                && let Some(a) = page.try_borrow(layout, &chunk.dtype)?
             {
                 return chunk.promote(a);
             }
-            let out = acc.get_or_insert_with(|| {
-                PageAccumulator::new(
-                    layout,
-                    if byte_kernel {
-                        mask.true_count()
-                    } else {
-                        selected
-                    },
-                    ctx.allocator(),
-                )
-            });
-            out.append_page(
-                &values,
-                encoding,
-                n,
-                &validity,
-                None,
-                from,
-                mask.len(),
-                filter,
-            )?;
-            if byte_kernel {
-                chunks.push(
-                    acc.take()
-                        .vortex_expect("initialized accumulator")
-                        .finish(&chunk.dtype, None)?,
-                );
-            }
+            acc.get_or_insert_with(|| PageAccumulator::new(layout, selected, ctx.allocator()))
+                .append_page(&page, filter)?;
         }
-        if self.codes {
+        if let Some(codes) = codes {
             return codes.finish(&self.dtype);
         }
-        if byte_kernel {
-            if chunks.len() == 1 {
-                return Ok(chunks.pop().vortex_expect("one chunk"));
-            }
-            return Ok(ChunkedArray::try_new(chunks, self.dtype.clone())?.into_array());
-        }
         let out = acc.unwrap_or_else(|| PageAccumulator::new(layout, selected, ctx.allocator()));
-        chunk.promote(out.finish(&chunk.dtype, None)?)
+        chunk.promote(out.finish(&chunk.dtype)?)
     }
 }
 

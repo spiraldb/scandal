@@ -57,13 +57,23 @@ impl Bounds {
         &'a self,
         range: &Range<u64>,
     ) -> impl Iterator<Item = &'a GroupBounds> + use<'a> {
+        self.earlier(range, 0, self.next)
+    }
+
+    fn earlier<'a>(
+        &'a self,
+        range: &Range<u64>,
+        offset: u64,
+        before: usize,
+    ) -> impl Iterator<Item = &'a GroupBounds> + Clone + use<'a> {
         self.by_range
             .get(&(range.start, range.end))
             .into_iter()
             .flat_map(|entry| &entry.groups)
-            .filter_map(|id| {
-                let (group, offset) = &self.live[id];
-                (*offset == 0).then_some(group)
+            .take_while(move |&&id| id < before)
+            .filter_map(move |id| {
+                let (group, base) = &self.live[id];
+                (*base == offset).then_some(group)
             })
     }
 
@@ -458,7 +468,7 @@ impl Program {
 
     pub(super) fn cause(&self, c: &Condition, kind: Kind) -> Event {
         if c.is_advice() {
-            return if self.query.top.is_some() {
+            return if self.query.order().is_some() {
                 Event::zones_top
             } else {
                 Event::zones_join
@@ -506,16 +516,26 @@ impl Program {
                     }
                 }
             }
-            for (_, ((range, group), offset)) in tables.bounds.live.range(through..) {
+            for (&id, ((range, group), offset)) in tables.bounds.live.range(through..) {
                 let offset = *offset;
-                let zones: Vec<_> = group
-                    .iter()
-                    .filter(|(i, _, kind)| c.uses(*i, *kind))
-                    .map(|(i, table, _)| (&self.query.columns[*i].path, &**table))
-                    .collect();
-                if zones.is_empty() {
+                let uses = |&&(i, _, kind): &&_| c.uses(i, kind);
+                let mut fresh = group.iter().filter(uses).peekable();
+                if fresh.peek().is_none() {
                     continue;
                 }
+                // A joint proof sees the same facts whether its maps arrived
+                // together or separately. Only a new input triggers the work.
+                let prior = (c.input.columns.len() > 1)
+                    .then(|| tables.bounds.earlier(range, offset, id))
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(_, group)| group)
+                    .filter(uses);
+                let participants = fresh.chain(prior);
+                let zones: Vec<_> = participants
+                    .clone()
+                    .map(|(i, table, _)| (&self.query.columns[*i].path, &**table))
+                    .collect();
                 let ordered = if let (0, Some(search), [(_, table)]) =
                     (offset, search.as_mut(), &zones[..])
                 {
@@ -539,9 +559,7 @@ impl Program {
                 if !rejected.is_empty() {
                     // A fine proof may accompany a coarser table. Charge the
                     // joint conclusion to its finest participating grid.
-                    let (_, table, kind) = group
-                        .iter()
-                        .filter(|(i, _, kind)| c.uses(*i, *kind))
+                    let (_, table, kind) = participants
                         .max_by_key(|(_, t, _)| t.row_ends().len())
                         .unwrap();
                     let cause = self.cause(c, *kind);

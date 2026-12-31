@@ -11,6 +11,7 @@ use scandal::plan::{Cell, Children, ColumnPlan as Plan, Span};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, StructFields};
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -289,7 +290,11 @@ impl Batch {
                 let values = Plan::array(rows, dtype.as_nonnullable(), spans, move |mut bytes| {
                     let data = arrow_data::ArrayData::builder(required.data_type().clone())
                         .len(usize::try_from(rows)?)
-                        .add_child_data(values.array(&mut bytes)?.to_data())
+                        .add_child_data(
+                            values
+                                .array(&mut bytes, &session.allocator(), false)?
+                                .to_data(),
+                        )
                         .build()?;
                     session
                         .arrow()
@@ -320,7 +325,10 @@ impl Batch {
                 let codes = Plan::array(rows, unsigned.clone(), spans, move |mut bytes| {
                     session
                         .arrow()
-                        .from_arrow_array(column.array(&mut bytes)?, nulls.is_nullable())?
+                        .from_arrow_array(
+                            column.array(&mut bytes, &session.allocator(), false)?,
+                            nulls.is_nullable(),
+                        )?
                         .cast(unsigned.clone())
                 });
                 return Ok(Arc::new(Plan::dict(Arc::new(codes), Arc::clone(values))?));

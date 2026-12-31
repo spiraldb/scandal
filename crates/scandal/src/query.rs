@@ -5,12 +5,9 @@ use std::sync::Arc;
 use crate::fields::ScanMasks;
 use crate::kernel::unnest::Expansion;
 use crate::kernel::{AccumulatorSet, RowSet};
-use crate::plan::{AggRequest, BoundFieldExt, Decode, Emit, UnnestSpec};
+use crate::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::scalar_fn::builtin::pack::Pack;
-use vortex_functions::like::Like;
-use vortex_session::VortexSession;
 
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
@@ -22,6 +19,31 @@ use crate::condition::{Conditions, Proofs, Reading, Snapshot, is_dynamic, may_fa
 use crate::fields::{Field, Fields, Input};
 use crate::scan::{Query, Wanted};
 use vortex_expr::bound::{and_collect, or_collect};
+
+impl Query {
+    /// Bind the complete request as at scan open and report its batch type.
+    pub fn dtype(self, root: &DType) -> VortexResult<DType> {
+        let (bound, _) = BoundQuery::bind(root, self)?;
+        Ok(match bound.output() {
+            Output::Project(expr) => expr.dtype().clone(),
+            Output::Unnest(expansion) => expansion
+                .projection
+                .as_ref()
+                .map_err(Clone::clone)?
+                .dtype()
+                .clone(),
+            Output::Aggregate { keys, requests } => {
+                let names =
+                    crate::kernel::group_by::group_by_field_names(keys.len(), requests.len());
+                let mut types: Vec<_> = keys.iter().map(|key| key.dtype().clone()).collect();
+                types.extend(
+                    AccumulatorSet::expected_partial_dtypes(requests).expect("checked at binding"),
+                );
+                DType::Struct(StructFields::new(names, types), Nullability::NonNullable)
+            }
+        })
+    }
+}
 
 pub(crate) enum Output {
     Project(BoundExpression),
@@ -35,7 +57,7 @@ pub(crate) enum Output {
 /// A single reading of all expressions in a strip or an independent
 /// output batch. Defer errors until the guard admits a row to that use.
 pub(crate) struct Frozen {
-    pub tests: Vec<Option<VortexResult<Proofs>>>,
+    pub tests: Vec<Option<VortexResult<Arc<Proofs>>>>,
     output: VortexResult<Output>,
 }
 
@@ -86,6 +108,7 @@ pub(crate) enum Template {
 }
 
 pub(crate) struct BoundQuery {
+    pub groups: Option<Arc<crate::execution::topn::GroupOrder>>,
     pub top: Option<Arc<crate::execution::topn::Order>>,
     pub(crate) rows: Option<RowSet>,
     pub(crate) conditions: Conditions,
@@ -102,12 +125,18 @@ pub(crate) struct BoundQuery {
 }
 
 impl BoundQuery {
+    pub(crate) fn order(&self) -> Option<&crate::execution::topn::Order> {
+        self.top
+            .as_deref()
+            .or_else(|| self.groups.as_ref().map(|g| g.order.as_ref()))
+    }
+
     pub(crate) fn freeze(&self) -> Arc<Frozen> {
         let mut snapshot = Snapshot::default();
         let tests = self
             .conditions
             .iter()
-            .map(|c| c.local().then(|| c.freeze(&mut snapshot)))
+            .map(|c| c.local().then(|| c.freeze(&mut snapshot).map(Arc::new)))
             .collect();
         Arc::new(Frozen {
             tests,
@@ -189,7 +218,25 @@ impl BoundQuery {
             "a scan needs a non-nullable struct root"
         );
         let mut top = None;
+        let mut groups = None;
         let (limit, mut advice) = match query.wanted {
+            Wanted::TopN(request) if let Emit::Aggregate { keys, measures } = &query.emit => {
+                if !measures.iter().all(AggRequest::permits_reordered_partials)
+                    || query
+                        .filter
+                        .iter()
+                        .chain(keys)
+                        .chain(measures.iter().filter_map(AggRequest::input))
+                        .any(may_fail)
+                {
+                    (u64::MAX, vec![])
+                } else {
+                    let (group_order, cut) =
+                        crate::execution::topn::GroupOrder::bind(request, root, keys)?;
+                    groups = group_order;
+                    (u64::MAX, cut)
+                }
+            }
             Wanted::TopN(request) => {
                 vortex_ensure!(
                     matches!(query.emit, Emit::Project(_)),
@@ -314,6 +361,7 @@ impl BoundQuery {
         Ok((
             Self {
                 top,
+                groups,
                 rows,
                 conditions,
                 input,
@@ -343,85 +391,4 @@ pub(crate) fn integer_storage(dtype: &DType) -> bool {
         || dtype
             .as_extension_opt()
             .is_some_and(|ext| ext.storage_dtype().is_int())
-}
-
-impl BoundQuery {
-    pub(crate) fn decodes(&self, session: &VortexSession) -> Vec<Decode> {
-        // Each projected expression has the same shape for every input column.
-        let direct_pack = matches!(self.output(), Output::Project(e) if e.is::<Pack>() && e.children().iter().all(|f| f.pure_field_path().is_some()));
-        (0..self.columns.len())
-            .map(|i| self.decode(i, session, direct_pack))
-            .collect()
-    }
-
-    /// Bind once per column. A domain predicate needs codes, a row comparison
-    /// shares values across lanes, and a projection can wait for export.
-    fn decode(&self, i: usize, session: &VortexSession, direct_pack: bool) -> Decode {
-        let column = &self.columns[i];
-        let tests = self
-            .conditions
-            .iter()
-            .filter(|t| t.input.columns.contains(&i));
-        let output = self.output();
-        if matches!(column.dtype, DType::Utf8(_) | DType::Binary(_))
-            && (matches!(output, Output::Project(e) if column.reads_byte_length(e))
-                || tests.clone().any(|test| {
-                    let expr = test.expr();
-                    expr.as_opt::<Like>().is_some_and(|options| {
-                        column.matches(expr.child(0))
-                            && expr
-                                .child(1)
-                                .as_opt::<Literal>()
-                                .and_then(|lit| lit.as_utf8().value())
-                                .is_some_and(|text| {
-                                    crate::expr::like_substring(*options, text.as_str()).is_some()
-                                })
-                    })
-                }))
-        {
-            return Decode::Bytes;
-        }
-        if i >= self.projected || self.top.is_some() {
-            return Decode::Default;
-        }
-        let mut direct = Decode::Projected;
-        for t in tests {
-            let expr = t.expr();
-            if !expr.is::<Compare>()
-                || t.input.columns.len() != 2
-                || !expr
-                    .children()
-                    .iter()
-                    .all(|e| e.pure_field_path().is_some())
-                || !integer_storage(&column.dtype)
-            {
-                return Decode::Default;
-            }
-            direct = Decode::Values;
-        }
-        match output {
-            Output::Project(e) if e.is_root() => direct,
-            Output::Project(e)
-                if direct_pack
-                    && e.children().iter().filter(|f| column.matches(f)).count() == 1 =>
-            {
-                direct
-            }
-            Output::Aggregate { keys, requests }
-                if keys.is_empty()
-                    && requests
-                        .iter()
-                        .all(|r| r.is_row_count() || r.pure_field_path().is_some()) =>
-            {
-                let mut uses = requests
-                    .iter()
-                    .filter(|r| r.input().is_some_and(|e| column.matches(e)));
-                match (uses.next(), uses.next()) {
-                    (Some(r), None) if r.consumes_values(session) => Decode::Values,
-                    _ => Decode::Default,
-                }
-            }
-            _ => Decode::Default,
-        }
-    }
 }

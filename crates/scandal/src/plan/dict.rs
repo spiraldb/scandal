@@ -287,11 +287,9 @@ impl Dictionary {
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
     }
 
-    pub fn checked(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        checked_codes(codes, self.array.len(), ctx)
-    }
-
-    pub fn select(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
+    /// Check the indices and join them to the entries.
+    pub fn bind(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let codes = checked_codes(codes, self.array.len(), ctx)?;
         if self.array.is_empty() {
             return Ok(ConstantArray::new(
                 Scalar::null(self.array.dtype().as_nullable()),
@@ -393,7 +391,11 @@ thread_local! {
     clippy::unnecessary_cast,
     reason = "The same expression is expanded for every integer width, including u64."
 )]
-fn checked_codes(codes: ArrayRef, len: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+pub(crate) fn checked_codes(
+    codes: ArrayRef,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     vortex_ensure!(
         codes.dtype().is_int(),
         "expected integer dictionary indices"

@@ -625,6 +625,10 @@ fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
         "SELECT count(*) FILTER (WHERE d>5), sum(y) FILTER (WHERE d<=5),
          sum(CASE WHEN keep THEN CAST(d AS BIGINT) ELSE 0 END) FROM @",
         "SELECT avg(p), count(*), sum(x) FROM @",
+        // DuckDB drops DISTINCT from min and max while it simplifies.
+        "SELECT min(DISTINCT d), avg(f), avg(x), count(*), sum(x) FROM @",
+        "SELECT max(DISTINCT d), count(DISTINCT k), avg(f), count(*) FROM @",
+        "SELECT k, min(DISTINCT d), avg(f), count(*) FROM @ GROUP BY k ORDER BY k",
         "SELECT count(*) FILTER (WHERE keep), avg(x) FILTER (WHERE keep), count(DISTINCT d) FROM @ WHERE k=4",
     ] {
         let native = query.replace('@', &format!("read_parquet('{path}')"));

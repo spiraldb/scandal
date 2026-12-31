@@ -421,7 +421,7 @@ fn setup(
             let values = Cell::read(span, move |data| {
                 let block = decompressor
                     .decompress(
-                        Some(LanceBuffer::from_bytes(data.clone().into_bytes(), 64)),
+                        Some(LanceBuffer::from_bytes(pages.resident(data), 64)),
                         items,
                     )
                     .map_err(external)?;
@@ -497,7 +497,7 @@ pub(crate) fn nested(
             let dictionary = dictionary.clone();
             let layers = Arc::clone(&layers);
             let parts = Cell::read(part(data, at..to)?, move |bytes| {
-                let block = LanceBuffer::from_bytes(bytes.clone().into_bytes(), 1);
+                let block = LanceBuffer::from_bytes(required.resident(bytes), 1);
                 let (buffers, rep, def) = decoder.split(&block)?;
                 let decoder = Arc::clone(&decoder);
                 let required = required.clone();

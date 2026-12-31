@@ -219,6 +219,14 @@ def measure(a, work, sql, readers):
                   dataset=a.dataset, simulated=a.simulated)
     done = {}
     answers = {}
+    if a.baselines:
+        # The other readers keep their files and versions, not our build.
+        kept = {k: v for k, v in config.items() if k != "bin"}
+        for row in map(json.loads, a.baselines.read_text().splitlines()):
+            if row["reader"] != "scandal" and "error" not in row:
+                if any(row[k] != v for k, v in kept.items()):
+                    raise ValueError("the baselines were measured under a different configuration")
+                done[row["query"], row["rep"], row["reader"]] = row
     with a.output.open("a+b") as log, storage(a) as (endpoint, requests):
         log.seek(0)
         while line := log.readline():
@@ -302,6 +310,7 @@ def main():
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--bin", type=Path, default=HERE.parent / "target/release/examples")
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--baselines", type=Path, help="reuse the other readers' samples of an earlier run")
     p.add_argument("--records", type=Path, help="write results JSON (V2 for Vortex)")
     p.add_argument("--queries", help="comma-separated, e.g. Q1,Q6 or C0,C20 (default all)")
     p.add_argument("--reps", type=int, default=3)

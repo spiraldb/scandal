@@ -60,6 +60,7 @@ pub(super) fn selected(
     select(column, span, rows, |_, _| {})
 }
 
+/// The given rows. A dictionary stays visible to the consumer.
 pub(super) fn select<'a>(
     column: &'a Column,
     span: &Range<u64>,
@@ -110,10 +111,11 @@ pub(super) fn select<'a>(
             scheduler::records::add(&column.3, 4, 1);
             part.filter(local.subset_positional_mask(&wanted))?
         };
-        parts.push(match dict {
+        let part = match dict {
             Some(d) => DictArray::try_new(part, d.values().clone())?.into_array(),
             None => part,
-        });
+        };
+        parts.push(part);
     }
     if parts.len() == 1 {
         return Ok(parts.pop().unwrap());

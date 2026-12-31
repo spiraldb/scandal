@@ -2,11 +2,12 @@
 //! materialization for selected views, dictionary values and codes.
 
 pub mod array_reader;
-pub mod buffer_pool;
 pub mod decompress;
 pub mod dict;
 pub mod hybrid_codes;
 mod lz4;
+#[cfg(target_arch = "x86_64")]
+mod packed;
 pub mod plain;
 mod snappy;
 pub mod vortex_page;
@@ -16,7 +17,7 @@ mod tests;
 
 pub use decompress::{PageRangePlanner, SparseChunkReader};
 pub use dict::ParquetDictDecoder;
-pub use hybrid_codes::{DefLevelSplitter, HybridRleDecoder, PageValidity};
+pub use hybrid_codes::{HybridRleDecoder, PageValidity};
 pub use plain::PlainDecoder;
 
 use crate::chunk::Chunk;

@@ -878,7 +878,7 @@ fn cached_catalog_and_blocks_follow_the_file_revision() -> VortexResult<()> {
                 .with_store(
                     Some(Arc::clone(&store)),
                     Default::default(),
-                    || 0,
+                    Arc::new(|| 0),
                     Default::default(),
                 )
                 .run(

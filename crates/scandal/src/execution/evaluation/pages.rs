@@ -751,7 +751,6 @@ impl Program {
                 DType::Utf8(_) | DType::Binary(_) | DType::Primitive(..) | DType::Bool(_)
             )
             && self.only_validity(index, false);
-        wanted.decode = self.decode.get(index).copied().unwrap_or_default();
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
         // Select after the other tests have narrowed the page. The recipe
@@ -768,11 +767,6 @@ impl Program {
             .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
-        if matches!(wanted.decode, crate::plan::Decode::Values)
-            && let Some(a) = &mut array
-        {
-            crate::decode::prepare::prepare_packed(a, &mut ctx)?;
-        }
         // Extract the mask before a slice or ancestor mask expands an
         // encoded payload. Keep the bound expression and its dtype intact.
         if wanted.validity_only
@@ -793,17 +787,18 @@ impl Program {
                 .map(|a| test.whole(&self.query, a, &mut ctx))
                 .transpose()?;
         }
-        Ok(array.map(|array| {
-            let dictionary = at.dictionary.take().filter(|entries| {
-                array.as_opt::<Dict>().is_some_and(|dict| {
-                    ArrayRef::ptr_eq(dict.values(), &entries.array)
-                        || entries
-                            .strings
-                            .get()
-                            .is_some_and(|a| ArrayRef::ptr_eq(a, dict.values()))
-                })
-            });
-            decoded(selected, array, dictionary)
-        }))
+        let Some(array) = array else {
+            return Ok(None);
+        };
+        let dictionary = at.dictionary.take().filter(|entries| {
+            array.as_opt::<Dict>().is_some_and(|dict| {
+                ArrayRef::ptr_eq(dict.values(), &entries.array)
+                    || entries
+                        .strings
+                        .get()
+                        .is_some_and(|a| ArrayRef::ptr_eq(a, dict.values()))
+            })
+        });
+        Ok(Some(decoded(selected, array, dictionary)))
     }
 }

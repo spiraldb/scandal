@@ -54,6 +54,7 @@ struct State {
 
 /// GreedyDual-Size-Frequency. Eviction removes a reference. Active
 /// consumers can finish with their own Arc, even across a replacement.
+/// Sessions sharing a Store share its values, including reads, and each block keeps its allocator alive.
 pub struct Store {
     capacity: usize,
     used: AtomicUsize,

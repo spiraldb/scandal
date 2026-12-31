@@ -7,6 +7,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -23,7 +24,10 @@ use super::{
 type Plan = Arc<dyn ExecutionPlan>;
 
 #[derive(Debug)]
-pub(crate) struct PushTopN;
+pub(crate) enum PushTopN {
+    Rows,
+    Groups,
+}
 
 fn replace(plan: &Plan, child: Plan) -> Result<Plan> {
     Arc::clone(plan).replace_children(
@@ -48,7 +52,13 @@ fn unproject(keys: &mut [PhysicalSortExpr], projection: &ProjectionExec) -> Resu
     Ok(())
 }
 
-fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Option<Plan>> {
+fn attach(
+    plan: &Plan,
+    keys: &mut [PhysicalSortExpr],
+    fetch: usize,
+    rule: &PushTopN,
+    mut merged: bool,
+) -> Result<Option<Plan>> {
     if plan.fetch().is_some() {
         return Ok(None);
     }
@@ -57,12 +67,45 @@ fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Op
             || scan.limit.is_some()
             || scan.skip != 0
             || scan.top_n.is_some()
-            || !scan.dynamic.is_empty()
+            || (!merged && !scan.dynamic.is_empty())
             || scan.filters.iter().any(|p| p.has_residual())
         {
             return Ok(None);
         }
         match &scan.emit {
+            ScanEmit::GroupBy(group) if merged && scan.aggregate_rows.is_none() => {
+                let dtype = scan.table.0.plan.dtype();
+                let prefix = keys
+                    .iter()
+                    .map_while(|key| {
+                        let col = key.expr.downcast_ref::<Column>()?;
+                        let expr = group.key_exprs().get(col.index())?.bind(dtype).ok()?;
+                        let field = OrderKey {
+                            expr,
+                            descending: key.options.descending,
+                            nulls_first: key.options.nulls_first,
+                        };
+                        field.supported().then_some(field)
+                    })
+                    .collect::<Vec<_>>();
+                if prefix.is_empty() {
+                    return Ok(None);
+                }
+                let mut next = scan.fresh();
+                // FilterPushdown(Post) already forwarded the sort's own
+                // dynamic bound through the final merge. Only the scan
+                // should supply a cutoff while observing partial groups.
+                next.dynamic.clear();
+                next.top_n = Some(TopN {
+                    keys: prefix,
+                    complete: false,
+                    float_order: FloatOrder::TotalOrder,
+                    limit: fetch as u64,
+                    offset: 0,
+                });
+                return Ok(Some(Arc::new(next)));
+            }
+            _ if matches!(rule, PushTopN::Groups) => return Ok(None),
             ScanEmit::Columns => {}
             ScanEmit::Project(p) => unproject(keys, p.df_projection())?,
             _ => return Ok(None),
@@ -106,7 +149,36 @@ fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Op
         return Ok(Some(Arc::new(next)));
     }
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        if matches!(rule, PushTopN::Groups)
+            && projection.expr().iter().any(|e| !e.expr.is::<Column>())
+        {
+            return Ok(None);
+        }
         unproject(keys, projection)?;
+    } else if let Some(agg) = plan.downcast_ref::<AggregateExec>() {
+        let group = agg.group_expr();
+        if !matches!(rule, PushTopN::Groups)
+            || merged
+            || !matches!(
+                agg.mode(),
+                AggregateMode::Final | AggregateMode::FinalPartitioned
+            )
+            || group.has_grouping_set()
+            || group.expr().is_empty()
+            || group
+                .expr()
+                .iter()
+                .enumerate()
+                .any(|(i, (expr, _))| expr.downcast_ref::<Column>().is_none_or(|c| c.index() != i))
+        {
+            return Ok(None);
+        }
+        // A trailing expression still runs in the host. Omitting a group
+        // could otherwise suppress its error.
+        if keys.iter().any(|key| !key.expr.is::<Column>()) {
+            return Ok(None);
+        }
+        merged = true;
     } else if !plan.is::<CoalescePartitionsExec>()
         && !plan.is::<RepartitionExec>()
         && !matches!(plan.name(), "CooperativeExec" | "BufferExec")
@@ -114,12 +186,12 @@ fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Op
         // In particular a residual filter must see every input.
         return Ok(None);
     }
-    attach(plan.children()[0], keys, fetch)?
+    attach(plan.children()[0], keys, fetch, rule, merged)?
         .map(|c| replace(plan, c))
         .transpose()
 }
 
-fn push(plan: &Plan, global: Option<usize>) -> Result<Option<Plan>> {
+fn push(plan: &Plan, global: Option<usize>, rule: &PushTopN) -> Result<Option<Plan>> {
     let child = if let Some(sort) = plan.downcast_ref::<SortExec>() {
         let Some(fetch) = sort.fetch() else {
             return Ok(None);
@@ -132,12 +204,21 @@ fn push(plan: &Plan, global: Option<usize>) -> Result<Option<Plan>> {
             return Ok(None);
         }
         let mut keys = sort.expr().iter().cloned().collect::<Vec<_>>();
-        attach(sort.input(), &mut keys, global.unwrap_or(fetch))?
+        attach(
+            sort.input(),
+            &mut keys,
+            global.unwrap_or(fetch),
+            rule,
+            false,
+        )?
     } else if global.is_some()
         && plan.fetch().is_none()
-        && (plan.is::<ProjectionExec>() || matches!(plan.name(), "CooperativeExec" | "BufferExec"))
+        && (plan
+            .downcast_ref::<ProjectionExec>()
+            .is_some_and(|projection| projection.expr().iter().all(|e| e.expr.is::<Column>()))
+            || matches!(plan.name(), "CooperativeExec" | "BufferExec"))
     {
-        push(plan.children()[0], global)?
+        push(plan.children()[0], global, rule)?
     } else {
         return Ok(None);
     };
@@ -150,11 +231,11 @@ impl PhysicalOptimizerRule for PushTopN {
             .transform_up(|node| {
                 if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
                     && let Some(k) = merge.fetch()
-                    && let Some(child) = push(merge.input(), Some(k))?
+                    && let Some(child) = push(merge.input(), Some(k), self)?
                 {
                     return Ok(Transformed::yes(replace(&node, child)?));
                 }
-                Ok(match push(&node, None)? {
+                Ok(match push(&node, None, self)? {
                     Some(plan) => Transformed::yes(plan),
                     None => Transformed::no(node),
                 })
@@ -163,7 +244,10 @@ impl PhysicalOptimizerRule for PushTopN {
     }
 
     fn name(&self) -> &'static str {
-        "scandal_topn"
+        match self {
+            Self::Rows => "scandal_topn",
+            Self::Groups => "scandal_group_topn",
+        }
     }
     fn schema_check(&self) -> bool {
         true

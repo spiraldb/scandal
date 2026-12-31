@@ -30,6 +30,8 @@ pub(crate) struct Domain {
     dictionaries: Vec<Arc<Dictionary>>,
 }
 
+type CachedMask = (Weak<Proofs>, Arc<Mask>, Truth);
+
 /// The entries cell is local to a scan. Its condition ids, masks and
 /// projection credits live as long as the pages that share it.
 pub(crate) struct Dictionary {
@@ -37,7 +39,7 @@ pub(crate) struct Dictionary {
     pub array: Arc<ArrayRef>,
     pub(crate) strings: OnceLock<ArrayRef>,
     // A snapshot identifies both the bound condition and the generation.
-    masks: Mutex<Vec<(Weak<Proofs>, Mask, Truth)>>,
+    masks: Mutex<Vec<CachedMask>>,
     /// Valid entries with their positions, for looking up the bounds of a zone.
     sorted: OnceLock<Vec<(Scalar, usize)>>,
 }
@@ -133,13 +135,13 @@ impl Dictionary {
         c: &Condition,
         p: &Arc<Proofs>,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(Mask, Truth)>> {
+    ) -> VortexResult<Option<(Arc<Mask>, Truth)>> {
         let mut masks = self.masks.lock();
         if let Some((_, hits, truth)) = masks
             .iter()
             .find(|(key, ..)| key.as_ptr() == Arc::as_ptr(p))
         {
-            return Ok(Some((hits.clone(), *truth)));
+            return Ok(Some((Arc::clone(hits), *truth)));
         }
         if self.array.is::<ScalarFn>() {
             return Ok(None);
@@ -202,7 +204,8 @@ impl Dictionary {
         };
         let truth = Self::summary(&self.array, &hits, ctx)?;
         masks.retain(|(key, ..)| key.strong_count() != 0);
-        masks.push((Arc::downgrade(p), hits.clone(), truth));
+        let hits = Arc::new(hits);
+        masks.push((Arc::downgrade(p), Arc::clone(&hits), truth));
         Ok(Some((hits, truth)))
     }
 }
@@ -632,7 +635,10 @@ mod tests {
             Nullability::NonNullable,
         );
         let dict = Dictionary::from_array(&values);
-        let gather = || dict.select(PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array());
+        let gather = |ctx: &mut ExecutionCtx| {
+            let codes = PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array();
+            dict.bind(codes, ctx)
+        };
         let mut previous = None;
         let filter = not_eq(col("x"), lit("")).bind(&root)?;
         let advice = [
@@ -644,7 +650,7 @@ mod tests {
         for (i, condition) in filters.iter().enumerate() {
             dict.mask(condition, &condition.proofs(), &mut ctx)?
                 .unwrap();
-            let out = gather()?;
+            let out = gather(&mut ctx)?;
             let entries = out.as_::<Dict>().values().clone();
             if i == 0 {
                 assert_eq!(entries.addr(), values.addr());

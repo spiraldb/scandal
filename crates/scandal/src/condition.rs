@@ -4,9 +4,11 @@ mod dynamic;
 mod intervals;
 pub mod join;
 pub mod membership;
+mod predicate;
 pub use dynamic::snapshot_dynamic_expr;
 pub(crate) use dynamic::{Snapshot, is_dynamic};
 pub use membership::MembershipClause;
+pub use predicate::Predicate;
 mod estimate;
 mod keys;
 mod prefix;
@@ -260,6 +262,62 @@ impl Conditions {
             .any(|c| c.reading == Reading::Advice)
             .then(|| ArcSwap::from_pointee(snapshot));
         Ok(Self(conditions, watch))
+    }
+
+    /// A filter and a live bound can each admit entries but share none.
+    /// Only the current decision may use this joint proof.
+    pub(crate) fn excludes_dictionary(
+        &self,
+        test: &Condition,
+        dict: &Dictionary,
+        frozen: impl Fn(ConditionId) -> Option<Arc<Proofs>>,
+        ctx: &mut ExecutionCtx,
+    ) -> bool {
+        let [field] = &test.fields[..] else {
+            return false;
+        };
+        if field.dtype.is_struct() || test.can_fail() || test.expands {
+            return false;
+        }
+        self.iter().any(|hint| {
+            if !(hint.local() || hint.is_advice())
+                || hint.expands
+                || !matches!(&hint.fields[..], [other] if other.path == field.path)
+                || hint.input.columns != test.input.columns
+                || self.iter().any(|c| c.id != hint.id && c.can_fail())
+            {
+                return false;
+            }
+            // Required live expressions share their snapshot with output.
+            // Only a safe, concrete predicate can eliminate rows early.
+            let bound = if hint.local() {
+                let Some(proof) = frozen(hint.id) else {
+                    return false;
+                };
+                proof
+            } else {
+                hint.proofs()
+            };
+            if !bound.is_usable || may_fail(&bound.expr) || is_true(&bound.expr) {
+                return false;
+            }
+            let filter = test.proofs();
+            // Null codes have no entry. Every nullable ancestor is a
+            // separate way for a row to escape an entry-only proof.
+            if (0..filter.nulls.len()).any(|i| {
+                test.null_passes(&filter, i, ctx) != Some(false)
+                    && hint.null_passes(&bound, i, ctx) != Some(false)
+            }) {
+                return false;
+            }
+            let Ok(Some((left, _))) = dict.mask(test, &filter, ctx) else {
+                return false;
+            };
+            let Ok(Some((right, _))) = dict.mask(hint, &bound, ctx) else {
+                return false;
+            };
+            (&*left & &*right).all_false()
+        })
     }
 
     /// One more test, before those that are there.
@@ -558,7 +616,7 @@ impl Condition {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Conclusion> {
         let p = self.proofs();
-        if self.fallible || self.expands || !p.is_usable {
+        if self.expands || !p.is_usable {
             return Ok(Conclusion::default());
         }
         if let [field] = &self.fields[..]
@@ -602,6 +660,7 @@ impl Condition {
             }
         };
         let mut inputs_at = facts.inputs(self, rows.start, valid);
+        let mut all_null = None;
         let mut at = rows.start;
         while at < rows.end {
             let mut end = rows.end;
@@ -617,10 +676,16 @@ impl Condition {
                 at = end;
                 continue;
             }
-            match self
-                .outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?
-                .decision()
+            // With only NULL inputs the proof is identical across zones.
+            let truth = if inputs
+                .iter()
+                .all(|d| d.kinds == NULL && !d.has_dictionary())
             {
+                *all_null.get_or_insert_with(|| self.truth(&p, &p.expr, &inputs))
+            } else {
+                self.outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?
+            };
+            match truth.decision() {
                 Some(true) => append(&mut yes, at, end),
                 Some(false) => append(&mut no, at, end),
                 _ => {}
@@ -652,9 +717,11 @@ impl Condition {
         rows: u64,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Truth> {
-        let [d] = inputs else {
+        // A fallible expression can use a proof, never a trial on unused entries.
+        if self.fallible || inputs.len() != 1 {
             return Ok(self.truth(p, &p.expr, inputs));
-        };
+        }
+        let d = &mut inputs[0];
         // For a single input, all mentions see the same validity. In
         // particular, x IS NULL OR x >= n passes under a lower bound of n.
         let kinds = d.kinds;
@@ -699,6 +766,14 @@ impl Condition {
         })
     }
 
+    // Neighbours share the answer. Cutting a stretch cannot split this test.
+    pub(crate) fn page_test(&self) -> Option<usize> {
+        match self.input.columns[..] {
+            [col] if !self.expands && !self.is_advice() && !self.can_fail() => Some(col),
+            _ => None,
+        }
+    }
+
     /// A single input can stay encoded through the test. Unreferenced
     /// entries must never trigger a fallible expression.
     pub(crate) fn filter_column(
@@ -725,7 +800,7 @@ impl Condition {
             } else {
                 #[cfg(test)]
                 BITMAP_EVALS.set(BITMAP_EVALS.get() + 1);
-                p.filter(&batch(dict.values())?, ctx)?
+                Arc::new(p.filter(&batch(dict.values())?, ctx)?)
             };
             let codes = dict.codes();
             let hits = if let Some(runs) = codes.as_opt::<RunEnd>() {

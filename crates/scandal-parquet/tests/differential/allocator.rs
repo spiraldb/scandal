@@ -13,30 +13,30 @@ use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 use scandal::kernel::arrow::ScanArrowExt;
-use scandal::plan::{Emit, Object};
+use scandal::plan::{Emit, Inputs, Object, Piece, RowSet, Shape, Step};
 use scandal::scan::{Config, Query, Scan, Wanted};
 use scandal::session::new_scan_session;
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use vortex_array::arrays::{Constant, PrimitiveArray};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::Constant;
 use vortex_array::dtype::Nullability;
 use vortex_array::memory::MemorySessionExt;
-use vortex_array::validity::Validity;
-use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexResult;
 use vortex_expr::{col, pack};
-use vortex_functions::expr::list_sum;
 
 #[derive(Debug, Clone, Default)]
-struct Tracking(Arc<Mutex<BTreeMap<usize, usize>>>);
+struct Tracking(Arc<Mutex<BTreeMap<usize, usize>>>, Arc<AtomicUsize>);
 
 // SAFETY: each block comes from Global and is returned to it with its original layout.
 unsafe impl Allocator for Tracking {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let block = Global.allocate(layout)?;
+        self.1.fetch_add(1, Ordering::Relaxed);
         let start = block.cast::<u8>().as_ptr() as usize;
         self.0.lock().insert(start, start + block.len());
         Ok(block)
@@ -60,6 +60,146 @@ impl Tracking {
                 .next_back()
                 .is_some_and(|(_, &end)| start + bytes.len() <= end)
     }
+}
+
+#[test]
+fn one_value_allocation_for_selected_rows_across_pages() -> VortexResult<()> {
+    let input = RecordBatch::try_from_iter([(
+        "x",
+        Arc::new(Int32Array::from_iter(
+            (0..512).map(|i| (i < 128 || i % 3 != 0).then_some(i % 17)),
+        )) as ArrayRef,
+    )])?;
+    for dictionary in [false, true] {
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(dictionary)
+            .set_data_page_row_count_limit(128)
+            .set_write_batch_size(128)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), input.schema(), Some(properties)).unwrap();
+        writer.write(&input).unwrap();
+        let file = bytes::Bytes::from(writer.into_inner().unwrap());
+        let tracker = Tracking::default();
+        let session = new_scan_session().with_allocator(BufferAllocatorRef::new(tracker.clone()));
+        let mut rng = Rng(0);
+        let plan = resolve(
+            &scandal_parquet::open(0, file.len() as u64, &session),
+            &file,
+            &mut rng,
+            &session,
+        )?;
+        let column = plan.get(0)?.field(0)?;
+        let data = match column.shape() {
+            Shape::Dict { codes, .. } if dictionary => codes,
+            _ if !dictionary => &column,
+            _ => panic!("expected dictionary"),
+        };
+        let Shape::Packed(parts) = data.shape() else {
+            panic!("expected a packed chunk")
+        };
+        let coarse = resolve(parts, &file, &mut rng, &session)?;
+        assert!(coarse.refinement().is_some());
+        let Shape::Leaf(leaf) = coarse.shape() else {
+            panic!("expected a page run")
+        };
+        let Step::Ready(opened, _) = leaf.open(&Inputs(&[]))? else {
+            panic!("expected resident pages")
+        };
+        let pieces = [Piece {
+            opened,
+            rows: 0..512,
+            mask: RowSet::from_indices((0..512).step_by(2).collect())?,
+        }];
+        let mut ctx = ExecutionCtx::new(session);
+        let before = tracker.1.load(Ordering::Relaxed);
+        let result = leaf.codec().decode_erased(&pieces, &mut ctx)?;
+        assert_eq!(
+            tracker.1.load(Ordering::Relaxed) - before,
+            2 + usize::from(dictionary),
+            "one values buffer, one validity buffer and one scratch buffer for dictionary codes"
+        );
+        let values = result.as_opt::<vortex_array::arrays::Primitive>().unwrap();
+        assert_eq!(values.len(), 256);
+        for i in 0..256 {
+            assert_eq!(result.is_valid(i, &mut ctx)?, i < 64 || i % 3 != 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(target_endian = "little")]
+fn plain_values_borrow_the_host_read_or_decompressed_page() -> Result<(), Box<dyn std::error::Error>>
+{
+    // One run of 8192 present values puts eight bytes of definition levels
+    // before the aligned values. Their offset distinguishes a borrowed page
+    // from a fresh allocation containing just the values.
+    let column = Int32Array::from_iter_values(0..8192);
+    let expected = column.values().inner().as_slice();
+    let input = RecordBatch::try_from_iter_with_nullable([(
+        "x",
+        Arc::new(column.clone()) as ArrayRef,
+        true,
+    )])?;
+    for compression in [
+        Compression::UNCOMPRESSED,
+        Compression::ZSTD(Default::default()),
+    ] {
+        let properties = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_compression(compression)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), input.schema(), Some(properties))?;
+        writer.write(&input)?;
+        let raw = writer.into_inner()?;
+        let magic = b"PAR1".len();
+        let page = scandal_parquet::FastPageDecompressor::page_head(&raw[magic..]).unwrap();
+        let levels = page.uncompressed_len - expected.len();
+        assert_eq!(levels, 8);
+
+        let tracker = Tracking::default();
+        let session = new_scan_session().with_allocator(BufferAllocatorRef::new(tracker.clone()));
+        // Page headers vary in length. Align the values in the host's read.
+        let end = magic + page.len;
+        let pad = end.next_multiple_of(align_of::<i32>()) - end;
+        let mut read = session.allocator().with_capacity(pad + raw.len());
+        read.push_n(0, pad);
+        read.extend_from_slice(&raw);
+        let file = read.freeze().into_bytes().slice(pad..);
+        let (batches, _) = super::common::scan(
+            &mut Rng(0),
+            scandal_parquet::open,
+            &file,
+            None,
+            &[0],
+            &session,
+        )?;
+        let mut found = false;
+        for batch in batches {
+            for array in batch.depth_first_traversal() {
+                for handle in array.buffer_handles() {
+                    let buf = handle.as_host();
+                    assert!(tracker.owns(buf.as_slice()), "foreign {array} buffer");
+                    if buf.as_slice() == expected {
+                        assert!(buf.backing_capacity() >= page.uncompressed_len);
+                        found = true;
+                        let ptr = buf.as_ptr() as usize;
+                        if compression == Compression::UNCOMPRESSED {
+                            assert_eq!(ptr, file.as_ptr() as usize + end - expected.len());
+                        } else {
+                            let blocks = tracker.0.lock();
+                            let (&base, _) = blocks.range(..=ptr).next_back().unwrap();
+                            let align = vortex_buffer::Alignment::DEFAULT_ALIGNMENT.as_usize();
+                            assert_eq!(ptr, base.next_multiple_of(align) + levels);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found, "missing PLAIN values for {compression:?}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -129,10 +269,9 @@ fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
             &mut rng,
             &session,
         )?;
-        let mut fields = ["plain", "dict", "number", "amount", "flag", "items"]
+        let fields = ["plain", "dict", "number", "amount", "flag", "items"]
             .map(|s| (s, col(s)))
             .to_vec();
-        fields.push(("sum", list_sum(col("items"))));
         let query = Query {
             rows: None,
             filter: None,
@@ -202,19 +341,5 @@ fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(n, input.num_rows());
         assert!(count > input.num_columns());
     }
-    Ok(())
-}
-
-#[test]
-fn import_all_null_validity() -> VortexResult<()> {
-    let tracker = Tracking::default();
-    let session = new_scan_session().with_allocator(BufferAllocatorRef::new(tracker.clone()));
-    let input = PrimitiveArray::new(
-        vortex_buffer::Buffer::from(vec![0u64; 5]),
-        Validity::AllInvalid,
-    );
-    let imported = scandal::session::import_array(input.into_array(), &ExecutionCtx::new(session))?;
-    assert!(tracker.owns(imported.buffer_handles()[0].as_host().as_slice()));
-    assert!(matches!(imported.validity()?, Validity::AllInvalid));
     Ok(())
 }

@@ -44,6 +44,7 @@ use expr::{
 pub use join_counts::PreaggregateJoinCounts;
 
 use vortex::VortexSessionDefault;
+use vortex_array::memory::MemorySessionExt;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_session::VortexSession;
 
@@ -118,6 +119,7 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
             rule.name(),
             "scandal_unnest_pushdown"
                 | "scandal_topn"
+                | "scandal_group_topn"
                 | "scandal_defer_probe"
                 | "scandal_position_join"
                 | "scandal_restore_fetch"
@@ -140,7 +142,7 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
         let name = rules[i].name();
         let guarded = matches!(name, "FilterPushdown" | "FilterPushdown(Post)");
         if name == "FilterPushdown(Post)" && pending {
-            rules.insert(i, Arc::new(exec::topk::PushTopN));
+            rules.insert(i, Arc::new(exec::topk::PushTopN::Rows));
             pending = false;
         }
         if guarded {
@@ -148,13 +150,14 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
         }
     }
     if pending {
-        rules.push(Arc::new(exec::topk::PushTopN));
+        rules.push(Arc::new(exec::topk::PushTopN::Rows));
     }
     builder = builder.with_physical_optimizer_rules(rules);
     if enabled {
         builder = builder.with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<
             ScandalExec,
         >::default()));
+        builder = builder.with_physical_optimizer_rule(Arc::new(exec::topk::PushTopN::Groups));
     }
     builder
         .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<ScandalExec>())))
@@ -166,7 +169,7 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
 /// should start from this instead of mutating [`default_scandal_session()`].
 #[must_use]
 pub fn new_scandal_session() -> VortexSession {
-    let session = VortexSession::default();
+    let session = VortexSession::default().with_allocator(scandal::session::default_buffer_pool());
     scandal::session::register_scan_plugins(&session);
     vortex_parquet_variant::initialize(&session);
     vortex_uuid::initialize(&session);

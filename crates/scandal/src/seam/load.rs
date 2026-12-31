@@ -3,7 +3,7 @@
 //! here waits or runs on its own.
 
 use super::Bytes;
-use crate::scan::{Memory, Read};
+use crate::scan::{Clock, Memory, Read};
 use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use scandal_core::work::Charge;
@@ -53,7 +53,7 @@ struct Requests {
     completed: Vec<(Span, VortexResult<Bytes>)>,
 }
 
-type Timing = (Arc<scandal_core::Link>, fn() -> u64, u64);
+type Timing = (Arc<scandal_core::Link>, Clock, u64);
 
 pub(crate) struct Bind {
     io: Weak<Mutex<Requests>>,
@@ -73,8 +73,12 @@ impl Bind {
         let mut io = io.lock();
         io.flying.retain(|s| *s != span);
         let Some(result) = result else { return };
-        io.completed
-            .push((span, result.map(|bytes| Bytes::charged(bytes, self.credit))));
+        // On error leave the credit in self until the lock is released.
+        let result = match result {
+            Ok(bytes) => Ok(Bytes::charged(bytes, self.credit)),
+            Err(error) => Err(error),
+        };
+        io.completed.push((span, result));
     }
 }
 
@@ -182,7 +186,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         self,
         store: Option<Arc<crate::values::Store>>,
         link: scandal_core::Estimate,
-        clock: fn() -> u64,
+        clock: Clock,
         pinned: crate::files::Pins,
     ) -> Self {
         self.with_link(
@@ -198,7 +202,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         mut self,
         store: Option<Arc<crate::values::Store>>,
         link: Arc<scandal_core::Link>,
-        clock: fn() -> u64,
+        clock: Clock,
         pinned: crate::files::Pins,
     ) -> Self {
         self.scope.store = store;
@@ -274,7 +278,7 @@ impl<T: Send + Sync + 'static> Load<T> {
             .scope
             .link
             .clone()
-            .map(|link| (link, self.scope.clock, (self.scope.clock)()));
+            .map(|link| (link, self.scope.clock.clone(), (self.scope.clock)()));
         let mut io = self.io.lock();
         let known = self
             .landed

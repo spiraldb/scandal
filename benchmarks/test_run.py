@@ -32,7 +32,15 @@ echo same > "$SCANDAL_ANSWER"
             subprocess.run(cmd + ["--records", records], check=True, capture_output=True)
             self.assertEqual(log.read_bytes(), b"".join(lines))
             self.assertEqual(pages.load(records).records[0].runs, 2)
+            again = root / "again"
+            reuse = cmd + ["--baselines", log, "--output", again]
+            subprocess.run(reuse, check=True, capture_output=True)
+            self.assertEqual({json.loads(line)["reader"] for line in again.read_bytes().splitlines()},
+                             {"scandal"})
             binary.write_text(binary.read_text().replace("same", "different"))
+            again.unlink()
+            result = subprocess.run(reuse, capture_output=True)
+            self.assertIn(b"answer mismatch", result.stderr)
             result = subprocess.run(cmd + ["--reps", "3"], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"answer mismatch", result.stderr)

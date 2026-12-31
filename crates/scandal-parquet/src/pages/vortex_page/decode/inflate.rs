@@ -14,7 +14,7 @@ thread_local! {
     static ZSTD: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
 }
 
-struct Tail<'a, T> {
+pub(crate) struct Tail<'a, T> {
     slots: &'a mut [MaybeUninit<T>],
     filled: usize,
 }
@@ -41,7 +41,7 @@ unsafe impl<T> WriteBuf for Tail<'_, T> {
 }
 
 impl<T: NativePType> Tail<'_, T> {
-    fn inflate(
+    pub(crate) fn inflate(
         out: &mut BufferMut<T>,
         input: &[u8],
         bytes: usize,
@@ -49,7 +49,7 @@ impl<T: NativePType> Tail<'_, T> {
     ) -> VortexResult<()> {
         vortex_ensure!(
             count.checked_mul(size_of::<T>()) == Some(bytes),
-            "invalid PLAIN page size"
+            "invalid page size"
         );
         let start = out.len();
         out.reserve(count);
@@ -65,7 +65,7 @@ impl<T: NativePType> Tail<'_, T> {
             decoder.decompress_to_buffer(input, &mut tail)
         })
         .map_err(|e| vortex_err!("Parquet Zstd page decompression failed: {e}"))?;
-        vortex_ensure!(tail.filled == bytes, "wrong decompressed PLAIN page size");
+        vortex_ensure!(tail.filled == bytes, "wrong decompressed page size");
         // SAFETY: each of the count native words is fully written. Every bit
         // pattern is valid for the physical integer types used here.
         unsafe { out.set_len(start + count) };
@@ -111,7 +111,6 @@ impl PageAccumulator {
             }
             _ => vortex_bail!("incompatible PLAIN output layout"),
         }
-        self.needs_decimal_check = true;
         self.rows += rows;
         Ok(())
     }

@@ -6351,6 +6351,7 @@ dependencies = [
 name = "scandal"
 version = "0.1.0"
 dependencies = [
+ "allocator-api2",
  "arc-swap",
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
@@ -6407,6 +6408,66 @@ dependencies = [
  "vortex-expr",
  "vortex-session",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "scandal-c"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "bytes",
+ "prost",
+ "scandal",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-session",
+]
+
+[[package]]
+name = "scandal-c-arrow"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "scandal",
+ "scandal-c",
+ "vortex-arrow",
+ "vortex-error",
+]
+
+[[package]]
+name = "scandal-c-bundle"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "parquet",
+ "scandal",
+ "scandal-c",
+ "scandal-c-arrow",
+ "scandal-formats",
+ "tempfile",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-file",
+ "vortex-io",
+ "vortex-layout",
+]
+
+[[package]]
+name = "scandal-c-vectors"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "scandal",
+ "scandal-c",
+ "scandal-parquet",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-temporal",
 ]
 
 [[package]]
@@ -6674,9 +6735,12 @@ dependencies = [
  "arrow-row 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
+ "brotli",
  "bytes",
  "crc32fast",
- "memchr",
+ "divan",
+ "flate2",
+ "lz4_flex 0.14.2",
  "parking_lot 0.12.5",
  "parquet",
  "scandal",

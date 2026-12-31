@@ -7,6 +7,9 @@
 use std::num::NonZeroUsize;
 
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::all_nan::AllNan;
+use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
+use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
 use vortex_array::aggregate_fn::fns::all_null::AllNull;
 use vortex_array::aggregate_fn::fns::bounded_max::{
     BOUNDED_MAX_BOUND, BOUNDED_MAX_UNKNOWN, BoundedMax, BoundedMaxOptions,
@@ -120,20 +123,61 @@ fn zone_stats_from_aggregate_stats_sets_zero_nan_count_for_non_floats() {
 }
 
 #[test]
-fn only_an_exact_positive_all_null_flag_supplies_a_count() {
-    for (flag, count) in [
-        (Precision::Exact(Scalar::from(true)), Some(7)),
-        (Precision::Exact(Scalar::from(false)), None),
-        (Precision::Inexact(Scalar::from(true)), None),
+fn only_exact_true_flags_supply_file_and_zone_counts() -> VortexResult<()> {
+    let mut ctx = scandal::session::new_scan_session().create_execution_ctx();
+    let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+    for (flag, stat, count) in [
+        (AllNull.bind(EmptyOptions), Stat::NullCount, 3),
+        (AllNonNull.bind(EmptyOptions), Stat::NullCount, 0),
+        (AllNan.bind(EmptyOptions), Stat::NaNCount, 3),
+        (AllNonNan.bind(EmptyOptions), Stat::NaNCount, 0),
     ] {
-        let stats = AggregateStats::new(vec![AggregateStat::from_value(
-            AllNull.bind(EmptyOptions),
-            flag,
-        )]);
-        let dtype = DType::Utf8(Nullability::Nullable);
-        let zone = zone_stats_from_aggregate_stats(&stats, &dtype, 7).unwrap();
-        assert_eq!(zone.null_count, count);
+        let counts = |n| {
+            if stat == Stat::NullCount {
+                (n, None)
+            } else {
+                (None, n)
+            }
+        };
+        for (value, expected) in [
+            (Precision::Exact(Scalar::from(true)), Some(count)),
+            (Precision::Exact(Scalar::from(false)), None),
+            (Precision::Inexact(Scalar::from(true)), None),
+            (Precision::Absent, None),
+        ] {
+            let stats = AggregateStats::new(vec![AggregateStat::from_value(flag.clone(), value)]);
+            let z = zone_stats_from_aggregate_stats(&stats, &dtype, 3).unwrap();
+            assert_eq!((z.null_count, z.nan_count), counts(expected), "{flag}");
+        }
+        // A count may be present for only some zones. The last zone is short.
+        let table = StructArray::from_fields(&[
+            (
+                flag.to_string().as_str(),
+                BoolArray::from_iter([Some(false), None, Some(false), Some(true)]).into_array(),
+            ),
+            (
+                stat.name(),
+                PrimitiveArray::from_option_iter([None, None, Some(2_u64), None]).into_array(),
+            ),
+        ])?;
+        let zones = decode(
+            &table,
+            4,
+            15,
+            dtype.clone(),
+            std::slice::from_ref(&flag),
+            &mut ctx,
+        )?;
+        for (i, expected) in [None, None, Some(2), Some(count)].into_iter().enumerate() {
+            let z = zones.claim(i, &mut ctx)?;
+            assert_eq!(
+                (z.null_count, z.nan_count),
+                counts(expected),
+                "{flag} zone {i}"
+            );
+        }
     }
+    Ok(())
 }
 
 #[test]

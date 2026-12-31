@@ -1317,3 +1317,73 @@ fn one_list_can_feed_every_worker_in_order() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
+    for packed in [false, true] {
+        let decoded = Arc::new(AtomicI64::new(0));
+        let chunk = |base, entries: [i64; 3]| {
+            let counter = decoded.clone();
+            let codes = Arc::new(ColumnPlan::array(
+                4,
+                DType::Primitive(PType::I64, NonNullable),
+                Span {
+                    object: 0,
+                    offset: base,
+                    len: 1,
+                },
+                move |_| {
+                    counter.fetch_add(1, Relaxed);
+                    Ok(PrimitiveArray::from_iter([0i64, 1, 0, 1]).into_array())
+                },
+            ));
+            let plan = Arc::new(ColumnPlan::dict(codes, ints(entries, &[3], base + 1)).unwrap());
+            if packed {
+                let directory = Cell::read(
+                    Span {
+                        object: 0,
+                        offset: base,
+                        len: 2,
+                    },
+                    move |_| Ok(Step::Ready(plan.clone(), 0)),
+                );
+                Arc::new(ColumnPlan::packed(
+                    4,
+                    DType::Primitive(PType::I64, NonNullable),
+                    directory,
+                ))
+            } else {
+                plan
+            }
+        };
+        let pages = vec![chunk(0, [0, 9, 4]), chunk(10, [0, 1, 4])];
+        let col_plan = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
+        let cutoff = dynamic(
+            CompareOperator::Lte,
+            || Some(1i64.into()),
+            DType::Primitive(PType::I64, NonNullable),
+            true,
+            col("a"),
+        );
+        let ask = Ask {
+            workers: 1,
+            plan: table(vec![Arc::new(col_plan)]),
+            filter: Some(vortex_expr::and(
+                // The first conjunct and cutoff both admit zero. Only the
+                // second conjunct proves a joint miss on the first page.
+                vortex_expr::and(
+                    vortex_expr::not_eq(col("a"), vortex_expr::lit(4i64)),
+                    vortex_expr::gt(col("a"), vortex_expr::lit(0i64)),
+                ),
+                cutoff,
+            )),
+            wanted: Wanted::All,
+            rows: None,
+            emit: None,
+        };
+        let (rows, reads) = ask.reads(None).unwrap();
+        assert_eq!(rows, vec![vec![Some(1)]; 2]);
+        assert_eq!(reads, [0, 10]);
+        assert_eq!(decoded.load(Relaxed), 1);
+    }
+}

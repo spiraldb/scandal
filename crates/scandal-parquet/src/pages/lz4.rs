@@ -1,11 +1,8 @@
-//! Zero-memset LZ4 raw & Hadoop block decompressors writing directly into `Vec<u8>` spare capacity.
-//!
-//! Avoids `parquet::compression::{LZ4RawCodec, LZ4HadoopCodec}`'s `output_buf.resize(offset + len, 0)`
-//! zero-fill before decompression by decoding directly into `&mut [MaybeUninit<u8>]` and calling
-//! `Vec::set_len` only after the exact declared byte count has been written.
+//! Decode directly into the spare capacity of the page buffer.
 
 use std::mem::MaybeUninit;
 use std::ptr;
+use vortex_buffer::BufferMut;
 
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
@@ -15,7 +12,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 /// advancing `output.len()`.
 pub(crate) fn decompress_raw_into(
     input: &[u8],
-    output: &mut Vec<u8>,
+    output: &mut BufferMut<u8>,
     expected_len: usize,
 ) -> VortexResult<()> {
     let base_len = output.len();
@@ -37,10 +34,10 @@ pub(crate) fn decompress_raw_into(
 ///
 /// Returns `Ok(true)` if the input was valid Hadoop-framed LZ4 matching `expected_len`, or
 /// `Ok(false)` if the input does not match Hadoop framing (so callers can fall back to
-/// `parquet-rs`'s backward-compatible `LZ4HadoopCodec` for legacy framed/raw streams).
+/// legacy framed/raw streams).
 pub(crate) fn try_decompress_hadoop_into(
     mut input: &[u8],
-    output: &mut Vec<u8>,
+    output: &mut BufferMut<u8>,
     expected_len: usize,
 ) -> VortexResult<bool> {
     const PREFIX_LEN: usize = 8;
@@ -241,6 +238,7 @@ fn decode_block(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> VortexResult<usize> 
 mod tests {
     use parquet::basic::Compression;
     use parquet::compression::{CodecOptionsBuilder, create_codec};
+    use vortex_buffer::BufferMut;
     use vortex_error::{VortexResult, vortex_err};
 
     use super::{decompress_raw_into, try_decompress_hadoop_into};
@@ -286,13 +284,13 @@ mod tests {
 
         for case in &cases {
             let comp_raw = compress_with(Compression::LZ4_RAW, case)?;
-            let mut out = vec![0xDE, 0xAD];
+            let mut out = BufferMut::copy_from([0xDE, 0xAD]);
             decompress_raw_into(&comp_raw, &mut out, case.len())?;
             assert_eq!(&out[..2], &[0xDE, 0xAD]);
             assert_eq!(&out[2..], case.as_slice());
 
             let comp_hadoop = compress_with(Compression::LZ4, case)?;
-            let mut out_h = vec![0xBE, 0xEF];
+            let mut out_h = BufferMut::copy_from([0xBE, 0xEF]);
             let ok = try_decompress_hadoop_into(&comp_hadoop, &mut out_h, case.len())?;
             assert!(ok);
             assert_eq!(&out_h[..2], &[0xBE, 0xEF]);
@@ -303,7 +301,7 @@ mod tests {
 
     #[test]
     fn lz4_raw_rejects_corrupt_streams() {
-        let mut out = Vec::new();
+        let mut out = BufferMut::empty();
         // Invalid zero offset
         assert!(decompress_raw_into(&[0x10, b'a', 0x00, 0x00], &mut out, 5).is_err());
         // Offset exceeding decoded prefix

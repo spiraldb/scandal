@@ -137,8 +137,7 @@ fn compare_pairs<L: Copy, R: Copy>(
     valid.then(|| Mask::from_buffer(hits))
 }
 
-/// Evaluates a dictionary `val_mask` against `codes`, returning a `Mask` of length `codes.len()`
-/// where null or out-of-bounds codes evaluate to `false`.
+/// Null and out-of-range indices never match.
 pub fn eval_codes_mask(
     codes: &ArrayRef,
     val_mask: &Mask,
@@ -155,15 +154,7 @@ pub fn eval_codes_mask(
         return codes.validity()?.execute_mask(len, exec_ctx);
     }
 
-    let prim_owned;
-    let prim = match codes.as_opt::<Primitive>() {
-        Some(p) => p,
-        None => {
-            prim_owned = codes.clone().execute::<PrimitiveArray>(exec_ctx)?;
-            prim_owned.as_view()
-        }
-    };
-
+    let prim = codes.clone().execute::<PrimitiveArray>(exec_ctx)?;
     let validity_mask = prim.as_ref().validity()?.execute_mask(len, exec_ctx)?;
     if matches!(validity_mask, Mask::AllFalse(_)) {
         return Ok(Mask::new_false(len));
@@ -200,6 +191,38 @@ fn compare_values<T: Copy>(
     BitBuffer::collect_bool_in(values.len(), test, alloc.clone())
 }
 
+/// A lone passing or failing entry turns every lookup into a comparison.
+/// Bound the search by the number of probes across the whole input.
+fn single_exception(mask: &Mask, probes: usize) -> Option<(usize, bool)> {
+    if mask.len().div_ceil(64) > probes {
+        return None;
+    }
+    if mask.true_count() == 1 {
+        return mask.first().map(|i| (i, true));
+    }
+    if mask.false_count() == 1 {
+        return mask
+            .values()?
+            .bit_buffer()
+            .select_unset(0)
+            .map(|i| (i, false));
+    }
+    None
+}
+
+/// Expand a word at a time so each probe is a single byte load.
+fn expand_entries(bits: &BitBuffer) -> Vec<bool> {
+    let len = bits.len();
+    // iter_padded includes a remainder word even for an exact multiple.
+    let mut hits = Vec::with_capacity((len / 64 + 1) * 64);
+    for word in bits.chunks().iter_padded() {
+        let block: [bool; 64] = std::array::from_fn(|i| word & (1 << i) != 0);
+        hits.extend_from_slice(&block);
+    }
+    hits.truncate(len);
+    hits
+}
+
 fn eval_indices<T: Copy + TryInto<usize>>(
     alloc: &BufferAllocatorRef,
     codes: &[T],
@@ -212,21 +235,15 @@ fn eval_indices<T: Copy + TryInto<usize>>(
         Mask::Values(v) => {
             let len = mask.len();
             let bits = v.bit_buffer();
-            // Bound the search for a single exception by the number of probes.
-            if len.div_ceil(64) <= codes.len() {
-                if mask.true_count() == 1
-                    && let Some(hit) = mask.first()
-                {
-                    return compare_values(alloc, codes, |c| index(c) == hit);
-                }
-                if mask.false_count() == 1
-                    && let Some(miss) = bits.select_unset(0)
-                {
+            match single_exception(mask, codes.len()) {
+                Some((hit, true)) => return compare_values(alloc, codes, |c| index(c) == hit),
+                Some((miss, false)) => {
                     return compare_values(alloc, codes, |c| {
                         let code = index(c);
                         (code < len) & (code != miss)
                     });
                 }
+                None => (),
             }
             // A selection can be much smaller than its dictionary.
             if codes.len() < len {
@@ -237,14 +254,7 @@ fn eval_indices<T: Copy + TryInto<usize>>(
             }
             #[cfg(test)]
             GATHERED.set(GATHERED.get() + codes.len());
-            // Expand a word at a time so each probe is a single byte load.
-            // iter_padded includes a remainder word even for an exact multiple.
-            let mut hits = Vec::with_capacity((len / 64 + 1) * 64);
-            for word in bits.chunks().iter_padded() {
-                let block: [bool; 64] = std::array::from_fn(|i| word & (1 << i) != 0);
-                hits.extend_from_slice(&block);
-            }
-            let hits = &hits[..len];
+            let hits = expand_entries(bits);
             compare_values(alloc, codes, |c| {
                 hits.get(index(c)).copied().unwrap_or(false)
             })
@@ -254,7 +264,9 @@ fn eval_indices<T: Copy + TryInto<usize>>(
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::arrays::{DictArray, ExtensionArray, PrimitiveArray, StructArray};
+    use vortex_array::arrays::{
+        ConstantArray, DictArray, ExtensionArray, PrimitiveArray, StructArray,
+    };
     use vortex_array::dtype::Nullability::{NonNullable, Nullable};
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -394,6 +406,11 @@ mod tests {
     #[test]
     fn invalid_codes_never_match_including_all_true_dictionary() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let keys = ConstantArray::new(5u32, 4).into_array();
+        assert_eq!(
+            eval_codes_mask(&keys, &Mask::AllTrue(3), &mut ctx)?,
+            Mask::AllFalse(4)
+        );
         for n in [1i32, 64, 65, 256, 257] {
             let codes =
                 PrimitiveArray::new(Buffer::from(vec![-1, 0, n - 1, n]), Validity::NonNullable)

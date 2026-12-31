@@ -65,6 +65,24 @@ class Pushdown(unittest.TestCase):
         self.compare(lambda q: q.filter(col("k") > 4).sort("s").head(7))
         self.compare(lambda q: q.sort("k", "id").head(23).select("s", "id"))
 
+    def test_group_top(self):
+        self.compare(lambda q: q.group_by("k", "s").len().sort("k", "s").head(10))
+        for last in (False, True):
+            self.compare(lambda q: q.filter(col("id") > 10).group_by("k", "s").agg(
+                pl.len(), col("id").sum()
+            ).sort("k", "len", "s", descending=[True, False, True], nulls_last=last).slice(2, 4))
+
+    def test_ordinary_group_top(self):
+        def plan(frame):
+            return frame.group_by("k", "s").len().sort("k", "s").slice(1, 3)
+
+        prepare = scandal._optimizer._prepare
+        with patch.object(scandal._optimizer, "_prepare", wraps=prepare) as requests:
+            assert_frame_equal(plan(self.ours).collect(), plan(self.native).collect())
+        grouped = requests.call_args.args[2]["Aggregate"]["wanted"]["Top"]
+        self.assertEqual((grouped["offset"], grouped["limit"]), (1, 3))
+        self.assertEqual([key[0]["Column"] for key in grouped["keys"]], ["k", "s"])
+
     def test_ordinary_top(self):
         def plan(frame):
             return frame.filter(col("k") > 0).sort(

@@ -1,5 +1,5 @@
 //! One output allocation for adjacent plain and dictionary fragments.
-use super::{Destination, Packed, PackedData};
+use super::Destination;
 use smallvec::{SmallVec, smallvec};
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::decimal::DecimalArrayExt;
@@ -7,39 +7,37 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::{
     Chunked, Decimal, DecimalArray, Dict, Extension, ExtensionArray, Filter, Primitive,
-    PrimitiveArray, VarBinView, VarBinViewArray,
+    PrimitiveArray,
 };
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, NativeDecimalType, NativePType, PType};
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, IntoArray, match_each_decimal_value_type, match_each_native_ptype};
-use vortex_buffer::{Buffer, BufferAllocatorRef};
+use vortex_array::{
+    ArrayRef, ExecutionCtx, IntoArray, match_each_decimal_value_type, match_each_native_ptype,
+};
+use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
-enum Source<'a> {
-    Plain,
-    Expanded(Buffer<u32>, Mask),
-    Packed(&'a PackedData),
+enum Source<T> {
+    Plain(Buffer<T>),
+    Codes(Buffer<T>, Buffer<u32>, Mask),
 }
 
 /// A destination is sized by the surviving rows, independently of chunk boundaries.
-pub(crate) struct Column<'a>(pub &'a ArrayRef, pub &'a BufferAllocatorRef);
+pub(crate) struct Column<'a>(pub &'a ArrayRef, pub &'a ExecutionCtx);
 
 impl<'a> Column<'a> {
     pub fn primitive<T: NativePType>(&self) -> Option<VortexResult<Buffer<T>>> {
-        self.collect(
-            |a| {
-                let ext = a.as_opt::<Extension>();
-                let p = ext
-                    .as_ref()
-                    .map_or(a, |e| e.storage_array())
-                    .as_opt::<Primitive>()?;
-                (p.ptype() == T::PTYPE && p.buffer_handle().is_on_host())
-                    .then(|| p.to_buffer::<T>())
-            },
-            std::convert::identity,
-        )
+        let buffer = |a: &ArrayRef| {
+            let ext = a.as_opt::<Extension>();
+            let p = ext
+                .as_ref()
+                .map_or(a, |e| e.storage_array())
+                .as_opt::<Primitive>()?;
+            (p.ptype() == T::PTYPE && p.buffer_handle().is_on_host()).then(|| p.to_buffer::<T>())
+        };
+        self.collect(buffer, std::convert::identity)
     }
 
     pub fn decimal<T: NativeDecimalType, U: Copy + 'static>(
@@ -61,16 +59,11 @@ impl<'a> Column<'a> {
         buffer: impl Fn(&ArrayRef) -> Option<Buffer<T>>,
         convert: impl Fn(T) -> U + Copy,
     ) -> Option<VortexResult<Buffer<U>>> {
-        let Self(array, alloc) = *self;
-        fn page<'a, T>(
-            part: &'a ArrayRef,
+        let Self(array, ctx) = *self;
+        fn page<T>(
+            part: &ArrayRef,
             buffer: &impl Fn(&ArrayRef) -> Option<Buffer<T>>,
-        ) -> Option<(Buffer<T>, Source<'a>)> {
-            if let Some(packed) = part.as_opt::<Packed>()
-                && let [Some(entries)] = part.slots()
-            {
-                return Some((buffer(entries)?, Source::Packed(packed.data())));
-            }
+        ) -> Option<Source<T>> {
             if let Some(d) = part.as_opt::<Dict>() {
                 let codes = d.codes();
                 let (source, selection) = match (codes.as_opt::<Filter>(), codes.slots()) {
@@ -85,15 +78,16 @@ impl<'a> Column<'a> {
                 {
                     return None;
                 }
-                return Some((
+                return Some(Source::Codes(
                     buffer(d.values())?,
-                    Source::Expanded(codes.to_buffer::<u32>(), selection),
+                    codes.to_buffer::<u32>(),
+                    selection,
                 ));
             }
-            all_valid(part).then_some((buffer(part)?, Source::Plain))
+            all_valid(part).then_some(Source::Plain(buffer(part)?))
         }
         let parts = array.as_opt::<Chunked>();
-        // Finish checking before executing any index stream. A late cast or
+        // Finish checking before decoding any page. A late cast or
         // null must not force the consumer to decode a prefix a second time.
         let pages: SmallVec<[_; 2]> = if let Some(parts) = &parts {
             parts
@@ -103,19 +97,23 @@ impl<'a> Column<'a> {
         } else {
             smallvec![page(array, &buffer)?]
         };
-        let mut out = alloc.with_capacity(array.len());
-        for (values, source) in pages {
-            let lookup = |idx: u32| values.get(idx as usize).copied().map(convert);
-            let written = match source {
-                Source::Packed(data) => data.append(&mut out, lookup),
-                Source::Expanded(codes, selection) => Destination::new(&mut out, &selection)
-                    .indexed(lookup, |sink| sink.indices(&codes)),
-                Source::Plain => Destination::new(&mut out, &Mask::AllTrue(values.len()))
-                    .append(&values, |v| Some(convert(v))),
+        let mut out = ctx.allocator().with_capacity(array.len());
+        let mut append = |source| -> VortexResult<()> {
+            let values = match source {
+                Source::Plain(values) => values,
+                Source::Codes(entries, codes, selection) => {
+                    // Own the slice, so that writing a value cannot make its address stale.
+                    let entries = entries.as_slice();
+                    let mut out = Destination::new(&mut out, &selection);
+                    out.append(&codes, |i| entries.get(i as usize).copied().map(convert))?;
+                    return out.finish();
+                }
             };
-            if let Err(e) = written {
-                return Some(Err(e));
-            }
+            Destination::new(&mut out, &Mask::AllTrue(values.len()))
+                .append(&values, |v| Some(convert(v)))
+        };
+        if let Err(e) = pages.into_iter().try_for_each(&mut append) {
+            return Some(Err(e));
         }
         Some(Ok(out.freeze()))
     }
@@ -154,28 +152,7 @@ impl<'a> Column<'a> {
                     .into_array())
                 }))
             }
-            _ => {
-                let packed = self.0.as_opt::<Packed>()?;
-                let [Some(values)] = self.0.slots() else {
-                    return None;
-                };
-                let views = values.as_opt::<VarBinView>()?;
-                let mut out = self.1.with_capacity(self.0.len());
-                let entries = views.views();
-                let written = packed
-                    .data()
-                    .append(&mut out, |i| entries.get(i as usize).copied());
-                // SAFETY: every selected view points into the retained entry buffers.
-                Some(written.map(|_| unsafe {
-                    VarBinViewArray::new_handle_unchecked(
-                        BufferHandle::new_host(out.freeze().into_byte_buffer()),
-                        views.data_buffers().clone(),
-                        dtype.clone(),
-                        validity,
-                    )
-                    .into_array()
-                }))
-            }
+            _ => None,
         }
     }
 }

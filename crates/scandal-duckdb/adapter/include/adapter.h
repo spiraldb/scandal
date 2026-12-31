@@ -73,6 +73,15 @@ bool duckdb_vx_project(void *bind,
                        size_t first);
 
 extern
+bool duckdb_vx_group_topn_key(void *bind,
+                              size_t slot,
+                              bool descending,
+                              bool nulls_first,
+                              uint64_t limit,
+                              uint64_t offset,
+                              size_t ordinal);
+
+extern
 bool duckdb_vx_topn_key(void *bind,
                         duckdb_vx_expr expression,
                         bool descending,

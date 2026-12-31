@@ -1,0 +1,230 @@
+//! Bind each expression in the scope of the Rust request that consumes it.
+use std::ptr::null_mut;
+
+use prost::Message;
+use scandal::condition::Advice;
+use scandal::plan::{
+    AggRequest, AggregateFnRef, BoundExpression, Emit, Field, FloatOrder, RowSet,
+    UnnestNullHandling, UnnestSpec,
+};
+use scandal::scan::{OrderKey, Query, TopN, Wanted};
+use vortex_array::dtype::{DType, FieldPath};
+use vortex_array::proto::expr::AggregateFn;
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+
+use crate::dynamic::Decoder;
+use crate::ffi::*;
+
+impl TryFrom<&scandal_range> for std::ops::Range<u64> {
+    type Error = vortex_error::VortexError;
+
+    fn try_from(range: &scandal_range) -> VortexResult<Self> {
+        vortex_ensure!(range.start <= range.end, "reversed row range");
+        Ok(range.start..range.end)
+    }
+}
+
+impl scandal_query {
+    pub(crate) unsafe fn bind(&self, plan: &scandal_plan) -> VortexResult<Query> {
+        let root = plan.plan.dtype();
+        // SAFETY: the host lends the request and all selected variants until return.
+        unsafe {
+            let mut decoder = Decoder::new(&plan.session, self.dynamics, self.dynamics_len);
+            let rows = self
+                .rows
+                .as_ref()
+                .map(|rows| {
+                    slice(rows.ranges, rows.len)
+                        .iter()
+                        .map(std::ops::Range::try_from)
+                        .collect::<VortexResult<Vec<_>>>()
+                        .map(RowSet::from_ranges)
+                })
+                .transpose()?;
+            Ok(Query {
+                rows,
+                filter: decoder.optional(self.filter, root)?,
+                emit: self.emit.bind(&mut decoder, root)?,
+                ordered: self.ordered != 0,
+                wanted: self.wanted.bind(&mut decoder, root)?,
+            })
+        }
+    }
+}
+
+impl Decoder<'_> {
+    unsafe fn optional(
+        &mut self,
+        bytes: scandal_bytes,
+        root: &DType,
+    ) -> VortexResult<Option<BoundExpression>> {
+        // SAFETY: caller lends every nonempty message to the decoder.
+        (bytes.len != 0)
+            .then(|| self.bind(unsafe { bytes.as_slice() }, root))
+            .transpose()
+    }
+}
+
+impl scandal_emit {
+    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<Emit> {
+        // SAFETY: only descriptors for the selected emit variant are borrowed.
+        unsafe {
+            match self.kind {
+                SCANDAL_PROJECT => Ok(Emit::Project(
+                    decoder.bind(self.projection.as_slice(), root)?,
+                )),
+                SCANDAL_AGGREGATE => Ok(Emit::Aggregate {
+                    keys: slice(self.keys, self.keys_len)
+                        .iter()
+                        .map(|key| decoder.bind(key.as_slice(), root))
+                        .collect::<VortexResult<_>>()?,
+                    measures: slice(self.measures, self.measures_len)
+                        .iter()
+                        .map(|req| req.bind(decoder, root))
+                        .collect::<VortexResult<_>>()?,
+                }),
+                SCANDAL_UNNEST => Ok(Emit::unnest(get(self.unnest).bind(decoder, root)?)),
+                kind => vortex_bail!("invalid emit kind {kind}"),
+            }
+        }
+    }
+}
+
+impl scandal_agg_request {
+    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<AggRequest> {
+        if self.input.len == 0 && self.function.len == 0 {
+            return Ok(AggRequest::row_count());
+        }
+        vortex_ensure!(
+            self.input.len != 0 && self.function.len != 0,
+            "aggregate needs both input and function"
+        );
+        // SAFETY: the host supplies the serialized input and function for this measure.
+        let (input, function) = unsafe { (self.input.as_slice(), self.function.as_slice()) };
+        let proto =
+            AggregateFn::decode(function).map_err(|e| vortex_err!("invalid aggregate: {e}"))?;
+        Ok(AggRequest::expr(
+            decoder.bind(input, root)?,
+            AggregateFnRef::from_proto(&proto, decoder.session)?,
+        ))
+    }
+}
+
+impl scandal_unnest {
+    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<UnnestSpec> {
+        let null_handling = match self.null_handling {
+            SCANDAL_DROP => UnnestNullHandling::Drop,
+            SCANDAL_PRESERVE_NULLS => UnnestNullHandling::PreserveNulls,
+            SCANDAL_PRESERVE_NULLS_AND_EMPTY => UnnestNullHandling::PreserveNullsAndEmpty,
+            kind => vortex_bail!("invalid null handling {kind}"),
+        };
+        // SAFETY: the UNNEST request owns the field names and expressions through binding.
+        unsafe {
+            let list_path = slice(self.list_path, self.list_path_len)
+                .iter()
+                .map(|part| part.text().map(Field::from))
+                .collect::<VortexResult<FieldPath>>()?;
+            let element = UnnestSpec::elem_dtype(root, &list_path)?;
+            let row = UnnestSpec::virtual_row_dtype(root, &list_path, null_handling)?;
+            Ok(UnnestSpec {
+                list_path,
+                null_handling,
+                element_filter: decoder.optional(self.element_filter, &element)?,
+                post_filter: decoder.optional(self.post_filter, &row)?,
+                projection: decoder.bind(self.projection.as_slice(), &row)?,
+            })
+        }
+    }
+}
+
+impl scandal_wanted {
+    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<Wanted> {
+        // SAFETY: only the selected order or advice descriptors are borrowed.
+        unsafe {
+            match self.kind {
+                SCANDAL_ALL => Ok(Wanted::All),
+                SCANDAL_FIRST => Ok(Wanted::First(self.first)),
+                SCANDAL_TOP_N => Ok(Wanted::TopN(get(self.top_n).bind(decoder, root)?)),
+                SCANDAL_CANDIDATES => Ok(Wanted::Candidates(
+                    slice(self.advice, self.advice_len)
+                        .iter()
+                        .map(|expr| Advice::new(decoder.bind(expr.as_slice(), root)?))
+                        .collect::<VortexResult<_>>()?,
+                )),
+                kind => vortex_bail!("invalid wanted kind {kind}"),
+            }
+        }
+    }
+}
+
+impl scandal_top_n {
+    unsafe fn bind(&self, decoder: &mut Decoder<'_>, root: &DType) -> VortexResult<TopN> {
+        let float_order = match self.float_order {
+            SCANDAL_FLOAT_ZEROS_EQUAL => FloatOrder::ZerosEqual,
+            SCANDAL_FLOAT_TOTAL_ORDER => FloatOrder::TotalOrder,
+            SCANDAL_FLOAT_CANONICAL => FloatOrder::Canonical,
+            kind => vortex_bail!("invalid float order {kind}"),
+        };
+        // SAFETY: the host lends all order keys and their messages until return.
+        let keys = unsafe {
+            slice(self.keys, self.keys_len)
+                .iter()
+                .map(|key| {
+                    Ok(OrderKey {
+                        expr: decoder.bind(key.expr.as_slice(), root)?,
+                        descending: key.descending != 0,
+                        nulls_first: key.nulls_first != 0,
+                    })
+                })
+                .collect::<VortexResult<_>>()?
+        };
+        Ok(TopN {
+            keys,
+            float_order,
+            limit: self.limit,
+            offset: self.offset,
+            complete: self.complete != 0,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scandal_order_key_supported(
+    plan: *const scandal_plan,
+    expr: scandal_bytes,
+    supported: *mut bool,
+    err: *mut *mut scandal_error,
+) -> bool {
+    // SAFETY: the host lends the plan and message and provides separate output storage.
+    unsafe {
+        call(err, false, || {
+            let plan = get(plan);
+            let expr = expr.expr(&plan.session)?.bind(plan.plan.dtype())?;
+            supported.write(
+                OrderKey {
+                    expr,
+                    descending: false,
+                    nulls_first: false,
+                }
+                .supported(),
+            );
+            Ok(true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scandal_query_dtype(
+    plan: *const scandal_plan,
+    query: *const scandal_query,
+    err: *mut *mut scandal_error,
+) -> *mut scandal_message {
+    // SAFETY: the host lends the plan and query through binding.
+    unsafe {
+        call(err, null_mut(), || {
+            let plan = get(plan);
+            let dtype = get(query).bind(plan)?.dtype(plan.plan.dtype())?;
+            Ok(owned(encode_dtype(&dtype)?))
+        })
+    }
+}

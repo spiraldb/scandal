@@ -15,7 +15,7 @@ use vortex_array::dtype::{DType, Nullability};
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::serde::SerializedArray;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_buffer::{BufferAllocatorRef, ByteBuffer, ByteBufferMut};
+use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::VortexResult;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
@@ -34,12 +34,7 @@ fn parse(
     let flat = layout.as_::<Flat>();
     // A coalesced read can start before this segment. Align the segment
     // here so deserialization can borrow every constituent buffer.
-    let bytes = if !bytes.is_aligned(crate::ALIGNMENT)
-        && !file
-            .session
-            .allocator()
-            .ptr_eq(BufferAllocatorRef::static_ref())
-    {
+    let bytes = if !bytes.is_aligned(crate::ALIGNMENT) {
         ByteBufferMut::copy_from_aligned_in(bytes, crate::ALIGNMENT, file.session.allocator())
             .freeze()
     } else {

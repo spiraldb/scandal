@@ -3,6 +3,7 @@
 use super::*;
 use crate::plan::Object;
 use crate::plan::{AnyCell, Need, Retained, SortKey};
+use crate::scan::Clock;
 use crate::values::{Mutex as MapLock, lock};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -140,7 +141,7 @@ pub(crate) struct Scope<W> {
     pub(crate) names: Sources,
     pub(crate) store: Option<Arc<crate::values::Store>>,
     pub(crate) link: Option<Arc<scandal_core::Link>>,
-    pub(crate) clock: fn() -> u64,
+    pub(crate) clock: Clock,
     declared_ranges: FxHashMap<Address, OnceLock<Arc<RangeSlot<W>>>>,
     keys: smallvec::SmallVec<[Mutex<Keys<W>>; 1]>,
     orders: Vec<SortKey>,
@@ -152,12 +153,18 @@ pub(crate) struct Scope<W> {
 
 impl<W> Default for Scope<W> {
     fn default() -> Self {
+        Self::with_clock(Arc::new(|| 0))
+    }
+}
+
+impl<W> Scope<W> {
+    fn with_clock(clock: Clock) -> Self {
         Self {
             resident: None,
             names: Sources::default(),
             store: None,
             link: None,
-            clock: || 0,
+            clock,
             declared_ranges: FxHashMap::default(),
             keys: smallvec::smallvec![Mutex::default()],
             orders: vec![],
@@ -167,8 +174,7 @@ impl<W> Default for Scope<W> {
             above: None,
         }
     }
-}
-impl<W> Scope<W> {
+
     pub(crate) fn execution(
         config: &mut crate::scan::Config,
         plan: &Plan,
@@ -180,7 +186,6 @@ impl<W> Scope<W> {
         });
         let mut scope = Self {
             store,
-            clock: config.clock,
             link: Some(link),
             #[cfg(any(test, feature = "audit"))]
             resident: config
@@ -188,7 +193,7 @@ impl<W> Scope<W> {
                 .take()
                 .map(|host| Arc::new(move |span| host(span).map(|b| Bytes::new(b, 0.))) as Loan),
             names: std::mem::take(&mut config.objects),
-            ..Self::default()
+            ..Self::with_clock(Arc::clone(&config.clock))
         };
         scope
             .keys
@@ -212,9 +217,8 @@ impl<W> Scope<W> {
             names: above.names.clone(),
             store: above.store.clone(),
             link: above.link.clone(),
-            clock: above.clock,
             above: Some(above.clone()),
-            ..Self::default()
+            ..Self::with_clock(Arc::clone(&above.clock))
         }
     }
 
