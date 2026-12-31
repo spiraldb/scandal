@@ -710,7 +710,7 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first.codec().decode_with_preference(
+                let array = first.codec().decode_erased_with_preference(
                     &pieces,
                     wanted.histogram.is_some(),
                     ctx,

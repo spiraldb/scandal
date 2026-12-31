@@ -531,11 +531,11 @@ pub trait ErasedCodec: Any + Send + Sync {
         run: &[Piece<Opened, RowSet>],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        self.decode_with_preference(run, false, ctx)
+        self.decode_erased_with_preference(run, false, ctx)
     }
 
     /// Preserve an encoding when the consumer has a kernel for it.
-    fn decode_with_preference(
+    fn decode_erased_with_preference(
         &self,
         run: &[Piece<Opened, RowSet>],
         prefer_encoded: bool,
@@ -679,7 +679,7 @@ impl<C: Codec> ErasedCodec for C {
             },
         )
     }
-    fn decode_with_preference(
+    fn decode_erased_with_preference(
         &self,
         run: &[Piece<Opened, RowSet>],
         prefer_encoded: bool,
@@ -731,7 +731,7 @@ impl ErasedCodec for Whole {
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.array.erase().parse(inputs)
     }
-    fn decode_with_preference(
+    fn decode_erased_with_preference(
         &self,
         run: &[Piece<Opened, RowSet>],
         prefer_encoded: bool,
