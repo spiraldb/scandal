@@ -1,6 +1,6 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,37 @@
+@@ -5,2 +5,38 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
@@ -8,7 +8,7 @@
 +    fn sc_cancel(h: u64) = "ibsc_cancel"
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
-+    fn sc_project(h: u64, name: [u8], measured: i32) -> i32 = "ibsc_project"
++    fn sc_project(h: u64, name: [u8], expr: [u8]) -> i32 = "ibsc_project"
 +    fn sc_place(h: u64) -> i32 = "ibsc_place"
 +    fn sc_first(h: u64, rows: u64) -> i32 = "ibsc_first"
 +    fn sc_only(h: u64, rows: [u64]) -> i32 = "ibsc_only"
@@ -25,7 +25,8 @@
 +    fn sc_answer(h: u64, accept: i32) -> i32 = "ibsc_answer"
 +    fn sc_whole(h: u64) -> u64 = "ibsc_whole"
 +    fn sc_sum(h: u64, i: u64, mut high: i64, mut low: u64) -> i32 = "ibsc_sum"
-+    fn sc_lengths(h: u64, i: u64, mut out: [u64]) -> i32 = "ibsc_lengths"
++    fn sc_valid(h: u64, c: u64, mut words: [u64]) -> i32 = "ibsc_valid"
++    fn sc_filter(h: u64, expr: [u8]) -> i32 = "ibsc_filter"
 +    fn sc_ints(h: u64, i: u64, mut out: [i64]) -> i32 = "ibsc_ints"
 +    fn sc_dictionaries(h: u64) -> i32 = "ibsc_dictionaries"
 +    fn sc_last(h: u64) -> i32 = "ibsc_last"
@@ -76,13 +77,21 @@
          }
 --- a/pkg/scan/spec.blood
 +++ b/pkg/scan/spec.blood
-@@ -1082,2 +1082,5 @@
+@@ -19,2 +19,3 @@
+ pub struct Column {
++    pub scandal_expr: str = "",
+     pub field_id: i32,
+@@ -234,2 +235,3 @@
+ pub struct ScanSpec {
++    pub scandal_filters: Vec<str> = [],
+     pub columns: Vec<Column>,
+@@ -1082,2 +1084,5 @@
  pub fn ScanOptions.takes(o: ScanOptions, s: Shortcut) -> bool {
 +    // Joined winners, complete groups and sort elimination require additional
 +    // scan guarantees. Keep these operations in the executor.
 +    if s is .JoinedWinners | .CompleteGroups | .SortElim { return false }
      // Asked for every file, and going through the names copies them.
-@@ -1091,2 +1094,8 @@
+@@ -1091,2 +1096,8 @@
  pub struct ScanStats {
 +    pub scandal_files: u64 = 0,
 +    pub scandal_reads: u64 = 0,
@@ -91,7 +100,7 @@
 +    pub scandal_rows: u64 = 0,
 +
      pub files: u64 = 0,
-@@ -1171,2 +1180,7 @@
+@@ -1171,2 +1182,7 @@
      a.past_bar += b.past_bar
 +    a.scandal_files += b.scandal_files
 +    a.scandal_reads += b.scandal_reads
@@ -101,7 +110,8 @@
      a.rows_in += b.rows_in
 --- a/pkg/scan/exec.blood
 +++ b/pkg/scan/exec.blood
-@@ -1336,6 +1336,10 @@
+@@ -1335,8 +1335,12 @@
+ /// Gives the sink the first `n` rows of the batch.
 -priv fn deliver_values<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, n: u64, maps: Option<[std.ReadMap]> = .None) needs { std.sys.Fs } fails { parquet.Error } {
 +priv fn deliver_values<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, n: u64, maps: Option<[std.ReadMap]> = .None, members: [Members] = [], distinct: Option<ScanOrder> = .None) needs { std.sys.Fs } fails { parquet.Error } {
      parquet.sel_all(n, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
@@ -114,6 +124,7 @@
 +    w.stats.rows_out += kept
      if stray(spec, w.batch) is .Some(c) { fail stray_error(spec, c) }
 +    if distinct is .Some(o) { note_places(mut w, o) }
+     w.sink.lift(shared, mut w.batch)
 --- a/pkg/scan/table.blood
 +++ b/pkg/scan/table.blood
 @@ -594,2 +594,5 @@
@@ -122,9 +133,20 @@
 +        // ScanDAL resolves that column from statistics or reads its values.
 +        if f.format == .Parquet { continue }
          let v: Const = match tabular.only_value(of, e) {
+@@ -1229,2 +1232,3 @@
+ priv fn blanks_if_counted(f: DataFile, t: tabular.Table, e: tabular.Entry, spec: ScanSpec, deletes: Vec<tabular.Entry>, preds: Vec<tabular.Pred>, some: bool) -> Option<Vec<u64>> {
++    if spec.scandal_filters.len() > 0 || spec.columns.any(|c: Column| -> bool { c.scandal_expr.len() > 0 }) { return .None }
+     let blanks: Vec<u64> = blanks_of(f, e, spec, deletes.len() == 0 && !some)?
+--- a/pkg/scan/limit_order.blood
++++ b/pkg/scan/limit_order.blood
+@@ -15,2 +15,3 @@
+ priv fn spec_exact_preds(spec: ScanSpec) -> bool {
++    if spec.scandal_filters.len() > 0 { return false }
+     if !spec_can_limit_order(spec) { return false }
 --- a/pkg/exec/run.blood
 +++ b/pkg/exec/run.blood
-@@ -95,1 +95,19 @@
+@@ -94,2 +94,20 @@
+
 +/// Pruning may skip evaluations or change the sequence of random draws.
 +priv fn scandal_can_prune(p: Pipeline) -> bool {
 +    for s in p.steps {
@@ -148,11 +170,193 @@
  priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> Option<scan.ScanOrder> {
 +    if !scandal_can_prune(p) { return .None }
      let .Some(l) = wanted_order(p) else { return .None }
-@@ -717,3 +736,3 @@
+@@ -162,2 +181,3 @@
+     let .Scan { .. } = p.source else { return Ran { table: run_cut(mut cx, p, .None, flags_of(pool), out)?[0], stats: scan.ScanStats {} } }
++    scandal_lower(mut p)
+     if opt.part == 0 { fail wrong("a scan needs a positive part size") }
+@@ -712,3 +732,3 @@
+         if prog.order.len() == 0 && p.finish is .Top { limit, offset, .. } && !p.steps.any(|s: Step| -> bool { !(s is .Compute { .. }) }) {
+-            read.limit_exact = std.u64.saturating_add(limit, offset)
++            if read.scandal_filters.len() == 0 { read.limit_exact = std.u64.saturating_add(limit, offset) }
+         }
+@@ -717,3 +737,3 @@
              read.brief = true
 -            read.limit_exact = n
-+            read.limit_exact = if scandal_can_prune(p) { n } else { 0 }
++            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
+@@ -1177 +1197,172 @@
+ }
++
++/// Bind expressions before compiling the pipeline, while all consumers still name
++/// their inputs by id. Descriptors use byte lengths so literals need no quoting.
++priv struct ScandalBindings {
++    priv spec: scan.ScanSpec,
++    priv ids: Vec<Option<u64>>,
++    priv types: Vec<Type>,
++    priv physical: u64,
++}
++
++priv fn scandal_integer(t: Type) -> bool {
++    t == .Int || (t is .Whole(w) && !(w is .I128 | .U64))
++}
++
++/// Two signed 32-bit operands cannot overflow a signed 64-bit result, even
++/// when evaluated before a filter or in a branch that the host would skip.
++priv fn scandal_small(e: Ex) -> bool {
++    if e.op == .Const { return e.s.len() == 0 && e.v >= -2147483648 && e.v <= 2147483647 }
++    if e.op == .Cast && e.typ == .Int { return scandal_small(e.args[0]) }
++    e.typ is .Whole(.I8 | .I16 | .I32 | .U8 | .U16)
++}
++
++priv fn ScandalBindings.encode(b: ScandalBindings, e: Ex, depth: u64 = 0) -> Option<str> {
++    if depth >= 128 { return .None }
++    if !scandal_integer(e.typ) && !(e.typ is .Bool | .Text | .Blob) { return .None }
++    if e.op == .Col {
++        for i in 0..b.physical {
++            if b.ids[i] != .Some(e.v.to_u64()) || b.spec.is_made(i) { continue }
++            let c: view scan.Column = b.spec.columns[i]
++            if c.part is .Some(_) || c.nested.len() > 0 || c.paths.len() > 0 || c.tally.len() > 0 || c.step > 0 || c.scale != 0 || c.unit != .None || c.uuid { return .None }
++            return .Some("col ${c.name.len()}:${c.name}")
++        }
++        return .None
++    }
++    if e.op == .Const {
++        if e.typ == .Text { return .Some("str ${e.s.len()}:${e.s}") }
++        if e.typ == .Bool { return .Some("bool ${e.v}") }
++        if scandal_integer(e.typ) && e.s.len() == 0 { return .Some("int ${e.v}") }
++        return .None
++    }
++    // Bind a text literal against its column's actual Binary or Utf8 dtype.
++    if e.op is .Eq | .NotEq | .Less | .LessEq && e.args[0].op == .Const && e.args[0].typ == .Text {
++        let .Some(rhs) = b.encode(e.args[1], depth + 1) else { return .None }
++        let .Some(lhs) = b.encode(e.args[0], depth + 1) else { return .None }
++        let cmp: str = match e.op { .Eq => "eq", .NotEq => "ne", .Less => "gt", _ => "ge" }
++        return .Some("$cmp $rhs $lhs")
++    }
++    let op: str = match e.op {
++        .Add | .Sub | .Mul if e.typ == .Int && e.args.all(scandal_small) => match e.op { .Add => "add", .Sub => "sub", _ => "mul" },
++        .Eq => "eq", .NotEq => "ne", .Less => "lt", .LessEq => "le",
++        .IsNull => "isnull", .Not => "not",
++        .And => "and", .Or => "or",
++        .Cast if e.typ == .Int && scandal_integer(e.args[0].typ) => "cast",
++        .Case if e.args.len() == 3 && e.typ is .Int | .Bool => "case",
++        .Call(.Word(.ByteCount)) if e.args[0].typ is .Text | .Blob => "bytes",
++        .Call(.Length) if e.args[0].typ == .Blob => "bytes",
++        .Call(.Contains) => "contains", .Call(.StartsWith) => "starts", .Call(.EndsWith) => "ends",
++        .Like if e.w == 0 && e.v == 0 && !e.s.contains("_") && !e.s.contains("\\") => "like",
++        _ => return .None,
++    }
++    if (op == "contains" || op == "starts" || op == "ends") && (e.args.len() != 2 || e.args[1].op != .Const || e.args[1].typ != .Text) { return .None }
++    let wire: str = op.clone()
++    if e.op is .And | .Or {
++        if e.args.len() < 2 { return .None }
++        if depth + e.args.len() > 128 { return .None }
++        for _ in 2..e.args.len() { wire = "$wire $op" }
++    }
++    for arg in e.args {
++        let .Some(child) = b.encode(arg, depth + e.args.len()) else { return .None }
++        wire = "$wire $child"
++    }
++    if op == "like" {
++        for i in 1..e.s.len() { if i + 1 < e.s.len() && e.s.byte(i) == '%' { return .None } }
++        wire = "$wire str ${e.s.len()}:${e.s}"
++    }
++    .Some(move wire)
++}
++
++/// A residual may use a supported child even when the parent must stay here.
++priv fn ScandalBindings.rewrite(mut b: ScandalBindings, mut e: Ex) {
++    if e.op == .Col || e.is_const() { return }
++    if e.typ is .Int | .Bool && e.column_list().len() > 0 && b.encode(e) is .Some(wire) {
++        for i in b.physical..b.ids.len() {
++            if b.spec.columns[i].scandal_expr == wire && b.ids[i] is .Some(id) {
++                e = Ex.col(id, e.typ)
++                return
++            }
++        }
++        let i: u64 = b.ids.len()
++        // Query columns count upwards. Temporary ids never leave this pipeline.
++        let id: u64 = std.i64.MAX.to_u64() - i
++        b.spec.columns.push(scan.Column { field_id: -1, name: "__scandal_$i", kind: .Int, scandal_expr: wire.clone() })
++        b.ids.push(.Some(id))
++        b.types.push(e.typ)
++        e = Ex.col(id, e.typ)
++        return
++    }
++    for child in mut e.args { b.rewrite(mut child) }
++}
++
++priv fn scandal_lower(mut p: Pipeline) {
++    if !(p.source is .Scan { .. }) { return }
++    let before: Vec<u64> = read_after(p, 0)
++    let .Scan { rel, spec, ids, types } = std.mem.replace<Source>(mut p.source, .One) else { return }
++    let n: u64 = ids.len()
++    let b = ScandalBindings { physical: n, spec: move spec, ids: move ids, types: move types }
++    let early: bool = true
++    for step in move std.mem.take(mut p.steps) {
++        match move step {
++            .Filter { all } => {
++                let rest: Vec<Ex> = []
++                if all.any(|e: Ex| -> bool { e.risky() || e.draws() }) { early = false }
++                for e in move all {
++                    if early && e.column_list().len() > 0 && b.encode(e) is .Some(wire) {
++                        b.spec.scandal_filters.push(wire.clone())
++                    } else {
++                        b.rewrite(mut e)
++                        rest.push(move e)
++                    }
++                }
++                if rest.len() > 0 { p.steps.push(.Filter { all: move rest }) }
++            }
++            .Compute { items } => {
++                for x in mut items {
++                    if x.1.risky() || x.1.draws() { early = false }
++                    b.rewrite(mut x.1)
++                }
++                p.steps.push(.Compute { items: move items })
++            }
++            .Unnest { lists, ids: out, types: kinds, place, keep } => {
++                early = false
++                for e in mut lists { b.rewrite(mut e) }
++                p.steps.push(.Unnest { lists: move lists, ids: move out, types: move kinds, place: place, keep: keep })
++            }
++            .Join { join } => {
++                early = false
++                for e in mut join.keys.probe { b.rewrite(mut e) }
++                for e in mut join.residual { b.rewrite(mut e) }
++                for bound in mut join.bounds { b.rewrite(mut bound.probe) }
++                if join.forks is .Some(branches) {
++                    let forks: Forks = branches.clone()
++                    for fork in mut forks.all { b.rewrite(mut fork.probe) }
++                    join.forks = .Some(move forks)
++                }
++                if join.nearest is .Some(x) {
++                    let near: Nearest = x.clone()
++                    b.rewrite(mut near.probe)
++                    join.nearest = .Some(move near)
++                }
++                p.steps.push(.Join { join: move join })
++            }
++        }
++    }
++    if p.finish is .Aggregate { keys, aggs, sets, grouping } {
++        let out: Vec<Agg> = aggs.clone()
++        for a in mut out {
++            for e in mut a.arg { b.rewrite(mut e) }
++            for e in mut a.filter { b.rewrite(mut e) }
++        }
++        p.finish = .Aggregate { keys: keys.clone(), aggs: move out, sets: sets.clone(), grouping: grouping.clone() }
++    }
++    // Preserve scan ordinals used by ranges, membership and place bindings.
++    let after: Vec<u64> = read_after(p, 0)
++    for i in 0..n {
++        if b.ids[i] is .Some(id) && before.contains(id) && !after.contains(id) && !b.spec.members.any(|m: scan.Members| -> bool { m.col == i }) {
++            b.spec.columns[i].scandal_expr = "skip"
++            b.ids[i] = .None
++        }
++    }
++    p.source = .Scan { rel: move rel, spec: move b.spec, ids: move b.ids, types: move b.types }
++}
 --- a/pkg/exec/extreme_bar.blood
 +++ b/pkg/exec/extreme_bar.blood
 @@ -10,2 +10,3 @@
@@ -161,9 +365,7 @@
      let .Aggregate { aggs, .. } = p.finish else { return .None }
 --- a/pkg/exec/spill.blood
 +++ b/pkg/exec/spill.blood
-@@ -1825,7 +1825,12 @@
-             for k in 0..w.parts.len() { move_ids(mut w.parts[k].states[s].a.slice_mut(0, w.parts[k].states[s].a.len()), live) }
-         }
+@@ -1827,3 +1827,8 @@
      }
 -    for k in 0..w.caches.len() { w.caches[k] = Cache { state: [], vals: [] } }
 +    // fill_all stores only comparisons with literals and lengths. Scan ids stay valid
@@ -173,11 +375,23 @@
 +        w.caches[k] = Cache { state: [], vals: [] }
 +    }
      for k in 0..w.listed.len() { if !spread[k] { w.listed[k] = Listed {} } }
-     w.past_bar = []
-     w.forget_states_compared()
+--- a/pkg/exec/branches.blood
++++ b/pkg/exec/branches.blood
+@@ -47,2 +47,3 @@
+             all.push(p.clone())
++            scandal_lower(mut all[all.len() - 1])
+             of.push(g)
+--- a/pkg/exec/crew.blood
++++ b/pkg/exec/crew.blood
+@@ -114,2 +114,4 @@
+ pub fn wants_alike(spec: scan.ScanSpec, types: Vec<Type>, want: scan.ScanSpec, theirs: Vec<Type>) -> bool {
++    if spec.scandal_filters != want.scandal_filters { return false }
++    if spec.columns.any(|c: scan.Column| -> bool { c.scandal_expr.len() > 0 }) || want.columns.any(|c: scan.Column| -> bool { c.scandal_expr.len() > 0 }) { return false }
+     if spec.ranges.len() != want.ranges.len() { return false }
 --- a/pkg/engine/scan_plan.blood
 +++ b/pkg/engine/scan_plan.blood
-@@ -232,8 +232,15 @@
+@@ -231,8 +231,15 @@
+
 -/// Has the scan look for the text that every string must have to pass a `LIKE` or `contains` among `filter`: the longest one
 -/// of each column. `x <> ''` spares it the empty strings. The filter still runs on the rows that are left.
 +/// A necessary substring leaves the original test in the sink. A nonempty
@@ -196,7 +410,6 @@
 +        if scandal_nonempty_column(d, e) is .Some(c) {
 +            d.spec.columns[c].filled = true
              continue
-         }
 --- a/pkg/engine/lower.blood
 +++ b/pkg/engine/lower.blood
 @@ -712,3 +712,3 @@
