@@ -223,7 +223,7 @@ fn expand_entries(bits: &BitBuffer) -> Vec<bool> {
     hits
 }
 
-fn eval_indices<T: Copy + TryInto<usize>>(
+fn eval_indices<T: Copy + Default + PartialOrd + TryFrom<usize> + TryInto<usize>>(
     alloc: &BufferAllocatorRef,
     codes: &[T],
     mask: &Mask,
@@ -236,8 +236,19 @@ fn eval_indices<T: Copy + TryInto<usize>>(
             let len = mask.len();
             let bits = v.bit_buffer();
             match single_exception(mask, codes.len()) {
-                Some((hit, true)) => return compare_values(alloc, codes, |c| index(c) == hit),
+                Some((hit, true)) => {
+                    let Ok(hit) = T::try_from(hit) else {
+                        return BitBuffer::new_unset_in(codes.len(), alloc.clone());
+                    };
+                    return compare_values(alloc, codes, |c| c == hit);
+                }
                 Some((miss, false)) => {
+                    // Dict construction checks types but does not inspect the codes.
+                    if let (Ok(miss), Ok(end)) = (T::try_from(miss), T::try_from(len)) {
+                        return compare_values(alloc, codes, |c| {
+                            (c >= T::default()) & (c < end) & (c != miss)
+                        });
+                    }
                     return compare_values(alloc, codes, |c| {
                         let code = index(c);
                         (code < len) & (code != miss)
@@ -377,6 +388,28 @@ mod tests {
             assert!(rows.iter().eq(expected.into_iter().cycle().take(131)));
         }
         assert_eq!(GATHERED.take(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn lone_entry_at_code_width_boundary() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let pattern = [Some(0u8), Some(254), None, Some(255)];
+        let codes =
+            PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(131)).into_array();
+        for len in [255, 256, 257] {
+            for hit in [true, false] {
+                let mask: Mask = (0..len).map(|i| (i == len - 1) == hit).collect();
+                let expected = pattern.into_iter().cycle().take(131).map(|code| {
+                    code.is_some_and(|c| usize::from(c) < len && mask.value(usize::from(c)))
+                });
+                assert!(
+                    eval_codes_mask(&codes, &mask, &mut ctx)?
+                        .iter()
+                        .eq(expected)
+                );
+            }
+        }
         Ok(())
     }
 
