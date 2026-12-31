@@ -60,7 +60,7 @@ On the local disk the textbook order is right again. Reads are nearly free there
 
 A Bloom filter can show that a value is absent, but it has to be read first, and the query can be answered without it. We decide whether to read such an optional [fact](../reference/glossary.md#fact "Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter.") by comparing its price with what we expect it to save, both in milliseconds.
 
-Take a Parquet file this time, and look for one customer with `WHERE customer = 4711`. A stretch of a Parquet file is [a whole row group](overview.md#limits), here 1,000,000 rows. Its `customer` column has 8 MB, which costs 11 ms to read and 1 ms to decode and test. The Bloom filter has 1 MB and costs 4 ms.
+Take a Parquet file this time, and look for one customer with `WHERE customer = 4711`. A stretch of a Parquet file starts out as [a whole row group](overview.md#limits), here 1,000,000 rows. Its `customer` column has 8 MB, which costs 11 ms to read and 1 ms to decode and test. The Bloom filter has 1 MB and costs 4 ms.
 
 If the Bloom filter rules the customer out, we save 12 ms. If it can't, we have spent 4 ms and still have to spend the 12. So it is worth reading when it succeeds more than one time in three.
 
@@ -70,7 +70,7 @@ Before the first try we assume a chance of one half. The expected saving is 6 ms
 
 Suppose customer 4711 has an order in the first row group. The Bloom filter rightly rules nothing out. It has been tried once and never succeeded, so its expected saving is now zero, and by the rule above we would never read another. Yet the customer may be missing from the next ninety-nine row groups.
 
-One failure should make us slower to try again without stopping us. So a fact earns *credit* for each stretch we have to filter without its help. We try again when the credit reaches a *debt* that grows with every try:
+One failure should make us slower to try again without stopping us. So a fact earns *credit* for each stretch we have to filter without its help. We consider another try when the credit reaches a *debt* that grows with every try:
 
 ```text
 credit  =  1  +  stretches since the last try × (12 − 4) / 12

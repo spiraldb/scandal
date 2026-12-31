@@ -4,7 +4,7 @@ Once bytes reach memory, turning them into values takes CPU time and memory band
 
 ## Misaligned pages
 
-Consider a Parquet table `orders` filtered on `status = 'refunded'` while projecting `customer` and `amount`. To hide a round trip, ScanDAL may fetch `customer` and `amount` pages alongside `status` ([I/O scheduling](io.md)), yet decoding them still waits for the filter so empty pages need no decompression. When a format sizes pages by encoded bytes, columns have different boundaries: in a 1,000,000-row group, `status` may hold 20,000 rows per page while `customer` holds 14,000 and `amount` holds 30,000.
+Consider a Vortex table `orders` filtered on `status = 'refunded'` while projecting `customer` and `amount`. To hide a round trip, ScanDAL may fetch `customer` and `amount` pages alongside `status` ([I/O scheduling](io.md)), yet decoding them still waits for the filter so empty pages need no decompression. When a format sizes pages by encoded bytes, columns have different boundaries: in a 1,000,000-row group, `status` may hold 20,000 rows per page while `customer` holds 14,000 and `amount` holds 30,000.
 
 We divide each file into *stretches*, ranges of rows filtered together, aligned to the pages of whichever paged filter column has the fewest pages (or the column with the fewest pages if none is paged). A projected page therefore often straddles several stretches.
 

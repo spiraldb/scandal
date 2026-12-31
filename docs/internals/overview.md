@@ -34,7 +34,7 @@ A *stretch* is a range of rows in a file that is filtered together. It follows t
 
 The second page of `customer` has rows for both stretches. If each stretch decoded the pages it needs, this one would be decoded twice. Instead the page waits until both stretches have been filtered. It is then decoded once, for the rows that either of them kept.
 
-This is the rule to remember: **rows are filtered by stretch, and output columns are decoded by page, after the last stretch that touches the page.** If no stretch kept a row on the page, it is never decoded.
+This is the rule to remember: **rows are filtered by stretch, and columns that are only returned are decoded by page, after the last stretch that touches the page.** If no stretch kept a row on the page, it is never decoded.
 
 ## From footer to batch
 
@@ -64,16 +64,16 @@ while let Some(read) = scan.next_read(clock()) {
 }
 ```
 
-Only at that moment do we decide what the read contains. Ranges that lie close together are merged. A range that a filter has made unnecessary in the meantime is gone from the list, and since no request was sent, there is nothing to cancel.
+Only at that moment do we decide what the read contains. Ranges that lie close together can be merged. A range that nobody needs any more is skipped, and since no request was sent, there is nothing to cancel.
 
-When a worker finds no task it can run, `step` returns `Idle` and the host may put the thread to sleep. We call the host back when there is work again.
+When a worker finds no task it can run, `step` returns `Idle`. If no work has turned up in the meantime, the host may put the thread to sleep, and we call it back when there is some.
 
 ## Limits
 
-The example is simpler than Parquet in one respect. It assumes that all pages are known when a file is opened, as they are with our Vortex and Lance readers. The Parquet reader describes each column of a row group as one page, and offers the smaller pages of the offset index as a [refinement](../reference/glossary.md#refinement "A finer layout of rows that a plan already describes, such as the pages listed in a Parquet offset index."). So a stretch of a Parquet file is a whole row group. If few of its rows survive, we can still use the offset index to fetch only the pages that hold them.
+The example is simpler than Parquet in one respect. It assumes that all pages are known when a file is opened, as they are with our Vortex reader. The Parquet reader first describes each column of a row group as one page, and offers the smaller pages of the offset index as a [refinement](../reference/glossary.md#refinement "A finer layout of rows that a plan already describes, such as the pages listed in a Parquet offset index."). So a stretch of a Parquet file starts out as a whole row group, which we may then divide among several workers. If few of its rows survive, we can still use the offset index to fetch only the pages that hold them.
 
 Decoding a shared page once has a price too. In Figure 1 the first stretch can't return its rows until the second has been filtered.
 
-Finally, the host has real work to do. It has to run the loop, wake its threads, time each read and retry the reads that fail. [Embed it in an engine](../extend/engine.md) builds such a host step by step.
+Finally, the host has real work to do. It has to run the loop, wake its threads, time each read and decide whether to retry one that fails. [Embed it in an engine](../extend/engine.md) builds such a host step by step.
 
 Source: [`format.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/format.rs), [`host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs), [`planning.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/planning.rs), [`scheduler/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/execution/evaluation/scheduler/mod.rs), [`work/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/work/mod.rs).

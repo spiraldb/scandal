@@ -4,7 +4,7 @@
 | --- | --- |
 | <a id="adapter"></a>Adapter | The code that connects ScanDAL to one host, such as the DuckDB adapter. |
 | <a id="batch"></a>Batch | A run of result rows handed to the host at once. |
-| <a id="cell"></a>Cell | A part of a plan that hasn't been read yet: which bytes it needs, and the function that turns them into a value. |
+| <a id="cell"></a>Cell | A part of a plan that may still have to be read. Until then it holds the bytes it needs and the function that turns them into a value. |
 | <a id="condition"></a>Condition | One of the parts of a filter that are joined by `AND`. |
 | <a id="evidence"></a>Evidence | What we know about a row and a condition: it passes (`in`), it fails (`out`), or it has to be tested (`maybe`). |
 | <a id="fact"></a>Fact | Something known about stored values without reading them, such as statistics, a dictionary or a Bloom filter. |
