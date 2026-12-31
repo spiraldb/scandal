@@ -12,6 +12,8 @@
 #include <time.h>
 #include <unistd.h>
 
+int32_t ibq_register(const scandal_session *);
+bool ibq_can_sum(const void *, const scandal_plan *);
 void *ibq_new(void);
 void ibq_free(void *);
 int32_t ibq_project(void *, const uint8_t *, size_t);
@@ -109,7 +111,7 @@ ib_session *ibsc_session(size_t budget) {
     scandal_formats *formats = scandal_formats_default();
     s->parquet = scandal_formats_named(formats, bytes("Parquet"), NULL);
     scandal_formats_free(formats);
-    if (!s->session || !s->host || !s->memory || !s->parquet) {
+    if (!s->session || !s->host || !s->memory || !s->parquet || ibq_register(s->session)) {
         ibsc_free(s);
         return NULL;
     }
@@ -274,7 +276,8 @@ static int64_t load_plan(local *h) {
         h->plan = scandal_load_finish(h->load, &h->error);
         h->load = NULL;
         if (!h->plan) return -1;
-        if (h->offer && (h->whole = scandal_plan_count(h->plan).physical)) return -3;
+        if (h->offer && ibq_can_sum(h->builder, h->plan) &&
+            (h->whole = scandal_plan_count(h->plan).physical)) return -3;
         return start(h) ? -1 : -2;
     default: return -1;
     }

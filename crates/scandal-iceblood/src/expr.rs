@@ -32,6 +32,15 @@ pub enum Filter {
     Cutoff(usize),
 }
 
+// One shared registry for all files in the host session.
+#[unsafe(no_mangle)]
+extern "C" fn ibq_register(session: &scandal_session) -> i32 {
+    super::run(-1, || {
+        session.register_scalar_fn(Contains);
+        Ok(0)
+    })
+}
+
 pub fn filters(
     session: *const scandal_session,
     root: &DType,
@@ -48,7 +57,6 @@ pub fn filters(
         .ok_or_else(|| vortex_err!("expected a struct"))?;
     let mut terms = Vec::new();
     let mut cutoff = None;
-    let mut registered = false;
     for filter in filters {
         let i = match *filter {
             Filter::Nonempty(i)
@@ -77,10 +85,6 @@ pub fn filters(
                 {
                     like(input, lit(format!("%{s}%")))
                 } else {
-                    if !registered {
-                        session.register_scalar_fn(Contains);
-                        registered = true;
-                    }
                     Contains.new_expr(Literal(bytes.clone()), [input])
                 }
             }

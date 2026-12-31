@@ -73,6 +73,21 @@ impl Values {
             array
         };
         if let Some(constant) = storage.as_opt::<Constant>()
+            && matches!(storage.dtype(), DType::Primitive(PType::U64, _))
+        {
+            let value = constant
+                .scalar()
+                .value()
+                .ok_or_else(|| vortex_err!("null values unsupported"))?
+                .as_primitive()
+                .cast::<u64>()?;
+            return Ok(Self::UInt(Buffer::full_in(
+                value,
+                storage.len(),
+                ctx.allocator().clone(),
+            )));
+        }
+        if let Some(constant) = storage.as_opt::<Constant>()
             && matches!(
                 storage.dtype(),
                 DType::Primitive(PType::I64, _) | DType::Extension(_)
@@ -202,6 +217,16 @@ mod tests {
         let session = scandal::session::new_scan_session()
             .with_allocator(BufferAllocatorRef::new(tracking.clone()));
         let mut ctx = session.create_execution_ctx();
+        let counts = ConstantArray::new(Scalar::from(u64::MAX), 3).into_array();
+        let Values::UInt(out) = Values::export(counts, &mut ctx).unwrap() else {
+            panic!()
+        };
+        assert_eq!(out.as_slice(), &[u64::MAX; 3]);
+        let addr = out.as_ptr() as usize;
+        let live = || tracking.0.lock().unwrap().iter().any(|r| r.contains(&addr));
+        assert!(live());
+        drop(out);
+        assert!(!live());
         let value = Scalar::from(-7i64);
         let timestamp = Scalar::extension::<Timestamp>(
             TimestampOptions {

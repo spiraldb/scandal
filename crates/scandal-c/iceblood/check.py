@@ -64,7 +64,7 @@ def query(binary, sql, key=None, *, options=()):
         counts["dictionary_rows"] = sum(int(r[1]) for r in dictionaries)
         counts["weighted_rows"] = sum(map(int, re.findall(rb"scandal weighted_rows=(\d+)", result.stderr)))
         counts["entries"] = sum(int(r[2]) for r in dictionaries)
-        if key in ("C18", "C27", "C33", "C34") and not 0 < counts["entries"] < counts["dictionary_rows"]:
+        if key in ("C18", "C27") and not 0 < counts["entries"] < counts["dictionary_rows"]:
             raise AssertionError(f"{key}: expected repeated dictionary values: {counts}")
         if key in ("C2", "C3", "C29", "mixed totals"):
             if (sorted(pathlib.Path(os.fsdecode(p)).name for _, p in totals) != paths
@@ -88,6 +88,8 @@ with tempfile.TemporaryDirectory() as directory:
             "FROM hits", f'FROM "{directory}/hits_*.parquet"')
         expected = query(args.native, sql)
         actual, counts = query(args.patched, sql, key)
+        if key in ("C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
+            raise AssertionError(f"{key}: missing grouped counts: {counts}")
         if key == "C0":
             input_rows = int(expected.splitlines()[-1])
         if key in ("C2", "C3", "C29") and counts["total_rows"] != input_rows:

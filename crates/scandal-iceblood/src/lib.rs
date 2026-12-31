@@ -71,6 +71,22 @@ unsafe extern "C" fn ibq_project(b: &mut Builder, p: *const u8, len: usize) -> i
         Ok(0)
     })
 }
+// The host accepts or declines all totals together. Check before offering them.
+#[unsafe(no_mangle)]
+extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan) -> bool {
+    guard(|| b.can_sum(plan.plan.dtype()))
+}
+
+impl Builder {
+    fn can_sum(&self, schema: &DType) -> bool {
+        let fields = schema.as_struct_fields();
+        self.names
+            .iter()
+            .zip(&self.counted)
+            .all(|(name, count)| *count || fields.field(name).is_some_and(|t| t.is_signed_int()))
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn ibq_count_only(b: &mut Builder, i: usize) -> i32 {
     if let Some(slot) = b.counted.get_mut(i) {
@@ -177,7 +193,32 @@ extern "C" fn ibq_finish(b: &mut Builder) -> i32 {
 #[unsafe(no_mangle)]
 extern "C" fn ibq_sum(b: &Builder, i: usize, hi: &mut i64, lo: &mut u64) -> i32 {
     let Some(&v) = b.sums.get(i) else { return -1 };
-    *hi = (v >> 64) as i64;
-    *lo = v as u64;
+    let bytes = v.to_le_bytes();
+    let (words, _) = bytes.as_chunks::<8>();
+    *lo = u64::from_le_bytes(words[0]);
+    *hi = i64::from_le_bytes(words[1]);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Builder, ibq_count_only};
+    use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
+
+    #[test]
+    fn unsigned_input_prevents_wide_totals_unless_only_counted() {
+        let schema = DType::struct_(
+            [
+                ("a", DType::Primitive(PType::I32, NonNullable)),
+                ("b", DType::Primitive(PType::U32, NonNullable)),
+            ],
+            NonNullable,
+        );
+        let mut request = Builder::default();
+        request.names.extend(["a".to_owned(), "b".to_owned()]);
+        request.counted.extend([false, false]);
+        assert!(!request.can_sum(&schema));
+        assert_eq!(ibq_count_only(&mut request, 1), 0);
+        assert!(request.can_sum(&schema));
+    }
 }
