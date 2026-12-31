@@ -3,7 +3,7 @@
 use super::*;
 use crate::decode::needs;
 use crate::ledger::Kind;
-use crate::plan::AggRequest;
+use crate::plan::{AggRequest, BoundFieldExt};
 use crate::plan::{AnyCell, Cuts, Need, Order, Plan, SortKey};
 use crate::query::integer_storage;
 use rustc_hash::FxHashMap;
@@ -743,6 +743,7 @@ impl Program {
         at: &Arrived<'_>,
     ) -> VortexResult<Option<Decoded>> {
         let mut ctx = self.ctx.clone();
+        let histogram = std::cell::Cell::default();
         let mut wanted = self.query.wanted(index, self.limit);
         wanted.validity_only = index < self.query.projected
             && self.membership.is_none()
@@ -757,10 +758,22 @@ impl Program {
         // used to describe the page still states every possible input.
         // With every address wanted, the original recipe can request all
         // contributing pages together and share the result across stretches.
-        let all = self.query.conditions.len() == 1
-            && self.query.rows.is_none()
-            && self.limit == u64::MAX
-            && self.query.top.is_none();
+        let unrestricted =
+            self.query.rows.is_none() && self.limit == u64::MAX && self.query.top.is_none();
+        let all = unrestricted && self.query.conditions.len() == 1;
+        if unrestricted
+            && self.query.conditions.is_empty()
+            && !self.query.deletes
+            && self.query.input.columns.as_slice() == [index]
+            && let Output::Aggregate { keys, requests } = self.query.output()
+            && let [key] = keys.as_slice()
+            && (key.is_root() || key.pure_field_path().is_some())
+            && key.dtype() == plan.dtype()
+            && !requests.is_empty()
+            && requests.iter().all(AggRequest::is_row_count)
+        {
+            wanted.histogram = Some(&histogram);
+        }
         let flags = (self.query.deletes && !all && index + 1 == self.query.columns.len())
             .then(|| plan.for_selection(&selected.shifted_back(base)))
             .flatten()
@@ -799,6 +812,11 @@ impl Program {
                         .is_some_and(|a| ArrayRef::ptr_eq(a, dict.values()))
             })
         });
-        Ok(Some(decoded(selected, array, dictionary)))
+        let counts = histogram
+            .take()
+            .and_then(|(source, counts)| ArrayRef::ptr_eq(&source, &array).then_some(counts));
+        let mut page = decoded(selected, array, dictionary);
+        page.get_mut().as_mut().unwrap().histogram = counts;
+        Ok(Some(page))
     }
 }

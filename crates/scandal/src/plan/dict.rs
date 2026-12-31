@@ -290,6 +290,11 @@ impl Dictionary {
     /// Check the indices and join them to the entries.
     pub fn bind(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let codes = checked_codes(codes, self.array.len(), ctx)?;
+        self.bind_checked(codes)
+    }
+
+    /// The caller has checked every non-null index, including when counting.
+    pub(crate) fn bind_checked(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
         if self.array.is_empty() {
             return Ok(ConstantArray::new(
                 Scalar::null(self.array.dtype().as_nullable()),

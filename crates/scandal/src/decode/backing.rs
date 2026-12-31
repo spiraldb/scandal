@@ -53,8 +53,20 @@ pub(crate) fn sizes(array: &ArrayRef) -> (u64, usize) {
 /// Vortex exposes the visible slice, not the allocation's owner. Check
 /// only direct inputs, while the maker still owns them. No bank index.
 pub(crate) fn retain<W>(
+    estimate: Charge,
+    array: &ArrayRef,
+    inputs: &[Backing],
+    reads: &[scope::Arg<W>],
+    short: impl FnOnce(usize) -> Option<Charge>,
+) -> Option<(usize, Vec<Backing>)> {
+    retain_page(estimate, array, None, inputs, reads, short)
+}
+
+/// A page may own a histogram in addition to its encoded array.
+pub(crate) fn retain_page<W>(
     mut estimate: Charge,
     array: &ArrayRef,
+    histogram: Option<&crate::kernel::histogram::Counts>,
     inputs: &[Backing],
     reads: &[scope::Arg<W>],
     short: impl FnOnce(usize) -> Option<Charge>,
@@ -62,7 +74,7 @@ pub(crate) fn retain<W>(
     let mut fresh = SmallVec::<[(_, _); 2]>::new();
     let mut made = 0;
     let mut held: Vec<Backing> = vec![];
-    visit(array, true, &mut |b| {
+    let mut record = |b: &ByteBuffer| {
         let capacity = b.backing_capacity();
         if capacity == 0 {
             return;
@@ -86,7 +98,11 @@ pub(crate) fn retain<W>(
             None
         };
         held.push(Backing { view, credit });
-    });
+    };
+    visit(array, true, &mut record);
+    if let Some(counts) = histogram {
+        record(&counts.clone().into_byte_buffer());
+    }
     // Admit the whole result before sharing any part. Return the guess
     // before parking so its own refund cannot wake this operation.
     if !estimate.cover(made) {

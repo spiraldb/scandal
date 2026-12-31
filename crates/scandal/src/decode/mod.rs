@@ -657,7 +657,16 @@ impl<'a, W> Arrived<'a, W> {
                         codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
                 }
-                let selected = dict.bind(codes, ctx)?;
+                let selected = if let Some(slot) = wanted.histogram
+                    && let Some(counts) =
+                        crate::kernel::histogram::count(&codes, dict.array.len(), ctx)?
+                {
+                    let array = dict.bind_checked(codes)?;
+                    slot.set(Some((array.clone(), counts)));
+                    array
+                } else {
+                    dict.bind(codes, ctx)?
+                };
                 self.dictionary.set(Some(dict));
                 Some(selected)
             }
@@ -715,11 +724,13 @@ impl<'a, W> Arrived<'a, W> {
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(if anywhere || wanted.validity_only {
-                    array
-                } else {
-                    array.execute::<Canonical>(ctx)?.into_array()
-                })
+                Some(
+                    if anywhere || wanted.validity_only || wanted.histogram.is_some() {
+                        array
+                    } else {
+                        array.execute::<Canonical>(ctx)?.into_array()
+                    },
+                )
             }
             Shape::List { .. } => self.lists(plan, *base, rows, wanted, ctx)?,
             Shape::Struct { .. } => self.fields(plan, *base, rows, wanted, ctx)?,

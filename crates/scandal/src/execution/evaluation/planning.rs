@@ -57,7 +57,7 @@ pub(super) fn selected(
     span: &Range<u64>,
     rows: &RowSet,
 ) -> VortexResult<ArrayRef> {
-    select(column, span, rows, |_, _| {})
+    select(column, span, rows, |_, _, _| {})
 }
 
 /// The given rows. A dictionary stays visible to the consumer.
@@ -65,7 +65,11 @@ pub(super) fn select<'a>(
     column: &'a Column,
     span: &Range<u64>,
     rows: &RowSet,
-    mut keep: impl FnMut(&[scheduler::Backing], Option<&'a Decoded>),
+    mut keep: impl FnMut(
+        &[scheduler::Backing],
+        Option<&'a Decoded>,
+        Option<&crate::kernel::histogram::Counts>,
+    ),
 ) -> VortexResult<ArrayRef> {
     let mut parts = vec![];
     for i in covering(column, span) {
@@ -83,15 +87,16 @@ pub(super) fn select<'a>(
                 array,
                 held,
                 ranks,
+                histogram,
                 ..
             } = value.as_mut().unwrap();
             if wanted == *under {
                 let shared = column.2.len() > 1 && matches!(column.1.shape(), Shape::Dict { .. });
-                keep(held, shared.then_some(slot));
+                keep(held, shared.then_some(slot), histogram.as_ref());
                 parts.push(array.clone());
                 continue;
             }
-            keep(held, Some(slot));
+            keep(held, Some(slot), None);
             let ranks = ranks.get_or_insert_with(|| Box::new(under.ranks()));
             let take = ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize;
             (under.clone(), array.clone(), take)

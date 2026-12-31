@@ -66,13 +66,16 @@ impl File {
         let span = rows.bounds().unwrap();
         let mut inputs = Vec::new();
         let mut shared = smallvec::SmallVec::<[&Decoded; 2]>::new();
+        let mut histogram = None;
         let batch = input.build(rows.len() as usize, |col| {
-            let keep = |held: &[Backing], page| {
-                if !matches!(out, Output::Aggregate { .. }) {
-                    inputs.extend_from_slice(held);
-                    shared.extend(page);
-                }
-            };
+            let keep =
+                |held: &[Backing], page, counts: Option<&crate::kernel::histogram::Counts>| {
+                    histogram = counts.cloned();
+                    if !matches!(out, Output::Aggregate { .. }) {
+                        inputs.extend_from_slice(held);
+                        shared.extend(page);
+                    }
+                };
             planning::select(&cols[col], &span, &rows, keep)
         })?;
         // Fund the result once. No prefix may be visible if we have
@@ -101,9 +104,17 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
-                let array = d
-                    .grouping
-                    .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
+                let array = if let Some(counts) = histogram
+                    && let Some(partial) = crate::kernel::group_by::count_partial(
+                        &batch, &keys[0], requests, &counts, &mut ctx,
+                    )? {
+                    d.grouping
+                        .observe_morsel(batch.len() as u64, partial.len() as u64);
+                    partial
+                } else {
+                    d.grouping
+                        .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?
+                };
                 let elapsed = now().saturating_sub(started);
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);

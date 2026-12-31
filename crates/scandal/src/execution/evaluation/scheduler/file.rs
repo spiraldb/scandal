@@ -1068,7 +1068,12 @@ impl File {
                     let args = std::mem::take(&mut input.args);
                     let made = {
                         let value = decoded.get_mut();
-                        let PageData { array, held, .. } = value.as_mut().unwrap();
+                        let PageData {
+                            array,
+                            held,
+                            histogram,
+                            ..
+                        } = value.as_mut().unwrap();
                         // Scalars consume the selection without splitting it into host batches.
                         if col < self.known.len()
                             && (n > program.batch || shared)
@@ -1082,8 +1087,13 @@ impl File {
                                 &mut program.ctx.clone(),
                             )?;
                         }
-                        let Some((made, buffers)) =
-                            crate::decode::backing::retain(credit, array, &[], &args, |n| {
+                        let Some((made, buffers)) = crate::decode::backing::retain_page(
+                            credit,
+                            array,
+                            histogram.as_ref(),
+                            &[],
+                            &args,
+                            |n| {
                                 d.decode(op, i, n, || {
                                     // Retry with the measured size and the same landed reads.
                                     input.retry_bytes = n;
@@ -1091,8 +1101,8 @@ impl File {
                                     self.inputs[col][i].lock().input = Some(input);
                                     after.delay((op, None), i)
                                 })
-                            })
-                        else {
+                            },
+                        ) else {
                             continue;
                         };
                         *held = buffers;

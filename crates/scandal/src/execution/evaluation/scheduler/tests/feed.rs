@@ -1387,3 +1387,73 @@ fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
         assert_eq!(decoded.load(Relaxed), 1);
     }
 }
+
+#[test]
+fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
+    thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    let session = crate::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let codes =
+        PrimitiveArray::from_option_iter([Some(2u32), None, Some(0), Some(2), Some(1), None])
+            .into_array();
+    crate::kernel::register_code_histogram(&session, codes.encoding_id(), |codes, counts, ctx| {
+        CALLS.set(CALLS.get() + 1);
+        for i in 0..codes.len() {
+            let code = codes
+                .execute_scalar(i, ctx)?
+                .as_primitive()
+                .as_opt::<usize>()
+                .unwrap()
+                .unwrap_or(counts.len() - 1);
+            counts[code] += 1;
+        }
+        Ok(true)
+    });
+    let entries = PrimitiveArray::from_option_iter([Some(7i64), None, Some(7)]).into_array();
+    let column = Arc::new(ColumnPlan::dict(
+        ColumnPlan::resident(codes),
+        ColumnPlan::resident(entries),
+    )?);
+    let root = DType::Struct(
+        StructFields::new(["x"].into(), vec![column.dtype().clone()]),
+        NonNullable,
+    );
+    let plan = Plan::group(6, root.clone(), Children::resident(vec![column]))?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Emit::grouped_aggregate(vec![col("x").bind(&root)?], vec![AggRequest::row_count()])?,
+    };
+    let scan = scan::Scan::open(Arc::new(plan), query, Config::new(session))?;
+    let mut worker = scan.worker();
+    let mut totals = [0u64; 2];
+    loop {
+        match advance(&mut worker)? {
+            Progress::Output(batch) => {
+                let out = batch.array.execute::<StructArray>(&mut ctx)?;
+                let fields = out.iter_unmasked_fields().collect::<Vec<_>>();
+                for i in 0..out.len() {
+                    let key = fields[0]
+                        .execute_scalar(i, &mut ctx)?
+                        .as_primitive()
+                        .as_opt::<i64>()
+                        .unwrap();
+                    assert!(key.is_none() || key == Some(7));
+                    totals[usize::from(key.is_some())] += fields[1]
+                        .execute_scalar(i, &mut ctx)?
+                        .as_primitive()
+                        .as_opt::<u64>()
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+            Progress::Done => break,
+            _ => panic!("resident scan stalled"),
+        }
+    }
+    assert_eq!(CALLS.get(), 1);
+    assert_eq!(totals, [3, 3]);
+    Ok(())
+}
