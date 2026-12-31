@@ -258,11 +258,21 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
                     if objstore.ScanDAL.sc_lengths(h, c, mut sizes.slice_mut(0, n)) != 0 {
                         fail bad_table(f.url, "ScanDAL byte lengths failed")
                     }
-                    // Iceblood interns the supplied slice itself above its measured-size cache.
+                    // Above Iceblood 0.4.2's MOST_MEASURED, intern each size once.
+                    // The IDs expire when this column advances to the next batch.
+                    let long_ids: Map<u64, u32> = Map.new()
                     for j in 0..n {
                         let size: u64 = sizes[j]
+                        if size > 4096 {
+                            if long_ids.lookup(size) is .Some(id) {
+                                w.batch.ids[c][j] = id
+                                continue
+                            }
+                        }
                         if size > stand_in.len() { stand_in = Vec.filled<u8>(size, 'x') }
-                        w.batch.ids[c][j] = w.tables[c].measure(stand_in[0..size])
+                        let id: u32 = w.tables[c].measure(stand_in[0..size])
+                        if size > 4096 { long_ids.insert(size, id) }
+                        w.batch.ids[c][j] = id
                     }
                     continue
                 }
