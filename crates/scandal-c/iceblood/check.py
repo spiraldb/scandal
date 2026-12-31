@@ -150,7 +150,9 @@ def check_expressions(directory):
     compare("i, ABS(STRLEN(s))", "ORDER BY i", size)
     compare("i, s, STRLEN(s)", "ORDER BY i", size)
     compare("SUM(STRLEN(s))", "", size)
-    matches = compare("i", "WHERE s = 'é' ORDER BY i", "filter=eq col 1:s str 2:é")
+    # Iceblood can lower direct equality to a membership test before matching expressions.
+    compare("i", "WHERE s = 'é' ORDER BY i")
+    matches = compare("i", "WHERE STRLEN(s) = 2 ORDER BY i", "filter=eq bytes col 1:s int 2")
     if matches["exported_rows"] != values.count("é"):
         raise AssertionError(f"expected only matching rows: {matches}")
     compare("i, LENGTH(s)", "ORDER BY i")
@@ -165,7 +167,25 @@ def check_expressions(directory):
     query(args.native, f"COPY (SELECT * FROM (VALUES (0, ''), (1, 'é'), (2, NULL)) t(i, s)) "
                        f"TO '{path}' (FORMAT PARQUET)")
     compare("i, STRLEN(s)", "ORDER BY i", size)
+    compare("i, s, STRLEN(s)", "ORDER BY i", size)
+    compare("i, LOWER(s)", "ORDER BY i")
     compare("i, s = 'é'", "ORDER BY i", "project=eq col 1:s str 2:é")
+
+
+def check_scalar_subqueries(directory):
+    # Distinct sums expose accidental reuse of another subquery's projection.
+    path = pathlib.Path(directory) / "scalar.parquet"
+    query(args.native, "COPY (SELECT * FROM (VALUES (0, 'hi', 'z'), (1, 'a', 'abcdef'), "
+                       f"(2, 'b', 'other')) t(i, s, t)) TO '{path}' (FORMAT PARQUET)")
+    sql = (f'SELECT (SELECT SUM(i) FROM "{path}") AS ids, '
+           f'(SELECT SUM(STRLEN(s)) FROM "{path}") AS s_bytes, '
+           f'(SELECT SUM(STRLEN(t)) FROM "{path}") AS t_bytes')
+    expected = query(args.native, sql)
+    actual = query(args.patched, sql)
+    if expected.splitlines()[1:] != [b"3,4,12"]:
+        raise AssertionError(f"expected native sums 3,4,12: {expected!r}")
+    if actual != expected:
+        raise AssertionError(f"scalar subquery sums: {actual!r} != {expected!r}")
 
 
 def check_filtered_limit(directory):
@@ -186,6 +206,7 @@ def check_filtered_limit(directory):
 
 with tempfile.TemporaryDirectory() as directory:
     check_expressions(directory)
+    check_scalar_subqueries(directory)
     check_filtered_limit(directory)
     for name in files:
         item = args.data / "parquet" / name
