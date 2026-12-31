@@ -154,7 +154,7 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
         fprintf(stderr, "scandal expression_rows=%lu file=%s\n", h->stats.rows + h->total_rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->weighted_rows)
         fprintf(stderr, "scandal weighted_rows=%lu file=%s\n", h->weighted_rows, h->name);
-    if (getenv("SCANDAL_TRACE") && h->total_rows)
+    if (getenv("SCANDAL_TRACE") && h->mode == TOTALS && h->done)
         fprintf(stderr, "scandal total_rows=%lu file=%s\n", h->total_rows, h->name);
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal reads=%lu bytes=%lu batches=%lu rows=%lu file=%s\n",
