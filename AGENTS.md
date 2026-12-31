@@ -66,6 +66,7 @@
     - The orchestrator decides, checks claims against code and data, and integrates. Before accepting a design, compare it line by line with `docs/REQUIREMENTS.md`. Departing from it is a question for the owner.
     - Give each task to the agent that suits it: reading and review to one that needs no cores, small bounded changes to a cheap one, scheduling, memory and pricing to the strongest. Cores are the scarce resource, so limit how many jobs build at once.
     - Work collects on one long-lived feature branch, which finished changes join after their checks. It reaches `develop` as a whole through a pull request that the owner approves, not as a series of small ones.
+   - During Iceblood work, regularly land reviewed and measured host-independent changes on `ngates/scandal-next`. Keep the Iceblood adapter and exporter on their feature branch.
     - A brief states the goal, what must stay right and when to stop. It asks for no measurement matrices. Agents commit the first working state early and run targeted tests plus the one generator that covers the change.
     - One independent review per risky change, at its first working commit. Full suites, clippy and the query comparison run once, on the merged branch.
     - When a design keeps needing repairs, set up a small experiment with the known failing cases, get independent proposals and let them attack each other. A request to explore an idea means reading and design, not a prototype.
