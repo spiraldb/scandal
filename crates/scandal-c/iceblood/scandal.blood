@@ -20,14 +20,29 @@ priv fn scandal_can_group(spec: ScanSpec) -> bool {
         col.inside != .Some(true) && !is_filtered(spec, 0)
 }
 
+/// Iceblood also records x <> v as disjoint ranges for pruning. Only
+/// accept that list when sc_range enforces the same exclusion.
+priv fn scandal_exclusion(ranges: Vec<IntRange>, either: Vec<Vec<IntRange>>) -> bool {
+    for r in ranges {
+        let .Some(v) = r.but else { continue }
+        let gaps: Vec<Vec<IntRange>> = []
+        if v > std.i64.MIN { gaps.push([IntRange { col: r.col, lo: std.i64.MIN, hi: v - 1 }]) }
+        if v < std.i64.MAX { gaps.push([IntRange { col: r.col, lo: v + 1, hi: std.i64.MAX }]) }
+        if gaps == either { return true }
+    }
+    false
+}
+
 /// The compiled program consumes only cardinality. Every remaining scan
 /// predicate must be enforced by the physical bindings below.
 priv fn scandal_can_count(spec: ScanSpec) -> bool {
     if !spec.scandal_count || spec.members.len() > 0 || spec.order is .Some(_) || spec.brief ||
-       spec.limit_exact != 0 || spec.numbers is .Some(_) || spec.either.len() > 0 || spec.inside.len() > 0 ||
+       spec.limit_exact != 0 || spec.numbers is .Some(_) || spec.inside.len() > 0 ||
        spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
+    for either in spec.either { if !scandal_exclusion(spec.ranges, either) { return false } }
+    // only_counted also holds for unused inputs. This program has no column aggregates.
     for col in spec.columns {
-        if col.scandal_validate || col.counted || col.only_null || col.screened || col.screened_only ||
+        if col.scandal_validate || col.only_null || col.screened || col.screened_only ||
            (col.holds is .Some(_) && spec.scandal_filters.len() == 0) || col.areas.len() > 0 || col.inside == .Some(true) || col.step > 0 ||
            (col.limits is .Some(_) && col.of is .None) || (col.within.len() > 0 && !scandal_nonempty(col)) ||
            (col.scandal_expr.len() > 0 && col.scandal_expr != "skip") { return false }
@@ -128,7 +143,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         for literal in col.one_of {
             if objstore.ScanDAL.sc_member(h, c, literal) != 0 { fail bad_table(f.url, "ScanDAL membership failed") }
         }
-        if col.counted && objstore.ScanDAL.sc_count_only(h, c) != 0 { fail bad_table(f.url, "ScanDAL count binding failed") }
+        if !count_rows && col.counted && objstore.ScanDAL.sc_count_only(h, c) != 0 { fail bad_table(f.url, "ScanDAL count binding failed") }
         if col.filled && objstore.ScanDAL.sc_nonempty(h, c) != 0 { fail bad_table(f.url, "ScanDAL nonempty filter failed") }
         // holds is a necessary literal. The complete predicate runs in sc_filter or the sink.
         if col.holds is .Some(needle) && objstore.ScanDAL.sc_contains(h, c, needle.bytes) != 0 { fail bad_table(f.url, "ScanDAL substring failed") }
