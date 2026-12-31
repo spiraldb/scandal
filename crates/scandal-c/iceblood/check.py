@@ -244,13 +244,20 @@ def check_scalar_subqueries(directory):
         raise AssertionError(f"scalar subquery sums: {actual!r} != {expected!r}")
 
 
-def check_filtered_limit(directory):
+def check_filtered_files(directory):
     # A single worker visits the nonmatching file first. Its physical row count
     # would exhaust LIMIT before the matching file if the filter were forgotten.
     names = ["limit_0.parquet", "limit_1.parquet"]
     for name, rows in zip(names, ["(0, 'a'), (1, 'bb')", "(2, 'abc'), (3, '💡')"]):
         query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) "
                            f"TO '{directory}/{name}' (FORMAT PARQUET)")
+    # Metadata proves both rows in the second file pass. Only the first
+    # file needs a ScanDAL read, and both contribute to the count.
+    sql = f'SELECT COUNT(*) FROM "{directory}/limit_*.parquet" WHERE i <> 0'
+    actual, _ = query(args.patched, sql, "mixed live count", expected_files=names[:1], workers=1)
+    if int(actual.splitlines()[-1]) != 3:
+        raise AssertionError(f"{sql}: {actual!r}")
+
     source = f'FROM "{directory}/limit_*.parquet" WHERE STRLEN(s) > 3'
     for sql in (f"SELECT i {source} LIMIT 1", f"SELECT COUNT(*) {source}"):
         expected = query(args.native, sql, workers=1)
@@ -264,7 +271,7 @@ with tempfile.TemporaryDirectory() as directory:
     check_distinct_text(directory)
     check_expressions(directory)
     check_scalar_subqueries(directory)
-    check_filtered_limit(directory)
+    check_filtered_files(directory)
     for name in files:
         item = args.data / "parquet" / name
         (pathlib.Path(directory) / item.name).symlink_to(item.resolve(strict=True))

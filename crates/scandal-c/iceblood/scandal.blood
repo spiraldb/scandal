@@ -63,7 +63,6 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
 {
     let f: view DataFile = plan.files[i]
     let spec: view ScanSpec = plan.spec
-    if f.live is .Some(_) { fail unsupported(f.url, "ScanDAL: f.live") }
     if f.beside != 0 { fail unsupported(f.url, "ScanDAL: f.beside") }
     if f.same.any(|v: bool| -> bool { v }) { fail unsupported(f.url, "ScanDAL: f.same") }
     if f.tallies.len() > 0 { fail unsupported(f.url, "ScanDAL: f.tallies") }
