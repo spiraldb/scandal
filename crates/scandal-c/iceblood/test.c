@@ -110,6 +110,24 @@ int main(int argc, char **argv) {
     assert(emitted == (1u << count) - 1);
     ibsc_close(h);
 
+    // FIRST counts survivors in physical order, across host slices.
+    const uint64_t shuffled[] = {rows - 1, rows / 2, 1, rows - 2, 0};
+    h = ibsc_open(session, argv[1], strlen(argv[1]));
+    assert(h && !ibsc_place(h));
+    assert(!ibsc_only(h, shuffled, count));
+    assert(!ibsc_first(h, 3));
+    size_t first = 0;
+    while ((n = ibsc_next(h, 2)) != 0) {
+        if (n == -2) continue;
+        assert(n > 0 && n <= 2 && !ibsc_ints(h, 0, values, 2));
+        for (int64_t i = 0; i < n; ++i) {
+            assert(first < 3 && (uint64_t)values[i] == selected[first]);
+            ++first;
+        }
+    }
+    assert(first == 3);
+    ibsc_close(h);
+
     // Read all three, then just the first and last by exact text, then none.
     for (int mode = 0; mode < 3; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));

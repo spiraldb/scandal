@@ -11,12 +11,20 @@ use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 #[derive(Default)]
+enum Wanted {
+    #[default]
+    All,
+    First(u64),
+    Top(usize, bool, bool, u64),
+}
+
+#[derive(Default)]
 struct Builder {
     names: Vec<String>,
     counted: Vec<bool>,
     filters: Vec<Filter>,
     selection: Option<Vec<scandal_range>>,
-    top: Option<(usize, bool, bool, u64)>,
+    wanted: Wanted,
     cutoff: Option<(usize, bool)>,
     bound: Option<Vec<u8>>,
     dtype: Option<DType>,
@@ -113,7 +121,10 @@ extern "C" fn ibq_can_sum(b: &Builder, plan: &scandal_plan) -> bool {
 
 impl Builder {
     fn can_sum(&self, schema: &DType) -> bool {
-        if self.selection.is_some() || !self.filters.is_empty() || self.top.is_some() {
+        if self.selection.is_some()
+            || !self.filters.is_empty()
+            || !matches!(self.wanted, Wanted::All)
+        {
             return false;
         }
         let fields = schema.as_struct_fields();
@@ -152,11 +163,20 @@ extern "C" fn ibq_range(b: &mut Builder, i: usize, lo: i64, hi: i64, exclude: i3
     0
 }
 #[unsafe(no_mangle)]
-extern "C" fn ibq_topn(b: &mut Builder, i: usize, desc: i32, nulls: i32, n: u64) -> i32 {
-    if i >= b.names.len() || b.top.is_some() {
+extern "C" fn ibq_first(b: &mut Builder, limit: u64) -> i32 {
+    if !matches!(b.wanted, Wanted::All) {
         return -1;
     }
-    b.top = Some((i, desc != 0, nulls != 0, n));
+    b.wanted = Wanted::First(limit);
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ibq_topn(b: &mut Builder, i: usize, desc: i32, nulls: i32, n: u64) -> i32 {
+    if i >= b.names.len() || !matches!(b.wanted, Wanted::All) {
+        return -1;
+    }
+    b.wanted = Wanted::Top(i, desc != 0, nulls != 0, n);
     0
 }
 #[unsafe(no_mangle)]

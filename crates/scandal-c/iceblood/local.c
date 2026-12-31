@@ -24,6 +24,7 @@ int32_t ibq_contains(void *, size_t, const uint8_t *, size_t);
 int32_t ibq_range(void *, size_t, int64_t, int64_t, int32_t, int64_t);
 int32_t ibq_text_bound(void *, size_t, int32_t, int32_t, const uint8_t *, size_t);
 int32_t ibq_count_only(void *, size_t);
+int32_t ibq_first(void *, uint64_t);
 int32_t ibq_topn(void *, size_t, int32_t, int32_t, uint64_t);
 scandal_scan *ibq_start(void *, const scandal_session *, const scandal_plan *,
                         const scandal_config *, int32_t);
@@ -366,6 +367,11 @@ int64_t ibsc_next(local *h, uint64_t cap) {
     h->n = h->rows - h->row;
     if (h->n > cap) h->n = cap;
     return h->n;
+}
+
+int32_t ibsc_first(local *h, uint64_t limit) {
+    if (!h->load || h->mode != PROJECT) return -1;
+    return ibq_first(h->builder, limit);
 }
 
 int32_t ibsc_topn(local *h, size_t i, int32_t descending, int32_t nulls_first, uint64_t want) {

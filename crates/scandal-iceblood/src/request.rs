@@ -1,5 +1,5 @@
 //! Build a single ScanDAL request after the file's schema is known.
-use super::{Builder, expr};
+use super::{Builder, Wanted, expr};
 use prost::Message;
 use scandal::plan::{IntegerSum, SumWidth};
 use scandal_c::*;
@@ -82,7 +82,9 @@ impl Builder {
             }
             1 => {
                 vortex_ensure!(
-                    filter.is_empty() && self.top.is_none() && self.selection.is_none(),
+                    filter.is_empty()
+                        && matches!(self.wanted, Wanted::All)
+                        && self.selection.is_none(),
                     "totals require all rows"
                 );
                 count = Count
@@ -114,7 +116,7 @@ impl Builder {
             }
             2 => {
                 vortex_ensure!(
-                    self.names.len() == 1 && self.top.is_none(),
+                    self.names.len() == 1 && matches!(self.wanted, Wanted::All),
                     "expected one group key"
                 );
                 key_bytes = col(self.names[0].clone())
@@ -133,7 +135,11 @@ impl Builder {
         let order;
         let order_expr;
         let top;
-        if let Some((i, desc, nulls, limit)) = self.top {
+        if let Wanted::First(limit) = self.wanted {
+            query.ordered = 1;
+            query.wanted.kind = SCANDAL_FIRST;
+            query.wanted.first = limit;
+        } else if let Wanted::Top(i, desc, nulls, limit) = self.wanted {
             order_expr = col(self.names[i].clone())
                 .serialize_proto()?
                 .encode_to_vec();
