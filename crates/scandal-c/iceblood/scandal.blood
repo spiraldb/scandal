@@ -28,7 +28,7 @@ priv fn scandal_can_count(spec: ScanSpec) -> bool {
        spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
     for col in spec.columns {
         if col.scandal_validate || col.counted || col.only_null || col.screened || col.screened_only ||
-           col.holds is .Some(_) || col.areas.len() > 0 || col.inside == .Some(true) || col.step > 0 ||
+           (col.holds is .Some(_) && spec.scandal_filters.len() == 0) || col.areas.len() > 0 || col.inside == .Some(true) || col.step > 0 ||
            (col.limits is .Some(_) && col.of is .None) || (col.within.len() > 0 && !scandal_nonempty(col)) ||
            (col.scandal_expr.len() > 0 && col.scandal_expr != "skip") { return false }
     }
@@ -130,7 +130,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         }
         if col.counted && objstore.ScanDAL.sc_count_only(h, c) != 0 { fail bad_table(f.url, "ScanDAL count binding failed") }
         if col.filled && objstore.ScanDAL.sc_nonempty(h, c) != 0 { fail bad_table(f.url, "ScanDAL nonempty filter failed") }
-        // holds is a necessary literal. Iceblood still checks the complete predicate.
+        // holds is a necessary literal. The complete predicate runs in sc_filter or the sink.
         if col.holds is .Some(needle) && objstore.ScanDAL.sc_contains(h, c, needle.bytes) != 0 { fail bad_table(f.url, "ScanDAL substring failed") }
     }
     for expr in spec.scandal_filters {
