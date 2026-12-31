@@ -25,7 +25,8 @@ queries = run.queries(SimpleNamespace(data=args.data, workers=args.workers, form
                                       suite="clickbench"), None)
 
 
-def query(binary, sql, key=None, *, options=(), expected_files=files, expressions=(), workers=args.workers):
+def query(binary, sql, key=None, *, options=(), expected_files=files, expressions=(),
+          workers=args.workers, total_rows=None):
     result = subprocess.run([binary, "--no-init", "--workers", str(workers), *options, sql],
                             capture_output=True, timeout=180,
                             env={**os.environ, "SCANDAL_TRACE": "1"})
@@ -85,12 +86,14 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
         for expression in expressions:
             if trace.count(f"scandal {expression}".encode()) != len(paths):
                 raise AssertionError(f"{key}: expected {expression} per scan: {result.stderr!r}")
-        if any(e.startswith("project=") for e in expressions):
+        if total_rows is None and any(e.startswith("project=") for e in expressions):
             if not 0 < counts["expression_rows"] == counts["exported_rows"]:
                 raise AssertionError(f"{key}: expected one expression result per exported row: {counts}")
         if key == "C18" and not 0 < counts["entries"] < counts["dictionary_rows"]:
             raise AssertionError(f"{key}: expected repeated dictionary values: {counts}")
-        if key in ("C2", "C3", "C29", "mixed totals"):
+        if total_rows is not None and counts["total_rows"] != total_rows:
+            raise AssertionError(f"{key}: expected totals over {total_rows} rows: {counts}")
+        if total_rows is not None or key in ("C2", "C3", "C29", "mixed totals"):
             if (sorted(pathlib.Path(os.fsdecode(p)).name for _, p in totals) != sorted(paths)
                     or any(int(n) == 0 for n, _ in totals)
                     or counts["exported_rows"] or counts["batches"]):
@@ -135,11 +138,11 @@ def check_expressions(directory):
     query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) "
                        f"TO '{path}' (FORMAT PARQUET)")
 
-    def compare(select, suffix, *expressions):
+    def compare(select, suffix, *expressions, total_rows=None):
         sql = f'SELECT {select} FROM "{path}" {suffix}'
         expected = query(args.native, sql)
         actual, counts = query(args.patched, sql, f"{select} {suffix}", expected_files=[path.name],
-                               expressions=expressions)
+                               expressions=expressions, total_rows=total_rows)
         if actual != expected:
             raise AssertionError(f"{sql}: {actual[:300]!r} != {expected[:300]!r}")
         return counts
@@ -149,7 +152,7 @@ def check_expressions(directory):
     compare("i, STRLEN(s)", "WHERE s <> '' ORDER BY i", size)
     compare("i, ABS(STRLEN(s))", "ORDER BY i", size)
     compare("i, s, STRLEN(s)", "ORDER BY i", size)
-    compare("SUM(STRLEN(s))", "", size)
+    compare("SUM(STRLEN(s))", "", size, total_rows=len(values))
     # Iceblood can lower direct equality to a membership test before matching expressions.
     compare("i", "WHERE s = 'é' ORDER BY i")
     matches = compare("i", "WHERE STRLEN(s) = 2 ORDER BY i", "filter=eq bytes col 1:s int 2")
@@ -164,12 +167,20 @@ def check_expressions(directory):
 
     # Check validity separately so a NULL cannot be mistaken for zero or false.
     path = pathlib.Path(directory) / "nullable.parquet"
-    query(args.native, f"COPY (SELECT * FROM (VALUES (0, ''), (1, 'é'), (2, NULL)) t(i, s)) "
+    query(args.native, "COPY (SELECT CAST(i AS INTEGER) AS i, s FROM (VALUES "
+                       "(0, ''), (1, 'é'), (2, NULL), (3, '💡é'), (4, NULL)) t(i, s)) "
                        f"TO '{path}' (FORMAT PARQUET)")
     compare("i, STRLEN(s)", "ORDER BY i", size)
     compare("i, s, STRLEN(s)", "ORDER BY i", size)
     compare("i, LOWER(s)", "ORDER BY i")
     compare("i, s = 'é'", "ORDER BY i", "project=eq col 1:s str 2:é")
+    compare("s, COUNT(*)", "GROUP BY s ORDER BY s")
+    compare("i, STRPOS(s, 'é')", "ORDER BY i", "project=strpos col 1:s str 2:é")
+    compare("i, COALESCE(STRLEN(s), -1)", "ORDER BY i", "project=coalesce 2 bytes col 1:s int -1")
+    compare("i, CASE WHEN s IS NULL THEN -1 WHEN STRLEN(s) = 0 THEN 4 ELSE 9 END", "ORDER BY i",
+            "project=cases 2 isnull col 1:s int -1 eq bytes col 1:s int 0 int 4 int 9")
+    compare("i, STRLEN(s) IN (2, 3, NULL)", "ORDER BY i", "project=in 2 1 bytes col 1:s int 2 int 3")
+    compare("i, i + 1", "ORDER BY i", "project=add col 1:i int 1")
 
 
 def check_scalar_subqueries(directory):
