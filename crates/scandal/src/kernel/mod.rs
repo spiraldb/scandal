@@ -12,6 +12,8 @@ mod float_sum;
 pub(crate) mod gallop;
 pub(crate) use gallop::ZoneGallop;
 pub mod group_by;
+pub(crate) mod histogram;
+pub use histogram::register_code_histogram;
 pub(crate) mod integer;
 pub mod minute;
 pub(crate) mod output;

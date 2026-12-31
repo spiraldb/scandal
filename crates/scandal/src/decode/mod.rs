@@ -619,6 +619,16 @@ impl<'a, W> Arrived<'a, W> {
         Ok(match plan.shape() {
             Shape::Dict { codes, values } => {
                 let entries = self.value(&values.entries().erase())?;
+                let encoded;
+                let demand = if wanted.histogram.is_some() {
+                    encoded = lists::Wanted {
+                        prefer_encoded_codes: true,
+                        ..wanted.clone()
+                    };
+                    &encoded
+                } else {
+                    wanted
+                };
                 let codes = if matches!(codes.shape(), Shape::Leaf(_)) {
                     let codes: SmallVec<[_; 1]> = run
                         .iter()
@@ -632,9 +642,9 @@ impl<'a, W> Arrived<'a, W> {
                             )
                         })
                         .collect();
-                    self.run(&codes, rows, wanted, ctx, ready && entries.is_some())?
+                    self.run(&codes, rows, demand, ctx, ready && entries.is_some())?
                 } else {
-                    self.chunk(codes, *base, rows, wanted, ctx)?
+                    self.chunk(codes, *base, rows, demand, ctx)?
                 };
                 let Some((mut codes, entries)) = codes.zip(entries) else {
                     return Ok(None);
@@ -657,7 +667,7 @@ impl<'a, W> Arrived<'a, W> {
                         codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
                 }
-                let selected = dict.bind(codes, ctx)?;
+                let selected = dict.bind_with_histogram(codes, wanted.histogram, ctx)?;
                 self.dictionary.set(Some(dict));
                 Some(selected)
             }
@@ -710,16 +720,22 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first.codec().decode_erased(&pieces, ctx)?;
+                let array = first.codec().decode_erased_with_preference(
+                    &pieces,
+                    wanted.prefer_encoded_codes,
+                    ctx,
+                )?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(if anywhere || wanted.validity_only {
-                    array
-                } else {
-                    array.execute::<Canonical>(ctx)?.into_array()
-                })
+                Some(
+                    if anywhere || wanted.validity_only || wanted.prefer_encoded_codes {
+                        array
+                    } else {
+                        array.execute::<Canonical>(ctx)?.into_array()
+                    },
+                )
             }
             Shape::List { .. } => self.lists(plan, *base, rows, wanted, ctx)?,
             Shape::Struct { .. } => self.fields(plan, *base, rows, wanted, ctx)?,

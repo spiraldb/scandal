@@ -64,7 +64,7 @@ When the query returns the result as a column, we can keep it with the dictionar
 
 A sum over integers has three chances to avoid the values. If the file statistics determine the exact result under the host's overflow rules, we use them. If not, we ask Vortex for an implementation that fits the encoding: a run contributes its value multiplied by its length, and a constant column needs one multiplication. Only when there is no such implementation, or the sum could overflow, do we decode the batch and add its values. `MIN` and `MAX` have implementations for dictionaries, runs and a few other encodings.
 
-Grouping by a single dictionary column works on codes, as in the example. If every entry is used and the codes are known to be non-null and in range, the dictionary itself can supply the partial results for `SELECT DISTINCT status`. [Aggregates and UNNEST](aggregates.md) describes when grouping within the scan is worthwhile at all.
+Grouping by a single dictionary column works on codes, as in the example. For `SELECT status, count(*) … GROUP BY status` without a filter, we count the codes of a Parquet page while reading its compressed form and never write them out as a column. A stretch of repeated codes adds its length to one counter. If every entry is used and the codes are known to be non-null and in range, the dictionary itself can supply the partial results for `SELECT DISTINCT status`. [Aggregates and UNNEST](aggregates.md) describes when grouping within the scan is worthwhile at all.
 
 Other cases do decode. Floating-point sums depend on the order of the additions, so neither a stored total nor a multiplication by the length of a run can replace them. Grouping by several plain columns needs the values too.
 

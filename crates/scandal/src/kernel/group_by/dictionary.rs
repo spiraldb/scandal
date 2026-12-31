@@ -332,3 +332,49 @@ fn materialize_dict_hit_keys(
         out.cast(out_dtype.clone())
     }
 }
+
+/// Only an intact dictionary can consume its page histogram. Slices and
+/// concatenations retain the checked codes for ordinary grouping.
+pub(crate) fn count_partial(
+    batch: &ArrayRef,
+    key: &BoundExpression,
+    requests: &[AggRequest],
+    counts: &[u64],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let array = eval_expr_preserving_encoding(batch, key)?;
+    let Some(dict) = array.as_opt::<Dict>() else {
+        return Ok(None);
+    };
+    let entries = dict.values().len();
+    let hits = counts[..entries]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| (c != 0).then_some(i as u32))
+        .collect::<Vec<_>>();
+    let keys = materialize_dict_hit_keys(
+        dict.values(),
+        &hits,
+        counts[entries] != 0,
+        key.dtype(),
+        ctx.allocator(),
+    )?;
+    let n = keys.len();
+    let counts = output::primitive(
+        ctx.allocator(),
+        hits.iter()
+            .map(|&i| counts[i as usize])
+            .chain((counts[entries] != 0).then_some(counts[entries])),
+    )
+    .into_array();
+    let mut fields = vec![keys];
+    fields.resize(requests.len() + 1, counts);
+    let out = StructArray::try_new(
+        group_by_field_names(1, requests.len()),
+        fields,
+        n,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    adaptive::compact(out, 1, ctx).map(Some)
+}

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "python/scandal",
     "crates/scandal-polars",
+    "crates/scandal-snappy",
     "crates/scandal-store",
     "crates/scandal",
     "crates/scandal-c",

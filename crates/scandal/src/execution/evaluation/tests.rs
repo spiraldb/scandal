@@ -213,6 +213,7 @@ impl Codec for Joined {
         Ok(Step::Ready(part, 0))
     }
     fn decode(&self, run: Run<'_, u32>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        assert!(self.codes || !run.prefer_encoded());
         let rows = run.iter().flat_map(|p| {
             let from = u64::from(*p.opened);
             (from + p.rows.start..from + p.rows.end)
@@ -227,6 +228,43 @@ impl Codec for Joined {
             PrimitiveArray::from_iter(rows).into_array()
         })
     }
+}
+
+#[test]
+fn histogram_request_keeps_plain_whole_leaves_eager() {
+    let codec = Arc::new(Joined {
+        values: vec![7, 9],
+        codes: false,
+        whole: true,
+    });
+    let span = Span {
+        object: 0,
+        offset: 0,
+        len: 1,
+    };
+    let plan = Arc::new(ColumnPlan::leaf(2, codec.leaf(0, span)));
+    let scope = crate::decode::scope::Scope::<()>::default();
+    let ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let arrived = crate::decode::Arrived::new(
+        &|_| Some(Ok(crate::seam::Bytes::new(vec![0].into(), 0.))),
+        &ctx,
+        &scope,
+    );
+    let histogram = Default::default();
+    let wanted = lists::Wanted {
+        histogram: Some(&histogram),
+        ..Default::default()
+    };
+    arrived
+        .chunk(
+            &plan,
+            0,
+            &RowSet::from_range(0..2),
+            &wanted,
+            &mut ctx.clone(),
+        )
+        .unwrap()
+        .unwrap();
 }
 
 /// One page of several leaves, or of several dictionaries over the same entries.

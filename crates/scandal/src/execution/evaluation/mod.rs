@@ -47,6 +47,7 @@ struct PageData {
     answers: smallvec::SmallVec<[(ConditionId, RowSet); 1]>,
     held: Vec<scheduler::Backing>,
     dictionary: Option<Arc<Dictionary>>,
+    histogram: Option<crate::kernel::histogram::Counts>,
     projected: Option<Box<Projections>>,
     ranks: Option<Box<crate::kernel::row_set::RowRanks>>,
 }
@@ -58,6 +59,7 @@ fn decoded(rows: RowSet, array: ArrayRef, dictionary: Option<Arc<Dictionary>>) -
         answers: Default::default(),
         held: vec![],
         dictionary,
+        histogram: None,
         projected: None,
         ranks: None,
     }))

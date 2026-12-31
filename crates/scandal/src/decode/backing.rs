@@ -2,6 +2,7 @@ use super::*;
 use crate::kernel::project::Evaluated;
 use smallvec::SmallVec;
 use vortex_array::arrays::Filter;
+use vortex_array::{ArrayEq, EqMode};
 use vortex_buffer::ByteBuffer;
 
 /// A view and its share of the page maker's credit. A view of a read
@@ -53,8 +54,20 @@ pub(crate) fn sizes(array: &ArrayRef) -> (u64, usize) {
 /// Vortex exposes the visible slice, not the allocation's owner. Check
 /// only direct inputs, while the maker still owns them. No bank index.
 pub(crate) fn retain<W>(
+    estimate: Charge,
+    array: &ArrayRef,
+    inputs: &[Backing],
+    reads: &[scope::Arg<W>],
+    short: impl FnOnce(usize) -> Option<Charge>,
+) -> Option<(usize, Vec<Backing>)> {
+    retain_page(estimate, array, None, inputs, reads, short)
+}
+
+/// A page may own a histogram in addition to its encoded array.
+pub(crate) fn retain_page<W>(
     mut estimate: Charge,
     array: &ArrayRef,
+    histogram: Option<&crate::kernel::histogram::Counts>,
     inputs: &[Backing],
     reads: &[scope::Arg<W>],
     short: impl FnOnce(usize) -> Option<Charge>,
@@ -62,7 +75,7 @@ pub(crate) fn retain<W>(
     let mut fresh = SmallVec::<[(_, _); 2]>::new();
     let mut made = 0;
     let mut held: Vec<Backing> = vec![];
-    visit(array, true, &mut |b| {
+    let mut record = |b: &ByteBuffer| {
         let capacity = b.backing_capacity();
         if capacity == 0 {
             return;
@@ -86,7 +99,11 @@ pub(crate) fn retain<W>(
             None
         };
         held.push(Backing { view, credit });
-    });
+    };
+    visit(array, true, &mut record);
+    if let Some(counts) = histogram {
+        record(&counts.clone().into_byte_buffer());
+    }
     // Admit the whole result before sharing any part. Return the guess
     // before parking so its own refund cannot wake this operation.
     if !estimate.cover(made) {
@@ -140,27 +157,37 @@ pub(crate) fn export(mut array: ArrayRef, held: &[Backing]) -> VortexResult<Arra
 #[derive(Default)]
 pub(crate) struct Projections {
     projected: Vec<(Evaluated, Vec<Backing>)>,
+    failed: Vec<(ArrayRef, vortex_error::VortexError)>,
 }
 
 impl Projections {
     /// Keep the physical result and its charge together. The expression
     /// includes the identity of its operands, even across chunk boundaries.
+    /// Err(None) means funding parked this attempt. Stop at this child.
     pub(crate) fn project(
         &mut self,
         expr: &ArrayRef,
         ctx: &mut ExecutionCtx,
         inputs: &mut Vec<Backing>,
         fund: impl FnOnce(&ArrayRef, &[Backing]) -> Option<Vec<Backing>>,
-    ) -> VortexResult<Evaluated> {
+    ) -> Result<Evaluated, Option<vortex_error::VortexError>> {
         if let Some((result, paid)) = self.projected.iter().find(|(v, _)| v.matches(expr)) {
             inputs.extend_from_slice(paid);
             return Ok(result.clone());
         }
-        let result = Evaluated::new(expr, ctx)?;
-        if let Some(paid) = fund(result.result(), inputs) {
-            inputs.extend_from_slice(&paid);
-            self.projected.push((result.clone(), paid));
+        if let Some((_, error)) = self
+            .failed
+            .iter()
+            .find(|(v, _)| v.array_eq(expr, EqMode::Ptr))
+        {
+            return Err(Some(error.clone()));
         }
+        let result = Evaluated::new(expr, ctx).inspect_err(|error| {
+            self.failed.push((expr.clone(), error.clone()));
+        })?;
+        let paid = fund(result.result(), inputs).ok_or(None)?;
+        inputs.extend_from_slice(&paid);
+        self.projected.push((result.clone(), paid));
         Ok(result)
     }
 }

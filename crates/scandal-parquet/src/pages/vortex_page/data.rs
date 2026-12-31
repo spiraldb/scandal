@@ -68,7 +68,7 @@ impl ParquetPageData {
 
 /// A page with its levels opened once, also used by the nested level reader.
 /// The slice is in logical rows. Physical values are ranked from row zero.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PageValues {
     pub bytes: ByteBuffer,
     pub validity: PageValidity,

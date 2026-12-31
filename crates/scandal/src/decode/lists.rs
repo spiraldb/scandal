@@ -23,6 +23,8 @@ pub(crate) struct Wanted<'a> {
     pub keep: Option<&'a Keep>,
     pub(crate) limit: Option<u64>,
     pub validity_only: bool,
+    pub prefer_encoded_codes: bool,
+    pub histogram: Option<&'a crate::kernel::histogram::HistogramSlot>,
     pub membership: Option<&'a Membership>,
 }
 impl From<Vec<FieldMask>> for Wanted<'_> {

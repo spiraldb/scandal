@@ -10,6 +10,7 @@ The main layers are ScanDAL's I/O-free scan library, format readers that describ
 | --- | --- | --- |
 | `scandal-core` | Library | Row sets, work queues, memory budget, storage speed estimator. |
 | `scandal-list` | Library | Row-number selection and list-element resolution. |
+| `scandal-snappy` | Library | Snappy block decoder for page buffers. |
 | `scandal` | Library | I/O-free (sans-IO) scan core: file plans, filter evidence, scheduler, decoders. |
 | `scandal-store` | Host I/O | Async `object_store` and local range reads. |
 | `scandal-parquet` | File format | Parquet reader and page decoders. |

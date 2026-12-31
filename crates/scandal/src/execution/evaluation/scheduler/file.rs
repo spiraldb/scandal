@@ -520,7 +520,20 @@ impl Scheduler {
         // Every stretch gets this width. Rounding up prices a second
         // wave of work as if it ran alongside the first.
         let lanes = self.workers / self.spans(strips.len()).max(1);
-        if lanes > 1 && rows > 0 {
+        // A histogram covers one physical page. Defer splitting until assembly,
+        // when we know whether the codec could count the page directly.
+        if lanes > 1
+            && rows > 0
+            && !program.histogram_column().is_some_and(|index| {
+                matches!(
+                    cols[index].1.shape(),
+                    Shape::Dict { .. }
+                        | Shape::Packed(_)
+                        | Shape::Unopened(_)
+                        | Shape::Concat { .. }
+                )
+            })
+        {
             let share = self.shares(lanes, Remaining::Tests(elapsed()));
             strips = strips
                 .into_iter()
@@ -1068,7 +1081,12 @@ impl File {
                     let args = std::mem::take(&mut input.args);
                     let made = {
                         let value = decoded.get_mut();
-                        let PageData { array, held, .. } = value.as_mut().unwrap();
+                        let PageData {
+                            array,
+                            held,
+                            histogram,
+                            ..
+                        } = value.as_mut().unwrap();
                         // Scalars consume the selection without splitting it into host batches.
                         if col < self.known.len()
                             && (n > program.batch || shared)
@@ -1082,8 +1100,13 @@ impl File {
                                 &mut program.ctx.clone(),
                             )?;
                         }
-                        let Some((made, buffers)) =
-                            crate::decode::backing::retain(credit, array, &[], &args, |n| {
+                        let Some((made, buffers)) = crate::decode::backing::retain_page(
+                            credit,
+                            array,
+                            histogram.as_ref(),
+                            &[],
+                            &args,
+                            |n| {
                                 d.decode(op, i, n, || {
                                     // Retry with the measured size and the same landed reads.
                                     input.retry_bytes = n;
@@ -1091,8 +1114,8 @@ impl File {
                                     self.inputs[col][i].lock().input = Some(input);
                                     after.delay((op, None), i)
                                 })
-                            })
-                        else {
+                            },
+                        ) else {
                             continue;
                         };
                         *held = buffers;
@@ -1256,6 +1279,20 @@ impl File {
                     if lanes > 1 {
                         let work = Remaining::Assembly(now().saturating_sub(fields.at));
                         lanes = d.shares(lanes, work)(live.len());
+                    }
+                    // A completed histogram already reduced every row on this page.
+                    // Splitting it would force every lane to decode its codes again.
+                    if lanes > 1
+                        && let Output::Aggregate { .. } = out
+                        && let [col] = program.query.input.columns.as_slice()
+                        && let Some(j) = self.live_pages(*col, &strip.decision.rows, &live).next()
+                        && let Some(page) = self.cols[*col].2[j].get()
+                        && page
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|p| p.histogram.is_some() && p.rows == live)
+                    {
+                        lanes = 1;
                     }
                     let batch = if matches!(out, Output::Project(_)) {
                         d.batch(live.len(), lanes)

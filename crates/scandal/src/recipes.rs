@@ -1,6 +1,6 @@
 //! Evaluate guarded expressions in demand order when a vector kernel raises an error.
 use crate::fields::apply_bound_rebound;
-use crate::kernel::project::{Evaluated, execute_with};
+use crate::kernel::project::{Evaluated, Values, execute_with};
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::expr::BoundExpression as Expr;
@@ -8,7 +8,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
-use vortex_error::VortexResult;
+use vortex_error::{VortexError, VortexResult};
 use vortex_functions::case_when::CaseWhen;
 
 pub(crate) fn apply(
@@ -16,17 +16,23 @@ pub(crate) fn apply(
     expr: &Expr,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    apply_with(rows, expr, ctx, &mut Evaluated::new)
+    apply_with(rows, expr, ctx, &mut |a, ctx| Ok(Evaluated::new(a, ctx)?))
+        .map_err(|e| e.expect("unfunded evaluation cannot park"))
 }
 
 pub(crate) fn apply_with(
     rows: &ArrayRef,
     expr: &Expr,
     ctx: &mut ExecutionCtx,
-    values: &mut dyn FnMut(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Evaluated>,
-) -> VortexResult<ArrayRef> {
-    let whole = apply_bound_rebound(rows.clone(), expr).and_then(|a| execute_with(a, ctx, values));
-    if whole.is_ok() || !(expr.contains::<Boolean>()? || expr.contains::<CaseWhen>()?) {
+    values: &mut Values<'_, Option<VortexError>>,
+) -> Result<ArrayRef, Option<VortexError>> {
+    let whole = apply_bound_rebound(rows.clone(), expr)
+        .map_err(Some)
+        .and_then(|a| execute_with(a, ctx, values));
+    // A parked evaluation has no expression error to retry row by row.
+    if !matches!(whole, Err(Some(_)))
+        || !(expr.contains::<Boolean>()? || expr.contains::<CaseWhen>()?)
+    {
         return whole;
     }
     let mut out = builder_with_capacity_in(expr.dtype(), rows.len(), ctx.allocator());
