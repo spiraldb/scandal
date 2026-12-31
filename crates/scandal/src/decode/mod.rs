@@ -657,15 +657,11 @@ impl<'a, W> Arrived<'a, W> {
                         codes = codes.take(PrimitiveArray::from_iter(indices).into_array())?;
                     }
                 }
-                if let Some(array) = crate::destination::Packed::bind(&codes, &dict.array)? {
-                    Some(array)
-                } else {
-                    // A test can look up the bits of a page that is still encoded.
-                    let encoded = matches!(wanted.decode, plan::Decode::Bytes);
-                    let selected = dict.bind(codes, encoded, ctx)?;
-                    self.dictionary.set(Some(dict));
-                    Some(selected)
-                }
+                // A test or the output can look up the codes of an encoded page.
+                let encoded = !matches!(wanted.decode, plan::Decode::Default);
+                let selected = dict.bind(codes, encoded, ctx)?;
+                self.dictionary.set(Some(dict));
+                Some(selected)
             }
             Shape::Validity { .. } => {
                 let span = RowSet::from_range(*base..*base + plan.rows());
@@ -727,7 +723,7 @@ impl<'a, W> Arrived<'a, W> {
                     if anywhere
                         || matches!(wanted.decode, plan::Decode::Bytes)
                         || wanted.validity_only
-                        || array.is::<crate::destination::Packed>()
+                        || plan::is_encoded(&array, ctx)
                     {
                         array
                     } else {

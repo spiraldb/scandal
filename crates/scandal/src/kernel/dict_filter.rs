@@ -3,7 +3,7 @@
 
 //! Pure synchronous zero-I/O bitset gather kernel for dictionary-encoded filter codes.
 
-use crate::plan::{BoundFieldExt, checks_lookups};
+use crate::plan::{BoundFieldExt, is_encoded};
 use std::sync::OnceLock;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
@@ -201,7 +201,7 @@ pub fn eval_codes_mask<'a>(
         return Ok(Mask::from_buffer(hits.freeze()));
     }
     if let Entries::Dictionary(domain) = entries
-        && checks_lookups(codes, exec_ctx)
+        && is_encoded(codes, exec_ctx)
     {
         let values = domain
             .array

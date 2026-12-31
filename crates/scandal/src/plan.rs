@@ -80,7 +80,7 @@ mod dict;
 mod inputs;
 mod validity;
 pub(crate) use crate::condition::Dictionary;
-pub(crate) use dict::{checked_codes, checked_dict, checks_lookups};
+pub(crate) use dict::{is_encoded, reads_pages};
 
 use inputs::erase;
 pub use inputs::{Buffer, Handles, Input, Inputs, Need, Request, Requests, Span, Sparse, Step};

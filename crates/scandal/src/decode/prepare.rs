@@ -1,8 +1,8 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
-use crate::destination::{Column, Packed};
+use crate::destination::Column;
 use crate::kernel::FILTER_SLACK_BYTES;
-use crate::plan::{checked_codes, checks_lookups};
+use crate::plan::reads_pages;
 use vortex_array::arrays::runend::{
     RunEndArrayExt, RunEndArraySlotsExt, compress::runend_decode_primitive,
 };
@@ -13,14 +13,19 @@ use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_l
 use vortex_array::stats::{Stat, StatsProviderExt};
 use vortex_buffer::{Alignment, BufferAllocatorRef, ByteBufferMut};
 
-/// Share boundary values and cut only the piecewise run indices.
+/// Share boundary values and cut only the piecewise run indices. A page for
+/// output is read once. A tested page stays encoded until its rows are known.
 pub(crate) fn split_runs(
     array: &mut ArrayRef,
-    grouped: bool,
+    (grouped, tested): (bool, bool),
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     let Some(runs) = array.as_opt::<RunEnd>() else {
-        return prepare_packed(array, ctx);
+        return if tested {
+            Ok(())
+        } else {
+            read_pages(array, ctx)
+        };
     };
     // Group integers directly. For projections expand just the run
     // numbers once, sharing the values across all output batches.
@@ -36,14 +41,9 @@ pub(crate) fn split_runs(
 }
 
 /// A page used for both comparison and export, or split over several
-/// vectors, must resume without restarting a packed decoder.
-pub(crate) fn prepare_packed(array: &mut ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-    if array.is::<Packed>()
-        || (array.is::<Chunked>()
-            && array
-                .depth_first_traversal()
-                .any(|part| part.is::<Packed>()))
-    {
+/// vectors, must resume without restarting its decoder.
+pub(crate) fn read_pages(array: &mut ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    if reads_pages(array, ctx) {
         *array = array.clone().execute::<Canonical>(ctx)?.into_array();
     }
     Ok(())
@@ -56,13 +56,8 @@ fn selected_codes(
     rows: vortex_mask::Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let codes = dict.codes().filter(rows)?;
-    let codes = if checks_lookups(&codes, ctx) {
-        checked_codes(codes, dict.values().len(), ctx)?
-    } else {
-        codes.execute::<PrimitiveArray>(ctx)?.into_array()
-    };
-    Ok(DictArray::try_new(codes, dict.values().clone())?.into_array())
+    let codes = dict.codes().filter(rows)?.execute::<PrimitiveArray>(ctx)?;
+    Ok(DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array())
 }
 
 /// A page serving several vectors can retain its prepared representation.
@@ -138,6 +133,7 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         // expanded size can itself decode every string.
         if let Some(dict) = field.as_opt::<Dict>()
             && dict.values().len() <= field.len()
+            && !reads_pages(field, ctx)
         {
             // A sliced codes expression can still reference the entire page.
             let codes = compact(dict.codes().clone(), ctx)?;
@@ -172,7 +168,7 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
         let encoded = logical.is_some_and(|n| visible < n as u64);
         let packed = if !encoded
             && (field.is::<Chunked>() || field.is::<Dict>())
-            && let Some(out) = Column(field, ctx.allocator()).native()
+            && let Some(out) = Column(field, ctx).native()
         {
             out?
         } else {

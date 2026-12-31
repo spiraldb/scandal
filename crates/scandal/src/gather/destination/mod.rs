@@ -1,49 +1,13 @@
 //! Append decoded values in selection order. Each column owns its cursor.
-//!
-//! Optional direct writers avoid an intermediate array allocation and copy:
-//! - [`Destination::new`] advances across source rows under a page-local [`Mask`] and appends
-//!   selected values to `out` (`None` from conversion is an error, never a null; carry validity
-//!   separately).
-//! - For all-present dictionary code pages when `Run::projected()` is true, return
-//!   [`Packed::encode`] with a `u32` `DType` and an [`IndexStream`] emitting exactly `count`
-//!   indices (excluding padding) via [`IndexSink::repeat`] and [`IndexSink::indices`]; keep
-//!   ordinary decode for missing codes or unsupported layouts.
-use std::fmt::Debug;
-
-use vortex_buffer::{BufferMut, ByteBuffer};
+use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 
 mod column;
 pub(crate) use column::Column;
-mod packed;
-pub use packed::{Packed, PackedData};
 
 #[cfg(test)]
 mod tests;
-
-/// An ordered stream of indices. The format supplies runs or unpacked
-/// blocks. The destination decides the width, conversion and selection.
-pub trait IndexSink {
-    /// Advance past a block if none of its rows are needed.
-    /// Returning false leaves the cursor unchanged.
-    fn skip_unselected(&mut self, _count: usize) -> bool {
-        false
-    }
-
-    fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()>;
-    fn indices(&mut self, indices: &[u32]) -> VortexResult<()>;
-}
-
-pub trait IndexStream: Debug + Send + Sync + 'static {
-    fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()>;
-}
-
-#[derive(Clone, Debug)]
-pub struct EncodedPage {
-    pub bytes: ByteBuffer,
-    pub selection: Mask,
-}
 
 /// Append selected rows of a page at the current end of a typed column.
 /// The cursor counts source rows, independently of the output position.
@@ -51,16 +15,55 @@ pub struct Destination<'a, T> {
     out: &'a mut BufferMut<T>,
     selection: &'a Mask,
     row: usize,
+    end: usize,
 }
 
 impl<'a, T: Copy + 'static> Destination<'a, T> {
     pub fn new(out: &'a mut BufferMut<T>, selection: &'a Mask) -> Self {
-        out.reserve(selection.true_count());
+        let count = selection.true_count();
+        out.reserve(count);
         Self {
+            end: out.len() + count,
             out,
             selection,
             row: 0,
         }
+    }
+
+    /// Advance past a block if none of its rows are selected.
+    /// Returning false leaves the cursor unchanged.
+    pub fn skip_unselected(&mut self, count: usize) -> bool {
+        let skip =
+            count <= self.selection.len() - self.row && !selects(self.selection, self.row, count);
+        if skip {
+            self.row += count;
+        }
+        skip
+    }
+
+    /// Append one value for each selected row of the next `count`.
+    pub fn repeat(&mut self, count: usize, value: impl FnOnce() -> Option<T>) -> VortexResult<()> {
+        vortex_ensure!(
+            count <= self.selection.len() - self.row,
+            "too many input rows"
+        );
+        let n = selected(self.selection, self.row, count);
+        self.row += count;
+        if n > 0 {
+            let value =
+                value().ok_or_else(|| vortex_err!("invalid selected value or dictionary index"))?;
+            self.out.push_n(value, n);
+        }
+        Ok(())
+    }
+
+    /// Every source row must have been visited.
+    pub fn finish(self) -> VortexResult<()> {
+        vortex_ensure!(
+            self.row == self.selection.len() && self.out.len() == self.end,
+            "wrong decoded page length"
+        );
+        Ok(())
     }
 
     #[inline]
@@ -135,58 +138,6 @@ impl<'a, T: Copy + 'static> Destination<'a, T> {
         // SAFETY: only initialized slots are published, in selection order.
         unsafe { out.set_len(len + written) };
         Ok(())
-    }
-
-    pub fn indexed(
-        self,
-        lookup: impl Fn(u32) -> Option<T> + Copy,
-        write: impl FnOnce(&mut dyn IndexSink) -> VortexResult<()>,
-    ) -> VortexResult<()> {
-        let expected = self.out.len() + self.selection.true_count();
-        let mut indexed = Indexed { dest: self, lookup };
-        write(&mut indexed)?;
-        vortex_ensure!(
-            indexed.dest.row == indexed.dest.selection.len() && indexed.dest.out.len() == expected,
-            "wrong decoded page length"
-        );
-        Ok(())
-    }
-}
-
-struct Indexed<'a, T, F> {
-    dest: Destination<'a, T>,
-    lookup: F,
-}
-
-impl<T: Copy + 'static, F: Fn(u32) -> Option<T> + Copy> IndexSink for Indexed<'_, T, F> {
-    fn skip_unselected(&mut self, count: usize) -> bool {
-        let dest = &mut self.dest;
-        let skip =
-            count <= dest.selection.len() - dest.row && !selects(dest.selection, dest.row, count);
-        if skip {
-            dest.row += count;
-        }
-        skip
-    }
-
-    fn repeat(&mut self, index: u32, count: usize) -> VortexResult<()> {
-        let dest = &mut self.dest;
-        vortex_ensure!(
-            count <= dest.selection.len() - dest.row,
-            "too many dictionary indices"
-        );
-        let n = selected(dest.selection, dest.row, count);
-        dest.row += count;
-        if n > 0 {
-            let value = (self.lookup)(index)
-                .ok_or_else(|| vortex_err!("dictionary index {index} out of bounds"))?;
-            dest.out.push_n(value, n);
-        }
-        Ok(())
-    }
-
-    fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
-        self.dest.append(indices, self.lookup)
     }
 }
 

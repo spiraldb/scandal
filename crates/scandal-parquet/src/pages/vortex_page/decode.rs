@@ -220,9 +220,9 @@ impl ParquetPageData {
         let page = self.clone().into_values(rows)?;
         let allocator = ctx.allocator();
         if uses_dictionary(self.encoding) {
-            let mut codes = CodeRun::new(selected, false, allocator);
-            codes.append(page, mask.cloned().unwrap_or(Mask::AllTrue(selected)))?;
-            return codes.finish(dtype);
+            let mut codes = CodeRun::new(selected, allocator);
+            codes.append(&page, mask)?;
+            return codes.finish(dtype, self.entries);
         }
         if self.encoding == Encoding::PLAIN {
             let layout = PageLayout::classify(

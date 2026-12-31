@@ -21,7 +21,6 @@ use parquet::arrow::arrow_reader::{
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterProperties;
 use parquet::file::serialized_reader::SerializedPageReader;
-use scandal::destination::Packed;
 use scandal::session::new_scan_session;
 use scandal_parquet::bench::{ParquetDictDecoder, ParquetPage, ParquetPageData};
 use scandal_parquet::initialize_session;
@@ -180,9 +179,9 @@ impl Column {
         }
         if projected {
             let ty = DType::Primitive(PType::U32, self.dtype.nullability());
-            let codes = scandal_parquet::bench::projected_codes(pages, &ty, ctx).unwrap();
+            let codes = scandal_parquet::bench::projected_codes(pages, &ty).unwrap();
             let entries = dictionary.unwrap();
-            let values = Packed::project(codes, entries, ctx).unwrap();
+            let values = DictArray::try_new(codes, entries).unwrap().into_array();
             let options = ArrowExportOptions::default().with(CompactBuffers(compact));
             output.push(
                 values

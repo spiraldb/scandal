@@ -3,6 +3,7 @@ mod data;
 pub mod decode;
 pub mod dict_array;
 mod fixed;
+mod lookup;
 mod plain;
 mod predicate;
 #[cfg(test)]
@@ -15,7 +16,7 @@ use std::sync::{Arc, Once};
 use parquet::basic::{Encoding, Type as PhysicalType};
 use vortex_array::arrays::filter::{Filter, FilterExecuteAdaptor, FilterKernel};
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
-use vortex_array::arrays::{BoolArray, PrimitiveArray};
+use vortex_array::arrays::{BoolArray, ChunkedArray, PrimitiveArray};
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -67,6 +68,29 @@ impl ParquetPage {
         let parts = ArrayParts::new(Self, dtype, len, data, Default::default());
         Ok(Array::try_from_parts(parts)?.into_array())
     }
+
+    /// The selected rows of consecutive pages, still encoded.
+    pub(crate) fn run(
+        pages: impl IntoIterator<Item = VortexResult<(ParquetPageData, Mask)>>,
+        dtype: &DType,
+    ) -> VortexResult<ArrayRef> {
+        let mut parts = pages
+            .into_iter()
+            .map(|page| {
+                let (data, rows) = page?;
+                let page = Self::try_new(data, dtype.clone(), rows.len())?;
+                if rows.all_true() {
+                    Ok(page)
+                } else {
+                    page.filter(rows)
+                }
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        if parts.len() == 1 {
+            return Ok(parts.remove(0));
+        }
+        Ok(ChunkedArray::try_new(parts, dtype.clone())?.into_array())
+    }
 }
 
 /// Install Arrow extension types and fused page kernels before looking up a cached footer.
@@ -75,6 +99,7 @@ pub fn initialize_session(session: &VortexSession) {
     marker.initialized.call_once(|| {
         vortex_parquet_variant::initialize(session);
         vortex_uuid::initialize(session);
+        lookup::register(session);
         predicate::register(session);
         let kernels = session.kernels();
         kernels.register_execute_parent_kernel(

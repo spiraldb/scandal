@@ -1,5 +1,5 @@
 //! Export a projected struct into the host's Arrow fields.
-use crate::destination::{Column, Packed};
+use crate::destination::Column;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
@@ -10,7 +10,6 @@ use vortex_array::dtype::{DType, DecimalType, PType};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_arrow::{ArrowExportOptions, ExecuteArrowExt};
-use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_temporal::datetime::{AnyTemporal, TemporalMetadata, TimeUnit};
 
@@ -54,7 +53,7 @@ impl ScanArrowExt for ArrayRef {
         vortex_ensure!(fields.len() == inputs.len(), "wrong Arrow field count");
         let mut columns = Vec::with_capacity(fields.len());
         for (array, field) in inputs.into_iter().zip(fields) {
-            let column = match direct(&array, field, ctx.allocator()) {
+            let column = match direct(&array, field, ctx) {
                 Some(values) => values?,
                 None => array.execute_arrow_with_options(Some(field), options, ctx)?,
             };
@@ -76,11 +75,7 @@ impl ScanArrowExt for ArrayRef {
 
 /// Join plain and dictionary pages at the output width. Check every page
 /// before allocating: a late null or cast needs the session exporter.
-fn direct(
-    array: &ArrayRef,
-    field: &Field,
-    alloc: &BufferAllocatorRef,
-) -> Option<VortexResult<ArrowArray>> {
+fn direct(array: &ArrayRef, field: &Field, ctx: &ExecutionCtx) -> Option<VortexResult<ArrowArray>> {
     if field.extension_type_name().is_some() {
         return None;
     }
@@ -88,7 +83,7 @@ fn direct(
         (DType::Decimal(dtype, _), DataType::Decimal128(precision, scale))
             if (dtype.precision(), dtype.scale()) == (*precision, *scale) =>
         {
-            let column = Column(array, alloc);
+            let column = Column(array, ctx);
             let out = match dtype.canonical_values_type() {
                 DecimalType::I8 => column.decimal::<i8, _>(i128::from)?,
                 DecimalType::I16 => column.decimal::<i16, _>(i128::from)?,
@@ -103,10 +98,10 @@ fn direct(
                     .map_err(Into::into)
             }))
         }
-        (ty, dt) if array.is::<Chunked>() || array.is::<Packed>() || array.is::<Dict>() => {
+        (ty, dt) if array.is::<Chunked>() || array.is::<Dict>() => {
             macro_rules! primitive {
                 ($t:ty, $array:ty) => {{
-                    let out = Column(array, alloc).primitive::<$t>()?;
+                    let out = Column(array, ctx).primitive::<$t>()?;
                     Some(out.map(|out| {
                         Arc::new(<$array>::new(out.into_arrow_scalar_buffer(), None)) as ArrowArray
                     }))
@@ -170,7 +165,7 @@ mod tests {
         let actual = rows.export_struct(&field, &opts, &mut ctx)?;
         assert_eq!(actual.to_data(), expected.to_data());
         assert_eq!(
-            Column(&column, ctx.allocator())
+            Column(&column, &ctx)
                 .primitive::<i32>()
                 .unwrap()?
                 .as_slice(),

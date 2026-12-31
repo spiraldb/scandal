@@ -781,7 +781,7 @@ impl Program {
             && matches!(wanted.decode, crate::plan::Decode::Projected)
             && let Some(a) = &mut array
         {
-            crate::decode::prepare::prepare_packed(a, &mut ctx)?;
+            crate::decode::prepare::read_pages(a, &mut ctx)?;
         }
         // Extract the mask before a slice or ancestor mask expands an
         // encoded payload. Keep the bound expression and its dtype intact.

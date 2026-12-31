@@ -1,5 +1,4 @@
 use super::*;
-use crate::destination::Packed;
 use crate::kernel::project::Evaluated;
 use smallvec::SmallVec;
 use vortex_array::arrays::Filter;
@@ -18,18 +17,13 @@ fn extent(b: &ByteBuffer) -> Range<usize> {
     start..start + b.len()
 }
 
-/// Walk buffers in Vortex order, borrowing the page and selection
-/// buffers of a packed stream. No array handles escape the visit.
+/// Walk buffers in Vortex order. No array handles escape the visit.
 fn visit(array: &ArrayRef, owned: bool, f: &mut impl FnMut(&ByteBuffer)) {
     // Boolean constants serialize an inline scalar on each buffer access.
     if owned && array.dtype().is_boolean() && array.is::<vortex_array::arrays::Constant>() {
         return;
     }
-    if let Some(p) = array.as_opt::<Packed>() {
-        for buf in p.data().buffers() {
-            f(buf)
-        }
-    } else if let Some(filter) = array.as_opt::<Filter>() {
+    if let Some(filter) = array.as_opt::<Filter>() {
         // Filter stores the selection in its metadata, outside the child slots.
         if let Some(mask) = filter.filter_mask().values() {
             f(mask.bit_buffer().inner());

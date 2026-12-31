@@ -516,7 +516,7 @@ fn opt_in_parquet_dictionary_matches_plain_export() {
             let Values::Dictionary(_, _, codes) = &h.batch[0] else {
                 panic!("expected dictionary export")
             };
-            let n = codes.len();
+            let n = codes.0.len();
             let mut entries = 0;
             let mut raw = ptr::null();
             let mut ids = vec![0; n];

@@ -1,3 +1,4 @@
+mod lookup;
 mod predicate;
 mod selections;
 mod strings;

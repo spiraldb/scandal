@@ -5,7 +5,7 @@
 #[path = "../../../../../scandal/tests/support/image.rs"]
 mod image;
 
-use super::super::predicate::{CODES, PLAIN};
+use super::super::{lookup::CODES, predicate::PLAIN};
 use super::*;
 use crate::pages::hybrid_codes::UNPACKED;
 use scandal::plan::Emit;
@@ -304,6 +304,36 @@ fn passing(bytes: &Bytes, filter: Option<Expression>) -> VortexResult<Vec<i64>> 
         got.extend_from_slice(x.as_slice::<i64>());
     }
     Ok(got)
+}
+
+/// The writer gives up on the dictionary within the column. Each page
+/// serves several batches, and its codes are unpacked once.
+#[test]
+fn output_of_mixed_pages_unpacks_each_code_once() -> VortexResult<()> {
+    let values: Vec<_> = (0..40_000i64).map(|i| i * 7919 % 40_009).collect();
+    let input = Arc::new(Int64Array::from(values.clone())) as ArrowArrayRef;
+    let batch = RecordBatch::try_from_iter([("x", input)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_page_size_limit(64 << 10)
+        .set_data_page_row_count_limit(5_000)
+        .set_write_batch_size(1_000)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let file = Bytes::from(writer.into_inner().unwrap());
+    for bound in [-1, 20_000, 39_900] {
+        UNPACKED.set(0);
+        let filter = (bound >= 0).then(|| gt(col("x"), lit(bound)));
+        let got = passing(&file, filter)?;
+        let want = values.iter().copied().filter(|&v| v > bound);
+        assert!(got.into_iter().eq(want));
+        let unpacked = UNPACKED.take();
+        assert!((1..values.len()).contains(&unpacked), "{unpacked} codes");
+        let encoded = 10_000;
+        assert!(unpacked <= encoded, "{unpacked} of {encoded} codes");
+    }
+    Ok(())
 }
 
 fn dictionary_file(domain: i64) -> Vec<u8> {

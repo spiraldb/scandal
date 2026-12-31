@@ -5,7 +5,7 @@ use vortex_buffer::{
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
-use scandal::destination::{IndexSink, selected, selects};
+use scandal::destination::{selected, selects};
 
 use super::hybrid_codes::{CodeSink, HybridRleDecoder};
 
@@ -81,7 +81,7 @@ struct Bits<'a, const FULL: bool> {
     words: BufferMut<u64>,
 }
 
-impl<const FULL: bool> IndexSink for Bits<'_, FULL> {
+impl<const FULL: bool> CodeSink for Bits<'_, FULL> {
     fn skip_unselected(&mut self, count: usize) -> bool {
         let skip = !FULL
             && count <= self.selection.len() - self.row
@@ -114,7 +114,7 @@ impl<const FULL: bool> IndexSink for Bits<'_, FULL> {
         Ok(())
     }
 
-    fn indices(&mut self, indices: &[u32]) -> VortexResult<()> {
+    fn codes(&mut self, indices: &[u32]) -> VortexResult<()> {
         vortex_ensure!(
             indices.len() <= self.selection.len() - self.row,
             "too many dictionary indices"
@@ -136,9 +136,7 @@ impl<const FULL: bool> IndexSink for Bits<'_, FULL> {
         self.append_words(indices.len(), hits, extract);
         Ok(())
     }
-}
 
-impl<const FULL: bool> CodeSink for Bits<'_, FULL> {
     #[cfg(target_arch = "x86_64")]
     fn packed(&mut self, bytes: &[u8], width: usize, count: usize) -> VortexResult<bool> {
         if !self.vector || !(1..=8).contains(&width) {

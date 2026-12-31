@@ -5,9 +5,7 @@ use std::mem::MaybeUninit;
 
 use bytes::Bytes;
 use parquet::util::bit_util::BitPacking;
-#[cfg(test)]
 use scandal::destination::Destination;
-use scandal::destination::{IndexSink, IndexStream};
 #[cfg(test)]
 use vortex_buffer::Buffer;
 use vortex_buffer::{
@@ -84,14 +82,14 @@ thread_local! {
     pub(super) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl IndexStream for HybridRleDecoder {
-    fn write(&self, page: &[u8], count: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
-        Self::decode_stream(page, count, sink)
-    }
-}
+/// An ordered consumer of a code stream. It decides the output and selection.
+pub(super) trait CodeSink {
+    /// Advance past a block if none of its rows are needed.
+    /// Returning false leaves the cursor unchanged.
+    fn skip_unselected(&mut self, count: usize) -> bool;
+    fn repeat(&mut self, code: u32, count: usize) -> VortexResult<()>;
+    fn codes(&mut self, codes: &[u32]) -> VortexResult<()>;
 
-/// An index sink that can read bit-packed runs itself.
-pub(super) trait CodeSink: IndexSink {
     /// Consume a complete run of LSB-first codes, or return false without
     /// advancing to receive decoded blocks instead.
     fn packed(&mut self, _bytes: &[u8], _width: usize, _count: usize) -> VortexResult<bool> {
@@ -99,9 +97,46 @@ pub(super) trait CodeSink: IndexSink {
     }
 }
 
-impl CodeSink for dyn IndexSink + '_ {}
+/// Append the dictionary entry of each selected code.
+struct Gather<'a, T> {
+    out: Destination<'a, T>,
+    entries: &'a [T],
+}
+
+impl<T: Copy + 'static> CodeSink for Gather<'_, T> {
+    fn skip_unselected(&mut self, count: usize) -> bool {
+        self.out.skip_unselected(count)
+    }
+
+    fn repeat(&mut self, code: u32, count: usize) -> VortexResult<()> {
+        self.out
+            .repeat(count, || self.entries.get(code as usize).copied())
+    }
+
+    fn codes(&mut self, codes: &[u32]) -> VortexResult<()> {
+        // Own the slice, so that writing a value cannot make its address stale.
+        let entries = self.entries;
+        self.out
+            .append(codes, |code| entries.get(code as usize).copied())
+    }
+}
 
 impl HybridRleDecoder {
+    /// Append the entries of the selected codes. `page` starts with the code width.
+    pub(super) fn gather<T: Copy + 'static>(
+        page: &[u8],
+        selection: &Mask,
+        entries: &[T],
+        out: &mut BufferMut<T>,
+    ) -> VortexResult<()> {
+        let mut sink = Gather {
+            out: Destination::new(out, selection),
+            entries,
+        };
+        Self::decode_stream(page, selection.len(), &mut sink)?;
+        sink.out.finish()
+    }
+
     /// One bit per selected code, in source order. Codes outside `entries`
     /// give false. `page` starts with the code width.
     pub fn filter_codes(
@@ -137,7 +172,7 @@ impl HybridRleDecoder {
     pub(super) fn decode_stream(
         page: &[u8],
         count: usize,
-        sink: &mut (impl CodeSink + ?Sized),
+        sink: &mut impl CodeSink,
     ) -> VortexResult<()> {
         let (&width, input) = page
             .split_first()
@@ -154,7 +189,7 @@ impl HybridRleDecoder {
         mut input: &[u8],
         width: u8,
         mut count: usize,
-        sink: &mut (impl CodeSink + ?Sized),
+        sink: &mut impl CodeSink,
     ) -> VortexResult<()> {
         vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
         let width = usize::from(width);
@@ -177,7 +212,7 @@ impl HybridRleDecoder {
                             let block = &mut scratch[..take];
                             unpack(bytes, block, false);
                             // SAFETY: unpack_packed initializes every slot including the tail.
-                            sink.indices(unsafe { block.assume_init_ref() })?;
+                            sink.codes(unsafe { block.assume_init_ref() })?;
                         }
                         bytes = tail;
                         left -= take;
@@ -339,10 +374,13 @@ impl HybridRleDecoder {
         count: usize,
         output: &mut BufferMut<T>,
     ) -> VortexResult<()> {
-        Destination::new(output, &Mask::AllTrue(count)).indexed(
-            |index| dict.get(index as usize).copied(),
-            |sink| Self::stream(input, width, count, sink),
-        )
+        let selection = Mask::AllTrue(count);
+        let mut sink = Gather {
+            out: Destination::new(output, &selection),
+            entries: dict,
+        };
+        Self::stream(input, width, count, &mut sink)?;
+        sink.out.finish()
     }
 
     /// Decodes `count` dictionary indices of `bit_width` (`0..=32`) from a Parquet Hybrid RLE stream

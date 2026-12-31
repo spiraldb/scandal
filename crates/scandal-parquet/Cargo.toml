@@ -15,6 +15,7 @@ bytes = { workspace = true }
 memchr = "2"
 parking_lot = { workspace = true }
 parquet = { workspace = true, features = ["crc", "experimental", "variant_experimental", "arrow_canonical_extension_types"] }
+smallvec = { workspace = true }
 arrow-buffer.workspace = true
 vortex-arrow.workspace = true
 vortex-functions.workspace = true

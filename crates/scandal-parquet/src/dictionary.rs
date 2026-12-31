@@ -2,18 +2,17 @@
 
 use std::sync::Arc;
 
+use crate::pages::ParquetDictDecoder;
 use crate::pages::array_reader::decode_payload;
 use crate::pages::buffer_pool::CodeStorage;
 use crate::pages::decompress::{FastPageDecompressor, PageHead};
 use crate::pages::vortex_page::PageValues;
 use crate::pages::vortex_page::decode::{PageLayout, finalize_validity};
-use crate::pages::vortex_page::dict_array::{append_dict_codes, dense_codes};
-use crate::pages::{HybridRleDecoder, ParquetDictDecoder};
+use crate::pages::vortex_page::dict_array::append_dict_codes;
 use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
-use scandal::destination::{EncodedPage, Packed};
 use scandal::kernel::FILTER_SLACK_BYTES;
 use scandal::plan::{Buffer, Cell, ColumnPlan, Span, Step};
 use vortex_array::VortexSessionExecute;
@@ -23,8 +22,8 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::{ArrayRef, IntoArray};
-use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut, ByteBuffer};
-use vortex_error::{VortexExpect, VortexResult, vortex_err};
+use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut};
+use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -176,60 +175,8 @@ impl Dictionary {
     }
 }
 
-/// Keep projected dense codes packed until a piece needs addressable codes.
-pub(crate) struct CodeRun<'a> {
-    selected: usize,
-    projected: bool,
-    allocator: &'a BufferAllocatorRef,
-    packed: Vec<EncodedPage>,
-    codes: Option<Codes>,
-}
-
-impl<'a> CodeRun<'a> {
-    pub fn new(selected: usize, projected: bool, allocator: &'a BufferAllocatorRef) -> Self {
-        Self {
-            selected,
-            projected,
-            allocator,
-            packed: vec![],
-            codes: None,
-        }
-    }
-
-    pub fn append(&mut self, page: PageValues, mask: Mask) -> VortexResult<()> {
-        if self.projected
-            && self.codes.is_none()
-            && page.validity.is_all_present()
-            && page.rows.start == 0
-            && dense_codes(mask.true_count(), mask.len())
-        {
-            self.packed.push(EncodedPage {
-                bytes: ByteBuffer::from(page.bytes),
-                selection: mask,
-            });
-            return Ok(());
-        }
-        let out = self
-            .codes
-            .get_or_insert_with(|| Codes::new(self.selected, self.allocator));
-        for p in self.packed.drain(..) {
-            let m = &p.selection;
-            let page = PageValues::required(p.bytes.into_bytes(), m.len());
-            out.append(&page, (!m.all_true()).then_some(m))?;
-        }
-        out.append(&page, (!mask.all_true()).then_some(&mask))
-    }
-
-    pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
-        match self.codes {
-            Some(out) => out.finish(dtype),
-            None => Packed::encode(HybridRleDecoder, self.packed, dtype.clone()),
-        }
-    }
-}
-
 /// Codes of the selected rows of consecutive pages.
-struct Codes {
+pub(crate) struct CodeRun {
     allocator: BufferAllocatorRef,
     codes: BufferMut<u32>,
     scratch: BufferMut<u32>,
@@ -237,7 +184,7 @@ struct Codes {
     expected: usize,
 }
 
-impl Codes {
+impl CodeRun {
     pub fn new(expected: usize, allocator: &BufferAllocatorRef) -> Self {
         // vortex_buffer::filter::append_filtered reserves one 64-byte SIMD
         // store past the selected rows. Leave it room on the last page so
@@ -269,7 +216,15 @@ impl Codes {
         )
     }
 
-    pub fn finish(self, dtype: &DType) -> VortexResult<ArrayRef> {
+    /// Null rows hold code zero, so a dictionary of `entries` cannot be empty.
+    pub fn finish(self, dtype: &DType, entries: Option<usize>) -> VortexResult<ArrayRef> {
+        if let Some(n) = entries {
+            let last = self.codes.iter().copied().max();
+            vortex_ensure!(
+                last.is_none_or(|code| (code as usize) < n),
+                "dictionary code outside {n} entries"
+            );
+        }
         let validity = finalize_validity(self.validity, dtype)?;
         CodeStorage::release(self.scratch);
         let values = if self.allocator.ptr_eq(BufferAllocatorRef::static_ref()) {
@@ -299,7 +254,7 @@ mod tests {
     #[test]
     fn filtered_tail_keeps_the_first_pages_codes_in_place() {
         let ctx = ExecutionCtx::new(scandal::session::new_scan_session());
-        let mut out = Codes::new(192, ctx.allocator());
+        let mut out = CodeRun::new(192, ctx.allocator());
         let page = |bytes| PageValues::required(Bytes::from_static(bytes), 128);
         // Hybrid RLE, width one. A full page of zeros, then two runs of 64.
         out.append(&page(&[1, 128, 2, 0]), None).unwrap();

@@ -1606,7 +1606,7 @@ fn row_pieces_keep_the_dictionary_and_select_only_codes() -> VortexResult<()> {
         RowSet::from_range(1..5),
         RowSet::from_range(1..5).difference(&RowSet::from_range(2..4)),
     ] {
-        let result = selected(&column, &(1..5), &rows, &ctx)?;
+        let result = selected(&column, &(1..5), &rows)?;
         assert_eq!(result.as_::<Dict>().values().addr(), values.addr());
         let expected: &[i64] = if rows.len() == 4 {
             &[17, 12, 31, 12]

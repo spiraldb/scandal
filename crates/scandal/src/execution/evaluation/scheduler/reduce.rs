@@ -73,7 +73,7 @@ impl File {
                     shared.extend(page);
                 }
             };
-            planning::select(&cols[col], &span, &rows, keep, &program.ctx)
+            planning::select(&cols[col], &span, &rows, keep)
         })?;
         // Fund the result once. No prefix may be visible if we have
         // to discard this attempt and repeat the piece.

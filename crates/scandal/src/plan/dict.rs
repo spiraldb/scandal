@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::decode::{Arrived, scope::Scope};
 use crate::kernel::RowSet;
+use crate::session::index_page;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::filter::FilterArraySlotsExt;
@@ -292,23 +293,22 @@ impl Dictionary {
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
     }
 
-    /// Join indices to the entries. `encoded` leaves a page that checks its
-    /// own lookups for [`checked_dict`]. All other indices are checked here.
+    /// Join indices to the entries. `encoded` keeps a page that can check its
+    /// own indices. All other indices are decoded and checked here.
     pub fn bind(
         &self,
         codes: ArrayRef,
         encoded: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let encoded = encoded
-            && checks_lookups(&codes, ctx)
+        if encoded
             && !self.array.is_empty()
-            && !self.array.is::<ScalarFn>();
-        self.select(if encoded {
-            codes
-        } else {
-            checked_codes(codes, self.array.len(), ctx)?
-        })
+            && !self.array.is::<ScalarFn>()
+            && let Some(codes) = bound_pages(&codes, self.array.len(), ctx)?
+        {
+            return self.select(codes);
+        }
+        self.select(checked_codes(codes, self.array.len(), ctx)?)
     }
 
     fn select(&self, codes: ArrayRef) -> VortexResult<ArrayRef> {
@@ -410,32 +410,46 @@ thread_local! {
 }
 
 /// Whether the indices are still pages of a registered encoding.
-pub(crate) fn checks_lookups(codes: &ArrayRef, ctx: &ExecutionCtx) -> bool {
+pub(crate) fn is_encoded(codes: &ArrayRef, ctx: &ExecutionCtx) -> bool {
     if let Some(chunks) = codes.as_opt::<Chunked>() {
-        return chunks.iter_chunks().all(|a| checks_lookups(a, ctx));
+        return chunks.iter_chunks().all(|a| is_encoded(a, ctx));
     }
     match codes.as_opt::<Filter>() {
-        Some(filter) => checks_lookups(filter.child(), ctx),
-        None => crate::session::is_index_page(ctx.session(), codes.encoding_id()),
+        Some(filter) => is_encoded(filter.child(), ctx),
+        None => index_page(ctx.session(), codes.encoding_id()).is_some(),
     }
 }
 
-/// Decode and check indices that are still a page, for any consumer other
-/// than the lookup of a test.
-pub(crate) fn checked_dict(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    if let Some(chunks) = array.as_opt::<Chunked>() {
-        let chunks = chunks.iter_chunks().map(|a| checked_dict(a.clone(), ctx));
-        let chunks = chunks.collect::<VortexResult<Vec<_>>>()?;
-        return Ok(ChunkedArray::try_new(chunks, array.dtype().clone())?.into_array());
+/// Whether decoding any part of a column reads encoded indices.
+pub(crate) fn reads_pages(array: &ArrayRef, ctx: &ExecutionCtx) -> bool {
+    match (array.as_opt::<Chunked>(), array.as_opt::<Dict>()) {
+        (Some(chunks), _) => chunks.iter_chunks().any(|a| reads_pages(a, ctx)),
+        (_, Some(dict)) => is_encoded(dict.codes(), ctx),
+        _ => false,
     }
-    let Some(dict) = array.as_opt::<Dict>() else {
-        return Ok(array);
-    };
-    if !checks_lookups(dict.codes(), ctx) {
-        return Ok(array);
+}
+
+/// Give every page the number of entries, unless some indices are decoded.
+fn bound_pages(
+    codes: &ArrayRef,
+    entries: usize,
+    ctx: &ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    if let Some(chunks) = codes.as_opt::<Chunked>() {
+        let chunks = chunks.iter_chunks().map(|a| bound_pages(a, entries, ctx));
+        let Some(chunks) = chunks.collect::<VortexResult<Option<Vec<_>>>>()? else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            ChunkedArray::try_new(chunks, codes.dtype().clone())?.into_array(),
+        ));
     }
-    let codes = checked_codes(dict.codes().clone(), dict.values().len(), ctx)?;
-    Ok(DictArray::try_new(codes, dict.values().clone())?.into_array())
+    if let Some(filter) = codes.as_opt::<Filter>() {
+        return bound_pages(filter.child(), entries, ctx)?
+            .map(|page| page.filter(filter.data().filter_mask().clone()))
+            .transpose();
+    }
+    index_page(ctx.session(), codes.encoding_id()).map_or(Ok(None), |bound| bound(codes, entries))
 }
 
 #[expect(

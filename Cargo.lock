@@ -6703,6 +6703,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "parquet",
  "scandal",
+ "smallvec",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",

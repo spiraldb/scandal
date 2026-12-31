@@ -44,25 +44,15 @@ pub use footer::{open, open_projected, open_tail, open_tail_with, open_with};
 pub use pages::vortex_page::initialize_session;
 #[doc(hidden)]
 pub mod bench {
-    use crate::dictionary::CodeRun;
-    use vortex_array::{ArrayRef, ExecutionCtx, dtype::DType};
+    use vortex_array::{ArrayRef, dtype::DType};
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
 
     pub fn projected_codes(
         pages: Vec<(ParquetPageData, Mask)>,
         dtype: &DType,
-        ctx: &ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let mut run = CodeRun::new(
-            pages.iter().map(|(_, m)| m.true_count()).sum(),
-            true,
-            ctx.allocator(),
-        );
-        for (page, mask) in pages {
-            run.append(page.into_values(0..mask.len())?, mask)?;
-        }
-        run.finish(dtype)
+        ParquetPage::run(pages.into_iter().map(Ok), dtype)
     }
 
     pub use crate::pages::ParquetDictDecoder;

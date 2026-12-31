@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use scandal::destination::Packed;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::arrays::ChunkedArray;
+use vortex::array::arrays::Dict;
+use vortex::array::arrays::DictArray;
+use vortex::array::arrays::Primitive;
+use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::chunked::ChunkedArrayExt;
+use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::error::VortexResult;
 
 use crate::duckdb::SelectionVector;
@@ -39,22 +43,22 @@ pub(crate) fn new_exporter_with_flatten(
     ctx: &mut ExecutionCtx,
     flatten: bool,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
-    // The flat fallback reads the retained chunks too. Share the same
-    // checked codes when a vector crosses dictionary boundaries.
-    let array = if array.iter_chunks().any(|chunk| chunk.is::<Packed>()) {
-        let chunks = array
-            .iter_chunks()
-            .map(|chunk| {
-                Ok(match Packed::dictionary(chunk, ctx)? {
-                    Some(dict) => dict.into_array(),
-                    None => chunk.clone(),
-                })
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
-        ChunkedArray::try_new(chunks, array.dtype().clone())?
-    } else {
-        array
-    };
+    // The flat fallback reads the retained chunks too. Decode the codes once
+    // for both, so a vector that crosses dictionaries does not decode them again.
+    let chunks = array
+        .iter_chunks()
+        .map(|chunk| match chunk.as_opt::<Dict>() {
+            Some(dict) if !dict.codes().is::<Primitive>() => {
+                let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+                // SAFETY: the codes and entries are those of a valid dictionary.
+                let dict =
+                    unsafe { DictArray::new_unchecked(codes.into_array(), dict.values().clone()) };
+                Ok(dict.into_array())
+            }
+            _ => Ok(chunk.clone()),
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    let array = ChunkedArray::try_new(chunks, array.dtype().clone())?;
     let chunk_offsets = array.chunk_offset_values().to_vec();
     let chunks = array
         .chunks()

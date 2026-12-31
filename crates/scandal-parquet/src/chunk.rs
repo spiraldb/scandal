@@ -15,10 +15,9 @@ use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::{
     Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Shape, Span, Step,
 };
-use vortex_array::arrays::ChunkedArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
@@ -453,11 +452,15 @@ impl Codec for Pages {
         let chunk = &self.chunk;
         let layout = chunk.layout.vortex_expect("parsed chunk has a page layout");
         let compression = chunk.meta().compression();
-        let mut codes = CodeRun::new(selected, run.projected(), ctx.allocator());
+        let new_codes = || CodeRun::new(selected, ctx.allocator());
+        let mut codes = None;
         let mut acc = None;
         let mut retained = vec![];
-        let encoded = run.reads_page_bytes();
-        let mut unpack = self.codes;
+        let lookup = self.codes && run.projected();
+        let encoded = lookup || run.reads_page_bytes();
+        // Decode the codes of the whole run if that suits any page of a
+        // lookup, or every page of a test.
+        let mut unpack = self.codes && !lookup;
         let dtype = if self.codes {
             &self.dtype
         } else {
@@ -494,14 +497,18 @@ impl Codec for Pages {
             let page = ParquetPageData::from_page(decoded, &chunk.column)?;
             let from = usize::try_from(rows.start)?;
             if encoded {
-                unpack = unpack && page.wide_packed()?;
+                unpack = if lookup {
+                    unpack || !page.direct_lookup(&mask)
+                } else {
+                    unpack && page.wide_packed()?
+                };
                 retained.push((page, from, mask));
                 continue;
             }
             let filter = (!mask.all_true()).then_some(&mask);
             let page = page.into_values(from..from + mask.len())?;
             if self.codes {
-                codes.append(page, mask)?;
+                codes.get_or_insert_with(new_codes).append(&page, filter)?;
                 continue;
             }
             if selected == mask.true_count()
@@ -515,25 +522,17 @@ impl Codec for Pages {
         }
         if encoded {
             if unpack {
+                let mut codes = new_codes();
                 for (page, from, mask) in retained {
-                    codes.append(page.into_values(from..from + mask.len())?, mask)?;
+                    let page = page.into_values(from..from + mask.len())?;
+                    codes.append(&page, (!mask.all_true()).then_some(&mask))?;
                 }
-                return codes.finish(&self.dtype);
+                return codes.finish(&self.dtype, None);
             }
-            let mut chunks = Vec::with_capacity(retained.len());
-            for (page, from, mask) in retained {
-                let array = ParquetPage::try_new(page.sliced(from), dtype.clone(), mask.len())?;
-                chunks.push(if mask.all_true() {
-                    array
-                } else {
-                    array.filter(mask)?
-                });
-            }
-            let array = if chunks.len() == 1 {
-                chunks.pop().vortex_expect("one chunk")
-            } else {
-                ChunkedArray::try_new(chunks, dtype.clone())?.into_array()
-            };
+            let pages = retained
+                .into_iter()
+                .map(|(page, from, mask)| Ok((page.sliced(from), mask)));
+            let array = ParquetPage::run(pages, dtype)?;
             return if self.codes {
                 Ok(array)
             } else {
@@ -541,7 +540,8 @@ impl Codec for Pages {
             };
         }
         if self.codes {
-            return codes.finish(&self.dtype);
+            let codes = codes.unwrap_or_else(new_codes);
+            return codes.finish(&self.dtype, None);
         }
         let out = acc.unwrap_or_else(|| PageAccumulator::new(layout, selected, ctx.allocator()));
         chunk.promote(out.finish(&chunk.dtype)?)

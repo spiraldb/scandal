@@ -1,24 +1,20 @@
 //! Predicates operate on physical values. Definition levels map the input
 //! selection to present values and the resulting bits back to logical rows.
 use super::{PageValues, ParquetPage};
-use crate::chunk::uses_dictionary;
+use crate::pages::PageValidity;
 use crate::pages::compare::compare_plain;
-use crate::pages::{HybridRleDecoder, PageValidity};
 use parquet::basic::Encoding;
 use scandal::plan::{CompareOperator, FloatOrder};
-use scandal::session::register_index_page;
-use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::filter::FilterArraySlotsExt;
 use vortex_array::arrays::scalar_fn::{ExactScalarFn, ScalarFnArrayExt, ScalarFnArrayView};
-use vortex_array::arrays::{Bool, BoolArray, Dict, Filter, ScalarFn};
+use vortex_array::arrays::{BoolArray, Filter, ScalarFn};
 use vortex_array::dtype::{DType, NativePType, Nullability, PType};
 use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ArrayVTable, ArrayView, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ArrayView, ExecutionCtx, IntoArray};
 use vortex_buffer::{BitBuffer, BitBufferMut};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_functions::between::{Between, BetweenExecuteAdaptor, BetweenKernel, BetweenOptions};
@@ -26,10 +22,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 pub(super) fn register(session: &VortexSession) {
-    register_index_page(session, ParquetPage.id());
     let kernels = session.kernels();
-    kernels.register_execute_parent_kernel(Dict.id(), ParquetPage, Codes);
-    kernels.register_execute_parent_kernel(Dict.id(), Filter, Codes);
     kernels.register_execute_parent_kernel(Compare.id(), ParquetPage, Comparison);
     kernels.register_execute_parent_kernel(Compare.id(), Filter, Comparison);
     kernels.register_execute_parent_kernel(
@@ -41,95 +34,10 @@ pub(super) fn register(session: &VortexSession) {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static CODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PLAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[derive(Debug)]
-struct Codes;
-
-impl ExecuteParentKernel<ParquetPage> for Codes {
-    type Parent = Dict;
-
-    fn execute_parent(
-        &self,
-        array: ArrayView<'_, ParquetPage>,
-        parent: ArrayView<'_, Dict>,
-        child_idx: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if child_idx != 0 {
-            return Ok(None);
-        }
-        Self::lookup(array, &Mask::AllTrue(array.len()), parent.values(), ctx)
-    }
-}
-
-impl ExecuteParentKernel<Filter> for Codes {
-    type Parent = Dict;
-
-    fn execute_parent(
-        &self,
-        array: ArrayView<'_, Filter>,
-        parent: ArrayView<'_, Dict>,
-        child_idx: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if child_idx != 0 {
-            return Ok(None);
-        }
-        let Some(page) = array.child().as_opt::<ParquetPage>() else {
-            return Ok(None);
-        };
-        Self::lookup(page, array.data().filter_mask(), parent.values(), ctx)
-    }
-}
-
-impl Codes {
-    fn lookup(
-        array: ArrayView<'_, ParquetPage>,
-        rows: &Mask,
-        values: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
-        if !uses_dictionary(array.data().encoding) || values.dtype().is_nullable() {
-            return Ok(None);
-        }
-        let Some(entries) = values.as_opt::<Bool>() else {
-            return Ok(None);
-        };
-        let page = array.data().values(array.len())?;
-        let (start, present) = page.present();
-        // Compress the selection by presence for the stream, and presence
-        // by the selection for the result. Both have the same set bit count.
-        let selected = compact(rows, &present, ctx)?;
-        let valid = compact(&present, rows, ctx)?;
-        let hits = if selected.true_count() == 0 {
-            BitBuffer::empty()
-        } else {
-            let selection = if start == 0 {
-                selected
-            } else {
-                let mut bits = BitBufferMut::with_capacity(start + selected.len());
-                bits.append_n(false, start);
-                bits.append_buffer(&selected.into_bit_buffer());
-                Mask::from_buffer(bits.freeze())
-            };
-            #[cfg(test)]
-            CODES.set(CODES.get() + selection.true_count());
-            HybridRleDecoder::filter_codes(
-                &page.bytes,
-                &selection,
-                entries.bit_buffer_view(),
-                ctx.allocator(),
-            )?
-        };
-        page.result(hits, valid, array.dtype().nullability(), ctx)
-            .map(Some)
-    }
-}
-
-fn compact(bits: &Mask, rows: &Mask, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+pub(super) fn compact(bits: &Mask, rows: &Mask, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
     if rows.all_true() {
         return Ok(bits.clone());
     }
@@ -146,7 +54,7 @@ fn compact(bits: &Mask, rows: &Mask, ctx: &mut ExecutionCtx) -> VortexResult<Mas
 }
 
 impl PageValues {
-    fn present(&self) -> (usize, Mask) {
+    pub(super) fn present(&self) -> (usize, Mask) {
         match &self.validity {
             PageValidity::Nullable { valid, .. } => (
                 valid.count_range(0, self.rows.start),
@@ -164,7 +72,7 @@ impl PageValues {
         Ok(())
     }
 
-    fn result(
+    pub(super) fn result(
         &self,
         hits: BitBuffer,
         present: Mask,
