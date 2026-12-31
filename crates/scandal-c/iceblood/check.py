@@ -182,6 +182,14 @@ def check_expressions(directory):
     compare("i, STRLEN(s) IN (2, 3, NULL)", "ORDER BY i", "project=or in 2 0 bytes col 1:s int 2 int 3 nullbool")
     compare("i, i + 1", "ORDER BY i", "project=add col 1:i int 1")
 
+    path = pathlib.Path(directory) / "choices.parquet"
+    query(args.native, "COPY (SELECT * FROM (VALUES (0, TRUE, '', 'other'), "
+                       "(1, FALSE, NULL, 'é'), (2, NULL, NULL, NULL), (3, TRUE, 'abc', NULL)) "
+                       f"t(i, b, s, t)) TO '{path}' (FORMAT PARQUET)")
+    compare("i, b, NOT b", "ORDER BY i", "project=not col 1:b")
+    compare("i, COALESCE(STRLEN(s), COALESCE(STRLEN(t), -1))", "ORDER BY i",
+            "project=coalesce 2 bytes col 1:s coalesce 2 bytes col 1:t int -1")
+
 
 def check_scalar_subqueries(directory):
     # Distinct sums expose accidental reuse of another subquery's projection.

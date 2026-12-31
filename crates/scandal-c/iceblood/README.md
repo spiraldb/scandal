@@ -4,6 +4,10 @@ This adapter targets a clean Iceblood 0.4.2 source tree and local Parquet files 
 
 The adapter matches expressions from the parent down. A host operation can consume a projected child, as in `ABS(STRLEN(s))`. A query that selects both `s` and `STRLEN(s)` needs the original text alongside its byte length. The host keeps operations whose semantics differ. For example, Iceblood returns `iσß` for `LOWER('İΣß')`, while full Unicode lowercase adds a combining dot after the first letter.
 
+The matcher projects integer and Boolean results over flat columns. It handles comparisons, Boolean logic, null tests, literal `IN` lists, integer casts, and integer or Boolean `CASE` and `COALESCE`. Addition, subtraction and multiplication require operands whose ranges the adapter can bound to avoid overflow. Text operations include byte length and searches with a literal needle (`STRPOS`, contains, prefix and suffix). The matcher accepts simple `LIKE` patterns with optional leading and trailing percent signs. Character length, nested fields and computed text results stay in Iceblood.
+
+For eligible unfiltered scans, Iceblood can accept per-file counts and integer sums over columns or projected expressions. For example, `SUM(STRLEN(s))` requests the byte-length expression and consumes its sum. The trace reports the number of input rows in `total_rows`. No row batches cross into Iceblood for an accepted total.
+
 ## Build and verify
 
 Set `IB_SOURCE` to the unmodified source directory, `IB_NATIVE` to its release binary, `IB_WORK` to a fresh absolute path and `HITS` to the directory containing `parquet/hits_0.parquet` through `parquet/hits_99.parquet`. Install the compatible Blood compiler on PATH. From the ScanDAL workspace root run the following commands with the configured Rust toolchain.
@@ -18,7 +22,7 @@ python3 -B "$adapter/check.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS" 
 python3 -B "$adapter/measure.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS" results.csv --workers 8
 ```
 
-The correctness check compares CLI output byte for byte and inspects trace counters. With `SCANDAL_TRACE=1`, the check matches `project=` and `filter=` records against the requested expression trees. For example, C27 must request `project=bytes col 3:URL` once per scan and deliver one expression result per exported row, counted by `expression_rows`. A small Parquet fixture checks nullable strings, multibyte text, long values, nested calls, shared inputs, aggregate arguments and equality in both the projection and the filter. The filter check also counts rows crossing into Iceblood.
+The correctness check compares CLI output byte for byte and inspects trace counters. With `SCANDAL_TRACE=1`, the check matches `project=` and `filter=` records against the requested expression trees. For example, C27 must request `project=bytes col 3:URL` once per scan and deliver one expression result per exported row, counted by `expression_rows`. Small Parquet fixtures check nullable Booleans and strings, multibyte text, long values, nested calls, shared inputs, aggregate arguments and equality in both the projection and the filter. The filter check also counts rows crossing into Iceblood.
 
 Iceblood can finish C0 and C6 from metadata. Both commands use the same SQL translation for byte length. The timing command disables tracing, alternates which engine runs first, records engine time and process CPU time, and checks output digests. A first pair differing by more than 10% gets two further pairs. Use the median per engine per query. The compiler flag samples process names at each end of a run and can miss short builds.
 
