@@ -1,7 +1,7 @@
 use snap::raw::{Decoder, Encoder};
 use vortex_buffer::BufferMut;
 
-use super::decompress_into;
+use super::{decode, decompress_into, read_snappy_header};
 
 fn compare(input: &[u8], expected: usize) {
     let mut reference = vec![0; expected];
@@ -17,6 +17,22 @@ fn compare(input: &[u8], expected: usize) {
         assert_eq!(output.len(), prefix.len());
     }
     assert_eq!(&output[..prefix.len()], prefix);
+
+    // Exercise the portable loop even when the machine dispatches to AVX2.
+    if let Ok((len, header)) = read_snappy_header(input)
+        && len == expected
+    {
+        let mut portable = Vec::<u8>::with_capacity(len);
+        // SAFETY: the portable loop needs no optional CPU features.
+        let result =
+            unsafe { decode::<false>(&input[header..], &mut portable.spare_capacity_mut()[..len]) };
+        assert_eq!(result.is_ok(), accepted, "{input:?}");
+        if accepted {
+            // SAFETY: success means the decoder initialized all len bytes.
+            unsafe { portable.set_len(len) };
+            assert_eq!(portable, reference);
+        }
+    }
 }
 
 fn block(mut len: usize, body: &[u8]) -> Vec<u8> {
@@ -65,7 +81,7 @@ fn encoded_blocks() -> Result<(), snap::Error> {
 fn raw_tags() {
     for distance in 0u16..=70 {
         for tag in 0..=255u8 {
-            // A long literal puts the next tag first in the fast loop.
+            // An extended literal forces a return to the fast loop.
             let mut body = vec![240, 69];
             body.extend(0..70);
             body.push(tag);
@@ -98,19 +114,49 @@ fn raw_tags() {
 }
 
 #[test]
+fn long_distances() {
+    // Seed a history large enough for every COPY_1 high bit and COPY_4
+    // offsets beyond u16. Vary the bytes across 256-byte boundaries.
+    let mut body = vec![248, 0, 0, 1];
+    body.extend((0..=65536u32).map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8));
+    for high in 0..8 {
+        body.extend([high << 5 | 1, 255]);
+    }
+    body.extend([254, 255, 255, 255, 0, 0, 1, 0]);
+    body.extend([236; 122]);
+    let len = 65537 + 8 * 4 + 2 * 64 + 120;
+    compare(&block(len, &body), len);
+}
+
+#[test]
 fn boundaries_and_damage() {
-    for tail in 0..=192 {
-        let mut body = vec![60];
-        body.extend(0..16);
-        body.extend([254, 1, 0, 1, 16, 255, 70, 0, 0, 0]);
-        for _ in 0..tail {
-            body.extend([0, 42]);
+    for tail in 0..=128 {
+        // Adjust the input and output windows independently. A single
+        // literal varies the input by one byte, a copy holds it short.
+        for copy in [false, true] {
+            let mut body = vec![60];
+            body.extend(0..16);
+            let mut len = 16 + tail;
+            if copy {
+                body.extend([254, 1, 0, 1, 16, 255, 70, 0, 0, 0]);
+                len += 132;
+            }
+            if tail > 0 {
+                body.extend([240, (tail - 1) as u8]);
+                body.extend(std::iter::repeat_n(42, tail));
+            }
+            let input = block(len, &body);
+            compare(&input, len);
+            if tail == 128 {
+                damage(&input, len);
+            }
         }
-        let len = 148 + tail;
-        let input = block(len, &body);
-        compare(&input, len);
-        if tail == 128 {
-            damage(&input, len);
-        }
+    }
+    // A full input window with every possible remaining output length,
+    // including malformed streams that would write beyond the page.
+    let mut body = vec![0, 42];
+    body.extend([236; 122]);
+    for len in 0..=122 {
+        compare(&block(len, &body), len);
     }
 }

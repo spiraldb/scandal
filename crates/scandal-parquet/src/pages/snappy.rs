@@ -142,7 +142,7 @@ const TAG: [Tag; 256] = {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn repeat(out: *mut MaybeUninit<u8>, distance: usize) {
+unsafe fn shuffle(out: *mut MaybeUninit<u8>, distance: usize) {
     const MASKS: [[[u8; 16]; 4]; 16] = {
         let mut masks = [[[0; 16]; 4]; 16];
         let mut n = 1u8;
@@ -163,6 +163,37 @@ unsafe fn repeat(out: *mut MaybeUninit<u8>, distance: usize) {
         for (i, mask) in MASKS[distance].iter().enumerate() {
             let v = _mm_shuffle_epi8(seed, _mm_loadu_si128(mask.as_ptr().cast()));
             _mm_storeu_si128(out.add(i * 16).cast(), v);
+        }
+    }
+}
+
+// SAFETY: the previous distance bytes are decoded, 1 <= distance < 16,
+// and 64 writable bytes follow. VECTOR also requires AVX2 and 16 decoded bytes.
+#[inline(always)]
+unsafe fn repeat<const VECTOR: bool>(out: *mut MaybeUninit<u8>, distance: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if VECTOR {
+        // SAFETY: the caller provides a full initialized seed and AVX2.
+        return unsafe { shuffle(out, distance) };
+    }
+
+    // SAFETY: each overlapping copy doubles the initialized pattern at
+    // seed. Only its first span bytes need to be initialized before copying
+    // 16 MaybeUninit slots. All writes end within the 64-byte window.
+    unsafe {
+        let seed = out.sub(distance);
+        let mut span = distance;
+        while span < 16 {
+            ptr::copy(seed, seed.add(span), 16);
+            span *= 2;
+        }
+        ptr::copy(seed, out, 16);
+        // Read whole periods back. The first source starts at or after
+        // seed (stride < 16 + distance), and every source ends before
+        // the next unwritten byte because stride >= 16.
+        let stride = 16usize.div_ceil(distance) * distance;
+        for i in [16, 32, 48] {
+            ptr::copy_nonoverlapping(out.add(i).sub(stride), out.add(i), 16);
         }
     }
 }
@@ -195,7 +226,7 @@ unsafe fn decode<const VECTOR: bool>(src: &[u8], dst: &mut [MaybeUninit<u8>]) ->
         let stop = src.as_ptr().wrapping_add(src.len().saturating_sub(64));
         let base = dst.as_mut_ptr();
         let end = dst.len().saturating_sub(63);
-        // Each ordinary tag consumes at most 61 bytes and emits at most 64.
+        // ip points just past the tag. Each tag emits at most 64 bytes here.
         // The speculative next tag can be 65 bytes past this one.
         while ip < stop && d < end {
             let kind = tag & 3;
@@ -211,7 +242,7 @@ unsafe fn decode<const VECTOR: bool>(src: &[u8], dst: &mut [MaybeUninit<u8>]) ->
                 // Keep LLVM from narrowing the selection to a byte and
                 // inserting a zero extension on the next tag's critical path.
                 #[cfg(all(target_arch = "x86_64", not(miri)))]
-                std::arch::asm!("/* {} */",in(reg) b,options(nostack,nomem,preserves_flags));
+                std::arch::asm!("/* {} */", in(reg) b, options(nostack, nomem, preserves_flags));
                 let word = ip.cast::<u16>().read_unaligned();
                 (select_unpredictable(kind == 0, a, b), u16::from_le(word))
             };
@@ -233,15 +264,11 @@ unsafe fn decode<const VECTOR: bool>(src: &[u8], dst: &mut [MaybeUninit<u8>]) ->
                             ptr::copy_nonoverlapping(from.add(i), op.add(i), 16);
                         }
                     } else {
-                        #[cfg(target_arch = "x86_64")]
-                        if VECTOR && d >= 16 {
-                            // The previous 16 bytes are decoded and VECTOR guarantees AVX2.
-                            repeat(op, distance);
-                        } else {
+                        if VECTOR && d < 16 {
                             break;
                         }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        break;
+                        // VECTOR guarantees AVX2 and the preceding 16 bytes are decoded.
+                        repeat::<VECTOR>(op, distance);
                     }
                 }
             } else {
