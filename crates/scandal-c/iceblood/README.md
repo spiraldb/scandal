@@ -4,6 +4,8 @@ This adapter targets a clean Iceblood 0.4.2 source tree and local Parquet files 
 
 For physical integer projections the adapter borrows decoded 8-, 16- and 32-bit pages until the last host slice. It widens signed and unsigned values directly into Iceblood’s 64-bit destination and slices validity separately. The public vector exporter supplies these integers as signed 64-bit values.
 
+For text without nulls, the adapter retains Vortex views and offsets until Iceblood requests a copy. It writes each flat slice or the whole dictionary directly into Iceblood’s destination. Text with nulls uses packed bytes and a validity bitmap. The public vector exporter always supplies packed text.
+
 The adapter matches expressions from the parent down. A host operation can consume a projected child, as in `ABS(STRLEN(s))`. A query that selects both `s` and `STRLEN(s)` needs the original text alongside its byte length. The host keeps operations whose semantics differ. For example, Iceblood returns `iσß` for `LOWER('İΣß')`, while full Unicode lowercase adds a combining dot after the first letter.
 
 The matcher projects integer and Boolean results over flat columns. It handles comparisons, Boolean logic, null tests, literal `IN` lists, integer casts, and integer or Boolean `CASE` and `COALESCE`. Addition, subtraction and multiplication require operands whose ranges the adapter can bound to avoid overflow. Text operations include byte length and searches with a literal needle (`STRPOS`, contains, prefix and suffix). The matcher accepts simple `LIKE` patterns with optional leading and trailing percent signs. Character length, nested fields and computed text results stay in Iceblood.

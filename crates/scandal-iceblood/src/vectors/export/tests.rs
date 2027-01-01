@@ -381,13 +381,15 @@ fn private_text_slices_and_whole_dictionary_match_packed_export() {
             assert_eq!(packed.bytes, direct.bytes);
             let offsets = std::slice::from_raw_parts(packed.offsets, 5);
             assert_eq!(offsets, std::slice::from_raw_parts(direct.offsets, 5));
-            let bytes = std::slice::from_raw_parts(packed.values, packed.bytes as usize);
+            let bytes =
+                std::slice::from_raw_parts(packed.values, usize::try_from(packed.bytes).unwrap());
             for start in 0..4 {
                 for end in start + 1..=4 {
                     if kind == 3 && (start != 0 || end != 4) {
                         continue;
                     }
-                    let expected = &bytes[offsets[start] as usize..offsets[end] as usize];
+                    let expected = &bytes[usize::try_from(offsets[start]).unwrap()
+                        ..usize::try_from(offsets[end]).unwrap()];
                     let mut out = vec![0xaa; expected.len() + 2];
                     // The first host slice requests the entire dictionary even for one row.
                     let n = if kind == 3 { 1 } else { end - start };
