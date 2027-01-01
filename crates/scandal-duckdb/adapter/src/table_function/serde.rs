@@ -95,6 +95,8 @@ pub(super) struct SerializedBindState {
     pub(super) unnest_element_filters: Vec<expr_pb::Expr>,
     #[prost(message, repeated, tag = "10")]
     pub(super) unnest_post_filters: Vec<expr_pb::Expr>,
+    #[prost(uint64, repeated, tag = "24")]
+    pub(super) nested_subfields: Vec<u64>,
     #[prost(bool, tag = "11")]
     pub(super) has_unnest_projected_subfields: bool,
     #[prost(string, repeated, tag = "12")]
@@ -146,6 +148,7 @@ pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
         for expr in &unnest.post_filters {
             state.unnest_post_filters.push(expr.serialize_proto()?);
         }
+        state.nested_subfields.clone_from(&unnest.nested_subfields);
         if let Some(subfields) = &unnest.projected_subfields {
             state.has_unnest_projected_subfields = true;
             state.unnest_projected_subfields = subfields.clone();
@@ -255,6 +258,7 @@ pub fn deserialize(
             element_filters,
             post_filters,
             projected_subfields,
+            nested_subfields: state.nested_subfields,
         });
     }
     if let Some(reduction) = state.reduction {

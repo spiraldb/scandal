@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub mod aggregate;
 pub mod fetch;
 mod projection;
+pub(crate) mod reuse;
 pub mod unnest;
 
 pub use aggregate::AggregatePushdownRule;

@@ -1,6 +1,7 @@
 use super::*;
 use arrow_array::StructArray;
-use arrow_schema::Field;
+use arrow_schema::{DataType, Field};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 
 #[tokio::test]
 async fn struct_paths_read_only_requested_leaves() {
@@ -103,4 +104,119 @@ async fn struct_paths_read_only_requested_leaves() {
             "{sql} {stats:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn repeated_projection_skips_unobserved_line_fields() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("repeated.parquet");
+    let list = |values: ArrayRef, lengths: &[usize]| {
+        Arc::new(ListArray::new(
+            Arc::new(Field::new("item", values.data_type().clone(), true)),
+            OffsetBuffer::from_lengths(lengths.iter().copied()),
+            values,
+            None,
+        )) as ArrayRef
+    };
+    let frames = Arc::new(StructArray::from((
+        vec![
+            (
+                Arc::new(Field::new("n", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![Some(7), None, Some(9)])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("label", DataType::Utf8, false)),
+                Arc::new(StringArray::from(vec![
+                    "a".repeat(4096),
+                    "b".repeat(4096),
+                    "c".repeat(4096),
+                ])) as ArrayRef,
+            ),
+        ],
+        NullBuffer::from(vec![true, false, true])
+            .into_inner()
+            .into_inner(),
+    )));
+    let lines = list(frames, &[2, 0, 1]);
+    let locations = Arc::new(StructArray::from(vec![
+        (
+            Arc::new(Field::new("address", DataType::Int64, false)),
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("lines", lines.data_type().clone(), false)),
+            lines,
+        ),
+    ]));
+    let batch = RecordBatch::try_from_iter([("locations", list(locations, &[1, 2]))]).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let state = register_rules(SessionStateBuilder::new().with_default_features());
+    let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_batch("reference", batch).unwrap();
+    let table = ScandalTable::open([path], scandal_formats::defaults())
+        .await
+        .unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let mut reads = Vec::new();
+    for fields in ["frame.n", "frame.n, frame", "frame.label"] {
+        let sql = format!(
+            "SELECT address, {fields} FROM (SELECT loc.address AS address, unnest(loc.lines) AS frame FROM (SELECT unnest(locations) AS loc FROM t)) ORDER BY 1, 2"
+        );
+        let plan = ctx
+            .sql(&sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let scan = probe_scan(&plan, "emit=unnest");
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+        let expected = run_formatted(&ctx, &sql.replace("FROM t", "FROM reference")).await;
+        assert_eq!(
+            pretty_format_batches(&batches).unwrap().to_string(),
+            expected
+        );
+        reads.push(
+            scan.downcast_ref::<ScandalExec>()
+                .unwrap()
+                .stats()
+                .unwrap()
+                .bytes_read,
+        );
+    }
+    assert!(reads[0] < reads[1], "{reads:?}");
+}
+
+#[tokio::test]
+async fn residual_filter_reuses_the_projected_reduction() {
+    let dir = TempDir::new().unwrap();
+    let (paths, batches) = write_probe_files(&dir, 1, 32);
+    let state = register_rules(SessionStateBuilder::new().with_default_features());
+    let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_batch("reference", batches[0].clone()).unwrap();
+    let table = ScandalTable::open(paths, scandal_formats::defaults())
+        .await
+        .unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let sql = "SELECT * FROM (SELECT list_sum(xs) / 2 AS rate, k FROM t)
+               WHERE rate < 1 OR rate > 2 ORDER BY k, rate";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        text.contains("FilterExec: rate@0") && text.matches("rate@0").count() >= 2,
+        "{text}"
+    );
+    assert_eq!(
+        run_formatted(&ctx, sql).await,
+        run_formatted(&ctx, &sql.replace("FROM t", "FROM reference")).await
+    );
 }

@@ -72,6 +72,7 @@ pub fn pushdown_unnest(
         element_filters: Vec::new(),
         post_filters: Vec::new(),
         projected_subfields: None,
+        nested_subfields: Vec::new(),
     });
     true
 }
@@ -165,9 +166,27 @@ pub fn set_unnest_projected_subfields(bind_data: &mut BindState, indices: &[usiz
         else {
             return;
         };
-        unnest.projected_subfields = indices
-            .iter()
-            .map(|&i| fields.names().get(i).map(ToString::to_string))
-            .collect();
+        // Each extraction has a field ordinal, child count and the
+        // ordinals used by the next expansion. Zero means the whole field.
+        let mut tree = indices;
+        let mut projected = Vec::new();
+        let mut nested = Vec::new();
+        while let [field, count, rest @ ..] = tree {
+            let Some(name) = fields.names().get(*field) else {
+                return;
+            };
+            let Some((children, next)) = rest.split_at_checked(*count) else {
+                return;
+            };
+            projected.push(name.to_string());
+            for &child in children {
+                nested.extend([*field as u64, child as u64]);
+            }
+            tree = next;
+        }
+        if tree.is_empty() {
+            unnest.projected_subfields = Some(projected);
+            unnest.nested_subfields = nested;
+        }
     }
 }

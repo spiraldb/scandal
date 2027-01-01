@@ -85,6 +85,7 @@ static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Lo
     plan = TryPushdownUnnest(input.context, std::move(plan));
     plan_topn(*plan, false);
     plan_table_scan_limits(plan, ScanLimitPass::AfterOptimization);
+    reuse_filter_outputs(plan);
     plan_projections(*plan);
 }
 

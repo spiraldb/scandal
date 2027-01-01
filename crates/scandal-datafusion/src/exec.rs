@@ -3,6 +3,7 @@
 pub(crate) mod aggregate;
 mod filter;
 mod group_by;
+mod nested;
 pub(crate) mod position;
 pub(crate) mod probe;
 mod project;

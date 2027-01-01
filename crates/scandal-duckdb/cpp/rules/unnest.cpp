@@ -194,6 +194,9 @@ public:
         return subfields_;
     }
 
+    // Multiple references to a list can observe different fields.
+    vector<const Expression *> extracts;
+
     void VisitExpression(unique_ptr<Expression> *expression) override {
         if (!expression || !*expression || has_full_struct_ref_) {
             return;
@@ -208,6 +211,10 @@ public:
                 if (col_ref.Depth() == 0 && col_ref.Binding() == target_) {
                     if (std::find(subfields_.begin(), subfields_.end(), index) == subfields_.end()) {
                         subfields_.push_back(index);
+                        extracts.push_back(&expr);
+                    } else {
+                        auto it = std::find(subfields_.begin(), subfields_.end(), index);
+                        extracts[it - subfields_.begin()] = nullptr;
                     }
                     return;
                 }
@@ -228,6 +235,35 @@ private:
     vector<size_t> subfields_;
     bool has_full_struct_ref_ = false;
 };
+
+// Follow a list that has exactly one consumer, the next UNNEST.
+void NestedUses(LogicalOperator &op, LogicalOperator &root, const BindingUseCounter &uses,
+                const vector<ColumnBinding> &exposed, const Expression *field, vector<size_t> &children) {
+    if (op.type == LOGICAL_UNNEST && op.children.size() == 1) {
+        auto &unnest = op.Cast<LogicalUnnest>();
+        auto &input = *op.children[0];
+        for (idx_t i = 0; i < unnest.expressions.size(); ++i) {
+            if (unnest.expressions[i]->GetExpressionType() != ExpressionType::BOUND_UNNEST) continue;
+            auto &expr = unnest.expressions[i]->Cast<BoundUnnestExpression>();
+            auto *source = expr.Child().get();
+            if (source->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF && input.type == LOGICAL_PROJECTION) {
+                auto &proj = input.Cast<LogicalProjection>();
+                const auto slot = source->Cast<BoundColumnRefExpression>().Binding();
+                if (slot.table_index != proj.table_index || slot.column_index >= proj.expressions.size() ||
+                    uses.CountFor(slot) != 1 || std::find(exposed.begin(), exposed.end(), slot) != exposed.end()) continue;
+                source = proj.expressions[slot.column_index].get();
+            }
+            if (source != field || expr.GetReturnType().id() != LogicalTypeId::STRUCT) continue;
+            const ColumnBinding element(unnest.unnest_index, ProjectionIndex(i));
+            if (std::find(exposed.begin(), exposed.end(), element) != exposed.end()) return;
+            SubfieldPrunerVisitor next(element);
+            next.VisitOperator(root);
+            if (!next.HasFullStructRef()) children = next.ReferencedSubfields();
+            return;
+        }
+    }
+    for (auto &child : op.children) NestedUses(*child, root, uses, exposed, field, children);
+}
 
 LogicalOperator &UnwrapStatementRoot(LogicalOperator &plan) {
     switch (plan.type) {
@@ -493,18 +529,30 @@ LogicalOperatorPtr TryPushdownUnnest(ClientContext &context, LogicalOperatorPtr 
     }
 
     const auto root_bindings = UnwrapStatementRoot(*plan).GetColumnBindings();
+    AppendUniqueBindings(exposed_bindings, root_bindings);
     for (const auto &r : rewritten) {
         if (r.elem_type.id() != LogicalTypeId::STRUCT || r.unnest_slot != 0) {
             continue;
         }
         const ColumnBinding target(r.get_table_index, r.get_col_idx);
-        if (std::find(root_bindings.begin(), root_bindings.end(), target) != root_bindings.end()) {
+        if (std::find(exposed_bindings.begin(), exposed_bindings.end(), target) != exposed_bindings.end()) {
             continue;
         }
         SubfieldPrunerVisitor pruner(target);
         pruner.VisitOperator(*plan);
         if (!pruner.HasFullStructRef()) {
-            unnest_set_projected_subfields(*r.get_ptr, pruner.ReferencedSubfields());
+            vector<size_t> tree;
+            for (idx_t i = 0; i < pruner.extracts.size(); ++i) {
+                vector<size_t> children;
+                auto *expr = pruner.extracts[i];
+                if (expr && expr->GetReturnType().id() == LogicalTypeId::LIST) {
+                    NestedUses(*plan, *plan, use_counts, exposed_bindings, expr, children);
+                }
+                tree.push_back(pruner.ReferencedSubfields()[i]);
+                tree.push_back(children.size());
+                tree.insert(tree.end(), children.begin(), children.end());
+            }
+            unnest_set_projected_subfields(*r.get_ptr, tree);
         }
     }
 

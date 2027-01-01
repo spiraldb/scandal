@@ -3,6 +3,7 @@
 
 mod context;
 mod expr;
+pub(crate) use expr::match_field_chain_ast;
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -32,8 +33,8 @@ use self::context::{
 };
 use self::expr::{
     build_virtual_list_ref_expr, classify_virtual_expr_refs, expr_disjoint_from_list_path,
-    extract_struct_field_chain, is_supported_arrow_list_type, match_field_chain_ast,
-    proves_null_element_rejected, replace_struct_field_recursive, substitute_columns,
+    extract_struct_field_chain, is_supported_arrow_list_type, proves_null_element_rejected,
+    replace_struct_field_recursive, substitute_columns,
 };
 use super::downcast_plan;
 use crate::convert::{ExpressionConverter, ProcessedProjection};
@@ -86,7 +87,9 @@ impl<T: UnnestSource> PhysicalOptimizerRule for ScandalUnnestRule<T> {
         plan.transform_down(|node| match try_rewrite_unnest_chain::<T>(&node)? {
             Some(rewritten) => Ok(Transformed::yes(rewritten)),
             None => Ok(Transformed::no(node)),
-        })
+        })?
+        .data
+        .transform_up(ScandalExec::project_nested)
         .map(|t| t.data)
     }
 
