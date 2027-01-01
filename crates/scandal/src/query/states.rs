@@ -26,6 +26,10 @@ pub(crate) struct StateLayout {
 }
 
 impl StateLayout {
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "session caches do not change bound expression equality"
+    )]
     pub(crate) fn bind(
         keys: &[BoundExpression],
         requests: &mut Vec<AggRequest>,
@@ -36,11 +40,11 @@ impl StateLayout {
         let mut types: Vec<_> = keys.iter().map(|key| key.dtype().clone()).collect();
         let logical = std::mem::take(requests);
         let mut intern = |mut req: AggRequest| {
-            if req.func().is::<Count>()
+            if let Some(opts) = req.func().as_opt::<Count>()
                 && (req.top_field_ordinal().is_some()
                     || req.input().is_some_and(|e| e.is::<Literal>()))
                 && !req.input_dtype().is_nullable()
-                && !req.input_dtype().is_float()
+                && !(opts.skip_nans && req.input_dtype().is_float())
             {
                 req = AggRequest::row_count();
             }
@@ -54,12 +58,17 @@ impl StateLayout {
             let dtype = req
                 .partial_dtype()
                 .ok_or_else(|| vortex_err!("aggregate has no partial state"))?;
-            let state = match req.components() {
-                Some(children) => State::Pair(
-                    dtype.as_struct_fields().names().clone(),
-                    children.map(&mut intern),
-                ),
-                None => State::Column(intern(req)),
+            let state = if let DType::Struct(fields, Nullability::NonNullable) = &dtype
+                && fields.nfields() == 2
+                && let Some(children) = req.components()
+                && fields
+                    .fields()
+                    .map(Some)
+                    .eq(children.iter().map(AggRequest::partial_dtype))
+            {
+                State::Pair(fields.names().clone(), children.map(&mut intern))
+            } else {
+                State::Column(intern(req))
             };
             types.push(dtype);
             columns.push(state);
@@ -138,6 +147,7 @@ mod tests {
             AggRequest::expr(expr.clone(), Sum.bind(opts)),
             AggRequest::combined(expr.clone(), Mean, pair),
         ];
+        assert_eq!(logical[1], logical[3]);
         for keys in [vec![], vec![expr]] {
             let mut physical = logical.clone();
             let layout = StateLayout::bind(&keys, &mut physical)?;
@@ -163,6 +173,24 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_counts_including_nans_share_the_row_count() -> VortexResult<()> {
+        let dtype = DType::Primitive(vortex_array::dtype::PType::F64, Nullability::NonNullable);
+        let mut requests = vec![
+            AggRequest::row_count(),
+            AggRequest::root(
+                dtype.clone(),
+                Count.bind(NumericalAggregateOpts::include_nans()),
+            ),
+            AggRequest::root(dtype, Count.bind(NumericalAggregateOpts::skip_nans())),
+        ];
+        StateLayout::bind(&[], &mut requests)?;
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].is_row_count());
+        assert!(requests[1].func().as_opt::<Count>().unwrap().skip_nans);
         Ok(())
     }
 

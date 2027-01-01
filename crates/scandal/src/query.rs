@@ -300,6 +300,7 @@ impl BoundQuery {
                         "aggregate bound to a different root dtype"
                     );
                 }
+                layout = Some(StateLayout::bind(&keys, &mut requests)?);
                 if keys.is_empty()
                     && limit == u64::MAX
                     && !query.filter.as_ref().is_some_and(may_fail)
@@ -307,7 +308,6 @@ impl BoundQuery {
                 {
                     query.filter = and_collect(query.filter.into_iter().chain([test]));
                 }
-                layout = Some(StateLayout::bind(&keys, &mut requests)?);
                 let mut masks = keys
                     .iter()
                     .flat_map(ScanMasks::referenced_field_masks)

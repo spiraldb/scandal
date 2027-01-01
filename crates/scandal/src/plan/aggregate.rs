@@ -99,6 +99,9 @@ impl AggRequest {
     }
 
     /// Bind a binary aggregate while retaining its children for state sharing.
+    /// Built-in Mean is also recognized through `expr`. Custom binary aggregates
+    /// must use this typed Rust constructor for decomposition. Their children
+    /// are not serialized, and custom functions are not registered by the C API.
     #[must_use]
     pub fn combined<T: BinaryCombined>(
         input: BoundExpression,
@@ -110,7 +113,9 @@ impl AggRequest {
             combined.right().bind(options.1.clone()),
         ];
         let mut request = Self::expr(input, Combined(combined).bind(options));
-        request.children = Some(Box::new(children));
+        if !request.func.is::<Combined<Mean>>() {
+            request.children = Some(Box::new(children));
+        }
         request
     }
 
@@ -226,9 +231,12 @@ impl AggRequest {
 
     /// Whether this reduction sums floating-point inputs, including for a mean.
     pub fn is_floating_sum(&self) -> bool {
-        self.input().is_some_and(|e| e.dtype().is_float())
-            && matches!(
-                self.reduction(),
+        let Some(input) = self.input().filter(|input| input.dtype().is_float()) else {
+            return false;
+        };
+        let sums = |request: &Self| {
+            matches!(
+                request.reduction(),
                 Reduction::Sum(
                     SumKind::Legacy { .. }
                         | SumKind::SumV2 { .. }
@@ -236,6 +244,13 @@ impl AggRequest {
                         | SumKind::Mean { .. }
                 )
             )
+        };
+        sums(self)
+            || self.children.as_ref().is_some_and(|children| {
+                children
+                    .iter()
+                    .any(|func| sums(&Self::expr(input.clone(), func.clone())))
+            })
     }
 
     /// Every prefix fits, even for a bag of u64::MAX rows. Decimal widening
