@@ -163,6 +163,32 @@ weighted sum checks the pairing of values around a null element.
 The four archives contain 748,701 events. N6 counts 258,817 pushes to
 `main`. N7 counts 38,458 label occurrences on pull request events, including
 repeated observations of the same pull request. Neither query needs commit hashes.
+Check both formats against the archive totals. Agreement between readers
+of the same file can miss a conversion error.
+
+| Query | Group | Expected result in SELECT order |
+| --- | --- | --- |
+| N6 | All | 258817, 90850, 43299 |
+| N7 | Unmerged | false, 28385, 10724 |
+| N7 | Merged | true, 10073, 6252 |
+
+For a smaller conversion check, use a nullable Boolean column with no true
+values. Run this in DuckDB and convert the file as described below.
+
+```sql
+COPY (
+    SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE false END AS b
+    FROM range(8209) AS t(i)
+) TO 'flags.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+```
+
+With each file registered as `flags`, the following query must return
+`8209, 5472, 0`. Repeat the conversion in a fresh process when investigating
+intermittent differences.
+
+```sql
+SELECT count(*), count(b), count(*) FILTER (WHERE b) FROM flags;
+```
 
 ### Convert the same files
 
