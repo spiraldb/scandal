@@ -95,6 +95,7 @@ pub fn group_by_field_names(num_keys: usize, num_aggs: usize) -> FieldNames {
 
 impl AtomicGroupByCardinalityPolicy {
     /// Group one batch into partial states and retain feedback across batches.
+    /// Without a bound on the whole input, allow any number of preceding rows.
     pub fn group(
         &self,
         batch: &ArrayRef,
@@ -105,7 +106,7 @@ impl AtomicGroupByCardinalityPolicy {
         eval_group_by_chunk_inner(
             batch,
             keys,
-            measures,
+            (measures, u64::MAX),
             &mut PolicyHandle::Shared(self),
             &mut GroupScratch::default(),
             &mut Evaluated::new,
@@ -172,7 +173,7 @@ pub fn eval_group_by_chunk_with_policy(
     eval_group_by_chunk_inner(
         batch,
         keys,
-        aggs,
+        (aggs, batch.len() as u64),
         &mut PolicyHandle::Local(policy),
         &mut GroupScratch::default(),
         &mut Evaluated::new,
@@ -183,7 +184,7 @@ pub fn eval_group_by_chunk_with_policy(
 fn eval_group_by_chunk_inner<E: EvaluationError>(
     batch: &ArrayRef,
     keys: &[BoundExpression],
-    aggs: &[AggRequest],
+    (aggs, row_bound): (&[AggRequest], u64),
     policy: &mut PolicyHandle<'_>,
     scratch: &mut GroupScratch,
     values: &mut Values<'_, E>,
@@ -197,9 +198,12 @@ fn eval_group_by_chunk_inner<E: EvaluationError>(
         return build_empty_group_batch(keys, aggs).map_err(E::from);
     }
 
-    // The host holds the prefix for each key. Even a constant key can
-    // continue a group from an earlier batch, so emit one addend per row.
-    if aggs.iter().any(|req| req.strict_float_sum().is_some()) {
+    // Even a constant key can continue a group from an earlier batch.
+    // Check against the whole scan before choosing any grouping strategy.
+    if !aggs
+        .iter()
+        .all(|req| req.permits_local_reduction(row_bound))
+    {
         return adaptive::singletons(batch, keys, aggs, ctx, values);
     }
 

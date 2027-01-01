@@ -46,6 +46,39 @@ fn sparse_integer_keys_skip_slots_even_with_scattered_repeats() -> VortexResult<
 }
 
 #[test]
+fn checked_sum_uses_the_scan_bound_even_on_one_short_run() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let policy = AtomicGroupByCardinalityPolicy::new();
+    let batch = StructArray::from_fields(&[
+        ("k", ConstantArray::new(7i32, 4).into_array()),
+        (
+            "x",
+            PrimitiveArray::from_iter([1i32, -1, 1, -1]).into_array(),
+        ),
+    ])?
+    .into_array();
+    let keys = [col("k").bind(batch.dtype())?];
+    let sum = [AggRequest::expr(
+        col("x").bind(batch.dtype())?,
+        SumV2.bind(Default::default()),
+    )];
+    // Exactly 2^32 copies of i32::MIN fit in i64.
+    for (bound, groups) in [(1u64 << 32, 1), ((1u64 << 32) + 1, 4)] {
+        let out = policy.partials_with(
+            &batch,
+            &keys,
+            (&sum, bound),
+            &mut GroupScratch::default(),
+            &mut ctx,
+            &mut Evaluated::new,
+        )?;
+        assert_eq!(out.len(), groups);
+    }
+    assert_eq!(policy.group(&batch, &keys, &sum, &mut ctx)?.len(), 4);
+    Ok(())
+}
+
+#[test]
 fn bounded_ordered_keys_need_only_run_boundaries() -> VortexResult<()> {
     let keys = PrimitiveArray::from_iter((0..8192i64).map(|i| i / 4)).into_array();
     keys.statistics()
@@ -380,7 +413,7 @@ fn unreduced_runs_teach_other_workers_to_stream() -> VortexResult<()> {
     policy.partials_with(
         &first,
         &keys,
-        &counts,
+        (&counts, first.len() as u64),
         &mut worker,
         &mut ctx,
         &mut Evaluated::new,
@@ -417,7 +450,7 @@ fn parking_on_the_first_dictionary_stops_key_evaluation() -> VortexResult<()> {
     let result = policy.partials_with(
         &batch,
         &keys,
-        &[AggRequest::row_count()],
+        (&[AggRequest::row_count()], batch.len() as u64),
         &mut GroupScratch::default(),
         &mut ctx,
         &mut |_, _| {
@@ -480,24 +513,17 @@ fn hashing_runs_requires_enough_recurring_keys() {
     // Each long run occupies one sample stratum.
     let rows = SAMPLE * 64;
     let rare = |i: usize| (i / 64) % (SAMPLE - 1);
-    let frequent = shape(rows, 1, &[], |i| (i / 64) % 4);
-    assert!(matches!(shape(rows, 1, &[], rare), Shape::Runs));
-    let counts = [AggRequest::row_count()];
-    assert!(matches!(shape(rows, 1, &counts, rare), Shape::Runs));
+    let frequent = shape(rows, 1, 0, |i| (i / 64) % 4);
+    assert!(matches!(shape(rows, 1, 0, rare), Shape::Runs));
+    assert!(matches!(shape(rows, 1, 1, rare), Shape::Runs));
     assert!(matches!(
-        shape(rows, 1, &counts, |i| (i / 64) % 4),
+        shape(rows, 1, 1, |i| (i / 64) % 4),
         Shape::RepeatedRuns
     ));
-    // Ordered measures may require a single state per key even for one recurrence.
-    let sum = AggRequest::root(
-        DType::Primitive(PType::I64, Nullability::NonNullable),
-        SumV2.bind(Default::default()),
-    );
-    assert!(matches!(shape(rows, 1, &[sum], rare), Shape::RepeatedRuns));
     assert!(matches!(frequent, Shape::RepeatedRuns));
 
     // The sample sees few repeats, but the batch has 16,384 runs of 500 keys.
-    let scattered = shape(65_536, 1, &[], |i| (i / 4) % 500);
+    let scattered = shape(65_536, 1, 0, |i| (i / 4) % 500);
     assert!(matches!(scattered, Shape::RepeatedRuns));
 }
 
@@ -541,7 +567,7 @@ fn distinct_tuple_run_ends_cross_a_bitmap_word() -> VortexResult<()> {
 fn two_recurrences_of_a_hot_key_do_not_imply_a_small_domain() {
     // Three separated strata share one key. All other four-row runs are unique.
     let width = 480;
-    let decision = shape(SAMPLE * width, 1, &[], |i| match i / width {
+    let decision = shape(SAMPLE * width, 1, 0, |i| match i / width {
         0 | 64 | 128 => 0,
         _ => i / 4,
     });
@@ -684,9 +710,9 @@ fn unsorted_short_runs_pay_below_half_adjacent_matches() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let counts = [AggRequest::row_count()];
     for aggs in [&counts[..0], &counts[..]] {
-        assert!(matches!(shape(1, 1, aggs, |_| 0), Shape::Singles));
+        assert!(matches!(shape(1, 1, aggs.len(), |_| 0), Shape::Singles));
         assert!(matches!(
-            shape(rows.len(), 1, aggs, |i| rows[i]),
+            shape(rows.len(), 1, aggs.len(), |i| rows[i]),
             Shape::Runs
         ));
         let out = adaptive::runs(

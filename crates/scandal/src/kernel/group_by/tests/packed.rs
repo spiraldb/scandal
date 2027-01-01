@@ -25,8 +25,8 @@ fn joint_ranges_and_sliced_runs_preserve_fused_partials() -> VortexResult<()> {
     .into_array()
     .slice(1..5)?;
     for key in [right, runs] {
-        for last in [42, i64::MAX] {
-            let values = PrimitiveArray::from_iter([1i64, 3, -2, last]).into_array();
+        for last in [42, i32::MAX] {
+            let values = PrimitiveArray::from_iter([1i32, 3, -2, last]).into_array();
             let batch = StructArray::try_new(
                 group_by_field_names(2, 1),
                 [left.clone(), key.clone(), values.clone()],

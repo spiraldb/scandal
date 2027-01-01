@@ -10,7 +10,7 @@ use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{AggregateFnRef, NumericalAggregateOpts};
-use vortex_array::dtype::{DType, Field, FieldMask, FieldPath, Nullability, PType};
+use vortex_array::dtype::{DType, DecimalDType, Field, FieldMask, FieldPath, Nullability, PType};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_error::{VortexResult, vortex_bail};
@@ -375,6 +375,13 @@ fn covers_type(ptype: PType, row_count: u64, lower: i128, upper: i128) -> bool {
 }
 
 impl AggRequest {
+    pub(crate) fn decimal_sum_fits(input: DecimalDType, output: DecimalDType, rows: u64) -> bool {
+        output
+            .precision()
+            .checked_sub(input.precision())
+            .is_some_and(|extra| rows <= 10u64.saturating_pow(u32::from(extra)))
+    }
+
     /// Can Vortex's integer SUM represent every subset of this many inputs?
     /// Hosts merging states across scans must supply a bound for the entire
     /// merge domain, including all files and repeated occurrences.

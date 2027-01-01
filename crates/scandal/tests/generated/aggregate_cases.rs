@@ -3,9 +3,10 @@ use super::*;
 use scandal::kernel::decimal::{DecimalMath, Output};
 use scandal::kernel::group_by::PartialMerger;
 use scandal::plan::NullableSum;
+use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::{EmptyOptions, NumericalAggregateOpts, fns::first::First};
 use vortex_array::aggregate_fn::{combined::PairOptions, fns::mean::Mean};
-use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::{ConstantArray, DecimalArray, DictArray};
 use vortex_array::dtype::{DecimalDType, i256};
 use vortex_array::validity::Validity;
 use vortex_expr::ScalarFnExprExt;
@@ -252,7 +253,7 @@ fn widened_sum_must_check_each_addition() {
     );
     let req = AggRequest::expr(
         expr.bind(p.dtype()).unwrap(),
-        vortex_array::aggregate_fn::fns::sum_v2::SumV2.bind(Default::default()),
+        SumV2.bind(Default::default()),
     );
     let query = Query {
         rows: None,
@@ -279,7 +280,7 @@ fn ordered_sum_and_mean_share_a_prefix_across_files() -> vortex_error::VortexRes
     let mut ctx = ExecutionCtx::new(SESSION.clone());
     let mut files = Vec::new();
     for (value, n) in [(1e16_f64, 1), (1., 32)] {
-        let data = vortex_array::arrays::ConstantArray::new(value, n).into_array();
+        let data = ConstantArray::new(value, n).into_array();
         let table = ZoneTable::from_zones(
             data.dtype().clone(),
             [n as u64].into(),
@@ -341,6 +342,84 @@ fn ordered_sum_and_mean_share_a_prefix_across_files() -> vortex_error::VortexRes
             actual.as_primitive().as_::<f64>().unwrap().to_bits(),
             expected.to_bits()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_checked_sum_keeps_the_host_prefix() -> vortex_error::VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(SESSION.clone());
+    let dict = |entries: i32| {
+        DictArray::try_new(
+            PrimitiveArray::from_iter([0u32, 0]).into_array(),
+            PrimitiveArray::from_iter(7..7 + entries).into_array(),
+        )
+        .map(IntoArray::into_array)
+    };
+    for keys in [
+        dict(3)?,
+        dict(1)?,
+        PrimitiveArray::from_iter([7i32, 7]).into_array(),
+        ConstantArray::new(7i32, 2).into_array(),
+    ] {
+        for (first, rest, expected) in [
+            (i64::MAX, [1, -1], None),
+            (-1, [i64::MAX, 1], Some(i64::MAX)),
+        ] {
+            let a = group(
+                &["k", "x"],
+                vec![
+                    ColumnPlan::resident(PrimitiveArray::from_iter([7i32]).into_array()),
+                    values(&[first]),
+                ],
+            );
+            let b = group(
+                &["k", "x"],
+                vec![ColumnPlan::resident(keys.clone()), values(&rest)],
+            );
+            let plan = Arc::new(Plan::concat(a.dtype().clone(), vec![a, b])?);
+            let req =
+                AggRequest::expr(col("x").bind(plan.dtype())?, SumV2.bind(Default::default()));
+            for ordered in [true, false] {
+                let query = Query {
+                    rows: None,
+                    filter: None,
+                    ordered,
+                    wanted: Wanted::All,
+                    emit: Emit::grouped_aggregate(
+                        vec![col("k").bind(plan.dtype())?],
+                        vec![req.clone()],
+                    )?,
+                };
+                let mut out = image::scan(
+                    plan.clone(),
+                    query,
+                    &SESSION,
+                    image::Setup {
+                        workers: 2,
+                        ..Default::default()
+                    },
+                    |_, _| unreachable!(),
+                )?;
+                // Physical order is one legal merge order for unordered delivery.
+                out.batches
+                    .sort_by_key(|b| if ordered { b.sequence } else { b.start });
+                let mut acc = req.func().accumulator(&req.input_dtype())?;
+                for batch in out.batches {
+                    let fields = batch.array.execute::<StructArray>(&mut ctx)?;
+                    for row in 0..fields.len() {
+                        assert_eq!(
+                            fields.unmasked_field(0).execute_scalar(row, &mut ctx)?,
+                            7i32.into()
+                        );
+                        acc.combine_partials(
+                            &fields.unmasked_field(1).execute_scalar(row, &mut ctx)?,
+                        )?;
+                    }
+                }
+                assert_eq!(acc.finish()?.as_primitive().as_::<i64>(), expected);
+            }
+        }
     }
     Ok(())
 }

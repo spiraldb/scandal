@@ -60,17 +60,23 @@ fn decimal_fits_precision<I: NativeDecimalType>(value: I, out_dec: DecimalDType)
 }
 
 impl AggRequest {
-    /// Runs of the same key can be separated. Starting from zero, every
-    /// prefix of their merge is bounded by the entire input batch.
-    pub(super) fn permits_run_partials(&self, rows: usize) -> bool {
+    /// Can the host append a subtotal to an unknown prefix? For checked
+    /// sums every possible prefix and subtotal must fit the accumulator.
+    pub(super) fn permits_local_reduction(&self, rows: u64) -> bool {
         if self.permits_concatenated_partials() {
             return true;
         }
         if !matches!(self.reduction(), Reduction::Sum(_)) {
             return false;
         }
-        let input = self.input().unwrap();
-        matches!(input.dtype(), DType::Primitive(p, _) if Self::integer_sum_fits(*p, rows as u64))
+        match self.input().unwrap().dtype() {
+            DType::Primitive(p, _) => Self::integer_sum_fits(*p, rows),
+            DType::Decimal(input, _) => self
+                .partial_dtype()
+                .and_then(|state| decimal_sum_out_dtype(&state).ok())
+                .is_some_and(|out| Self::decimal_sum_fits(*input, out, rows)),
+            _ => false,
+        }
     }
 }
 

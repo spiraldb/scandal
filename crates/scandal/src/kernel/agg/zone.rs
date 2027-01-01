@@ -281,8 +281,7 @@ impl Zone {
                     }
             }
             (DType::Decimal(d, _), DType::Decimal(out, _)) => {
-                row_bound
-                    <= 10u64.saturating_pow(u32::from(out.precision().checked_sub(d.precision())?))
+                AggRequest::decimal_sum_fits(*d, *out, row_bound)
             }
             (DType::Bool(_), _) => true,
             _ => false,

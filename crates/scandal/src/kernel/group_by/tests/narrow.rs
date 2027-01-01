@@ -153,9 +153,10 @@ fn by_one_key(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<StructArray> {
     let batch = one_key(input)?;
-    let key = get_item("k0", root()).bind(batch.dtype())?;
-    let out =
-        eval_grouped_partials(&batch, &[key], reqs, scratch, ctx)?.execute::<StructArray>(ctx)?;
+    // Exercise the accumulator for one complete run starting at zero.
+    let key = batch.as_::<Struct>().unmasked_field(0).clone();
+    let out = adaptive::emit_runs(&batch, &[key], reqs, scratch, vec![0], ctx)?
+        .execute::<StructArray>(ctx)?;
     for (i, req) in reqs.iter().enumerate() {
         let mut oracle = req.func().accumulator(input.dtype())?;
         oracle.accumulate(input, ctx)?;

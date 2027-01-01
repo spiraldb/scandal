@@ -33,9 +33,6 @@ fn check_keys(keys: &[ArrayRef], values: ArrayRef, rows: &[&[u32]]) -> VortexRes
         Validity::NonNullable,
     )?
     .into_array();
-    let bound = (0..keys.len())
-        .map(|i| get_item(format!("k{i}"), root()).bind(batch.dtype()))
-        .collect::<VortexResult<Vec<_>>>()?;
     let v = get_item("a0", root()).bind(batch.dtype())?;
     let skip = NumericalAggregateOpts { skip_nans: true };
     let mut aggs = vec![
@@ -69,8 +66,16 @@ fn check_keys(keys: &[ArrayRef], values: ArrayRef, rows: &[&[u32]]) -> VortexRes
         .into_iter()
         .map(AggRequest::with_float_reassociation)
         .collect::<Vec<_>>();
-    let groups =
-        eval_group_by_chunk(&batch, &bound, &aggs, &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+    // Here each key's complete input is known and the prefix is zero.
+    let groups = eval_group_by_key_arrays(
+        &batch,
+        keys.to_vec(),
+        &aggs,
+        &mut PolicyHandle::Local(&mut GroupByCardinalityPolicy::new()),
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?
+    .execute::<StructArray>(&mut ctx)?;
     assert_eq!(groups.len(), rows.len());
     for (i, key) in keys.iter().enumerate() {
         for (group, indices) in rows.iter().enumerate() {
@@ -643,7 +648,7 @@ fn sparse_big_dictionary_group_by_and_shared_hash_cache_match_oracle() -> Vortex
     .into_array();
     let dict_key = DictArray::try_new(codes, dict_vals.clone())?.into_array();
     let k2 = PrimitiveArray::from_iter((0..32).map(|i| (i % 2) as i64)).into_array();
-    let measure = PrimitiveArray::from_iter((0..32).map(|i| i as i64 + 1)).into_array();
+    let measure = PrimitiveArray::from_iter(1u64..=32).into_array();
 
     let batch = StructArray::try_new(
         FieldNames::from(["k0", "k1", "v"]),
