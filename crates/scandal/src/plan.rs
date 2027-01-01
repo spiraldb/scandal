@@ -390,8 +390,14 @@ impl<T: Send + Sync + 'static> Cell<T> {
 
     // Resolve a recipe from resident inputs only. Never issue a read for an estimate.
     fn local(&self, session: &VortexSession) -> Option<Arc<T>> {
-        if let CellInner::Ready(value) = &*self.0 {
-            return Some(value.clone());
+        match &*self.0 {
+            CellInner::Ready(value) => return Some(value.clone()),
+            CellInner::Derived(slot, _) => {
+                if let Some(value) = slot.get() {
+                    return Some(value.clone());
+                }
+            }
+            _ => {}
         }
         if self.0.inputs().iter().any(|n| matches!(n, Need::Bytes(_))) {
             return None;
