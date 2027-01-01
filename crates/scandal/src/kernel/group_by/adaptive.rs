@@ -6,7 +6,9 @@ use super::stream::SAMPLE;
 use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
-use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
+use smallvec::SmallVec;
+use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::arrays::{DictArray, Primitive, VarBinView, VarBinViewArray};
 use vortex_buffer::filter::filter_records;
 use vortex_buffer::{BitBuffer, BitBufferMut};
 use vortex_mask::Mask;
@@ -90,6 +92,41 @@ pub(super) fn pays(rows: usize, groups: usize, keys: usize, states: usize) -> bo
     (rows - groups) as f64 * merge > groups as f64 * gather
 }
 
+// A slice can keep a larger table of views alive. Compare its backing
+// with the views we would write for the output, without walking the strings.
+fn keep_dictionary(values: &ArrayRef, rows: usize) -> bool {
+    values.len() <= rows
+        && values.as_opt::<VarBinView>().is_none_or(|v| {
+            v.views_handle().as_host_opt().is_none_or(|b| {
+                b.backing_capacity() <= rows.saturating_mul(size_of::<BinaryView>())
+            })
+        })
+}
+
+fn compact_strings(
+    mut values: ArrayRef,
+    key: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if let Some(dict) = values.as_opt::<Dict>() {
+        // Resolve a lazy take of the representative codes once. Check only
+        // those codes, ignoring null payloads, before gathering any strings.
+        if !dict.codes().is::<Primitive>() {
+            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+            values = DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array();
+        }
+        let dict = values.as_::<Dict>();
+        dictionary::DictionaryCodes::new(dict, ctx)?.for_each(|_| {})?;
+        if key && keep_dictionary(dict.values(), values.len()) {
+            return Ok(values);
+        }
+    }
+    Ok(values
+        .execute::<VarBinViewArray>(ctx)?
+        .compact_with_threshold(1.0, ctx)?
+        .into_array())
+}
+
 /// Resolve lazy gathers before export. Gathering views alone still retains
 /// every outlined string in the source buffers.
 pub(super) fn compact(
@@ -100,24 +137,9 @@ pub(super) fn compact(
     let groups = out.execute::<StructArray>(ctx)?;
     let mut fields = groups.iter_unmasked_fields().cloned().collect::<Vec<_>>();
     for (i, field) in fields.iter_mut().enumerate() {
-        if i < keys
-            && let Some(dict) = field.as_opt::<Dict>()
-            && matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_))
-            && dict.values().len() <= groups.len()
-        {
-            // Materialize the selected codes alone. A small dictionary can
-            // be shared by all host vectors cut from this batch.
-            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
-            *field = DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array();
-            continue;
-        }
         // A singleton MIN or MAX can also alias the entire source buffer.
         if matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            *field = field
-                .clone()
-                .execute::<VarBinViewArray>(ctx)?
-                .compact_with_threshold(1.0, ctx)?
-                .into_array();
+            *field = compact_strings(field.clone(), i < keys, ctx)?;
         } else if i < keys {
             *field = field.clone().execute::<Canonical>(ctx)?.into_array();
         }
@@ -288,19 +310,30 @@ pub(super) fn bitmap_runs(
     aggs: &[AggRequest],
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
+    let n = batch.len();
+    let mut columns = SmallVec::<[_; 2]>::new();
     for key in keys {
-        if !key.is::<Primitive>() || !key.dtype().is_int() || !key.all_valid(ctx)? {
+        let dict = key.as_opt::<Dict>();
+        if dict.is_some() && !matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)) {
             return Ok(None);
         }
+        let codes = dict.as_ref().map_or(key, |d| d.codes());
+        let Some(prim) = codes.as_opt::<Primitive>() else {
+            return Ok(None);
+        };
+        if !codes.dtype().is_int() || !codes.all_valid(ctx)? {
+            return Ok(None);
+        }
+        columns.push((prim.into_owned(), dict.map(|d| d.values().clone())));
     }
-    let n = batch.len();
     if n == 0 {
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
-    let ends = keys
+    // Equal codes imply equal keys within this dictionary. Aliases may
+    // split a run into multiple mergeable partials.
+    let ends = columns
         .iter()
-        .map(|key| {
-            let prim = key.as_::<Primitive>().into_owned();
+        .map(|(prim, _)| {
             match_each_integer_ptype!(prim.ptype(), |T| { run_ends(prim.as_slice::<T>(), n, ctx) })
         })
         .reduce(|a, b| a | b)
@@ -313,21 +346,27 @@ pub(super) fn bitmap_runs(
     }
     // A contiguous suffix must release the input page too. All selected
     // values are valid, so only the declared nullability needs to survive.
-    let fields = keys.iter().map(|key| {
-        let prim = key.as_::<Primitive>();
+    let mut fields = SmallVec::<[_; 2]>::new();
+    for (prim, dict) in columns {
         let values = filter_records(
             prim.buffer_handle().as_host().clone(),
             prim.ptype().byte_width(),
             mask.selection(),
             ctx.allocator(),
         );
-        PrimitiveArray::from_byte_buffer(
+        let selected = PrimitiveArray::from_byte_buffer(
             values,
             prim.ptype(),
-            Validity::from(key.dtype().nullability()),
+            Validity::from(prim.dtype().nullability()),
         )
-        .into_array()
-    });
+        .into_array();
+        fields.push(if let Some(values) = dict {
+            let key = DictArray::try_new(selected, values)?.into_array();
+            compact_strings(key, true, ctx)?
+        } else {
+            selected
+        });
+    }
     let mut ends = mask.bit_buffer().set_indices();
     let mut start = 0;
     let counts = (0..mask.true_count()).map(|_| {
@@ -336,7 +375,7 @@ pub(super) fn bitmap_runs(
         start = next;
         count as u64
     });
-    count_partials(fields, counts, aggs.len(), ctx).map(Some)
+    count_partials(fields.into_iter(), counts, aggs.len(), ctx).map(Some)
 }
 
 /// DISTINCT needs only the keys. All row counts share one output buffer.
@@ -526,24 +565,17 @@ fn representatives(
     first: Vec<u64>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<ArrayRef>> {
-    let len = first.len();
     let take = output::primitive(ctx.allocator(), first);
     keys.iter()
         .map(|k| {
-            if matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
-                && let Some(out) = chunks::representatives(k, take.as_slice::<u64>(), ctx)?
-            {
-                return Ok(out);
-            }
-            if let Some(dict) = k.as_opt::<Dict>()
-                && matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
-                && dict.values().len() <= len
-            {
-                return Ok(DictArray::try_new(
-                    dict.codes().take(take.clone().into_array())?,
-                    dict.values().clone(),
-                )?
-                .into_array());
+            if matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+                if let Some(out) = chunks::representatives(k, take.as_slice::<u64>(), ctx)? {
+                    return Ok(out);
+                }
+                if let Some(dict) = k.as_opt::<Dict>() {
+                    let codes = dict.codes().take(take.clone().into_array())?;
+                    return Ok(DictArray::try_new(codes, dict.values().clone())?.into_array());
+                }
             }
             k.take(take.clone().into_array())
         })

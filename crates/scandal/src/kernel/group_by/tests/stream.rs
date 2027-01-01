@@ -834,3 +834,141 @@ fn short_runs_use_dense_slots_or_only_referenced_dictionary_entries() -> VortexR
     }
     Ok(())
 }
+
+#[test]
+fn dictionary_tuple_runs_preserve_aliases_and_validate_codes() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let ids = PrimitiveArray::from_iter((0..65i64).map(|i| i / 17)).into_array();
+    let batch = StructArray::from_fields(&[("id", ids.clone())])?.into_array();
+    let entries = VarBinViewArray::from_iter_str(["a", "b", "a"]).into_array();
+    let counts = [AggRequest::row_count()];
+    let labels = |last| {
+        let codes = PrimitiveArray::from_option_iter(
+            (0..65i32).map(|i| if i == 64 { last } else { Some((i / 9 * 2) % 3) }),
+        );
+        DictArray::try_new(codes.into_array(), entries.clone()).map(|d| d.into_array())
+    };
+    let key = labels(Some(0))?;
+    let out = adaptive::bitmap_runs(&batch, &[ids.clone(), key.clone()], &counts, &mut ctx)?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+    assert!(out.unmasked_field(1).is::<Dict>());
+    assert_eq!(out.unmasked_field(1).dtype(), key.dtype());
+    let mut row = 0;
+    for i in 0..out.len() {
+        let count = out
+            .unmasked_field(2)
+            .execute_scalar(i, &mut ctx)?
+            .as_primitive()
+            .as_::<u64>()
+            .unwrap();
+        assert!(count > 0);
+        for input in row..row + count as usize {
+            for (col, source) in [&ids, &key].into_iter().enumerate() {
+                assert_eq!(
+                    out.unmasked_field(col).execute_scalar(i, &mut ctx)?,
+                    source.execute_scalar(input, &mut ctx)?
+                );
+            }
+        }
+        row += count as usize;
+    }
+    assert_eq!(row, batch.len());
+    for bad in [-1, 3] {
+        assert!(
+            adaptive::bitmap_runs(
+                &batch,
+                &[ids.clone(), labels(Some(bad))?],
+                &counts,
+                &mut ctx
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        adaptive::bitmap_runs(&batch, &[ids.clone(), labels(None)?], &counts, &mut ctx)?.is_none()
+    );
+    // A large dictionary and a short slice of it must both release the
+    // unused outlined strings. Only the inline first entry is selected.
+    let entries = VarBinViewArray::from_iter_str(
+        std::iter::once("a").chain(std::iter::repeat_n("unused outlined value", 1023)),
+    )
+    .into_array();
+    let slice = entries
+        .slice(0..2)?
+        .execute::<VarBinViewArray>(&mut ctx)?
+        .into_array();
+    for values in [entries, slice] {
+        let codes = PrimitiveArray::from_option_iter([Some(0u8); 65]).into_array();
+        let large = DictArray::try_new(codes, values)?.into_array();
+        let out = adaptive::bitmap_runs(&batch, &[ids.clone(), large.clone()], &counts, &mut ctx)?
+            .unwrap()
+            .execute::<StructArray>(&mut ctx)?;
+        let labels = out.unmasked_field(1);
+        assert_eq!(labels.dtype(), large.dtype());
+        assert!(!labels.is::<Dict>());
+        let labels = labels.clone().execute::<VarBinViewArray>(&mut ctx)?;
+        assert!(labels.data_buffers().is_empty());
+        assert_eq!(out.len(), 4);
+        for (i, count) in [17u64, 17, 17, 14].into_iter().enumerate() {
+            assert_eq!(labels.bytes_at(i).as_slice(), b"a");
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+                Scalar::from(i as i64)
+            );
+            assert_eq!(
+                out.unmasked_field(2).execute_scalar(i, &mut ctx)?,
+                Scalar::from(count)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nullable_run_codes_are_checked_before_gathering_strings() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let entries = VarBinViewArray::from_iter_str(std::iter::repeat_n("label", 128)).into_array();
+    let slice = entries
+        .slice(0..1)?
+        .execute::<VarBinViewArray>(&mut ctx)?
+        .into_array();
+    for values in [entries, slice] {
+        for code in [-1, values.len() as i32, 0] {
+            // Two runs. The first has arbitrary payloads under nulls, while
+            // the second has a live code that must be checked before take.
+            let raw = Buffer::from_iter((0..64).map(|i| if i < 32 { -1 } else { code }));
+            let valid = BoolArray::from_iter((0..64).map(|i| i >= 32));
+            let codes = PrimitiveArray::new(raw, Validity::Array(valid.into_array()));
+            let key = DictArray::try_new(codes.into_array(), values.clone())?.into_array();
+            let batch = StructArray::from_fields(&[("x", key.clone())])?.into_array();
+            let result = adaptive::runs(
+                &batch,
+                &mut [key.clone()],
+                &[AggRequest::row_count()],
+                &mut GroupScratch::default(),
+                &mut ctx,
+            );
+            if code != 0 {
+                assert!(result.is_err());
+                continue;
+            }
+            let out = result?.unwrap().execute::<StructArray>(&mut ctx)?;
+            assert_eq!(out.len(), 2);
+            let labels = out.unmasked_field(0);
+            assert_eq!(labels.dtype(), key.dtype());
+            assert!(labels.execute_scalar(0, &mut ctx)?.is_null());
+            assert_eq!(
+                labels.execute_scalar(1, &mut ctx)?,
+                key.execute_scalar(32, &mut ctx)?
+            );
+            for i in 0..2 {
+                assert_eq!(
+                    out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+                    Scalar::from(32u64)
+                );
+            }
+        }
+    }
+    Ok(())
+}
