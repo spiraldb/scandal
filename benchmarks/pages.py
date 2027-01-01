@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -480,6 +482,12 @@ def render(
     files = {reference / "benchmarks.md": index(data, grouped)}
     for suite, spec in SUITE_BY_ID.items():
         files[reference / "benchmarks" / f"{suite}.md"] = suite_page(suite, spec, data, grouped)
+
+    driver = ROOT / "crates/scandal-c/iceblood/clickbench.py"
+    archive = ROOT / "benchmarks/iceblood.json"
+    files[reference / "benchmarks/iceblood.md"] = subprocess.check_output(
+        [sys.executable, "-B", driver, "report", archive], encoding="utf-8"
+    )
 
     if readme is None and docs.resolve() == DOCS.resolve():
         readme = ROOT / "README.md"

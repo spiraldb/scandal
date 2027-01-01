@@ -147,9 +147,14 @@ def main():
         parser.add_argument("output", type=Path)
         parser.add_argument("destination", type=Path, nargs="?")
         parser.add_argument("--date", required=True, help="measurement date (YYYY-MM-DD)")
+        parser.add_argument("--revision")
+        parser.add_argument("--build-revision")
         args = parser.parse_args(sys.argv[2:])
         data = results(args.output)
         data["config"]["date"] = args.date
+        for key in ("revision", "build_revision"):
+            if getattr(args, key):
+                data["config"][key] = getattr(args, key)
         for row in data["samples"]:
             if "error" in row:
                 # Diagnostics can contain local paths. Keep the failure and sample identity.
@@ -208,6 +213,11 @@ def report(output):
           "(100 million rows in 100 partitions). Each query names all files explicitly. "
           "The queries use the shared DuckDB and DataFusion benchmark ordering, with "
           "STRLEN for byte length. Query numbers start at zero.\n")
+    if "revision" in config:
+        print(f"Measurement revision `{config['revision']}`.", end="")
+        if "build_revision" in config:
+            print(f" The binaries were built at `{config['build_revision']}`.", end="")
+        print("\n")
     print("Both speedups use native Iceblood reading Parquet as the baseline. "
           "The Parquet comparison changes the reader. The Vortex comparison changes both "
           "the reader and the file format. Iceblood has no native Vortex reader. "
@@ -295,6 +305,7 @@ def report(output):
             print("| Query | Native Parquet | ScanDAL Parquet | ScanDAL Vortex |")
             print("| --- | ---: | ---: | ---: |")
             print(*traffic, sep="\n", end="\n\n")
+    print("[Benchmark index](../benchmarks.md)")
 
 
 if __name__ == "__main__":

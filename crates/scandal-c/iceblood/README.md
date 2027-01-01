@@ -58,11 +58,11 @@ cp -al "$HITS/parquet" "$HITS/vortex-file-compressed" "$mirror/bench/"
 results=/tmp/iceblood-clickbench
 python3 -B "$adapter/clickbench.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$results" \
     --data "$HITS" --mirror "$mirror" --workers 8 --storage both
-python3 -B "$adapter/clickbench.py" archive "$results" benchmarks/iceblood.json --date 2027-01-01
+python3 -B "$adapter/clickbench.py" archive "$results" benchmarks/iceblood.json --date 2027-01-01 --revision 6be342816 --build-revision 0c53186b0
 python3 -B "$adapter/clickbench.py" report benchmarks/iceblood.json > docs/reference/benchmarks/iceblood.md
 ```
 
-The published run used Iceblood 0.4.2 with eight workers on eight cores on 2027-01-01. Supply the measurement date for a new run. The archive keeps configuration and answer hashes, timings, scan counts and request counters. It omits local paths and reduces error messages to failure categories. Use `report "$results"` to inspect a run directly.
+The published run used Iceblood 0.4.2 with eight workers on eight cores on 2027-01-01. Supply the measurement date and both revisions for a new run. The archive keeps configuration and answer hashes, timings, scan counts and request counters. It omits local paths and reduces error messages to failure categories. Use `report "$results"` to inspect a run directly.
 
 The driver starts the shared loopback simulator, sets `AWS_ENDPOINT_URL` and test credentials for native Iceblood, and sets `SCANDAL_S3_ENDPOINT` for the adapter. The shim supports this unsigned loopback service only. Each request incurs 30 ms latency and each transfer is limited to 100 MiB/s. The adapter opens the first file for its schema and again for execution. Each remote open issues a HEAD request. The simulator records GETs, HEADs and requested bytes before sending data. This includes full ranges for requests that native Iceblood cancels early.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -356,6 +357,7 @@ class RenderingAndStaleCheck(unittest.TestCase):
         self.assertIn(pages.ROOT / "README.md", files)
         index = pages.DOCS / "reference/benchmarks.md"
         suites = {index.with_suffix("") / f"{key}.md" for key in pages.SUITE_BY_ID}
+        suites.add(index.with_suffix("") / "iceblood.md")
         for source in suites | {index}:
             targets = set()
             for href in re.findall(r"\]\(([^)]+)\)", files[source]):
@@ -368,6 +370,34 @@ class RenderingAndStaleCheck(unittest.TestCase):
         self.assertEqual(slow.count("× |"), 10)
         self.assertEqual(slow.count("join order"), 4)
         self.assertRegex(slow, r"\| DuckDB \| Vortex \| Q72 \| [0-9.]+× \| — \|")
+
+    def test_iceblood_archive_round_trip(self) -> None:
+        driver = pages.ROOT / "crates/scandal-c/iceblood/clickbench.py"
+        archive = pages.ROOT / "benchmarks/iceblood.json"
+        data = json.loads(archive.read_text())
+        config = data["config"].copy()
+        options = []
+        for key in ("date", "revision", "build_revision"):
+            options.extend(["--" + key.replace("_", "-"), config.pop(key)])
+        config.pop("iceblood")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config.update(data=directory, mirror=directory)
+            (root / "config.json").write_text(json.dumps(config))
+            for sample in data["samples"]:
+                row = sample.copy()
+                folder = root / row["storage"]
+                folder.mkdir(exist_ok=True)
+                if "requested_bytes" in row:
+                    row["transferred_bytes"] = row.pop("requested_bytes")
+                name = f"{row['query']}-{row['reader']}-{row['rep']}.json"
+                (folder / name).write_text(json.dumps(row))
+            rebuilt = root / "archive.json"
+            cmd = [sys.executable, "-B", driver]
+            subprocess.run([*cmd, "archive", root, rebuilt, *options], check=True)
+            self.assertEqual(json.loads(rebuilt.read_text()), data)
+            page = pages.DOCS / "reference/benchmarks/iceblood.md"
+            self.assertEqual(subprocess.check_output([*cmd, "report", rebuilt]), page.read_bytes())
 
     def test_cli_render_check_and_validate(self) -> None:
         bench_py = Path(__file__).resolve().parent / "bench.py"

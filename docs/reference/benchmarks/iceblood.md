@@ -2,6 +2,8 @@
 
 We measured Iceblood 0.4.2 on 2027-01-01 with 8 workers on 8 cores using the full ClickBench dataset (100 million rows in 100 partitions). Each query names all files explicitly. The queries use the shared DuckDB and DataFusion benchmark ordering, with STRLEN for byte length. Query numbers start at zero.
 
+Measurement revision `6be342816`. The binaries were built at `0c53186b0`.
+
 Both speedups use native Iceblood reading Parquet as the baseline. The Parquet comparison changes the reader. The Vortex comparison changes both the reader and the file format. Iceblood has no native Vortex reader. The adapter opens the first file for its schema and reopens it during execution.
 
 The driver rotates reader order across queries and repetitions. Time columns show median wall / CPU milliseconds across three fresh processes. Wall time comes from Iceblood’s query timer. CPU includes process startup and output, and excludes the storage simulator. Speedups (wall / CPU) divide native Parquet time by ScanDAL time. Each mean uses only complete queries with matching ordered CSV data across all readers and repetitions for that storage system.
@@ -156,3 +158,4 @@ Geometric means over 43 queries were 0.27× wall and 0.81× CPU for ScanDAL Parq
 | C41 | 249 / 0 / 31,281,629 | 243 / 101 / 15,359,877 | 149 / 101 / 47,868,046 |
 | C42 | 237 / 0 / 31,319,207 | 234 / 101 / 15,220,548 | 141 / 101 / 39,033,394 |
 
+[Benchmark index](../benchmarks.md)
