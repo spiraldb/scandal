@@ -220,6 +220,9 @@ impl GroupOrder {
         // Earlier predicates can already have selected just the winning codes.
         // Price dictionary retention even when this cutoff removes no more rows.
         let kept = self.select(partials, ctx)?;
+        if kept.is_empty() {
+            return Ok(kept);
+        }
         crate::kernel::group_by::compact(kept, self.group_keys, ctx)
     }
 
@@ -328,10 +331,11 @@ impl GroupOrder {
         };
         let keep =
             Mask::from_iter((0..partials.len()).map(|i| i >= n || key_at(i) <= cut.key.as_slice()));
-        if keep.true_count() == partials.len() {
-            return Ok(partials);
+        match keep.true_count() {
+            0 => partials.slice(0..0),
+            n if n == partials.len() => Ok(partials),
+            _ => partials.filter(keep),
         }
-        partials.filter(keep)
     }
 }
 

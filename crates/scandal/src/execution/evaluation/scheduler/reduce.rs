@@ -207,19 +207,23 @@ impl File {
                     Some(groups) => groups.prune(array, &mut ctx)?,
                     None => array,
                 };
-                let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
-                    return Ok(false);
-                };
+                // A tighter cutoff can remove the whole morsel after grouping.
+                // Account for the work without reserving an output sequence.
+                if !array.is_empty() {
+                    let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
+                        return Ok(false);
+                    };
+                    emitted = array.len() as u64;
+                    d.enqueue(
+                        Batch::new(self.base + span.start, RowSet::empty(), array),
+                        credit,
+                    );
+                }
                 if let Some((_, filter)) = bins {
                     assembled = filter.rows;
                 }
                 d.grouping.observe_morsel(assembled, grouped as u64);
                 d.records.group(grouped, elapsed);
-                emitted = array.len() as u64;
-                d.enqueue(
-                    Batch::new(self.base + span.start, RowSet::empty(), array),
-                    credit,
-                );
             }
             Output::Project(expr) => {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
