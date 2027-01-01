@@ -95,8 +95,7 @@ pub(super) fn pays(rows: usize, groups: usize, keys: usize, states: usize) -> bo
 // A slice can keep a larger table of views alive. Compare its backing
 // with the views we would write for the output, without walking the strings.
 fn keep_dictionary(values: &ArrayRef, rows: usize) -> bool {
-    matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_))
-        && values.len() <= rows
+    values.len() <= rows
         && values.as_opt::<VarBinView>().is_none_or(|v| {
             v.views_handle().as_host_opt().is_none_or(|b| {
                 b.backing_capacity() <= rows.saturating_mul(size_of::<BinaryView>())
@@ -104,7 +103,24 @@ fn keep_dictionary(values: &ArrayRef, rows: usize) -> bool {
         })
 }
 
-fn compact_strings(values: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+fn compact_strings(
+    mut values: ArrayRef,
+    key: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if let Some(dict) = values.as_opt::<Dict>() {
+        // Resolve a lazy take of the representative codes once. Check only
+        // those codes, ignoring null payloads, before gathering any strings.
+        if !dict.codes().is::<Primitive>() {
+            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
+            values = DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array();
+        }
+        let dict = values.as_::<Dict>();
+        dictionary::DictionaryCodes::new(dict, ctx)?.for_each(|_| {})?;
+        if key && keep_dictionary(dict.values(), values.len()) {
+            return Ok(values);
+        }
+    }
     Ok(values
         .execute::<VarBinViewArray>(ctx)?
         .compact_with_threshold(1.0, ctx)?
@@ -121,19 +137,9 @@ pub(super) fn compact(
     let groups = out.execute::<StructArray>(ctx)?;
     let mut fields = groups.iter_unmasked_fields().cloned().collect::<Vec<_>>();
     for (i, field) in fields.iter_mut().enumerate() {
-        if i < keys
-            && let Some(dict) = field.as_opt::<Dict>()
-            && keep_dictionary(dict.values(), groups.len())
-        {
-            // Materialize the selected codes alone. A small dictionary can
-            // be shared by all host vectors cut from this batch.
-            let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
-            *field = DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array();
-            continue;
-        }
         // A singleton MIN or MAX can also alias the entire source buffer.
         if matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            *field = compact_strings(field.clone(), ctx)?;
+            *field = compact_strings(field.clone(), i < keys, ctx)?;
         } else if i < keys {
             *field = field.clone().execute::<Canonical>(ctx)?.into_array();
         }
@@ -355,15 +361,8 @@ pub(super) fn bitmap_runs(
         )
         .into_array();
         fields.push(if let Some(values) = dict {
-            let keep = keep_dictionary(&values, selected.len());
             let key = DictArray::try_new(selected, values)?.into_array();
-            // Every run contributes its code, including invalid ones.
-            dictionary::DictionaryCodes::new(key.as_::<Dict>(), ctx)?.for_each(|_| {})?;
-            if keep {
-                key
-            } else {
-                compact_strings(key, ctx)?
-            }
+            compact_strings(key, true, ctx)?
         } else {
             selected
         });
@@ -566,23 +565,17 @@ fn representatives(
     first: Vec<u64>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<ArrayRef>> {
-    let len = first.len();
     let take = output::primitive(ctx.allocator(), first);
     keys.iter()
         .map(|k| {
-            if matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
-                && let Some(out) = chunks::representatives(k, take.as_slice::<u64>(), ctx)?
-            {
-                return Ok(out);
-            }
-            if let Some(dict) = k.as_opt::<Dict>()
-                && keep_dictionary(dict.values(), len)
-            {
-                return Ok(DictArray::try_new(
-                    dict.codes().take(take.clone().into_array())?,
-                    dict.values().clone(),
-                )?
-                .into_array());
+            if matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+                if let Some(out) = chunks::representatives(k, take.as_slice::<u64>(), ctx)? {
+                    return Ok(out);
+                }
+                if let Some(dict) = k.as_opt::<Dict>() {
+                    let codes = dict.codes().take(take.clone().into_array())?;
+                    return Ok(DictArray::try_new(codes, dict.values().clone())?.into_array());
+                }
             }
             k.take(take.clone().into_array())
         })
