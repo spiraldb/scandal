@@ -269,7 +269,10 @@ mod tests {
         let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
         let input = root().serialize_proto()?.encode_to_vec();
         let opts = NumericalAggregateOpts::default();
-        for func in [Sum.bind(opts), Mean::combined().bind(PairOptions(opts, opts))] {
+        for func in [
+            Sum.bind(opts),
+            Mean::combined().bind(PairOptions(opts, opts)),
+        ] {
             let function = func.serialize_proto()?.encode_to_vec();
             let measures = [0, 1].map(|accept_reordered| scandal_agg_request {
                 input: input.as_slice().into(),
