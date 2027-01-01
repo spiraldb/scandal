@@ -7,6 +7,7 @@ use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
 use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
+use vortex_buffer::filter::filter_records;
 use vortex_buffer::{BitBuffer, BitBufferMut};
 use vortex_mask::Mask;
 
@@ -300,19 +301,32 @@ pub(super) fn distinct_runs(
         })
         .reduce(|a, b| a | b)
         .expect("at least one grouping key");
-    let mask = Mask::from_buffer(ends);
+    let Mask::Values(mask) = Mask::from_buffer(ends) else {
+        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+    };
     if !pays(n, mask.true_count(), keys.len(), 0) {
         return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
     }
+    // A contiguous suffix must release the input page too. All selected
+    // values are valid, so only the declared nullability needs to survive.
     let fields = keys
         .iter()
         .map(|key| {
-            Ok(key
-                .filter(mask.clone())?
-                .execute::<PrimitiveArray>(ctx)?
-                .into_array())
+            let prim = key.as_::<Primitive>();
+            let values = filter_records(
+                prim.buffer_handle().as_host().clone(),
+                prim.ptype().byte_width(),
+                mask.selection(),
+                ctx.allocator(),
+            );
+            PrimitiveArray::from_byte_buffer(
+                values,
+                prim.ptype(),
+                Validity::from(key.dtype().nullability()),
+            )
+            .into_array()
         })
-        .collect::<VortexResult<Vec<_>>>()?;
+        .collect();
     let out = StructArray::try_new(
         group_by_field_names(keys.len(), 0),
         fields,
