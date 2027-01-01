@@ -5,7 +5,7 @@ use std::thread;
 use parking_lot::{Condvar, Mutex};
 use scandal::scan::{Config, Progress, Scan};
 use scandal::session::new_scan_session;
-use tutorial_engine::{daily_refunds, now, open_orders, pread};
+use tutorial_engine::{daily_refunds, now, open_orders};
 use vortex_error::{VortexResult, vortex_err};
 
 #[derive(Default)]
@@ -64,7 +64,7 @@ fn main() -> VortexResult<()> {
                     let seen = read_bell.count();
                     if let Some(read) = scan.next_read(now()) {
                         let sent = now();
-                        let bytes = pread(&file, read.span());
+                        let bytes = file.pread(read.span());
                         read.complete_timed(sent, now, bytes);
                     } else if done.load(Ordering::Acquire) {
                         return;
