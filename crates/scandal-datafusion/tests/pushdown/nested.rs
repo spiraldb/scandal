@@ -58,8 +58,8 @@ async fn struct_paths_read_only_requested_leaves() {
         .await
         .unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
-    let distinct =
-        "SELECT count(*), count(DISTINCT deep.inner.b), count(s.a) FROM t WHERE deep.inner.b > 0";
+    let distinct = "SELECT count(*) AS total, count(DISTINCT deep.inner.b) AS ids,
+                           count(s.a) AS present FROM t WHERE deep.inner.b > 0";
     for (sql, pages) in [
         ("SELECT s.a AS result FROM t WHERE s.a > 8188", 1),
         ("SELECT deep.inner.b AS result FROM t WHERE s.a > 8188", 2),
