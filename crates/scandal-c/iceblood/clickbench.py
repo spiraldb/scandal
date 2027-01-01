@@ -1,0 +1,227 @@
+"""Run Iceblood ClickBench or generate Markdown with 'clickbench.py report OUTPUT'."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+from statistics import geometric_mean, median
+import subprocess
+import sys
+from types import SimpleNamespace
+
+from measure import cpu_ms, run
+
+ARMS = ("native", "parquet", "vortex")
+STORES = ("local", "s3")
+SQL = run.queries(SimpleNamespace(suite="clickbench"), None)
+REPS = range(3)
+
+
+def statement(query, arm, root, remote):
+    ext = "vortex" if arm == "vortex" else "parquet"
+    folder = "vortex-file-compressed" if ext == "vortex" else ext
+    files = []
+    for i in range(100):
+        key = f"{folder}/hits_{i}.{ext}"
+        path = root / key
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        uri = "s3://bench/" + key if remote else str(path)
+        files.append("'" + uri.replace("'", "''") + "'")
+    source = "read_parquet([" + ", ".join(files) + "])"
+    return SQL[query].replace("OCTET_LENGTH", "STRLEN").replace("FROM hits", "FROM " + source)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def answers(data):
+    # Compare ordered CSV records, including duplicate rows and embedded newlines.
+    rows = csv.reader(io.StringIO(data.decode(), newline=""), strict=True)
+    if not next(rows, None):
+        raise ValueError("missing CSV header")
+    return dict(answer=digest(data), records=digest(json.dumps(list(rows)).encode()))
+
+
+def sample(args, prefix, query, arm, sql, endpoint, requests):
+    env = os.environ.copy()
+    env.pop("SCANDAL_TRACE", None)
+    if endpoint:
+        url = endpoint["SCANDAL_S3"]
+        env = {k: v for k, v in env.items() if not k.startswith("AWS_")}
+        env.update(AWS_ENDPOINT_URL=url, AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID="test",
+                   AWS_SECRET_ACCESS_KEY="test", SCANDAL_S3_ENDPOINT=url)
+    binary = args.native if arm == "native" else args.patched
+    cmd = [binary, "--no-init", "--workers", str(args.workers), "--stats", sql]
+    requests.clear()
+    start = cpu_ms()
+    result = subprocess.run(cmd, capture_output=True, env=env, timeout=args.timeout)
+    cpu = cpu_ms() - start
+    prefix.with_suffix(".csv").write_bytes(result.stdout)
+    prefix.with_suffix(".stderr").write_bytes(result.stderr)
+    time = re.search(rb"time_us=(\d+)", result.stderr)
+    if result.returncode or not time or int(time[1]) <= 0 or cpu <= 0:
+        raise ValueError(f"exit {result.returncode}, check {prefix}.stderr")
+    files = sum(map(int, re.findall(rb"scandal_files:\s*(\d+)", result.stderr)))
+    if arm != "native" and not files and query not in ("C0", "C6"):
+        raise ValueError(f"no ScanDAL work in {prefix}.stderr")
+    if arm == "native" and files:
+        raise ValueError("native binary used ScanDAL")
+    row = dict(wall_ms=int(time[1]) / 1000, cpu_ms=round(cpu, 3), scandal_files=files,
+               **answers(result.stdout))
+    if endpoint:
+        heads = requests.count(None)
+        if not requests:
+            raise ValueError("no requests to simulated S3")
+        row.update(heads=heads, gets=len(requests) - heads,
+                   transferred_bytes=sum(n for n in requests if n))
+    return row
+
+
+def measure(args):
+    args.output.mkdir(parents=True, exist_ok=True)
+    config = dict(workers=args.workers, cores=sorted(os.sched_getaffinity(0)),
+                  data=str(args.data.resolve()), mirror=str(args.mirror.resolve()),
+                  sql=digest(json.dumps(SQL).encode()))
+    for name in ("native", "patched"):
+        with getattr(args, name).open("rb") as f:
+            config[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    manifest = args.output / "config.json"
+    if manifest.exists() and json.loads(manifest.read_text()) != config:
+        raise ValueError("configuration changed, choose another output directory")
+    manifest.write_text(json.dumps(config, indent=2))
+    for store in STORES if args.storage == "both" else [args.storage]:
+        remote = store == "s3"
+        root = args.mirror.resolve() / "bench" if remote else args.data.resolve()
+        directory = args.output / store
+        directory.mkdir(exist_ok=True)
+        with run.storage(SimpleNamespace(simulated=remote, data=root.parent)) as (endpoint, requests):
+            for rep in REPS:
+                for query in args.queries:
+                    offset = (int(query[1:]) + rep) % len(args.arms)
+                    for arm in args.arms[offset:] + args.arms[:offset]:
+                        prefix = directory / f"{query}-{arm}-{rep}"
+                        record = prefix.with_suffix(".json")
+                        if record.exists() and not args.force:
+                            continue
+                        sql = statement(query, arm, root, remote)
+                        record.unlink(missing_ok=True)
+                        print(prefix.name, store, flush=True)
+                        row = sample(args, prefix, query, arm, sql, endpoint, requests)
+                        row.update(query=query, reader=arm, rep=rep, storage=store)
+                        tmp = prefix.with_suffix(".tmp")
+                        tmp.write_text(json.dumps(row) + "\n")
+                        tmp.replace(record)
+                        print(json.dumps(row), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["report"]:
+        parser.add_argument("output", type=Path)
+        report(parser.parse_args(sys.argv[2:]).output)
+        return
+    parser.add_argument("native", type=Path)
+    parser.add_argument("patched", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--data", type=Path, default=Path("/mnt/nvme/clickbench_partitioned"))
+    parser.add_argument("--mirror", type=Path, default=Path("/tmp/icebench/s3vx/data"))
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--storage", choices=(*STORES, "both"), default="both")
+    parser.add_argument("--queries", nargs="+", choices=SQL, default=list(SQL))
+    parser.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
+    parser.add_argument("--timeout", type=int, default=1200)
+    parser.add_argument("--force", action="store_true", help="replace selected samples")
+    args = parser.parse_args()
+    args.native = args.native.resolve()
+    args.patched = args.patched.resolve()
+    measure(args)
+
+
+def report(output):
+    config = json.loads((output / "config.json").read_text())
+    print("# Iceblood on ClickBench\n")
+    print(f"Iceblood used {config['workers']} workers on the full ClickBench dataset "
+          "(100 million rows in 100 partitions). Each query names all files explicitly. "
+          "The queries use the shared DuckDB and DataFusion benchmark ordering, with "
+          "STRLEN for byte length. Query numbers start at zero.\n")
+    print("Each cell shows median wall / CPU milliseconds across three fresh processes. "
+          "Wall time comes from Iceblood’s query timer. CPU includes process startup and "
+          "output, and excludes the storage simulator. Ratios divide native Parquet time "
+          "by ScanDAL time. Each mean uses only complete queries with matching ordered "
+          "CSV data across all readers and repetitions for that storage system.\n")
+    for store, label in zip(STORES, ("Local disk", "Simulated S3")):
+        rows = {}
+        for path in (output / store).glob("C*.json"):
+            row = json.loads(path.read_text())
+            rows[row["query"], row["reader"], row["rep"]] = row
+        if not rows:
+            continue
+        print(f"## {label}\n")
+        if store == "s3":
+            print("The simulator adds 30 ms per request and limits each transfer to 100 MiB/s.\n")
+        print("| Query | Native Parquet | ScanDAL Parquet | ScanDAL Vortex | Answers |")
+        print("| --- | ---: | ---: | ---: | --- |")
+        ratios, notes, traffic = [], [], []
+        for query in SQL:
+            cells, samples, times, io_cells = [], [], [], []
+            for arm in ARMS:
+                group = [rows[query, arm, r] for r in REPS if (query, arm, r) in rows]
+                samples.extend(group)
+                if len(group) != len(REPS):
+                    cells.append("—")
+                    io_cells.append("—")
+                    continue
+                wall, cpu = (median(s[k] for s in group) for k in ("wall_ms", "cpu_ms"))
+                times.append((wall, cpu))
+                cells.append(f"{wall:.2f} / {cpu:.2f}")
+                if store == "s3":
+                    io_cells.append(" / ".join(f"{median(s[k] for s in group):,}"
+                                               for k in ("gets", "heads", "transferred_bytes")))
+            status = "match" if len(times) == 3 else "incomplete"
+            if len({s["answer"] for s in samples}) > 1:
+                mismatch = len({s["records"] for s in samples}) > 1
+                if mismatch:
+                    status = "excluded"
+                elif status == "match":
+                    status = "same data"
+                reason = "ordered CSV data differ" if mismatch else "only headers or CSV formatting differ"
+                if query == "C24" and mismatch:
+                    reason += ". Equal EventTime values can tie at LIMIT, which the output cannot verify"
+                hashes = [f"{s['reader']} run {s['rep'] + 1} `{s['answer'][:12]}`" for s in samples]
+                notes.append(f"- {query} {reason}. SHA-256 prefixes in run order are " + ", ".join(hashes) + ".")
+            if status in ("match", "same data"):
+                ratios.append([base / value for pair in times[1:]
+                               for base, value in zip(times[0], pair)])
+            print("|", " | ".join([query, *cells, status]), "|")
+            if store == "s3":
+                traffic.append("| " + " | ".join([query, *io_cells]) + " |")
+        print()
+        if ratios:
+            pw, pc, vw, vc = map(geometric_mean, zip(*ratios))
+            print(f"Geometric means over {len(ratios)} queries were {pw:.2f}× wall and "
+                  f"{pc:.2f}× CPU for ScanDAL Parquet, and {vw:.2f}× wall and "
+                  f"{vc:.2f}× CPU for ScanDAL Vortex.\n")
+        else:
+            print("No complete matching queries were available for a mean.\n")
+        metadata = sorted({f"{q} ({arm})" for (q, arm, _), s in rows.items()
+                           if arm != "native" and not s["scandal_files"]})
+        if metadata:
+            print("Iceblood reported no ScanDAL file scans for " + ", ".join(metadata)
+                  + ". These queries can use footer metadata.\n")
+        if notes:
+            print("### Answer differences on " + label.lower().replace("s3", "S3") + "\n")
+            print(*notes, sep="\n", end="\n\n")
+        if traffic:
+            print("### Median GET requests / HEAD requests / bytes served\n")
+            print("| Query | Native Parquet | ScanDAL Parquet | ScanDAL Vortex |")
+            print("| --- | ---: | ---: | ---: |")
+            print(*traffic, sep="\n", end="\n\n")
+
+
+if __name__ == "__main__":
+    main()
