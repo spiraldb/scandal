@@ -176,8 +176,9 @@ impl Program {
     /// stay in the coordinates and object scopes in which they were written.
     pub(super) fn enter(&self, ordered: bool, scope: Scope) -> VortexResult<Vec<Group>> {
         let mut groups = vec![];
-        self.visit(&self.plan, scope, 0, None, &mut groups)?;
-        if !self.order.is_empty() && !ordered && self.limit == u64::MAX {
+        let rank = !self.order.is_empty() && !ordered && self.limit == u64::MAX;
+        self.visit(&self.plan, scope, 0, None, rank, &mut groups)?;
+        if rank {
             let mut runs: Vec<_> = groups
                 .into_iter()
                 .map(|g| {
@@ -205,24 +206,45 @@ impl Program {
         node: &Arc<Plan>,
         mut scope: Scope,
         base: u64,
-        parent: Option<Arc<catalog::Catalog>>,
+        parent: Option<(&Arc<catalog::Catalog>, usize)>,
+        rank: bool,
         groups: &mut Vec<Group>,
     ) -> VortexResult<()> {
+        let ancestor = parent.map(|(catalog, _)| catalog.clone());
         let Shape::Concat { row_ends, children } = node.shape() else {
             groups.push((
                 None,
                 base..base + node.rows(),
                 0,
-                Arc::new(catalog::Catalog::new(node.clone(), scope, base, parent)),
+                Arc::new(catalog::Catalog::new(node.clone(), scope, base, ancestor)),
             ));
             return Ok(());
         };
         self.each_order(node, |key| scope.inherit(key));
         scope.list(node.objects());
         scope.hold(node.held().to_vec());
-        let mut catalog = catalog::Catalog::new(node.clone(), scope, base, parent);
+        let mut catalog = catalog::Catalog::new(node.clone(), scope, base, ancestor);
         let scope = catalog.scope.clone();
         let at = Arrived::new(&|_| None, &self.ctx, &scope);
+        for k in &self.order {
+            catalog.keys.push(
+                node.zone_cells(&self.query.columns[k.col].path, false)
+                    .find_map(|(_, cell)| self.table(&cell, &at)),
+            );
+        }
+        // A file without a leading catalog bound ranks its own strips.
+        // Resolve derived bounds from resident inputs before deciding.
+        if rank
+            && let Some((owner, i)) = parent
+            && node.is_dense()
+            && !node.child_objects()
+            && !catalog
+                .ancestors()
+                .any(|c| c.keys.first().is_some_and(Option::is_some))
+        {
+            groups.push((Some(i), base..base + node.rows(), 0, owner.clone()));
+            return Ok(());
+        }
         for (i, column) in self
             .query
             .columns
@@ -247,12 +269,6 @@ impl Program {
                 }
             }
         }
-        for k in &self.order {
-            catalog.keys.push(
-                node.zone_cells(&self.query.columns[k.col].path, false)
-                    .find_map(|(_, cell)| self.table(&cell, &at)),
-            );
-        }
         scope.keep(at.cells.take());
         drop(at);
         catalog.prepare(self)?;
@@ -267,7 +283,8 @@ impl Program {
             if let Children::Resident(parts) = children
                 && let part = &parts[i]
                 && matches!(part.shape(), Shape::Concat { .. })
-                && (!part.is_dense()
+                && (rank
+                    || !part.is_dense()
                     || part.child_objects()
                     || catalog
                         .ancestors()
@@ -277,7 +294,8 @@ impl Program {
                     part,
                     Scope::below(&scope),
                     rows.start,
-                    Some(catalog.clone()),
+                    Some((&catalog, i)),
+                    rank,
                     groups,
                 )?;
             } else {
