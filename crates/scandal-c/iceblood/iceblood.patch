@@ -22,10 +22,10 @@
 +    fn sc_topn(h: u64, i: u64, descending: i32, nulls_first: i32, want: u64) -> i32 = "ibsc_topn"
 +    fn sc_group(h: u64, distinct: i32) -> i32 = "ibsc_group"
 +    fn sc_request(h: u64, rows_only: i32) -> i32 = "ibsc_request"
-+    fn sc_count_only(h: u64, i: u64) -> i32 = "ibsc_count_only"
++    fn sc_measures(h: u64, i: u64, flags: i32) -> i32 = "ibsc_measures"
 +    fn sc_answer(h: u64, accept: i32) -> i32 = "ibsc_answer"
 +    fn sc_whole(h: u64) -> u64 = "ibsc_whole"
-+    fn sc_sum(h: u64, i: u64, mut high: i64, mut low: u64, mut count: u64) -> i32 = "ibsc_sum"
++    fn sc_total(h: u64, i: u64, mut high: i64, mut low: u64, mut count: u64, mut least: i64, mut greatest: i64) -> i32 = "ibsc_total"
 +    fn sc_valid(h: u64, c: u64, mut words: [u64]) -> i32 = "ibsc_valid"
 +    fn sc_filter(h: u64, expr: [u8]) -> i32 = "ibsc_filter"
 +    fn sc_ints(h: u64, i: u64, mut out: [i64]) -> i32 = "ibsc_ints"
@@ -82,8 +82,9 @@
          }
 --- a/pkg/scan/spec.blood
 +++ b/pkg/scan/spec.blood
-@@ -19,2 +19,5 @@
+@@ -19,2 +19,6 @@
  pub struct Column {
++    pub scandal_measures: i32 = 0,
 +    pub scandal_expr: str = "",
 +    pub scandal_small: bool = false,
 +    pub scandal_validate: bool = false,
@@ -212,9 +213,20 @@
 -            read.limit_exact = n
 +            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
-@@ -737,2 +757,3 @@
+@@ -737,2 +757,14 @@
      read.totals = opt.takes(.Totals)
-+    if read.totals && prog.totals_ok { read.scandal_totals = .Some(prog.summed.clone()) }
++    if read.totals && prog.totals_ok {
++        read.scandal_totals = .Some(prog.summed.clone())
++        for i in 0..prog.summed.len() {
++            let c: u64 = prog.summed[i]
++            let flag: i32 = match prog.states[i].kind {
++                .SumInt => 1, .MinInt => 2, .MaxInt => 4, _ => 0,
++            }
++            read.columns[c].scandal_measures |= flag
++            // Native row-group totals carry only counts and sums.
++            if flag > 1 { read.totals = false }
++        }
++    }
      read.members = move sets
 @@ -1177 +1198,230 @@
  }
@@ -688,3 +700,24 @@
 @@ -525 +529 @@
 -priv fn rows_in(st: TableStats, f: tabular.Entry) -> f64 { if !f.counted { if scan.rows_guessed(f) is .Some(n) { n.to_f64() } else { f.size.to_f64() * st.density } } else { f.rows.to_f64() } }
 +priv fn rows_in(st: TableStats, f: tabular.Entry) -> f64 { if f.format == "scandal" { return std.num.max(f.scandal_estimate, 1).to_f64() }; if !f.counted { if scan.rows_guessed(f) is .Some(n) { n.to_f64() } else { f.size.to_f64() * st.density } } else { f.rows.to_f64() } }
+--- a/pkg/exec/program.blood
++++ b/pkg/exec/program.blood
+@@ -2168 +2168 @@
+-        if s.distinct || !(s.kind is .Count | .SumInt) || s.only is .Some(_) { return [] }
++        if s.distinct || !(s.kind is .Count | .SumInt | .MinInt | .MaxInt) || s.only is .Some(_) { return [] }
+--- a/pkg/parquet/totals.blood
++++ b/pkg/parquet/totals.blood
+@@ -9,2 +9,4 @@
+ pub struct Total {
++    pub least: i64 = 0,
++    pub greatest: i64 = 0,
+     pub count: u64 = 0,
+--- a/pkg/exec/state.blood
++++ b/pkg/exec/state.blood
+@@ -480,2 +480,5 @@
+-    if s.spec.kind != .SumInt || t.count == 0 { return }
++    if t.count == 0 { return }
++    if s.spec.kind == .MinInt { s.a[0] = std.num.min(s.a[0], t.least); return }
++    if s.spec.kind == .MaxInt { s.a[0] = std.num.max(s.a[0], t.greatest); return }
++    if s.spec.kind != .SumInt { return }
+     s.spill()

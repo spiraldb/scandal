@@ -49,7 +49,7 @@ priv fn scandal_can_distinct(spec: ScanSpec) -> bool {
 /// when their columns do not contribute to the totals.
 priv fn scandal_can_total(spec: ScanSpec) -> bool {
     let .Some(summed) = spec.scandal_totals else { return false }
-    if !spec.totals || spec.members.len() > 0 || spec.order is .Some(_) || spec.in_order ||
+    if spec.members.len() > 0 || spec.order is .Some(_) || spec.in_order ||
        spec.brief || spec.limit_exact != 0 || spec.numbers is .Some(_) { return false }
     for col in spec.columns {
         if col.scandal_validate || col.screened || col.screened_only || col.inside == .Some(true) ||
@@ -143,7 +143,9 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
         for literal in col.one_of {
             if objstore.ScanDAL.sc_member(h, c, literal) != 0 { fail bad_table(f.url, "ScanDAL membership failed") }
         }
-        if col.counted && objstore.ScanDAL.sc_count_only(h, c) != 0 { fail bad_table(f.url, "ScanDAL count binding failed") }
+        if totals && objstore.ScanDAL.sc_measures(h, c, col.scandal_measures) != 0 {
+            fail bad_table(f.url, "ScanDAL measure binding failed")
+        }
         if col.filled && objstore.ScanDAL.sc_nonempty(h, c) != 0 { fail bad_table(f.url, "ScanDAL nonempty filter failed") }
         // holds is a necessary literal. The complete predicate runs in sc_filter or the sink.
         if !totals && col.holds is .Some(needle) && objstore.ScanDAL.sc_contains(h, c, needle.bytes) != 0 { fail bad_table(f.url, "ScanDAL substring failed") }
@@ -265,8 +267,12 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
                 let high: i64 = 0
                 let low: u64 = 0
                 let count: u64 = 0
-                if objstore.ScanDAL.sc_sum(h, c, mut high, mut low, mut count) != 0 { fail bad_table(f.url, "ScanDAL integer sum failed") }
-                of.push(parquet.Total { count: count, high: high, low: low })
+                let least: i64 = 0
+                let greatest: i64 = 0
+                if objstore.ScanDAL.sc_total(h, c, mut high, mut low, mut count, mut least, mut greatest) != 0 {
+                    fail bad_table(f.url, "ScanDAL integer totals failed")
+                }
+                of.push(parquet.Total { count: count, high: high, low: low, least: least, greatest: greatest })
             }
             if !w.sink.totals(shared, rows, .Values(move of)) {
                 fail parquet_error(f.url, .InvalidQuery { msg: "a sink accepted ScanDAL totals but did not consume them" })
