@@ -1389,7 +1389,7 @@ fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
 }
 
 #[test]
-fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
+fn registered_code_histogram_reaches_grouped_and_scalar_counts() -> VortexResult<()> {
     thread_local! { static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     let session = crate::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -1437,7 +1437,25 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
     ] {
         let filter = test.map(|expr| expr.bind(&root)).transpose()?;
         // Explicit positions force ordinary row selection on the same codes.
-        for positions in [None, Some(RowSet::from_range(0..rows as u64))] {
+        let all = Some(RowSet::from_range(0..rows as u64));
+        let keys = vec![col("x").bind(&root)?];
+        let grouped = Emit::grouped_aggregate(keys.clone(), vec![AggRequest::row_count()])?;
+        let distinct = Emit::grouped_aggregate(keys, vec![])?;
+        let count = Emit::scalar_aggregate(vec![AggRequest::row_count()]);
+        for (emit, ordered, positions) in [
+            (grouped.clone(), false, None),
+            (grouped, false, all.clone()),
+            (distinct.clone(), false, None),
+            (distinct, false, all.clone()),
+            (count.clone(), false, None),
+            (count.clone(), true, None),
+            (count, false, all),
+        ] {
+            let scalar = emit.is_scalar_aggregate();
+            let key_only = emit.aggregates().is_empty();
+            if scalar && filter.is_none() {
+                continue;
+            }
             let direct = positions.is_none();
             // Row six has key zero. A late map can reject that row for
             // every filter here, but must not split an already counted page.
@@ -1448,12 +1466,9 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
             let query = Query {
                 rows: positions,
                 filter: filter.clone(),
-                ordered: false,
+                ordered,
                 wanted: Wanted::All,
-                emit: Emit::grouped_aggregate(
-                    vec![col("x").bind(&root)?],
-                    vec![AggRequest::row_count()],
-                )?,
+                emit,
             };
             let scan = scan::Scan::open(
                 plan.clone(),
@@ -1472,7 +1487,18 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
                         batches += 1;
                         let out = batch.array.execute::<StructArray>(&mut ctx)?;
                         let fields = out.iter_unmasked_fields().collect::<Vec<_>>();
+                        assert_eq!(fields.len(), if scalar || key_only { 1 } else { 2 });
                         for i in 0..out.len() {
+                            if scalar {
+                                assert!(batch.rows.is_empty());
+                                totals[0] += fields[0]
+                                    .execute_scalar(i, &mut ctx)?
+                                    .as_primitive()
+                                    .as_opt::<u64>()
+                                    .unwrap()
+                                    .unwrap();
+                                continue;
+                            }
                             let key = fields[0]
                                 .execute_scalar(i, &mut ctx)?
                                 .as_primitive()
@@ -1484,6 +1510,12 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
                                 Some(0) => 2,
                                 _ => panic!("unexpected group {key:?}"),
                             };
+                            if key_only {
+                                // Duplicate entries and null codes can produce the
+                                // same key. Merge partials as the consumer does.
+                                totals[slot] = 1;
+                                continue;
+                            }
                             totals[slot] += fields[1]
                                 .execute_scalar(i, &mut ctx)?
                                 .as_primitive()
@@ -1497,16 +1529,77 @@ fn registered_code_histogram_reaches_grouped_scan() -> VortexResult<()> {
                 }
             }
             assert_eq!(LATE_REJECT.take(), None);
-            assert_eq!(totals, expected.map(|n| n * 8192));
+            if scalar {
+                assert!(batches > 0);
+                assert_eq!(totals[0], expected.iter().sum::<u64>() * 8192);
+            } else if key_only {
+                assert_eq!(totals, expected.map(|n| u64::from(n != 0)));
+            } else {
+                assert_eq!(totals, expected.map(|n| n * 8192));
+            }
             assert_eq!(CALLS.get(), usize::from(direct));
             if direct {
-                assert_eq!(batches, usize::from(expected != [0; 3]));
+                assert_eq!(batches, usize::from(scalar || expected != [0; 3]));
                 assert_eq!(
                     scan.stats().values_tested,
                     if filter.is_some() { 6 } else { 0 }
                 );
             }
         }
+    }
+
+    // Both files start unopened. Only the first refines to a dense plan.
+    // The second file's only 13 is deleted, while its 11 must survive.
+    let codes = PrimitiveArray::from_iter([0u32, 1, 1]).into_array();
+    let entries = PrimitiveArray::from_option_iter([Some(13i64), Some(11)]).into_array();
+    let column = Arc::new(ColumnPlan::dict(
+        ColumnPlan::resident(codes),
+        ColumnPlan::resident(entries),
+    )?);
+    let group = Plan::group(3, root.clone(), Children::resident(vec![column]))?;
+    let flags = ColumnPlan::flags(3, Cell::ready(RowSet::from_range(0..1)));
+    let deleted = Plan::deletes(Arc::new(group), Arc::new(flags))?;
+    let listing = Arc::new(crate::plan::Directory::plan(
+        root.clone(),
+        vec![Cell::ready(plan), Cell::ready(Arc::new(deleted))],
+    ));
+    for fallback in [false, true] {
+        CALLS.set(0);
+        // Force ordinary reduction after the histogram settled the predicate.
+        DROP_HISTOGRAM.set(fallback);
+        let query = Query {
+            rows: None,
+            filter: Some(vortex_expr::not_eq(col("x"), vortex_expr::lit(0i64)).bind(&root)?),
+            ordered: false,
+            wanted: Wanted::All,
+            emit: Emit::grouped_aggregate(vec![col("x").bind(&root)?], vec![])?,
+        };
+        let scan = scan::Scan::open(listing.clone(), query, Config::new(session.clone()))?;
+        let mut worker = scan.worker();
+        let mut keys = Vec::new();
+        loop {
+            match advance(&mut worker)? {
+                Progress::Output(batch) => {
+                    let out = batch.array.execute::<StructArray>(&mut ctx)?;
+                    let key = out.unmasked_field(0);
+                    for i in 0..out.len() {
+                        keys.push(
+                            key.execute_scalar(i, &mut ctx)?
+                                .as_primitive()
+                                .as_opt::<i64>()
+                                .unwrap(),
+                        );
+                    }
+                }
+                Progress::Done => break,
+                _ => panic!("resident listing stalled"),
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys, [Some(7), Some(11)]);
+        assert_eq!(CALLS.get(), 1);
+        assert!(!DROP_HISTOGRAM.get());
     }
     Ok(())
 }

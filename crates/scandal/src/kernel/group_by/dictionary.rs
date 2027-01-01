@@ -17,6 +17,17 @@ pub(super) struct DictionaryCodes {
     dict_len: usize,
 }
 
+#[inline]
+pub(super) fn checked_slot(
+    code: impl TryInto<usize> + Copy + std::fmt::Display,
+    dict_len: usize,
+) -> VortexResult<usize> {
+    code.try_into()
+        .ok()
+        .filter(|&slot| slot < dict_len)
+        .ok_or_else(|| vortex_err!("dictionary code {code} out of bounds for {dict_len} values"))
+}
+
 impl DictionaryCodes {
     pub(super) fn new(dict: ArrayView<'_, Dict>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
         let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
@@ -28,22 +39,6 @@ impl DictionaryCodes {
         })
     }
 
-    #[inline]
-    fn checked_slot(
-        &self,
-        code: impl TryInto<usize> + Copy + std::fmt::Display,
-    ) -> VortexResult<usize> {
-        code.try_into()
-            .ok()
-            .filter(|&slot| slot < self.dict_len)
-            .ok_or_else(|| {
-                vortex_err!(
-                    "dictionary code {code} out of bounds for {} values",
-                    self.dict_len
-                )
-            })
-    }
-
     /// Reserve the extra slot only for null codes. Null payloads are arbitrary.
     pub(super) fn for_each(&self, mut visit: impl FnMut(usize)) -> VortexResult<()> {
         let all_valid = self.valid.all_true();
@@ -53,7 +48,7 @@ impl DictionaryCodes {
                     visit(self.dict_len);
                     continue;
                 }
-                let slot = self.checked_slot(code)?;
+                let slot = checked_slot(code, self.dict_len)?;
                 visit(slot);
             }
         });
@@ -260,7 +255,7 @@ pub(super) fn try_eval_dict_key_group_by(
     // and a code pointing at a null value belong to one group. Splitting a
     // group by code can reorder its rows even if each slot is stable.
     if aggs.iter().any(|req| !req.permits_reordered_partials())
-        && !unique_non_null(raw_values, ctx)?
+        && (dict_len > n || !unique_non_null(raw_values, ctx)?)
         && !distinct_keys(&key_col, ctx)?
     {
         // A scalar can map several dictionary entries to the same key.
@@ -358,6 +353,7 @@ pub(crate) fn count_partial(
         && filter.is_none_or(|f| f.entries.all_true())
         && !counts[..entries].contains(&0);
     let mut shared = dense;
+    let need_counts = !requests.is_empty();
     let (keys, counts) = if dense {
         let mut keys = dict.values().clone();
         if keys.dtype() != key.dtype() {
@@ -366,8 +362,10 @@ pub(crate) fn count_partial(
                 .execute::<VarBinViewArray>(ctx)?
                 .into_array();
         }
-        let counts = PrimitiveArray::new(counts.slice(0..entries), Validity::NonNullable);
-        (keys, counts.into_array())
+        let counts = need_counts.then(|| {
+            PrimitiveArray::new(counts.slice(0..entries), Validity::NonNullable).into_array()
+        });
+        (keys, counts)
     } else {
         // Omitting inline values releases no payload. Gather only the views
         // when every out-of-line string still belongs to the result.
@@ -412,18 +410,22 @@ pub(crate) fn count_partial(
         } else {
             materialize_dict_hit_keys(dict.values(), &hits, saw_null, key.dtype(), ctx.allocator())?
         };
-        let counts = output::primitive(
-            ctx.allocator(),
-            hits.iter()
-                .map(|&i| counts[i as usize])
-                .chain(saw_null.then_some(counts[entries])),
-        )
-        .into_array();
+        let counts = need_counts.then(|| {
+            output::primitive(
+                ctx.allocator(),
+                hits.iter()
+                    .map(|&i| counts[i as usize])
+                    .chain(saw_null.then_some(counts[entries])),
+            )
+            .into_array()
+        });
         (keys, counts)
     };
     let n = keys.len();
     let mut fields = vec![keys];
-    fields.resize(requests.len() + 1, counts);
+    if let Some(counts) = counts {
+        fields.resize(requests.len() + 1, counts);
+    }
     let out = StructArray::try_new(
         group_by_field_names(1, requests.len()),
         fields,

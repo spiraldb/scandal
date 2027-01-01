@@ -6,13 +6,16 @@
 use crate::plan::BoundFieldExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{Dict, Extension, Primitive, PrimitiveArray, Struct};
+use vortex_array::arrays::{Dict, Extension, Primitive, PrimitiveArray, ScalarFn, Struct};
 use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::match_each_integer_ptype;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
+use vortex_array::stats::{Stat, StatsProvider};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
@@ -48,6 +51,26 @@ pub fn compare_columns(
                 return None;
             }
             (Some(codes.into_owned()), dict.values().clone())
+        } else if rhs.is::<Literal>()
+            && field.dtype().is_int()
+            && let Some(cast) = field.as_opt::<ScalarFn>()
+            && cast.scalar_fn().is::<Cast>()
+        {
+            let input = cast.child_at(0);
+            if !input.dtype().is_int() || !input.is::<Primitive>() {
+                return None;
+            }
+            // Cached bounds, even conservative ones, must prove that skipping
+            // the cast cannot hide an overflow anywhere in the page.
+            let stats = input.statistics();
+            let min = stats.get(Stat::Min).into_inner()?;
+            let max = stats.get(Stat::Max).into_inner()?;
+            if min.is_null() || max.is_null() || min > max {
+                return None;
+            }
+            min.cast(field.dtype()).ok()?;
+            max.cast(field.dtype()).ok()?;
+            (None, input.clone())
         } else {
             (None, field.clone())
         };
@@ -72,7 +95,7 @@ pub fn compare_columns(
         let y = if let Some(value) = rhs.as_opt::<Literal>() {
             let storage = value.as_extension_opt().map(|e| e.to_storage_scalar());
             let value = storage.as_ref().unwrap_or(value);
-            Operand::Literal(value.as_primitive_opt()?.try_typed_value::<T>().ok()??)
+            Operand::Literal(value.as_primitive_opt()?.pvalue()?.cast::<T>().ok()?)
         } else {
             column_data = column(1 - first)?;
             let (b, y) = &column_data;
@@ -223,7 +246,7 @@ fn expand_entries(bits: &BitBuffer) -> Vec<bool> {
     hits
 }
 
-fn eval_indices<T: Copy + TryInto<usize>>(
+fn eval_indices<T: Copy + Default + PartialOrd + TryFrom<usize> + TryInto<usize>>(
     alloc: &BufferAllocatorRef,
     codes: &[T],
     mask: &Mask,
@@ -236,8 +259,19 @@ fn eval_indices<T: Copy + TryInto<usize>>(
             let len = mask.len();
             let bits = v.bit_buffer();
             match single_exception(mask, codes.len()) {
-                Some((hit, true)) => return compare_values(alloc, codes, |c| index(c) == hit),
+                Some((hit, true)) => {
+                    let Ok(hit) = T::try_from(hit) else {
+                        return BitBuffer::new_unset_in(codes.len(), alloc.clone());
+                    };
+                    return compare_values(alloc, codes, |c| c == hit);
+                }
                 Some((miss, false)) => {
+                    // Dict construction checks types but does not inspect the codes.
+                    if let (Ok(miss), Ok(end)) = (T::try_from(miss), T::try_from(len)) {
+                        return compare_values(alloc, codes, |c| {
+                            (c >= T::default()) & (c < end) & (c != miss)
+                        });
+                    }
                     return compare_values(alloc, codes, |c| {
                         let code = index(c);
                         (code < len) & (code != miss)
@@ -267,12 +301,15 @@ mod tests {
     use vortex_array::arrays::{
         ConstantArray, DictArray, ExtensionArray, PrimitiveArray, StructArray,
     };
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::Nullability::{NonNullable, Nullable};
+    use vortex_array::dtype::{DType, PType};
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator::{
         Eq, Gt, Gte, Lt, Lte, NotEq,
     };
+    use vortex_array::stats::{Precision, Stat};
     use vortex_array::validity::Validity;
     use vortex_array::{ExecutionCtx, IntoArray};
     use vortex_buffer::{BitBuffer, Buffer, BufferAllocatorRef};
@@ -283,6 +320,45 @@ mod tests {
     use vortex_temporal::datetime::{Date, TimeUnit};
 
     use super::{GATHERED, eval_codes_mask};
+
+    #[test]
+    fn literal_comparison_requires_a_lossless_integer_cast() -> VortexResult<()> {
+        let alloc = BufferAllocatorRef::static_ref();
+        for (lo, hi, safe) in [
+            (None, Some(127), false),
+            (Some(-128), None, false),
+            (Some(-129), Some(127), false),
+            (Some(-128), Some(128), false),
+            (Some(7), Some(-3), false),
+            (Some(-128), Some(127), true),
+        ] {
+            let input = PrimitiveArray::from_iter([-3i32, 0, 7]).into_array();
+            if let Some(lo) = lo {
+                input.statistics().set(Stat::Min, Precision::inexact(lo));
+            }
+            if let Some(hi) = hi {
+                input.statistics().set(Stat::Max, Precision::inexact(hi));
+            }
+            let x = input.cast(DType::Primitive(PType::I8, NonNullable))?;
+            let rows = StructArray::from_fields(&[("x", x)])?.into_array();
+            let test = compare_with_mode(Gt, CompareMode::TOTAL_ORDER, lit(-1i8), col("x"))
+                .bind(rows.dtype())?;
+            assert_eq!(
+                super::compare_columns(&rows, &test, alloc),
+                safe.then(|| Mask::from_iter([true, false, false])),
+                "{lo:?}..{hi:?}"
+            );
+        }
+        let input = PrimitiveArray::from_iter([0u8, 1]).into_array();
+        input.statistics().set(Stat::Min, Precision::exact(0u8));
+        input.statistics().set(Stat::Max, Precision::exact(1u8));
+        let x = input.cast(DType::Primitive(PType::I32, NonNullable))?;
+        let rows = StructArray::from_fields(&[("x", x)])?.into_array();
+        let test = compare_with_mode(Gt, CompareMode::TOTAL_ORDER, col("x"), lit(-1i32))
+            .bind(rows.dtype())?;
+        assert!(super::compare_columns(&rows, &test, alloc).is_none());
+        Ok(())
+    }
 
     #[test]
     fn integer_comparisons_resolve_literals_and_independent_dictionaries() -> VortexResult<()> {
@@ -377,6 +453,28 @@ mod tests {
             assert!(rows.iter().eq(expected.into_iter().cycle().take(131)));
         }
         assert_eq!(GATHERED.take(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn lone_entry_at_code_width_boundary() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(VortexSession::empty());
+        let pattern = [Some(0u8), Some(254), None, Some(255)];
+        let codes =
+            PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(131)).into_array();
+        for len in [255, 256, 257] {
+            for hit in [true, false] {
+                let mask: Mask = (0..len).map(|i| (i == len - 1) == hit).collect();
+                let expected = pattern.into_iter().cycle().take(131).map(|code| {
+                    code.is_some_and(|c| usize::from(c) < len && mask.value(usize::from(c)))
+                });
+                assert!(
+                    eval_codes_mask(&codes, &mask, &mut ctx)?
+                        .iter()
+                        .eq(expected)
+                );
+            }
+        }
         Ok(())
     }
 

@@ -118,6 +118,7 @@ pub(super) struct File {
     at: u64,
     rows: u64,
     cols: Vec<Column>,
+    histogram_column: Option<usize>,
     known: Arc<[Arc<[Page]>]>,
     strips: planning::Layout,
     tables: Mutex<plan::Tables>,
@@ -158,7 +159,7 @@ pub(crate) struct Strip {
     missing: AtomicUsize,
     left: AtomicUsize,
     projection: OnceLock<Projection>,
-    bins: OnceLock<crate::kernel::histogram::BinFilter>,
+    bins: OnceLock<(ConditionId, crate::kernel::histogram::BinFilter)>,
     reading: Mutex<Vec<Option<Arc<Frozen>>>>,
     ahead: Mutex<Option<bool>>,
     mark: Mark,
@@ -347,6 +348,7 @@ impl Scheduler {
                 (child, vec![], scope)
             }
         };
+        let mut histogram_column = None;
         let mut considered = 0;
         let mut partial = None;
         let (mut rows, mut cols, mut strips, mut cold) = (0, vec![], vec![0..0], vec![]);
@@ -496,6 +498,7 @@ impl Scheduler {
             }
             scope.hold(held);
             considered = root.rows();
+            histogram_column = program.histogram_column(root.is_dense());
             if !self.ordered
                 && let Some(answer) = partial.take()
             {
@@ -525,7 +528,7 @@ impl Scheduler {
         // when we know whether the codec could count the page directly.
         if lanes > 1
             && rows > 0
-            && !program.histogram_column().is_some_and(|index| {
+            && !histogram_column.is_some_and(|index| {
                 matches!(
                     cols[index].1.shape(),
                     Shape::Dict { .. }
@@ -700,6 +703,7 @@ impl Scheduler {
             at,
             rows,
             cols,
+            histogram_column,
             known,
             through,
             inputs,
@@ -1064,7 +1068,14 @@ impl File {
                     ));
                     at.probe.set(input.probe.take());
                     let shared = self.inputs[col][i].retained.load(Relaxed) > 1;
-                    let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
+                    let decoded = program.decode_page(
+                        col,
+                        self.histogram_column == Some(col),
+                        input.base,
+                        &input.plan,
+                        rows,
+                        &at,
+                    )?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
                     let edge_cells = at.edge_cells.take();
                     let Some(mut decoded) = decoded else {
@@ -1226,9 +1237,7 @@ impl File {
                         self.settle(d, push, fields, i, guard)?;
                         continue;
                     }
-                    if under.len() != hits.len() {
-                        guard.0 = guard.0.difference(&under.difference(&hits));
-                    }
+                    guard.0 = guard.0.retain_hits(&under, hits);
                     drop(guard);
                     self.choose(d, push, fields, false, i)?
                 }
@@ -1285,7 +1294,7 @@ impl File {
                         // The output ranks are known after expansion.
                         Output::Unnest(_) => false,
                     };
-                    let mut lanes = if d.prefix || !split {
+                    let mut lanes = if d.prefix || !split || strip.bins.get().is_some() {
                         1
                     } else {
                         // Only this projection is being split. Each queued

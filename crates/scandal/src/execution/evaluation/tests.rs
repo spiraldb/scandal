@@ -191,6 +191,7 @@ pub(super) fn marked(flags: &[bool]) -> RowSet {
 /// A column of any shape over the same values, each part with ends of its own.
 /// Leaves of one codec, which decodes consecutive ones in one call. A part is its first row.
 struct Joined {
+    require_encoded: Option<bool>,
     values: Vec<i64>,
     codes: bool,
     whole: bool,
@@ -213,7 +214,10 @@ impl Codec for Joined {
         Ok(Step::Ready(part, 0))
     }
     fn decode(&self, run: Run<'_, u32>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        assert!(self.codes || !run.prefer_encoded());
+        if let Some(encoded) = self.require_encoded {
+            assert_eq!(run.prefer_encoded(), encoded);
+            assert!(run.all_selected());
+        }
         let rows = run.iter().flat_map(|p| {
             let from = u64::from(*p.opened);
             (from + p.rows.start..from + p.rows.end)
@@ -233,6 +237,7 @@ impl Codec for Joined {
 #[test]
 fn histogram_request_keeps_plain_whole_leaves_eager() {
     let codec = Arc::new(Joined {
+        require_encoded: Some(false),
         values: vec![7, 9],
         codes: false,
         whole: true,
@@ -267,6 +272,73 @@ fn histogram_request_keeps_plain_whole_leaves_eager() {
         .unwrap();
 }
 
+#[test]
+fn unary_filter_requests_encoded_codes_through_concat() -> VortexResult<()> {
+    unary_filter_through_concat(true)
+}
+
+#[test]
+fn unary_filter_requests_encoded_leaf_through_concat() -> VortexResult<()> {
+    unary_filter_through_concat(false)
+}
+
+fn unary_filter_through_concat(codes: bool) -> VortexResult<()> {
+    let session = crate::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    // Select the second page in full. Both representations yield [9, 7, 8].
+    let codec = Arc::new(Joined {
+        require_encoded: Some(true),
+        values: if codes {
+            vec![0, 0, 0, 2, 0, 1]
+        } else {
+            vec![7, 7, 7, 9, 7, 8]
+        },
+        codes,
+        whole: true,
+    });
+    let parts = [0, 3]
+        .into_iter()
+        .map(|start| {
+            let span = Span {
+                object: 0,
+                offset: u64::from(start),
+                len: 1,
+            };
+            Arc::new(ColumnPlan::leaf(3, codec.leaf(start, span)))
+        })
+        .collect();
+    let mut column = ColumnPlan::concat(codec.dtype(), parts)?;
+    if codes {
+        let entries = ColumnPlan::resident(PrimitiveArray::from_iter([7i64, 8, 9]).into_array());
+        column = ColumnPlan::dict(Arc::new(column), entries)?;
+    }
+    let root = DType::Struct(
+        StructFields::new(["x"].into(), vec![column.dtype().clone()]),
+        NonNullable,
+    );
+    let plan = Plan::group(6, root.clone(), Children::resident(vec![Arc::new(column)]))?;
+    let sum = AggRequest::top_field(&root, FieldOrdinal(0), IntegerSum.bind(SumWidth::Wide))?;
+    let query = Query {
+        rows: Some(RowSet::from_range(3..6)),
+        filter: Some(lt(col("x"), lit(9i64)).bind(&root)?),
+        emit: Emit::scalar_aggregate(vec![sum]),
+        ordered: false,
+        wanted: Wanted::All,
+    };
+    let mut program = Fixture::new(Arc::new(plan), query, session);
+    program.config.objects = vec![crate::execution::Object {
+        name: vec![0],
+        revision: vec![0],
+    }]
+    .into();
+    let (mut poll, finish) = program.cursors(1, |_| {}, |span| vec![0; span.len as usize].into());
+    while let Poll::Ready(Ok(true)) = poll[0](&|| 0) {}
+    drop(poll);
+    let state = partial(&finish()[0], 0, &mut ctx)?;
+    assert_eq!(IntegerSum::wide_value(&state)?, Some(15));
+    Ok(())
+}
+
 /// One page of several leaves, or of several dictionaries over the same entries.
 fn joined(values: &[i64], pick: &mut dyn FnMut(u64) -> u64) -> VortexResult<ColumnPlan> {
     let codes = pick(2) == 0;
@@ -297,6 +369,7 @@ fn joined(values: &[i64], pick: &mut dyn FnMut(u64) -> u64) -> VortexResult<Colu
     let n = values.len();
     let spans: [_; 3] = std::array::from_fn(|_| span());
     let codec = Arc::new(Joined {
+        require_encoded: None,
         values,
         codes,
         whole: pick(2) == 0,

@@ -33,12 +33,7 @@ impl ParquetBloom {
         arrow: &arrow_schema::Field,
         leaf: usize,
     ) -> bool {
-        let descriptor = schema
-            .arrow_metadata()
-            .metadata()
-            .file_metadata()
-            .schema_descr()
-            .column(leaf);
+        let descriptor = schema.parquet_schema().column(leaf);
         let mut ty = arrow.data_type();
         while let DataType::Dictionary(_, value) = ty {
             ty = value.as_ref();

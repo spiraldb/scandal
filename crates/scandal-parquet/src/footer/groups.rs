@@ -16,7 +16,11 @@ use vortex_buffer::ByteBuffer;
 use super::compact::{BINARY, Compact, FALSE, I16, I32, I64, LIST, STRUCT, TRUE};
 use super::index::Index;
 
-pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData, Option<Index>)> {
+pub(super) fn decode(
+    bytes: &ByteBuffer,
+    full: bool,
+    peer: Option<&super::Parsed>,
+) -> Option<(ParquetMetaData, Option<Index>)> {
     let mut input = Compact(bytes);
     let mut id = 0;
     // Keep the file envelope, replacing the two lists already decoded
@@ -27,14 +31,25 @@ pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData,
     while let Some((field, ty)) = input.field(&mut id)? {
         match (field, ty) {
             (2, LIST) => {
-                schema = Some(ParquetMetaDataReader::decode_schema(bytes).ok()?);
                 envelope.extend_from_slice(&start[..start.len() - input.0.len()]);
                 envelope.push(STRUCT);
+                let offset = bytes.len() - input.0.len();
                 input.skip(LIST)?;
+                let range = offset..bytes.len() - input.0.len();
+                let shared = peer.filter(|p| {
+                    p.index
+                        .as_ref()
+                        .is_some_and(|i| i.schema_bytes() == &bytes[range.clone()])
+                });
+                let descriptor = match shared {
+                    Some(p) => p.metadata.file_metadata().schema_descr_ptr(),
+                    None => ParquetMetaDataReader::decode_schema(bytes).ok()?,
+                };
+                schema = Some((descriptor, range));
                 start = input.0;
             }
             (4, LIST) => {
-                let schema = schema?;
+                let (schema, range) = schema?;
                 envelope.extend_from_slice(&start[..start.len() - input.0.len()]);
                 envelope.push(STRUCT);
                 let flat = schema
@@ -44,12 +59,8 @@ pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData,
                     .all(|t| t.is_primitive())
                     && schema.columns().iter().all(|c| c.max_rep_level() == 0);
                 if !full && flat {
-                    let index = Index::read(&mut input, bytes, schema.num_columns())?;
-                    envelope.extend_from_slice(input.0);
-                    let opts = ParquetMetaDataOptions::default().with_schema(schema);
-                    let metadata =
-                        ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts))
-                            .ok()?;
+                    let index = Index::read(&mut input, bytes, schema.num_columns(), range)?;
+                    let metadata = finish(envelope, input, id, schema)?;
                     return Some((metadata, Some(index)));
                 }
                 let mut groups = Vec::new();
@@ -69,17 +80,30 @@ pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData,
                         })
                         .collect::<Option<_>>()?;
                 }
-                envelope.extend_from_slice(input.0);
-                let opts = ParquetMetaDataOptions::default().with_schema(schema);
-                let metadata =
-                    ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts))
-                        .ok()?;
+                let metadata = finish(envelope, input, id, schema)?;
                 return Some((metadata.into_builder().set_row_groups(groups).build(), None));
             }
             _ => input.skip(ty)?,
         }
     }
     None
+}
+
+fn finish(
+    mut envelope: Vec<u8>,
+    mut input: Compact<'_>,
+    mut id: i16,
+    schema: SchemaDescPtr,
+) -> Option<ParquetMetaData> {
+    // Compact requires increasing field IDs. A repeated row-group list would
+    // replace the groups we just decoded, so leave such files to parquet-rs.
+    let tail = input.0;
+    while let Some((_, ty)) = input.field(&mut id)? {
+        input.skip(ty)?;
+    }
+    envelope.extend_from_slice(tail);
+    let opts = ParquetMetaDataOptions::default().with_schema(schema);
+    ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts)).ok()
 }
 
 impl Compact<'_> {

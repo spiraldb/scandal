@@ -4,13 +4,14 @@ use super::common::{Rng, drive, resolve};
 use allocator_api2::alloc::{AllocError, Allocator, Global, Layout};
 use arrow_array::types::Int64Type;
 use arrow_array::{
-    ArrayRef, BooleanArray, Decimal128Array, Int32Array, ListArray, RecordBatch, StringArray,
+    ArrayRef, BooleanArray, Decimal128Array, Int16Array, Int32Array, ListArray, RecordBatch,
+    StringArray,
 };
 use arrow_schema::DataType;
 use parking_lot::Mutex;
 use parquet::arrow::ArrowWriter;
-use parquet::basic::Compression;
-use parquet::file::properties::WriterProperties;
+use parquet::basic::{Compression, Encoding};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use scandal::kernel::arrow::ScanArrowExt;
 use scandal::plan::{Emit, Inputs, Object, Piece, RowSet, Shape, Step};
@@ -20,14 +21,18 @@ use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vortex_array::ExecutionCtx;
-use vortex_array::arrays::Constant;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
+use vortex_array::arrays::{Constant, Primitive, PrimitiveArray, ScalarFn};
 use vortex_array::dtype::Nullability;
 use vortex_array::memory::MemorySessionExt;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::stats::{Precision, Stat, StatsProvider};
+use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers};
 use vortex_buffer::BufferAllocatorRef;
 use vortex_error::VortexResult;
 use vortex_expr::{col, pack};
+use vortex_session::VortexSession;
 
 #[derive(Debug, Clone, Default)]
 struct Tracking(Arc<Mutex<BTreeMap<usize, usize>>>, Arc<AtomicUsize>);
@@ -128,6 +133,97 @@ fn one_value_allocation_for_selected_rows_across_pages() -> VortexResult<()> {
     Ok(())
 }
 
+// Page header lengths vary. Align the physical INT32 words in the host read.
+#[cfg(target_endian = "little")]
+fn aligned_read(session: &VortexSession, raw: &[u8], offset: usize) -> bytes::Bytes {
+    let pad = offset.next_multiple_of(align_of::<i32>()) - offset;
+    let mut read = session.allocator().with_capacity(pad + raw.len());
+    read.push_n(0, pad);
+    read.extend_from_slice(raw);
+    read.freeze().into_bytes().slice(pad..)
+}
+
+#[test]
+#[cfg(target_endian = "little")]
+fn narrow_cast_borrows_only_bounded_dense_pages() -> Result<(), Box<dyn std::error::Error>> {
+    let input = RecordBatch::try_from_iter([(
+        "x",
+        Arc::new(Int16Array::from_iter_values(-64..64)) as ArrayRef,
+    )])?;
+    let session = new_scan_session();
+    let mut rng = Rng(0);
+    for stats in [EnabledStatistics::Chunk, EnabledStatistics::None] {
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN)
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_statistics_enabled(stats)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), input.schema(), Some(props))?;
+        writer.write(&input)?;
+        let raw = writer.into_inner()?;
+        let magic = b"PAR1".len();
+        let page = scandal_parquet::FastPageDecompressor::page_head(&raw[magic..]).unwrap();
+        let start = magic + page.len - input.num_rows() * size_of::<i32>();
+        let file = aligned_read(&session, &raw, start);
+        let root = scandal_parquet::open(0, file.len() as u64, &session);
+        let column = resolve(&root, &file, &mut rng, &session)?
+            .get(0)?
+            .field(0)?;
+        let Shape::Packed(parts) = column.shape() else {
+            panic!("expected packed chunk")
+        };
+        let pages = resolve(parts, &file, &mut rng, &session)?;
+        let Shape::Leaf(leaf) = pages.shape() else {
+            panic!("expected one page")
+        };
+        let Step::Ready(opened, _) = leaf.open(&Inputs(&[]))? else {
+            panic!("expected resident page")
+        };
+        let mut ctx = session.create_execution_ctx();
+        // Exclude both extrema so the chunk bounds are strictly conservative.
+        for mask in [
+            RowSet::from_range(1..127),
+            RowSet::from_indices(vec![1, 63, 126])?,
+        ] {
+            let lazy = stats == EnabledStatistics::Chunk && mask.len() == 126;
+            let pieces = [Piece {
+                opened: Arc::clone(&opened),
+                rows: 1..127,
+                mask,
+            }];
+            let eager = leaf
+                .codec()
+                .decode_erased(&pieces, &mut ctx)?
+                .execute::<PrimitiveArray>(&mut ctx)?;
+            let result = leaf
+                .codec()
+                .decode_erased_with_preference(&pieces, true, &mut ctx)?;
+            if lazy {
+                let cast = result.as_opt::<ScalarFn>().unwrap();
+                assert!(cast.scalar_fn().is::<Cast>());
+                let child = cast.child_at(0);
+                let words = child.as_opt::<Primitive>().unwrap();
+                assert_eq!(
+                    words.as_slice::<i32>().as_ptr().cast::<u8>(),
+                    file[start + size_of::<i32>()..].as_ptr()
+                );
+                for stat in [Stat::Min, Stat::Max] {
+                    assert!(matches!(
+                        child.statistics().get(stat),
+                        Precision::Inexact(_)
+                    ));
+                }
+            } else {
+                assert!(result.is::<Primitive>());
+            }
+            let actual = result.execute::<PrimitiveArray>(&mut ctx)?;
+            assert_eq!(actual.as_slice::<i16>(), eager.as_slice::<i16>());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[cfg(target_endian = "little")]
 fn plain_values_borrow_the_host_read_or_decompressed_page() -> Result<(), Box<dyn std::error::Error>>
@@ -160,13 +256,8 @@ fn plain_values_borrow_the_host_read_or_decompressed_page() -> Result<(), Box<dy
 
         let tracker = Tracking::default();
         let session = new_scan_session().with_allocator(BufferAllocatorRef::new(tracker.clone()));
-        // Page headers vary in length. Align the values in the host's read.
         let end = magic + page.len;
-        let pad = end.next_multiple_of(align_of::<i32>()) - end;
-        let mut read = session.allocator().with_capacity(pad + raw.len());
-        read.push_n(0, pad);
-        read.extend_from_slice(&raw);
-        let file = read.freeze().into_bytes().slice(pad..);
+        let file = aligned_read(&session, &raw, end);
         let (batches, _) = super::common::scan(
             &mut Rng(0),
             scandal_parquet::open,
@@ -286,7 +377,7 @@ fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
         }]
         .into();
         let scan = Scan::open(plan, query, config)?;
-        let mut ctx = ExecutionCtx::new(session.clone());
+        let mut ctx = session.create_execution_ctx();
         let opts = ArrowExportOptions::default().with(CompactBuffers(false));
         let mut exports = vec![];
         let mut n = 0;

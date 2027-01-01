@@ -11,11 +11,57 @@ use vortex_array::validity::Validity;
 use vortex_expr::{
     Expression, ScalarFnExprExt, and, binary, cast, col, compare_with_mode, eq, lit, not, or,
 };
+use vortex_functions::between::Between;
 use vortex_functions::dynamic_expression::DynamicExpressionSource;
 use vortex_functions::expr::{dynamic, is_null};
 use vortex_functions::list_contains::{InList, ListContains};
 
 use super::*;
+
+#[test]
+fn between_with_present_nullable_bounds_preserves_validity() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let values = [0_i64, 1, 2, 3, 4];
+    for input in [
+        PrimitiveArray::from_iter(values).into_array(),
+        PrimitiveArray::from_option_iter(values.map(Some).into_iter().chain([None])).into_array(),
+    ] {
+        let bound = |op, value: i64| {
+            compare_with_mode(
+                op,
+                CompareMode::TOTAL_ORDER,
+                vortex_expr::root(),
+                lit(Scalar::primitive(value, Nullability::Nullable)),
+            )
+        };
+        let filter = and(
+            bound(CompareOperator::Gte, 1),
+            bound(CompareOperator::Lte, 3),
+        )
+        .bind(input.dtype())?;
+        let parts = Conditions::split_conjuncts(&filter);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].is::<Between>());
+        assert_eq!(parts[0].dtype(), filter.dtype());
+        let mut evaluate = |expr: &BoundExpression| -> VortexResult<ArrayRef> {
+            Ok(input
+                .clone()
+                .apply_bound(expr)?
+                .execute::<BoolArray>(&mut ctx)?
+                .into_array())
+        };
+        let expected = evaluate(&filter)?;
+        let actual = evaluate(&parts[0])?;
+        assert_eq!(actual.dtype(), filter.dtype());
+        for row in 0..input.len() {
+            assert_eq!(
+                actual.execute_scalar(row, &mut ctx)?,
+                expected.execute_scalar(row, &mut ctx)?
+            );
+        }
+    }
+    Ok(())
+}
 
 struct Answer {
     proven_true: RowSet,
@@ -1624,5 +1670,76 @@ fn unchanged_advice_does_not_rebuild() -> VortexResult<()> {
     }
     assert_eq!(REBUILDS.get(), 2);
     assert_eq!(conditions.get(ConditionId(0)).revision(), 2);
+    Ok(())
+}
+
+#[test]
+fn single_zone_matches_rebuilt_claims() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+    let floats = [
+        (None, None),
+        (Some(-0.0f64), Some(0)),
+        (Some(3.5), Some(1)),
+        (Some(f64::NAN), Some(1)),
+        (Some(-2.5), Some(0)),
+        (Some(7.0), None),
+    ]
+    .map(|(value, nan_count)| Zone {
+        min: value.map(Scalar::from),
+        upper: value.map(|v| InclusiveUpper(v.into())),
+        min_exact: true,
+        max_exact: true,
+        nan_count,
+        null_count: Some(u64::from(value.is_none())),
+        ..Zone::default()
+    });
+    let integers = [
+        Zone::default(),
+        Zone {
+            sum: Some(12i64.into()),
+            distinct_count: Some(2),
+            estimated_distinct: Some(3),
+            null_count: Some(1),
+            min: Some(5i64.into()),
+            upper: Some(InclusiveUpper(7i64.into())),
+            ..Zone::default()
+        },
+    ];
+    for (ptype, zones) in [(PType::F64, &floats[..]), (PType::I64, &integers[..])] {
+        let dtype = DType::Primitive(ptype, Nullability::Nullable);
+        let ends = (1..=zones.len()).map(|i| (i * i) as u64).collect();
+        let table =
+            ZoneTable::from_zones(dtype.clone(), ends, zones, &mut ctx)?.including_parent_nulls();
+        assert!(table.single_zone(zones.len()).is_err());
+        for i in 0..zones.len() {
+            let view = table.single_zone(i)?;
+            let old = ZoneTable::from_zones(
+                dtype.clone(),
+                [2 * i as u64 + 1].into(),
+                &[table.claim(i, &mut ctx)?],
+                &mut ctx,
+            )?;
+            assert!(view.includes_parent_nulls);
+            assert_eq!(view.row_ends(), old.row_ends());
+            assert_eq!(view.exact_bounds().is_some(), old.exact_bounds().is_some());
+            let actual = view.claim(0, &mut ctx)?;
+            let expected = old.claim(0, &mut ctx)?;
+            assert_eq!(actual.min_exact, expected.min_exact);
+            assert_eq!(actual.max_exact, expected.max_exact);
+            assert_eq!(actual.null_count, expected.null_count);
+            assert_eq!(actual.nan_count, expected.nan_count);
+            assert_eq!(actual.sum, expected.sum);
+            assert_eq!(actual.distinct_count, expected.distinct_count);
+            assert_eq!(actual.estimated_distinct, expected.estimated_distinct);
+            if ptype == PType::F64 {
+                let bits = |s: Scalar| s.as_primitive().typed_value::<f64>().unwrap().to_bits();
+                assert_eq!(actual.min.map(bits), expected.min.map(bits));
+                assert_eq!(
+                    actual.upper.map(|v| bits(v.0)),
+                    expected.upper.map(|v| bits(v.0))
+                );
+            }
+        }
+    }
     Ok(())
 }

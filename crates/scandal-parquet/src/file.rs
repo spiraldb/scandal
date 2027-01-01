@@ -157,6 +157,11 @@ fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
 }
 
 impl File {
+    #[cfg(test)]
+    pub(crate) fn parsed(&self) -> &Arc<crate::footer::Parsed> {
+        &self.footer.parsed
+    }
+
     pub(crate) fn new(footer: Arc<Footer>, selected: Option<&[usize]>) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
         let count = footer.index.as_ref().map_or_else(
@@ -327,16 +332,7 @@ impl File {
             if file.groups.len() == 1 {
                 return Some(table);
             }
-            let session = file.footer.session.clone();
-            Some(Cell::zones(table, move |zones| {
-                let mut ctx = session.create_execution_ctx();
-                ZoneTable::from_zones(
-                    zones.dtype().clone(),
-                    [rows].into(),
-                    &[zones.claim(group, &mut ctx)?],
-                    &mut ctx,
-                )
-            }))
+            Some(Cell::zones(table, move |zones| zones.single_zone(group)))
         });
         let ordinal = self.groups[group];
         let order = match &self.footer.index {

@@ -182,6 +182,7 @@ impl Program {
                     ..
                 } = value.as_mut().unwrap();
                 if let (Some(counts), Some(dict)) = (histogram, dictionary.as_deref())
+                    && !(self.query.deletes && id == ConditionId(0))
                     && page.rows == *span
                     && rows == under
                     && under.len() == span.end - span.start
@@ -191,7 +192,7 @@ impl Program {
                     bins_tested =
                         filter.entries.len() as u64 + u64::from(counts[filter.entries.len()] != 0);
                     if filter.rows != 0 {
-                        strip.bins.get_or_init(|| filter);
+                        strip.bins.get_or_init(|| (id, filter));
                         hits.push(under.clone());
                     }
                     break;
@@ -360,7 +361,7 @@ impl File {
                 seat,
                 now,
             )?;
-            facts.0 = facts.0.difference(&under.difference(&hits));
+            facts.0 = facts.0.retain_hits(under, hits);
             facts.2[id.0 as usize].maybe = None;
             d.records.late(seat);
         }

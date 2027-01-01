@@ -734,32 +734,44 @@ impl Program {
         at.value(cell).ok()??.downcast().ok()
     }
 
-    pub(super) fn histogram_column(&self) -> Option<usize> {
+    pub(super) fn histogram_column(&self, dense: bool) -> Option<usize> {
         let Output::Aggregate { keys, requests } = self.query.output() else {
             return None;
         };
+        if self.query.rows.is_some()
+            || self.limit != u64::MAX
+            || self.query.top.is_some()
+            || (keys.is_empty() && requests.is_empty())
+            || !requests.iter().all(AggRequest::is_row_count)
+        {
+            return None;
+        }
+        // A listing can require a delete test even when this opened file
+        // certifies that every physical row is visible.
+        let deletes = usize::from(self.query.deletes);
+        let predicate = || {
+            if !dense || self.query.live() || self.query.conditions.len() != deletes + 1 {
+                return None;
+            }
+            self.query.conditions.iter().nth(deletes)?.page_test()
+        };
+        if keys.is_empty() {
+            return predicate();
+        }
         let [key] = keys.as_slice() else { return None };
         let [index] = self.query.input.columns.as_slice() else {
             return None;
         };
-        (self.query.rows.is_none()
-            && self.limit == u64::MAX
-            && self.query.top.is_none()
-            && (self.query.conditions.len() == usize::from(self.query.deletes)
-                || (!self.query.deletes
-                    && !self.query.live()
-                    && self.query.conditions.len() == 1
-                    && self.query.conditions.iter().next()?.page_test() == Some(*index)))
+        ((self.query.conditions.len() == deletes || predicate() == Some(*index))
             && (key.is_root() || key.pure_field_path().is_some())
-            && key.dtype() == &self.query.columns[*index].dtype
-            && !requests.is_empty()
-            && requests.iter().all(AggRequest::is_row_count))
-        .then_some(*index)
+            && key.dtype() == &self.query.columns[*index].dtype)
+            .then_some(*index)
     }
 
     pub(super) fn decode_page(
         &self,
         index: usize,
+        count_codes: bool,
         base: u64,
         plan: &Arc<ColumnPlan>,
         selected: RowSet,
@@ -784,10 +796,15 @@ impl Program {
         let unrestricted =
             self.query.rows.is_none() && self.limit == u64::MAX && self.query.top.is_none();
         let all = unrestricted && self.query.conditions.len() == 1;
-        if self.histogram_column() == Some(index)
-            && self.query.columns[index].dtype == *plan.dtype()
-        {
-            wanted.histogram = Some(&histogram);
+        if self.query.columns[index].dtype == *plan.dtype() {
+            if count_codes {
+                wanted.histogram = Some(&histogram);
+            }
+            wanted.prefer_encoded = self
+                .query
+                .conditions
+                .iter()
+                .any(|test| test.page_test() == Some(index));
         }
         let flags = (self.query.deletes && !all && index + 1 == self.query.columns.len())
             .then(|| plan.for_selection(&selected.shifted_back(base)))

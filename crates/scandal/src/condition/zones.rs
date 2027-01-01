@@ -375,6 +375,31 @@ impl ZoneTable {
         })
     }
 
+    /// View one validated zone with row addresses starting at zero. Membership
+    /// indexes use the original row coordinates and are omitted from the view.
+    pub fn single_zone(&self, i: usize) -> VortexResult<Self> {
+        vortex_ensure!(i < self.row_ends.len(), "no zone {i}");
+        let slice = |a: &ArrayRef| a.slice(i..i + 1);
+        let count = |c: &Arc<[Option<u64>]>| Arc::<[Option<u64>]>::from([c[i]]);
+        // clean_bound already normalized signed zeros and cleared their
+        // precision bits. bounds and claim still check this zone's NaN count.
+        Ok(Self {
+            includes_parent_nulls: self.includes_parent_nulls,
+            membership: None,
+            dtype: self.dtype.clone(),
+            row_ends: [self.zone_len(i)].into(),
+            min: self.min.as_ref().map(slice).transpose()?,
+            max: self.max.as_ref().map(slice).transpose()?,
+            min_exact: self.min_exact.slice(i..i + 1),
+            max_exact: self.max_exact.slice(i..i + 1),
+            sum: self.sum.as_ref().map(slice).transpose()?,
+            null_count: self.null_count.as_ref().map(count),
+            nan_count: self.nan_count.as_ref().map(count),
+            distinct_count: self.distinct_count.as_ref().map(count),
+            estimated_distinct: self.estimated_distinct.as_ref().map(count),
+        })
+    }
+
     pub(crate) fn zone_len(&self, i: usize) -> u64 {
         self.row_ends[i] - i.checked_sub(1).map_or(0, |prev| self.row_ends[prev])
     }

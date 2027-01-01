@@ -9,7 +9,7 @@ use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::{ConstantArray, DictArray, PrimitiveArray, ScalarFn};
 use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::{FieldMask, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
@@ -295,10 +295,11 @@ impl Dictionary {
 
     /// A successful histogram validates every non-null index. Only the
     /// exact array we bind here can use those counts during reduction.
-    pub(crate) fn bind_with_histogram(
+    pub(crate) fn bind_for_page(
         &self,
         codes: ArrayRef,
         slot: Option<&HistogramSlot>,
+        unary_filter: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         if let Some(slot) = slot
@@ -307,6 +308,25 @@ impl Dictionary {
             let array = self.bind_checked(codes)?;
             slot.set(Some((array.clone(), counts)));
             return Ok(array);
+        }
+        // Let an encoded page produce narrow indices directly. The cast
+        // checks representability, then bind checks the dictionary bound.
+        if unary_filter
+            && let DType::Primitive(PType::U32, nullability) = *codes.dtype()
+            && !codes.is_canonical()
+            && !codes.is::<RunEnd>()
+            && !codes.is_empty()
+        {
+            let width = match self.array.len() {
+                1..=256 => PType::U8,
+                257..=65536 => PType::U16,
+                _ => return self.bind(codes, ctx),
+            };
+            // A declined kernel should only decode the original codes.
+            let cast = codes.cast(DType::Primitive(width, nullability))?;
+            if let Some(narrow) = ctx.try_execute_parent(&cast)? {
+                return self.bind(narrow, ctx);
+            }
         }
         self.bind(codes, ctx)
     }
@@ -338,12 +358,40 @@ impl Dictionary {
 #[cfg(test)]
 mod tests {
 
-    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
     use vortex_array::dtype::{Nullability, StructFields};
     use vortex_expr::{col, eq, lit};
 
     use super::*;
     use crate::condition::{BITMAP_EVALS, Conditions};
+
+    #[test]
+    fn unary_codes_preserve_nulls_and_reject_overflow() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let codes = |index: u32| -> VortexResult<ArrayRef> {
+            let part = PrimitiveArray::from_option_iter([Some(index), None]).into_array();
+            Ok(
+                ChunkedArray::try_new([part.clone(), part.clone()], part.dtype().clone())?
+                    .into_array(),
+            )
+        };
+        for len in [256u32, 257, 65536, 65537] {
+            let entries = PrimitiveArray::from_iter(0..len).into_array();
+            let dictionary = Dictionary::new(Arc::new(entries));
+            let bound = dictionary.bind_for_page(codes(len - 1)?, None, true, &mut ctx)?;
+            assert_eq!(
+                bound.execute_scalar(0, &mut ctx)?,
+                Scalar::from(Some(len - 1))
+            );
+            assert!(bound.execute_scalar(1, &mut ctx)?.is_null());
+            assert!(
+                dictionary
+                    .bind_for_page(codes(len)?, None, true, &mut ctx)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn declining_histogram_cannot_hide_an_invalid_code() {
@@ -357,7 +405,7 @@ mod tests {
         });
         let mut ctx = ExecutionCtx::new(session);
         let error = dictionary
-            .bind_with_histogram(codes, Some(&slot), &mut ctx)
+            .bind_for_page(codes, Some(&slot), false, &mut ctx)
             .unwrap_err();
         assert!(error.to_string().contains("dictionary code outside"));
         assert!(slot.take().is_none());
