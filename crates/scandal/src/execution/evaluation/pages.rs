@@ -793,12 +793,11 @@ impl Program {
         let unrestricted =
             self.query.rows.is_none() && self.limit == u64::MAX && self.query.top.is_none();
         let all = unrestricted && self.query.conditions.len() == 1;
-        if self.histogram_column() == Some(index)
-            && self.query.columns[index].dtype == *plan.dtype()
-        {
-            wanted.histogram = Some(&histogram);
-        } else if self.query.columns[index].dtype == *plan.dtype() {
-            wanted.unary_filter = self
+        if self.query.columns[index].dtype == *plan.dtype() {
+            if self.histogram_column() == Some(index) {
+                wanted.histogram = Some(&histogram);
+            }
+            wanted.prefer_encoded = self
                 .query
                 .conditions
                 .iter()

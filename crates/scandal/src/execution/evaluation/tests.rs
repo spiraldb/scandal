@@ -191,7 +191,7 @@ pub(super) fn marked(flags: &[bool]) -> RowSet {
 /// A column of any shape over the same values, each part with ends of its own.
 /// Leaves of one codec, which decodes consecutive ones in one call. A part is its first row.
 struct Joined {
-    require_encoded: bool,
+    require_encoded: Option<bool>,
     values: Vec<i64>,
     codes: bool,
     whole: bool,
@@ -214,8 +214,10 @@ impl Codec for Joined {
         Ok(Step::Ready(part, 0))
     }
     fn decode(&self, run: Run<'_, u32>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        assert!(self.codes || !run.prefer_encoded());
-        assert!(!self.require_encoded || (run.prefer_encoded() && run.all_selected()));
+        if let Some(encoded) = self.require_encoded {
+            assert_eq!(run.prefer_encoded(), encoded);
+            assert!(run.all_selected());
+        }
         let rows = run.iter().flat_map(|p| {
             let from = u64::from(*p.opened);
             (from + p.rows.start..from + p.rows.end)
@@ -235,7 +237,7 @@ impl Codec for Joined {
 #[test]
 fn histogram_request_keeps_plain_whole_leaves_eager() {
     let codec = Arc::new(Joined {
-        require_encoded: false,
+        require_encoded: Some(false),
         values: vec![7, 9],
         codes: false,
         whole: true,
@@ -276,7 +278,7 @@ fn unary_filter_requests_encoded_codes_through_concat() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(session.clone());
     // Select one complete code page inside a two-page dictionary.
     let codec = Arc::new(Joined {
-        require_encoded: true,
+        require_encoded: Some(true),
         values: vec![0, 0, 0, 2, 0, 1],
         codes: true,
         whole: true,
@@ -352,7 +354,7 @@ fn joined(values: &[i64], pick: &mut dyn FnMut(u64) -> u64) -> VortexResult<Colu
     let n = values.len();
     let spans: [_; 3] = std::array::from_fn(|_| span());
     let codec = Arc::new(Joined {
-        require_encoded: false,
+        require_encoded: None,
         values,
         codes,
         whole: pick(2) == 0,
