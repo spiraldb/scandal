@@ -5505,6 +5505,7 @@ dependencies = [
 name = "scandal-vortex"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "flatbuffers",
  "prost",
  "scandal",

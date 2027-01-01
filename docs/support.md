@@ -59,7 +59,7 @@ An Iceberg directory must contain a unique versioned `*.metadata.json[.gz]` file
 
 | Capability | [DataFusion](engines/datafusion.md) | [DuckDB](engines/duckdb.md) | [Polars](engines/polars.md) |
 | --- | --- | --- | --- |
-| Version | 56.0 | 2.0 | >= 2.2 |
+| Version | 56.1 | 2.0 | >= 2.2 |
 | Remote stores | Any `object_store` on `RuntimeEnv` | DuckDB `FileSystem` | `s3://`, `gs://`, `az://`, `http(s)://` |
 | Store setup | Register on `RuntimeEnv` | Load `httpfs`, set secrets | `storage_options` or `credential_provider` |
 | Filters | Exact and inexact pushdown | Static and complex expressions | Row-local `AND` conditions |
