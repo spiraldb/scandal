@@ -3,6 +3,7 @@ use std::fmt::{self, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
+use parquet::util::bit_util::BitPacking;
 use scandal::kernel::register_code_histogram;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::slice::{Slice, SliceReduce, SliceReduceAdaptor};
@@ -98,26 +99,30 @@ impl CastKernel for Codes {
 }
 
 impl CodePages {
-    fn narrow<T: NativePType + TryFrom<u32>>(
+    fn narrow<T: NativePType + BitPacking + TryFrom<u32>>(
         array: ArrayView<'_, Codes>,
         ctx: &mut ExecutionCtx,
     ) -> Option<ArrayRef> {
         // Leave malformed streams and overflow to the ordinary decode and cast
         // so that errors have the same precedence across pages.
         let pages = &array.data().pages;
-        if pages
-            .iter()
-            .any(|p| !p.validity.is_all_present() || p.rows != (0..p.validity.logical_len()))
-        {
+        if pages.iter().any(|p| {
+            !p.validity.is_all_present()
+                || p.rows != (0..p.validity.logical_len())
+                || p.bytes
+                    .first()
+                    .is_none_or(|&w| usize::from(w) > T::BIT_CAPACITY)
+        }) {
             return None;
         }
         let mut out = ctx.allocator().with_capacity::<T>(array.len());
         let mut remaining = &mut out.spare_capacity_mut()[..array.len()];
         for page in pages {
             let (dst, tail) = remaining.split_at_mut(page.rows.len());
-            HybridRleDecoder::decode_repeated(&page.bytes, dst)?;
+            HybridRleDecoder::decode_narrow(&page.bytes, dst)?;
             remaining = tail;
         }
+        debug_assert!(remaining.is_empty());
         // SAFETY: page lengths sum to array.len() and each successful decode
         // initialized its entire slice. A declined cast returns before this point.
         unsafe { out.set_len(array.len()) };

@@ -393,24 +393,43 @@ impl HybridRleDecoder {
         &mut output[n..]
     }
 
-    /// Decline packed runs, malformed streams and values that need a wider cast.
-    pub(super) fn decode_repeated<T: Copy + TryFrom<u32>>(
+    /// Decode full pages whose declared width fits the destination.
+    pub(super) fn decode_narrow<T: BitPacking + Copy + Default + TryFrom<u32>>(
         encoded: &[u8],
         mut output: &mut [MaybeUninit<T>],
     ) -> Option<()> {
         let (&width, mut input) = encoded.split_first()?;
-        if width > 32 {
-            return None;
-        }
+        let width = usize::from(width);
+        debug_assert!(width <= T::BIT_CAPACITY);
         if width == 0 {
-            output.fill(MaybeUninit::new(T::try_from(0).ok()?));
-        } else {
-            while !output.is_empty() {
-                let (run, n) = Self::read_run(&mut input, usize::from(width), output.len()).ok()?;
-                let Run::Repeated(value) = run else {
-                    return None;
-                };
-                output = Self::fill_run(output, T::try_from(value).ok()?, n);
+            output.fill(MaybeUninit::new(T::default()));
+            return Some(());
+        }
+        while !output.is_empty() {
+            let (run, n) = Self::read_run(&mut input, width, output.len()).ok()?;
+            match run {
+                Run::Repeated(value) => {
+                    output = Self::fill_run(output, T::try_from(value).ok()?, n)
+                }
+                Run::Packed(mut bytes) => {
+                    let (head, tail) = output.split_at_mut(n);
+                    let block_bytes = width * T::BATCH_SIZE / 8;
+                    let mut codes = [T::default(); u16::BATCH_SIZE];
+                    for dst in head.chunks_mut(T::BATCH_SIZE) {
+                        // A clipped final group may end partway through a batch.
+                        let mut padded;
+                        let block = if bytes.len() < block_bytes {
+                            padded = [0u8; u16::BATCH_SIZE * size_of::<u16>()];
+                            padded[..bytes.len()].copy_from_slice(bytes);
+                            &padded[..block_bytes]
+                        } else {
+                            bytes.split_off(..block_bytes)?
+                        };
+                        T::unpack_batch(block, &mut codes, width);
+                        dst.write_copy_of_slice(&codes[..dst.len()]);
+                    }
+                    output = tail;
+                }
             }
         }
         Some(())
