@@ -4,11 +4,10 @@ mod compact;
 mod groups;
 mod index;
 
-use parking_lot::Mutex;
 use scandal::condition::ZoneTable;
 use std::any::Any;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use vortex_buffer::ByteBuffer;
 
 use crate::ParquetSchemaMap;
@@ -56,13 +55,13 @@ impl SessionVar for Peer {
 
 impl Peer {
     fn borrow(&self) -> Option<Arc<Parsed>> {
-        self.0.try_lock()?.upgrade()
+        self.0.try_lock().ok()?.upgrade()
     }
 
     fn publish(&self, parsed: &Arc<Parsed>) {
         if parsed.index.is_some()
             && parsed.schema.plain()
-            && let Some(mut slot) = self.0.try_lock()
+            && let Ok(mut slot) = self.0.try_lock()
         {
             *slot = Arc::downgrade(parsed);
         }
