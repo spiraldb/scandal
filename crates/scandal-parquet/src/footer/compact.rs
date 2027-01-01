@@ -90,10 +90,12 @@ impl<'a> Compact<'a> {
         (ty == kind).then_some(0..n)
     }
 
+    #[inline]
     pub fn skip(&mut self, ty: u8) -> Option<()> {
         self.skip_nested(ty, 32)
     }
 
+    #[inline(always)]
     fn skip_nested(&mut self, ty: u8, depth: usize) -> Option<()> {
         let next = depth.checked_sub(1)?;
         match ty {
@@ -110,23 +112,31 @@ impl<'a> Compact<'a> {
             BINARY => {
                 self.bytes()?;
             }
-            LIST => {
-                let (elem, n) = self.list_header()?;
-                if elem == TRUE || elem == FALSE {
-                    self.0.split_off(..n)?;
-                } else {
-                    for _ in 0..n {
-                        self.skip_nested(elem, next)?
-                    }
-                }
-            }
-            STRUCT => {
-                let mut id = 0;
-                while let Some((_, ty)) = self.field(&mut id)? {
-                    self.skip_nested(ty, next)?
-                }
-            }
+            LIST => return self.skip_list(next),
+            STRUCT => return self.skip_struct(next),
             _ => return None,
+        }
+        Some(())
+    }
+
+    #[inline(never)]
+    fn skip_list(&mut self, depth: usize) -> Option<()> {
+        let (elem, n) = self.list_header()?;
+        if elem == TRUE || elem == FALSE {
+            self.0.split_off(..n)?;
+        } else {
+            for _ in 0..n {
+                self.skip_nested(elem, depth)?;
+            }
+        }
+        Some(())
+    }
+
+    #[inline(never)]
+    fn skip_struct(&mut self, depth: usize) -> Option<()> {
+        let mut id = 0;
+        while let Some((_, ty)) = self.field(&mut id)? {
+            self.skip_nested(ty, depth)?;
         }
         Some(())
     }
@@ -134,7 +144,7 @@ impl<'a> Compact<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Compact, I64};
+    use super::{BINARY, Compact, FALSE, I64, LIST, STRUCT, TRUE};
 
     #[test]
     fn integer_skip_matches_decode_at_word_and_overflow_boundaries() {
@@ -150,6 +160,47 @@ mod tests {
                     assert_eq!(skipped.0, decoded.0);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn nested_skips_match_scalar_consumption_at_every_cut() {
+        for (ty, payload) in [
+            (3, &[42][..]),
+            (I64, &[0x80, 0x80, 1]),
+            (7, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            (BINARY, &[3, 0, 0xff, 1]),
+            (BINARY, &[0xff, 0xff, 0xff, 0xff, 0x10]),
+            (13, &[0]),
+        ] {
+            // A list of one struct with a boolean field followed by the value.
+            let mut bytes = vec![0x10 | STRUCT, 0x10 | TRUE, 0x10 | ty];
+            bytes.extend_from_slice(payload);
+            bytes.extend_from_slice(&[0, 0x55]);
+            for cut in 3..=bytes.len() {
+                let mut scalar = Compact(&bytes[3..cut]);
+                let expected = scalar.skip(ty).and_then(|()| scalar.byte().map(|_| ()));
+                let mut nested = Compact(&bytes[..cut]);
+                assert_eq!(nested.skip(LIST), expected);
+                assert_eq!(nested.0, scalar.0);
+            }
+        }
+    }
+
+    #[test]
+    fn last_depth_accepts_empty_and_boolean_lists_but_no_nested_value() {
+        for (header, payload, accepted) in [
+            (13, &[][..], true),
+            (0x20 | FALSE, &[TRUE, FALSE], true),
+            (0x10 | I64, &[0], false),
+            (0x10 | STRUCT, &[0], false),
+        ] {
+            let mut bytes = vec![0x10 | LIST; 31];
+            bytes.push(header);
+            bytes.extend_from_slice(payload);
+            let mut input = Compact(&bytes);
+            assert_eq!(input.skip(LIST).is_some(), accepted);
+            assert_eq!(input.0, if accepted { &[][..] } else { payload });
         }
     }
 }
