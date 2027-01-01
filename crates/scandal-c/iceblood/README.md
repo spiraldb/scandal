@@ -1,6 +1,8 @@
 # Iceblood host prototype
 
-This adapter targets a clean Iceblood 0.4.2 source tree and local Parquet files on Linux. The host supplies one synchronous reader per file and shares the session and memory budget across workers. It constructs ScanDAL C requests with Vortex expressions, including a live text cutoff. The Rust code in `scandal-iceblood` owns the protobufs and consumes wide scalar results. Iceblood retains the final sort, group merge and any residual checks.
+This adapter targets a clean Iceblood 0.4.2 source tree on Linux. The patched CLI accepts `read_scandal(path)` and `read_scandal([path, ...])` for Parquet and Vortex files on local disk or simulated S3. The compatibility names `read_parquet` and `parquet_scan` use the same adapter. Iceblood asks ScanDAL for the first file’s schema and passes each file to ScanDAL for execution. Use files with the same schema and default file options. Explicit schemas and physical row or group numbers are unsupported.
+
+ScanDAL interprets the format and its metadata. The host supplies one synchronous reader per file and shares the session and memory budget across workers. It constructs ScanDAL C requests with Vortex expressions, including a live text cutoff. The Rust code in `scandal-iceblood` owns the protobufs and consumes wide scalar results. Iceblood retains the final sort, group merge and any residual checks.
 
 For physical integer projections the adapter borrows decoded 8-, 16- and 32-bit pages until the last host slice. It widens signed and unsigned values directly into Iceblood’s 64-bit destination and slices validity separately. The public vector exporter supplies these integers as signed 64-bit values.
 
@@ -22,11 +24,11 @@ When the sink confirms that dropping identical input rows preserves the result, 
 
 Shared sinks, position requests, scan ordering, limits and row subsets rule out partial DISTINCT. Adding `COUNT(*)` also requires preserving multiplicity. When no aggregate delivery applies, ScanDAL emits ordinary rows.
 
-Iceblood can combine counts proved by Parquet metadata with totals from scanned files. With `SCANDAL_TRACE=1`, each accepted scan reports qualifying rows in `total_rows`, including zero, with `batches=0` and `rows=0`. Files answered entirely by Iceblood from metadata produce no ScanDAL trace.
+ScanDAL can prove counts from metadata. With `SCANDAL_TRACE=1`, each completed totals request reports qualifying rows in `total_rows`, including zero, with `batches=0` and `rows=0`. The CLI’s `--stats` output counts ScanDAL file scans in `scandal_files`, including those answered from metadata.
 
 ## Build and verify
 
-Set `IB_SOURCE` to the unmodified source directory, `IB_NATIVE` to its release binary, `IB_WORK` to a fresh absolute path and `HITS` to the directory containing `parquet/hits_0.parquet` through `parquet/hits_99.parquet`. Install the compatible Blood compiler on PATH. From the ScanDAL workspace root run the following commands with the configured Rust toolchain.
+Set `IB_SOURCE` to the unmodified source directory, `IB_NATIVE` to its release binary, `IB_WORK` to a fresh absolute path and `HITS` to the directory containing `parquet/hits_0.parquet` through `parquet/hits_99.parquet`. Install the compatible Blood compiler on PATH. For simulated S3, install pkg-config and libcurl development files (7.84 or newer) before preparing the tree. The shim builds with local access only if libcurl is unavailable. From the ScanDAL workspace root run the following commands with the configured Rust toolchain.
 
 ```sh
 cargo +ohm build --release --locked -p scandal-iceblood
@@ -35,13 +37,32 @@ adapter=crates/scandal-c/iceblood
 (cd "$IB_WORK" && blood pkg fetch && blood build iceblood.main --release --symbols -o iceblood-scandal)
 export LD_LIBRARY_PATH="$IB_WORK/pkg/objstore/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python3 -B "$adapter/check.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS" --workers 8 --full
-python3 -B "$adapter/measure.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS" results.csv --workers 8
 ```
 
 The correctness check compares CLI output byte for byte and inspects trace counters. With `SCANDAL_TRACE=1`, the check matches `project=` and `filter=` records against the requested expression trees. For example, C27 must request `project=bytes col 3:URL` once per scan and deliver one expression result per exported row, counted by `expression_rows`. Small Parquet fixtures check nullable Booleans and strings, multibyte text, long values, nested calls, shared inputs, aggregate arguments and equality in both the projection and the filter. The filter check also counts rows crossing into Iceblood.
 
-Iceblood can finish C0 and C6 from metadata. Both commands use the same SQL translation for byte length. The timing command disables tracing, alternates which engine runs first, records engine time and process CPU time, and checks output digests. A first pair differing by more than 10% gets two further pairs. Use the median per engine per query. The compiler flag samples process names at each end of a run and can miss short builds.
+C0 and C6 use `read_scandal` and require scan statistics for every file. Native Iceblood supplies the reference answers.
 
 The C integration test uses three distinct search phrases from a full scan. It projects the zero-based file row with `ibsc_place` between two physical columns and checks sparse reads against the original user IDs. Repeated `ibsc_member` calls on the phrase column form an exact IN list. An empty `ibsc_only` selection returns no rows.
 
 For C23 the check counts each file once and includes both passes in the work totals. The second pass must fetch exactly ten winning rows across all files. The original unordered C17 runs separately from the ordered benchmark. Any ten distinct groups qualify, and native Iceblood recounts all phrases for the selected users across the input to verify each group's full count.
+
+## ClickBench
+
+Use Python 3.11 or newer. Set `HITS` to the full partitioned dataset. Alongside the Parquet files, provide `vortex-file-compressed/hits_0.vortex` through `hits_99.vortex` with the same rows. For simulated S3, create a fresh mirror on the same filesystem using hard links. Regular copies also work. The simulator rejects symlinks out of the bucket.
+
+```sh
+mirror="$HITS/iceblood-mirror"
+mkdir -p "$mirror/bench"
+cp -al "$HITS/parquet" "$HITS/vortex-file-compressed" "$mirror/bench/"
+results=/tmp/iceblood-clickbench
+python3 -B "$adapter/clickbench.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$results" \
+    --data "$HITS" --mirror "$mirror" --workers 8 --storage both
+python3 -B "$adapter/clickbench.py" report "$results" > iceblood.md
+```
+
+The driver starts the shared loopback simulator, sets `AWS_ENDPOINT_URL` and test credentials for native Iceblood, and sets `SCANDAL_S3_ENDPOINT` for the adapter. The shim supports this unsigned loopback service only. Each request incurs 30 ms latency and each transfer is limited to 100 MiB/s. The report counts GETs, HEADs and bytes served. These figures describe simulated storage.
+
+Each of C0 through C42 runs three times per reader and storage system in fresh processes. The driver rotates native Parquet, ScanDAL Parquet and ScanDAL Vortex, using explicit lists of 100 files with the shared `read_parquet` spelling. It uses the benchmark SQL ordering and translates `OCTET_LENGTH` to `STRLEN`. The report gives median query wall time and process CPU time, including process startup in CPU. Ordered CSV data must match across all nine samples per query and storage system for inclusion in geometric means. Header or formatting differences appear separately. C24 can return different phrases tied on event time. Its output omits the timestamp, so unresolved differences remain excluded.
+
+Use `--storage local` to skip the simulator or `--storage s3` to run it alone. Select individual samples with `--queries C0 C6 --arms parquet vortex`. The driver saves CSV output, stderr and JSON per run, continues after failures and exits with a failure list. Repeat the command to retry missing or failed runs. Add `--force` to replace selected successes. Use a fresh results directory when changing data, binaries, shared libraries, CPU affinity or worker count. The driver fingerprints executables and libraries but does not hash dataset contents.

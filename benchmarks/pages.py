@@ -339,6 +339,7 @@ Wall time speedups from 0.97× through 1.03× count as within 3%.
 ## Per-query results
 
 {links}
+- [Iceblood on ClickBench](benchmarks/iceblood.md)
 """
 
 

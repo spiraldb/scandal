@@ -99,3 +99,4 @@ Iceberg excludes ClickBench C0. ScanDAL counts rows from manifests and the basel
 - [Iceberg (simulated)](benchmarks/iceberg-object-store.md)
 - [Delta (local)](benchmarks/delta-local.md)
 - [Delta (simulated)](benchmarks/delta-object-store.md)
+- [Iceblood on ClickBench](benchmarks/iceblood.md)

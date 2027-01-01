@@ -49,6 +49,7 @@ nav = [
     { "Benchmarks" = "reference/benchmarks.md" },
     { "TPC-H SF10" = "reference/benchmarks/tpch-sf10.md" },
     { "ClickBench (100M rows)" = "reference/benchmarks/clickbench.md" },
+    { "Iceblood on ClickBench" = "reference/benchmarks/iceblood.md" },
     { "TPC-DS SF10" = "reference/benchmarks/tpcds-sf10.md" },
     { "TPC-H SF10 (simulated)" = "reference/benchmarks/tpch-object-store.md" },
     { "Iceberg (local)" = "reference/benchmarks/iceberg-local.md" },

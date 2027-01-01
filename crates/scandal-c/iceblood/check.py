@@ -27,6 +27,8 @@ queries = run.queries(SimpleNamespace(data=args.data, workers=args.workers, form
 
 def query(binary, sql, key=None, *, options=(), expected_files=files, expressions=(),
           workers=args.workers, total_rows=None):
+    if key in ("C0", "C6"):
+        options = (*options, "--stats")
     result = subprocess.run([binary, "--no-init", "--workers", str(workers), *options, sql],
                             capture_output=True, timeout=180,
                             env={**os.environ, "SCANDAL_TRACE": "1"})
@@ -35,10 +37,10 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
     if key:
         records = re.findall(rb"scandal reads=(\d+) bytes=(\d+) batches=(\d+) rows=(\d+) file=(.+)", result.stderr)
         paths = list(pathlib.Path(os.fsdecode(r[4])).name for r in records)
-        # Iceblood can finish COUNT(*) and MIN/MAX from footer statistics.
-        if not records and key in ("C0", "C6"):
-            print(key, "metadata only")
-            return result.stdout, {}
+        if key in ("C0", "C6"):
+            scanned = sum(map(int, re.findall(rb"scandal_files:\s*(\d+)", result.stderr)))
+            if scanned != len(expected_files):
+                raise AssertionError(f"{key}: expected {len(expected_files)} ScanDAL files, got {scanned}")
         # Bounds can prune files before worker dispatch for ordered or
         # filtered scans. Winners and unordered groups can revisit a file.
         passes = {}
@@ -340,10 +342,9 @@ def check_filtered_files(directory):
     for name, rows in zip(names, ["(0, 'a'), (1, 'bb')", "(2, 'abc'), (3, '💡')"]):
         query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) "
                            f"TO '{directory}/{name}' (FORMAT PARQUET)")
-    # Metadata proves both rows in the second file pass. Only the first
-    # file needs a ScanDAL read, and both contribute to the count.
+    # ScanDAL can prove both rows in the second file pass from its metadata.
     sql = f'SELECT COUNT(*) FROM "{directory}/limit_*.parquet" WHERE i <> 0'
-    actual, _ = query(args.patched, sql, "mixed live count", expected_files=names[:1], workers=1, total_rows=1)
+    actual, _ = query(args.patched, sql, "mixed live count", expected_files=names, workers=1, total_rows=3)
     if int(actual.splitlines()[-1]) != 3:
         raise AssertionError(f"{sql}: {actual!r}")
 
@@ -420,7 +421,9 @@ with tempfile.TemporaryDirectory() as directory:
         sql = queries[key].replace("OCTET_LENGTH", "STRLEN").replace(
             "FROM hits", f'FROM "{directory}/hits_*.parquet"')
         expected = query(args.native, sql)
-        filtered_count = int(expected.splitlines()[-1]) if key in ("C1", "C20") else None
+        if key in ("C0", "C6"):
+            sql = sql.replace(source, f"FROM read_scandal('{directory}/hits_*.parquet')")
+        filtered_count = int(expected.splitlines()[-1]) if key in ("C0", "C1", "C20") else None
         actual, counts = query(args.patched, sql, key, total_rows=filtered_count)
         if key in ("C5", "C15", "C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
             raise AssertionError(f"{key}: missing grouped counts: {counts}")
@@ -534,9 +537,7 @@ with tempfile.TemporaryDirectory() as directory:
 
     sql = f'SELECT COUNT(*) {source} WHERE "RegionID" <> 0'
     expected = query(args.native, sql)
-    # Footer bounds can answer some or all files. C1 and mixed live count
-    # check the totals trace where the files requiring a scan are known.
-    actual = query(args.patched, sql)
+    actual, _ = query(args.patched, sql, "region count", total_rows=int(expected.splitlines()[-1]))
     if actual != expected:
         raise AssertionError(f"region count: {actual!r} != {expected!r}")
 
