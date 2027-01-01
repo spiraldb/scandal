@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 scandal_iceblood_vectors *ibq_vectors(const void *, scandal_batch *, size_t, bool, scandal_error **);
+bool ibq_copy(scandal_iceblood_vectors *, size_t, size_t, size_t, uint8_t *, size_t, scandal_error **);
 int32_t ibq_register(const scandal_session *);
 bool ibq_can_sum(const void *, const scandal_plan *, bool);
 void *ibq_new(void);
@@ -556,12 +557,11 @@ int32_t ibsc_copy(local *h, size_t i, uint8_t *out, size_t len) {
     i = column(h, i);
     if (i >= h->columns || !h->n) return -1;
     scandal_iceblood_view v = h->views[i];
-    if (v.kind == 3) {
-        if (h->row || len != v.bytes) return -1;
-        if (len) memcpy(out, v.values, len);
-        return 0;
+    if (v.kind == 2 || v.kind == 3) {
+        if (v.kind == 3 && h->row) return -1;
+        return ibq_copy(h->vectors, i, h->row, h->n, out, len, &h->error) ? 0 : -1;
     }
-    if (v.kind != 2 && v.kind != 5) return -1;
+    if (v.kind != 5) return -1;
     const uint64_t *p = v.offsets + h->row;
     if ((size_t)(p[h->n] - p[0]) != len) return -1;
     if (len) memcpy(out, v.values + p[0], len);

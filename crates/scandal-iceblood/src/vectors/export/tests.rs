@@ -62,7 +62,7 @@ fn nullable_dictionary_falls_back_to_flat_bytes_with_distinct_empty_values() {
     let input = StructArray::from_fields(&[("text", dict)])
         .unwrap()
         .into_array();
-    let out = super::batch(input, 1, true, None, &mut ctx).unwrap();
+    let out = super::batch::<false>(input, 1, true, None, &mut ctx).unwrap();
     let Values::NullableBytes(bytes, offsets) = &out[0] else {
         panic!()
     };
@@ -131,7 +131,7 @@ fn signed_projection_buffers_use_the_host_allocator() {
     ] {
         let expr = crate::descriptor::project(wire.as_bytes(), input.dtype()).unwrap();
         let array = input.clone().apply(&expr).unwrap();
-        let Values::Int(out) = Values::export(array, false, &mut ctx).unwrap() else {
+        let Values::Int(out) = Values::export::<false>(array, false, &mut ctx).unwrap() else {
             panic!()
         };
         assert_eq!(out.as_slice(), expected);
@@ -159,7 +159,7 @@ fn projected_byte_lengths_live_in_host_storage_until_release() {
     let mut ctx = session.create_execution_ctx();
     let strings = VarBinViewArray::from_iter_str(["", "é", "é", "💡"]).into_array();
     let lengths = strings.apply(&byte_length(root())).unwrap();
-    let Values::UInt(out) = Values::export(lengths, false, &mut ctx).unwrap() else {
+    let Values::UInt(out) = Values::export::<false>(lengths, false, &mut ctx).unwrap() else {
         panic!()
     };
     assert_eq!(out.as_slice(), &[0, 2, 2, 4]);
@@ -185,7 +185,7 @@ fn constants_export_in_host_storage_until_release() {
         .with_allocator(BufferAllocatorRef::new(tracking.clone()));
     let mut ctx = session.create_execution_ctx();
     let counts = ConstantArray::new(Scalar::from(u64::MAX), 3).into_array();
-    let Values::UInt(out) = Values::export(counts, false, &mut ctx).unwrap() else {
+    let Values::UInt(out) = Values::export::<false>(counts, false, &mut ctx).unwrap() else {
         panic!()
     };
     assert_eq!(out.as_slice(), &[u64::MAX; 3]);
@@ -210,7 +210,7 @@ fn constants_export_in_host_storage_until_release() {
         wrapped,
         ConstantArray::new(timestamp, 3).into_array(),
     ] {
-        let Values::Int(out) = Values::export(input, true, &mut ctx).unwrap() else {
+        let Values::Int(out) = Values::export::<false>(input, true, &mut ctx).unwrap() else {
             panic!()
         };
         assert_eq!(out.as_slice(), &[-7; 3]);
@@ -240,7 +240,7 @@ fn integer_export_borrows_the_page_until_release() {
     let ptr = page.as_ptr();
     let input = PrimitiveArray::new(page.slice(1..), Validity::NonNullable).into_array();
     drop(page);
-    let Values::Int(out) = Values::export(input, true, &mut ctx).unwrap() else {
+    let Values::Int(out) = Values::export::<false>(input, true, &mut ctx).unwrap() else {
         panic!()
     };
     assert_eq!(out.as_ptr(), ptr.wrapping_add(1));
@@ -326,7 +326,7 @@ fn physical_and_negated_booleans_share_integer_validity() {
     let rows = StructArray::from_fields(&[("b", b), ("negated", input.apply(&negated).unwrap())])
         .unwrap()
         .into_array();
-    let out = super::batch(rows, 2, false, None, &mut ctx).unwrap();
+    let out = super::batch::<false>(rows, 2, false, None, &mut ctx).unwrap();
     for (column, expected) in out.iter().zip([[1, 0], [0, 1]]) {
         let Values::Nullable(data, valid) = column else {
             panic!()

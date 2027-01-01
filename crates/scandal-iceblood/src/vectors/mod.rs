@@ -51,7 +51,7 @@ pub unsafe extern "C" fn scandal_iceblood_vectors_export(
     err: *mut *mut scandal_error,
 ) -> *mut Vectors {
     // SAFETY: same ownership contract, with no known source columns.
-    unsafe { ibq_vectors(None, batch, columns, dictionaries, err) }
+    unsafe { vectors::<false>(None, batch, columns, dictionaries, err) }
 }
 
 #[unsafe(no_mangle)]
@@ -62,15 +62,75 @@ unsafe extern "C" fn ibq_vectors(
     dictionaries: bool,
     err: *mut *mut scandal_error,
 ) -> *mut Vectors {
+    // SAFETY: the local host transfers the batch and supplies an error slot.
+    unsafe { vectors::<true>(request, batch, columns, dictionaries, err) }
+}
+
+unsafe fn vectors<const DIRECT: bool>(
+    request: Option<&crate::Builder>,
+    batch: *mut scandal_batch,
+    columns: usize,
+    dictionaries: bool,
+    err: *mut *mut scandal_error,
+) -> *mut Vectors {
     // SAFETY: take consumes the batch before any fallible conversion.
     unsafe {
         call(err, null_mut(), || {
             let (batch, mut ctx) = take(batch).into_parts();
-            let batch = export::batch(batch.array, columns, dictionaries, request, &mut ctx)?;
+            let batch =
+                export::batch::<DIRECT>(batch.array, columns, dictionaries, request, &mut ctx)?;
             Ok(owned(Vectors {
                 batch,
                 failed: false,
             }))
+        })
+    }
+}
+
+// Private host destination is writable for len bytes and disjoint from the batch.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibq_copy(
+    h: *mut Vectors,
+    i: usize,
+    start: usize,
+    n: usize,
+    out: *mut u8,
+    len: usize,
+    err: *mut *mut scandal_error,
+) -> bool {
+    // SAFETY: the local host holds the exclusive vector handle through this call.
+    unsafe {
+        call(err, false, || {
+            get_mut(h).column(i, |value| {
+                let Values::Views(array, offsets, codes) = value else {
+                    return Err(vortex_err!("expected text views"));
+                };
+                let n = if codes.is_some() { array.len() } else { n };
+                vortex_ensure!(
+                    start <= array.len() && n <= array.len() - start,
+                    "invalid text range"
+                );
+                vortex_ensure!(
+                    offsets[start + n] - offsets[start] == len as u64,
+                    "invalid text length"
+                );
+                if len == 0 {
+                    return Ok(());
+                }
+                vortex_ensure!(
+                    !out.is_null() && len <= isize::MAX as usize,
+                    "invalid text buffer"
+                );
+                let views = array.resolved_views();
+                let mut dst = out;
+                for row in start..start + n {
+                    let bytes = views.bytes(row);
+                    // SAFETY: offsets sum these immutable view lengths, checked above.
+                    dst.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                    dst = dst.add(bytes.len());
+                }
+                Ok(())
+            })
         })
     }
 }
@@ -98,6 +158,12 @@ pub unsafe extern "C" fn scandal_iceblood_column(
         call(err, false, || {
             get_mut(h).column(i, |a| {
                 let view = match a {
+                    Values::Views(array, offsets, codes) => Column {
+                        kind: if codes.is_some() { 3 } else { 2 },
+                        values: std::ptr::null(),
+                        offsets: offsets.as_ptr(),
+                        bytes: offsets[array.len()],
+                    },
                     Values::Omitted => Column::default(),
                     Values::Bytes(data, offsets) | Values::Dictionary(data, offsets, _) => Column {
                         kind: if matches!(a, Values::Dictionary(..)) {

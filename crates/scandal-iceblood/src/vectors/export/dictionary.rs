@@ -46,7 +46,7 @@ impl Codes {
 }
 
 impl Values {
-    pub(super) fn dictionary(
+    pub(super) fn dictionary<const DIRECT: bool>(
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Self>> {
@@ -74,10 +74,12 @@ impl Values {
             unsafe { out.set_len(codes.len()) };
             out.freeze()
         };
-        let Self::Bytes(bytes, offsets) = Self::pack(entries, ctx)? else {
-            unreachable!()
-        };
-        Ok(Some(Self::Dictionary(bytes, offsets, Codes(indices))))
+        let codes = Codes(indices);
+        Ok(Some(match Self::pack::<DIRECT>(entries, ctx)? {
+            Self::Bytes(bytes, offsets) => Self::Dictionary(bytes, offsets, codes),
+            Self::Views(array, offsets, _) => Self::Views(array, offsets, Some(codes)),
+            _ => unreachable!(),
+        }))
     }
 }
 
@@ -95,7 +97,9 @@ pub unsafe extern "C" fn scandal_iceblood_codes(
     unsafe {
         call(err, false, || {
             get_mut(h).column(i, |value| {
-                let Values::Dictionary(_, offsets, indices) = value else {
+                let (Values::Dictionary(_, offsets, indices)
+                | Values::Views(_, offsets, Some(indices))) = value
+                else {
                     vortex_bail!("expected dictionary column")
                 };
                 if entries.is_null() {
@@ -136,7 +140,9 @@ pub unsafe extern "C" fn scandal_iceblood_translate_codes(
     unsafe {
         call(err, false, || {
             get_mut(h).column(i, |value| {
-                let Values::Dictionary(_, offsets, indices) = value else {
+                let (Values::Dictionary(_, offsets, indices)
+                | Values::Views(_, offsets, Some(indices))) = value
+                else {
                     vortex_bail!("expected dictionary column")
                 };
                 if entries != offsets.len() - 1 {
@@ -184,7 +190,8 @@ mod tests {
         let dict = DictArray::try_new(codes.into_array(), entries.into_array())
             .unwrap()
             .into_array();
-        let Some(Values::Dictionary(_, _, codes)) = Values::dictionary(&dict, &mut ctx).unwrap()
+        let Some(Values::Dictionary(_, _, codes)) =
+            Values::dictionary::<false>(&dict, &mut ctx).unwrap()
         else {
             panic!("lost dictionary")
         };
@@ -206,7 +213,7 @@ mod tests {
             let dict = DictArray::try_new(codes.into_array(), entries.clone())
                 .unwrap()
                 .into_array();
-            assert!(Values::dictionary(&dict, &mut ctx).is_err());
+            assert!(Values::dictionary::<false>(&dict, &mut ctx).is_err());
         }
     }
 
@@ -222,7 +229,9 @@ mod tests {
         )
         .unwrap()
         .into_array();
-        let value = Values::dictionary(&dict, &mut ctx).unwrap().unwrap();
+        let value = Values::dictionary::<false>(&dict, &mut ctx)
+            .unwrap()
+            .unwrap();
         drop(dict);
         let h = owned(Vectors {
             failed: false,
@@ -408,11 +417,12 @@ mod tests {
                     .unwrap()
                     .into_array();
                 let Some(Values::Dictionary(bytes, offsets, Codes(ids))) =
-                    Values::dictionary(&slice, &mut ctx).unwrap()
+                    Values::dictionary::<false>(&slice, &mut ctx).unwrap()
                 else {
                     panic!("lost dictionary")
                 };
-                let Values::Bytes(flat, ends) = Values::export(slice, true, &mut ctx).unwrap()
+                let Values::Bytes(flat, ends) =
+                    Values::export::<false>(slice, true, &mut ctx).unwrap()
                 else {
                     panic!()
                 };

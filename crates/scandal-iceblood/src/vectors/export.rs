@@ -13,6 +13,7 @@ use vortex_temporal::datetime::{TimeUnit, Timestamp};
 
 pub(super) enum Values {
     Omitted,
+    Views(VarBinViewArray, Buffer<u64>, Option<dictionary::Codes>),
     Dictionary(ByteBuffer, Buffer<u64>, dictionary::Codes),
     Int(Buffer<i64>),
     Narrow(u32, ByteBuffer, Option<Buffer<u64>>),
@@ -22,7 +23,7 @@ pub(super) enum Values {
     NullableBytes(ByteBuffer, Buffer<u64>),
 }
 
-pub(super) fn batch(
+pub(super) fn batch<const DIRECT: bool>(
     array: ArrayRef,
     columns: usize,
     dictionaries: bool,
@@ -38,7 +39,7 @@ pub(super) fn batch(
         .map(|(i, field)| {
             if dictionaries
                 && matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_))
-                && let Some(values) = Values::dictionary(field, ctx)?
+                && let Some(values) = Values::dictionary::<DIRECT>(field, ctx)?
             {
                 return Ok(values);
             }
@@ -46,13 +47,13 @@ pub(super) fn batch(
             if wire.is_some_and(|w| w == b"skip") {
                 return Ok(Values::Omitted);
             }
-            Values::export(field.clone(), wire.is_some_and(Vec::is_empty), ctx)
+            Values::export::<DIRECT>(field.clone(), wire.is_some_and(Vec::is_empty), ctx)
         })
         .collect()
 }
 
 impl Values {
-    pub(super) fn export(
+    pub(super) fn export<const DIRECT: bool>(
         array: ArrayRef,
         physical: bool,
         ctx: &mut ExecutionCtx,
@@ -62,9 +63,9 @@ impl Values {
                 let array = array.execute::<VarBinViewArray>(ctx)?;
                 if !array.all_valid(ctx)? {
                     let valid = array.validity()?.execute_mask(array.len(), ctx)?;
-                    return Self::pack_rows(array, ctx, true, |i| valid.value(i));
+                    return Self::pack_rows::<DIRECT>(array, ctx, true, |i| valid.value(i));
                 }
-                return Self::pack(array, ctx);
+                return Self::pack::<DIRECT>(array, ctx);
             }
             DType::Bool(_) => {
                 let values = array.execute::<BoolArray>(ctx)?;
@@ -248,11 +249,11 @@ impl Values {
         Self::Int(out.freeze())
     }
 
-    fn pack(array: VarBinViewArray, ctx: &ExecutionCtx) -> VortexResult<Self> {
-        Self::pack_rows(array, ctx, false, |_| true)
+    fn pack<const DIRECT: bool>(array: VarBinViewArray, ctx: &ExecutionCtx) -> VortexResult<Self> {
+        Self::pack_rows::<DIRECT>(array, ctx, false, |_| true)
     }
 
-    fn pack_rows(
+    fn pack_rows<const DIRECT: bool>(
         array: VarBinViewArray,
         ctx: &ExecutionCtx,
         nullable: bool,
@@ -270,6 +271,9 @@ impl Values {
                     .ok_or_else(|| vortex_err!("binary offset overflow"))?;
             }
             offsets.push(end as u64);
+        }
+        if DIRECT && !nullable {
+            return Ok(Self::Views(array, offsets.freeze(), None));
         }
         let mut bytes = BufferMut::with_capacity_in(end, ctx.allocator().clone());
         let views = array.resolved_views();
