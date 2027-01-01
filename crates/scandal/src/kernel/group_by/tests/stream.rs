@@ -422,3 +422,42 @@ fn parking_on_the_first_dictionary_stops_key_evaluation() -> VortexResult<()> {
     assert_eq!(calls, 1);
     Ok(())
 }
+
+#[test]
+fn key_only_runs_match_sliced_nullable_tuples() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = (0..1030i64)
+        .map(|i| (i / 32, ((i / 9) % 3 != 0).then_some((i / 9) as i8)))
+        .collect::<Vec<_>>();
+    let a = PrimitiveArray::from_iter(rows.iter().map(|r| r.0))
+        .into_array()
+        .slice(3..1028)?;
+    let b = PrimitiveArray::from_option_iter(rows.iter().map(|r| r.1))
+        .into_array()
+        .slice(3..1028)?;
+    let batch = StructArray::from_fields(&[("a", a.clone()), ("b", b.clone())])?.into_array();
+    for mut keys in [vec![a.clone()], vec![a, b]] {
+        let mut expected = rows[3..1028].to_vec();
+        expected.dedup_by_key(|r| (r.0, (keys.len() == 2).then_some(r.1)));
+        let out = adaptive::runs(
+            &batch,
+            &mut keys,
+            &[],
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), expected.len());
+        for (col, key) in keys.iter().enumerate() {
+            assert_eq!(out.unmasked_field(col).dtype(), key.dtype());
+        }
+        for (i, (a, b)) in expected.into_iter().enumerate() {
+            assert_eq!(out.unmasked_field(0).execute_scalar(i, &mut ctx)?, Scalar::from(a));
+            if keys.len() == 2 {
+                assert_eq!(out.unmasked_field(1).execute_scalar(i, &mut ctx)?, Scalar::from(b));
+            }
+        }
+    }
+    Ok(())
+}
