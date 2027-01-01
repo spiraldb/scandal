@@ -779,3 +779,24 @@
 +        return .Some(finish_own(mut r, mut from, end, pool)?)
 +    }
      // One more round trip than reading everything at once, which few rows don't repay.
+--- a/pkg/engine/some_groups.blood
++++ b/pkg/engine/some_groups.blood
+@@ -66,4 +66,12 @@
++/// Sampling can reread the input for counts or when too few keys survive.
++/// Keep ScanDAL groups in one aggregation, including on either side of a join.
++priv fn can_sample_groups(r: Runner, p: Plan) -> bool {
++    let .Some(.Scan { table, .. }) = lone_scan(p) else { return false }
++    let files: view Vec<tabular.Entry> = r.stats[table].files
++    files.len() == 0 || files[0].format != "scandal"
++}
++
+ /// Whether the first rows of `p` come after little work: it is one scan, or joins one that is by far the largest input, before and
+ /// after filters, and so is what the others are probed with.
+ priv fn streams(mut r: Runner, p: Plan) -> bool {
+-    if lone_scan(p) is .Some(_) { return true }
++    if lone_scan(p) is .Some(_) { return can_sample_groups(r, p) }
+@@ -75,3 +83,3 @@
+             for x in p.inputs() {
+-                if lone_scan(x) is .None { return false }
++                if !can_sample_groups(r, x) { return false }
+                 sides.push((reading(mut r, x), quiet_guess(mut r, x)))
