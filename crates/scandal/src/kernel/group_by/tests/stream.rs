@@ -786,3 +786,51 @@ fn sparse_dictionary_indexes_recurring_short_runs() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn short_runs_use_dense_slots_or_only_referenced_dictionary_entries() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let codes = (0..4096u32).map(|i| i * 3 / 5 % 3).collect::<Vec<_>>();
+    let logical = |code: u32| i8::from(code == 1);
+    let plain = PrimitiveArray::from_iter(codes.iter().copied().map(logical)).into_array();
+    // Two distant codes alias the same key. Ordered sums must combine their
+    // rows in input order even when the dictionary is larger than the batch.
+    let entries = PrimitiveArray::from_iter((0..8193).map(|i| i8::from(i == 4096)));
+    let indices = PrimitiveArray::from_iter(codes.iter().map(|&code| code * 4096));
+    let dict = DictArray::try_new(indices.into_array(), entries.into_array())?.into_array();
+    for key in [plain, dict] {
+        let mut scratch = GroupScratch::default();
+        let dense = !key.is::<Dict>();
+        let out = reduce(key, &mut scratch)?;
+        assert_eq!(out.len(), 2);
+        if dense {
+            assert!(!scratch.groups.ids.is_empty());
+        } else {
+            assert!(scratch.groups.counts.len() <= 3);
+        }
+        let sums = out
+            .unmasked_field(1)
+            .clone()
+            .execute::<StructArray>(&mut ctx)?;
+        for row in 0..2 {
+            let key = out
+                .unmasked_field(0)
+                .execute_scalar(row, &mut ctx)?
+                .as_primitive()
+                .as_::<i8>()
+                .unwrap();
+            let expected = codes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &code)| logical(code) == key)
+                .map(|(i, _)| i as i64 - 10)
+                .sum::<i64>();
+            let sum = sums.unmasked_field(0).execute_scalar(row, &mut ctx)?;
+            assert_eq!(
+                sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
+                Some(expected)
+            );
+        }
+    }
+    Ok(())
+}
