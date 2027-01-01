@@ -7,7 +7,8 @@ use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
-use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
+use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::arrays::{DictArray, Primitive, VarBinView, VarBinViewArray};
 use vortex_buffer::filter::filter_records;
 use vortex_buffer::{BitBuffer, BitBufferMut};
 use vortex_mask::Mask;
@@ -91,6 +92,25 @@ pub(super) fn pays(rows: usize, groups: usize, keys: usize, states: usize) -> bo
     (rows - groups) as f64 * merge > groups as f64 * gather
 }
 
+// A slice can keep a larger table of views alive. Compare its backing
+// with the views we would write for the output, without walking the strings.
+fn keep_dictionary(values: &ArrayRef, rows: usize) -> bool {
+    matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_))
+        && values.len() <= rows
+        && values.as_opt::<VarBinView>().is_none_or(|v| {
+            v.views_handle().as_host_opt().is_none_or(|b| {
+                b.backing_capacity() <= rows.saturating_mul(size_of::<BinaryView>())
+            })
+        })
+}
+
+fn compact_strings(values: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    Ok(values
+        .execute::<VarBinViewArray>(ctx)?
+        .compact_with_threshold(1.0, ctx)?
+        .into_array())
+}
+
 /// Resolve lazy gathers before export. Gathering views alone still retains
 /// every outlined string in the source buffers.
 pub(super) fn compact(
@@ -103,8 +123,7 @@ pub(super) fn compact(
     for (i, field) in fields.iter_mut().enumerate() {
         if i < keys
             && let Some(dict) = field.as_opt::<Dict>()
-            && matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_))
-            && dict.values().len() <= groups.len()
+            && keep_dictionary(dict.values(), groups.len())
         {
             // Materialize the selected codes alone. A small dictionary can
             // be shared by all host vectors cut from this batch.
@@ -114,11 +133,7 @@ pub(super) fn compact(
         }
         // A singleton MIN or MAX can also alias the entire source buffer.
         if matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            *field = field
-                .clone()
-                .execute::<VarBinViewArray>(ctx)?
-                .compact_with_threshold(1.0, ctx)?
-                .into_array();
+            *field = compact_strings(field.clone(), ctx)?;
         } else if i < keys {
             *field = field.clone().execute::<Canonical>(ctx)?.into_array();
         }
@@ -323,12 +338,6 @@ pub(super) fn bitmap_runs(
     if !pays(n, mask.true_count(), keys.len(), aggs.len()) {
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
-    if columns.iter().any(|(_, dict)| {
-        dict.as_ref()
-            .is_some_and(|values| values.len() > mask.true_count())
-    }) {
-        return Ok(None);
-    }
     // A contiguous suffix must release the input page too. All selected
     // values are valid, so only the declared nullability needs to survive.
     let mut fields = SmallVec::<[_; 2]>::new();
@@ -346,10 +355,15 @@ pub(super) fn bitmap_runs(
         )
         .into_array();
         fields.push(if let Some(values) = dict {
+            let keep = keep_dictionary(&values, selected.len());
             let key = DictArray::try_new(selected, values)?.into_array();
             // Every run contributes its code, including invalid ones.
             dictionary::DictionaryCodes::new(key.as_::<Dict>(), ctx)?.for_each(|_| {})?;
-            key
+            if keep {
+                key
+            } else {
+                compact_strings(key, ctx)?
+            }
         } else {
             selected
         });
@@ -562,8 +576,7 @@ fn representatives(
                 return Ok(out);
             }
             if let Some(dict) = k.as_opt::<Dict>()
-                && matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
-                && dict.values().len() <= len
+                && keep_dictionary(dict.values(), len)
             {
                 return Ok(DictArray::try_new(
                     dict.codes().take(take.clone().into_array())?,

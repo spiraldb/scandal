@@ -888,12 +888,39 @@ fn dictionary_tuple_runs_preserve_aliases_and_validate_codes() -> VortexResult<(
     assert!(
         adaptive::bitmap_runs(&batch, &[ids.clone(), labels(None)?], &counts, &mut ctx)?.is_none()
     );
-    let large = DictArray::try_new(
-        PrimitiveArray::from_iter([0u8; 65]).into_array(),
-        VarBinViewArray::from_iter_str(["a", "b", "c", "d", "e"]).into_array(),
-    )?;
-    assert!(
-        adaptive::bitmap_runs(&batch, &[ids, large.into_array()], &counts, &mut ctx)?.is_none()
-    );
+    // A large dictionary and a short slice of it must both release the
+    // unused outlined strings. Only the inline first entry is selected.
+    let entries = VarBinViewArray::from_iter_str(
+        std::iter::once("a").chain(std::iter::repeat_n("unused outlined value", 1023)),
+    )
+    .into_array();
+    let slice = entries
+        .slice(0..2)?
+        .execute::<VarBinViewArray>(&mut ctx)?
+        .into_array();
+    for values in [entries, slice] {
+        let codes = PrimitiveArray::from_option_iter([Some(0u8); 65]).into_array();
+        let large = DictArray::try_new(codes, values)?.into_array();
+        let out = adaptive::bitmap_runs(&batch, &[ids.clone(), large.clone()], &counts, &mut ctx)?
+            .unwrap()
+            .execute::<StructArray>(&mut ctx)?;
+        let labels = out.unmasked_field(1);
+        assert_eq!(labels.dtype(), large.dtype());
+        assert!(!labels.is::<Dict>());
+        let labels = labels.clone().execute::<VarBinViewArray>(&mut ctx)?;
+        assert!(labels.data_buffers().is_empty());
+        assert_eq!(out.len(), 4);
+        for (i, count) in [17u64, 17, 17, 14].into_iter().enumerate() {
+            assert_eq!(labels.bytes_at(i).as_slice(), b"a");
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+                Scalar::from(i as i64)
+            );
+            assert_eq!(
+                out.unmasked_field(2).execute_scalar(i, &mut ctx)?,
+                Scalar::from(count)
+            );
+        }
+    }
     Ok(())
 }
