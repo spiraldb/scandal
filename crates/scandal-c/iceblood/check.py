@@ -267,6 +267,7 @@ def check_expressions(directory):
     compare("i, ABS(STRLEN(s))", "ORDER BY i", size)
     compare("i, s, STRLEN(s)", "ORDER BY i", size)
     compare("SUM(STRLEN(s))", "", size, total_rows=len(values))
+    compare("MAX(STRLEN(s))", "", size, total_rows=len(values))
     # Iceblood can lower direct equality to a membership test before matching expressions.
     compare("i", "WHERE s = 'é' ORDER BY i")
     matches = compare("i", "WHERE STRLEN(s) = 2 ORDER BY i", "filter=eq bytes col 1:s int 2")
@@ -363,6 +364,19 @@ def check_filtered_totals(directory):
     path = pathlib.Path(directory) / "filtered_totals.parquet"
     rows = "(7, 'a'), (NULL, 'a'), (-2, 'b'), (NULL, 'c'), (11, ''), (13, NULL)"
     query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) TO '{path}' (FORMAT PARQUET)")
+    # A solitary extremum has an order hint. It must still request totals,
+    # including when the only matching measure is NULL.
+    for measure, suffix, qualifying in [
+        ("MIN(i)", "", 6),
+        ("MAX(i)", "", 6),
+        ("MIN(i)", " WHERE s = 'c'", 1),
+    ]:
+        sql = f'SELECT {measure} FROM "{path}"{suffix}'
+        expected = query(args.native, sql)
+        actual, _ = query(args.patched, sql, sql, expected_files=[path.name], total_rows=qualifying)
+        if actual != expected:
+            raise AssertionError(f"{sql}: {actual!r} != {expected!r}")
+
     for predicate, qualifying in [
         ("s <> ''", 4),
         ("s = 'c'", 1),
