@@ -7,8 +7,8 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::session::ArraySession;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
-use vortex_file::{DeserializeStep, Footer};
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_file::Footer;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::session::LayoutSession;
@@ -21,7 +21,8 @@ use crate::stats;
 pub(crate) struct File {
     object: u32,
     pub footer: Footer,
-    parsed: Arc<Parsed>,
+    columns: Option<crate::footer::Columns>,
+    zones: OnceLock<Arc<[OnceLock<Arc<scandal::condition::ZoneTable>>]>>,
     pub session: VortexSession,
     len: u64,
 }
@@ -38,13 +39,6 @@ fn metadata_session(source: &VortexSession) -> VortexSession {
         session.allow_unknown();
     }
     session
-}
-
-struct Parsed {
-    columns: Option<crate::footer::Columns>,
-    footer: Footer,
-    tail: vortex_buffer::ByteBuffer,
-    zones: OnceLock<Arc<[OnceLock<Arc<scandal::condition::ZoneTable>>]>>,
 }
 
 impl File {
@@ -72,7 +66,7 @@ impl File {
         // One zone for the whole file, from the footer.
         let order = Arc::clone(&file);
         let plan = plan.with_order(Order::ByField(Arc::new(move |field| {
-            let columns = order.parsed.columns.as_ref()?;
+            let columns = order.columns.as_ref()?;
             columns
                 .sorted(field.0, order.footer.dtype(), &order.session)
                 .then_some(SortKey {
@@ -88,11 +82,10 @@ impl File {
         let count = root.dtype().as_struct_fields().nfields();
         Ok(plan.with_field_zones(move |path| {
             let &[field] = path else {
-                let (values, dtype) = file.parsed.columns.as_ref()?.nested(
-                    path,
-                    file.footer.dtype(),
-                    &file.session,
-                )?;
+                let (values, dtype) =
+                    file.columns
+                        .as_ref()?
+                        .nested(path, file.footer.dtype(), &file.session)?;
                 return stats::file(&file, &values, &dtype, None)
                     .ok()
                     .map(Cell::ready);
@@ -103,7 +96,6 @@ impl File {
                 .as_struct_fields()
                 .field_by_index(field.0)?;
             if file
-                .parsed
                 .columns
                 .as_ref()
                 .and_then(|c| c.get(field.0, &dtype, &file.session))
@@ -112,13 +104,11 @@ impl File {
                 Column::dictionary_entries(file.footer.layout(), field.0, false)?;
             }
             let slots = file
-                .parsed
                 .zones
                 .get_or_init(|| vec![OnceLock::new(); count].into());
             let file = Arc::clone(&file);
             Some(Cell::derived(Arc::clone(slots), field.0, move || {
                 let stats = file
-                    .parsed
                     .columns
                     .as_ref()
                     .and_then(|c| c.get(field.0, &dtype, &file.session));
@@ -143,49 +133,24 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
     let session = session.clone();
-    let decode = session.clone();
     let parsed = Cell::read((tail, None::<Span>), move |(tail, prefix)| {
         let tail: vortex_buffer::ByteBuffer = match prefix {
             Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),
             None => tail.clone(),
         };
-        let (step, columns, extra) = crate::footer::read(&tail, len, metadata_session(&decode))?;
-        let footer = match step {
-            DeserializeStep::Done(footer) => footer,
-            DeserializeStep::NeedFileSize => vortex_bail!("missing Vortex file size"),
-            DeserializeStep::NeedMoreData { offset, .. } => {
-                let start = len - tail.len() as u64;
-                vortex_ensure!(
-                    prefix.is_none() && offset < start,
-                    "incomplete Vortex footer"
-                );
-                return Ok(Step::More(Span {
-                    object,
-                    offset,
-                    len: u32::try_from(start - offset)?,
-                }));
-            }
-        };
-        let weight = tail.len() + extra;
-        Ok(Step::Ready(
-            Parsed {
-                footer,
-                columns,
-                tail,
-                zones: OnceLock::new(),
-            },
-            weight,
-        ))
+        crate::footer::read(tail, len, object)
     })
-    .keyed::<Parsed>(object, len, 0);
+    .keyed::<crate::footer::Parsed>(object, len, 0);
     Cell::read(parsed, move |parsed| {
         let tail = &parsed.tail;
+        let (footer, columns) = parsed.bind(&metadata_session(&session))?;
         let file = File {
             object,
             len,
             session: session.clone(),
-            parsed: Arc::clone(&parsed),
-            footer: parsed.footer.clone(),
+            columns,
+            zones: OnceLock::new(),
+            footer,
         };
         let plan = file
             .plan()?

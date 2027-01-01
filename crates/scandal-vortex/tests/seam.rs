@@ -206,7 +206,7 @@ impl vortex_session::SessionVar for Lifetime {
 }
 
 #[test]
-fn store_keeps_the_parsed_layout_but_releases_the_session() -> VortexResult<()> {
+fn store_keeps_the_plain_schema_but_releases_the_session() -> VortexResult<()> {
     let batch = RecordBatch::try_from_iter([(
         "x",
         Arc::new(arrow_array::Int64Array::from_iter_values(0..32)) as arrow_array::ArrayRef,
@@ -259,5 +259,41 @@ fn store_keeps_the_parsed_layout_but_releases_the_session() -> VortexResult<()> 
         assert_eq!(Arc::strong_count(&token), 1);
         assert_eq!(reads, 1);
     }
+    Ok(())
+}
+
+#[test]
+fn cached_footer_cannot_supply_a_missing_extension() -> VortexResult<()> {
+    let batch = RecordBatch::try_from_iter([(
+        "day",
+        Arc::new(arrow_array::Date32Array::from(vec![1])) as arrow_array::ArrayRef,
+    )])?;
+    let file = write(&mut Rng(5), &batch, &session())?;
+    let read = |session: &VortexSession, store| {
+        let root = open(0, file.len() as u64, session);
+        scandal::seam::Load::new(
+            &root,
+            session,
+            &[scandal::plan::Object {
+                name: vec![0],
+                revision: vec![1],
+            }],
+        )
+        .with_store(
+            store,
+            scandal::scan::LinkEstimate::LOCAL_DISK,
+            Arc::new(|| 0),
+            Default::default(),
+        )
+        .run(
+            |_| Ok(vortex_buffer::ByteBuffer::from(file.clone())),
+            || unreachable!(),
+        )
+    };
+    let bare = VortexSession::empty();
+    assert!(read(&bare, None).is_err());
+    let store = scandal::values::Store::new(1 << 20);
+    read(&session(), Some(Arc::clone(&store)))?;
+    assert!(read(&bare, Some(store)).is_err());
     Ok(())
 }

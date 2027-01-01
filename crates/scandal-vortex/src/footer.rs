@@ -3,7 +3,7 @@
 mod partials;
 use std::sync::{Arc, OnceLock};
 
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{FieldOrdinal, Span, Step};
 use vortex_array::ArrayId;
 use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
@@ -12,7 +12,7 @@ use vortex_array::stats::StatsSet;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_file::flatbuffers::footer as fb;
-use vortex_file::{DeserializeStep, EOF_SIZE, Footer, MAGIC_BYTES, SegmentSpec, VERSION};
+use vortex_file::{EOF_SIZE, Footer, MAGIC_BYTES, SegmentSpec, VERSION};
 use vortex_layout::layouts::file_stats::{AggregateStat, AggregateStats};
 use vortex_layout::{LayoutId, layout_from_flatbuffer_with_options};
 use vortex_session::VortexSession;
@@ -102,11 +102,20 @@ impl Columns {
     }
 }
 
-pub(super) fn read(
-    tail: &ByteBuffer,
-    len: u64,
-    session: VortexSession,
-) -> VortexResult<(DeserializeStep, Option<Columns>, usize)> {
+/// Physical metadata. Layout plugins, extension types and aggregate
+/// decoders are selected by the session opening this file.
+pub(super) struct Parsed {
+    pub tail: ByteBuffer,
+    schema: FlatBuffer,
+    plain: Option<DType>,
+    layout: FlatBuffer,
+    arrays: ReadContext,
+    layouts: ReadContext,
+    segments: Arc<[SegmentSpec]>,
+    statistics: Option<ByteBuffer>,
+}
+
+pub(super) fn read(tail: ByteBuffer, len: u64, object: u32) -> VortexResult<Step<Parsed, Span>> {
     let end = tail
         .len()
         .checked_sub(EOF_SIZE)
@@ -157,14 +166,11 @@ pub(super) fn read(
         offset = offset.min(s.offset());
     }
     if offset < base {
-        return Ok((
-            DeserializeStep::NeedMoreData {
-                offset,
-                len: usize::try_from(base - offset)?,
-            },
-            None,
-            0,
-        ));
+        return Ok(Step::More(Span {
+            object,
+            offset,
+            len: u32::try_from(base - offset)?,
+        }));
     }
     let bytes = |s: fb::PostscriptSegment<'_>| -> VortexResult<ByteBuffer> {
         let start = usize::try_from(s.offset() - base)?;
@@ -175,7 +181,7 @@ pub(super) fn read(
         Ok(tail.slice_unaligned(start..end))
     };
     let schema = FlatBuffer::align_from(bytes(dtype)?);
-    let dtype = DType::from_flatbuffer(schema.clone(), &session)?;
+    let plain = DType::from_flatbuffer(schema.clone(), &VortexSession::empty()).ok();
     let raw = bytes(footer)?;
     let fb = flatbuffers::root::<fb::Footer>(&raw)?;
     let arrays = ReadContext::new(
@@ -193,15 +199,6 @@ pub(super) fn read(
             .collect::<Arc<[_]>>(),
     );
     let layout = bytes(layout)?;
-    let weight = layout.len() + raw.len();
-    let root = layout_from_flatbuffer_with_options(
-        FlatBuffer::align_from(layout),
-        &dtype,
-        &layouts,
-        &arrays,
-        &session,
-        session.allows_unknown(),
-    )?;
     let segments = fb
         .segment_specs()
         .ok_or_else(|| vortex_err!("missing segments"))?
@@ -212,33 +209,65 @@ pub(super) fn read(
         segments.is_sorted_by_key(|s| s.offset),
         "unordered segments"
     );
-    let columns = ps.statistics().and_then(|s| {
-        let data = bytes(s).ok()?;
-        let table = flatbuffers::root::<fb::FileStatistics>(&data).ok()?;
-        let n = dtype.as_struct_fields_opt()?.nfields();
-        let partials = if table.entry_sets().is_some() {
-            // SAFETY: DType::from_flatbuffer verified this same immutable schema.
-            let view = unsafe {
-                flatbuffers::root_unchecked::<vortex_array::flatbuffers::dtype::DType>(&schema)
-            };
-            Some(partials::Partials::index(table, view, &session)?)
-        } else {
-            if table.field_stats()?.len() != n {
-                return None;
-            }
-            None
-        };
-        Some(Columns {
-            bytes: data,
-            partials,
-            fields: (0..n).map(|_| OnceLock::new()).collect(),
-        })
-    });
-    Ok((
-        DeserializeStep::Done(Footer::new(root, segments.into(), None, arrays)),
-        columns,
+    let weight = tail.len() + layout.len() + raw.len();
+    let statistics = ps.statistics().and_then(|s| bytes(s).ok());
+    Ok(Step::Ready(
+        Parsed {
+            tail,
+            schema,
+            plain,
+            layout: FlatBuffer::align_from(layout),
+            arrays,
+            layouts,
+            segments: segments.into(),
+            statistics,
+        },
         weight,
     ))
+}
+
+impl Parsed {
+    pub fn bind(&self, session: &VortexSession) -> VortexResult<(Footer, Option<Columns>)> {
+        let dtype = match &self.plain {
+            Some(dtype) => dtype.clone(),
+            None => DType::from_flatbuffer(self.schema.clone(), session)?,
+        };
+        let root = layout_from_flatbuffer_with_options(
+            self.layout.clone(),
+            &dtype,
+            &self.layouts,
+            &self.arrays,
+            session,
+            session.allows_unknown(),
+        )?;
+        let columns = self.statistics.clone().and_then(|data| {
+            let table = flatbuffers::root::<fb::FileStatistics>(&data).ok()?;
+            let n = dtype.as_struct_fields_opt()?.nfields();
+            let partials = if table.entry_sets().is_some() {
+                // SAFETY: DType::from_flatbuffer verified this same immutable schema.
+                let view = unsafe {
+                    flatbuffers::root_unchecked::<vortex_array::flatbuffers::dtype::DType>(
+                        &self.schema,
+                    )
+                };
+                Some(partials::Partials::index(table, view, session)?)
+            } else {
+                if table.field_stats()?.len() != n {
+                    return None;
+                }
+                None
+            };
+            Some(Columns {
+                bytes: data,
+                partials,
+                fields: (0..n).map(|_| OnceLock::new()).collect(),
+            })
+        });
+        Ok((
+            Footer::new(root, Arc::clone(&self.segments), None, self.arrays.clone()),
+            columns,
+        ))
+    }
 }
 
 #[cfg(test)]
