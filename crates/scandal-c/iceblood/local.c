@@ -67,17 +67,19 @@ typedef struct {
     uint64_t reads, bytes, batches, rows;
 } counts;
 
-#ifdef IBSC_S3
 typedef struct listing {
+    int *fds;
+    bool s3;
+#ifdef IBSC_S3
     char **urls;
     uint64_t *sizes;
+#endif
     size_t len, capacity;
     scandal_object *objects;
     scandal_load **loads;
     scandal_plan **plans;
     ib_session *session;
 } listing;
-#endif
 
 enum { PROJECT, TOTALS, GROUPED, DISTINCT };
 
@@ -89,8 +91,8 @@ typedef struct {
     scandal_format *format;
 #ifdef IBSC_S3
     struct remote *remote;
-    listing *listing;
 #endif
+    listing *listing;
     size_t alignment;
     char *name;
     void *builder;
@@ -227,6 +229,33 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
                 c.reads, c.bytes, c.batches, c.rows, h->name);
 }
 
+static void local_read(local *h, scandal_read *read) {
+    scandal_span span = scandal_read_span(read);
+    if (!h->scan) {
+        h->stats.reads++;
+        h->stats.bytes += span.len;
+    }
+    uint64_t sent = now(NULL);
+    uint8_t *buf = allocate(NULL, span.len, h->alignment);
+    int fd = h->fd;
+    if (h->listing && span.object < h->listing->len)
+        fd = h->listing->fds[span.object];
+    size_t done = 0;
+    while (buf && done < span.len) {
+        ssize_t n = pread(fd, buf + done, span.len - done, span.offset + done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += n;
+    }
+    if (done != span.len) {
+        free(buf);
+        scandal_read_fail(read, &sent, bytes("incomplete local file read"));
+        return;
+    }
+    scandal_buffer buffer = {.data = buf, .len = done, .release = free, .owner = buf};
+    scandal_read_complete(read, &sent, &buffer);
+}
+
 #include "listing.h"
 
 void ibsc_close(local *h) {
@@ -234,8 +263,8 @@ void ibsc_close(local *h) {
         fprintf(stderr, "ScanDAL: %s\n", scandal_error_message(h->error));
 #ifdef IBSC_S3
     remote_close(h);
-    listing_free(h->listing);
 #endif
+    listing_free(h->listing);
     scandal_error_free(h->error);
     scandal_format_free(h->format);
     scandal_iceblood_release(h->vectors);
@@ -388,27 +417,7 @@ static bool fetch(local *h, bool idle) {
         if (idle) wait_for_progress(h);
         return true;
     }
-    scandal_span span = scandal_read_span(read);
-    if (h->load) {
-        h->stats.reads++;
-        h->stats.bytes += span.len;
-    }
-    uint64_t sent = now(NULL);
-    uint8_t *buf = allocate(NULL, span.len, h->alignment);
-    size_t done = 0;
-    while (buf && done < span.len) {
-        ssize_t n = pread(h->fd, buf + done, span.len - done, span.offset + done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        done += n;
-    }
-    if (done != span.len) {
-        free(buf);
-        scandal_read_fail(read, &sent, bytes("incomplete local file read"));
-        return true;
-    }
-    scandal_buffer buffer = {.data = buf, .len = done, .release = free, .owner = buf};
-    scandal_read_complete(read, &sent, &buffer);
+    local_read(h, read);
     return true;
 }
 
@@ -416,13 +425,14 @@ static int32_t start(local *h) {
     h->scan = ibq_start(h->builder, h->session, h->plan, &h->config, h->mode,
                         h->mode == TOTALS && h->rows_only);
     if (!h->scan) return -1;
+    if (getenv("SCANDAL_TRACE"))
+        fprintf(stderr, "scandal scan start objects=%zu\n", h->config.resources.objects_len);
     h->worker = scandal_scan_worker(h->scan, &h->error);
     return h->worker ? 0 : -1;
 }
 
 static int64_t load_plan(local *h, bool schema) {
     h->observed = atomic_load(&h->wake->generation);
-#ifdef IBSC_S3
     if (h->listing) {
         switch (listing_step(h)) {
         case SCANDAL_IDLE: return -2;
@@ -431,9 +441,7 @@ static int64_t load_plan(local *h, bool schema) {
             h->failed = true;
             return -1;
         }
-    } else
-#endif
-    {
+    } else {
         switch (scandal_load_step(h->load, &h->error)) {
         case SCANDAL_IDLE: return fetch(h, true) ? -2 : -1;
         case SCANDAL_DONE: break;
