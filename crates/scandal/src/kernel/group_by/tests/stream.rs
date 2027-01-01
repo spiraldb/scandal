@@ -475,14 +475,18 @@ fn hashing_runs_requires_enough_recurring_keys() {
     // Each long run occupies one sample stratum.
     let rows = SAMPLE * 64;
     let rare = |i: usize| (i / 64) % (SAMPLE - 1);
-    let frequent = shape(rows, 1, 0, |i| (i / 64) % 4);
-    assert!(matches!(shape(rows, 1, 0, rare), Shape::Runs));
+    let frequent = shape(rows, 1, &[], |i| (i / 64) % 4);
+    assert!(matches!(shape(rows, 1, &[], rare), Shape::Runs));
     // Ordered measures may require a single state per key even for one recurrence.
-    assert!(matches!(shape(rows, 1, 1, rare), Shape::RepeatedRuns));
+    let sum = AggRequest::root(
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        SumV2.bind(Default::default()),
+    );
+    assert!(matches!(shape(rows, 1, &[sum], rare), Shape::RepeatedRuns));
     assert!(matches!(frequent, Shape::RepeatedRuns));
 
     // The sample sees few repeats, but the batch has 16,384 runs of 500 keys.
-    let scattered = shape(65_536, 1, 0, |i| (i / 4) % 500);
+    let scattered = shape(65_536, 1, &[], |i| (i / 4) % 500);
     assert!(matches!(scattered, Shape::RepeatedRuns));
 }
 
@@ -503,7 +507,7 @@ fn distinct_tuple_run_ends_cross_a_bitmap_word() -> VortexResult<()> {
         .execute::<PrimitiveArray>(&mut ctx)?
         .into_array();
     let batch = StructArray::from_fields(&[("a", a.clone()), ("b", b.clone())])?.into_array();
-    let out = adaptive::distinct_runs(&batch, &[a, b], &mut ctx)?
+    let out = adaptive::bitmap_runs(&batch, &[a, b], &[], &mut ctx)?
         .unwrap()
         .execute::<StructArray>(&mut ctx)?;
     let mut expected = rows[3..68].to_vec();
@@ -526,7 +530,7 @@ fn distinct_tuple_run_ends_cross_a_bitmap_word() -> VortexResult<()> {
 fn two_recurrences_of_a_hot_key_do_not_imply_a_small_domain() {
     // Three separated strata share one key. All other four-row runs are unique.
     let width = 480;
-    let decision = shape(SAMPLE * width, 1, 0, |i| match i / width {
+    let decision = shape(SAMPLE * width, 1, &[], |i| match i / width {
         0 | 64 | 128 => 0,
         _ => i / 4,
     });
@@ -545,7 +549,7 @@ fn distinct_suffix_releases_nullable_input_storage() -> VortexResult<()> {
         .into_array();
     assert!(matches!(key.validity()?, Validity::Array(_)));
     let batch = StructArray::from_fields(&[("k", key.clone())])?.into_array();
-    let out = adaptive::distinct_runs(&batch, std::slice::from_ref(&key), &mut ctx)?
+    let out = adaptive::bitmap_runs(&batch, std::slice::from_ref(&key), &[], &mut ctx)?
         .unwrap()
         .execute::<StructArray>(&mut ctx)?;
     let field = out.unmasked_field(0);
