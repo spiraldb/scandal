@@ -6,10 +6,11 @@ mod index;
 #[cfg(test)]
 mod tests;
 
+use arc_swap::ArcSwapWeak;
 use scandal::condition::ZoneTable;
 use std::any::Any;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use vortex_buffer::ByteBuffer;
 
 use crate::ParquetSchemaMap;
@@ -41,10 +42,9 @@ pub(crate) struct Parsed {
     boundaries: OnceLock<Option<Vec<u64>>>,
 }
 
-// Borrow only from an indexed footer still held by the engine. Contention
-// or eviction simply means decoding this file independently.
+// Borrow only from an indexed footer still held by the engine.
 #[derive(Debug, Default)]
-struct Peer(Mutex<Weak<Parsed>>);
+struct Peer(ArcSwapWeak<Parsed>);
 
 impl SessionVar for Peer {
     fn as_any(&self) -> &dyn Any {
@@ -57,15 +57,12 @@ impl SessionVar for Peer {
 
 impl Peer {
     fn borrow(&self) -> Option<Arc<Parsed>> {
-        self.0.try_lock().ok()?.upgrade()
+        self.0.load().upgrade()
     }
 
     fn publish(&self, parsed: &Arc<Parsed>) {
-        if parsed.index.is_some()
-            && parsed.schema.plain()
-            && let Ok(mut slot) = self.0.try_lock()
-        {
-            *slot = Arc::downgrade(parsed);
+        if parsed.index.is_some() && parsed.schema.plain() {
+            self.0.store(Arc::downgrade(parsed));
         }
     }
 }
