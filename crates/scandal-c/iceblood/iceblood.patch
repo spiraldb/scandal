@@ -89,7 +89,7 @@
      pub field_id: i32,
 @@ -234,2 +237,4 @@
  pub struct ScanSpec {
-+    pub scandal_count: bool = false,
++    pub scandal_totals: Option<Vec<u64>> = .None,
 +    pub scandal_filters: Vec<str> = [],
      pub columns: Vec<Column>,
 @@ -1082,2 +1087,5 @@
@@ -213,7 +213,7 @@
          }
 @@ -737,2 +757,3 @@
      read.totals = opt.takes(.Totals)
-+    read.scandal_count = read.totals && prog.totals_ok && prog.summed.len() == 0
++    if read.totals && prog.totals_ok { read.scandal_totals = .Some(prog.summed.clone()) }
      read.members = move sets
 @@ -1177 +1198,230 @@
  }
