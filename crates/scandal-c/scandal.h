@@ -433,8 +433,9 @@ void scandal_join_keys_free(scandal_join_keys *);
  *
  * A partial is an aggregate state before finalization. accept_reordered lets the
  * scalar merger combine this measure's partials in arbitrary order even if that
- * can change rounding, transient overflow or the result. For floating-point SUM and
- * AVG it also allows the scan to regroup additions, even in an ordered scan. */
+ * can change rounding, transient overflow or the result. In unordered scans it also
+ * permits regrouping additions for floating-point SUM and AVG. It is always
+ * safe for the single partial of an ordered scan. */
 typedef struct scandal_agg_request {
     scandal_bytes input;
     scandal_bytes function;
