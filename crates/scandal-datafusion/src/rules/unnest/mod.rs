@@ -226,18 +226,22 @@ fn try_rewrite_unnest_chain<T: UnnestSource>(
         post_unnest_to_virtual[*slot] =
             build_virtual_list_ref_expr(*index, names, &prelim_virtual_schema)?;
     }
-    let (_, list_root_idx, list_path_names, list_leaf_field, unnest_elem_arrow_field) = &lists[0];
+    let Some((_, list_root_idx, list_path_names, list_leaf_field, unnest_elem_arrow_field)) =
+        lists.first()
+    else {
+        return Ok(None);
+    };
     let list_root_idx = *list_root_idx;
     let list_subpath = &list_path_names[1..];
-    let mut paths = lists.iter().map(|(_, _, names, _, _)| {
+    let path = |names: &[String]| {
         FieldPath::from_iter(
             names
                 .iter()
                 .map(|s| VxField::Name(FieldName::from(s.as_str()))),
         )
-    });
-    let list_path = paths.next().expect("nonempty UNNEST");
-    let zip_paths: Vec<_> = paths.collect();
+    };
+    let list_path = path(list_path_names);
+    let zip_paths: Vec<_> = lists[1..].iter().map(|l| path(&l.2)).collect();
     let zipped = !zip_paths.is_empty();
     let initial_null_handling = match unnest.options().null_handling {
         NullHandling::Drop => UnnestNullHandling::Drop,
