@@ -159,10 +159,7 @@ pub(super) fn representatives(
         match_each_integer_ptype!(prim.ptype(), |T| {
             let input = prim.as_slice::<T>();
             for &row in &rows[..count] {
-                let code = i128::from(input[row as usize - base]);
-                if !(0..i128::from(width)).contains(&code) {
-                    return Ok(None);
-                }
+                let code = dictionary::checked_slot(input[row as usize - base], width as usize)?;
                 codes.push(offset + code as u32);
             }
         });
