@@ -7,7 +7,9 @@ use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
 use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
-use vortex_buffer::BitBuffer;
+use vortex_buffer::filter::filter_records;
+use vortex_buffer::{BitBuffer, BitBufferMut};
+use vortex_mask::Mask;
 
 impl AtomicGroupByCardinalityPolicy {
     /// Share the observed reduction across workers and across grouping
@@ -196,6 +198,11 @@ pub(super) fn runs(
             return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
         }
     }
+    if aggs.is_empty()
+        && let Some(out) = distinct_runs(batch, keys, ctx)?
+    {
+        return Ok(Some(out));
+    }
     let starts = &mut scratch.starts;
     starts.clear();
     starts.resize(n, false);
@@ -255,6 +262,75 @@ pub(super) fn runs(
     }
     let first: Vec<_> = starts.set_indices().map(|i| i as u64).collect();
     emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
+}
+
+/// With no states to reduce, the last row represents the entire run.
+/// Pack each column directly and combine boundaries in batch coordinates.
+pub(super) fn distinct_runs(
+    batch: &ArrayRef,
+    keys: &[ArrayRef],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    for key in keys {
+        if !key.is::<Primitive>() || !key.dtype().is_int() || !key.all_valid(ctx)? {
+            return Ok(None);
+        }
+    }
+    let n = batch.len();
+    if n == 0 {
+        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+    }
+    let ends = keys
+        .iter()
+        .map(|key| {
+            let prim = key.as_::<Primitive>().into_owned();
+            match_each_integer_ptype!(prim.ptype(), |T| {
+                let input = prim.as_slice::<T>();
+                assert_eq!(input.len(), n);
+                let mut ends = BitBufferMut::collect_bool_multiversioned_in(
+                    n - 1,
+                    // SAFETY: n is nonzero and equals input.len(). The collector
+                    // calls the predicate only for i in 0..n - 1, so both i and
+                    // i + 1 are in bounds and the addition cannot overflow.
+                    |i| unsafe { input.get_unchecked(i) != input.get_unchecked(i + 1) },
+                    ctx.allocator().clone(),
+                );
+                ends.append_true();
+                ends.freeze()
+            })
+        })
+        .reduce(|a, b| a | b)
+        .expect("at least one grouping key");
+    let Mask::Values(mask) = Mask::from_buffer(ends) else {
+        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+    };
+    if !pays(n, mask.true_count(), keys.len(), 0) {
+        return singleton_groups(batch, keys.to_vec(), &[], ctx).map(Some);
+    }
+    // A contiguous suffix must release the input page too. All selected
+    // values are valid, so only the declared nullability needs to survive.
+    let fields = keys.iter().map(|key| {
+        let prim = key.as_::<Primitive>();
+        let values = filter_records(
+            prim.buffer_handle().as_host().clone(),
+            prim.ptype().byte_width(),
+            mask.selection(),
+            ctx.allocator(),
+        );
+        PrimitiveArray::from_byte_buffer(
+            values,
+            prim.ptype(),
+            Validity::from(key.dtype().nullability()),
+        )
+        .into_array()
+    });
+    let out = StructArray::try_new(
+        group_by_field_names(keys.len(), 0),
+        fields,
+        mask.true_count(),
+        Validity::NonNullable,
+    )?;
+    Ok(Some(out.into_array()))
 }
 
 pub(super) fn emit_runs(

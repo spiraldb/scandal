@@ -1,8 +1,10 @@
+use super::super::stream::{SAMPLE, Shape, shape};
 use super::*;
 use crate::plan::NullableSum;
 use vortex_array::arrays::{DecimalArray, VarBinArray};
 use vortex_array::dtype::DecimalDType;
 use vortex_array::stats::{Precision, Stat};
+use vortex_buffer::Buffer;
 use vortex_expr::{cast, col, gt, lit};
 
 fn reduce(keys: ArrayRef, scratch: &mut GroupScratch) -> VortexResult<StructArray> {
@@ -420,5 +422,137 @@ fn parking_on_the_first_dictionary_stops_key_evaluation() -> VortexResult<()> {
     );
     assert!(matches!(result, Err(None)));
     assert_eq!(calls, 1);
+    Ok(())
+}
+
+#[test]
+fn key_only_runs_match_sliced_nullable_tuples() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = (0..1030i64)
+        .map(|i| (i / 32, ((i / 9) % 3 != 0).then_some((i / 9) as i8)))
+        .collect::<Vec<_>>();
+    let a = PrimitiveArray::from_iter(rows.iter().map(|r| r.0))
+        .into_array()
+        .slice(3..1028)?;
+    let b = PrimitiveArray::from_option_iter(rows.iter().map(|r| r.1))
+        .into_array()
+        .slice(3..1028)?;
+    let batch = StructArray::from_fields(&[("a", a.clone()), ("b", b.clone())])?.into_array();
+    for mut keys in [vec![a.clone()], vec![a, b]] {
+        let mut expected = rows[3..1028].to_vec();
+        expected.dedup_by_key(|r| (r.0, (keys.len() == 2).then_some(r.1)));
+        let out = adaptive::runs(
+            &batch,
+            &mut keys,
+            &[],
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), expected.len());
+        for (col, key) in keys.iter().enumerate() {
+            assert_eq!(out.unmasked_field(col).dtype(), key.dtype());
+        }
+        for (i, (a, b)) in expected.into_iter().enumerate() {
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+                Scalar::from(a)
+            );
+            if keys.len() == 2 {
+                assert_eq!(
+                    out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+                    Scalar::from(b)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hashing_runs_requires_enough_recurring_keys() {
+    // Each long run occupies one sample stratum.
+    let rows = SAMPLE * 64;
+    let rare = |i: usize| (i / 64) % (SAMPLE - 1);
+    let frequent = shape(rows, 1, 0, |i| (i / 64) % 4);
+    assert!(matches!(shape(rows, 1, 0, rare), Shape::Runs));
+    // Ordered measures may require a single state per key even for one recurrence.
+    assert!(matches!(shape(rows, 1, 1, rare), Shape::RepeatedRuns));
+    assert!(matches!(frequent, Shape::RepeatedRuns));
+
+    // The sample sees few repeats, but the batch has 16,384 runs of 500 keys.
+    let scattered = shape(65_536, 1, 0, |i| (i / 4) % 500);
+    assert!(matches!(scattered, Shape::RepeatedRuns));
+}
+
+#[test]
+fn distinct_tuple_run_ends_cross_a_bitmap_word() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = (0..70i64)
+        .map(|i| (i / 11, (i / 7) as u8))
+        .collect::<Vec<_>>();
+    let a = PrimitiveArray::from_iter(rows.iter().map(|r| r.0))
+        .into_array()
+        .slice(3..68)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
+    let b = PrimitiveArray::from_iter(rows.iter().map(|r| r.1))
+        .into_array()
+        .slice(3..68)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
+    let batch = StructArray::from_fields(&[("a", a.clone()), ("b", b.clone())])?.into_array();
+    let out = adaptive::distinct_runs(&batch, &[a, b], &mut ctx)?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+    let mut expected = rows[3..68].to_vec();
+    expected.dedup();
+    assert_eq!(out.len(), expected.len());
+    for (i, (a, b)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+            Scalar::from(a)
+        );
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            Scalar::from(b)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn two_recurrences_of_a_hot_key_do_not_imply_a_small_domain() {
+    // Three separated strata share one key. All other four-row runs are unique.
+    let width = 480;
+    let decision = shape(SAMPLE * width, 1, 0, |i| match i / width {
+        0 | 64 | 128 => 0,
+        _ => i / 4,
+    });
+    assert!(matches!(decision, Shape::Runs));
+}
+
+#[test]
+fn distinct_suffix_releases_nullable_input_storage() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let values = Buffer::from_iter((0..4098i64).map(|i| (i - 4094).max(0)));
+    let valid = BoolArray::from_iter((0..4098).map(|i| i != 0 && i != 4097));
+    let key = PrimitiveArray::new(values, Validity::Array(valid.into_array()))
+        .into_array()
+        .slice(1..4097)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
+    assert!(matches!(key.validity()?, Validity::Array(_)));
+    let batch = StructArray::from_fields(&[("k", key.clone())])?.into_array();
+    let out = adaptive::distinct_runs(&batch, std::slice::from_ref(&key), &mut ctx)?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+    let field = out.unmasked_field(0);
+    assert_eq!(field.dtype(), key.dtype());
+    assert!(matches!(field.validity()?, Validity::AllValid));
+    let result = field.clone().execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(result.as_slice::<i64>(), &[0, 1, 2]);
+    assert!(result.buffer_handle().as_host().backing_capacity() < key.len() * size_of::<i64>());
     Ok(())
 }

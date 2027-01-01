@@ -2,6 +2,7 @@
 //! chooses a representation only. Every emitted boundary is checked again.
 use super::*;
 use rustc_hash::FxHashMap;
+use vortex_array::arrays::Primitive;
 
 pub(super) enum Shape {
     Runs,
@@ -34,17 +35,48 @@ pub(super) fn shape<T: Copy + Ord>(
     if equal > 0 && (sample.is_sorted() || sample.iter().rev().is_sorted()) {
         return Shape::Runs;
     }
-    let adjacent = sample.windows(2).filter(|p| p[0] == p[1]).count();
-    sample.sort_unstable();
-    let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
     if equal * 2 >= len {
-        // Only a recurrence after a different key can save a run.
-        return if duplicates > adjacent {
+        // Keep one observation per sampled run before counting recurrences.
+        let mut sampled = 1;
+        for i in 1..len {
+            if sample[i] != sample[sampled - 1] {
+                sample[sampled] = sample[i];
+                sampled += 1;
+            }
+        }
+        let runs_sample = &mut sample[..sampled];
+        runs_sample.sort_unstable();
+        let mut observed = 0;
+        let mut singletons = 0;
+        for group in runs_sample.chunk_by(|a, b| a == b) {
+            observed += 1;
+            singletons += usize::from(group.len() == 1);
+        }
+        if observed == sampled {
+            return Shape::Runs;
+        }
+        // We price hashing against bitmap filtering only for key-only grouping.
+        // Ordered measures may require a single state per recurring key.
+        if states != 0 {
+            return Shape::RepeatedRuns;
+        }
+        // Row zero starts a run unconditionally. A recurrence guarantees
+        // at least one interior sample from which to estimate transitions.
+        let interior = len - 1;
+        let changes = (n - 1) as u128 * (interior - equal) as u128 / interior as u128;
+        let runs = (1 + changes as usize).max(sampled);
+        // Good–Turing estimates the chance of a new key in the next run
+        // by the fraction of sampled runs whose key appeared only once.
+        let fresh = (runs - sampled) as u128 * singletons as u128 / sampled as u128;
+        let distinct = observed + fresh as usize;
+        return if adaptive::pays(runs, distinct, keys, states) {
             Shape::RepeatedRuns
         } else {
             Shape::Runs
         };
     }
+    sample.sort_unstable();
+    let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
     // At low occupancy the number of matching pairs scales quadratically
     // with sample size. Extrapolate only to decide whether to index.
     let matches = (duplicates as f64 * (n as f64 / len as f64).powi(2)) as usize;
@@ -103,6 +135,9 @@ pub(super) fn integer(
                 }
                 let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, ctx)?;
                 return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
+            }
+            Shape::Runs if aggs.is_empty() && key.is::<Primitive>() => {
+                return adaptive::distinct_runs(batch, std::slice::from_ref(key), ctx);
             }
             Shape::RepeatedRuns | Shape::Runs => {
                 // A sample cannot prove that a key occupies only one run.
