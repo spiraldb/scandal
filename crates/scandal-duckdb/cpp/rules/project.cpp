@@ -84,22 +84,21 @@ static bool PushOutputs(LogicalGet &get, const OutputSlots &slots) {
 // DuckDB inserts a projection to compress grouping keys. A list forwarded
 // solely to one reduction can carry the result through the same slot. Keep
 // key compression, filters and the outer aggregate where DuckDB put them.
-static void ProjectAggregateInputs(LogicalAggregate &aggregate, LogicalOperator &input) {
+static bool ProjectAggregateInputs(LogicalAggregate &aggregate, LogicalOperator &input) {
     OutputSlots slots;
     bool reduced = false;
     for (auto &expr : aggregate.groups) CollectInputs(expr, slots, reduced);
     for (auto &expr : aggregate.expressions) CollectInputs(expr, slots, reduced);
-    if (!reduced) return;
+    if (!reduced) return false;
     if (input.type == LogicalOperatorType::LOGICAL_GET) {
         auto &get = input.Cast<LogicalGet>();
-        if (is_table_scan(get.function) && get.bind_data && !has_ordinality(get)) PushOutputs(get, slots);
-        return;
+        return is_table_scan(get.function) && get.bind_data && !has_ordinality(get) && PushOutputs(get, slots);
     }
     if (input.type != LogicalOperatorType::LOGICAL_PROJECTION || input.children.size() != 1 ||
-        input.children[0]->type != LogicalOperatorType::LOGICAL_GET) return;
+        input.children[0]->type != LogicalOperatorType::LOGICAL_GET) return false;
     auto &project = input.Cast<LogicalProjection>();
     auto &get = input.children[0]->Cast<LogicalGet>();
-    if (!is_table_scan(get.function) || !get.bind_data || has_ordinality(get)) return;
+    if (!is_table_scan(get.function) || !get.bind_data || has_ordinality(get)) return false;
 
     // Count every reference, including ordered and filtered aggregate inputs.
     vector<idx_t> uses(project.expressions.size(), 0);
@@ -109,7 +108,7 @@ static void ProjectAggregateInputs(LogicalAggregate &aggregate, LogicalOperator 
         ExpressionIterator::VisitExpressionClass(**slot, ExpressionClass::BOUND_COLUMN_REF,
             [&](const Expression &e) { refs.push_back(e.Cast<BoundColumnRefExpression>().Binding()); });
         for (auto ref : refs) {
-            if (ref.table_index != project.table_index || ref.column_index >= uses.size()) return;
+            if (ref.table_index != project.table_index || ref.column_index >= uses.size()) return false;
             ++uses[ref.column_index];
             if (refs.size() == 1 && (*slot)->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
                 reductions[ref.column_index] = slot;
@@ -131,7 +130,7 @@ static void ProjectAggregateInputs(LogicalAggregate &aggregate, LogicalOperator 
             CollectInputs(source, slots, reduced);
         }
     }
-    if (!reduced || !PushOutputs(get, slots)) return;
+    if (!reduced || !PushOutputs(get, slots)) return false;
     for (idx_t i = 0; i < copies.size(); ++i) {
         if (!copies[i]) continue;
         auto &target = *reductions[i];
@@ -140,12 +139,12 @@ static void ProjectAggregateInputs(LogicalAggregate &aggregate, LogicalOperator 
         project.expressions[i] = std::move(copies[i]);
     }
     project.ResolveOperatorTypes();
+    return true;
 }
 
 void plan_projections(LogicalOperator &plan) {
-    if (plan.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && plan.children.size() == 1) {
-        ProjectAggregateInputs(plan.Cast<LogicalAggregate>(), *plan.children[0]);
-    }
+    if (plan.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && plan.children.size() == 1 &&
+        ProjectAggregateInputs(plan.Cast<LogicalAggregate>(), *plan.children[0])) return;
     for (auto &child : plan.children) plan_projections(*child);
     if (plan.type != LogicalOperatorType::LOGICAL_PROJECTION || plan.children.size() != 1 ||
         plan.children[0]->type != LogicalOperatorType::LOGICAL_GET) return;

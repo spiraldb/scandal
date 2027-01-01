@@ -233,6 +233,8 @@ Declines when:
 
 Matches computed `SELECT` expressions directly above a scan ([`project.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/project.cpp)), avoiding intermediate exports and evaluating expressions directly on encoded columns such as dictionaries ([Decoding](../internals/decoding.md)). DuckDB also pushes `strlen`, list `len` or `array_length`, widening integer casts, and struct fields per column even when other expressions stay in DuckDB.
 
+For variable-length lists of integers up to 64 bits, ScanDAL can return `list_count(v)` or `list_sum(v)` directly. It also sums the results of `list_transform(v, lambda x: x IS NOT NULL)` and comparisons of the form `x = 2` with an integer literal. An empty list has count zero and sum null. On a nonempty list of only nulls, the first predicate sums to zero and the comparison sums to null. DuckDB receives `BIGINT` counts and `HUGEINT` sums, so a surrounding division, cast or aggregate can keep its original semantics.
+
 ```text
 -- Four input columns
 Before: PROJECTION(customer, amount > 100) -> GET(orders)
@@ -242,7 +244,7 @@ After:  PROJECTION(expr_4, expr_5) -> GET(orders, SELECT projections: expr_4: $.
 Declines when:
 
 - Every `SELECT` item is a plain column reference.
-- Any expression uses a UDF, an unsupported built-in, checked integer arithmetic, division, or a fallible cast. Floating-point `+`, `-`, `*` on matching `FLOAT` or `DOUBLE` columns does push.
+- A UDF, an unsupported built-in, checked integer arithmetic, division, or a fallible cast prevents pushing the whole projection. Supported list reductions can still push below these expressions. Floating-point `+`, `-`, `*` on matching `FLOAT` or `DOUBLE` columns does push.
 
 ### Position joins
 

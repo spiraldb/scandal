@@ -279,6 +279,8 @@ Declines when:
 
 Matches a projection or a partial/single aggregate directly above `ScandalExec` with computed keys or arguments ([`rules/projection.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/projection.rs)). When `AggregatePushdownRule` declines a query such as a custom UDAF, `ScalarInputs` can still move computed arguments into `emit=project(...)`.
 
+When DataFusion casts a variable-length integer list to a list of doubles for `list_sum`, ScanDAL converts each element while adding it. It also recognizes sums of `list_transform` over the element's `IS NOT NULL` test or equality with an integer literal. Look for `scandal.list_reduce` in the scan expression. The sum skips nulls and returns null when there are no summands.
+
 ```sql
 SELECT status, custom_udaf(amount > 100) FROM orders GROUP BY 1;
 ```
