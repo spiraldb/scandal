@@ -383,7 +383,8 @@ In [`object-store.rs`](https://github.com/spiraldb/scandal/blob/develop/examples
 ```rust
 // A memory reservation can become available while every worker is asleep.
 let driver = Arc::clone(&readers);
-let wake_driver = tokio::spawn(async move {
+let mut wake_driver = JoinSet::new(); // Dropping the set aborts the task on every exit.
+wake_driver.spawn(async move {
     loop {
         let notified = reader_wake.notified();
         driver.spawn_readers();
@@ -426,7 +427,6 @@ let mut total = 0;
 while let Some(res) = tasks.join_next().await {
     total += res.map_err(|e| vortex_err!("{e}"))??;
 }
-wake_driver.abort();
 ```
 
 Each worker task loops until `Progress::Done` and returns its row count to the `JoinSet`. Yielding periodically keeps CPU-bound decoding from starving network tasks. Registering `progress.notified()` before `worker.step` closes the same lost-wakeup race as `Bell::count`. Calling `worker.handoff(None)` excludes asynchronous batch consumption from ScanDAL's host-cost estimate.

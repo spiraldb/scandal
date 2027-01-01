@@ -106,7 +106,8 @@ async fn main() -> VortexResult<()> {
 
     // A memory reservation can become available while every worker is asleep.
     let driver = Arc::clone(&readers);
-    let wake_driver = tokio::spawn(async move {
+    let mut wake_driver = JoinSet::new(); // Dropping the set aborts the task on every exit.
+    wake_driver.spawn(async move {
         loop {
             let notified = reader_wake.notified();
             driver.spawn_readers();
@@ -149,7 +150,6 @@ async fn main() -> VortexResult<()> {
     while let Some(res) = tasks.join_next().await {
         total += res.map_err(|e| vortex_err!("{e}"))??;
     }
-    wake_driver.abort();
     assert_eq!(total, 1_000);
     println!("total: {total} rows ({} reads)", readers.scan.stats().reads);
     Ok(())
