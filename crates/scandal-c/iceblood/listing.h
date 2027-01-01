@@ -20,7 +20,10 @@ local *ibsc_listing(ib_session *s, uint64_t max_conns) {
     local *h = calloc(1, sizeof(*h));
     if (!h) return NULL;
     h->listing = calloc(1, sizeof(listing));
-    if (!h->listing) {
+    h->name = strdup("s3-listing");
+    if (!h->listing || !h->name) {
+        free(h->listing);
+        free(h->name);
         free(h);
         return NULL;
     }
@@ -36,7 +39,10 @@ local *ibsc_listing(ib_session *s, uint64_t max_conns) {
 
 int32_t ibsc_add(local *h, const char *path, size_t len) {
     listing *l = h->listing;
-    if (!l || l->urls || l->len == SCANDAL_MAX_FILES || len < 5 ||
+    if (!l || h->cancelled || h->failed || l->urls) return -1;
+    // An omitted object would silently change the result.
+    h->failed = true;
+    if (l->len == SCANDAL_MAX_FILES || !path || len < 5 ||
         memcmp(path, "s3://", 5) || memchr(path, 0, len)) return -1;
     if (l->len == l->capacity) {
         size_t cap = l->capacity ? l->capacity * 2 : 1;
@@ -48,6 +54,7 @@ int32_t ibsc_add(local *h, const char *path, size_t len) {
     char *name = strndup(path, len);
     if (!name) return -1;
     l->objects[l->len++] = (scandal_object){.name = bytes(name)};
+    h->failed = false;
     return 0;
 }
 
@@ -58,7 +65,8 @@ static bool listing_load(local *h, size_t i, scandal_buffer *buf) {
     scandal_format *format = scandal_formats_of(l->session->formats, name);
     if (!format) return false;
     scandal_lookup *check = scandal_format_check(format, name, h->session, &h->error);
-    bool ready = check && scandal_lookup_question(check) == SCANDAL_READY;
+    bool ready = check && scandal_lookup_question(check) == SCANDAL_READY &&
+                 scandal_format_trailer(format);
     scandal_lookup_free(check);
     scandal_span first = scandal_span_trailer(i, l->sizes[i]);
     scandal_file *file = ready ? scandal_format_open(format, h->session, first, &h->error) : NULL;
@@ -74,15 +82,14 @@ static bool listing_load(local *h, size_t i, scandal_buffer *buf) {
 
 int32_t ibsc_finish(local *h) {
     listing *l = h->listing;
-    if (!l || !l->len || l->urls) return -1;
-    h->name = strdup("s3-listing");
+    if (!l || h->cancelled || h->failed || !l->len || l->urls) return -1;
+    h->failed = true;
     h->alignment = scandal_formats_max_alignment(l->session->formats);
     l->urls = calloc(l->len, sizeof(*l->urls));
     l->sizes = calloc(l->len, sizeof(*l->sizes));
     l->loads = calloc(l->len, sizeof(*l->loads));
     l->plans = calloc(l->len, sizeof(*l->plans));
-    if (!h->name || !l->urls || !l->sizes || !l->loads || !l->plans ||
-        !(h->builder = ibq_new()) || !remote_open(h)) return -1;
+    if (!l->urls || !l->sizes || !l->loads || !l->plans || !remote_open(h)) return -1;
     if (curl_multi_setopt(h->remote->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS,
                           (long)h->config.reads)) return -1;
     h->config.resources = (scandal_resources){
@@ -101,7 +108,9 @@ int32_t ibsc_finish(local *h) {
         if (buffers[i].release) buffers[i].release(buffers[i].owner);
     }
     free(buffers);
-    return ok ? 0 : -1;
+    if (!ok || !(h->builder = ibq_new())) return -1;
+    h->failed = false;
+    return 0;
 }
 
 // Drive all metadata dependencies on the same multi handle. Yield to Blood
@@ -143,6 +152,7 @@ int32_t ibsc_finish(local *h) { (void)h; return -1; }
 #endif
 
 static bool loading(local *h) {
+    if (h->cancelled || h->failed || h->error) return false;
 #ifdef IBSC_S3
     if (h->listing) return !h->plan && h->builder;
 #endif

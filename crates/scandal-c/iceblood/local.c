@@ -104,7 +104,7 @@ typedef struct {
     scandal_worker *worker;
     scandal_iceblood_vectors *vectors;
     counts stats;
-    bool cancelled, offer, rows_only, dictionaries_enabled, done;
+    bool cancelled, failed, offer, rows_only, dictionaries_enabled, done;
     int32_t mode;
     uint64_t row, rows, n, total_rows, whole;
     uint64_t dictionaries, dictionary_rows, dictionary_entries, dictionary_bytes, weighted_rows;
@@ -292,7 +292,8 @@ local *ibsc_open(ib_session *s, const char *path, size_t len) {
     scandal_lookup_free(check);
     if (!ready) goto fail;
 #ifdef IBSC_S3
-    if (h->remote && !remote_suffixes(h, &suffix)) goto fail;
+    if (h->remote && (!scandal_format_trailer(h->format) || !remote_suffixes(h, &suffix)))
+        goto fail;
 #endif
     scandal_span first = suffix.data ? scandal_span_trailer(0, h->size)
                                      : scandal_span_first(0, h->size, 1, h->config.resources.link);
@@ -365,6 +366,7 @@ int32_t ibsc_contains(local *h, size_t i, const uint8_t *literal, size_t len) {
 int32_t ibsc_text_bound(local *h, size_t i, int32_t descending, int32_t present,
                         const uint8_t *bytes, size_t len) {
     i = column(h, i);
+    if (!h->builder || h->cancelled || h->failed) return -1;
     return ibq_text_bound(h->builder, i, descending, present, bytes, len);
 }
 
@@ -425,7 +427,9 @@ static int64_t load_plan(local *h, bool schema) {
         switch (listing_step(h)) {
         case SCANDAL_IDLE: return -2;
         case SCANDAL_DONE: break;
-        default: return -1;
+        default:
+            h->failed = true;
+            return -1;
         }
     } else
 #endif
@@ -451,7 +455,7 @@ static int64_t load_plan(local *h, bool schema) {
 
 // Discovery uses a separate open handle. All fields share one metadata load.
 static bool discover(local *h) {
-    if (!h || h->cancelled || h->scan || h->error) return false;
+    if (!h || h->cancelled || h->failed || h->scan || h->error) return false;
     while (loading(h) && load_plan(h, true) == -2) {}
     return h->plan != NULL;
 }
@@ -482,7 +486,7 @@ static bool positions(local *h, const scandal_batch *batch) {
 }
 
 int64_t ibsc_next(local *h, uint64_t cap) {
-    if (h->cancelled || !cap) return -1;
+    if (h->cancelled || h->failed || h->error || !cap) return -1;
     if (h->done) return 0;
     if (loading(h)) return load_plan(h, false);
     if (!h->worker) return -1;
@@ -539,6 +543,7 @@ int32_t ibsc_first(local *h, uint64_t limit) {
 
 int32_t ibsc_topn(local *h, size_t i, int32_t descending, int32_t nulls_first, uint64_t want) {
     i = column(h, i);
+    if (!loading(h)) return -1;
     int32_t rc = ibq_topn(h->builder, i, descending, nulls_first, want);
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal topn=%d column=%zu descending=%d nulls_first=%d want=%lu file=%s\n",
@@ -579,6 +584,7 @@ uint64_t ibsc_whole(local *h) { return h->whole; }
 int32_t ibsc_total(local *h, size_t i, int64_t *high, uint64_t *low, uint64_t *count,
                    int64_t *min, int64_t *max) {
     i = column(h, i);
+    if (!h->done || h->mode != TOTALS) return -1;
     return ibq_total(h->builder, i, high, low, count, min, max);
 }
 
@@ -642,6 +648,7 @@ int32_t ibsc_ints(local *h, size_t i, int64_t *out, size_t cap) {
 }
 
 int32_t ibsc_dictionaries(local *h) {
+    if (!loading(h)) return -1;
     h->dictionaries_enabled = true;
     return 0;
 }
