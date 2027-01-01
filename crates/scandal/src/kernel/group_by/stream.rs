@@ -55,13 +55,18 @@ pub(super) fn shape<T: Copy + Ord>(
         if observed == sampled {
             return Shape::Runs;
         }
-        // Unsorted run partials can be illegal for ordered measures.
+        // We price hashing against bitmap filtering only for key-only grouping.
+        // Ordered measures may require a single state per recurring key.
         if states != 0 {
             return Shape::RepeatedRuns;
         }
+        // Row zero starts a run unconditionally. A recurrence guarantees
+        // at least one interior sample from which to estimate transitions.
+        let interior = len - 1;
+        let changes = (n - 1) as u128 * (interior - equal) as u128 / interior as u128;
+        let runs = (1 + changes as usize).max(sampled);
         // Good–Turing estimates the chance of a new key in the next run
         // by the fraction of sampled runs whose key appeared only once.
-        let runs = ((n as u128 * (len - equal) as u128 / len as u128) as usize).max(sampled);
         let fresh = (runs - sampled) as u128 * singletons as u128 / sampled as u128;
         let distinct = observed + fresh as usize;
         return if adaptive::pays(runs, distinct, keys, states) {
