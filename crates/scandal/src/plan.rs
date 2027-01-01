@@ -147,6 +147,14 @@ impl Cell<ZoneTable> {
     }
 }
 
+// An indexed projection is confined to an object even when its result
+// is local. Keep this state out of the ordinary read cell.
+struct Pin {
+    object: u32,
+    indexed: bool,
+    recipe: Option<crate::values::Recipe>,
+}
+
 enum CellInner<T> {
     Derived(
         OnceLock<Arc<T>>,
@@ -156,8 +164,7 @@ enum CellInner<T> {
     Read {
         inputs: Vec<Need>,
         parse: Parse<T>,
-        indexed: Option<u32>,
-        key: Option<Box<(u32, crate::values::Recipe)>>,
+        key: Option<Box<Pin>>,
     },
 }
 
@@ -228,7 +235,6 @@ impl<T: Send + Sync + 'static> Cell<T> {
         Self(Arc::new(CellInner::Read {
             inputs,
             parse: Box::new(parse),
-            indexed: None,
             key: None,
         }))
     }
@@ -333,11 +339,19 @@ impl<T: Send + Sync + 'static> Cell<T> {
         make(options).with_recipe(span.object, recipe)
     }
 
-    fn with_recipe(mut self, object: u32, recipe: crate::values::Recipe) -> Self {
+    fn with_recipe(self, object: u32, recipe: crate::values::Recipe) -> Self {
+        self.pin(Pin {
+            object,
+            indexed: false,
+            recipe: Some(recipe),
+        })
+    }
+
+    fn pin(mut self, pin: Pin) -> Self {
         let Some(CellInner::Read { key, .. }) = Arc::get_mut(&mut self.0) else {
             unreachable!("new read")
         };
-        *key = Some(Box::new((object, recipe)));
+        *key = Some(Box::new(pin));
         self
     }
 
@@ -418,16 +432,20 @@ pub trait AnyCell: sealed::Sealed + Any + Send + Sync {
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     fn recipe(&self) -> Option<(u32, &crate::values::Recipe)> {
         match self {
-            Self::Read { key, .. } => key.as_deref().map(|(object, recipe)| (*object, recipe)),
+            Self::Read { key, .. } => key
+                .as_ref()
+                .and_then(|pin| pin.recipe.as_ref().map(|recipe| (pin.object, recipe))),
             _ => None,
         }
     }
     fn requests(&self) -> (&[Need], Option<u32>) {
         match self {
             Self::Ready(_) | Self::Derived(..) => (&[], None),
-            Self::Read {
-                inputs, indexed, ..
-            } => (inputs, *indexed),
+            Self::Read { inputs, key, .. } => (
+                inputs,
+                key.as_ref()
+                    .and_then(|pin| pin.indexed.then_some(pin.object)),
+            ),
         }
     }
     fn ready(&self) -> Option<Value> {

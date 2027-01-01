@@ -1,7 +1,5 @@
 //! Auxiliary files whose interpretation is defined by a table protocol.
-use super::{
-    Cell, CellInner, FileFormat, Handles, Need, Plan, Requests, Span, Step, erase, sealed,
-};
+use super::{Cell, FileFormat, Handles, Need, Pin, Plan, Requests, Span, Step, erase, sealed};
 use crate::values::Recipe;
 use std::any::{Any, TypeId};
 use std::cmp::Ordering;
@@ -161,23 +159,24 @@ impl<I: Send + Sync + 'static> Indexed<I> {
                 0,
             )
         });
-        self.restrict(index).with_recipe(self.object, recipe)
+        index.pin(Pin {
+            object: self.object,
+            indexed: true,
+            recipe: Some(recipe),
+        })
     }
 
     /// The index can also be inspected before choosing a selection. Apply
     /// the same file restriction when this path populates the local slot.
     pub fn cell(&self) -> Cell<Arc<I>> {
-        self.restrict(Cell::read(self.binding.index.clone(), |index| {
+        Cell::read(self.binding.index.clone(), |index| {
             Ok(Step::Ready(index, 0))
-        }))
-    }
-
-    fn restrict<T>(&self, mut cell: Cell<T>) -> Cell<T> {
-        let Some(CellInner::Read { indexed, .. }) = Arc::get_mut(&mut cell.0) else {
-            unreachable!("new read")
-        };
-        *indexed = Some(self.object);
-        cell
+        })
+        .pin(Pin {
+            object: self.object,
+            indexed: true,
+            recipe: None,
+        })
     }
 }
 
