@@ -60,11 +60,7 @@ pub(super) fn decode(
                     && schema.columns().iter().all(|c| c.max_rep_level() == 0);
                 if !full && flat {
                     let index = Index::read(&mut input, bytes, schema.num_columns(), range)?;
-                    envelope.extend_from_slice(input.0);
-                    let opts = ParquetMetaDataOptions::default().with_schema(schema);
-                    let metadata =
-                        ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts))
-                            .ok()?;
+                    let metadata = finish(envelope, input, id, schema)?;
                     return Some((metadata, Some(index)));
                 }
                 let mut groups = Vec::new();
@@ -84,17 +80,30 @@ pub(super) fn decode(
                         })
                         .collect::<Option<_>>()?;
                 }
-                envelope.extend_from_slice(input.0);
-                let opts = ParquetMetaDataOptions::default().with_schema(schema);
-                let metadata =
-                    ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts))
-                        .ok()?;
+                let metadata = finish(envelope, input, id, schema)?;
                 return Some((metadata.into_builder().set_row_groups(groups).build(), None));
             }
             _ => input.skip(ty)?,
         }
     }
     None
+}
+
+fn finish(
+    mut envelope: Vec<u8>,
+    mut input: Compact<'_>,
+    mut id: i16,
+    schema: SchemaDescPtr,
+) -> Option<ParquetMetaData> {
+    // Compact requires increasing field IDs. A repeated row-group list would
+    // replace the groups we just decoded, so leave such files to parquet-rs.
+    let tail = input.0;
+    while let Some((_, ty)) = input.field(&mut id)? {
+        input.skip(ty)?;
+    }
+    envelope.extend_from_slice(tail);
+    let opts = ParquetMetaDataOptions::default().with_schema(schema);
+    ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts)).ok()
 }
 
 impl Compact<'_> {

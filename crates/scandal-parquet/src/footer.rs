@@ -61,7 +61,12 @@ impl Peer {
     }
 
     fn publish(&self, parsed: &Arc<Parsed>) {
-        if parsed.index.is_some() && parsed.schema.plain() {
+        if parsed.index.is_some()
+            && !self.borrow().is_some_and(|peer| {
+                Arc::ptr_eq(peer.schema.arrow_schema(), parsed.schema.arrow_schema())
+            })
+            && parsed.schema.plain()
+        {
             self.0.store(Arc::downgrade(parsed));
         }
     }
