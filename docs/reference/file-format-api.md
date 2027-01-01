@@ -200,17 +200,19 @@ ScanDAL folds a published float sum only when the host permits reassociation and
 
 Clone a `Cell` held with `Plan::holding` to share its resolved value across sibling columns or pages. Include `bytes` passed to `Plan::holding_bytes` in the opening cell's cache weight. Passing wrong bytes corrupts every later read served from that slice.
 
-[`Cell::derived(make)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) computes a resident value on demand. Clone the cell to share its slot. Concurrent callers may both run `make`. The slot publishes one result.
+[`Cell::derived(parent, options, make)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) takes an `Arc` to the parent. It calls `make(&parent, &options)` on demand. The function cannot capture. Store the cell alongside the cached parent and hand out clones to share its slot. Concurrent callers may both run `make`. The slot publishes one result.
 
 **Cross-scan reuse.**
 
 | Call | Parser inputs | Existing reader |
 | --- | --- | --- |
 | [`Cell::keyed_range`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, options, parse)` | `bytes, &options` | [`scandal-parquet/src/pages.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/pages.rs) |
-| [`Cell::keyed`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, options, parse)` | `(bytes, further_ranges), &options` | [`scandal-vortex/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/file.rs) |
+| [`Cell::keyed`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, options, parse)` | `(bytes, further_ranges), &options, intern` | [`scandal-vortex/src/file.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/file.rs) |
 | [`Cell::keyed_range_in`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)`(span, resident, options, parse)` | `bytes, &options, &allocator` | [`scandal-parquet/src/dictionary.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/dictionary.rs) |
 
 Pass a function item or a closure without captures. Options must implement `Ord + Hash + Send + Sync + 'static`. Use `()` for no options. For `Cell::keyed`, return `Step::More(Vec<Span>)` to request more bytes. ScanDAL reads every range from the initial object. `Cell::keyed_range_in` supplies the session allocator. Pass the exact bytes of `span` in `Some(bytes)` if already available, or `None` to read them.
+
+Use `intern.parse(bytes, parse)` inside `Cell::keyed` to share a value such as a schema across files. The function takes `&[u8]` and returns `Option<Arc<T>>`. It cannot capture. Reuse requires the same parser and identical bytes.
 
 [`values::Store`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/values.rs) shares results across scans when `Object::revision` is nonempty. It compares the object, revision, initial byte range, parser and result types, and the type and value of the options. Cached buffers keep their allocators alive.
 

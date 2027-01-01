@@ -1,6 +1,5 @@
 //! Offsets of flat column chunks in the compact footer.
 
-use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use parquet::file::metadata::{RowGroupMetaData, SortingColumn};
@@ -15,7 +14,6 @@ use super::groups::legacy;
 /// leaf. Keep its location in the compact footer until that leaf is named.
 pub(crate) struct Index {
     bytes: ByteBuffer,
-    schema: Range<usize>,
     pub rows: Vec<i64>,
     starts: Vec<u32>,
     pub order: Vec<Option<Vec<SortingColumn>>>,
@@ -29,16 +27,7 @@ pub(super) struct Column {
 }
 
 impl Index {
-    pub(super) fn schema_bytes(&self) -> &[u8] {
-        &self.bytes[self.schema.clone()]
-    }
-
-    pub(super) fn read(
-        input: &mut Compact<'_>,
-        bytes: &ByteBuffer,
-        width: usize,
-        schema: Range<usize>,
-    ) -> Option<Self> {
+    pub(super) fn read(input: &mut Compact<'_>, bytes: &ByteBuffer, width: usize) -> Option<Self> {
         let mut starts = Vec::new();
         let mut rows = Vec::new();
         let mut order = Vec::new();
@@ -75,7 +64,6 @@ impl Index {
         }
         Some(Self {
             bytes: bytes.clone(),
-            schema,
             rows,
             starts,
             order,

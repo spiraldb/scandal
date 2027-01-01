@@ -196,7 +196,7 @@ fn keyed_followups_stay_on_the_pinned_object_after_renumbering() -> VortexResult
     let mut files = objects(2);
     let mut reads = vec![];
     for object in [1, 0] {
-        let root = Cell::keyed(part(object, 0, 1), (), |(header, mut more), _| {
+        let root = Cell::keyed(part(object, 0, 1), (), |(header, mut more), _, _| {
             let Some(payload) = more.next() else {
                 return Ok(Step::More(vec![part(0, header[0].into(), 1)]));
             };

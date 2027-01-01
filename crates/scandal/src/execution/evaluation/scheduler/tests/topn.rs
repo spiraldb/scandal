@@ -1103,7 +1103,7 @@ fn nested_resident_bounds_rank_reads_and_keep_cross_file_ties() {
             &mut ExecutionCtx::new(crate::session::new_scan_session()),
         )
         .unwrap();
-        let cell = Cell::derived(move || Ok(bounds.clone()));
+        let cell = Cell::derived(Arc::new(bounds), (), |bounds, _| Ok(bounds.clone()));
         let file = Plan::concat(groups[0].dtype().clone(), groups).unwrap();
         files.push(
             Arc::new(file)

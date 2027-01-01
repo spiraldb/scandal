@@ -44,7 +44,7 @@ pub fn open(object: u32, table: &str, session: &VortexSession) -> Cell<Arc<Plan>
         offset: 0,
         len: DuckDbFileHeader::PREFIX_BYTES as u32,
     };
-    let catalog = Cell::keyed(prefix, (), |(bytes, inputs), _| {
+    let catalog = Cell::keyed(prefix, (), |(bytes, inputs), _, _| {
         let header = DuckDbFileHeader::parse_prefix(bytes)?;
         let store = MetadataBlockStore::with_header(header.clone());
         let mut inputs = inputs.map(Buffer::Read);

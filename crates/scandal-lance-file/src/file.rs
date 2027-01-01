@@ -225,7 +225,7 @@ fn footer<T: Send + Sync + 'static>(
     let session = session.clone();
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
-    let parsed = Cell::keyed(tail, len, |inputs, &len| parse(0, len, inputs));
+    let parsed = Cell::keyed(tail, len, |inputs, &len, _| parse(0, len, inputs));
     Cell::read(parsed, move |parsed| {
         let file = Arc::new(File {
             object,

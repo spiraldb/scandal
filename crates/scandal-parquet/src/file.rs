@@ -36,7 +36,7 @@ pub struct File {
     projection: Option<Projection>,
     /// Row groups that have rows.
     groups: Arc<[usize]>,
-    zones: Vec<OnceLock<Cell<ZoneTable>>>,
+    zones: Arc<[OnceLock<Cell<ZoneTable>>]>,
     row_ends: Arc<[u64]>,
 }
 
@@ -162,36 +162,22 @@ impl File {
         &self.footer.parsed
     }
 
-    pub(crate) fn new(footer: Arc<Footer>, selected: Option<&[usize]>) -> VortexResult<Arc<Self>> {
-        let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
-        let count = footer.index.as_ref().map_or_else(
-            || footer.metadata.num_row_groups(),
-            |index| index.rows.len(),
-        );
-        for ordinal in 0..count {
-            let n = u64::try_from(match &footer.index {
-                Some(index) => index.rows[ordinal],
-                None => footer.metadata.row_group(ordinal).num_rows(),
-            })
-            .map_err(|_| vortex_err!("negative Parquet row count"))?;
-            if n > 0 {
-                rows += n;
-                row_ends.push(rows);
-                groups.push(ordinal);
-            }
-        }
+    pub(crate) fn new(
+        footer: Arc<Footer>,
+        selected: Option<&[usize]>,
+        zones: Arc<[OnceLock<Cell<ZoneTable>>]>,
+    ) -> VortexResult<Arc<Self>> {
         let projection = selected.map(|s| Projection::new(&footer, s)).transpose()?;
         let dtype = match &projection {
             Some(p) => arrow_schema_to_vortex_dtype(&p.schema, &footer.session)?,
             None => footer.dtype.clone(),
         };
-        let row_ends: Arc<[u64]> = row_ends.into();
-        let groups: Arc<[usize]> = groups.into();
+
         Ok(Arc::new(File {
-            zones: vec![OnceLock::new(); footer.schema.arrow_schema().fields().len()],
+            zones,
+            groups: Arc::clone(&footer.groups),
+            row_ends: Arc::clone(&footer.row_ends),
             footer,
-            groups,
-            row_ends,
             dtype,
             projection,
         }))
@@ -300,11 +286,8 @@ impl File {
         Some(
             self.zones[field.0]
                 .get_or_init(|| {
-                    let ends = Arc::clone(&self.row_ends);
-                    let ordinals = Arc::clone(&self.groups);
-                    let footer = Arc::clone(&self.footer);
-                    Cell::derived(move || {
-                        stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
+                    Cell::derived(self.footer.statistics(), field, |footer, &field| {
+                        stats::groups(footer, field, Arc::clone(&footer.row_ends), &footer.groups)?
                             .ok_or_else(|| vortex_err!("missing column statistics"))
                     })
                 })

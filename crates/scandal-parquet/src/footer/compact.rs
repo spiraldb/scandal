@@ -18,6 +18,7 @@ impl<'a> Compact<'a> {
         self.0.split_off_first().copied()
     }
 
+    #[inline]
     fn unsigned(&mut self) -> Option<u64> {
         let mut value = 0;
         for shift in (0..64).step_by(7) {
@@ -35,6 +36,10 @@ impl<'a> Compact<'a> {
 
     #[inline]
     fn skip_integer(&mut self) -> Option<()> {
+        if *self.0.first()? < 128 {
+            self.0 = &self.0[1..];
+            return Some(());
+        }
         if let Some(&bytes) = self.0.first_chunk::<8>() {
             // The first clear continuation bit marks the last byte.
             let ends = !u64::from_le_bytes(bytes) & 0x8080_8080_8080_8080;
@@ -60,18 +65,18 @@ impl<'a> Compact<'a> {
     #[inline]
     pub fn field(&mut self, prev: &mut i16) -> Option<Option<(i16, u8)>> {
         let header = self.byte()?;
-        if header == 0 {
-            return Some(None);
-        }
-        let delta = header >> 4;
-        let id = if delta == 0 {
-            self.int()?.try_into().ok()?
+        let id = if header >= 16 {
+            prev.checked_add(i16::from(header >> 4))?
         } else {
-            prev.checked_add(delta.into())?
+            if header == 0 {
+                return Some(None);
+            }
+            let id = self.int()?.try_into().ok()?;
+            if id <= *prev {
+                return None;
+            }
+            id
         };
-        if id <= *prev {
-            return None;
-        }
         *prev = id;
         Some(Some((id, header & 15)))
     }

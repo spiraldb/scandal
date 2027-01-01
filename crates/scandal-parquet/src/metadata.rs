@@ -140,7 +140,7 @@ pub fn arrow_schema_to_vortex_dtype(
 #[derive(Clone, Debug)]
 pub struct ParquetSchemaMap {
     pub(crate) signed_decimal_bytes: bool,
-    pub(crate) parquet_schema: SchemaDescPtr,
+    parquet_schema: SchemaDescPtr,
     arrow_schema: SchemaRef,
     plain_dtype: Option<OnceLock<VortexResult<DType>>>,
     root_leaf_ranges: Arc<[Range<usize>]>,
@@ -191,14 +191,10 @@ impl ParquetSchemaMap {
             );
         }
 
-        let plain = arrow_schema.fields().iter().all(|field| {
-            field.extension_type_name().is_none()
-                && !field.data_type().is_nested()
-                && !matches!(
-                    field.data_type(),
-                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-                )
-        });
+        let plain = arrow_schema
+            .flattened_fields()
+            .iter()
+            .all(|field| field.extension_type_name().is_none());
         Ok(Self {
             signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
             parquet_schema: metadata.file_metadata().schema_descr_ptr(),
@@ -216,10 +212,15 @@ impl ParquetSchemaMap {
         self.plain_dtype.is_some()
     }
 
-    pub(crate) fn for_writer(&self, metadata: &ParquetMetaData) -> Self {
-        Self {
-            signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
-            ..self.clone()
+    pub(crate) fn for_writer(self: &Arc<Self>, metadata: &ParquetMetaData) -> Arc<Self> {
+        let signed_decimal_bytes = Self::writer_compares_signed_bytes(metadata);
+        if signed_decimal_bytes == self.signed_decimal_bytes {
+            Arc::clone(self)
+        } else {
+            Arc::new(Self {
+                signed_decimal_bytes,
+                ..(**self).clone()
+            })
         }
     }
 

@@ -10,6 +10,7 @@ license.workspace = true
 join-counts = ["scandal/counters"]
 
 [dependencies]
+arc-swap.workspace = true
 flatbuffers.workspace = true
 prost.workspace = true
 scandal = { path = "../scandal" }

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use scandal::plan::{Plan, Span};
+use scandal::plan::{FieldOrdinal, Plan, Span};
 use scandal::seam::{Load, Object, load};
 use scandal::session::new_scan_session;
 use scandal::values::Store;
@@ -186,7 +186,9 @@ fn repeated_footer_lists_defer_to_parquet_rs() {
             repeated.push(0);
             let bytes = ByteBuffer::from(repeated);
             for full in [false, true] {
-                assert!(groups::decode(&bytes, full).is_none());
+                assert!(
+                    groups::decode(&bytes, full, &scandal::plan::Interner::default()).is_none()
+                );
             }
             assert_eq!(groups::legacy(&bytes).unwrap().num_row_groups(), count);
         }
@@ -252,5 +254,52 @@ fn cached_footer_respects_the_current_extension_registry() {
     let bare = VortexSession::empty();
     let cold = read(&bare, None);
     assert_ne!(cold, date);
-    assert_eq!(read(&bare, Some(store)), cold);
+    assert_eq!(read(&bare, Some(Arc::clone(&store))), cold);
+    scandal::session::register_scan_plugins(&bare);
+    assert_eq!(read(&bare, Some(store)), date);
+}
+
+#[test]
+fn warm_scans_reuse_statistics_and_equal_schema_bytes() {
+    let session = new_scan_session();
+    let store = Store::new(1 << 20);
+    let mut reads = 0;
+    let mut scan = |id, bytes: &Bytes| {
+        let root = super::open(0, bytes.len() as u64, &session);
+        let plan = Load::new(
+            &root,
+            &session,
+            &[Object {
+                name: vec![id],
+                revision: vec![1],
+            }],
+        )
+        .with_store(
+            Some(Arc::clone(&store)),
+            scandal::scan::LinkEstimate::LOCAL_DISK,
+            Arc::new(|| 0),
+            Default::default(),
+        )
+        .run(
+            |_| {
+                reads += 1;
+                Ok(ByteBuffer::from(bytes.clone()))
+            },
+            || unreachable!(),
+        )
+        .unwrap();
+        plan.resident_zones(FieldOrdinal(0), &session).unwrap()
+    };
+    groups::FOOTERS.set(0);
+    groups::SCHEMAS.set(0);
+    let first = write(&batch("x"), "a", "other");
+    let zones = scan(0, &first);
+    assert!(Arc::ptr_eq(&zones, &scan(0, &first)));
+    assert_eq!((groups::FOOTERS.get(), groups::SCHEMAS.get()), (1, 1));
+    let second = write(&batch("x"), "b", "other");
+    assert!(!Arc::ptr_eq(&zones, &scan(1, &second)));
+    assert_eq!(
+        (groups::FOOTERS.get(), groups::SCHEMAS.get(), reads),
+        (2, 1, 2)
+    );
 }

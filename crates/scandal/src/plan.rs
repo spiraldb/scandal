@@ -81,6 +81,8 @@ mod objects;
 pub use objects::Object;
 mod dict;
 mod inputs;
+mod interner;
+pub use interner::Interner;
 mod validity;
 pub(crate) use crate::condition::Dictionary;
 
@@ -294,14 +296,14 @@ impl<T: Send + Sync + 'static> Cell<T> {
     pub fn keyed<O, F>(span: Span, options: O, parse: F) -> Self
     where
         O: Ord + Hash + Send + Sync + 'static,
-        F: Fn(Bound<'_, (Span, Vec<Span>)>, &O) -> VortexResult<Step<T, Vec<Span>>>
+        F: Fn(Bound<'_, (Span, Vec<Span>)>, &O, Interner<'_>) -> VortexResult<Step<T, Vec<Span>>>
             + Send
             + Sync
             + 'static,
     {
         Self::pinned::<F, _>(span, options, |opts| {
-            Self::read((span, Vec::<Span>::new()), move |args| {
-                let mut step = parse(args, &opts)?;
+            Self::bind((span, Vec::<Span>::new()), move |args, session| {
+                let mut step = parse(args, &opts, Interner(session))?;
                 if let Step::More(ranges) = &mut step {
                     for range in ranges {
                         range.object = span.object;
@@ -331,11 +333,23 @@ impl<T: Send + Sync + 'static> Cell<T> {
         self
     }
 
-    /// Compute a resident value lazily. Only clones of this cell share its slot.
-    pub fn derived(make: impl Fn() -> VortexResult<T> + Send + Sync + 'static) -> Self {
+    /// Compute a resident value once from its parent and explicit options.
+    /// Keep the cell alongside the parent and hand out clones.
+    pub fn derived<P, O, F>(parent: Arc<P>, options: O, make: F) -> Self
+    where
+        P: Send + Sync + 'static,
+        O: Send + Sync + 'static,
+        F: Fn(&P, &O) -> VortexResult<T> + Send + Sync + 'static,
+    {
+        const {
+            assert!(
+                size_of::<F>() == 0,
+                "pass captured state as derived options"
+            )
+        }
         Self(Arc::new(CellInner::Derived(
             OnceLock::new(),
-            Box::new(make),
+            Box::new(move || make(&parent, &options)),
         )))
     }
 

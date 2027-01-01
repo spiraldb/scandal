@@ -16,7 +16,19 @@ use vortex_buffer::ByteBuffer;
 use super::compact::{BINARY, Compact, FALSE, I16, I32, I64, LIST, STRUCT, TRUE};
 use super::index::Index;
 
-pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData, Option<Index>)> {
+#[cfg(test)]
+thread_local! {
+    pub(super) static FOOTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SCHEMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn decode(
+    bytes: &ByteBuffer,
+    full: bool,
+    intern: &scandal::plan::Interner<'_>,
+) -> Option<(ParquetMetaData, Option<Index>)> {
+    #[cfg(test)]
+    FOOTERS.set(FOOTERS.get() + 1);
     let mut input = Compact(bytes);
     let mut id = 0;
     // Keep the file envelope, replacing the two lists already decoded
@@ -32,12 +44,21 @@ pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData,
                 let offset = bytes.len() - input.0.len();
                 input.skip(LIST)?;
                 let range = offset..bytes.len() - input.0.len();
-                let descriptor = ParquetMetaDataReader::decode_schema(bytes).ok()?;
-                schema = Some((descriptor, range));
+                let descriptor = intern.parse(&bytes[range], |list| {
+                    #[cfg(test)]
+                    SCHEMAS.set(SCHEMAS.get() + 1);
+                    // parquet-rs expects the field header of FileMetaData.schema
+                    // (field 2, LIST), and stops at the end of the list.
+                    let mut field = Vec::with_capacity(list.len() + 1);
+                    field.push((2 << 4) | LIST);
+                    field.extend_from_slice(list);
+                    ParquetMetaDataReader::decode_schema(&field).ok()
+                })?;
+                schema = Some(descriptor);
                 start = input.0;
             }
             (4, LIST) => {
-                let (schema, range) = schema?;
+                let schema = schema?;
                 envelope.extend_from_slice(&start[..start.len() - input.0.len()]);
                 envelope.push(STRUCT);
                 let flat = schema
@@ -47,7 +68,7 @@ pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData,
                     .all(|t| t.is_primitive())
                     && schema.columns().iter().all(|c| c.max_rep_level() == 0);
                 if !full && flat {
-                    let index = Index::read(&mut input, bytes, schema.num_columns(), range)?;
+                    let index = Index::read(&mut input, bytes, schema.num_columns())?;
                     let metadata = finish(envelope, input, id, schema)?;
                     return Some((metadata, Some(index)));
                 }
