@@ -368,10 +368,9 @@ int64_t ibsc_next(local *h, uint64_t cap) {
                 scandal_batch_free(batch);
                 return -1;
             }
-            size_t width = h->mode == GROUPED ? 2 : h->columns;
-            bool projected = h->mode == PROJECT || h->mode == DISTINCT;
-            h->vectors = ibq_vectors(projected ? h->builder : NULL, batch, width,
-                projected && h->dictionaries_enabled, &h->error);
+            // Grouped output appends COUNT(*) after the projected keys.
+            size_t width = h->columns + (h->mode == GROUPED);
+            h->vectors = ibq_vectors(h->builder, batch, width, h->dictionaries_enabled, &h->error);
             if (!h->vectors) return -1;
             if (!h->views) h->views = calloc(width, sizeof(*h->views));
             if (!h->views && width) return -1;
@@ -413,7 +412,7 @@ int32_t ibsc_request(local *h, int32_t rows_only) {
 int32_t ibsc_group(local *h, int32_t distinct) {
     if (!h->load || h->offer || h->place_slot || h->mode != PROJECT) return -1;
     if (distinct != 0 && distinct != 1) return -1;
-    if (!h->columns || (!distinct && h->columns != 1)) return -1;
+    if (!h->columns || (!distinct && h->columns == SIZE_MAX)) return -1;
     h->mode = distinct ? DISTINCT : GROUPED;
     return 0;
 }
@@ -514,8 +513,8 @@ int64_t ibsc_codes(local *h, size_t i) {
 }
 
 int64_t ibsc_weights(local *h, uint64_t *counts, size_t n) {
-    if (h->mode != GROUPED || !n || n != h->n || h->views[1].kind != 4) return -1;
-    memcpy(counts, h->views[1].values + h->row * sizeof(*counts), n * sizeof(*counts));
+    if (h->mode != GROUPED || !n || n != h->n || h->views[h->columns].kind != 4) return -1;
+    memcpy(counts, h->views[h->columns].values + h->row * sizeof(*counts), n * sizeof(*counts));
     uint64_t sum = 0;
     for (size_t i = 0; i < n; ++i) {
         if (counts[i] > INT64_MAX - sum) return -1;

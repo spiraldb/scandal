@@ -167,7 +167,6 @@ impl Builder {
                     "grouping requires keys and all rows"
                 );
                 if mode == 2 {
-                    vortex_ensure!(values.len() == 1, "expected one weighted group key");
                     measures.push(scandal_agg_request::default());
                 }
                 inputs = values
