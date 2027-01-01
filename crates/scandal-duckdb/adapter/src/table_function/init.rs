@@ -18,7 +18,6 @@ use scandal::plan::UnnestSpec;
 use tracing::debug;
 #[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;
-use vortex::aggregate_fn::combined::Combined;
 use vortex::aggregate_fn::fns::sum_v2::SumV2;
 #[cfg(feature = "_extension")]
 use vortex::array::ArrayRef;
@@ -46,7 +45,6 @@ use vortex::scalar::Scalar;
 #[cfg(feature = "_extension")]
 use vortex_utils::aliases::hash_map::HashMap;
 
-use crate::convert::integer_mean::IntegerMean;
 use crate::cpp::DUCKDB_TYPE;
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::LogicalTypeRef;
@@ -135,8 +133,7 @@ pub(crate) fn write_aggregates(
 }
 
 pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
-    request.func().is::<Combined<IntegerMean>>()
-        || (request.func().is::<SumV2>() && request.input_dtype().is_boolean())
+    request.func().is::<SumV2>() && request.input_dtype().is_boolean()
 }
 
 pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
@@ -418,7 +415,10 @@ pub fn build_partials(
         let column: usize = projection_id.as_();
         let input = optimize_and_bind(fields[column].expression(), scope)?;
         let request = aggregate.bind(input);
-        partials.push((field_pos, request.func().accumulator(&request.input_dtype())?));
+        partials.push((
+            field_pos,
+            request.func().accumulator(&request.input_dtype())?,
+        ));
     }
     Ok(partials)
 }

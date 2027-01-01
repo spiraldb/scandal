@@ -256,7 +256,9 @@ impl AggRequest {
 
     pub fn permits_reordered_partials(&self) -> bool {
         match self.reduction() {
-            Reduction::Other => false,
+            Reduction::Other => self
+                .components()
+                .is_some_and(|children| children.iter().all(Self::permits_reordered_partials)),
             Reduction::Sum(kind) => {
                 self.allows_float_reassociation()
                     || !matches!(kind, SumKind::Mean { .. }) && self.exact_sum(kind)
@@ -269,6 +271,9 @@ impl AggRequest {
     pub(crate) fn permits_concatenated_partials(&self) -> bool {
         match self.reduction() {
             Reduction::Sum(kind) => self.allows_float_reassociation() || self.exact_sum(kind),
+            Reduction::Other if let Some(children) = self.components() => {
+                children.iter().all(Self::permits_concatenated_partials)
+            }
             _ => self.partial_dtype().is_some(),
         }
     }
