@@ -801,13 +801,21 @@ mod grouped_tests {
     use vortex_array::validity::Validity;
 
     #[test]
-    fn incomplete_order_cuts_the_proving_batch_and_keeps_tied_counts() {
+    fn incomplete_order_detaches_sparse_dictionary_and_keeps_tied_counts() {
+        let discarded = "z".repeat(1 << 16);
+        let entries = [discarded.as_str(), "one", "two", "three", "four"];
+        let phrases = DictArray::try_new(
+            PrimitiveArray::from_iter([0u8, 1, 2, 3, 4]).into_array(),
+            VarBinViewArray::from_iter_str(entries).into_array(),
+        )
+        .unwrap()
+        .into_array();
         let batch = StructArray::try_new(
             ["a", "b", "count"].into(),
             vec![
                 PrimitiveArray::from_option_iter([Some(3i32), None, Some(1), Some(1), None])
                     .into_array(),
-                PrimitiveArray::from_iter([0i32, 1, 2, 3, 4]).into_array(),
+                phrases,
                 PrimitiveArray::from_iter([11u64, 12, 13, 14, 15]).into_array(),
             ],
             5,
@@ -849,6 +857,15 @@ mod grouped_tests {
                     .execute::<PrimitiveArray>(&mut ctx)
                     .unwrap();
                 assert_eq!(counts.as_slice::<u64>(), &expected);
+                let strings = kept.unmasked_field(1);
+                assert!(crate::decode::backing::sizes(strings).1 < discarded.len());
+                for (row, count) in expected.into_iter().enumerate() {
+                    let value = strings.execute_scalar(row, &mut ctx).unwrap();
+                    assert_eq!(
+                        value.as_utf8().value().unwrap().as_str(),
+                        entries[count as usize - 11]
+                    );
+                }
             }
         }
     }
