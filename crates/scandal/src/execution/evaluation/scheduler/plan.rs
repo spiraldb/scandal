@@ -206,10 +206,32 @@ impl Program {
         node: &Arc<Plan>,
         mut scope: Scope,
         base: u64,
-        parent: Option<Arc<catalog::Catalog>>,
+        parent: Option<(&Arc<catalog::Catalog>, usize)>,
         rank: bool,
         groups: &mut Vec<Group>,
     ) -> VortexResult<()> {
+        // Without a catalog bound the file must rank its own strips. Probe
+        // only the resident leading key and reuse it when descending.
+        let mut leading = None;
+        if let Some((catalog, i)) = parent
+            && node.is_dense()
+            && !node.child_objects()
+            && !catalog
+                .ancestors()
+                .any(|c| c.keys.first().is_some_and(Option::is_some))
+        {
+            if rank {
+                let path = &self.query.columns[self.order[0].col].path;
+                leading = node
+                    .zone_cells(path, false)
+                    .find_map(|(_, cell)| cell.ready()?.downcast::<ZoneTable>().ok());
+            }
+            if leading.is_none() {
+                groups.push((Some(i), base..base + node.rows(), 0, catalog.clone()));
+                return Ok(());
+            }
+        }
+        let parent = parent.map(|(catalog, _)| catalog.clone());
         let Shape::Concat { row_ends, children } = node.shape() else {
             groups.push((
                 None,
@@ -249,7 +271,10 @@ impl Program {
                 }
             }
         }
-        for k in &self.order {
+        if leading.is_some() {
+            catalog.keys.push(leading);
+        }
+        for k in &self.order[catalog.keys.len()..] {
             catalog.keys.push(
                 node.zone_cells(&self.query.columns[k.col].path, false)
                     .find_map(|(_, cell)| self.table(&cell, &at)),
@@ -269,14 +294,12 @@ impl Program {
             if let Children::Resident(parts) = children
                 && let part = &parts[i]
                 && matches!(part.shape(), Shape::Concat { .. })
-                // A resident child may supply rank bounds absent from its parent.
-                && (rank || !part.is_dense() || part.child_objects())
             {
                 self.visit(
                     part,
                     Scope::below(&scope),
                     rows.start,
-                    Some(catalog.clone()),
+                    Some((&catalog, i)),
                     rank,
                     groups,
                 )?;
