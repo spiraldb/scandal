@@ -1,4 +1,4 @@
-//! Combine disjoint pieces of a selection without expanding a bitmap into runs.
+//! Combine selections while preserving packed bitmaps.
 use smallvec::SmallVec;
 use vortex_buffer::BitBufferMut;
 use vortex_mask::{AllOr, Mask};
@@ -6,6 +6,19 @@ use vortex_mask::{AllOr, Mask};
 use super::{RowSet, RowSetRepr};
 
 impl RowSet {
+    /// Keep untested rows and the hits among tested rows. The caller must
+    /// supply hits drawn from `tested`. The live set may have narrowed since
+    /// testing began, so only an exact match can adopt the result directly.
+    pub fn retain_hits(&self, tested: &Self, hits: Self) -> Self {
+        if hits.len() == tested.len() {
+            self.clone()
+        } else if self == tested {
+            hits
+        } else {
+            self.difference(&tested.difference(&hits))
+        }
+    }
+
     /// Union of selections, optimized for successive pieces of a scan.
     /// Keep packed inputs packed when the gaps also fit in bitmap space.
     pub fn union_all(sets: impl IntoIterator<Item = Self>) -> Self {
