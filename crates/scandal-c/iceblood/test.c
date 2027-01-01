@@ -202,12 +202,12 @@ int main(int argc, char **argv) {
     // still yields filtered slices, as does an ineligible filtered sum.
     const uint64_t survivors = stats[3];
     const uint8_t empty[] = "eq col 12:SearchPhrase str 0:";
-    enum { NO_INPUT, PHRASE_INPUT, NO_MATCH, DECLINE, FILTERED_SUM };
-    for (int mode = NO_INPUT; mode <= FILTERED_SUM; ++mode) {
+    enum { NO_INPUT, PHRASE_INPUT, NO_MATCH, DECLINE, TEXT_SUM };
+    for (int mode = NO_INPUT; mode <= TEXT_SUM; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
         assert(h);
-        if (mode == FILTERED_SUM)
-            assert(!ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
+        if (mode == TEXT_SUM)
+            assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
         else if (mode == DECLINE)
             assert(!ibsc_project(h, (const uint8_t *)"size", 4, projection, sizeof(projection) - 1));
         else if (mode == PHRASE_INPUT)
@@ -219,14 +219,14 @@ int main(int argc, char **argv) {
         else
             assert(!ibsc_filter(h, filter, sizeof(filter) - 1));
         if (mode == NO_MATCH) assert(!ibsc_filter(h, empty, sizeof(empty) - 1));
-        assert(!ibsc_request(h, mode != FILTERED_SUM));
+        assert(!ibsc_request(h, mode != TEXT_SUM));
         while ((n = ibsc_next(h, 127)) == -2) {}
-        if (mode != FILTERED_SUM) {
+        if (mode != TEXT_SUM) {
             assert(n == -3 && ibsc_whole(h) == rows);
             assert(!ibsc_answer(h, mode != DECLINE));
             while ((n = ibsc_next(h, 127)) == -2) {}
         }
-        if (mode == DECLINE || mode == FILTERED_SUM) {
+        if (mode == DECLINE || mode == TEXT_SUM) {
             uint64_t emitted_rows = 0, emitted_bytes = 0;
             while (n) {
                 if (n != -2) {

@@ -114,52 +114,46 @@ impl Builder {
                     .encode_to_vec();
                 query.emit.projection = projection.as_slice().into();
             }
-            1 if self.rows_only => {
+            1 => {
                 vortex_ensure!(
                     matches!(self.wanted, Wanted::All) && self.selection.is_none(),
                     "unexpected row selection for totals"
                 );
                 query.emit.kind = SCANDAL_AGGREGATE;
+                // A nullable measure cannot tell us how many rows passed the filter.
                 measures.push(scandal_agg_request::default());
-            }
-            1 => {
-                vortex_ensure!(
-                    filter.is_empty()
-                        && matches!(self.wanted, Wanted::All)
-                        && self.selection.is_none(),
-                    "totals require all rows"
-                );
-                count = Count
-                    .bind(Default::default())
-                    .serialize_proto()?
-                    .encode_to_vec();
-                sum = IntegerSum
-                    .bind(SumWidth::Wide)
-                    .serialize_proto()?
-                    .encode_to_vec();
-                inputs = values
-                    .iter()
-                    .map(|n| n.serialize_proto().map(|e| e.encode_to_vec()))
-                    .collect::<VortexResult<Vec<_>>>()?;
-                for ((input, only_count), wire) in
-                    inputs.iter().zip(&self.counted).zip(&self.projections)
-                {
-                    if wire == b"skip" {
-                        continue;
-                    }
-                    let mut measure = scandal_agg_request {
-                        input: input.as_slice().into(),
-                        function: count.as_slice().into(),
-                        accept_reordered: 0,
-                    };
-                    measures.push(measure);
-                    if !only_count {
-                        measure.function = sum.as_slice().into();
+                if !self.rows_only {
+                    count = Count
+                        .bind(Default::default())
+                        .serialize_proto()?
+                        .encode_to_vec();
+                    sum = IntegerSum
+                        .bind(SumWidth::Wide)
+                        .serialize_proto()?
+                        .encode_to_vec();
+                    inputs = values
+                        .iter()
+                        .map(|n| n.serialize_proto().map(|e| e.encode_to_vec()))
+                        .collect::<VortexResult<Vec<_>>>()?;
+                    for ((input, only_count), wire) in
+                        inputs.iter().zip(&self.counted).zip(&self.projections)
+                    {
+                        if wire == b"skip" {
+                            continue;
+                        }
+                        let mut measure = scandal_agg_request {
+                            input: input.as_slice().into(),
+                            function: count.as_slice().into(),
+                            accept_reordered: 0,
+                        };
                         measures.push(measure);
+                        if !only_count {
+                            measure.function = sum.as_slice().into();
+                            measures.push(measure);
+                        }
                     }
+                    vortex_ensure!(measures.len() > 1, "missing total measures");
                 }
-                vortex_ensure!(!measures.is_empty(), "missing total measures");
-                query.emit.kind = SCANDAL_AGGREGATE;
             }
             2 | 3 => {
                 vortex_ensure!(
@@ -244,17 +238,17 @@ impl Builder {
         // SAFETY: success transfers one owned scalar batch.
         let (batch, mut ctx) = unsafe { take(result) }.into_parts();
         let fields = batch.array.execute::<StructArray>(&mut ctx)?;
+        *whole = fields
+            .unmasked_field(0)
+            .execute_scalar(0, &mut ctx)?
+            .as_primitive()
+            .as_::<u64>()
+            .ok_or_else(|| vortex_err!("missing row count"))?;
         if self.rows_only {
-            *whole = fields
-                .unmasked_field(0)
-                .execute_scalar(0, &mut ctx)?
-                .as_primitive()
-                .as_::<u64>()
-                .ok_or_else(|| vortex_err!("missing row count"))?;
             self.sums.resize(self.projections.len(), (0, 0));
             return Ok(());
         }
-        let mut i = 0;
+        let mut i = 1;
         for (&only_count, wire) in self.counted.iter().zip(&self.projections) {
             if wire == b"skip" {
                 self.sums.push((0, 0));

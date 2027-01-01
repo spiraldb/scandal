@@ -144,7 +144,7 @@ impl Builder {
         if rows_only {
             return true;
         }
-        if !self.filters.is_empty() || self.projections.iter().all(|wire| wire == b"skip") {
+        if self.projections.iter().all(|wire| wire == b"skip") {
             return false;
         }
         self.values(schema).is_ok_and(|values| {
