@@ -32,6 +32,7 @@ namespace {
 
 struct RewrittenUnnest {
     TableIndex unnest_index;
+    idx_t unnest_slot;
     TableIndex get_table_index;
     ProjectionIndex get_col_idx;
     idx_t storage_idx;
@@ -68,7 +69,7 @@ private:
 
 ColumnBinding MapRewrittenBinding(ColumnBinding binding, const vector<RewrittenUnnest> &rewritten) {
     for (const auto &r : rewritten) {
-        if (binding.table_index == r.unnest_index && binding.column_index == 0) {
+        if (binding.table_index == r.unnest_index && binding.column_index == r.unnest_slot) {
             return ColumnBinding(r.get_table_index, r.get_col_idx);
         }
     }
@@ -88,7 +89,7 @@ protected:
     unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *) override {
         const auto binding = expr.Binding();
         for (const auto &r : rewritten_) {
-            if (binding.table_index == r.unnest_index && binding.column_index == 0) {
+            if (binding.table_index == r.unnest_index && binding.column_index == r.unnest_slot) {
                 return make_uniq<BoundColumnRefExpression>(expr.GetAlias(),
                                                            r.elem_type,
                                                            ColumnBinding(r.get_table_index, r.get_col_idx),
@@ -306,33 +307,11 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
 
     if (op->type == LOGICAL_UNNEST && op->children.size() == 1) {
         auto &unnest = op->Cast<LogicalUnnest>();
-        if (unnest.expressions.size() != 1 ||
-            unnest.expressions[0]->GetExpressionType() != ExpressionType::BOUND_UNNEST) {
-            return op;
-        }
-
-        // Views leave pass-through projections between UNNEST and its scan.
-        // Every alias of the list must be consumed solely by the next link.
         auto *source = unnest.children[0].get();
-        auto *value = unnest.expressions[0]->Cast<BoundUnnestExpression>().Child().get();
-        vector<BoundColumnRefExpression *> aliases;
         while (IsPassThrough(*source)) {
-            auto &proj = source->Cast<LogicalProjection>();
-            if (value->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-                return op;
-            }
-            auto &ref = value->Cast<BoundColumnRefExpression>();
-            const auto slot = ref.Binding();
-            if (ref.Depth() != 0 || slot.table_index != proj.table_index ||
-                slot.column_index >= proj.expressions.size() || use_counts.CountFor(slot) != 1 ||
-                std::find(exposed_bindings.begin(), exposed_bindings.end(), slot) != exposed_bindings.end()) {
-                return op;
-            }
-            aliases.push_back(&ref);
-            value = proj.expressions[slot.column_index].get();
-            source = proj.children[0].get();
+            source = source->children[0].get();
         }
-        if (source->type != LOGICAL_GET) {
+        if (source->type != LOGICAL_GET || unnest.expressions.empty()) {
             return op;
         }
         auto &get = source->Cast<LogicalGet>();
@@ -340,7 +319,6 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
             get.table_filters.HasMultiColumnFilters()) {
             return op;
         }
-
         const auto &col_ids = get.GetColumnIds();
         for (const auto &cid : col_ids) {
             if (cid.HasPrimaryIndex() &&
@@ -349,65 +327,85 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
             }
         }
 
-        const auto &bound_unnest = unnest.expressions[0]->Cast<BoundUnnestExpression>();
-        if (!aliases.empty() && !duckdb_vx_scan_rows(table_scan_ffi_bind(get.bind_data.get()))) {
-            return op;
-        }
-        if (value->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
-            return op;
-        }
-        auto &col_ref = value->Cast<BoundColumnRefExpression>();
-        if (col_ref.Depth() != 0 || col_ref.Binding().table_index != get.table_index ||
-            use_counts.CountFor(col_ref.Binding()) != 1 ||
-            std::find(exposed_bindings.begin(), exposed_bindings.end(), col_ref.Binding()) !=
-                exposed_bindings.end()) {
-            return op;
-        }
-
-        const idx_t col_ids_idx = col_ref.Binding().column_index;
-        if (col_ids_idx >= col_ids.size() || !col_ids[col_ids_idx].HasPrimaryIndex() ||
-            col_ids[col_ids_idx].HasChildren()) {
-            return op;
-        }
-        const auto get_bindings = get.GetColumnBindings();
-        if (std::find(get_bindings.begin(), get_bindings.end(), col_ref.Binding()) == get_bindings.end()) {
-            return op;
-        }
-        if (!CanClearListColumnTableFilter(get, ProjectionIndex(col_ids_idx))) {
-            return op;
-        }
-
-        const idx_t storage_idx = col_ids[col_ids_idx].GetPrimaryIndex();
-        if (storage_idx >= get.returned_types.size()) {
-            return op;
-        }
-        for (idx_t j = 0; j < col_ids.size(); ++j) {
-            if (j != col_ids_idx && col_ids[j].HasPrimaryIndex() && col_ids[j].GetPrimaryIndex() == storage_idx) {
+        // Each alias must be consumed by the next link only. Resolve the
+        // entire zip before changing any bindings or the reader's schema.
+        const auto bindings = get.GetColumnBindings();
+        vector<UnnestColumn> columns;
+        vector<vector<BoundColumnRefExpression *>> aliases;
+        for (const auto &expr : unnest.expressions) {
+            if (expr->GetExpressionType() != ExpressionType::BOUND_UNNEST) {
                 return op;
             }
+            auto &bound = expr->Cast<BoundUnnestExpression>();
+            auto *value = bound.Child().get();
+            auto *node = unnest.children[0].get();
+            vector<BoundColumnRefExpression *> chain;
+            while (true) {
+                if (value->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+                    return op;
+                }
+                auto &ref = value->Cast<BoundColumnRefExpression>();
+                const auto slot = ref.Binding();
+                if (ref.Depth() != 0 || use_counts.CountFor(slot) != 1 ||
+                    std::find(exposed_bindings.begin(), exposed_bindings.end(), slot) != exposed_bindings.end()) {
+                    return op;
+                }
+                chain.push_back(&ref);
+                if (node == source) {
+                    break;
+                }
+                auto &proj = node->Cast<LogicalProjection>();
+                if (slot.table_index != proj.table_index || slot.column_index >= proj.expressions.size()) {
+                    return op;
+                }
+                value = proj.expressions[slot.column_index].get();
+                node = proj.children[0].get();
+            }
+            if (chain.size() > 1 && !duckdb_vx_scan_rows(table_scan_ffi_bind(get.bind_data.get()))) {
+                return op;
+            }
+            const auto binding = chain.back()->Binding();
+            const idx_t slot = binding.column_index;
+            if (binding.table_index != get.table_index || slot >= col_ids.size() ||
+                !col_ids[slot].HasPrimaryIndex() || col_ids[slot].HasChildren() ||
+                std::find(bindings.begin(), bindings.end(), binding) == bindings.end() ||
+                !CanClearListColumnTableFilter(get, ProjectionIndex(slot))) {
+                return op;
+            }
+            // IS NOT NULL on a parent list can drop a row needed by a sibling.
+            if (unnest.expressions.size() > 1 && get.table_filters.HasFilter(ProjectionIndex(slot))) {
+                return op;
+            }
+            const idx_t storage = col_ids[slot].GetPrimaryIndex();
+            if (storage >= get.returned_types.size()) {
+                return op;
+            }
+            for (idx_t j = 0; j < col_ids.size(); ++j) {
+                if (j != slot && col_ids[j].HasPrimaryIndex() && col_ids[j].GetPrimaryIndex() == storage) {
+                    return op;
+                }
+            }
+            columns.push_back({slot, storage, bound.GetReturnType()});
+            aliases.push_back(std::move(chain));
         }
-        const LogicalType elem_type = bound_unnest.GetReturnType();
 
-        if (!unnest_pushdown(get, col_ids_idx, storage_idx, elem_type)) {
+        if (!unnest_pushdown(get, columns)) {
             return op;
         }
         // A parent position no longer uniquely identifies an output row.
         get.function.late_materialization = false;
-        if (get.table_filters.HasFilter(ProjectionIndex(col_ids_idx))) {
-            get.table_filters.RemoveFilterByColumnIndex(ProjectionIndex(col_ids_idx));
+        for (idx_t i = 0; i < columns.size(); ++i) {
+            const auto &col = columns[i];
+            if (get.table_filters.HasFilter(ProjectionIndex(col.slot))) {
+                get.table_filters.RemoveFilterByColumnIndex(ProjectionIndex(col.slot));
+            }
+            const auto output = aliases[i].front()->Binding();
+            for (auto *alias : aliases[i]) {
+                alias->SetReturnType(col.element);
+            }
+            rewritten.push_back(RewrittenUnnest {unnest.unnest_index, i, output.table_index,
+                                                 output.column_index, col.storage, col.element, &get});
         }
-
-        aliases.push_back(&col_ref);
-        const auto output = aliases.front()->Binding();
-        for (auto *alias : aliases) {
-            alias->SetReturnType(elem_type);
-        }
-        rewritten.push_back(RewrittenUnnest {unnest.unnest_index,
-                                             output.table_index,
-                                             output.column_index,
-                                             storage_idx,
-                                             elem_type,
-                                             &get});
         (void)context;
         return std::move(unnest.children[0]);
     }
@@ -496,7 +494,7 @@ LogicalOperatorPtr TryPushdownUnnest(ClientContext &context, LogicalOperatorPtr 
 
     const auto root_bindings = UnwrapStatementRoot(*plan).GetColumnBindings();
     for (const auto &r : rewritten) {
-        if (r.elem_type.id() != LogicalTypeId::STRUCT) {
+        if (r.elem_type.id() != LogicalTypeId::STRUCT || r.unnest_slot != 0) {
             continue;
         }
         const ColumnBinding target(r.get_table_index, r.get_col_idx);

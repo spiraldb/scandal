@@ -307,7 +307,7 @@ pub(crate) fn bind_output(
         &predicates,
         use_scandal,
         &bind_data.dtype,
-        expansion.as_ref().map(|(u, _, elem)| (u.storage_idx, elem)),
+        expansion.as_ref().map(|(u, _, elem)| (*u, elem)),
     )?;
     let Projection {
         projection,
@@ -340,21 +340,29 @@ pub(crate) fn bind_output(
     );
 
     let emit = if let Some((unnest, list_path, elem_dtype)) = expansion {
-        let virtual_dtype =
-            UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
+        let zip_paths = unnest.zip_paths(bind_data);
+        let virtual_dtype = UnnestSpec::virtual_row_dtype_zipped(
+            &bind_data.dtype,
+            &list_path,
+            &zip_paths,
+            UnnestNullHandling::Drop,
+        )?;
         let projection = optimize_and_bind(projection, &virtual_dtype)?;
-        let elements = unnest
-            .element_filters
-            .iter()
-            .cloned()
-            .chain(dynamic_elem_filters);
+        let mut elements = unnest.element_filters.clone();
+        let mut post = unnest.post_filters.clone();
+        if zip_paths.is_empty() {
+            elements.extend(dynamic_elem_filters);
+        } else {
+            post.extend(dynamic_elem_filters);
+        }
         let elem_filter = and_collect(elements)
             .map(|expr| optimize_and_bind(expr, &elem_dtype))
             .transpose()?;
-        let post_filter = and_collect(unnest.post_filters.clone())
+        let post_filter = and_collect(post)
             .map(|expr| optimize_and_bind(expr, &virtual_dtype))
             .transpose()?;
         let spec = UnnestSpec::new(list_path, projection)
+            .with_zip_paths(zip_paths)
             .with_element_filter(elem_filter)
             .with_post_filter(post_filter);
         Emit::unnest(spec)

@@ -30,7 +30,7 @@ use crate::convert::try_from_table_filter;
 use crate::convert::try_from_virtual_column_filter;
 use crate::duckdb::LogicalType;
 use crate::duckdb::TableFilterSetRef;
-use crate::table_function::ColumnAggregate;
+use crate::table_function::{ColumnAggregate, UnnestPushdown};
 
 // See MultiFileReader for constants
 
@@ -243,8 +243,7 @@ impl FilterConjuncts {
 
 impl Filter {
     /// Variant of [`Self::new_with_unnest`] for unnest scans: any dynamic/table filter targeting the unnested
-    /// `storage_idx` column is converted against `elem_dtype` (`root()` = element) and returned in
-    /// the second tuple slot rather than bound against the parent `List` column in `dtype`.
+    /// column runs on one element, or on the padded virtual row for zipped lists.
     pub fn new_with_unnest(
         table_filter_set: Option<&TableFilterSetRef>,
         column_ids: &[u64],
@@ -252,7 +251,7 @@ impl Filter {
         additional_filters: &FilterConjuncts,
         allow_advisory: bool,
         dtype: &DType,
-        unnest_col: Option<(usize, &DType)>,
+        unnest_col: Option<(&UnnestPushdown, &DType)>,
     ) -> VortexResult<(Self, Vec<Expression>, Option<BoundExpression>)> {
         let mut filters = FilterConjuncts::default();
         let mut unnest_elem_filter_exprs = Vec::new();
@@ -267,10 +266,16 @@ impl Filter {
             }) {
                 let idx_u: usize = idx.as_();
                 let col_idx: usize = column_ids[idx_u].as_();
-                if let Some((unnest_idx, elem_dtype)) = unnest_col
-                    && col_idx == unnest_idx
+                if let Some((unnest, elem_dtype)) = unnest_col
+                    && (col_idx == unnest.storage_idx || unnest.zip_columns.contains(&col_idx))
                 {
-                    if let Some(expr) = try_from_table_filter(ex, &root(), elem_dtype)? {
+                    let field = &column_fields[col_idx];
+                    let (expr, dtype) = if unnest.zip_columns.is_empty() {
+                        (root(), elem_dtype)
+                    } else {
+                        (col(field.name.as_str()), &field.dtype)
+                    };
+                    if let Some(expr) = try_from_table_filter(ex, &expr, dtype)? {
                         push_filter_expr(&mut unnest_elem_filter_exprs, &expr);
                     }
                     continue;
