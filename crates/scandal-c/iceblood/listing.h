@@ -16,7 +16,7 @@ static void listing_free(listing *l) {
     free(l);
 }
 
-local *ibsc_listing(ib_session *s) {
+local *ibsc_listing(ib_session *s, uint64_t max_conns) {
     local *h = calloc(1, sizeof(*h));
     if (!h) return NULL;
     h->listing = calloc(1, sizeof(listing));
@@ -24,6 +24,9 @@ local *ibsc_listing(ib_session *s) {
         free(h);
         return NULL;
     }
+    // Blood's connection gate always allows at least one connection.
+    if (!max_conns) max_conns = 1;
+    h->config.reads = max_conns > LONG_MAX ? LONG_MAX : max_conns;
     h->fd = -1;
     h->wake = &s->wake;
     h->session = s->session;
@@ -80,6 +83,8 @@ int32_t ibsc_finish(local *h) {
     l->plans = calloc(l->len, sizeof(*l->plans));
     if (!h->name || !l->urls || !l->sizes || !l->loads || !l->plans ||
         !(h->builder = ibq_new()) || !remote_open(h)) return -1;
+    if (curl_multi_setopt(h->remote->multi, CURLMOPT_MAX_TOTAL_CONNECTIONS,
+                          (long)h->config.reads)) return -1;
     h->config.resources = (scandal_resources){
         .host = l->session->host, .memory = l->session->memory,
         .objects = l->objects, .objects_len = l->len, .link = scandal_object_store()
@@ -111,7 +116,7 @@ static scandal_progress listing_step(local *h) {
         case SCANDAL_IDLE: {
             idle = true;
             scandal_read *read;
-            while ((read = scandal_load_next_read(load)))
+            while (remote_capacity(h) && (read = scandal_load_next_read(load)))
                 if (!submit(h, read)) return SCANDAL_IDLE;
             break;
         }
@@ -129,7 +134,7 @@ static scandal_progress listing_step(local *h) {
     return h->plan ? SCANDAL_DONE : SCANDAL_ERROR;
 }
 #else
-local *ibsc_listing(ib_session *s) { (void)s; return NULL; }
+local *ibsc_listing(ib_session *s, uint64_t max_conns) { (void)s; (void)max_conns; return NULL; }
 int32_t ibsc_add(local *h, const char *path, size_t len) {
     (void)h; (void)path; (void)len;
     return -1;
