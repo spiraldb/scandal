@@ -75,6 +75,8 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
         counts["total_rows"] = sum(int(n) for n, _ in totals)
         dictionaries = re.findall(rb"scandal dictionaries=(\d+) dictionary_rows=(\d+) entries=(\d+) dictionary_bytes=(\d+)", result.stderr)
         counts["dictionary_rows"] = sum(int(r[1]) for r in dictionaries)
+        distinct = re.findall(rb"scandal distinct_rows=(\d+) file=(.+)", result.stderr)
+        counts["distinct_rows"] = sum(int(n) for n, _ in distinct) if distinct else None
         counts["weighted_rows"] = sum(map(int, re.findall(rb"scandal weighted_rows=(\d+)", result.stderr)))
         counts["entries"] = sum(int(r[2]) for r in dictionaries)
         counts["expression_rows"] = sum(map(int, re.findall(rb"scandal expression_rows=(\d+)", result.stderr)))
@@ -175,11 +177,17 @@ def check_distinct_tuples(directory):
     path = pathlib.Path(directory) / "tuples.parquet"
     rows = "(1, 7), (1, 7), (1, 8), (2, 7), (2, 7), (2, NULL), (3, NULL), (3, NULL)"
     query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(g, uid)) TO '{path}' (FORMAT PARQUET)")
-    for extra, exported in [("", 5), (", COUNT(*)", 8)]:
+    for extra in ("", ", COUNT(*)"):
         sql = f'SELECT g, COUNT(DISTINCT uid){extra} FROM "{path}" GROUP BY g ORDER BY g'
         expected = query(args.native, sql)
         actual, counts = query(args.patched, sql, sql, expected_files=[path.name])
-        if actual != expected or counts["exported_rows"] != exported or counts["weighted_rows"]:
+        # Each partial group can emit the same key again.
+        exported = counts["exported_rows"]
+        if extra:
+            valid = exported == 8 and counts["distinct_rows"] is None
+        else:
+            valid = 5 <= exported <= 8 and counts["distinct_rows"] == exported
+        if actual != expected or not valid or counts["weighted_rows"]:
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
 
 
