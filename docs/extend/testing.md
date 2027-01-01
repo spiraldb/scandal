@@ -1,137 +1,182 @@
-# Test a format or an engine
+# Test an integration
 
-A reader that passes on one file can still fail under sparse filters, wrong statistics, or reordered reads. Wire ScanDAL's checks into your crate step by step, starting with the plan your format reader builds to describe a file ([Plans](../internals/plans.md)).
+A reader that passes on one file can still fail silently. Tight statistics drop rows. Sparse filters expose off-by-one page masks, and unchecked lengths from damaged files panic.
 
-## Shared checks for a format
+The tests for the `.tiny` reader from [Add a file format](file-format.md) live in [`examples/file-format/tests/reader.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/tests/reader.rs):
 
-Add `scandal` with `features = ["audit"]` to `[dev-dependencies]` and pass your opening [`Cell`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs) (the deferred loader that requests the bytes needed to build a file's [`Plan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan.rs)) and file bytes to [`scandal::audit::file`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/audit/mod.rs) (or an already-built `Plan` to `scandal::audit::audit`):
-
-```rust
-let cell = open(0, bytes.len() as u64, session.clone())?;
-let rows = scandal::audit::file(cell, &bytes, &session)?;
+```sh
+cargo test -p tutorial-file-format --test reader -- --nocapture
 ```
 
-`audit` walks the plan eagerly with no query or pruning. It checks decoded types and row counts, dictionary code bounds, non-overlapping byte ranges per cell or decode call, retained bytes matching the file, and parity between coarse layouts and finer refinements (values, addresses, deletes). It also checks per-range statistics ([`ZoneTable`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/zones.rs) bounds, exact flags, sums, null counts, and NaN counts) against the decoded rows.
+Building a query-engine integration? Jump to [Test a host adapter](#test-a-host-adapter).
 
-Next, include [`shares.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/shares.rs) and call `shares::check`:
+## Audit the plan and check sparse selections
+
+Enable `features = ["audit"]` on `scandal` in `[dev-dependencies]`. The tutorial puts it under `[dependencies]` in [`Cargo.toml`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/Cargo.toml) because its binaries run the audit too.
+
+In [`reader.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/tests/reader.rs):
 
 ```rust
-#[path = "../../scandal/tests/support/shares.rs"]
+use scandal::audit;
+use scandal::plan::Span;
+use scandal::session::new_scan_session;
+use tutorial_file_format::Layout::Paged;
+use vortex_error::VortexResult;
+use vortex_expr::{col, gt_eq, lit};
+
+#[path = "../../../crates/scandal/tests/support/shares.rs"]
+// ...
 mod shares;
 
-shares::check(|| Arc::new(file(bytes.len() as u64).unwrap()), &files, &session, "id", &[0, 1], expected);
+#[test]
+fn selections_match_source_rows() -> VortexResult<()> {
+    let data = Paged.sample()?;
+    let session = new_scan_session();
+    let tail = Span::trailer(0, data.len() as u64);
+    let rows = audit::file(Paged.open_file(tail, &session), &data, &session)?;
+    assert_eq!(rows.len(), 80_000);
+
+    let source = (0..80_000usize).map(|id| {
+        let status = if id == 40_500 {
+            "refunded"
+        } else {
+            ["paid", "shipped", "pending"][(id % 20_000) % 3]
+        };
+        (id as u64, vec![(id as i64).into(), status.into()])
+    });
+    shares::check(
+        || Paged.plan(data.len() as u64, &session),
+        &shares::file(&data),
+        &session,
+        "id",
+        &[0, 1],
+        source,
+    );
+    Ok(())
+}
 ```
 
-`shares::check` crosses threshold filters targeting 0%, 0.1%, 50%, 99.9%, and 100% selectivity with four row subsets it builds (all, empty, every thousandth address below `2^20`, and its complement among visible rows), verifying values and physical row addresses. For list columns, call `shares::lists` with null and empty parent lists. Mid-range tests alone can miss off-by-one masks and page-boundary shifts.
+The test prints the row counts kept:
 
-If your test suite can write Arrow batches into your format, include [`aggregate.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/aggregate.rs) and [`extremes.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/extremes.rs) and call `extremes::check(&session, write)`. It tests 150-byte strings, `-0.0` with positive and negative `NaN`, wrapping `u64::MAX`, 38-digit `Decimal128`, `i64::MAX` prefix overflow, and the same file listed twice with a partial row subset. The checks catch truncated string results and a lost sign on `-0.0`.
+```text
+id: kept [80000, 0, 80, 40000, 79920, 80000] of 80000
+```
 
-To drive scans in unit tests without writing the loop a host program (such as a query engine) normally runs, include [`image.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/image.rs) and call `image::scan`. It runs any worker count on one thread and takes a `pick` callback to reorder read completions.
+`Span` names a byte range in an object, and `Span::trailer(0, len)` requests the tail of object zero. `new_scan_session()` creates a `VortexSession` holding Vortex codecs and the buffer allocator. `audit::file` resolves your opening [cell](../reference/glossary.md#cell "A part of a plan that may still have to be read. Until then it holds the bytes it needs and the function that turns them into a value.") against object zero and decodes the [plan](../reference/glossary.md#plan "The tree with which a format describes a file or a table.") eagerly with no query or pruning. It returns all visible rows as a Vortex `ArrayRef`. For an already-built `Plan` or multiple objects, call `audit::audit` with `&Plan`, `&[(u32, &[u8])]`, and `&VortexSession`.
 
-## Generated cases and regressions
+The audit checks decoded types, row counts, and `ZoneTable` statistics against the actual rows. It verifies that each [refinement](../reference/glossary.md#refinement "A finer layout of rows that a plan already describes, such as the pages listed in a Parquet offset index.") decodes to the same values, row addresses, and deletes as its coarser layout.
 
-The Arrow reader pairs unit tests with a seeded differential suite sharded into `part_0`..`part_7` via [`shards.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/shards.rs). Replay a failing seed with `SCANDAL_SEED` and `SCANDAL_CASE_COUNT=1` on the test module (a single seed runs in `part_0`):
+An eager full decode never exercises partial page masks. `shares::check` tests selective scans against an independent row source instead. The relative `#[path = ...]` works only inside this repository because `shares` is a test helper rather than part of the `audit` feature. External crates copy [`shares.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/shares.rs).
+
+The closure `|| Paged.plan(data.len() as u64, &session)` returns a fresh `Plan::unopened` wrapping the opening cell, so each scan exercises file opening again. `shares::file(&data)` builds one `(Object, bytes)` pair for object zero. Your inputs must meet four preconditions:
+
+- Project the key column first in `fields`.
+- Yield visible `source` rows in physical order after deletes, pairing each address with Vortex `Scalar` values in projection order.
+- Include at least one non-null key.
+- Ensure the maximum key plus one fits in `i64` and the key column's type.
+
+`shares::check` builds four `RowSet` address selections: all rows, empty, every thousandth address below `2^20`, and its complement among visible rows. For each selection, it runs one unfiltered scan and five `<` predicates targeting 0%, 0.1%, 50%, 99.9%, and 100% of non-null keys. Ties or nulls can shift counts from those targets.
+
+The six printed counts cover only unrestricted addresses. `80000` appears twice: first for the unfiltered scan, and last for `id < max + 1`.
+
+## Verify that pruning skips work
+
+Returning the right rows does not prove your reader skipped work. Compare `Stats` from `Scan::stats()` between an unfiltered scan and a selective one.
+
+In [`reader.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/tests/reader.rs):
+
+```rust
+#[test]
+fn pruning_saves_reads_and_decoding() -> VortexResult<()> {
+    let data = Paged.sample()?;
+    let (_, full) = Paged.scan(&data, "full scan", None)?;
+    let filter = gt_eq(col("id"), lit(65_000i64));
+    let (rows, filtered) = Paged.scan(&data, "high ids", Some(filter))?;
+    assert_eq!(rows, 15_000);
+    assert!(filtered.bytes_read < full.bytes_read);
+    assert!(filtered.pages_decoded < full.pages_decoded);
+    Ok(())
+}
+```
+
+Both scans print their counters and fetched byte ranges:
+
+```text
+full scan: rows=80000 reads=5 bytes_read=800460/800460 values_tested=0 zones_stats=0 zones_dict=0 pages_decoded=8
+  spans: [734925..800460, 0..200000, 200000..400000, 400000..600000, 600000..734925]
+high ids: rows=15000 reads=2 bytes_read=200460/800460 values_tested=20000 zones_stats=3 zones_dict=0 pages_decoded=2
+  spans: [734925..800460, 600000..734925]
+```
+
+`Stats` reports physical I/O, pruning hits, and decoded pages for a finished scan. Fewer bytes read and fewer decoded pages do not prove statistics pruning ran, because late reads can skip `status` without bounds. The test above asserts neither pruning counter. Add `filtered.zones_stats == 3`, `filtered.values_tested == 20_000`, and `filtered.bytes_overlapping == 0` to prove footer bounds settled three of the four groups.
+
+ScanDAL credits only the first proof that rejects a zone. Providing an index, dictionary, or Bloom filter does not guarantee hits in `zones_index`, `zones_dict`, or `zones_bloom` if statistics already settled those rows.
+
+For refinements, record fetched byte ranges in your read callback and vary the simulated `LinkEstimate` in `Config::link`. For one selected row, [`metadata.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/tests/metadata.rs) asserts ScanDAL fetches the offset index and one page at low latency (`10 µs` to `1 ms`). At `30 ms` for the same row, it asserts ScanDAL fetches the whole column chunk, because an index round trip costs more than the chunk.
+
+To prove pruned groups never expand, panic in `Plan::groups` or `ColumnPlan::lazy` callbacks for excluded indices.
+
+## Reject damaged files
+
+A reader parses untrusted offsets, lengths, and counts from storage. Every sampled truncation must return an error. Every flipped footer or trailer byte must return normally without panicking, including `Ok` for a valid mutation.
+
+In [`reader.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/file-format/tests/reader.rs):
+
+```rust
+#[test]
+fn truncation_fails_and_footer_corruption_never_panics() -> Result<(), Box<dyn std::error::Error>> {
+    let mut data = Paged.sample()?;
+    let session = new_scan_session();
+    let read = |bytes: &[u8]| {
+        let tail = Span::trailer(0, bytes.len() as u64);
+        audit::file(Paged.open_file(tail, &session), bytes, &session)
+    };
+    let trailer = data.len() - 8;
+    let size = u32::from_le_bytes(data[trailer..trailer + 4].try_into()?) as usize;
+    let footer = trailer - size;
+    for len in (0..16)
+        .chain((16..footer).step_by(4096))
+        .chain(footer..data.len())
+    {
+        assert!(read(&data[..len]).is_err(), "truncated to {len}");
+    }
+    for index in footer..data.len() {
+        data[index] ^= 0xff;
+        let _ = read(&data);
+        data[index] ^= 0xff;
+    }
+    Ok(())
+}
+```
+
+The flip loop discards each return value and checks no allocation bound.
+
+For compressed formats, add a paired page-body test like [`scandal-parquet/tests/differential.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/tests/differential.rs). Leave headers intact and corrupt the Zstd magic in a middle page. Decoding all rows must fail, while selecting around that page must succeed and return the right values.
+
+## Compare generated files against a reference reader
+
+Generate seeded random files and compare ScanDAL against a reference reader or plain decoder across random filters and projections. Print the seed, filter, and projection on failure so you can replay it directly. [`scandal-parquet/tests/differential.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/tests/differential.rs) compares against `parquet-rs` and shards seed ranges with [`shards.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/shards.rs).
+
+## Test a host adapter
+
+For a [host](../reference/glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") [adapter](../reference/glossary.md#adapter "The code that connects ScanDAL to one host, such as the DuckDB adapter.") from [Embed it in an engine](engine.md), start with [`cancel.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/cancel.rs):
 
 ```sh
-SCANDAL_SEED=0 SCANDAL_CASE_COUNT=1 \
-  cargo test --profile ci --locked -p scandal-arrow --test read differential::
+cargo run -p tutorial-engine --bin cancel
 ```
 
-When you change planning, filtering, or decoding, run [`crates/scandal/tests/generated.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/generated.rs), comparing random plans (nested structs, dictionaries, deletes, zone tables, schema evolution, guarded division, aggregates, `LIMIT`, Top-N runtime filters) against a scalar oracle:
+It stops at 5,000 rows, confirms `Scan::next_read` returns `None`, and prints:
 
-```sh
-START=0 CASES=5 cargo test --profile ci --locked -p scandal --test generated mixed -- --exact
+```text
+cancel result: host stopped after 5000 rows
 ```
 
-Run `SCANDAL_CASE_COUNT=2000` before finishing a core change, and set `PAGES=1` for multi-page columns. Replay a failure with `START=<seed> CASES=1`, then save a regression test calling `case(seed, paged)` or building the minimal plan. Also run the library's `generated_cases` suites (evaluation, multi-worker scheduler, and gather; default `64` cases):
+`cancel.rs` stops by returning an error from its callback and never steps other workers. Test cancellation and failed reads separately across multiple workers. Calling `Scan::cancel` before `Progress::Done` must fail every worker, while cancelling after `Progress::Done` must preserve `Progress::Done`. Returning `Err` to `Read::complete` must fail every worker too. See [`crates/scandal/src/tests/host.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/tests/host.rs) for both checks.
 
-```sh
-SCANDAL_CASE_COUNT=2000 cargo test --profile ci --locked -p scandal --all-features --lib generated_cases
-```
+Answers must not depend on worker count or read completion order. [`image::scan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/image.rs) drives its own workers on one thread, calls `fetch` directly, and reorders reads with a `pick` callback. Supply named `sources` in `Setup` and return a pending read index in `0..n` from `pick`, or the harness panics. Because `image::scan` bypasses your adapter, test partition failure, dropped partitions, revision changes, and runtime moves through the real adapter, as [`lifetime.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/tests/lifetime.rs) does.
 
-Core integration targets under [`crates/scandal/tests/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests) check invariants directly: `--test contracts` (behavioral and forbidden-read contracts for aggregates, counts using `SCANDAL_SEED`/`SCANDAL_CASE_COUNT`, custom functions, deletes, deleted lists, guards, lists, nested structs, and validity), `--test addresses` (sparse `2^40`-strided directory cost scaling with live rows), `--test positions` (physical row addresses), and `--test alloc` (allocation counts).
+Run scans under a small `Config::memory` cap or a shared `Memory::shared_accounted` bank so speculative reads pause without deadlocking. To check for leaks, install a live allocator counter that adds on `allocate` and subtracts on `deallocate`, like `CountingAllocator` in [`memory.rs`](https://github.com/spiraldb/scandal/blob/develop/examples/engine/src/bin/memory.rs). That example retains a `Store`, asserts a cache hit on the second run, and prints the live count. In a leak test, drop the scan, all batches, and any shared caches before comparing against your baseline.
 
-## The virtual-clock simulator
+When your adapter pushes operators down, check both the plan and the work done. [`payload.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/tests/pushdown/payload.rs) runs a 17-column Top-N query across eight row groups. It asserts `top_n=10` in the plan, checks the returned values, and asserts `pages_decoded == 24`: eight key pages plus sixteen payload pages for the winning group. It asserts only `bytes_read` below the file size, because coalescing and speculative reads may fetch extra pages first.
 
-[`crates/scandal/tests/sim/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/sim/driver.rs) drives a [`Scan`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) on a discrete event queue with a virtual clock and simulated storage device:
-
-```sh
-SIM_SEED=0 SIM_CASES=5 \
-  cargo test --profile ci --locked -p scandal --test sim oracle::oracle -- --exact
-```
-
-Each seed varies:
-
-- file count, empty files, unread or already-opened footers, and directory layouts
-- row-group and page sizes, whole or refined column layouts, dictionaries, statistics placement, deletes, and `FloatOrder` (how the host orders floating-point `NaN` and `-0.0`)
-- filters with guarded division, tightening runtime filters, `LIMIT`, ordered or unordered output, and 1 to 8 workers
-- memory budgets from 1 byte to 1 GiB, right or wrong [`LinkEstimate`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) storage-speed hints, four storage profiles (`resident`, `nvme`, `object`, `slow`), latency and CPU jitter, injected read failures, mid-scan cancellation, and already-resident byte ranges with the `audit` feature
-
-The harness checks every output row, forbids new reads after cancellation, catches stalls and missed wakes, and matches read and byte counts from `Scan::stats()` against device counters. Run `oracle::oracle_on_threads` on real OS threads (with departing workers and dedicated reader threads), and `oracle::same_seed_same_run` to check that two runs with the naive reader agree. Negative controls like `oracle::reject_read_after_cancel` verify that broken invariants fail.
-
-Replay raw Bolero fuzzer crash files (`oracle::fuzzed_cases`) with `SCANDAL_REPLAY`:
-
-```sh
-SCANDAL_REPLAY=/path/to/crash \
-  cargo test --profile ci --locked -p scandal --test sim oracle::replay_case -- --exact
-```
-
-Shrink the input and commit it as a JSON byte array in [`crates/scandal/tests/sim/regressions/`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/sim/regressions/), loaded via `include!` like `oracle::limit_on_duplicate_rows`.
-
-## Bytes read and pages decoded
-
-Matching rows do not catch a reader that silently reads whole files. Record fetched ranges in your callback, build a [`RowSet`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-core/src/row_set/mod.rs) range set of byte offsets, and assert the expected page ranges and that no byte was read twice. [`crates/scandal-toy/src/pageindex.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-toy/src/pageindex.rs) and [`crates/scandal-parquet/tests/metadata.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/tests/metadata.rs) compare sparse reads at local-disk and 30 ms latency to confirm the choice of layout changes:
-
-```sh
-cargo test --profile ci --locked -p scandal-parquet --test metadata \
-  a_sparse_selection_buys_the_index_and_only_its_page -- --exact
-```
-
-Inspect [`Stats`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) from `scan.stats()` for `pages_decoded`, `bytes_read`, `bytes_overlapping`, and `zones_*` pruning counters. For decoder calls on the current thread since the previous sample, enable `features = ["counters"]` on `scandal` and read `scandal::counters::take().decodes`. To prove pruned groups never describe their columns, panic in lazy group or children callbacks for excluded indices ([`crates/scandal/tests/contracts/main.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/contracts/main.rs)).
-
-## Damaged files
-
-Write two kinds of damaged-file tests. First, rewrite a file's footer or page index so metadata contradicts its pages. [`crates/scandal-parquet/tests/damaged.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/tests/damaged.rs) shifts `first_row_index`, strips an encoding from the footer, sets `total_uncompressed_size` to `i64::MAX`, and inserts a 4 GiB hole between pages, asserting errors on bad metadata and bounded `stats.peak_bytes` on overstated sizes:
-
-```sh
-cargo test --profile ci --locked -p scandal-parquet --test damaged \
-  a_page_with_other_rows_than_the_offset_index_says -- --exact
-```
-
-Second, corrupt bytes inside a compressed page body or checksummed block while leaving headers intact (see [`crates/scandal-parquet/tests/differential.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/tests/differential.rs) and [`crates/scandal-duckdb-format/tests/differential.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb-format/tests/differential.rs)). Assert that skipping the damaged page succeeds while decoding it returns an error.
-
-## Checks for a host adapter
-
-When writing a host adapter to connect a query engine (the host) to ScanDAL ([Embed it in an engine](engine.md)), check dependency isolation first. [`.github/scripts/format-dependencies.sh`](https://github.com/spiraldb/scandal/blob/develop/.github/scripts/format-dependencies.sh) verifies that no adapter or table format pulls in a file format as a normal dependency:
-
-```sh
-bash .github/scripts/format-dependencies.sh
-```
-
-On Linux, [`scripts/check-duckdb-adapter.sh`](https://github.com/spiraldb/scandal/blob/develop/scripts/check-duckdb-adapter.sh) also builds and loads a standalone DuckDB plugin without bundled formats.
-
-Next, compare pushed SQL queries against the host's native reader using [`host_aggregates.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/tests/support/host_aggregates.rs). It provides Parquet fixtures and an in-place file replacement helper for cache invalidation. The DataFusion test runs 54 queries per seed (decimals, `-0.0`, `NaN`, `COUNT(DISTINCT)`, `FILTER`, `GROUPING SETS`, `LIMIT`/`OFFSET`):
-
-```sh
-SCANDAL_SEED=100 SCANDAL_CASE_COUNT=1 \
-  cargo test --profile ci --locked -p scandal-datafusion --test aggregate_review generated_aggregates::
-```
-
-Install your optimizer rules and assert both the pushdown in the physical plan and reduced work: fewer partial rows than input rows ([`crates/scandal-datafusion/tests/aggregate_review.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/tests/aggregate_review.rs)) or exact `pages_decoded` counts on Top-N ([`crates/scandal-datafusion/tests/pushdown/payload.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/tests/pushdown/payload.rs)).
-
-## Loom for core concurrency changes
-
-Format readers can skip this section. Whenever you change atomics, worker parking, memory accounting, the cross-scan metadata cache (`Store`), the reader queue, the storage speed estimator, or a host adapter's waiter, run the Loom concurrency model checks in [`.github/workflows/ci.yml`](https://github.com/spiraldb/scandal/blob/develop/.github/workflows/ci.yml):
-
-```sh
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--cfg scandal_loom" \
-  cargo test --profile ci --locked -p scandal-core --features loom --lib loom_ \
-  -- --format=pretty --color never 2>&1 | tee /tmp/loom-core.log
-scripts/check-loom-log.sh /tmp/loom-core.log link work::tests::models
-```
-
-Run the matching models in `scandal` (`-p scandal --features loom --lib loom_ -- values::models::`, checked with `scan::readers::models values::models`) and `scandal-duckdb-adapter` (checked with `native_io::waiter::tests`).
-
-Pass `--cfg scandal_loom` via `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`, because `RUSTFLAGS` drops the frame-pointer flag in [`.cargo/config.toml`](https://github.com/spiraldb/scandal/blob/develop/.cargo/config.toml). Keep the cfg name `scandal_loom`, since dependencies such as `concurrent-queue` and `event-listener` react to `cfg(loom)`. Have new models assert `schedules > 1` (as `work::tests::models` does), and check logs with [`scripts/check-loom-log.sh`](https://github.com/spiraldb/scandal/blob/develop/scripts/check-loom-log.sh) so an empty filter fails.
-
-Optional suites: `generated_parking` (`-p scandal --lib --features gather generated_parking`) fuzzes worker parking and reader wake notifications across shared memory budgets; `scandal-delta`'s ignored `checkpoints` test in `snapshot` checks Delta Lake interoperability when `DELTA_PYTHON` points at a Python interpreter with `deltalake` and `pyarrow`.
+Dependency checks and tests for changes to ScanDAL itself (generated plans, the virtual-clock simulator, and Loom models) live in [Contributing](../reference/contributing.md).
