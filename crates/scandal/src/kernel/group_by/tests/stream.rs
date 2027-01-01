@@ -834,3 +834,66 @@ fn short_runs_use_dense_slots_or_only_referenced_dictionary_entries() -> VortexR
     }
     Ok(())
 }
+
+#[test]
+fn dictionary_tuple_runs_preserve_aliases_and_validate_codes() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let ids = PrimitiveArray::from_iter((0..65i64).map(|i| i / 17)).into_array();
+    let batch = StructArray::from_fields(&[("id", ids.clone())])?.into_array();
+    let entries = VarBinViewArray::from_iter_str(["a", "b", "a"]).into_array();
+    let counts = [AggRequest::row_count()];
+    let labels = |last| {
+        let codes = PrimitiveArray::from_option_iter(
+            (0..65i32).map(|i| if i == 64 { last } else { Some((i / 9 * 2) % 3) }),
+        );
+        DictArray::try_new(codes.into_array(), entries.clone()).map(|d| d.into_array())
+    };
+    let key = labels(Some(0))?;
+    let out = adaptive::bitmap_runs(&batch, &[ids.clone(), key.clone()], &counts, &mut ctx)?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+    assert!(out.unmasked_field(1).is::<Dict>());
+    assert_eq!(out.unmasked_field(1).dtype(), key.dtype());
+    let mut row = 0;
+    for i in 0..out.len() {
+        let count = out
+            .unmasked_field(2)
+            .execute_scalar(i, &mut ctx)?
+            .as_primitive()
+            .as_::<u64>()
+            .unwrap();
+        assert!(count > 0);
+        for input in row..row + count as usize {
+            for (col, source) in [&ids, &key].into_iter().enumerate() {
+                assert_eq!(
+                    out.unmasked_field(col).execute_scalar(i, &mut ctx)?,
+                    source.execute_scalar(input, &mut ctx)?
+                );
+            }
+        }
+        row += count as usize;
+    }
+    assert_eq!(row, batch.len());
+    for bad in [-1, 3] {
+        assert!(
+            adaptive::bitmap_runs(
+                &batch,
+                &[ids.clone(), labels(Some(bad))?],
+                &counts,
+                &mut ctx
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        adaptive::bitmap_runs(&batch, &[ids.clone(), labels(None)?], &counts, &mut ctx)?.is_none()
+    );
+    let large = DictArray::try_new(
+        PrimitiveArray::from_iter([0u8; 65]).into_array(),
+        VarBinViewArray::from_iter_str(["a", "b", "c", "d", "e"]).into_array(),
+    )?;
+    assert!(
+        adaptive::bitmap_runs(&batch, &[ids, large.into_array()], &counts, &mut ctx)?.is_none()
+    );
+    Ok(())
+}

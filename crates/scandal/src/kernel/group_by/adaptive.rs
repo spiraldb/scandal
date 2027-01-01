@@ -6,6 +6,7 @@ use super::stream::SAMPLE;
 use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
+use smallvec::SmallVec;
 use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
 use vortex_buffer::filter::filter_records;
 use vortex_buffer::{BitBuffer, BitBufferMut};
@@ -288,19 +289,30 @@ pub(super) fn bitmap_runs(
     aggs: &[AggRequest],
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
+    let n = batch.len();
+    let mut columns = SmallVec::<[_; 2]>::new();
     for key in keys {
-        if !key.is::<Primitive>() || !key.dtype().is_int() || !key.all_valid(ctx)? {
+        let dict = key.as_opt::<Dict>();
+        if dict.is_some() && !matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)) {
             return Ok(None);
         }
+        let codes = dict.as_ref().map_or(key, |d| d.codes());
+        let Some(prim) = codes.as_opt::<Primitive>() else {
+            return Ok(None);
+        };
+        if !codes.dtype().is_int() || !codes.all_valid(ctx)? {
+            return Ok(None);
+        }
+        columns.push((prim.into_owned(), dict.map(|d| d.values().clone())));
     }
-    let n = batch.len();
     if n == 0 {
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
-    let ends = keys
+    // Equal codes imply equal keys within this dictionary. Aliases may
+    // split a run into multiple mergeable partials.
+    let ends = columns
         .iter()
-        .map(|key| {
-            let prim = key.as_::<Primitive>().into_owned();
+        .map(|(prim, _)| {
             match_each_integer_ptype!(prim.ptype(), |T| { run_ends(prim.as_slice::<T>(), n, ctx) })
         })
         .reduce(|a, b| a | b)
@@ -311,23 +323,37 @@ pub(super) fn bitmap_runs(
     if !pays(n, mask.true_count(), keys.len(), aggs.len()) {
         return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
     }
+    if columns.iter().any(|(_, dict)| {
+        dict.as_ref()
+            .is_some_and(|values| values.len() > mask.true_count())
+    }) {
+        return Ok(None);
+    }
     // A contiguous suffix must release the input page too. All selected
     // values are valid, so only the declared nullability needs to survive.
-    let fields = keys.iter().map(|key| {
-        let prim = key.as_::<Primitive>();
+    let mut fields = SmallVec::<[_; 2]>::new();
+    for (prim, dict) in columns {
         let values = filter_records(
             prim.buffer_handle().as_host().clone(),
             prim.ptype().byte_width(),
             mask.selection(),
             ctx.allocator(),
         );
-        PrimitiveArray::from_byte_buffer(
+        let selected = PrimitiveArray::from_byte_buffer(
             values,
             prim.ptype(),
-            Validity::from(key.dtype().nullability()),
+            Validity::from(prim.dtype().nullability()),
         )
-        .into_array()
-    });
+        .into_array();
+        fields.push(if let Some(values) = dict {
+            let key = DictArray::try_new(selected, values)?.into_array();
+            // Every run contributes its code, including invalid ones.
+            dictionary::DictionaryCodes::new(key.as_::<Dict>(), ctx)?.for_each(|_| {})?;
+            key
+        } else {
+            selected
+        });
+    }
     let mut ends = mask.bit_buffer().set_indices();
     let mut start = 0;
     let counts = (0..mask.true_count()).map(|_| {
@@ -336,7 +362,7 @@ pub(super) fn bitmap_runs(
         start = next;
         count as u64
     });
-    count_partials(fields, counts, aggs.len(), ctx).map(Some)
+    count_partials(fields.into_iter(), counts, aggs.len(), ctx).map(Some)
 }
 
 /// DISTINCT needs only the keys. All row counts share one output buffer.
