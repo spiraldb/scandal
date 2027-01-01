@@ -161,7 +161,7 @@ impl<const R: bool> Plan<R> {
             result.facts.push(match offer {
                 Fact::Zones(get) => Fact::Zones(zones(get, self.dtype(), ty, map)),
                 Fact::Membership(get) => Fact::Membership(zones(get, self.dtype(), ty, map)),
-                Fact::Index(_) => continue,
+                Fact::Index(_) | Fact::ListLevels(..) => continue,
             });
         }
         for order in self.orders() {

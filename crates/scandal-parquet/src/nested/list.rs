@@ -1,12 +1,12 @@
-//! Every logical node takes its boundaries and validity from the cheapest
-//! physical leaf below it. Sibling fields have independent page inputs.
+//! The smallest leaf below each node supplies its boundaries by default.
+//! A direct scalar field can also supply the levels of its enclosing list.
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field};
 use bytes::Bytes;
 use parquet::file::metadata::RowGroupMetaData;
-use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
+use scandal::plan::{Buffer, Cell, Children, ColumnPlan as Plan, FieldOrdinal, Step};
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
@@ -31,6 +31,7 @@ pub(super) struct Leaf {
     pub values: Arc<Values>,
     /// Ancestors before this depth get their levels from a sibling.
     pub first: usize,
+    list_depth: Option<usize>,
 }
 
 pub(super) struct Branch {
@@ -113,6 +114,10 @@ impl Binding<'_> {
                 self.paths.push(Leaf {
                     path,
                     first: depth,
+                    list_depth: match self.nodes.as_slice() {
+                        [.., Node::List(_), Node::Struct(_), Node::Leaf(_)] => Some(depth - 2),
+                        _ => None,
+                    },
                     values: Arc::new(Values { column, dtype }),
                 });
             }
@@ -130,32 +135,49 @@ impl Binding<'_> {
     }
 }
 
+struct Source {
+    values: Cell<Column>,
+    with_levels: Option<Cell<Column>>,
+}
+
 impl Branch {
     /// The enclosing list supplies the child count. The next list's count
     /// is known once its own anchor arrives, even without a page index.
     fn packed(
         self: &Arc<Self>,
         rows: u64,
-        paths: Arc<[Cell<Column>]>,
+        paths: Arc<[Source]>,
         allocator: BufferAllocatorRef,
     ) -> Plan {
-        let branch = Arc::clone(self);
-        let column = paths[self.anchor].clone();
-        Plan::packed(
-            rows,
-            self.dtype.clone(),
-            Cell::read(column, move |column| {
-                let plan = branch.plan(rows, &column, &paths, &allocator)?;
+        let open = |anchor, column: &Cell<Column>| {
+            let branch = Arc::clone(self);
+            let paths = Arc::clone(&paths);
+            let allocator = allocator.clone();
+            Cell::read(column.clone(), move |column| {
+                let plan = branch.plan(rows, anchor, &column, &paths, &allocator)?;
                 Ok(Step::Ready(plan, 0))
-            }),
-        )
+            })
+        };
+        let default = open(self.anchor, &paths[self.anchor].values);
+        let mut plan = Plan::packed(rows, self.dtype.clone(), default);
+        if self.dtype.is_list() && self.children[0].dtype.is_struct() {
+            for (index, field) in self.children[0].children.iter().enumerate() {
+                if field.children.is_empty()
+                    && let Some(column) = &paths[field.anchor].with_levels
+                {
+                    plan = plan.with_list_levels(FieldOrdinal(index), open(field.anchor, column));
+                }
+            }
+        }
+        plan
     }
 
     fn plan(
         &self,
         rows: u64,
+        anchor: usize,
         column: &Column,
-        paths: &Arc<[Cell<Column>]>,
+        paths: &Arc<[Source]>,
         allocator: &BufferAllocatorRef,
     ) -> VortexResult<Arc<Plan>> {
         let flags = || {
@@ -171,7 +193,7 @@ impl Branch {
                     "inconsistent list lengths"
                 );
                 let count = offsets[offsets.len() - 1];
-                let values = self.children[0].plan(count, column, paths, allocator)?;
+                let values = self.children[0].plan(count, anchor, column, paths, allocator)?;
                 let offsets = Plan::resident(
                     PrimitiveArray::new(
                         allocator.copy_from(offsets).freeze(),
@@ -186,8 +208,8 @@ impl Branch {
                     .children
                     .iter()
                     .map(|child| {
-                        if child.anchor == self.anchor {
-                            child.plan(rows, column, paths, allocator)
+                        if child.anchor == anchor {
+                            child.plan(rows, anchor, column, paths, allocator)
                         } else {
                             Ok(Arc::new(child.packed(
                                 rows,
@@ -280,24 +302,36 @@ impl Window {
                 inputs.push(input);
                 ranges.push(range);
             }
-            let window = Arc::clone(&window);
-            let dictionary = dictionaries.get(i).cloned().flatten();
-            let path = Cell::read(inputs, move |inputs| {
-                let slices = ranges
-                    .iter()
-                    .cloned()
-                    .zip(inputs.map(|input| match input {
-                        Buffer::Read(bytes) => bytes.clone().into_bytes(),
-                        Buffer::Shared(bytes) => Bytes::clone(&bytes),
-                    }))
-                    .collect::<Vec<_>>();
-                let (column, weight) = window.column(i, &slices, dictionary.clone(), None)?;
-                Ok(Step::Ready(column, weight))
+            let make = |inputs: Vec<Buffer<Cell<Bytes>>>, first| {
+                let window = Arc::clone(&window);
+                let ranges = ranges.clone();
+                let dictionary = dictionaries.get(i).cloned().flatten();
+                Cell::read(inputs, move |inputs| {
+                    let slices = ranges
+                        .iter()
+                        .cloned()
+                        .zip(inputs.map(|input| match input {
+                            Buffer::Read(bytes) => bytes.clone().into_bytes(),
+                            Buffer::Shared(bytes) => Bytes::clone(&bytes),
+                        }))
+                        .collect::<Vec<_>>();
+                    let (column, weight) =
+                        window.column(i, &slices, dictionary.clone(), None, first)?;
+                    Ok(Step::Ready(column, weight))
+                })
+            };
+            let leaf = pack.path(i);
+            let with_levels = leaf
+                .list_depth
+                .filter(|&d| d < leaf.first)
+                .map(|depth| make(inputs.clone(), depth));
+            paths.push(Source {
+                values: make(inputs, leaf.first),
+                with_levels,
             });
-            paths.push(path);
         }
         let root = &pack.split().root;
-        let anchor = paths[root.anchor].clone();
+        let anchor = paths[root.anchor].values.clone();
         if !pack.dtype.is_list() {
             let child = Column::values(anchor.clone(), rows, pack.dtype.as_nonnullable());
             let plan = if pack.dtype.is_nullable() {

@@ -790,6 +790,7 @@ enum Fact {
     Zones(FieldZones),
     Membership(FieldZones),
     Index(Arc<Index>),
+    ListLevels(FieldOrdinal, Cell<Arc<ColumnPlan>>),
 }
 
 impl<const R: bool> Plan<R> {

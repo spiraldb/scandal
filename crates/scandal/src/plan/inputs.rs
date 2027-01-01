@@ -121,6 +121,7 @@ impl<T: Send + Sync + 'static> Request for Cell<T> {
 }
 
 /// A buffer read directly or supplied by a shared cell.
+#[derive(Clone)]
 pub enum Buffer<T, B = Span> {
     Read(B),
     Shared(T),
