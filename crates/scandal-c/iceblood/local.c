@@ -45,7 +45,7 @@ typedef struct {
     uint64_t reads, bytes, batches, rows;
 } counts;
 
-enum { PROJECT, TOTALS, GROUPED };
+enum { PROJECT, TOTALS, GROUPED, DISTINCT };
 
 typedef struct {
     int fd;
@@ -152,6 +152,8 @@ void ibsc_stats(local *h, uint64_t *out, size_t n) {
                 h->dictionaries, h->dictionary_rows, h->dictionary_entries, h->dictionary_bytes, h->name);
     if (getenv("SCANDAL_TRACE") && h->expressions)
         fprintf(stderr, "scandal expression_rows=%lu file=%s\n", h->stats.rows + h->total_rows, h->name);
+    if (getenv("SCANDAL_TRACE") && h->mode == DISTINCT && h->done)
+        fprintf(stderr, "scandal distinct_rows=%lu file=%s\n", h->stats.rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->weighted_rows)
         fprintf(stderr, "scandal weighted_rows=%lu file=%s\n", h->weighted_rows, h->name);
     if (getenv("SCANDAL_TRACE") && h->mode == TOTALS && h->done)
@@ -366,8 +368,9 @@ int64_t ibsc_next(local *h, uint64_t cap) {
                 return -1;
             }
             size_t width = h->mode == GROUPED ? 2 : h->columns;
-            h->vectors = ibq_vectors(h->mode == PROJECT ? h->builder : NULL, batch, width,
-                h->mode == PROJECT && h->dictionaries_enabled, &h->error);
+            bool projected = h->mode == PROJECT || h->mode == DISTINCT;
+            h->vectors = ibq_vectors(projected ? h->builder : NULL, batch, width,
+                projected && h->dictionaries_enabled, &h->error);
             if (!h->vectors) return -1;
             if (!h->views) h->views = calloc(width, sizeof(*h->views));
             if (!h->views && width) return -1;
@@ -400,15 +403,17 @@ int32_t ibsc_topn(local *h, size_t i, int32_t descending, int32_t nulls_first, u
 }
 
 int32_t ibsc_request(local *h, int32_t rows_only) {
-    if (!h->load || h->mode == GROUPED || (rows_only != 0 && rows_only != 1)) return -1;
+    if (!h->load || h->mode != PROJECT || (rows_only != 0 && rows_only != 1)) return -1;
     h->rows_only = rows_only;
     h->offer = true;
     return 0;
 }
 
-int32_t ibsc_group(local *h) {
-    if (!h->load || h->offer || h->place_slot || h->columns != 1) return -1;
-    h->mode = GROUPED;
+int32_t ibsc_group(local *h, int32_t distinct) {
+    if (!h->load || h->offer || h->place_slot || h->mode != PROJECT) return -1;
+    if (distinct != 0 && distinct != 1) return -1;
+    if (!h->columns || (!distinct && h->columns != 1)) return -1;
+    h->mode = distinct ? DISTINCT : GROUPED;
     return 0;
 }
 

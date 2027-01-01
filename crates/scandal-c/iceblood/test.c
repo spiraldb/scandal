@@ -320,7 +320,7 @@ int main(int argc, char **argv) {
     // Merge weighted lengths across partials and single-row host slices.
     h = ibsc_open(session, argv[1], strlen(argv[1]));
     assert(h && !ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
-    assert(!ibsc_group(h));
+    assert(!ibsc_group(h, 0));
     uint64_t weighted_bytes = 0;
     while ((n = ibsc_next(h, 1)) != 0) {
         if (n == -2) continue;

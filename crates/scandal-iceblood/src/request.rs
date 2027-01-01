@@ -95,8 +95,7 @@ impl Builder {
         let mut measures = Vec::new();
         let count;
         let sum;
-        let key;
-        let key_bytes;
+        let keys;
         let values = if self.rows_only {
             vortex_ensure!(mode == 1, "row count requires totals");
             Vec::new()
@@ -162,17 +161,26 @@ impl Builder {
                 vortex_ensure!(!measures.is_empty(), "missing total measures");
                 query.emit.kind = SCANDAL_AGGREGATE;
             }
-            2 => {
+            2 | 3 => {
                 vortex_ensure!(
-                    self.names.len() == 1 && matches!(self.wanted, Wanted::All),
-                    "expected one group key"
+                    !values.is_empty() && matches!(self.wanted, Wanted::All),
+                    "grouping requires keys and all rows"
                 );
-                key_bytes = values[0].serialize_proto()?.encode_to_vec();
-                key = key_bytes.as_slice().into();
-                measures.push(scandal_agg_request::default());
+                if mode == 2 {
+                    vortex_ensure!(values.len() == 1, "expected one weighted group key");
+                    measures.push(scandal_agg_request::default());
+                }
+                inputs = values
+                    .iter()
+                    .map(|n| n.serialize_proto().map(|e| e.encode_to_vec()))
+                    .collect::<VortexResult<Vec<_>>>()?;
+                keys = inputs
+                    .iter()
+                    .map(|input| scandal_bytes::from(input.as_slice()))
+                    .collect::<Vec<_>>();
                 query.emit.kind = SCANDAL_AGGREGATE;
-                query.emit.keys = &key;
-                query.emit.keys_len = 1;
+                query.emit.keys = keys.as_ptr();
+                query.emit.keys_len = keys.len();
             }
             _ => vortex_bail!("unknown output mode"),
         }
