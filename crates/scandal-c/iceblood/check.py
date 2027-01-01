@@ -286,6 +286,8 @@ def check_expressions(directory):
     compare("COUNT(*)", "WHERE s LIKE 'é%'", total_rows=1)
     compare("COUNT(*)", "WHERE STRLEN(s) = 2", total_rows=1)
     compare("COUNT(*)", "WHERE STRLEN(s) = 3", total_rows=0)
+    compare("SUM(STRLEN(s)), COUNT(*)", "WHERE i <> 0", size, total_rows=4)
+    compare("SUM(i), COUNT(s), COUNT(*)", "WHERE STRLEN(s) = 2", total_rows=1)
     # The range excludes row 0. The host must still evaluate the OR,
     # which accepts row 2 despite its NULL text and row 3 by character length.
     mixed = compare("COUNT(*)", "WHERE i <> 0 AND (i = 2 OR LENGTH(s) > 1)")
@@ -355,6 +357,25 @@ def check_filtered_files(directory):
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}")
 
 
+def check_filtered_totals(directory):
+    # Qualifying rows, non-NULL measures and physical rows all differ.
+    path = pathlib.Path(directory) / "filtered_totals.parquet"
+    rows = "(7, 'a'), (NULL, 'a'), (-2, 'b'), (NULL, 'c'), (11, ''), (13, NULL)"
+    query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(i, s)) TO '{path}' (FORMAT PARQUET)")
+    for predicate, qualifying in [
+        ("s <> ''", 4),
+        ("s = 'c'", 1),
+        ("STRLEN(s) = 2", 0),
+        ("i <> 7", 3),
+        ("s <> '' AND LENGTH(s) = 1", None),
+    ]:
+        sql = f'SELECT SUM(i), COUNT(i), COUNT(s), COUNT(*) FROM "{path}" WHERE {predicate}'
+        expected = query(args.native, sql)
+        actual, counts = query(args.patched, sql, sql, expected_files=[path.name], total_rows=qualifying)
+        if actual != expected or (qualifying is None and counts["exported_rows"] != 4):
+            raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
+
+
 def check_boolean_order(directory):
     # A single worker publishes false after the first file. Later ties
     # must survive the range so the secondary key can select the winner.
@@ -373,6 +394,7 @@ def check_boolean_order(directory):
 
 with tempfile.TemporaryDirectory() as directory:
     check_boolean_order(directory)
+    check_filtered_totals(directory)
     check_distinct_text(directory)
     check_integer_groups(directory)
     check_weighted_tuples(directory)
@@ -388,6 +410,11 @@ with tempfile.TemporaryDirectory() as directory:
     nonempty_sql = f"""SELECT COUNT(*) {source} WHERE "SearchPhrase" <> ''"""
     nonempty_result = query(args.native, nonempty_sql)
     nonempty = int(nonempty_result.splitlines()[-1])
+    sql = f"""SELECT SUM("SearchEngineID") {source} WHERE "SearchPhrase" <> ''"""
+    expected = query(args.native, sql)
+    actual, counts = query(args.patched, sql, "filtered engine sum", total_rows=nonempty)
+    if actual != expected or counts["dictionary_rows"]:
+        raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
     for i in range(43):
         key = f"C{i}"
         sql = queries[key].replace("OCTET_LENGTH", "STRLEN").replace(
@@ -483,9 +510,9 @@ with tempfile.TemporaryDirectory() as directory:
     sql = (f'SELECT SUM("ResolutionWidth"), COUNT(*) FROM "{directory}/hits_*.parquet" '
            'WHERE "AdvEngineID" > 1')
     expected = query(args.native, sql)
-    actual, counts = query(args.patched, sql, "integer range")
     survivors = int(expected.splitlines()[-1].split(b",")[1])
-    if actual != expected or not 0 < survivors == counts["exported_rows"] < input_rows:
+    actual, counts = query(args.patched, sql, "integer range", total_rows=survivors)
+    if actual != expected or not 0 < survivors < input_rows:
         raise AssertionError(f"expected range pushdown: {actual!r} {counts}")
 
     # Multiple hits can share a user. Keep ties for the secondary sort.
