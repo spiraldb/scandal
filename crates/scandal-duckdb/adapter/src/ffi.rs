@@ -242,7 +242,11 @@ pub unsafe extern "C-unwind" fn duckdb_vx_project(
         let Ok(dtype) = value.return_dtype(&bind.dtype) else {
             return false;
         };
-        if !crate::table_function::duckdb_type_matches(expr.return_type(), &dtype)
+        // The decimal exporter recognizes ScanDAL's wide accumulator
+        // carrier and exports its unscaled values as signed HUGEINT.
+        let wide = crate::convert::wide_list_sum(&value)
+            && expr.return_type().as_type_id() == cpp::DUCKDB_TYPE::DUCKDB_TYPE_HUGEINT;
+        if (!wide && !crate::table_function::duckdb_type_matches(expr.return_type(), &dtype))
             || value.serialize_proto().is_err()
         {
             return false;

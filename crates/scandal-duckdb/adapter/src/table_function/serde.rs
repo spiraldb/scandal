@@ -185,7 +185,11 @@ pub fn deserialize(
         if column == bind_data.columns.len() && state.reduction.is_none() {
             bind_data.columns.push(crate::projection::DuckdbField {
                 name: format!("expr_{column}"),
-                logical_type: LogicalType::try_from(&dtype)?,
+                logical_type: if crate::convert::wide_list_sum(&expr) {
+                    LogicalType::int128()
+                } else {
+                    LogicalType::try_from(&dtype)?
+                },
                 dtype,
                 projection_expr: Some(expr),
             });

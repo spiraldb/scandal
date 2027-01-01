@@ -250,3 +250,39 @@ fn scalar_boundaries_preserve_types_and_errors() -> VortexResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn list_reductions_below_arithmetic_keep_null_and_wide_results() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET debug_verify_serializer=true")?;
+    conn.query(
+        "CREATE TABLE native AS SELECT i, v::UBIGINT[] AS v FROM (VALUES
+         (1, NULL), (2, []), (3, [NULL]), (4, [NULL, 2, 0, 2]),
+         (5, [18446744073709551615, 1])) t(i,v)",
+    )?;
+    let path = dir.path().display();
+    conn.query(&format!(
+        "COPY native TO '{path}/lists.parquet' (FORMAT parquet)"
+    ))?;
+    let scan = format!("scandal_parquet('{path}/lists.parquet')");
+    for sql in [
+        "SELECT i, list_sum(v), list_count(v), list_sum(list_transform(v, lambda g:g IS NOT NULL)),
+         list_sum(list_transform(v, lambda g:g=2)) FROM {t} ORDER BY i",
+        "SELECT i, list_sum(v)::DOUBLE / (2 * list_sum(list_transform(v,lambda g:g IS NOT NULL)))
+         FROM {t} ORDER BY i",
+    ] {
+        let plan = rows(
+            &conn,
+            &format!("EXPLAIN (FORMAT JSON) {}", sql.replace("{t}", &scan)),
+        )?;
+        assert!(
+            format!("{plan:?}").contains("scandal.list_reduce"),
+            "{plan:?}"
+        );
+        super::assert_same(&conn, &scan, sql)?;
+    }
+    Ok(())
+}
