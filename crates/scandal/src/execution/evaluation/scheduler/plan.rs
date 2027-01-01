@@ -176,8 +176,9 @@ impl Program {
     /// stay in the coordinates and object scopes in which they were written.
     pub(super) fn enter(&self, ordered: bool, scope: Scope) -> VortexResult<Vec<Group>> {
         let mut groups = vec![];
-        self.visit(&self.plan, scope, 0, None, &mut groups)?;
-        if !self.order.is_empty() && !ordered && self.limit == u64::MAX {
+        let rank = !self.order.is_empty() && !ordered && self.limit == u64::MAX;
+        self.visit(&self.plan, scope, 0, None, rank, &mut groups)?;
+        if rank {
             let mut runs: Vec<_> = groups
                 .into_iter()
                 .map(|g| {
@@ -206,6 +207,7 @@ impl Program {
         mut scope: Scope,
         base: u64,
         parent: Option<Arc<catalog::Catalog>>,
+        rank: bool,
         groups: &mut Vec<Group>,
     ) -> VortexResult<()> {
         let Shape::Concat { row_ends, children } = node.shape() else {
@@ -267,17 +269,15 @@ impl Program {
             if let Children::Resident(parts) = children
                 && let part = &parts[i]
                 && matches!(part.shape(), Shape::Concat { .. })
-                && (!part.is_dense()
-                    || part.child_objects()
-                    || catalog
-                        .ancestors()
-                        .any(|c| c.keys.first().is_some_and(Option::is_some)))
+                // A resident child may supply rank bounds absent from its parent.
+                && (rank || !part.is_dense() || part.child_objects())
             {
                 self.visit(
                     part,
                     Scope::below(&scope),
                     rows.start,
                     Some(catalog.clone()),
+                    rank,
                     groups,
                 )?;
             } else {
