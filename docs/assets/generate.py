@@ -209,10 +209,10 @@ def render_misaligned_pages(t: Theme) -> str:
     tracks = [
         ("status", 30, [(0, 20_000, "stretch 1", 1), (20_000, 40_000, "stretch 2", 1)]),
         ("customer", 100, [
-            (0, 14_000, "decoded", 1), (14_000, 28_000, "decoded once, after both", 2),
+            (0, 14_000, "decoded after stretch 1", 1), (14_000, 28_000, "decoded after 1 and 2", 2),
             (28_000, 40_000, "not decoded", 0),
         ]),
-        ("amount", 170, [(0, 30_000, "decoded once, after both", 2), (30_000, 40_000, "not decoded", 0)]),
+        ("amount", 170, [(0, 30_000, "decoded after stretches 1 and 2", 2), (30_000, 40_000, "not decoded", 0)]),
     ]
     for name, y, pages in tracks:
         p.append(txt(left - 14, y + 20, name, size=13, weight=600, fill=t.ink, anchor="end", mono=True))
@@ -267,7 +267,7 @@ def render_staying_encoded(t: Theme) -> str:
     for i, total in enumerate(["", "90", "", "35", ""]):
         y = 54 + i * 26
         fill, stroke = (t.accent_soft, t.accent_border) if total else (t.card, t.card_border)
-        p.append(txt(446, y + 16.5, str(i), size=12, fill=t.muted, anchor="end", mono=True))
+        p.append(txt(446, y + 16.5, str(i), size=12, fill=t.accent if total else t.muted, anchor="end", mono=True))
         p.append(box(454, y, 76, 24, fill, stroke))
         p.append(txt(520, y + 16.5, total, size=12, fill=t.accent, anchor="end", mono=True))
     # What leaves the scan
@@ -283,6 +283,8 @@ def render_staying_encoded(t: Theme) -> str:
         f'<path d="M 372 254 C 430 254, 492 250, 492 192" fill="none" stroke="{t.line}" '
         'stroke-width="1.6" marker-end="url(#arr)"/>'
     )
+    p.append(txt(508, 236, "each passing row adds its amount", size=11.5, fill=t.muted))
+    p.append(txt(508, 252, "to the sum of its code", size=11.5, fill=t.muted))
     p.append(txt(20, 304, "Nine rows of a larger batch. Shaded: entries and rows that pass the filter. Other amounts aren't needed.", size=11.5, fill=t.muted))
     p.append("</svg>")
     return "\n".join(p) + "\n"
@@ -317,7 +319,7 @@ def render_architecture(t: Theme) -> str:
 
     p.append(box(10, 10, 740, 62, t.card, t.card_border))
     p.append(txt(24, 35, "Host", size=14, weight=700, fill=t.ink))
-    p.append(txt(24, 54, "threads, memory, I/O", size=11.5, fill=t.muted))
+    p.append(txt(24, 54, "threads run the tasks", size=11.5, fill=t.muted))
     chips(170, 28, [("DataFusion", 80), ("DuckDB", 62), ("Polars", 56), ("your engine", 84)])
     p.append(txt(556, 45, "reads from", size=12, fill=t.muted, anchor="end", max_width=70))
     chips(566, 28, [("local files", 78), ("object stores", 90)])
@@ -358,8 +360,9 @@ def render_architecture(t: Theme) -> str:
     p.append(box(10, 378, 740, 62, t.card, t.card_border))
     p.append(txt(24, 403, "Formats", size=14, weight=700, fill=t.ink))
     p.append(txt(24, 422, "no I/O, no threads", size=11.5, fill=t.muted))
-    chips(146, 396, [("Parquet", 58), ("Vortex", 54), ("Lance", 50), ("DuckDB", 58), ("Arrow", 50)])
-    p.append(txt(480, 413, "tables of files:", size=12, fill=t.muted, max_width=110))
+    p.append(txt(172, 413, "files", size=12, fill=t.muted, anchor="end", max_width=40))
+    chips(180, 396, [("Parquet", 54), ("Vortex", 50), ("Lance", 46), ("DuckDB", 54), ("Arrow", 46)])
+    p.append(txt(566, 413, "tables of files", size=12, fill=t.muted, anchor="end", max_width=110))
     chips(580, 396, [("Iceberg", 56), ("Delta", 44), ("Lance", 46)])
     p.append("</svg>")
     return "\n".join(p) + "\n"
@@ -399,7 +402,8 @@ def render_tightening_cutoff(t: Theme) -> str:
     p.append(txt(40, 264, "page", size=11.5, fill=t.muted, anchor="end"))
     p.append(txt(50, 318, "Bars run from the smallest to the largest value of a page without nulls.", size=11.5, fill=t.muted))
     p.append(txt(454, 304, "final", size=11.5, fill=t.muted, anchor="middle"))
-    p.append(f'<path d="M 552 292 V 297 H 716 V 292" fill="none" stroke="{t.line}" stroke-width="1.2"/>')
+    p.append(txt(514, 304, "undecided", size=11.5, fill=t.muted, anchor="middle"))
+    p.append(f'<path d="M 556 292 V 297 H 716 V 292" fill="none" stroke="{t.line}" stroke-width="1.2"/>')
     p.append(txt(634, 312, "were in, judged again", size=11.5, fill=t.muted, anchor="middle"))
     p.append("</svg>")
     return "\n".join(p) + "\n"

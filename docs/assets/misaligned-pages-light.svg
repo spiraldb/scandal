@@ -21,15 +21,15 @@
 <text x="96.0" y="120.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" fill="#0f172a" text-anchor="end">customer</text>
 <text x="96.0" y="136.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="end">returned</text>
 <rect x="111.5" y="100.0" width="214.0" height="44.0" rx="4" fill="#f8fafc" stroke="#cbd5e1" fill-opacity="0.75"/>
-<text x="218.5" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">decoded</text>
+<text x="218.5" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="middle">decoded after stretch 1</text>
 <rect x="328.5" y="100.0" width="214.0" height="44.0" rx="4" fill="#eff6ff" stroke="#93c5fd" fill-opacity="0.75"/>
-<text x="435.5" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="middle">decoded once, after both</text>
+<text x="435.5" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="middle">decoded after 1 and 2</text>
 <rect x="545.5" y="100.0" width="183.0" height="44.0" rx="4" fill="none" stroke="#94a3b8" stroke-dasharray="4 3" fill-opacity="0.75"/>
 <text x="637.0" y="127.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">not decoded</text>
 <text x="96.0" y="190.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" fill="#0f172a" text-anchor="end">amount</text>
 <text x="96.0" y="206.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#475569" text-anchor="end">returned</text>
 <rect x="111.5" y="170.0" width="462.0" height="44.0" rx="4" fill="#eff6ff" stroke="#93c5fd" fill-opacity="0.75"/>
-<text x="342.5" y="197.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="middle">decoded once, after both</text>
+<text x="342.5" y="197.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#1d4ed8" text-anchor="middle">decoded after stretches 1 and 2</text>
 <rect x="576.5" y="170.0" width="152.0" height="44.0" rx="4" fill="none" stroke="#94a3b8" stroke-dasharray="4 3" fill-opacity="0.75"/>
 <text x="652.5" y="197.0" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">not decoded</text>
 <rect x="110" y="246" width="16" height="12" fill="#1d4ed8" fill-opacity="0.16"/>
