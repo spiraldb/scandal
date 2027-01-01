@@ -208,10 +208,8 @@ impl Zone {
         }
         let skip = match kind {
             SumKind::Legacy => req.func().as_opt::<Sum>()?.skip_nans,
-            SumKind::Nullable { skip_nans }
-            | SumKind::SumV2 { skip_nans }
-            | SumKind::Mean { skip_nans, .. } => skip_nans,
-            SumKind::Wide => return None,
+            SumKind::Nullable { skip_nans } | SumKind::SumV2 { skip_nans } => skip_nans,
+            SumKind::Wide | SumKind::Mean { .. } => return None,
         };
         let stored = self.sum.as_ref()?;
         if stored.is_null() || !matches!(stored.dtype(), DType::Primitive(PType::F64, _)) {
@@ -226,18 +224,6 @@ impl Zone {
         };
         match kind {
             SumKind::Legacy => Some(sum),
-            SumKind::Mean {
-                skip_count_nans, ..
-            } => {
-                let mut count = rows.checked_sub(nulls?)?;
-                if skip_count_nans {
-                    count = count.checked_sub(self.nan_count?)?;
-                }
-                Some(Scalar::struct_(
-                    req.partial_dtype()?,
-                    vec![sum, count.into()],
-                ))
-            }
             _ if !self.witness(rows, nulls, &sum)
                 && self.nan_count.unwrap_or(0) == 0
                 && self.distinct_count.unwrap_or(0) == 0 =>
@@ -246,7 +232,7 @@ impl Zone {
             }
             SumKind::Nullable { .. } => Some(sum),
             SumKind::SumV2 { .. } => SumV2::partial_from_sum(sum, false).ok(),
-            SumKind::Wide => None,
+            SumKind::Wide | SumKind::Mean { .. } => None,
         }
     }
 
@@ -309,8 +295,7 @@ mod tests {
     use crate::condition::{InclusiveUpper, ZoneTable};
     use crate::plan::{AggregateFnVTableExt, NullableSum};
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::combined::PairOptions;
-    use vortex_array::aggregate_fn::fns::mean::Mean;
+    use vortex_array::aggregate_fn::fns::count::Count;
     use vortex_array::arrays::{DecimalArray, PrimitiveArray};
     use vortex_array::dtype::DecimalDType;
     use vortex_error::VortexResult;
@@ -346,13 +331,7 @@ mod tests {
             assert_eq!(widened.sum, claim.sum);
             assert!(widened.sum_skips_nans);
             for opts in [skip, include] {
-                for func in [
-                    Sum.bind(opts),
-                    NullableSum.bind(opts),
-                    SumV2.bind(opts),
-                    Mean::combined().bind(PairOptions(opts, skip)),
-                    Mean::combined().bind(PairOptions(opts, include)),
-                ] {
+                for func in [Sum.bind(opts), NullableSum.bind(opts), SumV2.bind(opts)] {
                     let strict = AggRequest::root(batch.dtype().clone(), func);
                     assert!(claim.partial(&strict, 3, 3, &mut ctx).is_none());
                     let req = strict.with_float_reassociation();
@@ -381,12 +360,12 @@ mod tests {
         assert!(zone.partial(&sum, 2, 2, &mut ctx).is_none());
         zone.sum_skips_nans = true;
         assert!(zone.partial(&sum, 2, 2, &mut ctx).is_some());
-        let mean = partial(Mean::combined().bind(PairOptions(skip, skip)));
-        assert!(zone.partial(&mean, 2, 2, &mut ctx).is_none());
-        let mean = partial(Mean::combined().bind(PairOptions(skip, include)));
-        assert!(zone.partial(&mean, 2, 2, &mut ctx).is_some());
+        let count = partial(Count.bind(skip));
+        assert!(zone.partial(&count, 2, 2, &mut ctx).is_none());
+        let count = partial(Count.bind(include));
+        assert!(zone.partial(&count, 2, 2, &mut ctx).is_some());
         zone.null_count = None;
-        assert!(zone.partial(&mean, 2, 2, &mut ctx).is_none());
+        assert!(zone.partial(&count, 2, 2, &mut ctx).is_none());
         zone.sum = Some(0f64.into());
         assert!(zone.partial(&sum, 2, 2, &mut ctx).is_none());
         zone.distinct_count = Some(2);

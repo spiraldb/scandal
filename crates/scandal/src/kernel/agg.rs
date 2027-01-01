@@ -249,10 +249,6 @@ impl AccumulatorSet {
         Ok(())
     }
 
-    pub(crate) fn expected_partial_dtypes(requests: &[AggRequest]) -> Option<Vec<DType>> {
-        requests.iter().map(AggRequest::partial_dtype).collect()
-    }
-
     /// Export and reset one partial row, including identities for empty inputs.
     pub(crate) fn flush_partials(&mut self, names: FieldNames) -> VortexResult<ArrayRef> {
         self.flush_group(names, Vec::with_capacity(self.slots.len()))

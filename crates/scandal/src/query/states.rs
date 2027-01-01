@@ -2,6 +2,7 @@
 //! partial schema, with shared columns borrowed by ordinal at delivery.
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::count::Count;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{Struct, StructArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
@@ -25,10 +26,10 @@ pub(crate) struct StateLayout {
 }
 
 impl StateLayout {
-    pub(super) fn bind(
+    pub(crate) fn bind(
         keys: &[BoundExpression],
         requests: &mut Vec<AggRequest>,
-    ) -> VortexResult<Option<Self>> {
+    ) -> VortexResult<Self> {
         let n = keys.len();
         let mut slots = FxHashMap::default();
         let mut columns: Vec<_> = (0..n).map(State::Column).collect();
@@ -68,16 +69,19 @@ impl StateLayout {
             .enumerate()
             .all(|(i, state)| matches!(state, State::Column(j) if i == *j))
         {
-            return Ok(None);
+            columns.clear();
         }
-        let names = group_by_field_names(n, columns.len() - n);
-        Ok(Some(Self {
+        let names = group_by_field_names(n, types.len() - n);
+        Ok(Self {
             dtype: DType::Struct(StructFields::new(names, types), Nullability::NonNullable),
             columns,
-        }))
+        })
     }
 
     pub(crate) fn assemble(&self, batch: &ArrayRef) -> VortexResult<ArrayRef> {
+        if self.columns.is_empty() {
+            return Ok(batch.clone());
+        }
         let field = |i: usize| {
             if let Some(fields) = batch.as_opt::<Struct>() {
                 Ok(fields.unmasked_field(i).clone())
@@ -106,5 +110,83 @@ impl StateLayout {
             Validity::NonNullable,
         )?
         .into_array())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::AccumulatorSet;
+    use crate::kernel::group_by::eval_group_by_chunk;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::aggregate_fn::combined::PairOptions;
+    use vortex_array::aggregate_fn::fns::{mean::Mean, sum::Sum};
+    use vortex_array::aggregate_fn::{AggregateFnVTableExt, NumericalAggregateOpts};
+    use vortex_array::arrays::PrimitiveArray;
+
+    #[test]
+    fn shared_states_match_independent_partials() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        let input =
+            PrimitiveArray::from_option_iter([Some(2i32), None, Some(2), Some(5)]).into_array();
+        let expr = BoundExpression::new_root(input.dtype().clone());
+        let opts = NumericalAggregateOpts::default();
+        let pair = PairOptions(opts, opts);
+        let logical = vec![
+            AggRequest::expr(expr.clone(), Count.bind(opts)),
+            AggRequest::expr(expr.clone(), Mean::combined().bind(pair.clone())),
+            AggRequest::expr(expr.clone(), Sum.bind(opts)),
+            AggRequest::combined(expr.clone(), Mean, pair),
+        ];
+        for keys in [vec![], vec![expr]] {
+            let mut physical = logical.clone();
+            let layout = StateLayout::bind(&keys, &mut physical)?;
+            assert_eq!(physical.len(), 2);
+            for batch in [input.slice(0..0)?, input.clone()] {
+                let mut evaluate = |requests: &[AggRequest]| {
+                    if !keys.is_empty() {
+                        return eval_group_by_chunk(&batch, &keys, requests, &mut ctx);
+                    }
+                    let mut acc = AccumulatorSet::try_new(requests)?;
+                    acc.accumulate_batch(requests, &batch, &mut ctx)?;
+                    acc.flush_partials(group_by_field_names(0, requests.len()))
+                };
+                let expected = evaluate(&logical)?;
+                let actual = layout.assemble(&evaluate(&physical)?)?;
+                assert_eq!(actual.dtype(), expected.dtype());
+                assert_eq!(actual.len(), expected.len());
+                for i in 0..actual.len() {
+                    assert_eq!(
+                        actual.execute_scalar(i, &mut ctx)?,
+                        expected.execute_scalar(i, &mut ctx)?
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_nan_and_reassociation_policies_keep_separate_slots() -> VortexResult<()> {
+        let dtype = DType::Primitive(vortex_array::dtype::PType::F64, Nullability::Nullable);
+        let skip = NumericalAggregateOpts::skip_nans();
+        let include = NumericalAggregateOpts::include_nans();
+        let mean = AggRequest::root(
+            dtype.clone(),
+            Mean::combined().bind(PairOptions(skip, include)),
+        );
+        let sum = AggRequest::root(dtype.clone(), Sum.bind(skip));
+        let mut requests = vec![
+            mean.with_float_reassociation(),
+            sum.clone(),
+            sum.with_float_reassociation(),
+            AggRequest::root(dtype.clone(), Count.bind(skip)),
+            AggRequest::root(dtype, Count.bind(include)),
+        ];
+        StateLayout::bind(&[], &mut requests)?;
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].allows_float_reassociation());
+        assert!(!requests[2].allows_float_reassociation());
+        Ok(())
     }
 }

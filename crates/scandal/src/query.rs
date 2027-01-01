@@ -1,14 +1,15 @@
 //! Bind every consumer to the same fields and physical columns at scan open.
 
+mod states;
+pub(crate) use states::StateLayout;
+
 use std::sync::Arc;
 
 use crate::fields::ScanMasks;
+use crate::kernel::RowSet;
 use crate::kernel::unnest::Expansion;
-use crate::kernel::{AccumulatorSet, RowSet};
 use crate::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::scalar_fn::builtin::compare::Compare;
-mod states;
-use states::StateLayout;
 
 use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;
@@ -32,18 +33,7 @@ impl Query {
                 .map_err(Clone::clone)?
                 .dtype()
                 .clone(),
-            Output::Aggregate { keys, requests } => {
-                if let Some(layout) = &bound.layout {
-                    return Ok(layout.dtype.clone());
-                }
-                let names =
-                    crate::kernel::group_by::group_by_field_names(keys.len(), requests.len());
-                let mut types: Vec<_> = keys.iter().map(|key| key.dtype().clone()).collect();
-                types.extend(
-                    AccumulatorSet::expected_partial_dtypes(requests).expect("checked at binding"),
-                );
-                DType::Struct(StructFields::new(names, types), Nullability::NonNullable)
-            }
+            Output::Aggregate { .. } => bound.layout.expect("aggregate layout").dtype,
         })
     }
 }
@@ -317,7 +307,7 @@ impl BoundQuery {
                 {
                     query.filter = and_collect(query.filter.into_iter().chain([test]));
                 }
-                layout = StateLayout::bind(&keys, &mut requests)?;
+                layout = Some(StateLayout::bind(&keys, &mut requests)?);
                 let mut masks = keys
                     .iter()
                     .flat_map(ScanMasks::referenced_field_masks)

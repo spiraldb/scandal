@@ -434,7 +434,13 @@ mod tests {
             assert!(plain.allows_float_reassociation());
             assert!(plain.permits_reordered_partials());
             assert!(plain.permits_concatenated_partials());
-            assert!(zone.partial(&plain, 2, 2, &mut ctx).is_some());
+            if let Some(children) = plain.components() {
+                for child in children {
+                    assert!(zone.partial(&child, 2, 2, &mut ctx).is_some());
+                }
+            } else {
+                assert!(zone.partial(&plain, 2, 2, &mut ctx).is_some());
+            }
         }
         Ok(())
     }
