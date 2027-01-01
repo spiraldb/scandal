@@ -67,6 +67,7 @@ local *ibsc_join(local *leader) {
     h->place_slot = leader->place_slot;
     h->dictionaries_enabled = leader->dictionaries_enabled;
     h->text_order = leader->text_order;
+    ++leader->joined_workers;
     ++t->live;
     ++t->running;
 out:
@@ -99,6 +100,8 @@ static local *leave_team(local *h) {
     t->dictionary_bytes += h->dictionary_bytes;
     t->weighted_rows += h->weighted_rows;
     t->total_rows += h->total_rows;
+    // After dropping this reference, only the last caller may access the
+    // leader or team. A departing helper still owns its private allocation.
     bool last = --t->live == 0;
     pthread_mutex_unlock(&t->lock);
     if (helper) free(h);

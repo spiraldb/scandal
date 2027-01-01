@@ -86,6 +86,7 @@ enum { PROJECT, TOTALS, GROUPED, DISTINCT };
 
 typedef struct {
     struct team *team;
+    size_t joined_workers; // Leader counts successful seat claims, including its own.
     bool ordered, publish, text_order, local_io;
     wake_state *wake;
     uint32_t observed;
@@ -278,6 +279,8 @@ void ibsc_close(local *h) {
     if (!h->cancelled && h->error)
         fprintf(stderr, "ScanDAL: %s\n", scandal_error_message(h->error));
     if (h->team && h->scan && !h->done && !h->cancelled) ibsc_cancel(h);
+    // Only this seat uses its worker, error and output buffers. The leader's
+    // shared scan, transport and stats stay live through the last leave.
     scandal_error_free(h->error);
     scandal_iceblood_release(h->vectors);
     scandal_worker_free(h->worker);
@@ -288,6 +291,8 @@ void ibsc_close(local *h) {
         if (!h) return;
         if (h->scan && getenv("SCANDAL_TRACE")) ibsc_stats(h, NULL, 0);
     }
+    if (h->scan && getenv("SCANDAL_TRACE"))
+        fprintf(stderr, "scandal scan workers=%zu\n", h->joined_workers);
 #ifdef IBSC_S3
     remote_close(h);
 #endif
@@ -449,7 +454,9 @@ static bool fetch(local *h, bool idle) {
             if (idle) wait_for_progress(h);
             return true;
         }
-        bool ok = remote_drive(h, idle);
+        // A failed multi handle must never be pumped by the next caller.
+        bool ok = atomic_load(&t->stopped) || remote_drive(h, idle);
+        if (!ok) ibsc_cancel(h);
         atomic_store(&t->driving, false);
         return ok;
     }
@@ -473,6 +480,7 @@ static int32_t start(local *h) {
     if (getenv("SCANDAL_TRACE"))
         fprintf(stderr, "scandal scan start objects=%zu\n", h->config.resources.objects_len);
     h->worker = scandal_scan_worker(h->scan, &h->error);
+    h->joined_workers = h->worker != NULL;
     h->publish = h->worker && h->config.workers > 1;
     return h->worker ? 0 : -1;
 }
