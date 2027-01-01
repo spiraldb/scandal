@@ -19,6 +19,8 @@ vortex-array.workspace = true
 vortex-buffer.workspace = true
 vortex-error.workspace = true
 vortex-expr.workspace = true
+vortex-file = { workspace = true, features = ["zstd"] }
+vortex-layout.workspace = true
 vortex-functions.workspace = true
 vortex-session.workspace = true
 vortex-temporal.workspace = true

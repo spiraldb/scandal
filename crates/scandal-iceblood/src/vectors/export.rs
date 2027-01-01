@@ -9,7 +9,7 @@ use vortex_array::dtype::{DType, NativePType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::{Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_temporal::datetime::{TimeUnit, Timestamp};
+use vortex_temporal::datetime::{Date, TimeUnit, Timestamp};
 
 pub(super) enum Values {
     Omitted,
@@ -83,6 +83,7 @@ impl Values {
                 ));
             }
             DType::Primitive(..) => 1,
+            DType::Extension(ext) if ext.metadata_opt::<Date>() == Some(&TimeUnit::Days) => 1,
             DType::Extension(ext) if ext.is::<Timestamp>() => {
                 match ext.metadata_opt::<Timestamp>().map(|ts| ts.unit) {
                     Some(TimeUnit::Seconds) => 1_000_000,

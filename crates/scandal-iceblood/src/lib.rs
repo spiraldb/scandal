@@ -4,6 +4,7 @@
 mod descriptor;
 mod expr;
 mod request;
+mod schema;
 mod vectors;
 use expr::Filter;
 use scandal_c::*;

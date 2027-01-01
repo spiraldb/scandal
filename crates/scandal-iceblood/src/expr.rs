@@ -24,7 +24,7 @@ use vortex_functions::dynamic_expression::input_field_name;
 use vortex_functions::expr::like;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
-use vortex_temporal::datetime::{TimeUnit, Timestamp};
+use vortex_temporal::datetime::{Date, TimeUnit, Timestamp};
 
 pub enum Filter {
     Expression(Vec<u8>),
@@ -39,6 +39,8 @@ pub enum Filter {
 #[unsafe(no_mangle)]
 extern "C" fn ibq_register(session: &scandal_session) -> i32 {
     super::run(-1, || {
+        vortex_layout::initialize(session);
+        vortex_file::register_default_encodings(session);
         session.register_scalar_fn(Contains);
         Ok(0)
     })
@@ -186,6 +188,12 @@ fn range(
 ) -> VortexResult<Expression> {
     let (min, max, scale) = match dtype {
         DType::Bool(_) => (0, 1, 1),
+        DType::Primitive(PType::U8, _) => (0, u8::MAX as i64, 1),
+        DType::Primitive(PType::U16, _) => (0, u16::MAX as i64, 1),
+        DType::Primitive(PType::U32, _) => (0, u32::MAX as i64, 1),
+        DType::Extension(ext) if ext.metadata_opt::<Date>() == Some(&TimeUnit::Days) => {
+            (i32::MIN as i64, i32::MAX as i64, 1)
+        }
         DType::Primitive(PType::I8, _) => (i8::MIN as i64, i8::MAX as i64, 1),
         DType::Primitive(PType::I16, _) => (i16::MIN as i64, i16::MAX as i64, 1),
         DType::Primitive(PType::I32, _) => (i32::MIN as i64, i32::MAX as i64, 1),

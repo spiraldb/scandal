@@ -6654,7 +6654,9 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-file",
  "vortex-functions",
+ "vortex-layout",
  "vortex-session",
  "vortex-temporal",
 ]
