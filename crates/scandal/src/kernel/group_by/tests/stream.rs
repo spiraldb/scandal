@@ -493,10 +493,14 @@ fn distinct_tuple_run_ends_cross_a_bitmap_word() -> VortexResult<()> {
         .collect::<Vec<_>>();
     let a = PrimitiveArray::from_iter(rows.iter().map(|r| r.0))
         .into_array()
-        .slice(3..68)?;
+        .slice(3..68)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
     let b = PrimitiveArray::from_iter(rows.iter().map(|r| r.1))
         .into_array()
-        .slice(3..68)?;
+        .slice(3..68)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
     let batch = StructArray::from_fields(&[("a", a.clone()), ("b", b.clone())])?.into_array();
     let out = adaptive::distinct_runs(&batch, &[a, b], &mut ctx)?
         .unwrap()

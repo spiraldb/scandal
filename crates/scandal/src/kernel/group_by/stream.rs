@@ -35,30 +35,43 @@ pub(super) fn shape<T: Copy + Ord>(
     if equal > 0 && (sample.is_sorted() || sample.iter().rev().is_sorted()) {
         return Shape::Runs;
     }
-    let adjacent = sample.windows(2).filter(|p| p[0] == p[1]).count();
-    sample.sort_unstable();
-    let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
     if equal * 2 >= len {
-        let repeats = duplicates - adjacent;
-        if repeats == 0 {
+        // Keep one observation per sampled run before counting recurrences.
+        let mut sampled = 1;
+        for i in 1..len {
+            if sample[i] != sample[sampled - 1] {
+                sample[sampled] = sample[i];
+                sampled += 1;
+            }
+        }
+        let runs_sample = &mut sample[..sampled];
+        runs_sample.sort_unstable();
+        let mut observed = 0;
+        let mut singletons = 0;
+        for group in runs_sample.chunk_by(|a, b| a == b) {
+            observed += 1;
+            singletons += usize::from(group.len() == 1);
+        }
+        if observed == sampled {
             return Shape::Runs;
         }
         // Unsorted run partials can be illegal for ordered measures.
         if states != 0 {
             return Shape::RepeatedRuns;
         }
-        // Estimate run starts from neighboring rows. Among sampled runs,
-        // the fraction of matching pairs estimates inverse cardinality.
-        let sampled = len - adjacent;
+        // Good–Turing estimates the chance of a new key in the next run
+        // by the fraction of sampled runs whose key appeared only once.
         let runs = ((n as u128 * (len - equal) as u128 / len as u128) as usize).max(sampled);
-        let pairs = sampled * (sampled - 1) / 2;
-        let distinct = (pairs / repeats).clamp(len - duplicates, runs);
+        let fresh = (runs - sampled) as u128 * singletons as u128 / sampled as u128;
+        let distinct = observed + fresh as usize;
         return if adaptive::pays(runs, distinct, keys, states) {
             Shape::RepeatedRuns
         } else {
             Shape::Runs
         };
     }
+    sample.sort_unstable();
+    let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
     // At low occupancy the number of matching pairs scales quadratically
     // with sample size. Extrapolate only to decide whether to index.
     let matches = (duplicates as f64 * (n as f64 / len as f64).powi(2)) as usize;
