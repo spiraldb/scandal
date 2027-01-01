@@ -534,3 +534,59 @@
 -    with_filter(mut out, rest)
 +    with_filter(mut out, residual)
      out
+--- a/pkg/exec/program.blood
++++ b/pkg/exec/program.blood
+@@ -363,3 +363,3 @@
+     priv totals_ok: bool = false,
+-    /// Scan column index for single-column `GROUP BY` weighted dictionary delivery, or `.None`.
++    /// A fetched column for weighted grouping, or `.None`. Only single-key groups may skip a screen.
+     priv weighted_col: Option<u64> = .None,
+@@ -2214,6 +2214,12 @@
+
+-/// See [[Prog.weighted_col]] and [[Prog.weighted_tested]]: true for single-column `GROUP BY` over one scan
+-/// column with at most `COUNT(*)` / `COUNT(col)` / `SUM(col)` / `AVG(col)` and no unskipped filters or joins.
++/// See [[Prog.weighted_col]] and [[Prog.weighted_tested]]: true for direct grouping keys from scan
++/// columns with at most `COUNT(*)` / `COUNT(col)` / `SUM(col)` / `AVG(col)` and no unskipped filters or joins.
+ priv fn Prog.can_weight(p: Prog) -> (Option<u64>, bool) {
+-    if !(p.sink is .Group) || p.grouped_by().len() != 1 || p.keys.len() != 1 || !(p.keys[0] is .Key(0)) || p.by.len() > 0 || p.unfold.len() > 0 || p.outs.len() != 1 { return (.None, false) }
++    let multi: bool = p.outs.len() > 1
++    if !(p.sink is .Group) || p.outs.len() == 0 || p.keys.len() != p.outs.len() || p.by.len() > 0 || p.unfold.len() > 0 { return (.None, false) }
++    for i in 0..p.keys.len() {
++        let .Key(at) = p.keys[i] else { return (.None, false) }
++        if at != i { return (.None, false) }
++    }
++    if multi && (!p.counts || p.screen > 0) { return (.None, false) }
+     if p.sets_of.len() + p.grouping.len() + p.joins.len() + p.trees.len() + p.spreads.len() + p.lambdas.len() + p.heaps.len() > 0 { return (.None, false) }
+@@ -2228,2 +2234,3 @@
+     }
++    let several: bool = false
+     let fetched: Vec<u32> = []
+@@ -2236,3 +2243,3 @@
+                 if x.cond is .Some(_) || x.args[0] != p.rows { return (.None, false) }
+-                if col is .Some(prev) && prev != c { return (.None, false) }
++                if col is .Some(prev) && prev != c { several = true }
+                 col = .Some(c)
+@@ -2248,5 +2255,8 @@
+     let .Some(c) = col else { return (.None, false) }
+-    let key_reg: u32 = p.grouped_by()[0]
+-    if !fetched.contains(key_reg) && !copied.contains(key_reg) { return (.None, false) }
+-    if p.meta[key_reg.to_u64()].typ is .Nested(_) | .Interval { return (.None, false) }
++    // Native dictionary delivery has only one input column.
++    if multi != several { return (.None, false) }
++    for key_reg in p.grouped_by() {
++        if !fetched.contains(key_reg) && !copied.contains(key_reg) { return (.None, false) }
++        if p.meta[key_reg.to_u64()].typ is .Nested(_) | .Interval { return (.None, false) }
++    }
+     for s in p.states {
+--- a/pkg/exec/weighted.blood
++++ b/pkg/exec/weighted.blood
+@@ -26,3 +26,3 @@
+
+-/// Answers [[scan.Sink.weighted]] / [[scan.Sink.weighted_mapped]] for a single-column `GROUP BY`
++/// Answers [[scan.Sink.weighted]] / [[scan.Sink.weighted_mapped]] for a `GROUP BY`
+ /// worker where each row `i` of `b` represents `weights[i]` identical rows.
+@@ -62,3 +62,3 @@
+     let by: view Vec<u32> = p.grouped_by()
+-    s.check_key(by[0], n)
++    for key in by { s.check_key(key, n) }
+     for st in p.states { s.check(st.arg, n) }
