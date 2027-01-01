@@ -213,6 +213,10 @@
 -            read.limit_exact = n
 +            read.limit_exact = if read.scandal_filters.len() == 0 && scandal_can_prune(p) { n } else { 0 }
          }
+@@ -725,2 +745,2 @@
+-    } else if prog.one_extreme() && opt.takes(.Bar) {
++    } else if prog.one_extreme() && opt.takes(.Bar) && !(opt.takes(.Totals) && prog.totals_ok && read.columns[prog.summed[0]].unit == .None) {
+         if extreme_order(p, read, ids) is .Some(o) {
 @@ -737,2 +757,14 @@
      read.totals = opt.takes(.Totals)
 +    if read.totals && prog.totals_ok {
