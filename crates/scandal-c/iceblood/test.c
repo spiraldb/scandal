@@ -131,6 +131,25 @@ static void check_shared_count(const char *path, uint64_t rows) {
         assert(!pthread_join(thread, NULL));
         assert((!leader.count != !peer.count) && leader.count + peer.count == 2 * rows);
     }
+    // A peer may see a stale bar after the leader tightens it.
+    local *h = ibsc_listing(s, 1);
+    assert(h && !ibsc_add(h, path, strlen(path)) && !ibsc_finish(h));
+    assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
+    assert(!ibsc_workers(h, 2));
+    assert(!ibsc_text_bound(h, 0, 0, 0, NULL, 0));
+    int64_t n;
+    while ((n = ibsc_next(h, 127)) == -2) {}
+    assert(n == -5);
+    local *peer = ibsc_join(h);
+    assert(peer && ibsc_nonempty(peer, 0) < 0 && ibsc_first(peer, 1) < 0);
+    assert(!ibsc_text_bound(h, 0, 0, 1, (const uint8_t *)"b", 1));
+    assert(!ibsc_text_bound(peer, 0, 0, 1, (const uint8_t *)"ba", 2));
+    assert(!ibsc_text_bound(peer, 0, 0, 1, (const uint8_t *)"a", 1));
+    assert(h->bound_len == 1 && h->bound[0] == 'a');
+    // An unexpected close must surface as a failure on every subsequent pull.
+    ibsc_close(h);
+    assert(ibsc_next(peer, 127) == -1 && ibsc_next(peer, 127) == -1);
+    ibsc_close(peer);
     ibsc_free(s);
 }
 

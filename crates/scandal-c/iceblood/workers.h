@@ -5,7 +5,8 @@ typedef struct team {
     local *leader;
     pthread_mutex_t lock;
     pthread_rwlock_t builder;
-    _Atomic bool driving, stopped;
+    _Atomic bool driving;
+    _Atomic int stopped; // 0 running, 1 intentional cancellation, -1 failure.
     bool sealed;
     size_t live, running;
     counts stats;

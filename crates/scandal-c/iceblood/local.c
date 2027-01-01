@@ -87,7 +87,7 @@ enum { PROJECT, TOTALS, GROUPED, DISTINCT };
 typedef struct {
     struct team *team;
     size_t joined_workers; // Leader counts successful seat claims, including its own.
-    bool ordered, publish, text_order, local_io;
+    bool ordered, publish, text_order, local_io, final_worker;
     uint8_t *bound;
     size_t bound_len, bound_column;
     bool descending;
@@ -205,13 +205,30 @@ void ibsc_cancel(local *h) {
 #ifdef IBSC_S3
     if (!h->team) remote_close(h);
 #endif
-    if (h->team) atomic_store(&h->team->stopped, true);
+    if (h->team) {
+        int running = 0;
+        atomic_compare_exchange_strong(&h->team->stopped, &running, 1);
+#ifdef IBSC_S3
+        if (h->remote && h->remote->multi) curl_multi_wakeup(h->remote->multi);
+#endif
+    }
     if (h->scan) scandal_scan_cancel(h->scan, bytes("cancelled"));
+}
+
+static void fail_worker(local *h) {
+    h->failed = true;
+    if (h->team) {
+        atomic_store(&h->team->stopped, -1);
+        if (h->scan) scandal_scan_cancel(h->scan, bytes("worker failed"));
+    }
 }
 
 void ibsc_stats(local *h, uint64_t *out, size_t n) {
     counts c = h->stats;
-    if (h->scan && (!h->team || h == h->team->leader)) {
+    // Only the last DONE seat sees all issued reads. A cancelled scan has
+    // no final seat, so the leader reports the cancellation snapshot.
+    if (h->scan && (!h->team || h->final_worker ||
+                    (h == h->team->leader && atomic_load(&h->team->stopped)))) {
         scandal_stats *stats = scandal_scan_stats(h->scan);
         for (size_t i = 0; i < scandal_stats_len(stats); ++i) {
             scandal_metric m = scandal_stats_get(stats, i);
@@ -281,7 +298,8 @@ static void local_read(local *h, scandal_read *read) {
 void ibsc_close(local *h) {
     if (!h->cancelled && h->error)
         fprintf(stderr, "ScanDAL: %s\n", scandal_error_message(h->error));
-    if (h->team && h->scan && !h->done && !h->cancelled) ibsc_cancel(h);
+    if (h->team && h->scan && !h->done && !h->cancelled &&
+        !atomic_load(&h->team->stopped)) fail_worker(h);
     // Only this seat uses its worker, error and output buffers. The leader's
     // shared scan, transport and stats stay live through the last leave.
     scandal_error_free(h->error);
@@ -499,8 +517,10 @@ static bool fetch(local *h, bool idle) {
         }
         // A failed multi handle must never be pumped by the next caller.
         bool ok = atomic_load(&t->stopped) || remote_drive(h, idle);
-        if (!ok) ibsc_cancel(h);
+        if (!ok) fail_worker(h);
+        bool handoff = !idle && h->remote->active;
         atomic_store(&t->driving, false);
+        if (handoff) wake_all(h->wake);
         return ok;
     }
 #endif
@@ -590,10 +610,13 @@ static bool positions(local *h, const scandal_batch *batch) {
     return scandal_batch_positions(batch, h->positions, h->rows, &h->error);
 }
 
-int64_t ibsc_next(local *h, uint64_t cap) {
+static int64_t next_slice(local *h, uint64_t cap) {
     if (h->cancelled || h->failed || h->error || !cap) return -1;
     if (h->done) return 0;
-    if (h->team && atomic_load(&h->team->stopped)) return 0;
+    if (h->team) {
+        int stopped = atomic_load(&h->team->stopped);
+        if (stopped) return stopped < 0 ? -1 : 0;
+    }
     if (!h->worker && loading(h)) {
         int64_t rc = load_plan(h, false);
         if (!h->publish) return rc;
@@ -616,18 +639,22 @@ int64_t ibsc_next(local *h, uint64_t cap) {
         if (h->team && atomic_load(&h->team->stopped)) {
             scandal_batch_free(batch);
             h->cancelled = true;
-            return 0;
+            return atomic_load(&h->team->stopped) < 0 ? -1 : 0;
         }
         switch (progress) {
         case SCANDAL_CONTINUE:
         case SCANDAL_IDLE:
             return fetch(h, progress == SCANDAL_IDLE) ? -2 : -1;
         case SCANDAL_DONE:
+            h->final_worker = last_worker(h->team);
+            if (h->final_worker && h->mode == TOTALS) {
+                // All other seats have finished merging. Only this seat
+                // publishes the result and can subsequently read it.
+                if (ibq_finish(h->builder, &h->whole)) return -1;
+                h->total_rows = h->whole;
+            }
             h->done = true;
-            if (!last_worker(h->team) || h->mode != TOTALS) return 0;
-            if (ibq_finish(h->builder, &h->whole)) return -1;
-            h->total_rows = h->whole;
-            return h->whole ? -4 : 0;
+            return h->total_rows ? -4 : 0;
         case SCANDAL_OUTPUT:
             if (h->mode == TOTALS) {
                 if (h->team) pthread_rwlock_wrlock(&h->team->builder);
@@ -660,6 +687,12 @@ int64_t ibsc_next(local *h, uint64_t cap) {
     h->n = h->rows - h->row;
     if (h->n > cap) h->n = cap;
     return h->n;
+}
+
+int64_t ibsc_next(local *h, uint64_t cap) {
+    int64_t rc = next_slice(h, cap);
+    if (rc == -1 && !h->cancelled && !h->failed) fail_worker(h);
+    return rc;
 }
 
 int32_t ibsc_first(local *h, uint64_t limit) {
@@ -711,7 +744,7 @@ uint64_t ibsc_whole(local *h) { return h->whole; }
 int32_t ibsc_total(local *h, size_t i, int64_t *high, uint64_t *low, uint64_t *count,
                    int64_t *min, int64_t *max) {
     i = column(h, i);
-    if (!h->done || h->mode != TOTALS) return -1;
+    if (!h->done || !h->final_worker || h->failed || h->mode != TOTALS) return -1;
     return ibq_total(h->builder, i, high, low, count, min, max);
 }
 
