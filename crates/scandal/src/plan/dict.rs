@@ -322,7 +322,11 @@ impl Dictionary {
                 257..=65536 => PType::U16,
                 _ => return self.bind(codes, ctx),
             };
-            return self.bind(codes.cast(DType::Primitive(width, nullability))?, ctx);
+            // A declined kernel should only decode the original codes.
+            let cast = codes.cast(DType::Primitive(width, nullability))?;
+            if let Some(narrow) = ctx.try_execute_parent(&cast)? {
+                return self.bind(narrow, ctx);
+            }
         }
         self.bind(codes, ctx)
     }
@@ -354,7 +358,7 @@ impl Dictionary {
 #[cfg(test)]
 mod tests {
 
-    use vortex_array::arrays::{ChunkedArray, Dict, PrimitiveArray, dict::DictArraySlotsExt};
+    use vortex_array::arrays::{ChunkedArray, PrimitiveArray};
     use vortex_array::dtype::{Nullability, StructFields};
     use vortex_expr::{col, eq, lit};
 
@@ -369,18 +373,13 @@ mod tests {
             Ok(ChunkedArray::try_new([part.clone(), part.clone()], part.dtype().clone())?
                 .into_array())
         };
-        for (len, width) in [
-            (256u32, PType::U8),
-            (257, PType::U16),
-            (65536, PType::U16),
-            (65537, PType::U32),
-        ] {
+        for len in [256u32, 257, 65536, 65537] {
             let entries = PrimitiveArray::from_iter(0..len).into_array();
             let dictionary = Dictionary::new(Arc::new(entries));
             let bound = dictionary.bind_for_page(codes(len - 1)?, None, true, &mut ctx)?;
             assert_eq!(
-                bound.as_::<Dict>().codes().dtype(),
-                &DType::Primitive(width, Nullability::Nullable)
+                bound.execute_scalar(0, &mut ctx)?,
+                Scalar::from(Some(len - 1))
             );
             assert!(bound.execute_scalar(1, &mut ctx)?.is_null());
             assert!(
