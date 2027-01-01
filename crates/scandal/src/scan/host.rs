@@ -335,16 +335,22 @@ pub struct Stats {
     pub needs_withdrawn: u64,
     pub pages_decoded: u64,
     /// Rows submitted to column decoders before and after advice becomes usable.
+    #[cfg(any(test, feature = "counters"))]
     pub rows_decoded: [u64; 2],
     /// Rows rejected by advice after initial settlement.
+    #[cfg(any(test, feature = "counters"))]
     pub late_rejections: u64,
     /// Row evaluations and elapsed worker ns in tests after settlement.
+    #[cfg(any(test, feature = "counters"))]
     pub late_tests: [u64; 2],
     /// Most outer pages opened for any one field.
+    #[cfg(any(test, feature = "counters"))]
     pub max_pages_per_column: u64,
     /// Pages, selected rows, array bytes, slices, filters, concatenations, decode ns.
+    #[cfg(any(test, feature = "counters"))]
     pub column_work: Vec<[u64; 7]>,
     /// Group evaluations, partial rows, group ns and total handoff ns.
+    #[cfg(any(test, feature = "counters"))]
     pub aggregate_work: [u64; 4],
     /// One-based condition numbers chosen on stretch zero in visit order.
     /// Deletes precede required conjuncts, followed by dynamic conditions.
