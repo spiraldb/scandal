@@ -323,32 +323,37 @@ pub(super) fn bitmap_runs(
         )
         .into_array()
     });
-    let counts = (!aggs.is_empty()).then(|| {
-        let mut ends = mask.bit_buffer().set_indices();
-        let mut start = 0;
-        // Give the allocator the exact output length without collecting indices.
-        output::primitive(
-            ctx.allocator(),
-            (0..mask.true_count()).map(|_| {
-                let next = ends.next().expect("one bit per run") + 1;
-                let count = next - start;
-                start = next;
-                count as u64
-            }),
-        )
-        .into_array()
+    let mut ends = mask.bit_buffer().set_indices();
+    let mut start = 0;
+    let counts = (0..mask.true_count()).map(|_| {
+        let next = ends.next().expect("one bit per run") + 1;
+        let count = next - start;
+        start = next;
+        count as u64
     });
+    count_partials(fields, counts, aggs.len(), ctx).map(Some)
+}
+
+/// DISTINCT needs only the keys. All row counts share one output buffer.
+pub(super) fn count_partials(
+    fields: impl ExactSizeIterator<Item = ArrayRef>,
+    counts: impl ExactSizeIterator<Item = u64>,
+    states: usize,
+    ctx: &ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let len = counts.len();
+    let column = (states != 0).then(|| output::primitive(ctx.allocator(), counts).into_array());
     let out = StructArray::try_new(
-        group_by_field_names(keys.len(), aggs.len()),
+        group_by_field_names(fields.len(), states),
         fields.chain(
-            counts
+            column
                 .into_iter()
-                .flat_map(|c| std::iter::repeat_n(c, aggs.len())),
+                .flat_map(|c| std::iter::repeat_n(c, states)),
         ),
-        mask.true_count(),
+        len,
         Validity::NonNullable,
     )?;
-    Ok(Some(out.into_array()))
+    Ok(out.into_array())
 }
 
 pub(super) fn emit_runs(
