@@ -188,14 +188,16 @@ pub(super) fn runs(
                 let a = prim.as_slice::<i64>();
                 let second = second.into_owned();
                 let b = second.as_slice::<i64>();
-                if matches!(
-                    stream::shape(n, 2, aggs, |i| (a[i], b[i])),
-                    stream::Shape::Indexed
-                ) {
-                    return Ok(None);
+                match stream::shape(n, 2, aggs, |i| (a[i], b[i])) {
+                    stream::Shape::Indexed | stream::Shape::RepeatedRuns => return Ok(None),
+                    stream::Shape::Runs => {}
+                    stream::Shape::Singles => {
+                        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+                    }
                 }
+            } else {
+                return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
             }
-            return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
         }
     }
     if counts_only && let Some(out) = bitmap_runs(batch, keys, aggs, ctx)? {
@@ -262,6 +264,22 @@ pub(super) fn runs(
     emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
 }
 
+/// Each set bit closes a run, including the last row of the batch.
+pub(super) fn run_ends<T: Eq>(input: &[T], n: usize, ctx: &ExecutionCtx) -> BitBuffer {
+    assert_eq!(input.len(), n);
+    let pairs = n.checked_sub(1).expect("nonempty grouping batch");
+    let mut ends = BitBufferMut::collect_bool_multiversioned_in(
+        pairs,
+        // SAFETY: the collector calls the predicate only for i in 0..pairs.
+        // Since pairs == input.len() - 1, both indices are in bounds and
+        // the addition cannot overflow.
+        |i| unsafe { input.get_unchecked(i) != input.get_unchecked(i + 1) },
+        ctx.allocator().clone(),
+    );
+    ends.append_true();
+    ends.freeze()
+}
+
 /// For keys and row counts, each run end gives both a representative and its length.
 /// Pack each column directly and combine boundaries in batch coordinates.
 pub(super) fn bitmap_runs(
@@ -283,20 +301,7 @@ pub(super) fn bitmap_runs(
         .iter()
         .map(|key| {
             let prim = key.as_::<Primitive>().into_owned();
-            match_each_integer_ptype!(prim.ptype(), |T| {
-                let input = prim.as_slice::<T>();
-                assert_eq!(input.len(), n);
-                let mut ends = BitBufferMut::collect_bool_multiversioned_in(
-                    n - 1,
-                    // SAFETY: n is nonzero and equals input.len(). The collector
-                    // calls the predicate only for i in 0..n - 1, so both i and
-                    // i + 1 are in bounds and the addition cannot overflow.
-                    |i| unsafe { input.get_unchecked(i) != input.get_unchecked(i + 1) },
-                    ctx.allocator().clone(),
-                );
-                ends.append_true();
-                ends.freeze()
-            })
+            match_each_integer_ptype!(prim.ptype(), |T| { run_ends(prim.as_slice::<T>(), n, ctx) })
         })
         .reduce(|a, b| a | b)
         .expect("at least one grouping key");

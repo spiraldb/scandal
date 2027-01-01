@@ -666,3 +666,171 @@ fn recurring_counts_match_rows_in_first_occurrence_order() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unsorted_short_runs_pay_below_half_adjacent_matches() -> VortexResult<()> {
+    // Two pairs and a singleton per five rows. The full sample observes
+    // 100 adjacent matches, with no recurrence across the 150 runs.
+    let rows = (0..150i32)
+        .flat_map(|i| std::iter::repeat_n((i * 7) % 151, if i % 3 == 2 { 1 } else { 2 }))
+        .collect::<Vec<_>>();
+    let key = PrimitiveArray::from_iter(rows.iter().copied()).into_array();
+    let batch = StructArray::from_fields(&[("k", key.clone())])?.into_array();
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let counts = [AggRequest::row_count()];
+    for aggs in [&counts[..0], &counts[..]] {
+        assert!(matches!(shape(1, 1, aggs, |_| 0), Shape::Singles));
+        assert!(matches!(
+            shape(rows.len(), 1, aggs, |i| rows[i]),
+            Shape::Runs
+        ));
+        let out = adaptive::runs(
+            &batch,
+            &mut [key.clone()],
+            aggs,
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .unwrap()
+        .execute::<StructArray>(&mut ctx)?;
+        assert_eq!(out.len(), 150);
+        for (i, run) in rows.chunk_by(|a, b| a == b).enumerate() {
+            assert_eq!(
+                out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+                Scalar::from(run[0])
+            );
+            if !aggs.is_empty() {
+                assert_eq!(
+                    out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+                    Scalar::from(run.len() as u64)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scattered_pair_prefix_keeps_the_full_sample_decision() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    for recurring in [false, true] {
+        let rows = (0..4096i64)
+            .map(|i| {
+                let id = if i <= 256 { i } else { 257 + i / 8 };
+                if recurring {
+                    (id % 3, id % 2)
+                } else {
+                    (-id, id % 7)
+                }
+            })
+            .collect::<Vec<_>>();
+        let a = PrimitiveArray::from_iter(rows.iter().map(|r| r.0)).into_array();
+        let b = PrimitiveArray::from_iter(rows.iter().map(|r| r.1)).into_array();
+        let batch = StructArray::from_fields(&[("a", a), ("b", b)])?.into_array();
+        let keys = ["a", "b"].map(|name| get_item(name, root()).bind(batch.dtype()).unwrap());
+        let out = eval_grouped_partials(
+            &batch,
+            &keys,
+            &[AggRequest::row_count()],
+            &mut GroupScratch::default(),
+            &mut ctx,
+        )?
+        .execute::<StructArray>(&mut ctx)?;
+        let mut expected = std::collections::BTreeMap::new();
+        for pair in rows {
+            *expected.entry(pair).or_insert(0u64) += 1;
+        }
+        assert_eq!(out.len(), expected.len());
+        for i in 0..out.len() {
+            let mut value = |j| out.unmasked_field(j).execute_scalar(i, &mut ctx);
+            let pair = (
+                value(0)?.as_primitive().as_::<i64>().unwrap(),
+                value(1)?.as_primitive().as_::<i64>().unwrap(),
+            );
+            assert_eq!(value(2)?, Scalar::from(expected.remove(&pair).unwrap()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_dictionary_indexes_recurring_short_runs() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = (0..4096u32)
+        .map(|i| (i * 3 / 5 % 3) * 2000)
+        .collect::<Vec<_>>();
+    let codes = PrimitiveArray::from_iter(rows.iter().copied());
+    let values = VarBinViewArray::from_iter_str((0..4096).map(|i| format!("label {i}")));
+    let key = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+    let batch = StructArray::from_fields(&[("k", key)])?.into_array();
+    let expr = get_item("k", root()).bind(batch.dtype())?;
+    let out = eval_grouped_partials(
+        &batch,
+        &[expr],
+        &[AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?
+    .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.len(), 3);
+    for (i, code) in [0, 2000, 4000].into_iter().enumerate() {
+        let count = rows.iter().filter(|&&r| r == code).count() as u64;
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+            Scalar::from(["label 0", "label 2000", "label 4000"][i])
+        );
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            Scalar::from(count)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn short_runs_use_dense_slots_or_only_referenced_dictionary_entries() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let codes = (0..4096u32).map(|i| i * 3 / 5 % 3).collect::<Vec<_>>();
+    let logical = |code: u32| i8::from(code == 1);
+    let plain = PrimitiveArray::from_iter(codes.iter().copied().map(logical)).into_array();
+    // Two distant codes alias the same key. Ordered sums must combine their
+    // rows in input order even when the dictionary is larger than the batch.
+    let entries = PrimitiveArray::from_iter((0..8193).map(|i| i8::from(i == 4096)));
+    let indices = PrimitiveArray::from_iter(codes.iter().map(|&code| code * 4096));
+    let dict = DictArray::try_new(indices.into_array(), entries.into_array())?.into_array();
+    for key in [plain, dict] {
+        let mut scratch = GroupScratch::default();
+        let dense = !key.is::<Dict>();
+        let out = reduce(key, &mut scratch)?;
+        assert_eq!(out.len(), 2);
+        if dense {
+            assert!(!scratch.groups.ids.is_empty());
+        } else {
+            assert!(scratch.groups.counts.len() <= 3);
+        }
+        let sums = out
+            .unmasked_field(1)
+            .clone()
+            .execute::<StructArray>(&mut ctx)?;
+        for row in 0..2 {
+            let key = out
+                .unmasked_field(0)
+                .execute_scalar(row, &mut ctx)?
+                .as_primitive()
+                .as_::<i8>()
+                .unwrap();
+            let expected = codes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &code)| logical(code) == key)
+                .map(|(i, _)| i as i64 - 10)
+                .sum::<i64>();
+            let sum = sums.unmasked_field(0).execute_scalar(row, &mut ctx)?;
+            assert_eq!(
+                sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
+                Some(expected)
+            );
+        }
+    }
+    Ok(())
+}

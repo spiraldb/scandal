@@ -366,8 +366,7 @@ fn eval_group_by_key_arrays(
                 {
                     return Ok(out);
                 }
-                let sparse = key_arr.is::<Dict>() && aggs.iter().all(AggRequest::is_row_count);
-                if (entries <= n || sparse)
+                if (entries <= n || key_arr.is::<Dict>())
                     && let Some(out) = try_eval_dict_key_group_by(
                         batch,
                         dict_key,
