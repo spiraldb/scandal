@@ -78,10 +78,22 @@ fn narrow_cast_matches_decoded_codes_without_unpacking() -> VortexResult<()> {
             Nullability::Nullable,
         ),
     ] {
-        let pages = vec![
+        let mut pages = vec![
             PageValues::required(Bytes::from_static(&[0]), 3),
+            PageValues::required(Bytes::from_static(&[1, 3, 0xaa]), 8),
+            PageValues::required(Bytes::from_static(&[1, 4, 1, 3, 0xaa, 6, 0]), 13),
             PageValues::required(Bytes::copy_from_slice(bytes), 37),
         ];
+        if target == PType::U16 {
+            // Three groups clipped to 19 nine-bit values, exactly 22 payload bytes.
+            let mut packed = vec![9, 7];
+            packed.extend(128..150);
+            pages.push(PageValues {
+                bytes: Bytes::from(packed).into(),
+                validity: PageValidity::AllValid(19),
+                rows: 0..19,
+            });
+        }
         let dtype = DType::Primitive(PType::U32, nullability);
         let array = CodePages::array(pages, &dtype, ctx.allocator())?;
         let decoded = array.clone().execute::<PrimitiveArray>(&mut ctx)?;
@@ -102,15 +114,14 @@ fn narrow_cast_matches_decoded_codes_without_unpacking() -> VortexResult<()> {
 }
 
 #[test]
-fn narrow_cast_declines_partial_and_packed_pages() -> VortexResult<()> {
+fn narrow_cast_declines_partial_and_wide_pages() -> VortexResult<()> {
     let session = new_scan_session();
     initialize_session(&session);
     let mut ctx = ExecutionCtx::new(session);
     let dtype = DType::Primitive(PType::U32, Nullability::NonNullable);
     let target = DType::Primitive(PType::U8, Nullability::NonNullable);
     for page in [
-        PageValues::required(Bytes::from_static(&[1, 3, 0xaa]), 8),
-        PageValues::required(Bytes::from_static(&[1, 4, 1, 3, 0xaa]), 10),
+        PageValues::required(Bytes::from_static(&[9, 16, 1, 0]), 8),
         PageValues::required(Bytes::from_static(&[1, 16, 1]), 8).select(0..5)?,
     ] {
         let array = CodePages::array(vec![page], &dtype, ctx.allocator())?;
@@ -144,6 +155,8 @@ fn narrow_cast_preserves_decode_and_overflow_errors() -> VortexResult<()> {
         (PType::U8, &[1, 2, 2][..]),
         (PType::U8, &[8, 2][..]),
         (PType::U8, &[33][..]),
+        (PType::U16, &[9, 3, 255][..]),
+        (PType::U8, &[][..]),
     ] {
         let page = PageValues::required(Bytes::copy_from_slice(bytes), 1);
         let array = CodePages::array(vec![page], &dtype, ctx.allocator())?;
