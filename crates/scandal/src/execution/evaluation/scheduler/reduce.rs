@@ -160,6 +160,10 @@ impl File {
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
                 let bins = self.strip(index).bins.get();
+                #[cfg(test)]
+                if bins.is_some() && super::tests::DROP_HISTOGRAM.take() {
+                    histogram = None;
+                }
                 let array = if let Some(counts) = histogram
                     && let Some(partial) = crate::kernel::group_by::count_partial(
                         &batch,

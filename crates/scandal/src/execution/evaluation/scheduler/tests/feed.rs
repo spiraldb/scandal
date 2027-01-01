@@ -1547,5 +1547,59 @@ fn registered_code_histogram_reaches_grouped_and_scalar_counts() -> VortexResult
             }
         }
     }
+
+    // Both files start unopened. Only the first refines to a dense plan.
+    // The second file's only 13 is deleted, while its 11 must survive.
+    let codes = PrimitiveArray::from_iter([0u32, 1, 1]).into_array();
+    let entries = PrimitiveArray::from_option_iter([Some(13i64), Some(11)]).into_array();
+    let column = Arc::new(ColumnPlan::dict(
+        ColumnPlan::resident(codes),
+        ColumnPlan::resident(entries),
+    )?);
+    let group = Plan::group(3, root.clone(), Children::resident(vec![column]))?;
+    let flags = ColumnPlan::flags(3, Cell::ready(RowSet::from_range(0..1)));
+    let deleted = Plan::deletes(Arc::new(group), Arc::new(flags))?;
+    let listing = Arc::new(crate::plan::Directory::plan(
+        root.clone(),
+        vec![Cell::ready(plan), Cell::ready(Arc::new(deleted))],
+    ));
+    for fallback in [false, true] {
+        CALLS.set(0);
+        // Force ordinary reduction after the histogram settled the predicate.
+        DROP_HISTOGRAM.set(fallback);
+        let query = Query {
+            rows: None,
+            filter: Some(vortex_expr::not_eq(col("x"), vortex_expr::lit(0i64)).bind(&root)?),
+            ordered: false,
+            wanted: Wanted::All,
+            emit: Emit::grouped_aggregate(vec![col("x").bind(&root)?], vec![])?,
+        };
+        let scan = scan::Scan::open(listing.clone(), query, Config::new(session.clone()))?;
+        let mut worker = scan.worker();
+        let mut keys = Vec::new();
+        loop {
+            match advance(&mut worker)? {
+                Progress::Output(batch) => {
+                    let out = batch.array.execute::<StructArray>(&mut ctx)?;
+                    let key = out.unmasked_field(0);
+                    for i in 0..out.len() {
+                        keys.push(
+                            key.execute_scalar(i, &mut ctx)?
+                                .as_primitive()
+                                .as_opt::<i64>()
+                                .unwrap(),
+                        );
+                    }
+                }
+                Progress::Done => break,
+                _ => panic!("resident listing stalled"),
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys, [Some(7), Some(11)]);
+        assert_eq!(CALLS.get(), 1);
+        assert!(!DROP_HISTOGRAM.get());
+    }
     Ok(())
 }
