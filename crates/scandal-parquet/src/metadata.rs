@@ -212,10 +212,15 @@ impl ParquetSchemaMap {
         self.plain_dtype.is_some()
     }
 
-    pub(crate) fn for_writer(&self, metadata: &ParquetMetaData) -> Self {
-        Self {
-            signed_decimal_bytes: Self::writer_compares_signed_bytes(metadata),
-            ..self.clone()
+    pub(crate) fn for_writer(self: &Arc<Self>, metadata: &ParquetMetaData) -> Arc<Self> {
+        let signed_decimal_bytes = Self::writer_compares_signed_bytes(metadata);
+        if signed_decimal_bytes == self.signed_decimal_bytes {
+            Arc::clone(self)
+        } else {
+            Arc::new(Self {
+                signed_decimal_bytes,
+                ..(**self).clone()
+            })
         }
     }
 

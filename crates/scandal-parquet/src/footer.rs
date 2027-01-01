@@ -18,7 +18,7 @@ use parquet::file::metadata::{ColumnChunkMetaData, FooterTail, ParquetMetaData, 
 use scandal::condition::ZoneTable;
 use scandal::plan::{Cell, Plan, Span, Step};
 use vortex_array::memory::MemorySessionExt;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::{VortexExpect, VortexResult, vortex_err};
 use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 use crate::file::File;
@@ -30,7 +30,7 @@ pub(crate) struct Footer {
     pub parsed: Arc<Parsed>,
     pub session: VortexSession,
     pub dtype: vortex_array::dtype::DType,
-    pub schema: ParquetSchemaMap,
+    pub schema: Arc<ParquetSchemaMap>,
 }
 
 type Zones = Arc<[OnceLock<Cell<ZoneTable>>]>;
@@ -44,7 +44,7 @@ struct Trailer {
 pub(crate) struct Parsed {
     pub index: Option<index::Index>,
     pub metadata: Arc<ParquetMetaData>,
-    schema: OnceLock<VortexResult<ParquetSchemaMap>>,
+    schema: OnceLock<VortexResult<Arc<ParquetSchemaMap>>>,
     pub groups: Arc<[usize]>,
     pub row_ends: Arc<[u64]>,
     fallback: OnceLock<VortexResult<ParquetMetaData>>,
@@ -74,7 +74,7 @@ impl Peer {
         self.footer.load().upgrade()
     }
 
-    fn bind<'a>(&self, parsed: &'a Arc<Parsed>) -> VortexResult<&'a ParquetSchemaMap> {
+    fn bind<'a>(&self, parsed: &'a Arc<Parsed>) -> VortexResult<&'a Arc<ParquetSchemaMap>> {
         let schema = parsed
             .schema
             .get_or_init(|| {
@@ -89,7 +89,7 @@ impl Peer {
                 {
                     return Ok(peer.schema().for_writer(&parsed.metadata));
                 }
-                ParquetSchemaMap::try_new(&parsed.metadata, ArrowReaderOptions::new())
+                ParquetSchemaMap::try_new(&parsed.metadata, ArrowReaderOptions::new()).map(Arc::new)
             })
             .as_ref()
             .map_err(Clone::clone)?;
@@ -106,11 +106,11 @@ impl Peer {
 }
 
 impl Parsed {
-    fn schema(&self) -> &ParquetSchemaMap {
+    fn schema(&self) -> &Arc<ParquetSchemaMap> {
         self.schema
             .get()
             .and_then(|result| result.as_ref().ok())
-            .expect("published schema")
+            .vortex_expect("published schema")
     }
 
     fn new(
@@ -175,7 +175,7 @@ impl Footer {
             len: self.len,
             parsed: Arc::clone(&self.parsed),
             dtype: self.dtype.clone(),
-            schema: self.schema.clone(),
+            schema: Arc::clone(&self.schema),
             session: self
                 .session
                 .get::<Peer>()
@@ -369,7 +369,7 @@ fn open_file(
         let schema = session.get::<Peer>().bind(parsed)?;
         let footer = Footer {
             dtype: schema.vortex_dtype(&session)?,
-            schema: schema.clone(),
+            schema: Arc::clone(schema),
             object,
             len,
             parsed: Arc::clone(parsed),
