@@ -61,6 +61,10 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
             if sum(payload) != 10 or any(n <= 0 for n in payload):
                 raise AssertionError(f"expected ten winner payload rows: {passes}")
         offers = re.findall(rb"scandal topn=0 column=\d+ descending=(\d) nulls_first=\d want=(\d+) file=", result.stderr)
+        if key == "boolean order":
+            bounds = re.findall(rb"scandal range=0 lo=-9223372036854775808 hi=0 file=(.+)", result.stderr)
+            if [pathlib.Path(os.fsdecode(p)).name for p in bounds] != paths[1:]:
+                raise AssertionError(f"missing inclusive false cutoff on later files: {result.stderr!r}")
         if key == "text page" and offers != [(b"1", b"13")] * len(paths):
             raise AssertionError(f"missing text Top-N request: {offers}")
         if key == "ordered page" and offers != [(b"1", b"17")] * len(paths):
@@ -351,7 +355,24 @@ def check_filtered_files(directory):
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}")
 
 
+def check_boolean_order(directory):
+    # A single worker publishes false after the first file. Later ties
+    # must survive the range so the secondary key can select the winner.
+    names = [f"bool_order_{i}.parquet" for i in range(3)]
+    for i, name in enumerate(names):
+        rows = f"(true, 1), (false, {i}), (NULL, 2)"
+        query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(b, n)) "
+                           f"TO '{directory}/{name}' (FORMAT PARQUET)")
+    sql = (f'SELECT b, n FROM "{directory}/bool_order_*.parquet" '
+           'ORDER BY b ASC NULLS LAST, n DESC LIMIT 1')
+    expected = query(args.native, sql, workers=1)
+    actual, _ = query(args.patched, sql, "boolean order", expected_files=names, workers=1)
+    if actual != expected:
+        raise AssertionError(f"{sql}: {actual!r} != {expected!r}")
+
+
 with tempfile.TemporaryDirectory() as directory:
+    check_boolean_order(directory)
     check_distinct_text(directory)
     check_integer_groups(directory)
     check_weighted_tuples(directory)
