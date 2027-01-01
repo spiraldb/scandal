@@ -46,9 +46,7 @@ fn date64_milliseconds_cannot_probe_int32_days() -> VortexResult<()> {
     let chunk = metadata.row_group(0).column(0);
     assert_eq!(chunk.column_type(), PhysicalType::INT32);
     assert!(chunk.bloom_filter_offset().is_some());
-    let session = scandal::session::new_scan_session();
-    let schema =
-        ParquetSchemaMap::try_new(&Arc::new(metadata), ArrowReaderOptions::new(), &session)?;
+    let schema = ParquetSchemaMap::try_new(&Arc::new(metadata), ArrowReaderOptions::new())?;
     assert_eq!(
         schema.arrow_schema().field(0).data_type(),
         &DataType::Date64

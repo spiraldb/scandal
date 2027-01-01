@@ -60,8 +60,7 @@ impl<'a> Column<'a> {
             return Ok(None);
         }
         let dtype = footer
-            .schema
-            .vortex_dtype()
+            .dtype
             .as_struct_fields()
             .field_by_index(ordinal.0)
             .ok_or_else(|| vortex_err!("no such field"))?;

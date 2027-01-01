@@ -30,6 +30,8 @@ pub(crate) struct Footer {
     fallback: OnceLock<VortexResult<ParquetMetaData>>,
     columns: Vec<OnceLock<VortexResult<index::Column>>>,
     pub session: VortexSession,
+    pub dtype: vortex_array::dtype::DType,
+    pub zones: Arc<[OnceLock<Arc<ZoneTable>>]>,
 }
 
 pub(crate) struct Parsed {
@@ -264,7 +266,7 @@ fn open_file(
             {
                 p.schema.for_writer(&metadata)
             }
-            _ => ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?,
+            _ => ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new())?,
         };
         Ok(Step::Ready(
             Parsed {
@@ -282,7 +284,15 @@ fn open_file(
     .keyed::<Parsed>(object, len, usize::from(full));
     Cell::read(parsed, move |parsed| {
         session.get::<Peer>().publish(&parsed);
+        let dtype = parsed.schema.vortex_dtype(&session)?;
+        let zones = if parsed.schema.plain() {
+            Arc::clone(&parsed.zones)
+        } else {
+            vec![OnceLock::new(); parsed.zones.len()].into()
+        };
         let footer = Footer {
+            dtype,
+            zones,
             object,
             len,
             parsed: Arc::clone(&parsed),

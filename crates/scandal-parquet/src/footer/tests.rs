@@ -9,8 +9,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use scandal::plan::{Plan, Span};
-use scandal::seam::load;
+use scandal::seam::{Load, Object, load};
 use scandal::session::new_scan_session;
+use scandal::values::Store;
 use vortex_buffer::ByteBuffer;
 use vortex_session::{SessionExt, VortexSession};
 
@@ -211,4 +212,45 @@ fn indexed_extension_fields_are_mapped_on_each_open() {
         first.schema.arrow_schema(),
         second.schema.arrow_schema()
     ));
+}
+
+#[test]
+fn cached_footer_respects_the_current_extension_registry() {
+    let field = Field::new("day", DataType::Int32, false).with_metadata([
+        ("ARROW:extension:name", "vortex.date"),
+        ("ARROW:extension:metadata", "\u{4}"),
+    ]);
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![field])),
+        vec![Arc::new(Int32Array::from(vec![1]))],
+    )
+    .unwrap();
+    let file = write(&batch, "a", "other");
+    let store = Store::new(1 << 20);
+    let read = |session: &VortexSession, store| {
+        let root = super::open(0, file.len() as u64, session);
+        Load::new(
+            &root,
+            session,
+            &[Object {
+                name: vec![1],
+                revision: vec![1],
+            }],
+        )
+        .with_store(
+            store,
+            scandal::scan::LinkEstimate::LOCAL_DISK,
+            Arc::new(|| 0),
+            Default::default(),
+        )
+        .run(|_| Ok(ByteBuffer::from(file.clone())), || unreachable!())
+        .unwrap()
+        .dtype()
+        .clone()
+    };
+    let date = read(&new_scan_session(), Some(Arc::clone(&store)));
+    let bare = VortexSession::empty();
+    let cold = read(&bare, None);
+    assert_ne!(cold, date);
+    assert_eq!(read(&bare, Some(store)), cold);
 }

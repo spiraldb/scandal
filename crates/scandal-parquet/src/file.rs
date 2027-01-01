@@ -183,7 +183,7 @@ impl File {
         let projection = selected.map(|s| Projection::new(&footer, s)).transpose()?;
         let dtype = match &projection {
             Some(p) => arrow_schema_to_vortex_dtype(&p.schema, &footer.session)?,
-            None => footer.schema.vortex_dtype().clone(),
+            None => footer.dtype.clone(),
         };
         let row_ends: Arc<[u64]> = row_ends.into();
         let groups: Arc<[usize]> = groups.into();
