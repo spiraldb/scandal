@@ -47,7 +47,7 @@ def answers(data):
     return dict(answer=digest(data), records=digest(json.dumps(list(rows)).encode()))
 
 
-def sample(args, prefix, query, arm, sql, endpoint, requests):
+def sample(args, prefix, arm, sql, endpoint, requests):
     env = os.environ.copy()
     env.pop("SCANDAL_TRACE", None)
     if endpoint:
@@ -67,7 +67,7 @@ def sample(args, prefix, query, arm, sql, endpoint, requests):
     if result.returncode or not time or int(time[1]) <= 0 or cpu <= 0:
         raise ValueError(f"exit {result.returncode}, check {prefix}.stderr")
     files = sum(map(int, re.findall(rb"scandal_files:\s*(\d+)", result.stderr)))
-    if arm != "native" and not files and query not in ("C0", "C6"):
+    if arm != "native" and not files:
         raise ValueError(f"no ScanDAL work in {prefix}.stderr")
     if arm == "native" and files:
         raise ValueError("native binary used ScanDAL")
@@ -90,6 +90,15 @@ def measure(args):
     for name in ("native", "patched"):
         with getattr(args, name).open("rb") as f:
             config[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    dirs = [Path(d) for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
+    dirs.append(args.patched.parent / "pkg/objstore/lib")
+    for name in ("libibscan.so", "libscandal_iceblood.so"):
+        library = next((d / name for d in dirs if (d / name).is_file()), None)
+        if library is None:
+            raise FileNotFoundError(f"cannot find {name} in {dirs}")
+        with library.open("rb") as f:
+            config[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    failures = []
     manifest = args.output / "config.json"
     if manifest.exists() and json.loads(manifest.read_text()) != config:
         raise ValueError("configuration changed, choose another output directory")
@@ -107,16 +116,29 @@ def measure(args):
                         prefix = directory / f"{query}-{arm}-{rep}"
                         record = prefix.with_suffix(".json")
                         if record.exists() and not args.force:
-                            continue
-                        sql = statement(query, arm, root, remote)
+                            if "error" not in json.loads(record.read_text()):
+                                continue
                         record.unlink(missing_ok=True)
                         print(prefix.name, store, flush=True)
-                        row = sample(args, prefix, query, arm, sql, endpoint, requests)
+                        try:
+                            sql = statement(query, arm, root, remote)
+                            row = sample(args, prefix, arm, sql, endpoint, requests)
+                        except subprocess.TimeoutExpired as exc:
+                            prefix.with_suffix(".csv").write_bytes(exc.stdout or b"")
+                            prefix.with_suffix(".stderr").write_bytes(exc.stderr or b"")
+                            row = dict(error=f"timeout after {exc.timeout} seconds")
+                        except (OSError, ValueError, csv.Error) as exc:
+                            row = dict(error=str(exc))
+                        if "error" in row:
+                            failures.append(f"{prefix}: {row['error']}")
                         row.update(query=query, reader=arm, rep=rep, storage=store)
                         tmp = prefix.with_suffix(".tmp")
                         tmp.write_text(json.dumps(row) + "\n")
                         tmp.replace(record)
                         print(json.dumps(row), flush=True)
+
+    if failures:
+        raise SystemExit("Failed samples (rerun to retry)\n" + "\n".join(failures))
 
 
 def main():
@@ -149,23 +171,28 @@ def report(output):
           "(100 million rows in 100 partitions). Each query names all files explicitly. "
           "The queries use the shared DuckDB and DataFusion benchmark ordering, with "
           "STRLEN for byte length. Query numbers start at zero.\n")
-    print("Each cell shows median wall / CPU milliseconds across three fresh processes. "
+    print("Time columns show median wall / CPU milliseconds across three fresh processes. "
           "Wall time comes from Iceblood’s query timer. CPU includes process startup and "
-          "output, and excludes the storage simulator. Ratios divide native Parquet time "
+          "output, and excludes the storage simulator. Speedups (wall / CPU) divide native Parquet time "
           "by ScanDAL time. Each mean uses only complete queries with matching ordered "
           "CSV data across all readers and repetitions for that storage system.\n")
     for store, label in zip(STORES, ("Local disk", "Simulated S3")):
-        rows = {}
+        rows, failures = {}, []
         for path in (output / store).glob("C*.json"):
             row = json.loads(path.read_text())
+            if "error" in row:
+                failures.append(f"- {row['query']} {row['reader']} run {row['rep'] + 1} — {row['error']}")
+                continue
+            if row["reader"] != "native" and not row["scandal_files"]:
+                raise ValueError(f"missing ScanDAL work in {path}")
             rows[row["query"], row["reader"], row["rep"]] = row
-        if not rows:
+        if not rows and not failures:
             continue
         print(f"## {label}\n")
         if store == "s3":
             print("The simulator adds 30 ms per request and limits each transfer to 100 MiB/s.\n")
-        print("| Query | Native Parquet | ScanDAL Parquet | ScanDAL Vortex | Answers |")
-        print("| --- | ---: | ---: | ---: | --- |")
+        print("| Query | Native Parquet | ScanDAL Parquet | ScanDAL Vortex | Parquet speedup | Vortex speedup | Answers |")
+        print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
         ratios, notes, traffic = [], [], []
         for query in SQL:
             cells, samples, times, io_cells = [], [], [], []
@@ -194,10 +221,13 @@ def report(output):
                     reason += ". Equal EventTime values can tie at LIMIT, which the output cannot verify"
                 hashes = [f"{s['reader']} run {s['rep'] + 1} `{s['answer'][:12]}`" for s in samples]
                 notes.append(f"- {query} {reason}. SHA-256 prefixes in run order are " + ", ".join(hashes) + ".")
+            speedups = ["—", "—"]
             if status in ("match", "same data"):
                 ratios.append([base / value for pair in times[1:]
                                for base, value in zip(times[0], pair)])
-            print("|", " | ".join([query, *cells, status]), "|")
+                pw, pc, vw, vc = ratios[-1]
+                speedups = [f"{pw:.2f}× / {pc:.2f}×", f"{vw:.2f}× / {vc:.2f}×"]
+            print("|", " | ".join([query, *cells, *speedups, status]), "|")
             if store == "s3":
                 traffic.append("| " + " | ".join([query, *io_cells]) + " |")
         print()
@@ -208,11 +238,9 @@ def report(output):
                   f"{vc:.2f}× CPU for ScanDAL Vortex.\n")
         else:
             print("No complete matching queries were available for a mean.\n")
-        metadata = sorted({f"{q} ({arm})" for (q, arm, _), s in rows.items()
-                           if arm != "native" and not s["scandal_files"]})
-        if metadata:
-            print("Iceblood reported no ScanDAL file scans for " + ", ".join(metadata)
-                  + ". These queries can use footer metadata.\n")
+        if failures:
+            print("Failed samples\n")
+            print(*sorted(failures), sep="\n", end="\n\n")
         if notes:
             print("### Answer differences on " + label.lower().replace("s3", "S3") + "\n")
             print(*notes, sep="\n", end="\n\n")
