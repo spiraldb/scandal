@@ -55,7 +55,9 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
         # can rank the filtered rows, retaining ties for any trailing key.
         if key in ("C23", "C24", "C25", "C26") and offers != [(b"0", b"10")]:
             raise AssertionError(f"missing filtered Top-N for {key}: {offers}")
-        if key in ("C17", "unordered C17", "residual text order") and offers:
+        if key == "C17" and offers != [(b"0", b"10")]:
+            raise AssertionError(f"missing grouped Top-N for C17: {offers}")
+        if key in ("unordered C17", "residual text order") and offers:
             raise AssertionError(f"unsafe row limit for {key}: {offers}")
         totals = re.findall(rb"scandal total_rows=(\d+) file=(.+)", result.stderr)
         counts["total_rows"] = sum(int(n) for n, _ in totals)
@@ -434,8 +436,10 @@ with tempfile.TemporaryDirectory() as directory:
         if key in ("C2", "C3", "C29") and counts["total_rows"] != input_rows:
             raise AssertionError(f"wrong aggregate row count: {counts}")
         # Distinct leading keys can establish a cutoff within the scan.
-        if key == "C17" and args.full and args.workers < len(files):
-            if not 0 < counts["exported_rows"] < input_rows:
+        if key == "C17":
+            if not 10 <= counts["exported_rows"] <= counts["weighted_rows"] <= input_rows:
+                raise AssertionError(f"expected weighted C17 groups: {counts}")
+            if args.full and counts["exported_rows"] == input_rows:
                 raise AssertionError(f"missing grouped cutoff: {counts}")
         if actual != expected:
             raise AssertionError(f"{key}: {expected[:300]!r} != {actual[:300]!r}")
