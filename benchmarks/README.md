@@ -173,7 +173,7 @@ of the same file can miss a conversion error.
 | N7 | Merged | true, 10073, 6252 |
 
 For a smaller conversion check, use a nullable Boolean column with no true
-values. Run this in DuckDB and convert the file as described below.
+values. Run this in DuckDB from the repository root.
 
 ```sql
 COPY (
@@ -182,9 +182,17 @@ COPY (
 ) TO 'flags.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
 ```
 
-With each file registered as `flags`, the following query must return
-`8209, 5472, 0`. Repeat the conversion in a fresh process when investigating
-intermittent differences.
+To check the upstream writer, build `upstream` and run the following command.
+Use a fresh destination for each attempt. The upstream conversion can
+intermittently turn false values into true values.
+
+```sh
+MODES=read VORTEX_SCAN_V2=0 target/release/examples/vortex_native_suites copy 1 0 flags
+```
+
+For comparison, convert the same Parquet input with `duckdb_native_suites`
+as below. With each file registered as `flags`, the following query must
+return `8209, 5472, 0`.
 
 ```sql
 SELECT count(*), count(b), count(*) FILTER (WHERE b) FROM flags;
