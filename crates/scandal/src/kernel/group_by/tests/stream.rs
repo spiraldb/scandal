@@ -972,3 +972,25 @@ fn nullable_run_codes_are_checked_before_gathering_strings() -> VortexResult<()>
     }
     Ok(())
 }
+
+#[test]
+fn chunked_representatives_reject_invalid_local_codes() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let values = VarBinViewArray::from_iter_str(["label"]).into_array();
+    let chunk = |codes: [i32; 2]| {
+        DictArray::try_new(
+            PrimitiveArray::from_iter(codes).into_array(),
+            values.clone(),
+        )
+        .map(|dict| dict.into_array())
+    };
+    for code in [-1, 1] {
+        let key = ChunkedArray::try_new(
+            vec![chunk([0, 0])?, chunk([0, code])?],
+            values.dtype().clone(),
+        )?
+        .into_array();
+        assert!(chunks::representatives(&key, &[0, 3], &mut ctx).is_err());
+    }
+    Ok(())
+}

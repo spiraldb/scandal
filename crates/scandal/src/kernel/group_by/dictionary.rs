@@ -17,6 +17,17 @@ pub(super) struct DictionaryCodes {
     dict_len: usize,
 }
 
+#[inline]
+pub(super) fn checked_slot(
+    code: impl TryInto<usize> + Copy + std::fmt::Display,
+    dict_len: usize,
+) -> VortexResult<usize> {
+    code.try_into()
+        .ok()
+        .filter(|&slot| slot < dict_len)
+        .ok_or_else(|| vortex_err!("dictionary code {code} out of bounds for {dict_len} values"))
+}
+
 impl DictionaryCodes {
     pub(super) fn new(dict: ArrayView<'_, Dict>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
         let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
@@ -28,22 +39,6 @@ impl DictionaryCodes {
         })
     }
 
-    #[inline]
-    fn checked_slot(
-        &self,
-        code: impl TryInto<usize> + Copy + std::fmt::Display,
-    ) -> VortexResult<usize> {
-        code.try_into()
-            .ok()
-            .filter(|&slot| slot < self.dict_len)
-            .ok_or_else(|| {
-                vortex_err!(
-                    "dictionary code {code} out of bounds for {} values",
-                    self.dict_len
-                )
-            })
-    }
-
     /// Reserve the extra slot only for null codes. Null payloads are arbitrary.
     pub(super) fn for_each(&self, mut visit: impl FnMut(usize)) -> VortexResult<()> {
         let all_valid = self.valid.all_true();
@@ -53,7 +48,7 @@ impl DictionaryCodes {
                     visit(self.dict_len);
                     continue;
                 }
-                let slot = self.checked_slot(code)?;
+                let slot = checked_slot(code, self.dict_len)?;
                 visit(slot);
             }
         });
