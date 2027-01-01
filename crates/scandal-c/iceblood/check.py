@@ -437,8 +437,13 @@ with tempfile.TemporaryDirectory() as directory:
         expected = query(args.native, sql)
         if key in ("C0", "C6"):
             sql = sql.replace(source, f"FROM read_scandal('{directory}/hits_*.parquet')")
-        filtered_count = int(expected.splitlines()[-1]) if key in ("C0", "C1", "C20") else None
-        actual, counts = query(args.patched, sql, key, total_rows=filtered_count)
+        total_rows = None
+        if key in ("C0", "C1", "C20"):
+            total_rows = int(expected.splitlines()[-1])
+        elif key == "C6":
+            # EventDate extrema must cover the same input as COUNT(*).
+            total_rows = input_rows
+        actual, counts = query(args.patched, sql, key, total_rows=total_rows)
         if key in ("C5", "C15", "C33", "C34") and not (counts["weighted_rows"] == input_rows > counts["exported_rows"] > 0):
             raise AssertionError(f"{key}: missing grouped counts: {counts}")
         if key == "C16" and counts["weighted_rows"] != input_rows:
