@@ -37,12 +37,12 @@ register_table_functions(&ctx, scandal_formats::defaults())?;
 
 [`scandal_formats::defaults()`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-formats/src/lib.rs) bundles Parquet, Vortex, Arrow IPC, DuckDB files, Delta Lake, Iceberg, Lance tables, and Lance files. `register_table_functions` installs both `scandal_<name>` SQL functions and `SCANDAL_<NAME>` external table factories.
 
-Queries return the right results with or without [`register_rules`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs). Without the rules, `ScandalExec` keeps table-scan filters and declines filters pushed during physical planning, runtime filters included.
+DataFusion pushes physical filters and runtime filters into eligible scans by default. Call [`register_rules`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/lib.rs) to enable additional rewrites.
 
 | Registration | What it enables |
 | --- | --- |
-| Built-in DataFusion hooks | Column pruning, table-scan `WHERE` filters, `LIMIT`, `OFFSET`, scalar `SELECT`, sort order |
-| `register_rules` | Physical and runtime filter pushdown via `scandal_restore_fetch`, plus all rewrites below |
+| Built-in DataFusion hooks | Column pruning, `WHERE` and runtime filters, `LIMIT`, `OFFSET`, scalar `SELECT`, sort order |
+| `register_rules` | Aggregates, Top-N, `UNNEST`, position joins, join counts, computed inputs, and deferred join probes |
 | `register_rules_with_aggregates` | Disable aggregate pushdown, grouped Top-N, and left-join counts together when `false` |
 | `register_rules_with_join_counts` | Disable only the logical left-join counts rule while keeping physical reductions |
 
@@ -75,9 +75,8 @@ LIMIT 3;
 ```
 
 ```text
-LocalLimitExec: fetch=3
-  FilterExec: md5(status@1) < 8, projection=[customer@0], fetch=3
-    ScandalExec: partitions=1, projection=[customer, status], files=1, estimated_rows=..., filters=[($.amount > 20i64)]
+FilterExec: md5(status@1) < 8, projection=[customer@0], fetch=3
+  ScandalExec: partitions=1, projection=[customer, status], files=1, estimated_rows=..., filters=[($.amount > 20i64)]
 ```
 
 | `ScandalExec` field | Meaning |

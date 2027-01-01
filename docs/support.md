@@ -73,7 +73,7 @@ An Iceberg directory must contain a unique versioned `*.metadata.json[.gz]` file
 
 Every pushdown row covers a supported subset, detailed in its reference. DataFusion and Polars share `scandal-store`, sending `If-Match` and version preconditions when supplied.
 
-In DataFusion, results are right with or without `register_rules`. Without the rules, `ScandalExec` keeps table-scan filters and declines filters pushed during physical planning, runtime filters included. Calling `register_rules` enables those pushdowns along with aggregates, Top-N, `UNNEST`, and position joins.
+DataFusion pushes physical and runtime filters into eligible scans by default. Call `register_rules` for aggregate, Top-N, `UNNEST`, and position join pushdown.
 
 In Polars, standalone aggregates need `scandal.collect`, `scandal.StreamingEngine` or `scandal.InMemoryEngine`, while an eligible unordered `group_by` under a sliced column-name sort aggregates on ordinary `collect`. `StreamingEngine` rewrites whole plans, `InMemoryEngine` also replaces subtrees, and automatic or opt-in collection rewrites require visitor version `(16, 2)`.
 

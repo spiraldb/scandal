@@ -1,16 +1,15 @@
 # DataFusion pushdown reference
 
-DataFusion's standard hooks push column pruning, scalar projections, table-scan `WHERE` filters, `LIMIT`, `OFFSET`, and existing sort order into `ScandalExec`. Queries return the right results with or without `register_rules`. Without `register_rules`, `ScandalExec` declines filters pushed during physical planning, runtime filters included. Call `register_rules`, `register_rules_with_aggregates`, or `register_rules_with_join_counts` on a fresh `SessionStateBuilder` to install ScanDAL's optimizer rules. See [When a query gets slower](../engines/datafusion.md#when-a-query-gets-slower) for filtering one physical rule out of `physical_optimizers()` by name. Whenever a pushdown condition fails, DataFusion leaves the operator above `ScandalExec` and runs it itself. Plan blocks below abbreviate omitted fields with `...`.
+DataFusion's standard hooks push column pruning, scalar projections, logical and physical filters, runtime filters, `LIMIT`, `OFFSET`, and existing sort order into `ScandalExec`. DataFusion runs any remaining operators above the scan. Plan excerpts use `...` for omitted fields.
 
 | Query shape | Look for | Hook or rule | Disable with |
 | --- | --- | --- | --- |
 | [`SELECT col, expr`](#column-and-scalar-projections) | `projection=[...]`, `emit=project(...)` | Hook, `scandal_scalar_inputs` | `with_projection_pushdown(false)` for `emit` |
-| [`WHERE ...`](#filters) | `filters=[...]`, no `FilterExec` | Hook, `scandal_restore_fetch` | Physical only: remove `scandal_restore_fetch` |
+| [`WHERE ...`](#filters) | `filters=[...]`, no `FilterExec` for exact filters | Hook | Always on |
 | [`LIMIT n [OFFSET s]`](#limits-and-offsets) | `skip=s, limit=n` or `GlobalLimitExec` | Hook | Always on |
 | [`ORDER BY col` on ordered data](#existing-sort-order) | No `SortExec`, or `SortPreservingMergeExec` | Hook | Always on for metadata |
-| [Join or Top-N above a scan](#runtime-filters) | `dynamic=[...]` | Hook + `scandal_restore_fetch` | `enable_*_dynamic_filter_pushdown` |
+| [Join or Top-N above a scan](#runtime-filters) | `dynamic=[...]` | Hook | `enable_*_dynamic_filter_pushdown` |
 | [Multi-partition hash-join probe](#deferred-join-probes) | `OnDemand` over coalesce or merge | `scandal_defer_probe` | Filter rule by name |
-| [Outer `WHERE` above `LIMIT`](#protecting-limits-from-outer-filters) | `LocalLimitExec` below outer `FilterExec` | `scandal_restore_fetch` | Filter rule by name, which disables physical filters |
 | [`ORDER BY ... LIMIT k [OFFSET s]`](#top-n) | `SortExec` over `top_n=...` | `scandal_topn` | Filter rule by name |
 | [Ungrouped `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`](#ungrouped-aggregates) | `emit=aggregate(...)` | `scandal_aggregate_pushdown` | `register_rules_with_aggregates(..., false)` or filter |
 | [`GROUP BY` or `SELECT DISTINCT`](#grouped-aggregates) | `AggregateExec(Final...)` over `emit=group_by(...)` | `scandal_aggregate_pushdown` | `register_rules_with_aggregates(..., false)` or filter |
@@ -20,7 +19,7 @@ DataFusion's standard hooks push column pruning, scalar projections, table-scan 
 | [Single-column `UNNEST(list_col)`](#list-unnesting) | `emit=unnest(...)`, `element_filter`, `post_filter` | `scandal_unnest_pushdown` | `with_projection_pushdown(false)` or filter |
 | [Inner join on virtual row position](#joins-on-row-position) | `PositionGather` | `scandal_position_join` | Filter rule by name |
 
-Every rule row in the table above requires `register_rules` or its aggregate and join-count variants unless marked as a hook.
+Call `register_rules`, `register_rules_with_aggregates`, or `register_rules_with_join_counts` on a `SessionStateBuilder` to install ScanDAL's rules. Hooks work without registration. See [When a query gets slower](../engines/datafusion.md#when-a-query-gets-slower) to disable one rule by name.
 
 ## Column and scalar projections
 
@@ -69,7 +68,6 @@ Logical pushability, physical transfer, and execution order are separate:
 
 - **Logical eligibility at scan creation.** The adapter inspects [conditions](glossary.md#condition "One of the parts of a filter that are joined by AND.") in written order. An expression must be non-volatile, contain no runtime filter, and translate to a boolean Vortex predicate. Once an earlier condition is unpushed or inexact, any later expression that can fail at runtime is declined so it cannot error on rows the earlier condition would have dropped. For example, `md5(status) < '8' AND CAST(note AS INT) > 0` pushes neither condition, whereas `CAST(note AS INT) > 0 AND md5(status) < '8'` pushes the cast and leaves only `md5(status) < '8'` in `FilterExec`.
 - **Physical filter transfer after scan creation.** `ScandalExec` accepts a physical parent filter only when all of these hold:
-  - `scandal_restore_fetch` immediately precedes every `FilterPushdown` pass.
   - The condition is exact and infallible.
   - The scan emits plain columns without projecting `position`.
   - The scan has no `limit`, `skip`, `top_n`, or grouped input slice.
@@ -103,9 +101,13 @@ Direct pushdown onto `ScandalExec` requires:
 - For direct `skip`, there are no `WHERE` or `position` filters and the offset lies inside the table's known dense prefix.
 - For physical `LIMIT` pushdown (`with_fetch`), the scan must emit rows rather than aggregates and have no `top_n`, runtime filters, or inexact filters. It must also run on one partition or already carry a scan `limit` no larger than the new fetch.
 
+DataFusion keeps parent filters above any operator with a `fetch`. The operator can still push its own filters into its inputs. For example, a Top-N can pass its runtime filter to the scan.
+
+`ScandalExec` reports its limit as a `fetch` only on one partition. Multiple partitions share one scan limit. A scan with a limit or offset declines later filters, including runtime filters.
+
 ## Existing sort order
 
-`ScandalTable` reports per-partition ordering so DataFusion removes `SortExec` on one partition or replaces it with `SortPreservingMergeExec` across multiple partitions. Order comes from resident metadata loaded at open, a per-file `with_sort_order` or `WITH ORDER` declaration on a file listing, a virtual `position` column, or exact non-float, non-nested scalar equalities.
+`ScandalTable` reports the order of each partition. When it matches the query, DataFusion can drop `SortExec`. For a global order across partitions, `SortPreservingMergeExec` merges the streams and applies any global limit. Order comes from resident metadata loaded at open, a per-file `with_sort_order` or `WITH ORDER` declaration on a file listing, a virtual `position` column, or exact non-float, non-nested scalar equalities.
 
 ```sql
 SELECT k FROM orders ORDER BY k NULLS FIRST;
@@ -145,7 +147,6 @@ HashJoinExec: mode=CollectLeft, join_type=Inner, ...
 
 Subscribing requires:
 
-- `scandal_restore_fetch` immediately precedes every `FilterPushdown` pass in the session.
 - The scan has no `limit`, `skip`, `top_n`, grouped input slice, or `emit=aggregate(...)`.
 - The filter maps back to table columns:
   - plain scans: any non-position column
@@ -168,25 +169,6 @@ HashJoinExec: mode=CollectLeft, join_type=Inner, ...
 ```
 
 Inserting `OnDemand` requires a `CoalescePartitionsExec` or `SortPreservingMergeExec` on the probe side whose child has more than one partition, with a `ScandalExec` beneath it subscribing to a runtime filter from that join.
-
-## Protecting limits from outer filters
-
-Some DataFusion 56 operators carry a fused `fetch` from `LIMIT` while still forwarding parent filters into `ScandalExec`. `scandal_restore_fetch` runs before each `FilterPushdown` pass and wraps those operators in `LocalLimitExec` so outer filters cannot cross `LIMIT` and change which rows the subquery keeps.
-
-```sql
-SELECT * FROM (SELECT customer FROM orders LIMIT 10) t WHERE t.customer = 'alice';
-```
-
-```text
-FilterExec: customer = alice
-  LocalLimitExec: fetch=10
-    CoalescePartitionsExec: fetch=10
-      ScandalExec: ..., projection=[customer], ...
-```
-
-`scandal_restore_fetch` wraps any `FilterExec`, `CoalescePartitionsExec`, `CoalesceBatchesExec`, or `HashJoinExec` above `ScandalExec` that has `fetch` set and is not already directly under `LocalLimitExec`. `SortExec` with `fetch` stays unwrapped because it already blocks parent filters and needs its `fetch` for Top-K.
-
-If a session omits `scandal_restore_fetch` or places another rule between it and a `FilterPushdown` pass, `ScandalExec` declines all physical and runtime filter pushdowns instead of risking wrong results.
 
 ## Top-N
 
