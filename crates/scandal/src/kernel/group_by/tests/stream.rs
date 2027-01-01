@@ -477,6 +477,12 @@ fn hashing_runs_requires_enough_recurring_keys() {
     let rare = |i: usize| (i / 64) % (SAMPLE - 1);
     let frequent = shape(rows, 1, &[], |i| (i / 64) % 4);
     assert!(matches!(shape(rows, 1, &[], rare), Shape::Runs));
+    let counts = [AggRequest::row_count()];
+    assert!(matches!(shape(rows, 1, &counts, rare), Shape::Runs));
+    assert!(matches!(
+        shape(rows, 1, &counts, |i| (i / 64) % 4),
+        Shape::RepeatedRuns
+    ));
     // Ordered measures may require a single state per key even for one recurrence.
     let sum = AggRequest::root(
         DType::Primitive(PType::I64, Nullability::NonNullable),
@@ -558,5 +564,61 @@ fn distinct_suffix_releases_nullable_input_storage() -> VortexResult<()> {
     let result = field.clone().execute::<PrimitiveArray>(&mut ctx)?;
     assert_eq!(result.as_slice::<i64>(), &[0, 1, 2]);
     assert!(result.buffer_handle().as_host().backing_capacity() < key.len() * size_of::<i64>());
+    Ok(())
+}
+
+#[test]
+fn bitmap_counts_match_recurring_sliced_tuple_runs() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let rows = (0..135i64)
+        .map(|i| ((i / 11) % 2, (i / 7 % 3) as u8))
+        .collect::<Vec<_>>();
+    let a = PrimitiveArray::from_option_iter(rows.iter().map(|r| Some(r.0)))
+        .into_array()
+        .slice(3..132)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
+    let b = PrimitiveArray::from_iter(rows.iter().map(|r| r.1))
+        .into_array()
+        .slice(3..132)?
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
+    let batch = StructArray::from_fields(&[("a", a.clone()), ("b", b.clone())])?.into_array();
+    let counts = [AggRequest::row_count(), AggRequest::row_count()];
+    let out = adaptive::runs(
+        &batch,
+        &mut [a.clone(), b],
+        &counts,
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?
+    .unwrap()
+    .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.unmasked_field(0).dtype(), a.dtype());
+    let first = out
+        .unmasked_field(2)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let second = out
+        .unmasked_field(3)
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(
+        first.as_slice::<u64>().as_ptr(),
+        second.as_slice::<u64>().as_ptr()
+    );
+    let expected = rows[3..132].chunk_by(|a, b| a == b).collect::<Vec<_>>();
+    assert_eq!(out.len(), expected.len());
+    for (i, run) in expected.into_iter().enumerate() {
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+            Scalar::from(Some(run[0].0))
+        );
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            Scalar::from(run[0].1)
+        );
+        assert_eq!(first.as_slice::<u64>()[i], run.len() as u64);
+    }
     Ok(())
 }
