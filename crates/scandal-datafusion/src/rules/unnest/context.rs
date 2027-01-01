@@ -109,6 +109,7 @@ pub(super) fn partition_outer_filter_conjuncts(
     list_root_idx: usize,
     list_path_names: &[String],
     effective_null_handling: UnnestNullHandling,
+    zipped: bool,
     parent_predicates: &mut Vec<PushedPredicate>,
     element_filter_exprs: &mut Vec<Expression>,
     post_filter_exprs: &mut Vec<Expression>,
@@ -122,6 +123,16 @@ pub(super) fn partition_outer_filter_conjuncts(
     for c in split_conjunction(pred) {
         if is_volatile(c) || DynamicFilterTracking::classify(c).contains_dynamic_filter() {
             residual_filter_conjuncts.push(Arc::clone(c));
+            continue;
+        }
+        // Filtering a single child would change sibling alignment and the
+        // number of padded positions. Evaluate on the assembled row instead.
+        if zipped {
+            if let Some(expr) = converter.try_convert(c, virtual_table_schema)? {
+                post_filter_exprs.push(expr);
+            } else {
+                residual_filter_conjuncts.push(Arc::clone(c));
+            }
             continue;
         }
         let (uses_elem, uses_parent) = classify_virtual_expr_refs(c, list_root_idx, list_subpath);

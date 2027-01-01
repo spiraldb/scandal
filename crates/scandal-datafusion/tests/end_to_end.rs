@@ -541,6 +541,15 @@ async fn mixed_projection_and_filtered_unnest() {
             ])),
         ),
         ("xs", Arc::new(lists)),
+        (
+            "ys",
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([
+                Some(vec![Some(8)]),
+                None,
+                Some(vec![Some(1), None]),
+                Some(vec![]),
+            ])),
+        ),
     ])
     .unwrap();
     let mut writer =
@@ -590,6 +599,14 @@ async fn mixed_projection_and_filtered_unnest() {
             "element_filter=Some",
         ),
         ("SELECT id, unnest(xs) FROM t ORDER BY 1, 2", "emit=unnest"),
+        (
+            "SELECT id, unnest(xs), unnest(ys) FROM t ORDER BY 1, 2, 3",
+            "emit=unnest",
+        ),
+        (
+            "SELECT * FROM (SELECT id, unnest(xs) AS x, unnest(ys) AS y FROM t) WHERE x IS NULL OR y > 2 ORDER BY 1, 2, 3",
+            "emit=unnest",
+        ),
     ] {
         let plan = ctx
             .sql(sql)

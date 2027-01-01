@@ -455,10 +455,14 @@ impl DisplayAs for ScandalExec {
         if let ScanEmit::Unnest(output) = &self.emit
             && let Ok(Emit::Unnest(spec)) = output.bind(self.table.0.plan.dtype())
         {
+            write!(f, ", emit=unnest({}", spec.list_path)?;
+            for path in &spec.zip_paths {
+                write!(f, ", {path}")?;
+            }
             write!(
                 f,
-                ", emit=unnest({}), element_filter={:?}, post_filter={:?}",
-                spec.list_path, spec.element_filter, spec.post_filter
+                "), element_filter={:?}, post_filter={:?}",
+                spec.element_filter, spec.post_filter
             )?;
         }
         if !self.filters.is_empty() {

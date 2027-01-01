@@ -56,7 +56,7 @@ impl Batch {
 impl Expansion {
     pub(super) fn assemble(
         &self,
-        mut decoded: Batch,
+        decoded: Batch,
         map: &Resolved<'_, u64>,
         synthetic: bool,
         selected: Option<ArrayRef>,
@@ -94,19 +94,6 @@ impl Expansion {
             return Ok(None);
         }
         let len = usize::try_from(total)?;
-        let ends_arr = build_ends_array(&ends, total, ctx.allocator());
-        let mut parent = (self.masks.project_parent || synthetic).then(|| decoded.array.clone());
-        if parents.len() != decoded.array.len() {
-            let mask =
-                Mask::from_indices(decoded.array.len(), parents.into_iter().map(|i| i as usize));
-            decoded.rows.select(&mask, None)?;
-            if let Some(array) = parent {
-                parent = Some(super::materialize_filter_preserving_encodings(
-                    array.filter(mask)?,
-                    ctx,
-                )?);
-            }
-        }
         let element = if input.is_none() || !self.masks.project_element {
             None
         } else {
@@ -136,13 +123,45 @@ impl Expansion {
             }
             Some(array)
         };
+        let target = element.map(|arr| (spec.list_path.parts(), arr));
+        self.finish(decoded, parents, ends, target.as_slice(), counts, ctx)
+    }
+
+    pub(super) fn finish(
+        &self,
+        mut decoded: Batch,
+        parents: Vec<u64>,
+        ends: Vec<u64>,
+        elements: &[(&[Field], ArrayRef)],
+        counts: Option<&mut Vec<u64>>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Batch>> {
+        let input = self.input_dtype(counts.is_some());
+        let total = *ends.last().expect("nonempty expansion");
+        let len = usize::try_from(total)?;
+        let ends_arr = build_ends_array(&ends, total, ctx.allocator());
+        let mut parent = (self.masks.project_parent
+            || self.null_handling.preserves_nulls()
+            || !self.zip_paths.is_empty())
+        .then(|| decoded.array.clone());
+        if parents.len() != decoded.array.len() {
+            let mask =
+                Mask::from_indices(decoded.array.len(), parents.into_iter().map(|i| i as usize));
+            decoded.rows.select(&mask, None)?;
+            if let Some(array) = parent {
+                parent = Some(super::materialize_filter_preserving_encodings(
+                    array.filter(mask)?,
+                    ctx,
+                )?);
+            }
+        }
         let row = VirtualRows {
             ends: &ends_arr,
             len,
         }
-        .assemble(parent, element, input, spec.list_path.parts(), ctx)?;
+        .assemble(parent, elements, input, ctx)?;
         decoded.array = row;
-        finish_unnest_virtual_row(decoded, ends_arr, spec, counts, ctx)
+        finish_unnest_virtual_row(decoded, ends_arr, self, counts, ctx)
     }
 }
 
@@ -156,31 +175,26 @@ impl VirtualRows<'_> {
     fn assemble(
         &self,
         parent: Option<ArrayRef>,
-        element: Option<ArrayRef>,
+        elements: &[(&[Field], ArrayRef)],
         virtual_input: Option<&DType>,
-        list_parts: &[Field],
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let ends_arr = self.ends;
         let total_len = self.len;
-        if list_parts.is_empty() || virtual_input.is_none() {
-            return match element {
-                Some(ec) => Ok(ec),
-                None => Ok(StructArray::try_new(
-                    FieldNames::empty(),
-                    Vec::new(),
-                    total_len,
-                    Validity::NonNullable,
-                )?
-                .into_array()),
-            };
+        if let Some((_, values)) = elements.iter().find(|(path, _)| path.is_empty()) {
+            return Ok(values.clone());
         }
-
-        let Some((Field::Name(target_name), rest)) = list_parts.split_first() else {
-            vortex_bail!("UnnestSpec list_path must consist of Field::Name steps");
+        let Some(virtual_input) = virtual_input else {
+            return Ok(StructArray::try_new(
+                FieldNames::empty(),
+                Vec::new(),
+                total_len,
+                Validity::NonNullable,
+            )?
+            .into_array());
         };
-        let Some(DType::Struct(fields, nullability)) = virtual_input else {
-            vortex_bail!("Expected a virtual struct containing '{target_name}'");
+        let DType::Struct(fields, nullability) = virtual_input else {
+            vortex_bail!("Expected a virtual struct in UNNEST");
         };
         let parent = parent
             .map(|arr| arr.execute::<StructArray>(exec_ctx))
@@ -202,12 +216,19 @@ impl VirtualRows<'_> {
                     .find(name)
                     .map(|i| st.unmasked_field(i).clone())
             });
-            if name == target_name {
+            let mut children = smallvec::SmallVec::<[(&[Field], ArrayRef); 1]>::new();
+            for (path, values) in elements {
+                if let Some((Field::Name(first), rest)) = path.split_first()
+                    && first == name
+                {
+                    children.push((rest, values.clone()));
+                }
+            }
+            if !children.is_empty() {
                 columns.push(self.assemble(
                     sibling,
-                    element.clone(),
+                    &children,
                     fields.field_by_index(idx).as_ref(),
-                    rest,
                     exec_ctx,
                 )?);
             } else {

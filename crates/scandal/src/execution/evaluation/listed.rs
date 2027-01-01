@@ -224,3 +224,59 @@ fn cold_advice_before_a_fallible_expansion() {
     .unwrap();
     assert_eq!(rows, (3..=6).map(|v| vec![Some(v)]).collect::<Vec<_>>());
 }
+
+#[test]
+fn zipped_lists_pad_before_filtering_and_counting_the_limit() {
+    let list = |offsets: [i64; 5], base| {
+        Arc::new(
+            ColumnPlan::list(
+                DType::List(Arc::new(DType::from(PType::I64)), NonNullable),
+                ints(offsets, &[5], base),
+                ints(1..5, &[4], base + 20),
+                None,
+            )
+            .unwrap(),
+        )
+    };
+    let plan = table(vec![
+        list([0, 0, 0, 3, 4], 0),
+        list([0, 0, 2, 3, 4], 100),
+        ints(0..4, &[4], 200),
+    ]);
+    let a = FieldPath::from_name("a");
+    let b = FieldPath::from_name("b");
+    let row = UnnestSpec::virtual_row_dtype_zipped(
+        plan.dtype(),
+        &a,
+        std::slice::from_ref(&b),
+        Default::default(),
+    )
+    .unwrap();
+    let spec = UnnestSpec::new(a, root().bind(&row).unwrap()).with_zip_paths(vec![b]);
+    let run = |spec, wanted| {
+        Ask {
+            workers: 1,
+            plan: plan.clone(),
+            filter: None,
+            rows: None,
+            wanted,
+            emit: Some(Emit::unnest(spec)),
+        }
+        .reads(None)
+        .unwrap()
+        .0
+    };
+    assert_eq!(
+        run(spec.clone(), Wanted::All),
+        [
+            vec![None, Some(1), Some(1)],
+            vec![None, Some(2), Some(1)],
+            vec![Some(1), Some(3), Some(2)],
+            vec![Some(2), None, Some(2)],
+            vec![Some(3), None, Some(2)],
+            vec![Some(4), Some(4), Some(3)],
+        ]
+    );
+    let spec = spec.with_post_filter(gt(col("a"), lit(1i64)).bind(&row).unwrap());
+    assert_eq!(run(spec, Wanted::First(1)), [vec![Some(2), None, Some(2)]]);
+}

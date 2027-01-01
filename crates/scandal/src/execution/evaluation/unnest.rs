@@ -94,8 +94,12 @@ impl BoundQuery {
                 let Some(unnest) = &self.unnest else {
                     return vec![FieldMask::All].into();
                 };
+                if spec.zip_columns.contains(&column) {
+                    return vec![FieldMask::All].into();
+                }
                 if column == unnest.column {
-                    let limit = (cap != u64::MAX
+                    let limit = (spec.zip_paths.is_empty()
+                        && cap != u64::MAX
                         && field.nullable_parents().next().is_none()
                         && self.conditions.len() == 1
                         && self.rows.is_none()

@@ -122,6 +122,12 @@ pub struct scandal_agg_request {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
+pub struct scandal_list_path {
+    pub names: *const scandal_bytes,
+    pub len: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct scandal_unnest {
     pub list_path: *const scandal_bytes,
     pub list_path_len: usize,
@@ -129,6 +135,8 @@ pub struct scandal_unnest {
     pub element_filter: scandal_bytes,
     pub post_filter: scandal_bytes,
     pub projection: scandal_bytes,
+    pub zip_paths: *const scandal_list_path,
+    pub zip_paths_len: usize,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

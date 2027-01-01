@@ -136,14 +136,23 @@ impl scandal_unnest {
         };
         // SAFETY: the UNNEST request owns the field names and expressions through binding.
         unsafe {
-            let list_path = slice(self.list_path, self.list_path_len)
+            let path = |ptr: *const scandal_bytes, len| {
+                slice(ptr, len)
+                    .iter()
+                    .map(|part| part.text().map(Field::from))
+                    .collect::<VortexResult<FieldPath>>()
+            };
+            let list_path = path(self.list_path, self.list_path_len)?;
+            let zip_paths = slice(self.zip_paths, self.zip_paths_len)
                 .iter()
-                .map(|part| part.text().map(Field::from))
-                .collect::<VortexResult<FieldPath>>()?;
+                .map(|p| path(p.names, p.len))
+                .collect::<VortexResult<Vec<_>>>()?;
             let element = UnnestSpec::elem_dtype(root, &list_path)?;
-            let row = UnnestSpec::virtual_row_dtype(root, &list_path, null_handling)?;
+            let row =
+                UnnestSpec::virtual_row_dtype_zipped(root, &list_path, &zip_paths, null_handling)?;
             Ok(UnnestSpec {
                 list_path,
+                zip_paths,
                 null_handling,
                 element_filter: decoder.optional(self.element_filter, &element)?,
                 post_filter: decoder.optional(self.post_filter, &row)?,

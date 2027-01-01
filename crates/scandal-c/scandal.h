@@ -456,6 +456,10 @@ typedef int32_t scandal_null_handling;
  * the list in place by the element, made nullable for either preserving policy.
  * Bind post_filter and projection to that row. Both filters must be boolean.
  * Even a synthetic null must pass both filters. */
+typedef struct scandal_list_path {
+    const scandal_bytes *names;
+    size_t len;
+} scandal_list_path;
 typedef struct scandal_unnest {
     const scandal_bytes *list_path; /* names of nested fields down to the list */
     size_t list_path_len;
@@ -463,6 +467,11 @@ typedef struct scandal_unnest {
     scandal_bytes element_filter; /* optional, over the element alone as the root */
     scandal_bytes post_filter;    /* optional, over that row */
     scandal_bytes projection;     /* over that row */
+    /* Expand additional lists side by side to each parent's longest length.
+     * All elements become nullable. Use post_filter for the padded row and
+     * leave element_filter empty when zip_paths_len is nonzero. */
+    const scandal_list_path *zip_paths;
+    size_t zip_paths_len;
 } scandal_unnest;
 
 typedef int32_t scandal_emit_kind;
