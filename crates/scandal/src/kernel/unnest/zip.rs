@@ -2,6 +2,7 @@
 //! One run per nonempty parent drives all children, repeated values and row ids.
 use scandal_list::Resolved;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::Field;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};

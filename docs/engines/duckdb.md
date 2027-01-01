@@ -26,7 +26,7 @@ Programs using DuckDB's C API call [`initialize_extension_from_raw`](https://git
 | [Ungrouped aggregates](#ungrouped-aggregates) | Whole-table counts, extrema, sums, averages |
 | [Grouped aggregates](#grouped-aggregates) | Per-batch `GROUP BY` and `count(DISTINCT ...)` |
 | [Distinct](#distinct) | Per-batch `SELECT DISTINCT` deduplication |
-| [UNNEST](#unnest) | Single-column `UNNEST(list)` with element filters and struct pruning |
+| [UNNEST](#unnest) | `UNNEST` of one or more lists with element filters |
 | [Scalar functions](#scalar-functions) | DuckDB functions in filters, grouping keys and measures |
 | [Residual filter guards](#residual-filter-guards) | Throwing conditions separated above a safe guard |
 | [Top-N](#top-n) | Leading `ORDER BY ... LIMIT` keys and cutoffs |
@@ -144,7 +144,7 @@ Declines when:
 
 ### UNNEST
 
-Matches one `UNNEST(list_col)` over a scan or view, pushing safe element filters into the list and pruning unread struct subfields before expansion ([`unnest.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/unnest.cpp)). Volatile or throwing filters stay in DuckDB.
+Matches `UNNEST(list_col)` over a scan or view. For one list, ScanDAL evaluates safe element filters and prunes unread struct subfields before expansion. For side-by-side lists, ScanDAL pads shorter lists with nulls before filtering the expanded row ([`unnest.cpp`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-duckdb/cpp/rules/unnest.cpp)). Volatile or throwing filters stay in DuckDB.
 
 ```sql
 SELECT customer, item.sku
@@ -159,7 +159,7 @@ After:  GET(orders, Filters: ($.status = "refunded"), Unnest: items, Unnest Elem
 
 Declines when:
 
-- The query unnests multiple list columns.
+- The query unnests multiple lists and the scan has a table filter on any of them.
 - The list column is also projected or referenced elsewhere, or feeds `UNION`, `EXCEPT`, `INTERSECT`, or `PIVOT`.
 - The scan selects the virtual row number or has a table filter on the list column other than a simple `IS NOT NULL`.
 

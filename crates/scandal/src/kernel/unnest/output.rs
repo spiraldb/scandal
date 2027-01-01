@@ -137,7 +137,9 @@ impl Expansion {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Batch>> {
         let input = self.input_dtype(counts.is_some());
-        let total = *ends.last().expect("nonempty expansion");
+        let Some(&total) = ends.last() else {
+            return Ok(None);
+        };
         let len = usize::try_from(total)?;
         let ends_arr = build_ends_array(&ends, total, ctx.allocator());
         let mut parent = (self.masks.project_parent

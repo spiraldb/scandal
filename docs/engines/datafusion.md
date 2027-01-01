@@ -42,7 +42,7 @@ Without `register_rules`, DataFusion's standard hooks still push projections, `W
 | --- | --- |
 | [`PreaggregateJoinCounts`](#preaggregatejoincounts) | Counts right-side matches by key before a `LEFT JOIN`. |
 | [`PositionJoin`](#positionjoin) | Replaces a row-position inner join with direct row lookups. |
-| [`ScandalUnnestRule`](#scandalunnestrule) | Pushes single-list `UNNEST` and element filters. |
+| [`ScandalUnnestRule`](#scandalunnestrule) | Pushes `UNNEST` of one or more lists and element filters. |
 | [`RestoreFetch`](#restorefetch) | Blocks outer filters from crossing `LIMIT`. |
 | [`PushTopN`](#pushtopn) | Prioritizes files and row groups for `ORDER BY ... LIMIT k`. |
 | [`AggregatePushdownRule`](#aggregatepushdownrule) | Pushes `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`, `GROUP BY`, `DISTINCT`. |
@@ -172,7 +172,7 @@ Declines when:
 
 ### `ScandalUnnestRule`
 
-Matches a single-column, depth-1 `UNNEST` of a list (`List`, `LargeList`, `ListView`, `LargeListView`, or `FixedSizeList`) over `ScandalExec`, with surrounding projections and filters ([`rules/unnest/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/unnest/mod.rs)). When `UNNEST` drops null lists, ScanDAL can apply element filters that cannot fail before decoding columns needed only for output. Unpushed conditions above `UNNEST`, including runtime filters, stay in `FilterExec`.
+Matches a depth-1 `UNNEST` of one or more lists (`List`, `LargeList`, `ListView`, `LargeListView`, or `FixedSizeList`) over `ScandalExec`, with surrounding projections and filters ([`rules/unnest/mod.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/rules/unnest/mod.rs)). For a single list, when `UNNEST` drops null lists, ScanDAL can apply element filters that cannot fail before decoding columns needed only for output. For side-by-side lists, ScanDAL pads each shorter list with nulls before applying element filters. Unpushed conditions above `UNNEST`, including runtime filters, stay in `FilterExec`.
 
 ```sql
 SELECT customer, tag
@@ -192,7 +192,7 @@ ScandalExec: partitions=4, projection=[customer, tag], files=1, emit=unnest($tag
 
 Declines when:
 
-- The query unnests a struct, multiple columns, or nested lists deeper than one level.
+- The query unnests a struct or nested lists deeper than one level.
 - The scan has `LIMIT` or `OFFSET`, emits or filters on `position`, or projects another column overlapping the unnested list path.
 - A filter below `UNNEST` cannot be pushed into the scan (such as a volatile expression).
 

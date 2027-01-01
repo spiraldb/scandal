@@ -172,7 +172,8 @@ After:  Scan(orders, explode: items, project: customer, items)
 ```
 
 When it doesn't apply:
-- Multi-column `.explode(["a", "b"])` or unpushed filters.
+- Multi-column `.explode(["a", "b"])` checks equal lengths and raises on mismatches. ScanDAL’s side-by-side expansion would pad shorter lists with nulls.
+- Unpushed filters.
 - `empty_as_null=True, keep_nulls=False`; the other three flag pairs push down.
 
 ### Top-N
