@@ -776,6 +776,6 @@
 +        order.push(exec.SortKey { id: place, descending: false, nulls_first: false })
 +        let from: Pipe = lower(mut r, with_place(input, place), [], pool)?
 +        let end: exec.Finish = .Top { ids: input.outputs(), keys: move order, limit: limit, offset: offset }
-+        return .Some(finish_own(mut r, mut from, move end, pool)?)
++        return .Some(finish_own(mut r, mut from, end, pool)?)
 +    }
      // One more round trip than reading everything at once, which few rows don't repay.
