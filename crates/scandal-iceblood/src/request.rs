@@ -34,7 +34,24 @@ pub(super) fn check(err: *mut scandal_error) -> VortexResult<()> {
     Ok(())
 }
 
+enum Total {
+    Count,
+    Sum,
+}
+
 impl Builder {
+    // The merger returns measures in request order after the leading row count.
+    fn totals(&self) -> impl Iterator<Item = (usize, Total)> {
+        self.projections
+            .iter()
+            .zip(&self.counted)
+            .enumerate()
+            .filter(|(_, (wire, _))| !self.rows_only && wire.as_slice() != b"skip")
+            .flat_map(|(i, (_, &only_count))| {
+                std::iter::once((i, Total::Count)).chain((!only_count).then_some((i, Total::Sum)))
+            })
+    }
+
     pub(super) fn values(&self, root: &DType) -> VortexResult<Vec<Expression>> {
         self.names
             .iter()
@@ -135,22 +152,16 @@ impl Builder {
                         .iter()
                         .map(|n| n.serialize_proto().map(|e| e.encode_to_vec()))
                         .collect::<VortexResult<Vec<_>>>()?;
-                    for ((input, only_count), wire) in
-                        inputs.iter().zip(&self.counted).zip(&self.projections)
-                    {
-                        if wire == b"skip" {
-                            continue;
-                        }
-                        let mut measure = scandal_agg_request {
-                            input: input.as_slice().into(),
-                            function: count.as_slice().into(),
-                            accept_reordered: 0,
+                    for (i, total) in self.totals() {
+                        let function = match total {
+                            Total::Count => &count,
+                            Total::Sum => &sum,
                         };
-                        measures.push(measure);
-                        if !only_count {
-                            measure.function = sum.as_slice().into();
-                            measures.push(measure);
-                        }
+                        measures.push(scandal_agg_request {
+                            input: inputs[i].as_slice().into(),
+                            function: function.as_slice().into(),
+                            accept_reordered: 0,
+                        });
                     }
                     vortex_ensure!(measures.len() > 1, "missing total measures");
                 }
@@ -244,33 +255,27 @@ impl Builder {
             .as_primitive()
             .as_::<u64>()
             .ok_or_else(|| vortex_err!("missing row count"))?;
-        if self.rows_only {
-            self.sums.resize(self.projections.len(), (0, 0));
-            return Ok(());
-        }
-        let mut i = 1;
-        for (&only_count, wire) in self.counted.iter().zip(&self.projections) {
-            if wire == b"skip" {
-                self.sums.push((0, 0));
-                continue;
+        let mut sums = vec![(0, 0); self.projections.len()];
+        for (field, (i, total)) in self.totals().enumerate() {
+            let value = fields
+                .unmasked_field(field + 1)
+                .execute_scalar(0, &mut ctx)?;
+            let (sum, count) = &mut sums[i];
+            match total {
+                Total::Count => {
+                    *count = value
+                        .as_primitive()
+                        .as_::<u64>()
+                        .ok_or_else(|| vortex_err!("missing count"))?;
+                }
+                Total::Sum => {
+                    let wide = IntegerSum::wide_value(&value)?;
+                    vortex_ensure!(wide.is_some() || *count == 0, "missing sum");
+                    *sum = wide.unwrap_or_default();
+                }
             }
-            let count = fields.unmasked_field(i).execute_scalar(0, &mut ctx)?;
-            let count = count
-                .as_primitive()
-                .as_::<u64>()
-                .ok_or_else(|| vortex_err!("missing count"))?;
-            i += 1;
-            let sum = if only_count {
-                0
-            } else {
-                let value = fields.unmasked_field(i).execute_scalar(0, &mut ctx)?;
-                i += 1;
-                let sum = IntegerSum::wide_value(&value)?;
-                vortex_ensure!(sum.is_some() || count == 0, "missing sum");
-                sum.unwrap_or_default()
-            };
-            self.sums.push((sum, count));
         }
+        self.sums = sums;
         Ok(())
     }
 }
