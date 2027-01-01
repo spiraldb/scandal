@@ -34,11 +34,11 @@ pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<plan::Value>);
 
 // Only intern on a hit when pricing. A declined cold offer owns nothing.
 fn reuse(
-    cache: Option<(&Arc<crate::values::Store>, crate::values::Key)>,
+    cache: Option<(&Arc<crate::values::Store>, &crate::values::Key)>,
     slot: impl FnOnce() -> Arc<Shared>,
 ) -> Option<Arc<Shared>> {
     let (store, key) = cache?;
-    let value = store.get(&key)?;
+    let value = store.get(key)?;
     let slot = slot();
     let Ok(_) = slot.1.try_make(|| {
         crate::scan::profile::Event::store_hits.add(1);
@@ -293,16 +293,12 @@ impl<'a, W> Arrived<'a, W> {
         if let Some(value) = cell.ready() {
             return Ok(Some(value));
         }
-        let (owner, shared) = match scope.find(cell) {
-            Some(found) if self.storage.is_none() && cell.recipe().is_none() => found,
-            // Another gather block may release its last reference before
-            // our children finish using this layout.
-            found => {
-                let pair = found.unwrap_or_else(|| (scope, scope.intern(cell.clone())));
-                self.cells.borrow_mut().push(pair.1.clone());
-                pair
-            }
-        };
+        let (owner, shared, fresh) = scope.acquire(cell);
+        // Another gather block may release its last reference before
+        // our children finish using this layout.
+        if fresh || self.storage.is_some() || cell.recipe().is_some() {
+            self.cells.borrow_mut().push(Arc::clone(&shared));
+        }
         if let Some(value) = shared.1.get() {
             return Ok(Some(value.clone()));
         }
@@ -316,7 +312,8 @@ impl<'a, W> Arrived<'a, W> {
         // walks entering a cycle from opposite ends must be able to report it.
         let answer = (|| {
             let mut args = SmallVec::new();
-            let cache = owner.store.as_ref().zip(owner.key(cell));
+            let cache_key = owner.key(cell);
+            let cache = owner.store.as_ref().zip(cache_key.as_ref());
             let (inputs, is_index) = cell.requests();
             let mut needs = Cow::Borrowed(inputs);
             let mut reuse_inputs = if cell.recipe().is_some() {
@@ -336,7 +333,7 @@ impl<'a, W> Arrived<'a, W> {
                         .1
                         .get()
                         .cloned()
-                        .or_else(|| reuse(cache.clone(), || shared.clone())?.1.get().cloned())
+                        .or_else(|| reuse(cache, || shared.clone())?.1.get().cloned())
                 };
                 if let Some(value) = hit() {
                     return Ok(Some(value));
@@ -384,7 +381,7 @@ impl<'a, W> Arrived<'a, W> {
                         let remake = estimate.cost_ns(bytes as f64, trips, 0, cpu as f64);
                         let shared_wait =
                             (bytes == 0).then(|| link.gap(link.flying().saturating_add(1)));
-                        store.insert(key, value.clone(), weight, remake, shared_wait);
+                        store.insert(key.clone(), value.clone(), weight, remake, shared_wait);
                     }
                     return Ok(Some(value.clone()));
                 }
