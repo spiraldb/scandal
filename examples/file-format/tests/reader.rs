@@ -55,6 +55,9 @@ fn pruning_saves_reads_and_decoding() -> VortexResult<()> {
     let filter = gt_eq(col("id"), lit(65_000i64));
     let (rows, filtered) = Paged.scan(&data, "high ids", Some(filter))?;
     assert_eq!(rows, 15_000);
+    assert_eq!(filtered.zones_stats, 3);
+    assert_eq!(filtered.values_tested, 20_000);
+    assert!(filtered.reads < full.reads);
     assert!(filtered.bytes_read < full.bytes_read);
     assert!(filtered.pages_decoded < full.pages_decoded);
     Ok(())
