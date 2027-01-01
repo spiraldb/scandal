@@ -80,6 +80,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retain_hits_only_removes_tested_misses() {
+        let tested = RowSet::from_range(8..73);
+        let mask = Mask::from_iter((0..65).map(|i| i % 2 == 0));
+        let hits = RowSet::from_mask(8, mask).unwrap();
+        for live in [
+            tested.clone(),
+            RowSet::from_range(9..74), // Equal cardinality, different rows.
+            RowSet::from_range(8..31), // A prefix survived a failure.
+            RowSet::from_range(0..80),
+            RowSet::from_mask(3, Mask::from_iter((0..77).map(|i| i % 3 != 0))).unwrap(),
+        ] {
+            for passed in [RowSet::empty(), hits.clone(), tested.clone()] {
+                let kept = live.retain_hits(&tested, passed.clone());
+                for row in 0..80 {
+                    assert_eq!(
+                        kept.contains(row),
+                        live.contains(row) && (!tested.contains(row) || passed.contains(row))
+                    );
+                }
+            }
+        }
+
+        let kept = tested.retain_hits(&tested, hits.clone());
+        let bitmap = |set: &RowSet| match &set.0 {
+            RowSetRepr::Bitmap {
+                mask: Mask::Values(bits),
+                ..
+            } => std::sync::Arc::as_ptr(bits),
+            _ => panic!("expected a fragmented bitmap"),
+        };
+        assert_eq!(bitmap(&kept), bitmap(&hits));
+    }
+
+    #[test]
     fn fragmented_bitmap_union_matches_selected_rows() {
         let base = u64::MAX - 100_000;
         for density in [0, 1, 500, 999, 1000] {
