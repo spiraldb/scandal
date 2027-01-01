@@ -8,7 +8,6 @@ pub mod decimal;
 pub mod dict_filter;
 mod dict_projection;
 pub(crate) mod float_extremum;
-mod float_sum;
 pub(crate) mod gallop;
 pub(crate) use gallop::ZoneGallop;
 pub mod group_by;

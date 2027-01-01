@@ -137,12 +137,11 @@ pub(crate) fn write_aggregates(
 }
 
 pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
-    request.is_floating_sum()
-        || request.func().is::<Combined<IntegerMean>>()
+    request.func().is::<Combined<IntegerMean>>()
         || (request.func().is::<SumV2>() && request.input_dtype().is_boolean())
 }
 
-fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
+pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
     if let Some(grouped) = bind_data.grouped_agg() {
         let keys = grouped
             .keys
@@ -169,7 +168,7 @@ fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
                 let field = &bind_data.columns[column];
                 let bound = optimize_and_bind(field.expression(), &bind_data.dtype)?;
                 let func = aggregate.to_vortex_fn(bound.dtype());
-                agg_reqs.push(AggRequest::expr(bound, func));
+                agg_reqs.push(AggRequest::expr(bound, func).with_float_reassociation());
             }
         }
     }

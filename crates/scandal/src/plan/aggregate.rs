@@ -23,6 +23,7 @@ pub struct AggRequest {
     input: Option<BoundExpression>,
     /// Any Vortex built-in or host custom `AggregateFnVTable`.
     func: AggregateFnRef,
+    float_reassociation: bool,
 }
 
 impl AggRequest {
@@ -43,6 +44,7 @@ impl AggRequest {
     pub fn row_count() -> Self {
         Self {
             input: None,
+            float_reassociation: false,
             func: Count.bind(NumericalAggregateOpts::default()),
         }
     }
@@ -64,10 +66,7 @@ impl AggRequest {
             };
             expr = BoundExpression::try_new(GetItem.bind(name.clone()), [expr])?;
         }
-        Ok(Self {
-            input: Some(expr),
-            func,
-        })
+        Ok(Self::expr(expr, func))
     }
 
     /// Constructs an aggregate over top-level `field_ordinal` of `root_dtype` (supporting both `DType::Struct`
@@ -83,10 +82,7 @@ impl AggRequest {
     /// Constructs an aggregate directly over a single-column root `col_dtype`.
     #[must_use]
     pub fn root(col_dtype: DType, func: AggregateFnRef) -> Self {
-        Self {
-            input: Some(BoundExpression::new_root(col_dtype)),
-            func,
-        }
+        Self::expr(BoundExpression::new_root(col_dtype), func)
     }
 
     /// Constructs an aggregate over an arbitrary pre-bound scalar expression (e.g. `a * (1 - b)`).
@@ -94,6 +90,7 @@ impl AggRequest {
     pub const fn expr(input: BoundExpression, func: AggregateFnRef) -> Self {
         Self {
             input: Some(input),
+            float_reassociation: false,
             func,
         }
     }
@@ -164,15 +161,46 @@ impl AggRequest {
         }
     }
 
-    /// Hosts decide whether to accept rounding differences across partitions.
+    /// Accept rounding differences from regrouping floating-point sums and means.
+    /// Other reductions retain their existing arithmetic and ordering requirements.
+    #[must_use]
+    pub fn with_float_reassociation(mut self) -> Self {
+        self.float_reassociation = self.is_floating_sum();
+        self
+    }
+
+    /// Whether the host opted this floating-point sum or mean into regrouping.
+    #[must_use]
+    pub fn allows_float_reassociation(&self) -> bool {
+        self.float_reassociation
+    }
+
+    pub(crate) fn with_input(&self, input: BoundExpression) -> Self {
+        let request = Self::expr(input, self.func.clone());
+        if self.allows_float_reassociation() {
+            request.with_float_reassociation()
+        } else {
+            request
+        }
+    }
+
+    /// Whether this reduction sums floating-point inputs, including for a mean.
     pub fn is_floating_sum(&self) -> bool {
         self.input().is_some_and(|e| e.dtype().is_float())
-            && matches!(self.reduction(), Reduction::Sum(_))
+            && matches!(
+                self.reduction(),
+                Reduction::Sum(
+                    SumKind::Legacy
+                        | SumKind::SumV2 { .. }
+                        | SumKind::Nullable { .. }
+                        | SumKind::Mean { .. }
+                )
+            )
     }
 
     /// Every prefix fits, even for a bag of u64::MAX rows. Decimal widening
     /// may be capped at the maximum precision.
-    fn exact_sum(&self, kind: SumKind) -> bool {
+    pub(crate) fn exact_sum(&self, kind: SumKind) -> bool {
         let dt = self.input().unwrap().dtype();
         matches!(kind, SumKind::Wide)
             || dt.is_unsigned_int()
@@ -189,7 +217,10 @@ impl AggRequest {
     pub fn permits_reordered_partials(&self) -> bool {
         match self.reduction() {
             Reduction::Other => false,
-            Reduction::Sum(kind) => !matches!(kind, SumKind::Mean { .. }) && self.exact_sum(kind),
+            Reduction::Sum(kind) => {
+                self.allows_float_reassociation()
+                    || !matches!(kind, SumKind::Mean { .. }) && self.exact_sum(kind)
+            }
             _ => true,
         }
     }
@@ -197,7 +228,7 @@ impl AggRequest {
     /// Even adjacent partials can hide transient overflow or change rounding.
     pub(crate) fn permits_concatenated_partials(&self) -> bool {
         match self.reduction() {
-            Reduction::Sum(kind) => self.exact_sum(kind),
+            Reduction::Sum(kind) => self.allows_float_reassociation() || self.exact_sum(kind),
             _ => self.partial_dtype().is_some(),
         }
     }
@@ -322,4 +353,67 @@ pub(crate) enum SumKind {
         skip_nans: bool,
         skip_count_nans: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::condition::Zone;
+    use crate::plan::NullableSum;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::aggregate_fn::combined::PairOptions;
+    use vortex_array::aggregate_fn::fns::first::First;
+    use vortex_array::dtype::{DecimalDType, Nullability::Nullable};
+    use vortex_expr::{gt, lit, root};
+    use vortex_functions::expr::case_when;
+
+    #[test]
+    fn reassociation_survives_case_removal_and_allows_zone_sums() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::F64, Nullable);
+        let input = case_when(gt(root(), lit(0f64)), root(), lit(None::<f64>)).bind(&dtype)?;
+        let opts = NumericalAggregateOpts::default();
+        let zone = Zone {
+            sum: Some(1f64.into()),
+            nan_count: Some(0),
+            null_count: Some(0),
+            ..Default::default()
+        };
+        let mut ctx = ExecutionCtx::new(crate::session::new_scan_session());
+        for func in [
+            Sum.bind(opts),
+            SumV2.bind(opts),
+            NullableSum.bind(opts),
+            Mean::combined().bind(PairOptions(opts, opts)),
+        ] {
+            let strict = AggRequest::expr(input.clone(), func);
+            assert!(!strict.permits_reordered_partials());
+            assert!(!strict.permits_concatenated_partials());
+            assert!(strict.conditional().is_none());
+            let relaxed = strict.with_float_reassociation();
+            let (_, value, _) = relaxed.conditional().unwrap();
+            let plain = relaxed.with_input(value.clone());
+            assert!(plain.allows_float_reassociation());
+            assert!(plain.permits_reordered_partials());
+            assert!(plain.permits_concatenated_partials());
+            assert!(zone.partial(&plain, 2, 2, &mut ctx).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn float_reassociation_leaves_other_reductions_unchanged() {
+        let float = DType::Primitive(PType::F32, Nullable);
+        let decimal = DType::Decimal(DecimalDType::new(38, 2), Nullable);
+        let opts = NumericalAggregateOpts::default();
+        for req in [
+            AggRequest::root(DType::Primitive(PType::I64, Nullable), SumV2.bind(opts)),
+            AggRequest::root(decimal, NullableSum.bind(opts)),
+            AggRequest::root(float.clone(), First.bind(EmptyOptions)),
+            AggRequest::root(float, Max.bind(opts)),
+            AggRequest::row_count(),
+        ] {
+            assert_eq!(req.clone().with_float_reassociation(), req);
+        }
+    }
 }

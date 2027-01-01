@@ -160,7 +160,7 @@ impl GroupedMeasure {
             Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
             Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
         };
-        Ok(AggRequest::expr(bound, func))
+        Ok(AggRequest::expr(bound, func).with_float_reassociation())
     }
 }
 

@@ -93,7 +93,7 @@ impl Output {
                     .map(|r| {
                         Ok(match r.input() {
                             None => AggRequest::row_count(),
-                            Some(e) => AggRequest::expr(snapshot.freeze(e)?, r.func().clone()),
+                            Some(e) => r.with_input(snapshot.freeze(e)?),
                         })
                     })
                     .collect::<VortexResult<_>>()?,
@@ -203,7 +203,7 @@ impl BoundQuery {
         }
         if tests.len() == 1 {
             for req in requests {
-                let plain = AggRequest::expr(req.input()?.child(1).clone(), req.func().clone());
+                let plain = req.with_input(req.input()?.child(1).clone());
                 if plain.partial_dtype() == req.partial_dtype() {
                     *req = plain;
                 }
