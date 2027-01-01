@@ -157,6 +157,11 @@ fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
 }
 
 impl File {
+    #[cfg(test)]
+    pub(crate) fn parsed(&self) -> &Arc<crate::footer::Parsed> {
+        &self.footer.parsed
+    }
+
     pub(crate) fn new(footer: Arc<Footer>, selected: Option<&[usize]>) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
         let count = footer.index.as_ref().map_or_else(
