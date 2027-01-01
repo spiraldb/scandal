@@ -440,7 +440,7 @@ impl File {
                     });
                 };
                 if program.dictionary_column(id) == Some(col)
-                    && let Some(entries) = input.entries()
+                    && let Some(entries) = input.entries(d)
                 {
                     let shared = matches!(column.1.shape(), Shape::Dict { .. });
                     offer(

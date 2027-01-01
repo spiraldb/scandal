@@ -247,7 +247,7 @@ impl File {
                 continue;
             }
             let slot = self.inputs[col][j].lock();
-            let Some(input) = slot.input.as_ref().filter(|p| p.has_page_inputs()) else {
+            let Some(input) = slot.input.as_ref().filter(|p| p.finer.is_none()) else {
                 continue;
             };
             let Shape::Dict { values, .. } = input.plan.shape() else {
@@ -520,21 +520,33 @@ impl File {
 }
 
 impl Inputs {
-    // A refinement is optional until we replace the page inputs with
-    // its index. The coarse dictionary covers the full page either way,
-    // but the index arguments cannot supply its entries.
-    fn has_page_inputs(&self) -> bool {
-        self.finer.is_none() || self.direct != 0
-    }
-
-    // Price entries even beside the codes. The proof bid pays for the
-    // dependent trip on a miss, and can save the code transfer on a hit.
-    pub(super) fn entries(&self) -> Option<&[io::Arg]> {
+    /// Offers dictionary entries as a separate read only when the byte gap to every unread code
+    /// span on the same source exceeds `Scheduler::gap_limit()`; otherwise fetching entries first
+    /// would split a coalescable read and add a round trip.
+    pub(super) fn entries(&self, d: &Scheduler) -> Option<&[io::Arg]> {
         let entries = &self.args[self.direct..];
-        (self.has_page_inputs()
-            && matches!(self.plan.shape(), Shape::Dict { .. })
-            && entries.iter().any(|(_, slot)| slot.get().is_none()))
-        .then_some(entries)
+        if self.finer.is_some()
+            || !matches!(self.plan.shape(), Shape::Dict { .. })
+            || entries.iter().all(|(_, s)| s.get().is_some())
+        {
+            return None;
+        }
+        let gap = d.gap_limit();
+        for (a, cell) in &self.args[..self.direct] {
+            if cell.get().is_some() {
+                continue;
+            }
+            for (b, _) in entries {
+                if a.source != b.source {
+                    continue;
+                }
+                let (x, y) = if a < b { (a.span, b) } else { (b.span, a) };
+                if y.span.offset.saturating_sub(x.offset + u64::from(x.len)) <= gap {
+                    return None;
+                }
+            }
+        }
+        Some(entries)
     }
 }
 

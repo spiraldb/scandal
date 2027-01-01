@@ -1319,40 +1319,6 @@ fn one_list_can_feed_every_worker_in_order() -> VortexResult<()> {
 }
 
 #[test]
-fn a_joint_dictionary_miss_skips_adjacent_codes_before_refinement() {
-    let dtype = DType::Primitive(PType::I64, NonNullable);
-    let codes = Arc::new(ColumnPlan::array(
-        4,
-        dtype.clone(),
-        Span {
-            object: 0,
-            offset: 0,
-            len: 1_000_000,
-        },
-        |_| Ok(PrimitiveArray::from_iter([0i64, 1, 0, 1]).into_array()),
-    ));
-    let entries = ints([0, 9], &[2], 1_000_000);
-    let page = ColumnPlan::dict(codes, entries).unwrap();
-    let fine = Cell::ready(ints([0, 9, 0, 9], &[2, 4], 2_000_000));
-    let cutoff = dynamic(CompareOperator::Lte, || Some(1i64.into()), dtype, true, col("a"));
-    let ask = Ask {
-        workers: 1,
-        plan: table(vec![Arc::new(page.with_refine(fine).unwrap())]),
-        filter: Some(vortex_expr::and(
-            vortex_expr::not_eq(col("a"), vortex_expr::lit(0i64)),
-            cutoff,
-        )),
-        wanted: Wanted::All,
-        rows: None,
-        emit: None,
-    };
-    // Reading both spans together would start at zero.
-    let (rows, reads) = ask.reads(None).unwrap();
-    assert!(rows.is_empty());
-    assert_eq!(reads, [1_000_000]);
-}
-
-#[test]
 fn coalesced_dictionary_cutoff_skips_only_disjoint_code_pages() {
     for packed in [false, true] {
         let decoded = Arc::new(AtomicI64::new(0));
