@@ -71,7 +71,13 @@ impl Audit<'_> {
             let claim = table.stored_claim(zone, &mut self.ctx)?;
             let (mut seen_min, mut seen_max) = (false, false);
             let mut sum = i256::ZERO;
-            let mut floats = FloatSum::default();
+            let mut wraps = 0i128;
+            let mut floats = FloatSum {
+                scale: 1.0,
+                sum: 0.0,
+                roundoff: 0.0,
+                terms: 0,
+            };
             // estimated_distinct is a planning hint without an accuracy guarantee.
             let mut distinct = claim.distinct_count.map(|_| FxHashSet::default());
             let (mut nulls, mut nans) = (0, 0);
@@ -98,9 +104,14 @@ impl Audit<'_> {
                             );
                         }
                     } else {
-                        sum = unscaled(&value)
-                            .and_then(|n| sum.checked_add(&n))
+                        let n = unscaled(&value)
                             .ok_or_else(|| vortex_error::vortex_err!("sum outside audit domain"))?;
+                        // A prefix may need more than 256 bits. Keep the signed
+                        // carry until the complete zone has been accounted for.
+                        sum = sum.checked_add(&n).unwrap_or_else(|| {
+                            wraps += if n < i256::ZERO { -1 } else { 1 };
+                            sum.wrapping_add(n)
+                        });
                     }
                 }
                 if nan {
@@ -146,12 +157,12 @@ impl Audit<'_> {
                             .as_::<f64>()
                             .is_some_and(|n| floats.matches(n)),
                         "zone {zone} wrong sum {total}, decoded {}",
-                        floats.sum
+                        floats.sum / floats.scale
                     );
                 } else {
                     vortex_ensure!(
-                        unscaled(total) == Some(sum),
-                        "zone {zone} wrong sum {total}, decoded {sum}"
+                        wraps == 0 && unscaled(total) == Some(sum),
+                        "zone {zone} wrong sum {total}, decoded {sum} with {wraps} wraps"
                     );
                 }
             }
@@ -185,24 +196,33 @@ fn unscaled(value: &Scalar) -> Option<i256> {
     }
 }
 
-#[derive(Default)]
 struct FloatSum {
     sum: f64,
+    scale: f64,
     roundoff: f64,
     terms: u64,
 }
 
 impl FloatSum {
     fn add(&mut self, x: f64) {
-        self.sum += x;
-        // Scale before adding so opposite finite extremes cannot give infinite slack.
-        self.roundoff += f64::EPSILON * x.abs();
+        let mut term = x * self.scale;
+        // Make room for finite prefixes without confusing overflow with
+        // an actual infinity in the data. Powers of two preserve rounding.
+        if (self.sum + term).is_infinite() && self.sum.is_finite() && term.is_finite() {
+            self.scale *= 0.5;
+            self.sum *= 0.5;
+            self.roundoff *= 0.5;
+            term *= 0.5;
+        }
+        self.sum += term;
+        self.roundoff += f64::EPSILON * term.abs();
         self.terms += 1;
     }
 
     fn matches(&self, total: f64) -> bool {
         // Both addition orders can round at each of n - 1 additions.
         let error = self.terms.saturating_sub(1) as f64 * self.roundoff;
+        let total = total * self.scale;
         total == self.sum
             || total.is_nan() && self.sum.is_nan()
             || total.is_finite() && self.sum.is_finite() && (total - self.sum).abs() <= error
