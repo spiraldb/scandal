@@ -2,7 +2,7 @@
 
 use std::hash::BuildHasher;
 
-use super::stream::SAMPLE;
+use super::stream::Shape;
 use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
@@ -192,54 +192,56 @@ pub(super) fn runs(
     if !counts_only && n > u32::MAX as usize {
         return Ok(None);
     }
-    let single_string =
-        keys.len() == 1 && matches!(keys[0].dtype(), DType::Utf8(_) | DType::Binary(_));
-    // Single strings use the hash kernel for DISTINCT and measures
-    // requiring value comparisons. Shared views only carry counts.
-    if single_string && (aggs.is_empty() || !counts_only) {
-        return Ok(None);
-    }
     if single_integer && !keys[0].is::<Chunked>() {
         return stream::integer(batch, &keys[0], aggs, scratch, ctx);
     }
-    // A change in the leading key alone ends a tuple run. Check a
-    // short prefix before allocating flags or decoding the other keys.
-    if keys.len() > 1
-        && n >= 2 * SAMPLE
-        && keys[0].dtype().is_int()
-        && let Some(prim) = keys[0].as_opt::<Primitive>()
-        && keys[0].all_valid(ctx)?
-    {
-        let prim = prim.into_owned();
-        let changes = match_each_integer_ptype!(prim.ptype(), |T| {
-            prim.as_slice::<T>()[..=SAMPLE]
-                .windows(2)
-                .filter(|p| p[0] != p[1])
-                .count()
-        });
-        if !pays(SAMPLE, changes, keys.len(), aggs.len()) {
-            // Scattered pairs can still have a small joint domain. A
-            // change in the first column only rules out a contiguous run.
-            if keys.len() == 2
-                && prim.ptype() == PType::I64
-                && let Some(second) = keys[1].as_opt::<Primitive>()
-                && second.ptype() == PType::I64
-                && keys[1].all_valid(ctx)?
-                && aggs.iter().all(AggRequest::permits_reordered_partials)
+    // Reuse any views needed for sampling in the selected kernel.
+    for key in keys.iter_mut() {
+        if matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_))
+            && !key.is::<Dict>()
+            && !key.is::<Chunked>()
+            && !key.is::<VarBinView>()
+        {
+            *key = key.clone().execute::<VarBinViewArray>(ctx)?.into_array();
+        }
+    }
+    if let Some(tuple) = hashed::Tuple::sample(keys, ctx)? {
+        let strategy = tuple.shape(n, aggs);
+        if let [key] = keys
+            && let Some(views) = key.as_opt::<VarBinView>()
+            && !views.data_buffers().is_empty()
+            && key.all_valid(ctx)?
+        {
+            let views = views.into_owned();
+            let referenced = views
+                .views()
+                .iter()
+                .filter(|v| !v.is_inlined())
+                .map(|v| u64::from(v.len()))
+                .sum::<u64>();
+            let retained = (0..views.data_buffers().len())
+                .map(|i| views.buffer(i).len() as u64)
+                .sum::<u64>();
+            // Release a large backing page even if every key is unique.
+            if referenced + 8 * (n as u64) < retained / 2 {
+                *key = compact_strings(key.clone(), true, ctx)?;
+            } else if referenced > retained
+                && counts_only
+                && !aggs.is_empty()
+                && matches!(strategy, Shape::Indexed { .. })
             {
-                let a = prim.as_slice::<i64>();
-                let second = second.into_owned();
-                let b = second.as_slice::<i64>();
-                match stream::shape(n, 2, aggs.len(), |i| (a[i], b[i])) {
-                    stream::Shape::Indexed | stream::Shape::RepeatedRuns => return Ok(None),
-                    stream::Shape::Runs => {}
-                    stream::Shape::Singles => {
-                        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
-                    }
-                }
-            } else {
-                return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+                return shared_views(batch, keys, aggs, scratch, &views, ctx);
             }
+        }
+        match strategy {
+            Shape::Singles => return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some),
+            Shape::Indexed { by_run: true } => {
+                tuple.index_runs(n, !counts_only, scratch, ctx);
+                let out = scratch.groups.aggregate(batch, keys, aggs, ctx)?;
+                return out.map(|out| compact(out, keys.len(), ctx)).transpose();
+            }
+            Shape::Indexed { by_run: false } => return Ok(None),
+            Shape::Runs => {}
         }
     }
     if counts_only && let Some(out) = bitmap_runs(batch, keys, aggs, ctx)? {
@@ -249,58 +251,14 @@ pub(super) fn runs(
     starts.clear();
     starts.resize(n, false);
     starts[0] = true;
-    for key in keys.iter_mut() {
-        if key.is::<Dict>() || key.dtype().is_int() || key.is::<Chunked>() {
-            if !chunks::changes(key, starts, ctx)? {
-                return Ok(None);
-            }
-        } else if matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            if !key.all_valid(ctx)? {
-                return Ok(None);
-            }
-            let views = key.clone().execute::<VarBinViewArray>(ctx)?;
-            // Run detection has paid for these strings. Keep the views for
-            // representative gathers and for the singleton fallback.
-            *key = views.clone().into_array();
-            let pairs = starts[1..].iter_mut().zip(views.views().windows(2));
-            if single_string {
-                let buffers = (0..views.data_buffers().len())
-                    .map(|i| views.buffer(i).as_slice())
-                    .collect::<Vec<_>>();
-                let referenced = views
-                    .views()
-                    .iter()
-                    .filter(|v| !v.is_inlined())
-                    .map(|v| u64::from(v.len()))
-                    .sum::<u64>();
-                let retained = buffers.iter().map(|b| b.len() as u64).sum::<u64>();
-                // Even if every key is unique, compacting views and adding
-                // counts costs less than carrying the unselected payload.
-                if referenced + 8 * (n as u64) < retained / 2 {
-                    return Ok(None);
-                }
-                if referenced > retained {
-                    return shared_views(batch, keys, aggs, scratch, &views, ctx).map(Some);
-                }
-                for (start, pair) in pairs {
-                    let (a, b) = (&pair[0], &pair[1]);
-                    *start =
-                        a != b && (a.head() != b.head() || a.bytes(&buffers) != b.bytes(&buffers));
-                }
-            } else {
-                // Keep tuple comparisons columnar. Distinct locations for equal
-                // strings can only split a run, like distinct dictionary codes.
-                for (start, pair) in pairs {
-                    *start |= pair[0] != pair[1];
-                }
-            }
-        } else {
+    for key in keys.iter() {
+        if !chunks::changes(key, starts, ctx)? {
             return Ok(None);
         }
     }
     let starts = BitBuffer::from(starts.as_slice());
     if !pays(n, starts.true_count(), keys.len(), aggs.len()) {
-        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+        return Ok(None);
     }
     let first: Vec<_> = starts.set_indices().map(|i| i as u64).collect();
     emit_runs(batch, keys, aggs, scratch, first, ctx).map(Some)
@@ -347,7 +305,7 @@ pub(super) fn bitmap_runs(
         columns.push((prim.into_owned(), dict.map(|d| d.values().clone())));
     }
     if n == 0 {
-        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+        return Ok(None);
     }
     // Equal codes imply equal keys within this dictionary. Aliases may
     // split a run into multiple mergeable partials.
@@ -359,10 +317,10 @@ pub(super) fn bitmap_runs(
         .reduce(|a, b| a | b)
         .expect("at least one grouping key");
     let Mask::Values(mask) = Mask::from_buffer(ends) else {
-        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+        return Ok(None);
     };
     if !pays(n, mask.true_count(), keys.len(), aggs.len()) {
-        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+        return Ok(None);
     }
     // A contiguous suffix must release the input page too. All selected
     // values are valid, so only the declared nullability needs to survive.
@@ -467,7 +425,6 @@ pub(super) fn string_slots(
     let n = batch.len();
     if n > u32::MAX as usize
         || keys.len() < 2
-        || aggs.iter().all(AggRequest::is_row_count)
         || !keys
             .iter()
             .all(|k| matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_)))
@@ -550,7 +507,7 @@ fn shared_views(
     scratch: &mut GroupScratch,
     views: &VarBinViewArray,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> VortexResult<Option<ArrayRef>> {
     let values = views.views();
     let slots = &mut scratch.codes;
     slots.clear();
@@ -562,7 +519,7 @@ fn shared_views(
         let slot = &mut slots[bucket];
         if *slot == usize::MAX || values[first[*slot] as usize] != *value {
             if !pays(values.len(), first.len() + 1, 1, aggs.len()) {
-                return singleton_groups(batch, keys.to_vec(), aggs, ctx);
+                return Ok(None);
             }
             *slot = first.len();
             first.push(row as u64);
@@ -571,7 +528,7 @@ fn shared_views(
         counts[*slot] += 1;
     }
     let counts = Some(output::primitive(ctx.allocator(), counts));
-    emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
+    emit_groups(batch, keys, aggs, scratch, first, counts, ctx).map(Some)
 }
 
 fn representatives(
