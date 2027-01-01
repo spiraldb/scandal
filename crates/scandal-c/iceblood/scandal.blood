@@ -6,14 +6,15 @@ priv fn scandal_nonempty(col: Column) -> bool {
             col.within[0].lo.len() == 1 && col.within[0].lo[0] == 0 && col.within[0].end is .None && col.within[0].shape is .None
 }
 
-/// ScanDAL applies filled and expression filters before counting. Only the
-/// weighted sink can confirm that no residual step needs individual rows.
+/// ScanDAL applies filled and expression filters before counting. The
+/// weighted path needs a sink probe. For text, only_distinct sets once
+/// only for direct distinct counts with no remaining pipeline steps.
+/// serve_too clears it when another pipeline shares the scan.
 priv fn scandal_can_group(spec: ScanSpec) -> bool {
     if !spec.totals || spec.columns.len() != 1 || spec.order is .Some(_) || spec.brief || spec.limit_exact != 0 ||
        spec.numbers is .Some(_) || spec.members.len() > 0 || spec.either.len() > 0 || spec.inside.len() > 0 ||
        spec.among.len() > 0 || spec.inner.len() > 0 || spec.fields.len() > 0 || spec.search.len() > 0 { return false }
     let col: view Column = spec.columns[0]
-    if col.once && (col.filled || spec.scandal_filters.len() > 0) { return false }
     col.kind == .Str && col.output && !col.counted && !col.only_null && !col.screened &&
         !col.screened_only && !col.measured && !col.unread && col.dull_without is .None &&
         (col.within.len() == 0 || scandal_nonempty(col)) && col.areas.len() == 0 &&
