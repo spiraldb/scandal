@@ -60,12 +60,6 @@ pub(super) fn decode(
                     && schema.columns().iter().all(|c| c.max_rep_level() == 0);
                 if !full && flat {
                     let index = Index::read(&mut input, bytes, schema.num_columns(), range)?;
-                    // Compact requires increasing field IDs. Check the rest of the
-                    // envelope too so a second schema cannot override the first.
-                    let mut rest = Compact(input.0);
-                    while let Some((_, ty)) = rest.field(&mut id)? {
-                        rest.skip(ty)?;
-                    }
                     envelope.extend_from_slice(input.0);
                     let opts = ParquetMetaDataOptions::default().with_schema(schema);
                     let metadata =
