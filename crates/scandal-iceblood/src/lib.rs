@@ -158,7 +158,10 @@ impl Builder {
         }
         self.values(schema).is_ok_and(|values| {
             values.iter().zip(&self.measures).all(|(value, flags)| {
-                *flags == 0 || value.return_dtype(schema).is_ok_and(|t| t.is_signed_int())
+                *flags == 0
+                    || value.return_dtype(schema).is_ok_and(|t| {
+                        t.is_signed_int() || (flags & 1 == 0 && schema::temporal_scale(&t).is_some())
+                    })
             })
         })
     }

@@ -42,6 +42,13 @@ extern "C" fn ibq_field(
     })
 }
 
+pub(super) fn temporal_scale(dtype: &DType) -> Option<i64> {
+    match dtype {
+        DType::Extension(ext) if ext.metadata_opt::<Date>() == Some(&TimeUnit::Days) => Some(1),
+        _ => timestamp_scale(dtype),
+    }
+}
+
 // Iceblood's Timestamp is a naive wall time in microseconds.
 pub(super) fn timestamp_scale(dtype: &DType) -> Option<i64> {
     let DType::Extension(ext) = dtype else {

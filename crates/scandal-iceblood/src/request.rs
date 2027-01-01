@@ -12,6 +12,7 @@ use vortex_array::aggregate_fn::{
 };
 use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
 use vortex_array::dtype::{DType, Nullability};
+use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, col, pack, proto::ExprSerializeProtoExt};
 
@@ -42,6 +43,24 @@ enum Total {
     Sum,
     Min,
     Max,
+}
+
+impl Partial {
+    fn extremum(&self, value: &Scalar) -> VortexResult<Option<i64>> {
+        let scale = match value.dtype() {
+            t if t.is_signed_int() => 1,
+            t => crate::schema::temporal_scale(t)
+                .ok_or_else(|| vortex_err!("unsupported extremum {t}"))?,
+        };
+        let Some(v) = value.value() else {
+            vortex_ensure!(self.count == 0, "missing extremum");
+            return Ok(None);
+        };
+        let raw = v.as_primitive().cast::<i64>()?;
+        raw.checked_mul(scale)
+            .map(Some)
+            .ok_or_else(|| vortex_err!("timestamp overflow"))
+    }
 }
 
 impl Builder {
@@ -307,11 +326,9 @@ impl Builder {
                     result.sum = wide.unwrap_or_default();
                 }
                 Total::Min | Total::Max => {
-                    let Some(v) = value.value() else {
-                        vortex_ensure!(result.count == 0, "missing extremum");
+                    let Some(v) = result.extremum(&value)? else {
                         continue;
                     };
-                    let v = v.as_primitive().cast::<i64>()?;
                     if matches!(total, Total::Min) {
                         result.min = v;
                     } else {

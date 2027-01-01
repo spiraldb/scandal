@@ -9,7 +9,6 @@ use vortex_array::dtype::{DType, NativePType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::{Buffer, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
-use vortex_temporal::datetime::{Date, TimeUnit, Timestamp};
 
 pub(super) enum Values {
     Omitted,
@@ -83,12 +82,8 @@ impl Values {
                 ));
             }
             DType::Primitive(..) => 1,
-            DType::Extension(ext) if ext.metadata_opt::<Date>() == Some(&TimeUnit::Days) => 1,
-            DType::Extension(ext) if ext.is::<Timestamp>() => {
-                crate::schema::timestamp_scale(array.dtype())
-                    .ok_or_else(|| vortex_err!("unsupported timestamp {}", array.dtype()))?
-            }
-            other => vortex_bail!("unsupported type {other}"),
+            other => crate::schema::temporal_scale(other)
+                .ok_or_else(|| vortex_err!("unsupported type {other}"))?,
         };
         // Preserve Constant(Timestamp) and unwrap Timestamp(Constant) before
         // Vortex can materialize either with its static allocator.
