@@ -131,7 +131,7 @@ impl Zone {
                 }
                 if let Some(sum) = &self.sum
                     && !sum.is_null()
-                    && (matches!(kind, SumKind::Legacy) || self.witness(rows, nulls, sum))
+                    && (matches!(kind, SumKind::Legacy { .. }) || self.witness(rows, nulls, sum))
                 {
                     if matches!(kind, SumKind::SumV2 { .. })
                         && dt.is_decimal()
@@ -148,7 +148,7 @@ impl Zone {
                         .eq_ignore_nullability(&Sum.return_dtype(&Default::default(), dt)?)
                     {
                         return match kind {
-                            SumKind::Legacy => Some(sum.clone()),
+                            SumKind::Legacy { .. } => Some(sum.clone()),
                             SumKind::Nullable { .. } => sum.cast(&out).ok(),
                             _ => SumV2::partial_from_sum(sum.clone(), false).ok(),
                         };
@@ -207,8 +207,9 @@ impl Zone {
                 .ok();
         }
         let skip = match kind {
-            SumKind::Legacy => req.func().as_opt::<Sum>()?.skip_nans,
-            SumKind::Nullable { skip_nans } | SumKind::SumV2 { skip_nans } => skip_nans,
+            SumKind::Legacy { skip_nans }
+            | SumKind::Nullable { skip_nans }
+            | SumKind::SumV2 { skip_nans } => skip_nans,
             SumKind::Wide | SumKind::Mean { .. } => return None,
         };
         let stored = self.sum.as_ref()?;
@@ -223,7 +224,7 @@ impl Zone {
             return None;
         };
         match kind {
-            SumKind::Legacy => Some(sum),
+            SumKind::Legacy { .. } => Some(sum),
             _ if !self.witness(rows, nulls, &sum)
                 && self.nan_count.unwrap_or(0) == 0
                 && self.distinct_count.unwrap_or(0) == 0 =>

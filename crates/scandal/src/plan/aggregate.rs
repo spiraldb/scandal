@@ -178,8 +178,10 @@ impl AggRequest {
                 super::SumWidth::Wrapping => Reduction::Wrapping,
                 super::SumWidth::Wide => Reduction::Sum(SumKind::Wide),
             }
-        } else if f.is::<Sum>() {
-            Reduction::Sum(SumKind::Legacy)
+        } else if let Some(opts) = f.as_opt::<Sum>() {
+            Reduction::Sum(SumKind::Legacy {
+                skip_nans: opts.skip_nans,
+            })
         } else if let Some(opts) = f.as_opt::<SumV2>() {
             Reduction::Sum(SumKind::SumV2 {
                 skip_nans: opts.skip_nans,
@@ -228,7 +230,7 @@ impl AggRequest {
             && matches!(
                 self.reduction(),
                 Reduction::Sum(
-                    SumKind::Legacy
+                    SumKind::Legacy { .. }
                         | SumKind::SumV2 { .. }
                         | SumKind::Nullable { .. }
                         | SumKind::Mean { .. }
@@ -379,7 +381,9 @@ pub(crate) enum NanPolicy {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SumKind {
-    Legacy,
+    Legacy {
+        skip_nans: bool,
+    },
     Nullable {
         skip_nans: bool,
     },

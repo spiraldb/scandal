@@ -39,7 +39,7 @@ impl AggRequest {
     pub(super) fn widened_input(&self) -> Option<&BoundExpression> {
         match self.reduction() {
             Reduction::Count { .. } | Reduction::Nulls => {}
-            Reduction::Sum(SumKind::Legacy | SumKind::SumV2 { .. })
+            Reduction::Sum(SumKind::Legacy { .. } | SumKind::SumV2 { .. })
                 if self.allows_float_reassociation() => {}
             _ => return None,
         }
