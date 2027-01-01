@@ -16,7 +16,11 @@ use vortex_buffer::ByteBuffer;
 use super::compact::{BINARY, Compact, FALSE, I16, I32, I64, LIST, STRUCT, TRUE};
 use super::index::Index;
 
-pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData, Option<Index>)> {
+pub(super) fn decode(
+    bytes: &ByteBuffer,
+    full: bool,
+    peer: Option<&super::Parsed>,
+) -> Option<(ParquetMetaData, Option<Index>)> {
     let mut input = Compact(bytes);
     let mut id = 0;
     // Keep the file envelope, replacing the two lists already decoded
@@ -27,14 +31,25 @@ pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData,
     while let Some((field, ty)) = input.field(&mut id)? {
         match (field, ty) {
             (2, LIST) => {
-                schema = Some(ParquetMetaDataReader::decode_schema(bytes).ok()?);
                 envelope.extend_from_slice(&start[..start.len() - input.0.len()]);
                 envelope.push(STRUCT);
+                let offset = bytes.len() - input.0.len();
                 input.skip(LIST)?;
+                let range = offset..bytes.len() - input.0.len();
+                let shared = peer.filter(|p| {
+                    p.index
+                        .as_ref()
+                        .is_some_and(|i| i.schema_bytes() == &bytes[range.clone()])
+                });
+                let descriptor = match shared {
+                    Some(p) => p.metadata.file_metadata().schema_descr_ptr(),
+                    None => ParquetMetaDataReader::decode_schema(bytes).ok()?,
+                };
+                schema = Some((descriptor, range));
                 start = input.0;
             }
             (4, LIST) => {
-                let schema = schema?;
+                let (schema, range) = schema?;
                 envelope.extend_from_slice(&start[..start.len() - input.0.len()]);
                 envelope.push(STRUCT);
                 let flat = schema
@@ -44,7 +59,13 @@ pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData,
                     .all(|t| t.is_primitive())
                     && schema.columns().iter().all(|c| c.max_rep_level() == 0);
                 if !full && flat {
-                    let index = Index::read(&mut input, bytes, schema.num_columns())?;
+                    let index = Index::read(&mut input, bytes, schema.num_columns(), range)?;
+                    // Compact requires increasing field IDs. Check the rest of the
+                    // envelope too so a second schema cannot override the first.
+                    let mut rest = Compact(input.0);
+                    while let Some((_, ty)) = rest.field(&mut id)? {
+                        rest.skip(ty)?;
+                    }
                     envelope.extend_from_slice(input.0);
                     let opts = ParquetMetaDataOptions::default().with_schema(schema);
                     let metadata =

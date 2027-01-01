@@ -4,9 +4,11 @@ mod compact;
 mod groups;
 mod index;
 
+use parking_lot::Mutex;
 use scandal::condition::ZoneTable;
+use std::any::Any;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use vortex_buffer::ByteBuffer;
 
 use crate::ParquetSchemaMap;
@@ -14,7 +16,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{ColumnChunkMetaData, FooterTail, ParquetMetaData, RowGroupMetaData};
 use scandal::plan::{Cell, Plan, Span, Step};
 use vortex_error::{VortexResult, vortex_err};
-use vortex_session::VortexSession;
+use vortex_session::{SessionExt, SessionVar, VortexSession};
 
 use crate::file::File;
 
@@ -36,6 +38,35 @@ pub(crate) struct Parsed {
     payload: Option<(u64, ByteBuffer)>,
     metadata_start: u64,
     boundaries: OnceLock<Option<Vec<u64>>>,
+}
+
+// Borrow only from an indexed footer still held by the engine. Contention
+// or eviction simply means decoding this file independently.
+#[derive(Debug, Default)]
+struct Peer(Mutex<Weak<Parsed>>);
+
+impl SessionVar for Peer {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl Peer {
+    fn borrow(&self) -> Option<Arc<Parsed>> {
+        self.0.try_lock()?.upgrade()
+    }
+
+    fn publish(&self, parsed: &Arc<Parsed>) {
+        if parsed.index.is_some()
+            && parsed.schema.plain()
+            && let Some(mut slot) = self.0.try_lock()
+        {
+            *slot = Arc::downgrade(parsed);
+        }
+    }
 }
 
 impl std::ops::Deref for Footer {
@@ -202,7 +233,12 @@ fn open_file(
                 len: missing,
             }));
         };
-        let (metadata, index) = match groups::decode(&bytes, full) {
+        let peer = if full {
+            None
+        } else {
+            decode.get::<Peer>().borrow()
+        };
+        let (metadata, index) = match groups::decode(&bytes, full, peer.as_deref()) {
             Some(parsed) => parsed,
             None => (
                 groups::legacy(&bytes).map_err(|e| vortex_err!("{e}"))?,
@@ -214,7 +250,19 @@ fn open_file(
         let payload = end.saturating_sub(size);
         let weight =
             metadata.memory_size() + payload + index.as_ref().map_or(0, index::Index::weight);
-        let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?;
+        let file = metadata.file_metadata();
+        let schema = match peer.as_deref() {
+            Some(p)
+                if std::ptr::eq(
+                    file.schema_descr(),
+                    p.metadata.file_metadata().schema_descr(),
+                ) && file.key_value_metadata()
+                    == p.metadata.file_metadata().key_value_metadata() =>
+            {
+                p.schema.for_writer(&metadata)
+            }
+            _ => ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?,
+        };
         Ok(Step::Ready(
             Parsed {
                 zones: vec![OnceLock::new(); schema.arrow_schema().fields().len()].into(),
@@ -230,6 +278,7 @@ fn open_file(
     })
     .keyed::<Parsed>(object, len, usize::from(full));
     Cell::read(parsed, move |parsed| {
+        session.get::<Peer>().publish(&parsed);
         let footer = Footer {
             object,
             len,
