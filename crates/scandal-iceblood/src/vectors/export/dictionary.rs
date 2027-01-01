@@ -12,6 +12,20 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 pub(crate) struct Codes(pub(crate) Buffer<u32>);
 
 impl Codes {
+    #[inline]
+    fn write<T: Copy + TryInto<u32>>(
+        input: &[T],
+        slots: &mut [MaybeUninit<u32>],
+    ) -> VortexResult<()> {
+        for (slot, &code) in slots.iter_mut().zip(input) {
+            slot.write(
+                code.try_into()
+                    .map_err(|_| vortex_err!("invalid dictionary code"))?,
+            );
+        }
+        Ok(())
+    }
+
     fn translate(
         &self,
         start: usize,
@@ -54,11 +68,7 @@ impl Values {
             let mut out = BufferMut::<u32>::with_capacity_in(codes.len(), ctx.allocator().clone());
             let slots = &mut out.spare_capacity_mut()[..codes.len()];
             match_each_integer_ptype!(codes.ptype(), |I| {
-                for (slot, &code) in slots.iter_mut().zip(codes.as_slice::<I>()) {
-                    slot.write(
-                        u32::try_from(code).map_err(|_| vortex_err!("invalid dictionary code"))?,
-                    );
-                }
+                Codes::write(codes.as_slice::<I>(), slots)?;
             });
             // SAFETY: both slices have codes.len() elements and every conversion succeeded.
             unsafe { out.set_len(codes.len()) };
