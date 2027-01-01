@@ -7,9 +7,9 @@ use crate::kernel::unnest::Expansion;
 use crate::kernel::{AccumulatorSet, RowSet};
 use crate::plan::{AggRequest, Emit, UnnestSpec};
 use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::literal::Literal;
+mod states;
+use states::StateLayout;
 
-use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;
 use vortex_error::{VortexResult, vortex_ensure};
@@ -33,6 +33,9 @@ impl Query {
                 .dtype()
                 .clone(),
             Output::Aggregate { keys, requests } => {
+                if let Some(layout) = &bound.layout {
+                    return Ok(layout.dtype.clone());
+                }
                 let names =
                     crate::kernel::group_by::group_by_field_names(keys.len(), requests.len());
                 let mut types: Vec<_> = keys.iter().map(|key| key.dtype().clone()).collect();
@@ -108,6 +111,7 @@ pub(crate) enum Template {
 }
 
 pub(crate) struct BoundQuery {
+    pub(crate) layout: Option<StateLayout>,
     pub groups: Option<Arc<crate::execution::topn::GroupOrder>>,
     pub top: Option<Arc<crate::execution::topn::Order>>,
     pub(crate) rows: Option<RowSet>,
@@ -255,6 +259,7 @@ impl BoundQuery {
         };
         let mut fields = Fields::new(root);
         let mut measures = vec![];
+        let mut layout = None;
         let (input, output) = match query.emit {
             Emit::Project(expr) => {
                 vortex_ensure!(
@@ -312,20 +317,7 @@ impl BoundQuery {
                 {
                     query.filter = and_collect(query.filter.into_iter().chain([test]));
                 }
-                for req in &mut requests {
-                    if req.func().is::<Count>()
-                        && (req.top_field_ordinal().is_some()
-                            || req.input().is_some_and(|e| e.is::<Literal>()))
-                        && !req.input_dtype().is_nullable()
-                        && !req.input_dtype().is_float()
-                    {
-                        *req = AggRequest::row_count();
-                    }
-                }
-                vortex_ensure!(
-                    AccumulatorSet::expected_partial_dtypes(&requests).is_some(),
-                    "aggregate has no partial state"
-                );
+                layout = StateLayout::bind(&keys, &mut requests)?;
                 let mut masks = keys
                     .iter()
                     .flat_map(ScanMasks::referenced_field_masks)
@@ -360,6 +352,7 @@ impl BoundQuery {
         };
         Ok((
             Self {
+                layout,
                 top,
                 groups,
                 rows,

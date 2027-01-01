@@ -1,6 +1,6 @@
 use crate::plan::{AggregateFnVTableExt, ScalarFnVTableExt};
 use crate::plan::{BoundFieldExt, CanonicalFloatExtremum, FieldOrdinal, TotalOrderFloatExtremum};
-use vortex_array::aggregate_fn::combined::Combined;
+use vortex_array::aggregate_fn::combined::{BinaryCombined, Combined, CombinedOptions};
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::mean::Mean;
@@ -24,6 +24,7 @@ pub struct AggRequest {
     /// Any Vortex built-in or host custom `AggregateFnVTable`.
     func: AggregateFnRef,
     float_reassociation: bool,
+    children: Option<Box<[AggregateFnRef; 2]>>,
 }
 
 impl AggRequest {
@@ -45,6 +46,7 @@ impl AggRequest {
         Self {
             input: None,
             float_reassociation: false,
+            children: None,
             func: Count.bind(NumericalAggregateOpts::default()),
         }
     }
@@ -91,8 +93,43 @@ impl AggRequest {
         Self {
             input: Some(input),
             float_reassociation: false,
+            children: None,
             func,
         }
+    }
+
+    /// Bind a binary aggregate while retaining its children for state sharing.
+    #[must_use]
+    pub fn combined<T: BinaryCombined>(
+        input: BoundExpression,
+        combined: T,
+        options: CombinedOptions<T>,
+    ) -> Self {
+        let children = [
+            combined.left().bind(options.0.clone()),
+            combined.right().bind(options.1.clone()),
+        ];
+        let mut request = Self::expr(input, Combined(combined).bind(options));
+        request.children = Some(Box::new(children));
+        request
+    }
+
+    pub(crate) fn components(&self) -> Option<[Self; 2]> {
+        let input = self.input()?;
+        let funcs = if let Some(children) = &self.children {
+            (**children).clone()
+        } else {
+            let options = self.func.as_opt::<Combined<Mean>>()?;
+            [Sum.bind(options.0), Count.bind(options.1)]
+        };
+        Some(funcs.map(|func| {
+            let child = Self::expr(input.clone(), func);
+            if self.allows_float_reassociation() {
+                child.with_float_reassociation()
+            } else {
+                child
+            }
+        }))
     }
 
     /// Returns `true` iff this request is `COUNT(*)` (`self.input.is_none()`).
@@ -176,7 +213,8 @@ impl AggRequest {
     }
 
     pub(crate) fn with_input(&self, input: BoundExpression) -> Self {
-        let request = Self::expr(input, self.func.clone());
+        let mut request = self.clone();
+        request.input = Some(input);
         if self.allows_float_reassociation() {
             request.with_float_reassociation()
         } else {
