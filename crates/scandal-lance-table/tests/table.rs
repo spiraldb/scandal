@@ -170,6 +170,18 @@ fn manifest_lookup_and_shared_readers() -> Result<()> {
         plan.get(0)?;
     }
     assert_eq!(data.load(Ordering::Relaxed), 2);
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    for _ in 0..2 {
+        let query = Query {
+            rows: None,
+            filter: None,
+            emit: scandal::fields::Path::project(plan.dtype(), vec![])?,
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        let (_, count) = by_name(Path::new(root), Arc::clone(&plan), query, 0, &session)?;
+        assert_eq!(count, 2);
+    }
     assert_eq!(deletes.load(Ordering::Relaxed), 1);
     Ok(())
 }
