@@ -141,6 +141,34 @@ int main(int argc, char **argv) {
     ibsc_stats(h, stats, 4);
     assert(stats[3] && stats[3] < rows && projected_bytes == flat_bytes);
     ibsc_close(h);
+
+    // Both tuples share the first key. The second distinguishes empty phrases
+    // from nonempty ones. Each partial may independently emit either tuple.
+    const uint8_t tag[] = "int 17";
+    const uint8_t flag[] = "case eq col 12:SearchPhrase str 0: nullint int 23";
+    h = ibsc_open(session, argv[1], strlen(argv[1]));
+    assert(h && !ibsc_project(h, (const uint8_t *)"tag", 3, tag, sizeof(tag) - 1));
+    assert(!ibsc_project(h, (const uint8_t *)"flag", 4, flag, sizeof(flag) - 1));
+    assert(ibsc_group(h, 0) < 0);
+    assert(!ibsc_group(h, 1));
+    uint64_t empty_groups = 0, nonempty_groups = 0;
+    while ((n = ibsc_next(h, 1)) != 0) {
+        if (n == -2) continue;
+        assert(n == 1 && !ibsc_valid(h, 0, words, 1));
+        assert(!ibsc_ints(h, 0, values, 1) && values[0] == 17);
+        int32_t missing = ibsc_valid(h, 1, words, 1);
+        assert(missing >= 0);
+        if (missing) ++empty_groups;
+        else {
+            assert(!ibsc_ints(h, 1, values, 1) && values[0] == 23);
+            ++nonempty_groups;
+        }
+    }
+    assert(empty_groups && empty_groups <= rows - stats[3]);
+    assert(nonempty_groups && nonempty_groups <= stats[3]);
+    assert(empty_groups + nonempty_groups < rows);
+    ibsc_close(h);
+
     // Totals retain host slot numbers when only a derived value is needed.
     h = ibsc_open(session, argv[1], strlen(argv[1]));
     const uint8_t measure[] = "case eq col 12:SearchPhrase str 0: nullint bytes col 12:SearchPhrase";
