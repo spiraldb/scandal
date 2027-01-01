@@ -1,8 +1,10 @@
 # Iceblood host prototype
 
-This adapter targets a clean Iceblood 0.4.2 source tree on Linux. The patched CLI accepts `read_scandal(path)` and `read_scandal([path, ...])` for Parquet and Vortex files on local disk or simulated S3. The compatibility names `read_parquet` and `parquet_scan` use the same adapter. Iceblood asks ScanDAL for the first file’s schema and passes each file to ScanDAL for execution. Use files with the same schema and default file options. Explicit schemas and physical row or group numbers are unsupported.
+This adapter targets a clean Iceblood 0.4.2 source tree on Linux. The patched CLI accepts `read_scandal(path)` and `read_scandal([path, ...])` for Parquet and Vortex files on local disk or simulated S3. The compatibility names `read_parquet` and `parquet_scan` use the same adapter. Use files with the same schema and default file options. Explicit schemas and physical row or group numbers are unsupported.
 
-ScanDAL interprets the format and its metadata. The host supplies one synchronous reader per file and shares the session and memory budget across workers. It constructs ScanDAL C requests with Vortex expressions, including a live text cutoff. The Rust code in `scandal-iceblood` owns the protobufs and consumes wide scalar results. Iceblood retains the final sort, group merge and any residual checks.
+Iceblood’s query planner sees one opaque ScanDAL relation. The adapter expands globs and preserves each occurrence of a repeated path. At binding it asks ScanDAL for the first file’s schema and row count. It estimates the relation size by multiplying that count, with a minimum of one, by the number of file occurrences. This estimate can be inaccurate when files differ in size. Execution reopens the first file.
+
+ScanDAL interprets the format and its metadata. The adapter shares the session and memory budget across workers. It uses local file reads or drives libcurl on the calling worker for simulated S3. It constructs ScanDAL C requests with Vortex expressions, including a live text cutoff. The Rust code in `scandal-iceblood` owns the protobufs and consumes wide scalar results. Iceblood retains the final sort, group merge and any residual checks.
 
 For physical integer projections the adapter borrows decoded 8-, 16- and 32-bit pages until the last host slice. It widens signed and unsigned values directly into Iceblood’s 64-bit destination and slices validity separately. The public vector exporter supplies these integers as signed 64-bit values.
 
@@ -12,7 +14,11 @@ The adapter matches expressions from the parent down. A host operation can consu
 
 The matcher projects integer and Boolean results over flat columns. It handles comparisons, Boolean logic, null tests, literal `IN` lists, integer casts, and integer or Boolean `CASE` and `COALESCE`. Addition, subtraction and multiplication require operands whose ranges the adapter can bound to avoid overflow. Text operations include byte length and searches with a literal needle (`STRPOS`, contains, prefix and suffix). The matcher accepts simple `LIKE` patterns with optional leading and trailing percent signs. Character length, nested fields and computed text results stay in Iceblood.
 
-Iceblood accepts per-file totals for ungrouped row counts, column counts and signed integer sums when ScanDAL enforces every filter exactly. For `SELECT SUM("SearchEngineID") FROM hits WHERE "SearchPhrase" <> ''`, ScanDAL filters the phrases without exporting them. Each file contributes its qualifying row count and a non-NULL count for each measure. A sum with no non-NULL inputs remains NULL. Computed inputs such as `SUM(STRLEN(s))` can also supply totals. Shared scans, joins, residual checks, per-row validation, scan limits, row selections and deletes rule out this path.
+Iceblood accepts ungrouped totals for row counts, column counts and signed integer sums, minima and maxima when ScanDAL enforces every filter exactly. For `SELECT SUM("SearchEngineID") FROM hits WHERE "SearchPhrase" <> ''`, ScanDAL filters the phrases without exporting them. Each scan contributes its qualifying row count and a non-NULL count for each measure. A sum with no non-NULL inputs remains NULL. Computed inputs such as `SUM(STRLEN(s))` can also supply totals. Shared scans, joins, residual checks, per-row validation, scan limits, row selections and deletes rule out this path.
+
+For eligible totals over two or more simulated S3 files, one worker submits the full listing to ScanDAL. The adapter opens every occurrence eagerly, including duplicates, and resolves all file plans before scanning their union. The host’s connection limit bounds concurrent requests. A malformed file fails the listing. Local files, mixed storage, grouped queries, ordered delivery and requests for file positions or row subsets use separate file scans.
+
+Each simulated S3 open requests the suffix length chosen by ScanDAL. The adapter requires HTTP 206, obtains the object size from `Content-Range`, checks the exact range and body length, and supplies the bytes to ScanDAL. This also handles objects shorter than the requested suffix. An unknown total size fails the open. No HEAD request is needed.
 
 For direct integer and text grouping keys, Iceblood’s weighted sink accepts partial groups when it can merge them without checking individual rows. ScanDAL groups the complete projected tuple and appends its row count as a weight. For `SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase`, Iceblood adds the weights for each pair across batches and files. Every fetched column must supply a grouping key. A sum over a separate measure, a shared scan, a residual filter or a distinct aggregate rules out weighted tuple delivery.
 
@@ -24,7 +30,7 @@ When the sink confirms that dropping identical input rows preserves the result, 
 
 Shared sinks, position requests, scan ordering, limits and row subsets rule out partial DISTINCT. Adding `COUNT(*)` also requires preserving multiplicity. When no aggregate delivery applies, ScanDAL emits ordinary rows.
 
-ScanDAL can prove counts from metadata. With `SCANDAL_TRACE=1`, each completed totals request reports qualifying rows in `total_rows`, including zero, with `batches=0` and `rows=0`. The CLI’s `--stats` output counts ScanDAL file scans in `scandal_files`, including those answered from metadata.
+ScanDAL can prove counts from metadata. With `SCANDAL_TRACE=1`, each completed totals request reports qualifying rows in `total_rows`, including zero, with `batches=0` and `rows=0`. The CLI’s `--stats` output counts file occurrences in `scandal_files`, including those answered from metadata. A listing emits one totals trace for the whole relation.
 
 ## Build and verify
 
@@ -37,6 +43,13 @@ adapter=crates/scandal-c/iceblood
 (cd "$IB_WORK" && blood pkg fetch && blood build iceblood.main --release --symbols -o iceblood-scandal)
 export LD_LIBRARY_PATH="$IB_WORK/pkg/objstore/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python3 -B "$adapter/check.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal" "$HITS" --workers 8 --full
+```
+
+For an S3-enabled build, run both loopback checks. The first checks range responses and transport errors. The second creates small Parquet files with native Iceblood and verifies one listing scan, duplicate paths, count and sum results, zero HEAD requests and failure on a malformed later file.
+
+```sh
+python3 -B "$adapter/remote_smoke.py" "$IB_WORK/pkg/objstore/lib/libibscan.so"
+python3 -B "$adapter/listing_smoke.py" "$IB_NATIVE" "$IB_WORK/iceblood-scandal"
 ```
 
 The correctness check compares CLI output byte for byte and inspects trace counters. With `SCANDAL_TRACE=1`, the check matches `project=` and `filter=` records against the requested expression trees. For example, C27 must request `project=bytes col 3:URL` once per scan and deliver one expression result per exported row, counted by `expression_rows`. Small Parquet fixtures check nullable Booleans and strings, multibyte text, long values, nested calls, shared inputs, aggregate arguments and equality in both the projection and the filter. The filter check also counts rows crossing into Iceblood.
@@ -64,7 +77,7 @@ python3 -B "$adapter/clickbench.py" report benchmarks/iceblood.json > docs/refer
 
 The published run used Iceblood 0.4.2 with eight workers on eight cores on 2027-01-01. Supply the measurement date and both revisions for a new run. The archive keeps configuration and answer hashes, timings, scan counts and request counters. It omits local paths and reduces error messages to failure categories. Use `report "$results"` to inspect a run directly.
 
-The driver starts the shared loopback simulator, sets `AWS_ENDPOINT_URL` and test credentials for native Iceblood, and sets `SCANDAL_S3_ENDPOINT` for the adapter. The shim supports this unsigned loopback service only. Each request incurs 30 ms latency and each transfer is limited to 100 MiB/s. The adapter opens the first file for its schema and again for execution. Each remote open issues a HEAD request. The simulator records GETs, HEADs and requested bytes before sending data. This includes full ranges for requests that native Iceblood cancels early.
+The driver starts the shared loopback simulator, sets `AWS_ENDPOINT_URL` and test credentials for native Iceblood, and sets `SCANDAL_S3_ENDPOINT` for the adapter. The shim supports this unsigned loopback service only. Each request incurs 30 ms latency and each transfer is limited to 100 MiB/s. The simulator records GETs, HEADs and requested bytes before sending data. This includes full ranges for requests that native Iceblood cancels early.
 
 Each of C0 through C42 runs three times per reader and storage system in fresh processes. The driver rotates native Parquet, ScanDAL Parquet and ScanDAL Vortex, using explicit lists of 100 files with the shared `read_parquet` spelling. It uses the benchmark SQL ordering and translates `OCTET_LENGTH` to `STRLEN`. Both speedups use native Parquet as the baseline. Iceblood has no native Vortex reader, so the Vortex comparison changes both reader and format. The report gives median query wall time and process CPU time, including process startup in CPU. Ordered CSV data must match across all nine samples per query and storage system for inclusion in geometric means. Header or formatting differences appear separately. C24 can return different phrases tied on event time. Its output omits the timestamp, so unresolved differences remain excluded.
 
