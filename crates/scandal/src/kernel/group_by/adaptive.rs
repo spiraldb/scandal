@@ -301,9 +301,7 @@ pub(super) fn bitmap_runs(
         .iter()
         .map(|key| {
             let prim = key.as_::<Primitive>().into_owned();
-            match_each_integer_ptype!(prim.ptype(), |T| {
-                run_ends(prim.as_slice::<T>(), n, ctx)
-            })
+            match_each_integer_ptype!(prim.ptype(), |T| { run_ends(prim.as_slice::<T>(), n, ctx) })
         })
         .reduce(|a, b| a | b)
         .expect("at least one grouping key");
