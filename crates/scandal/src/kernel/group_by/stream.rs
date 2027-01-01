@@ -20,6 +20,9 @@ pub(super) fn shape<T: Copy + Ord>(
     value: impl Fn(usize) -> T,
 ) -> Shape {
     let states = aggs.len();
+    if n <= 1 {
+        return Shape::Singles;
+    }
     let mut sample = [value(0); SAMPLE];
     let len = n.min(SAMPLE);
     let mut equal = 0;
@@ -36,7 +39,18 @@ pub(super) fn shape<T: Copy + Ord>(
     if equal > 0 && (sample.is_sorted() || sample.iter().rev().is_sorted()) {
         return Shape::Runs;
     }
-    if equal * 2 >= len {
+    // Row zero starts a run unconditionally. Project transitions only
+    // from samples that have a preceding row.
+    let interior = len - 1;
+    let changes = (n - 1) as u128 * (interior - equal) as u128 / interior as u128;
+    let runs = 1 + changes as usize;
+    let counts_only = aggs.iter().all(AggRequest::is_row_count);
+    let prefer_runs = if counts_only {
+        adaptive::pays(n, runs, keys, states)
+    } else {
+        equal * 2 >= len
+    };
+    if prefer_runs {
         // Keep one observation per sampled run before counting recurrences.
         let mut sampled = 1;
         for i in 1..len {
@@ -58,14 +72,10 @@ pub(super) fn shape<T: Copy + Ord>(
         }
         // We price hashing against bitmap filtering for keys and row counts.
         // Ordered measures may require a single state per recurring key.
-        if !aggs.iter().all(AggRequest::is_row_count) {
+        if !counts_only {
             return Shape::RepeatedRuns;
         }
-        // Row zero starts a run unconditionally. A recurrence guarantees
-        // at least one interior sample from which to estimate transitions.
-        let interior = len - 1;
-        let changes = (n - 1) as u128 * (interior - equal) as u128 / interior as u128;
-        let runs = (1 + changes as usize).max(sampled);
+        let runs = runs.max(sampled);
         // Good–Turing estimates the chance of a new key in the next run
         // by the fraction of sampled runs whose key appeared only once.
         let fresh = (runs - sampled) as u128 * singletons as u128 / sampled as u128;
