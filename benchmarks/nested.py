@@ -1,4 +1,4 @@
-"""Build standalone development inputs for sql/nested.sql with Python DuckDB."""
+"""Build standalone inputs for sql/nested.sql with Python DuckDB."""
 import argparse
 from pathlib import Path
 
@@ -19,7 +19,7 @@ ORDERS = """
            ) ORDER BY l_linenumber) AS lines
     FROM read_parquet(?) AS orders
     JOIN read_parquet(?) AS lineitem ON l_orderkey = o_orderkey
-    WHERE o_orderkey <= ?
+    WHERE o_orderkey BETWEEN ? AND ?
     GROUP BY o_orderkey, o_orderpriority
     ORDER BY o_orderkey
 """
@@ -65,23 +65,41 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--tpch", type=Path, help="directory containing flat Parquet shards")
-    parser.add_argument("--max-orderkey", type=int, default=3_750_000)
+    orders = parser.add_mutually_exclusive_group()
+    orders.add_argument("--max-orderkey", type=int, default=3_750_000)
+    orders.add_argument("--full-tpch", action="store_true",
+                        help="nest all orders, writing one file per input orders shard")
     parser.add_argument("--events", nargs="+", help="hourly GH Archive .json.gz files")
     args = parser.parse_args()
+    if args.full_tpch and not args.tpch:
+        parser.error("--full-tpch requires --tpch")
     folder = args.output / "parquet"
-    folder.mkdir(parents=True, exist_ok=True)
     with duckdb.connect() as db:
         db.execute("SET threads = 2")
         db.execute("SET temp_directory = ?", [str(args.output / "tmp")])
 
         def write(name, sql, *params):
             path = folder / f"{name}.parquet"
+            path.parent.mkdir(parents=True, exist_ok=True)
             db.sql(sql, params=params).write_parquet(str(path), compression="zstd")
 
         write("ragged", RAGGED)
         if args.tpch:
-            write("order_lines", ORDERS, str(args.tpch / "**/orders.parquet"),
-                  str(args.tpch / "**/lineitem.parquet"), args.max_orderkey)
+            lines = str(args.tpch / "**/lineitem.parquet")
+            if args.full_tpch:
+                shards = sorted(args.tpch.rglob("orders.parquet"))
+                if not shards:
+                    parser.error("no orders.parquet files found under --tpch")
+                for i, shard in enumerate(shards):
+                    # Bound the scan of all lineitem files even if the two tables
+                    # have different shard boundaries.
+                    lo, hi = db.read_parquet(str(shard)).aggregate(
+                        "min(o_orderkey), max(o_orderkey)"
+                    ).fetchall()[0]
+                    write(f"{i:02}/order_lines", ORDERS, str(shard), lines, lo, hi)
+            else:
+                write("order_lines", ORDERS, str(args.tpch / "**/orders.parquet"),
+                      lines, 1, args.max_orderkey)
         if args.events:
             write("events", EVENTS, args.events)
 

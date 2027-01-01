@@ -123,7 +123,7 @@ positions. U1 and U5 each return 415,100,000 rows. The DuckDB checker used by
 
 ### Short lists, unequal lengths and nested events
 
-[nested.sql](sql/nested.sql) is a standalone development suite. Build the
+[nested.sql](sql/nested.sql) is a standalone suite. Build the
 inputs with [nested.py](nested.py) and Python DuckDB. The example uses the
 flat SF10 Parquet shards from above and four hours of public
 [GH Archive](https://www.gharchive.org/) events.
@@ -149,11 +149,47 @@ to skip its table. The generator always writes `ragged`.
 | N6–N7 | `events` | Can a filter on a nested field or an expansion of pull request labels skip the sibling commit records? |
 
 Each order contains its one to seven lines in line number order. The default
-`--max-orderkey 3750000` selects a prefix by key regardless of shard boundaries.
-Check N1 and N2
-against the count and total quantity in flat `lineitem` with the same key
-bound. N3 derives from [TPC-H](https://www.tpc.org/tpch/) Q12. These are
-development measurements on a subset of the data.
+`--max-orderkey 3750000` selects a development subset by key across all shards.
+
+Generate the full SF10 inputs for N1–N3 in a fresh directory.
+
+```sh
+python3 benchmarks/nested.py data/nested-sf10 --tpch data/tpch/parquet --full-tpch
+```
+
+Register all `data/nested-sf10/parquet/*/order_lines.parquet` files together
+as `order_lines`. The generator writes one file per input `orders` shard,
+joining by key across all `lineitem` files. With the SF10 inputs above this
+gives 16 files of 937,500 orders each. Follow [the conversion steps](#convert-the-same-files)
+with `data/nested-sf10` in place of `data/tpch` for Vortex.
+
+Check N1 and N2 against the count and total quantity in flat `lineitem`,
+applying the same order key bound for a subset. For the full dataset, check N3
+against [TPC-H Q12](sql/tpch.json) (entry `T12`) on the flat tables.
+
+| Query | Expected SF10 rows in SELECT order |
+| --- | --- |
+| N1 | 59986052 |
+| N2 | 1529738036 |
+| N3 | MAIL, 62071, 93045 |
+| N3 | SHIP, 62426, 93261 |
+
+Run the full nested comparison with GNU time (`/usr/bin/time`) on Linux.
+Build the readers with `python3 benchmarks/build.py upstream` first. Pick eight
+physical cores on this machine and use a fresh file for the samples.
+
+```sh
+for host in duckdb datafusion; do
+  for fmt in parquet vortex; do
+    taskset -c 0-7 python3 benchmarks/nested_run.py --data data/nested-sf10 \
+      --host "$host" --format "$fmt" --workers 8 --reps 10 || exit 1
+  done
+done > nested-sf10.jsonl
+```
+
+The runner warms the files, checks a warm-up pair, then alternates both
+readers on each query. Each JSON line contains one measured run. Verify the
+scale, revision and machine before publishing results.
 
 In `ragged`, one parent in 1,024 has 4,096 samples. The others have at most
 three. N4 has separate rows for null lengths and zero lengths, each with
