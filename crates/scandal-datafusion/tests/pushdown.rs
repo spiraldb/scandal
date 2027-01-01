@@ -613,7 +613,12 @@ mod stats;
 async fn tuple_join_probes_literal_pairs_inside_the_scan() {
     let dir = TempDir::new().unwrap();
     let (paths, _) = write_probe_files(&dir, 1, 4_000);
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let state = register_rules(
+        SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_target_partitions(1))
+            .with_default_features(),
+    );
+    let ctx = SessionContext::new_with_state(state.build());
     let probe = ScandalTable::open(paths, scandal_formats::defaults())
         .await
         .unwrap();

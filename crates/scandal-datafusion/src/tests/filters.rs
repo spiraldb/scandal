@@ -5,15 +5,14 @@ async fn physical_filter_and_skip_count_only_survivors() -> datafusion::common::
     let dir = TempDir::new()?;
     let table = export_table(&dir).await;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
-    let scan = Arc::new(ScandalExec::try_new(
-        table.clone(),
-        vec![0],
-        vec![],
-        None,
-        4,
-    )?);
+    let plain = table.scan(&ctx.state(), None, &[], None).await?;
+    let state = crate::register_rules(SessionStateBuilder::new_from_existing(ctx.state())).build();
+    let scan = table.scan(&state, None, &[], None).await?;
     let schema = scan.schema();
     let predicate = binary(col("b", &schema)?, Operator::Gt, lit(69995i64), &schema)?;
+    let plan = Arc::new(FilterExecBuilder::new(Arc::clone(&predicate), plain).build()?);
+    let retained = FilterPushdown::new().optimize(plan, &ConfigOptions::default())?;
+    assert!(!retained.is::<ScandalExec>(), "{retained:?}");
     let plan = Arc::new(FilterExecBuilder::new(predicate, scan).build()?);
     let pushed = FilterPushdown::new().optimize(plan, &ConfigOptions::default())?;
     assert!(pushed.is::<ScandalExec>(), "{pushed:?}");

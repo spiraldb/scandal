@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::catalog::TableProvider;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::collect;
@@ -526,8 +527,7 @@ async fn dynamic_filters_are_not_duplicated_or_kept_with_topn() -> datafusion::c
     let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
     let config = ConfigOptions::default();
 
-    let scan: Arc<dyn ExecutionPlan> =
-        Arc::new(ScandalExec::try_new(table, vec![0], vec![], None, 1)?);
+    let scan = table.scan(&state, None, &[], None).await?;
     let schema = scan.schema();
     let b = col("b", &schema)?;
     let dyn_expr: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
@@ -647,7 +647,8 @@ async fn sources_partition_zones_precede_discovery() {
         std::fs::create_dir(&folder).unwrap();
         std::fs::hard_link(&source, folder.join("part.parquet")).unwrap();
     }
-    let ctx = SessionContext::new();
+    let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
+    let ctx = SessionContext::new_with_state(state);
     let pattern = format!("{}/*/*.parquet", dir.path().display());
     let table = ScandalTable::open_partitioned(
         &ctx.state(),
@@ -659,8 +660,10 @@ async fn sources_partition_zones_precede_discovery() {
     .await
     .unwrap();
     let files = Arc::clone(&table.0.files);
-    let scan: Arc<dyn ExecutionPlan> =
-        Arc::new(ScandalExec::try_new(table.clone(), vec![0, 1], vec![], None, 1).unwrap());
+    let scan = table
+        .scan(&ctx.state(), Some(&[0, 1]), &[], None)
+        .await
+        .unwrap();
     let schema = scan.schema();
     let part = col("part", &schema).unwrap();
     let hint = Arc::new(DynamicFilterPhysicalExpr::new(

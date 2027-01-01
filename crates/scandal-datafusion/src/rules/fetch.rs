@@ -3,10 +3,12 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use datafusion::catalog::Session;
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_plan::ExecutionPlan;
 #[expect(deprecated, reason = "DF56 still supports plans with this operator")]
 use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
@@ -23,6 +25,22 @@ impl RestoreFetch {
     /// Protect fused fetches above a ScanDAL scan.
     pub const fn with_scan(scan: fn(&dyn ExecutionPlan) -> bool) -> Self {
         Self(scan)
+    }
+
+    // A custom session can replace or reorder individual optimizer passes.
+    // A guard before the pre-pass alone cannot protect runtime filters.
+    pub(crate) fn guards(session: &dyn Session) -> bool {
+        let rules = session.physical_optimizers();
+        let mut guarded = false;
+        for (i, rule) in rules.iter().enumerate() {
+            if (rule.as_ref() as &dyn Any).is::<FilterPushdown>() {
+                if i == 0 || !(rules[i - 1].as_ref() as &dyn Any).is::<Self>() {
+                    return false;
+                }
+                guarded = true;
+            }
+        }
+        guarded
     }
 
     // These DF56 operators forward incoming filters even with fetch set. SortExec already

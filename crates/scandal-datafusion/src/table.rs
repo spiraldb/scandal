@@ -29,6 +29,7 @@ use crate::exec::ScandalExec;
 use crate::files::Selection;
 use crate::files::{Files, Location};
 use crate::lookup::Deferred;
+use crate::rules::fetch::RestoreFetch;
 use crate::sources::{Input, expand};
 use crate::{Formats, to_df};
 
@@ -474,6 +475,7 @@ impl TableProvider for ScandalTable {
             limit,
             state.config().target_partitions(),
         )?;
+        scan.fetch_guarded = RestoreFetch::guards(state);
         scan.addresses = rows;
         Ok(ScanResult::new(scan.with_skip(skip)))
     }

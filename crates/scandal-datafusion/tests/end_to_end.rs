@@ -309,19 +309,19 @@ async fn work_moves_into_the_scan() {
         (
             "SELECT b FROM t WHERE a > 5 AND s = 's1' LIMIT 3",
             "[b]",
-            r#"filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
+            Some(r#"filters=[($.a > 5i64), ($.s = "s1")], limit=3"#),
             None,
         ),
         (
             "SELECT b FROM t WHERE a > 5 AND md5(s) < '8' LIMIT 3",
             "[b, s]",
-            "filters=[($.a > 5i64)]",
+            Some("filters=[($.a > 5i64)]"),
             Some("FilterExec: md5"),
         ),
         (
             "SELECT b FROM t ORDER BY a DESC LIMIT 3",
             "[a, b]",
-            "dynamic=[DynamicFilter [ empty ]]",
+            None,
             Some("TopK(fetch=3)"),
         ),
     ] {
@@ -335,13 +335,10 @@ async fn work_moves_into_the_scan() {
         let text = displayable(plan.as_ref()).indent(false).to_string();
         let scan = text.lines().last().unwrap().trim();
         assert!(scan.starts_with("ScandalExec:"), "{text}");
-        for detail in [
-            "partitions=1",
-            &format!("projection={projection}"),
-            predicate,
-        ] {
-            assert!(scan.contains(detail), "missing {detail} in {text}");
-        }
+        assert!(!scan.contains("dynamic=["), "{text}");
+        assert!(scan.contains("partitions=1"), "{text}");
+        assert!(scan.contains(&format!("projection={projection}")), "{text}");
+        assert!(predicate.is_none_or(|p| scan.contains(p)), "{text}");
         assert_eq!(
             above.is_some(),
             text.contains("FilterExec") || text.contains("SortExec"),
@@ -349,6 +346,34 @@ async fn work_moves_into_the_scan() {
         );
         assert!(above.is_none_or(|above| text.contains(above)), "{text}");
     }
+}
+
+#[tokio::test]
+async fn outer_filter_cannot_cross_a_fused_fetch() -> datafusion::common::Result<()> {
+    // md5 keeps a FilterExec above the scan. Only the second row group
+    // contains the join key, well beyond the first three matching rows.
+    let (_dir, ctx, _) = contexts(1, 40_000, 1).await;
+    let inner = "SELECT a FROM t WHERE md5(s) <> '' LIMIT 3";
+    assert_eq!(
+        text(&ctx, inner).await,
+        text(&ctx, "SELECT * FROM (VALUES (0), (1), (2)) AS p(a)").await
+    );
+    let sql = format!("SELECT a FROM (VALUES (30000)) b(k) JOIN ({inner}) p ON k = a");
+    let state =
+        scandal_datafusion::register_rules(SessionStateBuilder::new_from_existing(ctx.state()));
+    for ctx in [ctx, SessionContext::new_with_state(state.build())] {
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let text = displayable(plan.as_ref()).indent(false).to_string();
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert!(batches.iter().all(|batch| batch.num_rows() == 0), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.contains("FilterExec") && line.contains("fetch=3")),
+            "{text}"
+        );
+        assert!(!text.contains("dynamic=["), "{text}");
+    }
+    Ok(())
 }
 
 /// The second filter fails on rows that the first one rejects. DataFusion on its own fails here too.
