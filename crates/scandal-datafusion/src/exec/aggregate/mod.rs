@@ -47,11 +47,8 @@ pub enum ScandalAggExpr {
         /// Unprojected table column index.
         col: FieldOrdinal,
     },
-    /// Distinct Int64 values for a list-state accumulator in partial mode.
-    DistinctInt64 {
-        /// Unprojected table column index.
-        col: FieldOrdinal,
-    },
+    /// One set of non-null Int64 expression values per scalar partial.
+    DistinctInt64 { expr: Expression },
     /// Local key whose values feed the host's final DISTINCT union.
     DistinctKey { expr: Expression },
     /// `COUNT(expr)` over an arbitrary non-distinct scalar expression.
@@ -142,15 +139,15 @@ impl ScandalAggExpr {
                     "a DISTINCT key must be bound with the grouping keys".into(),
                 ));
             }
-            Self::DistinctInt64 { col } => {
-                out.push(
-                    AggRequest::top_field(
-                        root_dtype,
-                        *col,
-                        DistinctCount.bind(AggregateEmptyOptions),
-                    )
-                    .map_err(to_df)?,
-                );
+            Self::DistinctInt64 { expr } => {
+                let bound = expr
+                    .bind(root_dtype)
+                    .and_then(|b| b.optimize_recursive())
+                    .map_err(to_df)?;
+                out.push(AggRequest::expr(
+                    bound,
+                    DistinctCount.bind(AggregateEmptyOptions),
+                ));
             }
             Self::CountCol { col } => {
                 out.push(
@@ -435,7 +432,10 @@ impl ScandalAggExpr {
     /// state. Wrapping SUM already emits DataFusion's nullable integer state.
     pub(crate) fn supports_streaming_partial(&self) -> bool {
         match self {
-            Self::DistinctInt64 { .. } | Self::CountStar | Self::CountCol { .. } => true,
+            Self::DistinctInt64 { .. }
+            | Self::CountStar
+            | Self::CountCol { .. }
+            | Self::CountExpr { .. } => true,
             Self::Min { data_type, .. } | Self::Max { data_type, .. } => data_type.is_integer(),
             Self::Sum { data_type, .. } => matches!(data_type, DataType::Int64 | DataType::UInt64),
             _ => false,

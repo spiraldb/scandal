@@ -722,7 +722,7 @@ async fn reductions_keep_their_input_domain() {
             ),
             (
                 "SELECT count(DISTINCT a+b), count(*), count(DISTINCT b) FROM t",
-                "emit=group_by",
+                "emit=aggregate",
             ),
             (
                 "SELECT count(DISTINCT s), sum(a), count(b) FROM t",
