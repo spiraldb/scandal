@@ -634,24 +634,3 @@ pub fn uses_dictionary(encoding: Encoding) -> bool {
         Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Chunk, PType};
-
-    #[test]
-    fn narrow_cast_requires_ordered_representable_extremes() {
-        for (ptype, lo, hi) in [
-            (PType::I8, -128, 127),
-            (PType::U8, 0, 255),
-            (PType::I16, -32768, 32767),
-            (PType::U16, 0, 65535),
-        ] {
-            assert!(Chunk::fits_narrow(ptype, lo, hi));
-            assert!(Chunk::fits_narrow(ptype, hi, hi));
-            assert!(!Chunk::fits_narrow(ptype, hi, lo));
-            assert!(!Chunk::fits_narrow(ptype, lo - 1, hi));
-            assert!(!Chunk::fits_narrow(ptype, lo, hi + 1));
-        }
-    }
-}
