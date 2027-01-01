@@ -23,7 +23,7 @@ enum Wanted {
 #[derive(Default)]
 struct Builder {
     names: Vec<String>,
-    counted: Vec<bool>,
+    measures: Vec<i32>,
     rows_only: bool,
     projections: Vec<Vec<u8>>,
     filters: Vec<Filter>,
@@ -34,7 +34,15 @@ struct Builder {
     dtype: Option<DType>,
     dynamic: *mut scandal_dynamic,
     merger: *mut scandal_merger,
-    sums: Vec<(i128, u64)>,
+    results: Vec<Partial>,
+}
+
+#[derive(Clone, Default)]
+struct Partial {
+    sum: i128,
+    count: u64,
+    min: i64,
+    max: i64,
 }
 
 impl Drop for Builder {
@@ -85,7 +93,7 @@ unsafe extern "C" fn ibq_project(
         // SAFETY: local.c lends the name bytes for this call.
         let name = std::str::from_utf8(unsafe { slice(p, len) }).map_err(|e| vortex_err!("{e}"))?;
         b.names.push(name.to_owned());
-        b.counted.push(false);
+        b.measures.push(1);
         // SAFETY: the host lends the descriptor for this call.
         b.projections.push(unsafe { slice(expr, n) }.to_vec());
         Ok(0)
@@ -149,17 +157,20 @@ impl Builder {
             return false;
         }
         self.values(schema).is_ok_and(|values| {
-            values.iter().zip(&self.counted).all(|(value, count)| {
-                *count || value.return_dtype(schema).is_ok_and(|t| t.is_signed_int())
+            values.iter().zip(&self.measures).all(|(value, flags)| {
+                *flags == 0 || value.return_dtype(schema).is_ok_and(|t| t.is_signed_int())
             })
         })
     }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn ibq_count_only(b: &mut Builder, i: usize) -> i32 {
-    if let Some(slot) = b.counted.get_mut(i) {
-        *slot = true;
+extern "C" fn ibq_measures(b: &mut Builder, i: usize, flags: i32) -> i32 {
+    if flags & !7 != 0 || b.dtype.is_some() {
+        return -1;
+    }
+    if let Some(slot) = b.measures.get_mut(i) {
+        *slot = flags;
         0
     } else {
         -1
@@ -271,12 +282,22 @@ extern "C" fn ibq_finish(b: &mut Builder, whole: &mut u64) -> i32 {
     run(-1, || b.finish(whole).map(|()| 0))
 }
 #[unsafe(no_mangle)]
-extern "C" fn ibq_sum(b: &Builder, i: usize, hi: &mut i64, lo: &mut u64, count: &mut u64) -> i32 {
-    let Some(&(v, n)) = b.sums.get(i) else {
+extern "C" fn ibq_total(
+    b: &Builder,
+    i: usize,
+    hi: &mut i64,
+    lo: &mut u64,
+    count: &mut u64,
+    min: &mut i64,
+    max: &mut i64,
+) -> i32 {
+    let Some(result) = b.results.get(i) else {
         return -1;
     };
-    *count = n;
-    let bytes = v.to_le_bytes();
+    *count = result.count;
+    *min = result.min;
+    *max = result.max;
+    let bytes = result.sum.to_le_bytes();
     let (words, _) = bytes.as_chunks::<8>();
     *lo = u64::from_le_bytes(words[0]);
     *hi = i64::from_le_bytes(words[1]);
@@ -285,7 +306,7 @@ extern "C" fn ibq_sum(b: &Builder, i: usize, hi: &mut i64, lo: &mut u64, count: 
 
 #[cfg(test)]
 mod tests {
-    use super::{Builder, ibq_count_only};
+    use super::{Builder, ibq_measures};
     use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
 
     #[test]
@@ -300,9 +321,9 @@ mod tests {
         let mut request = Builder::default();
         request.names.extend(["a".to_owned(), "b".to_owned()]);
         request.projections.extend([vec![], vec![]]);
-        request.counted.extend([false, false]);
+        request.measures.extend([1, 1]);
         assert!(!request.can_sum(&schema, false));
-        assert_eq!(ibq_count_only(&mut request, 1), 0);
+        assert_eq!(ibq_measures(&mut request, 1, 0), 0);
         assert!(request.can_sum(&schema, false));
     }
 }

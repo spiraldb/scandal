@@ -111,13 +111,18 @@ int main(int argc, char **argv) {
     int64_t users[3];
     char *phrases[3];
     size_t found = 0;
+    int64_t min, max, smallest = INT64_MAX, largest = INT64_MIN;
     __int128 expected = 0;
     while ((n = ibsc_next(h, 127)) != 0) {
         if (n == -2) continue;
         assert(n > 0);
         assert(!ibsc_ints(h, 0, values, 127));
         assert(!ibsc_whole(h)); // Mixed projections always use ordinary slices.
-        for (int64_t i = 0; i < n; ++i) expected += values[i];
+        for (int64_t i = 0; i < n; ++i) {
+            expected += values[i];
+            if (values[i] < smallest) smallest = values[i];
+            if (values[i] > largest) largest = values[i];
+        }
         int64_t bytes = ibsc_text(h, 1, ends, 127);
         assert(bytes >= 0 && ends[n-1] == (uint64_t)bytes);
         for (int j = 1; j < n; j++) assert(ends[j-1] <= ends[j]);
@@ -219,9 +224,9 @@ int main(int argc, char **argv) {
     while ((n = ibsc_next(h, 127)) == -2) {}
     int64_t hi;
     uint64_t lo, valid_rows;
-    assert(n == -4 && !ibsc_sum(h, 0, &hi, &lo, &valid_rows));
+    assert(n == -4 && !ibsc_total(h, 0, &hi, &lo, &valid_rows, &min, &max));
     assert(!hi && !lo && !valid_rows);
-    assert(!ibsc_sum(h, 1, &hi, &lo, &valid_rows));
+    assert(!ibsc_total(h, 1, &hi, &lo, &valid_rows, &min, &max));
     assert(!hi && lo == flat_bytes && valid_rows == stats[3]);
     ibsc_close(h);
 
@@ -235,7 +240,7 @@ int main(int argc, char **argv) {
     for (int none = 0; none <= 1; ++none) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
         assert(h && !ibsc_project(h, (const uint8_t *)"flag", 4, nullable, sizeof(nullable) - 1));
-        assert(!ibsc_count_only(h, 0));
+        assert(!ibsc_measures(h, 0, 0));
         assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, (const uint8_t *)"skip", 4));
         assert(!ibsc_project(h, (const uint8_t *)"size", 4, projection, sizeof(projection) - 1));
         assert(!ibsc_filter(h, filter, sizeof(filter) - 1));
@@ -246,10 +251,10 @@ int main(int argc, char **argv) {
         while ((n = ibsc_next(h, 127)) == -2) {}
         assert(n == (none ? 0 : -4) && ibsc_whole(h) == (none ? 0 : survivors));
         for (size_t i = 0; i < 2; ++i) {
-            assert(!ibsc_sum(h, i, &hi, &lo, &valid_rows));
+            assert(!ibsc_total(h, i, &hi, &lo, &valid_rows, &min, &max));
             assert(!hi && !lo && !valid_rows);
         }
-        assert(!ibsc_sum(h, 2, &hi, &lo, &valid_rows));
+        assert(!ibsc_total(h, 2, &hi, &lo, &valid_rows, &min, &max));
         assert(!hi && lo == (none ? 0 : flat_bytes + survivors));
         assert(valid_rows == (none ? 0 : survivors));
         assert(!ibsc_next(h, 127) && !h->stats.rows);
@@ -301,7 +306,7 @@ int main(int argc, char **argv) {
             assert(n == (expected_count ? -4 : 0));
             assert(ibsc_whole(h) == expected_count && h->total_rows == expected_count);
             if (mode == PHRASE_INPUT) {
-                assert(!ibsc_sum(h, 0, &hi, &lo, &valid_rows));
+                assert(!ibsc_total(h, 0, &hi, &lo, &valid_rows, &min, &max));
                 assert(!hi && !lo && !valid_rows);
             }
             assert(!ibsc_next(h, 127));
@@ -454,6 +459,7 @@ int main(int argc, char **argv) {
     for (int mode = 0; mode < 3; ++mode) {
         h = ibsc_open(session, argv[1], strlen(argv[1]));
         assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
+        if (mode == 2) assert(!ibsc_measures(h, 0, 7));
         if (mode) assert(!ibsc_request(h, 0));
         __int128 actual = 0;
         int offers = 0;
@@ -465,7 +471,8 @@ int main(int argc, char **argv) {
             } else if (n == -4) {
                 int64_t high;
                 uint64_t low, valid;
-                assert(mode == 2 && !ibsc_sum(h, 0, &high, &low, &valid) && valid == rows);
+                assert(mode == 2 && !ibsc_total(h, 0, &high, &low, &valid, &min, &max) && valid == rows);
+                assert(min == smallest && max == largest);
                 actual += (__int128)high * ((__int128)1 << 64) + low;
             } else {
                 assert(mode != 2 && n > 0 && !ibsc_ints(h, 0, values, 127));

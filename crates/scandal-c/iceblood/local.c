@@ -31,14 +31,14 @@ int32_t ibq_nonempty(void *, size_t);
 int32_t ibq_contains(void *, size_t, const uint8_t *, size_t);
 int32_t ibq_range(void *, size_t, int64_t, int64_t, int32_t, int64_t);
 int32_t ibq_text_bound(void *, size_t, int32_t, int32_t, const uint8_t *, size_t);
-int32_t ibq_count_only(void *, size_t);
+int32_t ibq_measures(void *, size_t, int32_t);
 int32_t ibq_first(void *, uint64_t);
 int32_t ibq_topn(void *, size_t, int32_t, int32_t, uint64_t);
 scandal_scan *ibq_start(void *, const scandal_session *, const scandal_plan *,
                         const scandal_config *, int32_t, bool);
 int32_t ibq_merge(void *, scandal_batch *);
 int32_t ibq_finish(void *, uint64_t *);
-int32_t ibq_sum(void *, size_t, int64_t *, uint64_t *, uint64_t *);
+int32_t ibq_total(void *, size_t, int64_t *, uint64_t *, uint64_t *, int64_t *, int64_t *);
 
 // Blood checks for cancellation between calls. Bound both network and memory
 // waits by the same interval so either wait returns control to the caller.
@@ -523,9 +523,9 @@ int32_t ibsc_group(local *h, int32_t distinct) {
     return 0;
 }
 
-int32_t ibsc_count_only(local *h, size_t i) {
+int32_t ibsc_measures(local *h, size_t i, int32_t flags) {
     i = column(h, i);
-    return ibq_count_only(h->builder, i);
+    return ibq_measures(h->builder, i, flags);
 }
 
 int32_t ibsc_answer(local *h, int32_t accept) {
@@ -537,9 +537,10 @@ int32_t ibsc_answer(local *h, int32_t accept) {
 
 uint64_t ibsc_whole(local *h) { return h->whole; }
 
-int32_t ibsc_sum(local *h, size_t i, int64_t *high, uint64_t *low, uint64_t *count) {
+int32_t ibsc_total(local *h, size_t i, int64_t *high, uint64_t *low, uint64_t *count,
+                   int64_t *min, int64_t *max) {
     i = column(h, i);
-    return ibq_sum(h->builder, i, high, low, count);
+    return ibq_total(h->builder, i, high, low, count, min, max);
 }
 
 // Return the validity of this host slice, which can start between words.

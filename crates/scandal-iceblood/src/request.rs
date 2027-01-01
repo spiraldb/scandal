@@ -1,12 +1,15 @@
 //! Build a single ScanDAL request after the file's schema is known.
 use super::descriptor;
-use super::{Builder, Wanted, expr};
+use super::{Builder, Partial, Wanted, expr};
 use prost::Message;
 use scandal::plan::{IntegerSum, SumWidth};
 use scandal_c::*;
 use std::io::{self, Write};
 use std::ptr::null_mut;
-use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::count::Count};
+use vortex_array::aggregate_fn::{
+    AggregateFnVTableExt,
+    fns::{count::Count, max::Max, min::Min},
+};
 use vortex_array::arrays::{StructArray, struct_::StructArrayExt};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -37,6 +40,8 @@ pub(super) fn check(err: *mut scandal_error) -> VortexResult<()> {
 enum Total {
     Count,
     Sum,
+    Min,
+    Max,
 }
 
 impl Builder {
@@ -44,11 +49,19 @@ impl Builder {
     fn totals(&self) -> impl Iterator<Item = (usize, Total)> {
         self.projections
             .iter()
-            .zip(&self.counted)
+            .zip(&self.measures)
             .enumerate()
             .filter(|(_, (wire, _))| !self.rows_only && wire.as_slice() != b"skip")
-            .flat_map(|(i, (_, &only_count))| {
-                std::iter::once((i, Total::Count)).chain((!only_count).then_some((i, Total::Sum)))
+            .flat_map(|(i, (_, &flags))| {
+                [
+                    Some(Total::Count),
+                    (flags & 1 != 0).then_some(Total::Sum),
+                    (flags & 2 != 0).then_some(Total::Min),
+                    (flags & 4 != 0).then_some(Total::Max),
+                ]
+                .into_iter()
+                .flatten()
+                .map(move |total| (i, total))
             })
     }
 
@@ -112,6 +125,8 @@ impl Builder {
         let mut measures = Vec::new();
         let count;
         let sum;
+        let min;
+        let max;
         let keys;
         let values = if self.rows_only {
             vortex_ensure!(mode == 1, "row count requires totals");
@@ -148,6 +163,14 @@ impl Builder {
                         .bind(SumWidth::Wide)
                         .serialize_proto()?
                         .encode_to_vec();
+                    min = Min
+                        .bind(Default::default())
+                        .serialize_proto()?
+                        .encode_to_vec();
+                    max = Max
+                        .bind(Default::default())
+                        .serialize_proto()?
+                        .encode_to_vec();
                     inputs = values
                         .iter()
                         .map(|n| n.serialize_proto().map(|e| e.encode_to_vec()))
@@ -156,6 +179,8 @@ impl Builder {
                         let function = match total {
                             Total::Count => &count,
                             Total::Sum => &sum,
+                            Total::Min => &min,
+                            Total::Max => &max,
                         };
                         measures.push(scandal_agg_request {
                             input: inputs[i].as_slice().into(),
@@ -255,27 +280,39 @@ impl Builder {
             .as_primitive()
             .as_::<u64>()
             .ok_or_else(|| vortex_err!("missing row count"))?;
-        let mut sums = vec![(0, 0); self.projections.len()];
+        let mut results = vec![Partial::default(); self.projections.len()];
         for (field, (i, total)) in self.totals().enumerate() {
             let value = fields
                 .unmasked_field(field + 1)
                 .execute_scalar(0, &mut ctx)?;
-            let (sum, count) = &mut sums[i];
+            let result = &mut results[i];
             match total {
                 Total::Count => {
-                    *count = value
+                    result.count = value
                         .as_primitive()
                         .as_::<u64>()
                         .ok_or_else(|| vortex_err!("missing count"))?;
                 }
                 Total::Sum => {
                     let wide = IntegerSum::wide_value(&value)?;
-                    vortex_ensure!(wide.is_some() || *count == 0, "missing sum");
-                    *sum = wide.unwrap_or_default();
+                    vortex_ensure!(wide.is_some() || result.count == 0, "missing sum");
+                    result.sum = wide.unwrap_or_default();
+                }
+                Total::Min | Total::Max => {
+                    let Some(v) = value.value() else {
+                        vortex_ensure!(result.count == 0, "missing extremum");
+                        continue;
+                    };
+                    let v = v.as_primitive().cast::<i64>()?;
+                    if matches!(total, Total::Min) {
+                        result.min = v;
+                    } else {
+                        result.max = v;
+                    }
                 }
             }
         }
-        self.sums = sums;
+        self.results = results;
         Ok(())
     }
 }
