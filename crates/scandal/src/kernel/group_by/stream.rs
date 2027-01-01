@@ -63,12 +63,12 @@ pub(super) fn shape<T: Copy + Ord>(
     // Price the expected reduction here and check the actual run count
     // before gathering. The estimate excludes scan and probe costs.
     if adaptive::pays(n, runs, keys, states) {
-        if observed == sampled {
-            return Shape::Runs;
-        }
-        // Ordered measures may require a single state per recurring key.
+        // An unsorted sample cannot prove that each key occupies one run.
         if !aggs.iter().all(|agg| agg.permits_run_partials(n)) {
             return Shape::RepeatedRuns;
+        }
+        if observed == sampled {
+            return Shape::Runs;
         }
         let runs = runs.max(sampled);
         // Good–Turing estimates the chance of a new key in the next run
@@ -114,6 +114,10 @@ pub(super) fn integer(
                 return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
             }
             Shape::RepeatedRuns if dict.is_none() && batch.len() <= u32::MAX as usize => {
+                // Prefer direct slots when resident bounds already justify them.
+                if dense::resident_domain(key).is_some_and(|(_, size)| size <= values.len()) {
+                    return Ok(None);
+                }
                 // Probe once per change. Keep stable row IDs for the existing
                 // measure kernels instead of exporting each run to the host.
                 let groups = &mut scratch.groups;
@@ -179,9 +183,7 @@ pub(super) fn integer(
             }
         }
     });
-    if aggs.iter().all(AggRequest::is_row_count)
-        && !adaptive::pays(batch.len(), first.len(), 1, aggs.len())
-    {
+    if !adaptive::pays(batch.len(), first.len(), 1, aggs.len()) {
         return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
     }
     let keys = std::slice::from_ref(key);

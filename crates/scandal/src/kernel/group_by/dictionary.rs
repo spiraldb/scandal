@@ -260,7 +260,7 @@ pub(super) fn try_eval_dict_key_group_by(
     // and a code pointing at a null value belong to one group. Splitting a
     // group by code can reorder its rows even if each slot is stable.
     if aggs.iter().any(|req| !req.permits_reordered_partials())
-        && !unique_non_null(raw_values, ctx)?
+        && (dict_len > n || !unique_non_null(raw_values, ctx)?)
         && !distinct_keys(&key_col, ctx)?
     {
         // A scalar can map several dictionary entries to the same key.
