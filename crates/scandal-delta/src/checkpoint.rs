@@ -79,10 +79,15 @@ pub(crate) fn read(
         let arrays = arrays.collect::<Vec<_>>();
         let mut ctx = ExecutionCtx::new(session.clone());
         let mut actions = Vec::new();
+        let mut stats_bytes = 0usize;
         for (name, rows, action) in &index.actions {
             for row in 0..*rows {
                 let mut parsed = None;
-                let value = action.value(row, &arrays, &mut ctx, &mut parsed)?;
+                let mut value = action.value(row, &arrays, &mut ctx, &mut parsed)?;
+                if *name == "add" {
+                    stats_bytes =
+                        stats_bytes.saturating_add(Parsed::take_stats(&mut value, &mut parsed));
+                }
                 if !value.is_null() {
                     actions.push(Action {
                         value: Value::Object(Map::from_iter([(name.to_string(), value)])),
@@ -94,7 +99,7 @@ pub(crate) fn read(
         let weight = arrays
             .iter()
             .map(|a| usize::try_from(a.nbytes()).unwrap_or(usize::MAX))
-            .fold(0usize, usize::saturating_add)
+            .fold(stats_bytes, usize::saturating_add)
             .saturating_add(size_of_val(actions.as_slice()));
         Ok(Step::Ready(actions, weight))
     }))

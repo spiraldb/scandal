@@ -13,23 +13,25 @@ use vortex_buffer::ByteBuffer;
 
 use super::{DECODES, Projection, read};
 
-fn checkpoint_bytes() -> Vec<u8> {
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn checkpoint_bytes() -> Result<Vec<u8>> {
     let paths = Arc::new(StringArray::from(vec!["part.parquet"; 1024])) as ArrayRef;
     let add = StructArray::from(vec![(
         Arc::new(Field::new("path", DataType::Utf8, false)),
         paths,
     )]);
-    let batch = RecordBatch::try_from_iter([("add", Arc::new(add) as ArrayRef)]).unwrap();
+    let batch = RecordBatch::try_from_iter([("add", Arc::new(add) as ArrayRef)])?;
     let mut bytes = vec![];
-    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    bytes
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(bytes)
 }
 
 #[test]
-fn two_opens_decode_the_checkpoint_once() {
-    let bytes = checkpoint_bytes();
+fn two_opens_decode_the_checkpoint_once() -> Result<()> {
+    let bytes = checkpoint_bytes()?;
 
     let formats = Formats::new().file(scandal_parquet::Parquet);
     let store = Store::new(1 << 20);
@@ -47,11 +49,10 @@ fn two_opens_decode_the_checkpoint_once() {
             &formats,
             &session,
             Projection::Checkpoint,
-        )
-        .unwrap();
+        )?;
         let actions = Load::new(&checkpoint, &session, &objects)
             .with_store(
-                Some(store.clone()),
+                Some(Arc::clone(&store)),
                 LinkEstimate::LOCAL_DISK,
                 Arc::new(|| 0),
                 Default::default(),
@@ -59,24 +60,24 @@ fn two_opens_decode_the_checkpoint_once() {
             .run(
                 |span| {
                     reads += 1;
-                    let start = span.offset as usize;
+                    let start = usize::try_from(span.offset)?;
                     Ok(ByteBuffer::copy_from(
                         &bytes[start..start + span.len as usize],
                     ))
                 },
                 || unreachable!(),
-            )
-            .unwrap();
+            )?;
         assert_eq!(actions.len(), 1024);
         assert_eq!(actions[0].value["add"]["path"], "part.parquet");
     }
     assert_eq!(reads, 1);
     assert_eq!(DECODES.get(), 1);
+    Ok(())
 }
 
 #[test]
-fn a_nested_dependency_cannot_escape_the_checkpoint_revision() {
-    let bytes = checkpoint_bytes();
+fn a_nested_dependency_cannot_escape_the_checkpoint_revision() -> Result<()> {
+    let bytes = checkpoint_bytes()?;
     let session = new_scan_session();
     let file = Indexed::new(
         Span::trailer(0, bytes.len() as u64),
@@ -111,7 +112,7 @@ fn a_nested_dependency_cannot_escape_the_checkpoint_revision() {
                 Ok(ByteBuffer::copy_from(&bytes))
             },
             || unreachable!(),
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("indexed read outside its file"));
+        );
+    assert!(err.is_err_and(|e| e.to_string().contains("indexed read outside its file")));
+    Ok(())
 }

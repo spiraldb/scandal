@@ -1,6 +1,7 @@
 //! Decode log values in the table's types, preserving decimal tokens verbatim.
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use arrow_array::types::{Date32Type, Decimal128Type};
 use arrow_cast::parse::{Parser, parse_decimal, string_to_datetime};
@@ -18,7 +19,7 @@ use super::{Column, Schema};
 
 pub(crate) struct Metrics {
     pub rows: Option<u64>,
-    stats: Stats,
+    stats: Arc<Stats>,
     deleted: u64,
     pub(super) constants: Vec<(usize, Scalar)>,
 }
@@ -47,11 +48,30 @@ impl From<Box<RawValue>> for Token {
 #[derive(Default)]
 pub(crate) struct Parsed {
     partitions: BTreeMap<String, Scalar>,
-    stats: Stats,
+    stats: Arc<Stats>,
 }
 
 impl Parsed {
+    // JSON takes precedence over typed statistics when both are present.
+    // Keep only the parsed tokens in the checkpoint. Type conversion
+    // still belongs to the snapshot schema.
+    pub fn take_stats(add: &mut Value, parsed: &mut Option<Self>) -> usize {
+        let Some(Value::String(json)) = add
+            .as_object_mut()
+            .and_then(|fields| fields.remove("stats"))
+        else {
+            return 0;
+        };
+        let Ok(stats) = serde_json::from_str::<Stats>(&json) else {
+            return 0;
+        };
+        let weight = stats.weight();
+        parsed.get_or_insert_with(Self::default).stats = Arc::new(stats);
+        weight
+    }
+
     pub fn insert(&mut self, group: &str, path: &[String], name: &str, value: Scalar) {
+        let stats = Arc::make_mut(&mut self.stats);
         let target = match group {
             "partitionValues_parsed" => {
                 self.partitions.insert(name.to_owned(), value);
@@ -59,15 +79,15 @@ impl Parsed {
             }
             "stats_parsed" => {
                 match name {
-                    "numRecords" => self.stats.num_records = value.as_primitive().as_::<u64>(),
-                    "tightBounds" => self.stats.tight_bounds = value.as_bool().value(),
+                    "numRecords" => stats.num_records = value.as_primitive().as_::<u64>(),
+                    "tightBounds" => stats.tight_bounds = value.as_bool().value(),
                     _ => (),
                 }
                 return;
             }
-            "minValues" => &mut self.stats.min_values,
-            "maxValues" => &mut self.stats.max_values,
-            "nullCount" => &mut self.stats.null_count,
+            "minValues" => &mut stats.min_values,
+            "maxValues" => &mut stats.max_values,
+            "nullCount" => &mut stats.null_count,
             _ => return,
         };
         let mut fields = target.get_or_insert_with(Values::new);
@@ -99,7 +119,8 @@ impl Schema {
         let stats = add["stats"]
             .as_str()
             .and_then(|s| serde_json::from_str(s).ok())
-            .or_else(|| parsed.map(|p| p.stats.clone()))
+            .map(Arc::new)
+            .or_else(|| parsed.map(|p| Arc::clone(&p.stats)))
             .unwrap_or_default();
         let deleted = add["deletionVector"]["cardinality"].as_u64().unwrap_or(0);
         let mut constants = Vec::new();
@@ -149,6 +170,29 @@ impl Metrics {
 }
 
 impl Stats {
+    fn weight(&self) -> usize {
+        fn fields(values: &Values) -> usize {
+            values
+                .iter()
+                .map(|(key, token)| {
+                    size_of::<(String, Token)>()
+                        + key.len()
+                        + match token {
+                            Token::Json(raw) => raw.get().len(),
+                            Token::Struct(child) => fields(child),
+                            Token::Typed(_) => 0,
+                        }
+                })
+                .sum()
+        }
+        size_of::<Self>()
+            + [&self.min_values, &self.max_values, &self.null_count]
+                .into_iter()
+                .flatten()
+                .map(fields)
+                .sum::<usize>()
+    }
+
     fn zone(&self, column: &Column, deleted: u64) -> Zone {
         let tight = self.tight_bounds.unwrap_or(deleted == 0);
         let null_count = self
