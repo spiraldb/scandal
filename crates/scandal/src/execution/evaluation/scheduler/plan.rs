@@ -234,7 +234,8 @@ impl Program {
         }
         // A file without a leading catalog bound ranks its own strips.
         // Resolve derived bounds from resident inputs before deciding.
-        if let Some((owner, i)) = parent
+        if rank
+            && let Some((owner, i)) = parent
             && node.is_dense()
             && !node.child_objects()
             && !catalog
