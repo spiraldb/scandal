@@ -60,7 +60,8 @@ pub struct ZoneColumns {
     /// Set bits certify attainment of the corresponding non-null bound.
     pub min_exact: Option<Mask>,
     pub max_exact: Option<Mask>,
-    /// Exact sums only. Null for overflow, rounding or unavailable values.
+    /// Complete totals in the accumulator type. Ordinary f64 rounding is allowed.
+    /// Use null for approximate statistics, overflow or unavailable totals.
     pub sum: Option<ArrayRef>,
     /// Whether the stored floating-point sum excludes NaNs.
     pub sum_skips_nans: bool,
@@ -79,7 +80,8 @@ pub struct Zone {
     pub nan_count: Option<u64>,
     pub min_exact: bool,
     pub max_exact: bool,
-    /// Exact sum in its accumulator type, never rounded or wrapped.
+    /// Complete total in the accumulator type. Ordinary f64 rounding is allowed.
+    /// Omit approximate statistics and overflowed totals.
     pub sum: Option<Scalar>,
     /// Whether the stored floating-point sum excludes NaNs.
     pub sum_skips_nans: bool,
@@ -153,7 +155,9 @@ impl ZoneTable {
                     .and_then(|v| v.0.cast(&to).ok().map(InclusiveUpper));
                 zone.min_exact &= zone.min.is_some();
                 zone.max_exact &= zone.upper.is_some();
-                if !self.dtype.eq_ignore_nullability(target) {
+                if !self.dtype.eq_ignore_nullability(target)
+                    && !(self.dtype.is_float() && target.is_float())
+                {
                     zone.sum = None;
                 }
                 Ok(zone)
@@ -437,7 +441,10 @@ impl ZoneTable {
         let counts = |get: fn(&Zone) -> Option<u64>| {
             output::nullable(ctx.allocator(), zones.iter().map(get)).into_array()
         };
-        let mut policies = zones.iter().filter(|z| z.sum.is_some()).map(|z| z.sum_skips_nans);
+        let mut policies = zones
+            .iter()
+            .filter(|z| z.sum.is_some())
+            .map(|z| z.sum_skips_nans);
         let sum_skips_nans = policies.next().unwrap_or_default();
         vortex_ensure!(
             policies.all(|skip| skip == sum_skips_nans),
