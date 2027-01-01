@@ -32,6 +32,7 @@ use vortex_array::scalar_fn::{
 };
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_arrow::ExecuteArrowExt;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_expr::Expression;
 
 use self::distinct::DistinctCount;
@@ -48,7 +49,10 @@ pub enum ScandalAggExpr {
         col: FieldOrdinal,
     },
     /// One set of non-null Int64 expression values per scalar partial.
-    DistinctInt64 { expr: Expression },
+    DistinctInt64 {
+        expr: Expression,
+        allocator: BufferAllocatorRef,
+    },
     /// Local key whose values feed the host's final DISTINCT union.
     DistinctKey { expr: Expression },
     /// `COUNT(expr)` over an arbitrary non-distinct scalar expression.
@@ -139,14 +143,14 @@ impl ScandalAggExpr {
                     "a DISTINCT key must be bound with the grouping keys".into(),
                 ));
             }
-            Self::DistinctInt64 { expr } => {
+            Self::DistinctInt64 { expr, allocator } => {
                 let bound = expr
                     .bind(root_dtype)
                     .and_then(|b| b.optimize_recursive())
                     .map_err(to_df)?;
                 out.push(AggRequest::expr(
                     bound,
-                    DistinctCount.bind(AggregateEmptyOptions),
+                    DistinctCount(allocator.clone()).bind(AggregateEmptyOptions),
                 ));
             }
             Self::CountCol { col } => {
@@ -490,10 +494,10 @@ pub fn output_agg_batch(
                     "a DISTINCT key requires a grouped partial".into(),
                 ));
             }
-            ScandalAggExpr::DistinctInt64 { .. } => {
+            ScandalAggExpr::DistinctInt64 { allocator, .. } => {
                 let state = value
                     .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;
-                columns.push(DistinctCount::arrow_state(&state, target)?);
+                columns.push(DistinctCount::arrow_state(&state, target, allocator)?);
             }
             ScandalAggExpr::CountStar
             | ScandalAggExpr::CountCol { .. }

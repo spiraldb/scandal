@@ -23,6 +23,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::FieldOrdinal;
+use vortex_array::memory::MemorySessionExt;
 
 use super::super::{downcast_plan, peel_coop, supports_minmax_or_count_col};
 use super::AggregateSource;
@@ -364,7 +365,10 @@ pub(super) fn try_lower_aggs_full(
             out.push(if keyed {
                 ScandalAggExpr::DistinctKey { expr }
             } else {
-                ScandalAggExpr::DistinctInt64 { expr }
+                ScandalAggExpr::DistinctInt64 {
+                    expr,
+                    allocator: scandal_exec.vortex_session().allocator(),
+                }
             });
             continue;
         }
