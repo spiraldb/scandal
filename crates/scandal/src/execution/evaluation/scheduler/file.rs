@@ -1226,9 +1226,7 @@ impl File {
                         self.settle(d, push, fields, i, guard)?;
                         continue;
                     }
-                    if under.len() != hits.len() {
-                        guard.0 = guard.0.difference(&under.difference(&hits));
-                    }
+                    guard.0 = guard.0.retain_hits(&under, hits);
                     drop(guard);
                     self.choose(d, push, fields, false, i)?
                 }

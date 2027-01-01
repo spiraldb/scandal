@@ -360,7 +360,7 @@ impl File {
                 seat,
                 now,
             )?;
-            facts.0 = facts.0.difference(&under.difference(&hits));
+            facts.0 = facts.0.retain_hits(under, hits);
             facts.2[id.0 as usize].maybe = None;
             d.records.late(seat);
         }
