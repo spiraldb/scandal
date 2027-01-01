@@ -54,12 +54,10 @@ static bool listing_load(local *h, size_t i, scandal_buffer *buf) {
     scandal_bytes name = l->objects[i].name;
     scandal_format *format = scandal_formats_of(l->session->formats, name);
     if (!format) return false;
-    size_t align = scandal_format_alignment(format);
-    if (align > h->alignment) h->alignment = align;
     scandal_lookup *check = scandal_format_check(format, name, h->session, &h->error);
     bool ready = check && scandal_lookup_question(check) == SCANDAL_READY;
     scandal_lookup_free(check);
-    scandal_span first = {i, l->sizes[i] - buf->len, buf->len};
+    scandal_span first = scandal_span_trailer(i, l->sizes[i]);
     scandal_file *file = ready ? scandal_format_open(format, h->session, first, &h->error) : NULL;
     scandal_format_free(format);
     if (!file) return false;
@@ -74,7 +72,8 @@ static bool listing_load(local *h, size_t i, scandal_buffer *buf) {
 int32_t ibsc_finish(local *h) {
     listing *l = h->listing;
     if (!l || !l->len || l->urls) return -1;
-    h->name = strdup((const char *)l->objects[0].name.data);
+    h->name = strdup("s3-listing");
+    h->alignment = scandal_formats_max_alignment(l->session->formats);
     l->urls = calloc(l->len, sizeof(*l->urls));
     l->sizes = calloc(l->len, sizeof(*l->sizes));
     l->loads = calloc(l->len, sizeof(*l->loads));

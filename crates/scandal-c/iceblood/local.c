@@ -316,7 +316,7 @@ fail:
 
 int32_t ibsc_project(local *h, const uint8_t *name, size_t len,
                      const uint8_t *expr, size_t n) {
-    if (!h->load || h->mode != PROJECT) return -1;
+    if (!loading(h) || h->mode != PROJECT) return -1;
     int32_t rc = ibq_project(h->builder, name, len, expr, n);
     if (!rc && n) h->expressions = true;
     if (!rc) h->columns++;
@@ -324,14 +324,14 @@ int32_t ibsc_project(local *h, const uint8_t *name, size_t len,
 }
 
 int32_t ibsc_filter(local *h, const uint8_t *expr, size_t n) {
-    if (!h->load || !n) return -1;
+    if (!loading(h) || !n) return -1;
     int32_t rc = ibq_filter(h->builder, expr, n);
     if (!rc) h->expressions = true;
     return rc;
 }
 
 int32_t ibsc_place(local *h) {
-    if (!h->load || h->place_slot || h->mode != PROJECT) return -1;
+    if (!loading(h) || h->place_slot || h->mode != PROJECT) return -1;
     h->place_slot = h->columns + 1;
     return 0;
 }
