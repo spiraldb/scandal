@@ -83,6 +83,22 @@ fn narrow_cast_matches_decoded_codes_without_u32_unpacking() -> VortexResult<()>
             PageValues::required(Bytes::from_static(&[1, 4, 1, 3, 0xaa, 6, 0]), 13),
             PageValues::required(Bytes::copy_from_slice(bytes), 37),
         ];
+        // Exercise the u32 reference and both narrow stores at their lane
+        // boundaries, with no spare space, one spare lane or a full vector.
+        for lanes in [8_u8, 16, 32] {
+            for n in [lanes - 1, lanes, lanes + 1] {
+                for tail in [0, 1, lanes] {
+                    let mut runs = vec![1, n * 2, 1];
+                    if tail != 0 {
+                        runs.extend([tail * 2, 0]);
+                    }
+                    pages.push(PageValues::required(
+                        Bytes::from(runs),
+                        usize::from(n + tail),
+                    ));
+                }
+            }
+        }
         if target == PType::U16 {
             // Three groups clipped to 19 nine-bit values, exactly 22 payload bytes.
             let mut packed = vec![9, 7];
