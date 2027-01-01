@@ -188,14 +188,16 @@ pub(super) fn runs(
                 let a = prim.as_slice::<i64>();
                 let second = second.into_owned();
                 let b = second.as_slice::<i64>();
-                if matches!(
-                    stream::shape(n, 2, aggs, |i| (a[i], b[i])),
-                    stream::Shape::Indexed
-                ) {
-                    return Ok(None);
+                match stream::shape(n, 2, aggs, |i| (a[i], b[i])) {
+                    stream::Shape::Indexed | stream::Shape::RepeatedRuns => return Ok(None),
+                    stream::Shape::Runs => {}
+                    stream::Shape::Singles => {
+                        return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
+                    }
                 }
+            } else {
+                return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
             }
-            return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
         }
     }
     if counts_only && let Some(out) = bitmap_runs(batch, keys, aggs, ctx)? {

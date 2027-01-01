@@ -44,35 +44,30 @@ pub(super) fn shape<T: Copy + Ord>(
     let interior = len - 1;
     let changes = (n - 1) as u128 * (interior - equal) as u128 / interior as u128;
     let runs = 1 + changes as usize;
-    let counts_only = aggs.iter().all(AggRequest::is_row_count);
-    let prefer_runs = if counts_only {
-        adaptive::pays(n, runs, keys, states)
-    } else {
-        equal * 2 >= len
-    };
-    if prefer_runs {
-        // Keep one observation per sampled run before counting recurrences.
-        let mut sampled = 1;
-        for i in 1..len {
-            if sample[i] != sample[sampled - 1] {
-                sample[sampled] = sample[i];
-                sampled += 1;
-            }
+    // Keep one observation per sampled run before counting recurrences.
+    let mut sampled = 1;
+    for i in 1..len {
+        if sample[i] != sample[sampled - 1] {
+            sample[sampled] = sample[i];
+            sampled += 1;
         }
-        let runs_sample = &mut sample[..sampled];
-        runs_sample.sort_unstable();
-        let mut observed = 0;
-        let mut singletons = 0;
-        for group in runs_sample.chunk_by(|a, b| a == b) {
-            observed += 1;
-            singletons += usize::from(group.len() == 1);
-        }
+    }
+    let runs_sample = &mut sample[..sampled];
+    runs_sample.sort_unstable();
+    let mut observed = 0;
+    let mut singletons = 0;
+    for group in runs_sample.chunk_by(|a, b| a == b) {
+        observed += 1;
+        singletons += usize::from(group.len() == 1);
+    }
+    // Price the expected reduction here and check the actual run count
+    // before gathering. The estimate excludes scan and probe costs.
+    if adaptive::pays(n, runs, keys, states) {
         if observed == sampled {
             return Shape::Runs;
         }
-        // We price hashing against bitmap filtering for keys and row counts.
         // Ordered measures may require a single state per recurring key.
-        if !counts_only {
+        if !aggs.iter().all(|agg| agg.permits_run_partials(n)) {
             return Shape::RepeatedRuns;
         }
         let runs = runs.max(sampled);
@@ -86,8 +81,7 @@ pub(super) fn shape<T: Copy + Ord>(
             Shape::Runs
         };
     }
-    sample.sort_unstable();
-    let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
+    let duplicates = len - observed;
     // At low occupancy the number of matching pairs scales quadratically
     // with sample size. Extrapolate only to decide whether to index.
     let matches = (duplicates as f64 * (n as f64 / len as f64).powi(2)) as usize;
@@ -165,7 +159,8 @@ pub(super) fn integer(
             Shape::Runs if key.is::<Primitive>() && aggs.iter().all(AggRequest::is_row_count) => {
                 return adaptive::bitmap_runs(batch, std::slice::from_ref(key), aggs, ctx);
             }
-            Shape::RepeatedRuns | Shape::Runs => {
+            Shape::RepeatedRuns => return Ok(None),
+            Shape::Runs => {
                 // A sample cannot prove that a key occupies only one run.
                 // Sorted codes can still be aliases of the same value.
                 if !aggs.iter().all(|agg| agg.permits_run_partials(batch.len()))
