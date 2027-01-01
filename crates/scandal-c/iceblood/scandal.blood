@@ -185,7 +185,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
     }
     let sent: Option<Vec<u8>> = .None
     let registered: bool = false
-    let distinct: Option<ScanOrder> = .None
+    let places: Option<ScanOrder> = .None
     if spec.order is .Some(o) && spec.columns[o.col].scandal_expr.len() == 0 && spec.place != .Some(o.col) && scandal_order_key(spec.columns[o.col]) {
         // The scheduler exchanges worker bars before dispatch. The sink can
         // also prove a cutoff after residual filters, even when want is zero.
@@ -196,12 +196,13 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             if objstore.ScanDAL.sc_range(h, o.col, lo, hi, 0, 0) != 0 { fail bad_table(f.url, "ScanDAL order range failed") }
         }
         if !subset && scandal_can_count_places(spec, o) {
-            if o.distinct {
-                distinct = .Some(o)
-            } else {
+            if !o.distinct {
                 let rc: i32 = objstore.ScanDAL.sc_topn(h, o.col, if o.descending { 1 } else { 0 }, if o.nulls_first { 1 } else { 0 }, o.want)
                 if rc < 0 { fail bad_table(f.url, "ScanDAL TopN request failed") }
             }
+            // Each delivered row is a real match, even when a later key
+            // breaks a tie. Pool its place once before the next file.
+            places = .Some(o)
         }
     }
     // Numeric projections also serve grouped DISTINCT. Probe the sink before
@@ -383,7 +384,7 @@ priv fn scandal_file<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.
             }
         } else {
             w.stats.rows_in += n
-            deliver_values(mut w, shared, spec, n, .None, spec.members, distinct) catch { e => fail parquet_error(f.url, e) }
+            deliver_values(mut w, shared, spec, n, .None, spec.members, places) catch { e => fail parquet_error(f.url, e) }
         }
         // share_words asks the sink for text_bar after residual filters, even
         // when the scan cannot count places itself (want == 0).
