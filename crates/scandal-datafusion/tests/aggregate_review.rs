@@ -346,7 +346,10 @@ async fn exact_averages() {
         )
         .unwrap();
         for group in ["", " group by k"] {
-            let sql = format!("select {select} from t{group}");
+            // Interleave shared states with different host layouts. Group 8 is all null.
+            let sql = format!(
+                "select count(x), sum(d0), {select}, sum(x), count(d0), count(v), sum(v) from t{group}"
+            );
             let mut pushed = 0;
             let expected = query(&native, &sql, &mut 0).await.unwrap();
             let actual = query(&next, &sql, &mut pushed).await.unwrap();

@@ -358,7 +358,11 @@ fn signed_sums_preserve_duckdb_hugeint_across_files() -> VortexResult<()> {
     for (projection, pushed) in [
         ("SUM(high), SUM(low), SUM(cancel), SUM(missing)", true),
         ("AVG(high), AVG(low), AVG(cancel), AVG(missing)", true),
-        ("AVG(rounding), MEAN(rounding)", true),
+        (
+            "AVG(rounding), SUM(rounding), COUNT(rounding), MEAN(rounding),
+             COUNT(high), AVG(high), SUM(high), SUM(missing), AVG(missing), COUNT(missing)",
+            true,
+        ),
         ("finalize(AVG(high) EXPORT_STATE)", false),
         ("finalize(SUM(high) EXPORT_STATE)", false),
     ] {

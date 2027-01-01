@@ -58,7 +58,6 @@ pub(in crate::kernel::group_by) fn singleton_sum(
             }
             prim.into_array().cast(out.clone())
         }
-        SumKind::Legacy => singleton_sum_int(ctx.allocator(), &prim, &valid)?.cast(out.clone()),
         SumKind::Wide => {
             let decimal = out
                 .as_decimal_opt()
@@ -77,7 +76,7 @@ pub(in crate::kernel::group_by) fn singleton_sum(
                 )
             })
         }
-        SumKind::Mean { .. } | SumKind::SumV2 { .. } => {
+        SumKind::Legacy { .. } | SumKind::Mean { .. } | SumKind::SumV2 { .. } => {
             let (skip_sum, skip_count) = Slots::float_nan_flags(kind);
             let floating = prim.dtype().is_float();
             let sum = if widen_to_f64 || floating {
@@ -85,6 +84,9 @@ pub(in crate::kernel::group_by) fn singleton_sum(
             } else {
                 singleton_sum_int(ctx.allocator(), &prim, &valid)?
             };
+            if matches!(kind, SumKind::Legacy { .. }) {
+                return sum.cast(out.clone());
+            }
             if matches!(kind, SumKind::SumV2 { .. }) {
                 return SumKind::v2(
                     sum,
@@ -271,6 +273,8 @@ fn singleton_sum_decimal(
             ConstantArray::new(Scalar::from(false), n).into_array(),
             empty(ctx.allocator(), &valid),
         )
+    } else if matches!(kind, SumKind::Legacy { .. }) {
+        Ok(sum)
     } else {
         SumKind::mean(sum, counts(ctx.allocator(), &valid))
     }

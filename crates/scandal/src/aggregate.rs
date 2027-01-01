@@ -3,7 +3,7 @@ use crate::fields::Field;
 use crate::kernel::AccumulatorSet;
 use crate::kernel::group_by::group_by_field_names;
 use crate::plan::{AggRequest, Plan, Reduction, SumKind};
-use crate::query::{BoundQuery, Output};
+use crate::query::{BoundQuery, Output, StateLayout};
 use crate::scan::{Query, Wanted};
 use std::ops::Range;
 use vortex_array::scalar::Scalar;
@@ -131,6 +131,25 @@ impl Plan {
     /// Fold one unfiltered file before opening a scan. Missing or inexact
     /// statistics leave the original row plan untouched, including deletes.
     pub fn scalar_partial(
+        &self,
+        requests: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> Option<ArrayRef> {
+        if requests
+            .iter()
+            .filter_map(AggRequest::input)
+            .any(|e| !e.is_root_bound_to(self.dtype()))
+        {
+            return None;
+        }
+        let mut physical = requests.to_vec();
+        let layout = StateLayout::bind(&[], &mut physical).ok()?;
+        layout
+            .assemble(&self.bound_scalar_partial(&physical, ctx)?)
+            .ok()
+    }
+
+    pub(crate) fn bound_scalar_partial(
         &self,
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,

@@ -4,15 +4,10 @@
 use super::reduction::{Measure, Reduction};
 use crate::convert::PushedAggregate;
 use scandal::plan::AggRequest;
-use scandal::plan::IntegerSum;
 use scandal::plan::NullableSum;
-use scandal::plan::SumWidth;
 use tracing::debug;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::combined::PairOptions;
-use vortex::aggregate_fn::fns::count::Count;
-use vortex::aggregate_fn::fns::mean::Mean;
 use vortex::dtype::DType;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
@@ -146,21 +141,24 @@ impl GroupedMeasure {
             return Ok(AggRequest::row_count());
         };
         let bound = optimize_and_bind(expr.clone(), scope)?;
-        let opts = if bound.dtype().is_float() {
-            NumericalAggregateOpts::include_nans()
-        } else {
-            NumericalAggregateOpts::default()
-        };
-        let func = match self {
+        let aggregate = match self {
             Self::CountStar => unreachable!(),
-            Self::Count(_) => Count.bind(opts),
-            Self::Min(_) => PushedAggregate::Min.to_vortex_fn(bound.dtype()),
-            Self::Max(_) => PushedAggregate::Max.to_vortex_fn(bound.dtype()),
-            Self::Sum(_) | Self::DecimalSum(_) => NullableSum.bind(opts),
-            Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
-            Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
+            Self::Count(_) => PushedAggregate::Count,
+            Self::Min(_) => PushedAggregate::Min,
+            Self::Max(_) => PushedAggregate::Max,
+            Self::Mean(_) => PushedAggregate::Mean,
+            Self::DecimalSum(_) | Self::WideSum(_) => PushedAggregate::Sum,
+            Self::Sum(_) => {
+                let opts = if bound.dtype().is_float() {
+                    NumericalAggregateOpts::include_nans()
+                } else {
+                    NumericalAggregateOpts::default()
+                };
+                let request = AggRequest::expr(bound, NullableSum.bind(opts));
+                return Ok(request.with_float_reassociation());
+            }
         };
-        Ok(AggRequest::expr(bound, func).with_float_reassociation())
+        Ok(aggregate.bind(bound))
     }
 }
 

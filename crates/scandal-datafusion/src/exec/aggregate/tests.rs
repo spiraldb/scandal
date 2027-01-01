@@ -20,13 +20,12 @@ fn float_reassociation_survives_grouped_sum_and_avg_lowering() -> Result<()> {
         },
         ScandalAggExpr::AvgPartial {
             expr: col("x"),
-            non_null: false,
             sum_data_type: DataType::Float64,
         },
-        ScandalAggExpr::AvgSingle {
-            expr: col("k"),
-            non_null: true,
+        ScandalAggExpr::CountCol {
+            col: FieldOrdinal(0),
         },
+        ScandalAggExpr::AvgSingle { expr: col("k") },
     ];
     for keys in [vec![], vec![col("k")]] {
         let emit = AggregateEmit::bind(&scope, &measures, &keys)?;
@@ -35,7 +34,15 @@ fn float_reassociation_survives_grouped_sum_and_avg_lowering() -> Result<()> {
             .iter()
             .map(AggRequest::allows_float_reassociation)
             .collect();
-        assert_eq!(flags, [true, false, true, false, true]);
+        assert_eq!(flags, [true, false, true, false, false, true]);
+        let requests = emit.aggregates();
+        assert_eq!(requests[0], requests[2]);
+        assert_eq!(requests[1], requests[3]);
+        assert!(requests[4].is_row_count());
+        assert_eq!(
+            requests[5].input().map(|input| input.dtype()),
+            Some(&DType::Primitive(PType::F64, Nullability::NonNullable))
+        );
     }
     Ok(())
 }

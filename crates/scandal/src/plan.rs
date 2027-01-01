@@ -11,6 +11,7 @@ pub use crate::kernel::{NullsOrder, SortDirection};
 use crate::operator::scan::ColumnFacts;
 
 mod aggregate;
+mod average;
 mod emit;
 mod fields;
 mod float_extremum;

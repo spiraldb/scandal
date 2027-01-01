@@ -74,7 +74,10 @@ fn unwrap_group_by_widened(req: &AggRequest) -> Option<&BoundExpression> {
             FastAggKind::CountExpr
             | FastAggKind::NullCount
             | FastAggKind::Sum(
-                SumKind::SumV2 { .. } | SumKind::Nullable { .. } | SumKind::Mean { .. },
+                SumKind::Legacy { .. }
+                | SumKind::SumV2 { .. }
+                | SumKind::Nullable { .. }
+                | SumKind::Mean { .. },
             ),
         ) => Some(inner),
         _ => None,
@@ -967,6 +970,9 @@ mod tests {
                 i_f64.clone(),
                 Mean::combined().bind(PairOptions(skip, skip)),
             ),
+            AggRequest::expr(i_f64.clone(), Sum.bind(skip)),
+            AggRequest::expr(f_e.clone(), Sum.bind(skip)),
+            AggRequest::expr(f_e.clone(), Sum.bind(include)),
             AggRequest::expr(i_f64.clone(), SumV2.bind(skip)),
             AggRequest::expr(f_e.clone(), SumV2.bind(skip)),
             AggRequest::expr(f_e, SumV2.bind(include)),
@@ -1107,6 +1113,7 @@ mod tests {
             let reqs = [
                 AggRequest::expr(expr.clone(), SumV2.bind(opts)),
                 AggRequest::expr(expr.clone(), Mean::combined().bind(PairOptions(opts, opts))),
+                AggRequest::expr(expr.clone(), Sum.bind(opts)),
                 AggRequest::expr(expr.clone(), Min.bind(opts)),
                 AggRequest::expr(expr.clone(), Max.bind(opts)),
                 AggRequest::expr(expr, Count.bind(opts)),
