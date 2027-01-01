@@ -268,6 +268,22 @@ fn list_reductions_below_arithmetic_keep_null_and_wide_results() -> VortexResult
         "COPY native TO '{path}/lists.parquet' (FORMAT parquet)"
     ))?;
     let scan = format!("scandal_parquet('{path}/lists.parquet')");
+    conn.query(&format!("CREATE VIEW forwarded AS SELECT v, i FROM {scan}"))?;
+    for query in [
+        "SELECT i, list_sum(list_transform(v, lambda x: x IS NOT NULL)) AS n FROM forwarded",
+        "SELECT i, sum(list_sum(v)) AS total FROM forwarded GROUP BY i",
+    ] {
+        let plan = rows(&conn, &format!("EXPLAIN (FORMAT JSON) {query}"))?;
+        assert!(
+            format!("{plan:?}").contains("scandal.list_reduce"),
+            "{plan:?}"
+        );
+        super::assert_same(
+            &conn,
+            "forwarded",
+            &format!("{} ORDER BY i", query.replace("forwarded", "{t}")),
+        )?;
+    }
     for sql in [
         "SELECT i, list_sum(v), list_count(v), list_sum(list_transform(v, lambda g:g IS NOT NULL)),
          list_sum(list_transform(v, lambda g:g=2)) FROM {t} ORDER BY i",

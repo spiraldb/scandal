@@ -142,10 +142,37 @@ static bool ProjectAggregateInputs(LogicalAggregate &aggregate, LogicalOperator 
     return true;
 }
 
-void plan_projections(LogicalOperator &plan) {
+// A view can leave a projection that only renames or reorders columns.
+// Keep the consumer's aliases and types, replacing only the input bindings.
+static void InlineForwarders(LogicalOperator &plan) {
+    for (auto &child : plan.children) InlineForwarders(*child);
+    if (plan.type != LogicalOperatorType::LOGICAL_PROJECTION || plan.children.size() != 1 ||
+        plan.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) return;
+    auto &inner = plan.children[0]->Cast<LogicalProjection>();
+    if (inner.children.size() != 1 || inner.children[0]->type != LogicalOperatorType::LOGICAL_GET) return;
+    auto &get = inner.children[0]->Cast<LogicalGet>();
+    if (!is_table_scan(get.function) || !get.bind_data || has_ordinality(get)) return;
+    for (auto &expr : inner.expressions) {
+        if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF ||
+            expr->Cast<BoundColumnRefExpression>().Depth()) return;
+    }
+    for (auto &expr : plan.expressions) {
+        ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+            expr, [&](BoundColumnRefExpression &ref, auto &) {
+                auto &binding = ref.BindingMutable();
+                if (!ref.Depth() && binding.table_index == inner.table_index) {
+                    binding = inner.expressions[binding.column_index]->Cast<BoundColumnRefExpression>().Binding();
+                }
+            });
+    }
+    auto input = std::move(inner.children[0]);
+    plan.children[0] = std::move(input);
+}
+
+static void PushProjections(LogicalOperator &plan) {
     if (plan.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && plan.children.size() == 1 &&
         ProjectAggregateInputs(plan.Cast<LogicalAggregate>(), *plan.children[0])) return;
-    for (auto &child : plan.children) plan_projections(*child);
+    for (auto &child : plan.children) PushProjections(*child);
     if (plan.type != LogicalOperatorType::LOGICAL_PROJECTION || plan.children.size() != 1 ||
         plan.children[0]->type != LogicalOperatorType::LOGICAL_GET) return;
     auto &get = plan.children[0]->Cast<LogicalGet>();
@@ -163,4 +190,9 @@ void plan_projections(LogicalOperator &plan) {
     for (auto &expr : plan.expressions) CollectInputs(expr, slots, reduced);
     if (reduced) PushOutputs(get, slots);
 }
+void plan_projections(LogicalOperator &plan) {
+    InlineForwarders(plan);
+    PushProjections(plan);
+}
+
 } // namespace duckdb
