@@ -55,6 +55,39 @@ static void check_schema(ib_session *session, const char *path) {
     ibsc_close(h);
 }
 
+// Compare merged EventDate extrema with the units exported by a flat scan.
+static void check_event_date(ib_session *session, const char *path) {
+    const uint8_t name[] = "EventDate";
+    local *h = ibsc_open(session, path, strlen(path));
+    assert(h && !ibsc_project(h, name, sizeof(name) - 1, NULL, 0));
+    int64_t values[127], smallest = INT64_MAX, largest = INT64_MIN, n;
+    uint64_t rows = 0, words[2];
+    while ((n = ibsc_next(h, 127)) != 0) {
+        if (n == -2) continue;
+        assert(n > 0 && !ibsc_ints(h, 0, values, 127));
+        assert(!ibsc_valid(h, 0, words, 2));
+        for (int64_t i = 0; i < n; ++i) {
+            if (values[i] < smallest) smallest = values[i];
+            if (values[i] > largest) largest = values[i];
+        }
+        rows += n;
+    }
+    ibsc_close(h);
+
+    h = ibsc_open(session, path, strlen(path));
+    assert(h && !ibsc_project(h, name, sizeof(name) - 1, NULL, 0));
+    assert(!ibsc_measures(h, 0, 6) && !ibsc_request(h, 0));
+    while ((n = ibsc_next(h, 127)) == -2) {}
+    assert(n == -3 && !ibsc_answer(h, 1));
+    while ((n = ibsc_next(h, 127)) == -2) {}
+    int64_t high, min, max;
+    uint64_t low, valid;
+    assert(n == -4 && !ibsc_total(h, 0, &high, &low, &valid, &min, &max));
+    assert(rows && valid == rows && ibsc_whole(h) == rows);
+    assert(!high && !low && min == smallest && max == largest);
+    ibsc_close(h);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     const uint64_t bits[] = {UINT64_C(1) << 63, 5, 1};
@@ -98,6 +131,7 @@ int main(int argc, char **argv) {
     session->host = scandal_host_new(&callbacks, NULL);
     assert(session->session && session->host && !ibq_register(session->session));
     check_schema(session, argv[1]);
+    check_event_date(session, argv[1]);
     local *h = ibsc_open(session, argv[1], strlen(argv[1]));
     assert(h && !ibsc_project(h, (const uint8_t *)"UserID", 6, NULL, 0));
     assert(!ibsc_project(h, (const uint8_t *)"SearchPhrase", 12, NULL, 0));
