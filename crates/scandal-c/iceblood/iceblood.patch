@@ -1,6 +1,6 @@
 --- a/pkg/objstore/machine.blood
 +++ b/pkg/objstore/machine.blood
-@@ -5,2 +5,38 @@
+@@ -5,2 +5,41 @@
  // All may be called from several threads at once.
 +pub shareable extern service ScanDAL {
 +    fn sc_session(budget: u64) -> u64 = "ibsc_session"
@@ -8,6 +8,9 @@
 +    fn sc_cancel(h: u64) = "ibsc_cancel"
 +    fn sc_stats(h: u64, mut counts: [u64]) = "ibsc_stats"
 +    fn sc_open(session: u64, path: [u8]) -> u64 = "ibsc_open"
++    fn sc_field(h: u64, index: u64, mut name: [u8]) -> i32 = "ibsc_field"
++    fn sc_file_rows(h: u64) -> i64 = "ibsc_file_rows"
++    fn sc_file_size(h: u64) -> i64 = "ibsc_file_size"
 +    fn sc_project(h: u64, name: [u8], expr: [u8]) -> i32 = "ibsc_project"
 +    fn sc_place(h: u64) -> i32 = "ibsc_place"
 +    fn sc_first(h: u64, rows: u64) -> i32 = "ibsc_first"
@@ -615,3 +618,48 @@
 -    s.check_key(by[0], n)
 +    for key in by { s.check_key(key, n) }
      for st in p.states { s.check(st.arg, n) }
+--- a/pkg/engine/files.blood
++++ b/pkg/engine/files.blood
+@@ -22,3 +22,3 @@
+     let low: str = std.text.lower(path[0])
+-    low.ends_with(".parquet") || low.contains(".parquet?") || is_json_file(path[0]) || is_csv_file(path[0])
++    low.ends_with(".vortex") || low.ends_with(".parquet") || low.contains(".parquet?") || is_json_file(path[0]) || is_csv_file(path[0])
+ }
+@@ -183,3 +183,7 @@
+     }
+-    out
++    [ps.clone() for ps in out if !scandal_objects(ps)]
++}
++
++priv fn scandal_objects(paths: Vec<str>) -> bool {
++    paths.any(|p: str| -> bool { p.starts_with("s3://") || p.ends_with(".vortex") })
+ }
+@@ -421,2 +425,21 @@
+     }
++    if scandal_objects(patterns) {
++        if o != (FileOptions {}) || asked.number || asked.group { fail wrong("ScanDAL explicit objects require default file options") }
++        let files: Vec<scan.PlainFile> = [scan.PlainFile { name: p.clone(), url: "", size: 0, end: [] } for p in patterns]
++        scan.pin_files(mut files)
++        check_plain_files_exec(ld, files)?
++        let rows: Vec<u64> = []
++        let fields: Vec<tabular.Field> = scan.scandal_schema(mut files, mut rows) catch { e => fail file_error(e) }
++        let entries: Vec<tabular.Entry> = []
++        for i in 0..files.len() {
++            let entry: tabular.Entry = files[i].entry([])
++            entry.rows = rows[i]
++            entry.one_group = false
++            entries.push(move entry)
++        }
++        let t: tabular.Table = scan.plain_table(std.text.join(patterns, ", "), fields, [], [], true)
++        sets.push(FileSet { patterns: patterns.clone(), options: o.clone(), table: out.len() })
++        out.push(TableInfo { path: path.clone(), table: move t, files: move entries, origin: .AdminOnly { what: "reading files or URLs" } })
++        return
++    }
+     let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", o.allow_empty, pool, seen) catch { e => fail file_error(e) }
+--- a/pkg/scan/sched.blood
++++ b/pkg/scan/sched.blood
+@@ -429,3 +429,3 @@
+     p.lent = true
+-    for i in 0..p.files.len() { if !p.src[i].local && p.files[i].inline.len() == 0 && p.files[i].encryption_key.len() == 0 && p.files[i].live is .None && p.files[i].format == .Parquet { other.ahead.push(Coming { url: p.files[i].url.clone(), size: p.files[i].size, beside: p.files.len() + other.files.len(), likely: p.files[i].likely.clone(), foot: p.files[i].foot }) } }
++    for i in 0..p.files.len() { if !p.src[i].local && !objstore.plain_url(p.files[i].url).starts_with("s3://") && p.files[i].inline.len() == 0 && p.files[i].encryption_key.len() == 0 && p.files[i].live is .None && p.files[i].format == .Parquet { other.ahead.push(Coming { url: p.files[i].url.clone(), size: p.files[i].size, beside: p.files.len() + other.files.len(), likely: p.files[i].likely.clone(), foot: p.files[i].foot }) } }
+ }
