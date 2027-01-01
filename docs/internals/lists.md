@@ -6,7 +6,7 @@ A list column with separately addressable elements spans two row spaces. Parent 
 
 ## Filtering in two row spaces
 
-Parent filters run as in any other scan. An infallible static element predicate when null and empty lists are dropped can be ordered right among them. Under null-preserving `UNNEST`, a predicate that accepts `NULL`, such as `item IS NULL`, cannot run early: an empty list emits one row with a `NULL` element, and pruning elements beforehand would confuse an originally empty list with a non-empty list whose elements all failed ([List unnesting](../reference/datafusion-pushdown.md#list-unnesting)).
+Parent filters run as in any other scan. An infallible static element predicate when null and empty lists are dropped can be ordered right among them. Both policies that preserve null lists delay `item IS NULL` until after expansion ([List unnesting](../reference/datafusion-pushdown.md#list-unnesting)). Only `PreserveNullsAndEmpty` also gives an empty list a synthetic null. Under that policy, `[]` must pass the test once and `[7]` must never pass. Removing `7` first would make the two lists look alike.
 
 For parents still under consideration, we decode only the offsets that bound their lists. Queries that ask only for list length or nullability finish here without reading an element page.
 
@@ -16,7 +16,7 @@ When a query drops null and empty lists, a parent whose elements all fail drops 
 
 ## Expanding without copying
 
-Contiguous elements in output order pass through as decoded. Two cases break a contiguous slice and require gathering elements into a new array: overlapping or out-of-order list views can visit elements out of sequence or more than once, and null-preserving `UNNEST` inserts synthetic `NULL` entries for empty and null lists that do not exist in the element column.
+Contiguous elements in output order pass through as decoded. Two cases break a contiguous slice and require gathering elements into a new array: overlapping or out-of-order list views can visit elements out of sequence or more than once, and null-preserving `UNNEST` inserts synthetic `NULL` entries for null lists and, under `PreserveNullsAndEmpty`, for empty lists.
 
 For parent columns, the offsets already mark where each list ends. Leaving out dropped parents and accumulating the surviving counts turns those offsets into run ends: each parent value is stored once beside the output row where its run ends.
 

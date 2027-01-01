@@ -14,7 +14,7 @@ A file qualifies for metadata folding when [evidence](../reference/glossary.md#e
 
 In an unordered ungrouped scan, each worker folds its decoded rows into a private accumulator and emits one partial state at the end, while metadata-answered files emit straight to the output. If no row survives anywhere in the scan, we emit the empty partial state so the host still receives one row. When the host requests an ordered ungrouped scan, workers pass one shared accumulator along in physical order and merge each metadata-answered file when its turn arrives.
 
-Floating-point addition is not associative, so rounding depends on the order of additions. We combine floating-point partial sums across files, zones, runs, and workers only when the host permits regrouping on that measure. DuckDB and DataFusion grant this permission for ordinary unordered floating-point `SUM` and `AVG`, while compensated or ordered aggregates keep it off. Without that permission, floating-point sums neither merge out of order nor fold stored totals.
+Floating-point addition is not associative, so rounding depends on the order of additions. We fold stored totals and reuse reordered floating-point partials across files, zones, and runs only when the host permits regrouping on that measure. DuckDB and DataFusion grant this permission for ordinary unordered floating-point `SUM` and `AVG`, while compensated or ordered aggregates keep it off. To preserve scalar input order, leave regrouping off and request an ordered scan so workers pass one serial accumulator instead of accumulating private subsets in parallel ([Describing a query](../reference/host-api.md#describing-a-query)).
 
 ## Facts strong enough to answer
 

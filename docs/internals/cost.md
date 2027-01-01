@@ -62,10 +62,10 @@ bytes / throughput
 
 - `spans` — `max(1, remaining stretches)`, counting open and expected unopened stretches.
 - `new_reads` — fresh physical requests not in memory or in flight.
-- `D` — `max(1, min(depth, parallel))`, effective read depth bounded by current depth and useful storage concurrency ([I/O scheduling](io.md)).
+- `D` — effective read depth: `∞` before any read completes (`drain == 0`), and `max(1, min(depth, parallel))` once measured ([I/O scheduling](io.md)).
 - `W` — `min(workers, spans)`, effective workers.
 
-The `1 / spans` term amortizes a round trip over remaining stretches. `new_reads / D` charges each fresh request for one storage slot. With one stretch left, `spans = 1` and `W = 1`, so it pays the full round trip and full CPU time even on eight workers. Latency, throughput, and concurrency come from [completed reads](io.md), CPU time from earlier stretches, and bytes in memory cost nothing.
+The `1 / spans` term amortizes a round trip over remaining stretches. Once throughput is measured, `new_reads / D` charges each fresh request for one storage slot. Before any read completes, `D` is infinite, so `new_reads / D` is zero and a first optional-metadata decision pays only `latency / spans`. With one stretch left, `spans = 1` and `W = 1`, so it pays the full round trip and full CPU time even on eight workers. Latency, throughput, and concurrency come from [completed reads](io.md), CPU time from earlier stretches, and bytes in memory cost nothing.
 
 ## Optional facts
 

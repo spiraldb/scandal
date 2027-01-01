@@ -32,7 +32,7 @@ At 0.1 ms latency, two rows justify the index to skip ten pages, and repeat scan
 
 ## Row addresses with holes
 
-Multi-file plans use one of two physical address layouts. When a manifest knows every file's row count, `Plan::lazy` places files back to back with cumulative row ends. When footers are unread, a directory reserves a `2^40`-row strided slot per file in a 64-bit address space so catalog facts attach before opening footers, leaving trailing addresses past a file's actual rows, such as above 1,000,000, as holes.
+Multi-file plans use one of two physical address layouts. When a manifest knows every file's row count, `Plan::lazy` places files back to back with cumulative row ends. Before reading footers, a directory reserves `2^40` addresses per file in a 64-bit address space so catalog facts attach immediately. File `i` starts at `i × 2^40`, counting files from zero. A million-row file uses offsets `0` through `999,999`, leaving the rest of its slot empty.
 
 Deletes leave holes in the same space instead of renumbering rows. Within one pinned plan, addresses never shift: file statistics still match physical rows beneath deletes, delete masks union cleanly, and saved positions stay valid for that revision. [Random access](positions.md) covers address arithmetic, revisions, and how physical addresses differ from live ordinals.
 

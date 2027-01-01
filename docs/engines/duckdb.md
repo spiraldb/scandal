@@ -230,7 +230,7 @@ With `allow_empty = true`, an empty glob returns zero rows with one `BOOLEAN` co
 
 `position = 'col'` adds a virtual `UBIGINT` row-address column ([Random access](../internals/positions.md)). Requesting `position` pins the complete unpruned listing and can inspect every file before lookup. `revision` verifies at bind that the snapshot matches a token from `scandal_revision_<name>`, which returns one `VARCHAR` column named `revision` and accepts neither `position` nor `revision`. A scan rejects `revision` unless `position` is also set.
 
-`scandal_take_<name>` requires `position` naming a `UBIGINT` column in its input relation. Preserve the same source file order when reusing addresses or a `revision` token:
+`scandal_take_<name>` requires `position` naming a `UBIGINT` column in its input relation. Local files mint a revision token only on Unix once both modification and status-change times are at least one second old ([Metadata cache](../internals/caching.md#file-versions-and-validity)). Running `scandal_revision_parquet` immediately after writing the setup files, or on other platforms, fails with `no stable position revision`. Preserve the same source file order when reusing addresses or a `revision` token:
 
 ```sql
 SELECT revision

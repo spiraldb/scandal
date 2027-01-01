@@ -31,7 +31,7 @@ Addresses in `rows` outside the plan or in directory gaps select nothing. Leave 
 | `PreserveNulls` | 1 null element | 1 null element | 0 rows |
 | `PreserveNullsAndEmpty` | 1 null element | 1 null element | 1 null element |
 
-Bind the optional boolean `element_filter` to `UnnestSpec::elem_dtype(root, list_path)?` with `root()` as the element, and bind `post_filter` and `projection` to `UnnestSpec::virtual_row_dtype(root, list_path, null_handling)?`, which replaces the list field with the element type made nullable whenever `null_handling != Drop`. Synthetic `null` elements must pass both filters to survive.
+Bind the optional boolean `element_filter` to `UnnestSpec::elem_dtype(root, list_path)?` with `root()` as the element. Bind `post_filter` and `projection` to `UnnestSpec::virtual_row_dtype(root, list_path, null_handling)?`, which replaces the list field with the element type and makes it nullable whenever `null_handling != Drop`. Synthetic `null` elements must pass both filters to survive.
 
 **Row limits and selection ([`Wanted`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs))**
 
@@ -75,7 +75,7 @@ Register ScanDAL plugins with [`new_scan_session`](https://github.com/spiraldb/s
 
 Do not set `ring` if a host stream can stay unpolled, because a rung seat must step again or drop its `Worker`. Even with `ring`, some events call `notify` directly. Do not wire `reader` to an idle worker that only calls `more_reads`.
 
-Use one monotonic nanosecond clock `now: impl Fn() -> u64` for `Config::clock` and every timed call: pass the function itself to `worker.step(now)` and `read.complete_timed(sent, now, result)`, and `u64` timestamps from `now()` to `next_read`, `read.complete`, and `worker.handoff`.
+Use one monotonic nanosecond clock `now: impl Fn() -> u64` for `Config::clock` and every timed call. Pass the function itself to `worker.step(now)` and `read.complete_timed(sent, now, result)`, and pass `u64` timestamps from `now()` to `next_read`, `read.complete`, and `worker.handoff`.
 
 ## Driving workers
 
@@ -117,7 +117,7 @@ Call [`Scan::next_read(now())`](https://github.com/spiraldb/scandal/blob/develop
 
 [`Scan::more_reads()`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) reports how many pulls are currently invited without reserving them, and always arms `Config::reader` on a live scan. Still pull until `next_read` returns `None` before sleeping.
 
-Use one [`ReaderQueue`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/readers.rs) per scan on async runtimes or thread pools ([DataFusion](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs)): call `queue.fill(&scan)` after every step, read completion, and reader wake, spawn one task per returned [`QueuedReader`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/readers.rs), and call `slot.next_read(&scan, now())` when ready to start I/O. Dropping an unused `QueuedReader` returns its slot automatically.
+Use one [`ReaderQueue`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/readers.rs) per scan on async runtimes or thread pools ([DataFusion](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-datafusion/src/host.rs)). Call `queue.fill(&scan)` after every step, read completion, and reader wake, spawn one task per returned [`QueuedReader`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/readers.rs), and call `slot.next_read(&scan, now())` only when that task is ready to start I/O. Dropping an unused `QueuedReader` returns its slot automatically.
 
 Each [`Read`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/scan/host.rs) exposes `read.span() -> Span` (`object`, `offset`, `len`) and `read.object() -> Option<&Object>` when named. Settle every `Read` once from any thread:
 
@@ -184,7 +184,7 @@ match gather.pop()? {
 
 Chain [`Advice::with_integer_lookup(lookup)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs) on a unary integer predicate to prune zones against a host bitmap or hash table: returning `false` for `(lo, hi)` promises that no integer in `[lo, hi]` and no `NULL` matches.
 
-**Integer join filters (`JoinFilter` and `JoinKeys`)**. Create [`JoinFilter::default()`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/join.rs), bind an integer probe column with `join.advice(field, plan.dtype())?`, pass it in `Wanted::Candidates`, start collection with `let mut keys = join.build(estimated_rows, available_bytes)`, stop early if `!keys.needed()`, feed every non-null build key with `keys.extend(iter)`, and call `keys.finish()` only after exhausting the entire build side ([Polars](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/join.rs)). Dropping `JoinKeys` without `finish()` passes every row. Negative keys, outliers, or small budgets fall back from a direct bitset to a `[min, max]` range, and null probe keys always survive.
+**Integer join filters (`JoinFilter` and `JoinKeys`)**. Create `let join = JoinFilter::default();` ([Polars](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-polars/src/join.rs)). For the integer probe column, put `join.advice(field, plan.dtype())?` in `Wanted::Candidates`. On the build side, create `let mut keys = join.build(estimated_rows, available_bytes);` and drop the original `join` handle once all probes are bound so `needed()` reflects active probes. Feed each batch's non-null keys to `keys.extend(iter)`. If `!keys.needed()`, stop collecting filter keys and leave the join itself alone. Call `keys.finish()` only after a successful, complete build. Dropping `JoinKeys` without `finish()` passes every row. Negative keys, outliers, or small budgets fall back from a direct bitset to a `[min, max]` range, and null probe keys always survive.
 
 **Dynamic expressions in required filters or outputs**. When `Query::filter` or `Query::emit` contains a [dynamic node](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition/dynamic.rs), ScanDAL takes one consistent snapshot per [stretch](glossary.md#stretch "A range of rows in a file that is filtered together.") or independent output batch, covering any advice on those rows.
 
@@ -218,7 +218,7 @@ Notes on specific metrics:
 
 ## The C API
 
-The C API mirrors the Rust host API. Link one final library bundle and use its headers and destructors together. See [`scan.c`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c-bundle/examples/scan.c) for an end-to-end scan with dynamic predicate and Arrow export, [`api.c`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c-bundle/tests/api.c) and [`catalog.c`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c-bundle/tests/catalog.c) for full API coverage, and [Extra CI checks](contributing.md#extra-ci-checks) for the C link command. Custom Rust bundles can borrow handles at the boundary through [`scandal_c::ffi`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c/src/ffi.rs).
+The C API covers scans, queries, metadata lookups, caches, memory budgets, partial mergers, and join filters. It has no counterpart to `Gather::announce`, `turn`, and `pop` for ordered, duplicate-preserving batched position lookups, because `scandal_rows` converts ranges into a deduplicated `RowSet`. Link one final library bundle and use its headers and destructors together. See [`scan.c`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c-bundle/examples/scan.c) for an end-to-end scan with dynamic predicate and Arrow export, [`api.c`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c-bundle/tests/api.c) and [`catalog.c`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c-bundle/tests/catalog.c) for full API coverage, and [Extra CI checks](contributing.md#extra-ci-checks) for the C link command. Custom Rust bundles can borrow handles at the boundary through [`scandal_c::ffi`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-c/src/ffi.rs).
 
 **Ownership, lifetimes, callbacks, and required fields**.
 

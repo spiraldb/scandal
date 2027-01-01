@@ -43,7 +43,8 @@ Queries return the right results with or without [`register_rules`](https://gith
 | --- | --- |
 | Built-in DataFusion hooks | Column pruning, table-scan `WHERE` filters, `LIMIT`, `OFFSET`, scalar `SELECT`, sort order |
 | `register_rules` | Physical and runtime filter pushdown via `scandal_restore_fetch`, plus all rewrites below |
-| `register_rules_with_aggregates` / `register_rules_with_join_counts` | Toggle aggregates, `GROUP BY`, grouped Top-N, or left-join counts while keeping the other rules |
+| `register_rules_with_aggregates` | Disable aggregate pushdown, grouped Top-N, and left-join counts together when `false` |
+| `register_rules_with_join_counts` | Disable only the logical left-join counts rule while keeping physical reductions |
 
 See [DataFusion pushdown reference](../reference/datafusion-pushdown.md) for the exact rule names, eligibility checks, and off switches.
 
@@ -117,7 +118,7 @@ DataFusion's built-in reader does not expose ScanDAL's metric set, so compare Sc
 1. **Compare join order and operators in `EXPLAIN`.** If join order or build side differs, compare `estimated_rows` on `ScandalExec` ([Estimates](../internals/estimates.md)). On a hash join probe, `OnDemand` postpones opening a multi-partition probe until its first poll so the build side can publish its runtime filter ([Deferred join probes](../reference/datafusion-pushdown.md#deferred-join-probes)).
 2. **Check which filters and rewrites reached `ScandalExec`.** A remaining `FilterExec` keeps its columns in `projection`, pulls `limit` off the scan, and blocks aggregate and Top-N pushdown. Check `emit`, `top_n`, and `dynamic` against [DataFusion pushdown reference](../reference/datafusion-pushdown.md).
 3. **Compare `reads`, `bytes_read`, `pages_decoded`, and `rows_delivered` across two ScanDAL runs in `EXPLAIN ANALYZE`.** More `reads` or `bytes_read` points to lost pruning or extra I/O, so check `files_excluded`, `store_hits`, and `zones_*`, and inspect `dynamic=[...]` in `EXPLAIN` rather than relying on `zones_join`. Similar `bytes_read` with more `pages_decoded` or `decode_ns` points to work after reads, such as extra columns in `projection` or an unpushed `GROUP BY` or `UNNEST`.
-4. **Disable one rule to test a suspicion.** Use `register_rules_with_aggregates(builder, false)`, `register_rules_with_join_counts(builder, false)`, or `table.with_projection_pushdown(false)`. To disable one physical rule such as `scandal_topn`, filter `physical_optimizers()`, build a new context, register the source again, and verify in `EXPLAIN`:
+4. **Disable rules to isolate a change.** Use `register_rules_with_join_counts(builder, false)` to omit only left-join counts while keeping physical reductions. Passing `false` to `register_rules_with_aggregates` omits aggregate pushdown, grouped Top-N, and left-join counts together, and `table.with_projection_pushdown(false)` omits computed projections, computed aggregate inputs, and `UNNEST` together. To isolate one physical rule such as `scandal_topn`, filter `physical_optimizers()`, build a new context, register the source again, and verify in `EXPLAIN`:
 
 ```rust
 let base = register_rules(SessionStateBuilder::new().with_default_features()).build();
@@ -168,7 +169,7 @@ Unversioned row addresses from `'position'` or `with_position` are valid only fo
 
 Local paths and `file://` URLs open directly on disk. For any other URL, ScanDAL looks up the `object_store` registered on `SessionContext` for that URL's scheme and bucket or host, and fails if none is registered. See [What is supported](../support.md#table-formats) for metadata discovery and supported Iceberg, Delta Lake, and Lance features.
 
-To query an Iceberg table on S3, add `object_store = { version = "0.14", features = ["aws"] }` and `scandal-iceberg`, export `AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_ENDPOINT_URL_S3` if using a custom endpoint, and register the store on `ctx`:
+To query an Iceberg table on S3, add `object_store = { version = "0.14", features = ["aws"] }` and `scandal-iceberg` to `Cargo.toml`. Export `AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_ENDPOINT_URL_S3` for a custom endpoint, then register the store on `ctx`:
 
 ```rust
 use datafusion::datasource::listing::ListingTableUrl;
@@ -214,7 +215,7 @@ Omit the selector to read the current snapshot. `CREATE EXTERNAL TABLE` takes th
 
 | ScanDAL option | Effect |
 | --- | --- |
-| `register_rules_with_aggregates` / `register_rules_with_join_counts` | Toggle aggregate or left-join count rules |
+| `register_rules_with_aggregates` / `register_rules_with_join_counts` | Toggle aggregates, grouped Top-N, and left-join counts together, or join counts alone |
 | `ScandalTable::open` / `open_in` / `open_table` | Open local, session, or named tables |
 | `open_partitioned` / `PARTITIONED BY`, `'filename'` | Hive partitions and file-path column |
 | `open*_with_store` / `open_table_with_session` | Share `Store` or custom `VortexSession` |

@@ -73,7 +73,8 @@ INFO: parquet
 - The filter must be row-separable, with no window functions (`.over(...)`) or reductions (`.mean()`).
 - Supported literals: `String`, `Boolean`, integers up to 64 bits, `Float32`, `Float64`, `Date`, `Datetime` (`ms`, `us`, `ns`), and `Decimal` up to precision 38.
 - Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) require compatible types, plus non-overflowing decimal widening casts against integer or decimal literals.
-- Boolean, range, and membership tests: `&`, `|`, `~`, `is_null`, `is_not_null`, `is_nan`, `is_not_nan`, `is_between` (any `closed` mode), and `is_in` on a non-list column against a matching-type literal list or single-element imploded `Series` (either `nulls_equal` setting).
+- Boolean and range tests: `&`, `|`, `~`, `is_null`, `is_not_null`, `is_nan`, `is_not_nan`, and `is_between` in any `closed` mode.
+- Membership tests: `is_in` on a non-list column against a matching-type literal list or single-element imploded `Series`, with either `nulls_equal` setting.
 - Arithmetic and structs: same-type integer or float `+`, `-`, `*`, and `.struct.field("name")`.
 - Numeric casts: infallible value-preserving conversions from `Boolean`, integers up to 64 bits, or floats to `Int8`..`Int64`, `UInt8`..`UInt64`, `Float32`, or `Float64`.
 - Strings: literal `str.starts_with`, literal `str.ends_with`, and `str.contains` with a literal or valid Rust regex within the default limit while `POLARS_REGEX_SIZE_LIMIT` is unset. Setting `POLARS_REGEX_SIZE_LIMIT` keeps all `str.contains` calls in Polars.
@@ -189,7 +190,7 @@ Conditions beyond [Collection rewrite rules](#collection-rewrite-rules):
 - Every sort key must use [Rewrite expressions](#rewrite-expressions), reference at least one column, be infallible, and produce a comparable non-nested type (primitive, boolean, string, binary, decimal, date, or timestamp).
 - For grouped Top-N, every sort key must be a plain output column name from an eligible `.group_by(...).agg(...)` under [Scalar and grouped aggregates](#scalar-and-grouped-aggregates). At least the leading sort key must be a grouping key to push a cutoff.
 
-When a sliced sort over an eligible `.group_by(...).agg(...)` uses only plain output column names but leads with an aggregate measure instead of a grouping key, no cutoff pushes, yet partial aggregation still runs inside ScanDAL even on ordinary `.collect()`.
+A sliced sort over an eligible `.group_by(...).agg(...)` can use plain output column names and still lead with an aggregate measure instead of a grouping key. In that case no Top-N cutoff pushes, yet partial aggregation still runs inside ScanDAL even on ordinary `.collect()`.
 
 ## Scalar and grouped aggregates
 
@@ -243,7 +244,8 @@ Open two `scandal.scan_*` bindings to prune a self-join. Conditions beyond [Auto
 
 - Every leaf input must be `PYTHON[ScanDAL] SCAN []` with no `n_rows` cap, and every join must use `validate="m:m"`.
 - Unsupported operators anywhere in the plan disable key transfer, including `DataFrame` inputs, `pl.concat`, `with_row_index`, `explode`, `gather`, windows, `join_asof`, `join_where`, and Python callbacks.
-- Join keys must be unchanged, matching-type integers up to 64 bits (excluding `Int128` and `UInt128`) from two distinct scan occurrences, and a participating scan must bind all of its pushed filters with no residual.
+- Join keys must come from two distinct scan occurrences as unchanged, matching-type integers up to 64 bits, excluding `Int128` and `UInt128`.
+- Every participating scan must bind all of its pushed filters with no residual.
 - Keys trace through plain references, renames, row-local filters, `.cache()`, `.set_sorted(...)`, unsliced local sorts, and plain column-key `.group_by(...)` with simple reductions (`pl.len()`, `count()`, `n_unique()`, `min()`, `max()`, non-decimal `sum()`).
 - Tracing stops on a branch at `with_columns`, `.slice(...)`, computed expressions, or `full`, `cross`, and sliced joins. Joins below a `full`, `cross`, or sliced join still transfer keys.
 
@@ -293,6 +295,7 @@ RIGHT PLAN ON: [col("cust_id")]
 END INNER JOIN
 ```
 
-- Both inner-join inputs must be bare `PYTHON[ScanDAL] SCAN []` frames with disjoint column names and matching inner-join key types, and no prior `.filter(...)`, `.select(...)`, `.as_polars()`, or per-file schema alignment.
-- Both joins must use a single plain string column name per side (no list, wildcard, `^` regex, or expression), `validate="m:m"`, and `maintain_order` set to `None` or `"none"`.
+- Both inner-join inputs must be bare `PYTHON[ScanDAL] SCAN []` frames with disjoint column names and matching join key types.
+- Neither input may have a prior `.filter(...)`, `.select(...)`, `.as_polars()`, or per-file schema alignment.
+- Both joins must name one plain string column per side rather than a list, wildcard, `^` regex, or expression. Both must also use `validate="m:m"` and `maintain_order` set to `None` or `"none"`.
 - The `semi` join must directly follow the inner join on a non-key column owned by one of the two scans.

@@ -68,7 +68,11 @@ FilterExec: md5(status) < 8, ...
 Logical pushability, physical transfer, and execution order are separate:
 
 - **Logical eligibility at scan creation.** The adapter inspects [conditions](glossary.md#condition "One of the parts of a filter that are joined by AND.") in written order. An expression must be non-volatile, contain no runtime filter, and translate to a boolean Vortex predicate. Once an earlier condition is unpushed or inexact, any later expression that can fail at runtime is declined so it cannot error on rows the earlier condition would have dropped. For example, `md5(status) < '8' AND CAST(note AS INT) > 0` pushes neither condition, whereas `CAST(note AS INT) > 0 AND md5(status) < '8'` pushes the cast and leaves only `md5(status) < '8'` in `FilterExec`.
-- **Physical filter transfer after scan creation.** `ScandalExec` accepts physical parent filters only when `scandal_restore_fetch` immediately precedes every `FilterPushdown` pass, the condition is exact and infallible, the scan emits plain columns without projecting `position`, and the scan has no `limit`, `skip`, `top_n`, or grouped input slice.
+- **Physical filter transfer after scan creation.** `ScandalExec` accepts a physical parent filter only when all of these hold:
+  - `scandal_restore_fetch` immediately precedes every `FilterPushdown` pass.
+  - The condition is exact and infallible.
+  - The scan emits plain columns without projecting `position`.
+  - The scan has no `limit`, `skip`, `top_n`, or grouped input slice.
 - **Execution order.** Once conditions are admitted, ScanDAL's scheduler can reorder freely reorderable pushed conditions while keeping fallible expressions behind their guards ([Cost model](../internals/cost.md)).
 
 ## Limits and offsets
@@ -97,7 +101,7 @@ Direct pushdown onto `ScandalExec` requires:
 
 - For `limit` at scan creation, every `WHERE` filter is exact so no `FilterExec` remains above the scan.
 - For direct `skip`, there are no `WHERE` or `position` filters and the offset lies inside the table's known dense prefix.
-- For physical `LIMIT` pushdown (`with_fetch`), the scan runs on one partition or already carries a scan `limit` no larger than the new fetch, emits rows rather than aggregates, and has no `top_n`, runtime filters, or inexact filters.
+- For physical `LIMIT` pushdown (`with_fetch`), the scan must emit rows rather than aggregates and have no `top_n`, runtime filters, or inexact filters. It must also run on one partition or already carry a scan `limit` no larger than the new fetch.
 
 ## Existing sort order
 
@@ -143,7 +147,11 @@ Subscribing requires:
 
 - `scandal_restore_fetch` immediately precedes every `FilterPushdown` pass in the session.
 - The scan has no `limit`, `skip`, `top_n`, grouped input slice, or `emit=aggregate(...)`.
-- The filter maps back to table columns: any non-position column for plain scans, an expression over table columns for `emit=project(...)`, a plain-column grouping key for `emit=group_by(...)`, or a passed-through parent column for `emit=unnest(...)`.
+- The filter maps back to table columns:
+  - plain scans: any non-position column
+  - `emit=project(...)`: an expression over table columns
+  - `emit=group_by(...)`: a plain-column grouping key
+  - `emit=unnest(...)`: a passed-through parent column
 
 Control filter generation with `datafusion.optimizer.enable_join_dynamic_filter_pushdown`, `enable_topk_dynamic_filter_pushdown`, or `enable_dynamic_filter_pushdown`.
 
@@ -300,7 +308,12 @@ AggregateExec: mode=Partial, ...
   ScandalExec: ..., projection=[arg0, arg1], ..., emit=project(...)
 ```
 
-Extracting computed inputs requires `with_projection_pushdown(true)`, an `AggregateExec` in `Partial`, `Single`, or `SinglePartitioned` mode directly above `ScandalExec` with no `GROUPING SETS`, `FILTER`, `ORDER BY`, fused limit, volatile inputs, or dynamic filters produced by the aggregate, rebuildable aggregate arguments that preserve the output schema, and at least one non-column, non-literal input qualifying under [Column and scalar projections](#column-and-scalar-projections).
+Extracting computed inputs requires:
+
+- `with_projection_pushdown(true)` and an `AggregateExec` in `Partial`, `Single`, or `SinglePartitioned` mode directly over `ScandalExec`.
+- No `GROUPING SETS`, `FILTER`, `ORDER BY`, fused limit, volatile inputs, or dynamic filters produced by the aggregate.
+- At least one non-column, non-literal argument qualifying under [Column and scalar projections](#column-and-scalar-projections).
+- Aggregate arguments that DataFusion can rebuild without changing the output schema.
 
 ## Left-join match counts
 
@@ -326,7 +339,13 @@ Projection: a.customer_id, coalesce(sum(__scandal_counts_<id>.n), Int64(0)) AS c
             TableScan: orders
 ```
 
-This rewrite requires one grouping key `a.key` and one `COUNT(b.col)` with no `DISTINCT`, `FILTER`, `ORDER BY`, `IGNORE NULLS`, or `RESPECT NULLS`, sitting over a `LEFT JOIN ... ON a.key = b.key` with at most a plain-column projection between them and no `USING`, `IS NOT DISTINCT FROM`, extra keys, or join filter. `a.key`, `b.key`, and `b.col` must be table-qualified with `b.col` only on the right and `a.key` and `b.key` of the same integer type, and the right side must reach a `ScandalTable` without `LIMIT` or `OFFSET` through only plain projections, filters, and aliases.
+This rewrite requires:
+
+- One grouping key `a.key` and one `COUNT(b.col)` with no `DISTINCT`, `FILTER`, `ORDER BY`, `IGNORE NULLS`, or `RESPECT NULLS`.
+- A `LEFT JOIN ... ON a.key = b.key` directly below the aggregate, or with only a plain-column projection between them.
+- No `USING`, `IS NOT DISTINCT FROM`, extra join keys, or join filter.
+- Table-qualified `a.key`, `b.key`, and `b.col`, with `b.col` only on the right and `a.key` and `b.key` of the same integer type.
+- A right side that reaches a `ScandalTable` without `LIMIT` or `OFFSET`, through only plain projections, filters, and aliases.
 
 ## List unnesting
 
@@ -342,7 +361,14 @@ WHERE tag = 'rush';
 ScandalExec: ..., projection=[customer, tag], ..., emit=unnest($tags), element_filter=Some(...), post_filter=None
 ```
 
-Pushing `UNNEST` requires `with_projection_pushdown(true)`, non-hash outer partitioning, no `fetch` on `FilterExec` directly above or below `UnnestExec`, depth-1 expansion of one non-overlapping list column or nested struct field with no struct unnesting and unchanged column count, non-volatile projections and exact non-dynamic Vortex filters below `UnnestExec`, and a plain `ScandalExec` with no `limit`, `skip`, `position`, `top_n`, or inexact filter.
+Pushing `UNNEST` requires:
+
+- `with_projection_pushdown(true)` and non-hash outer partitioning.
+- A plain `ScandalExec` with no `limit`, `skip`, `position`, `top_n`, or inexact filters.
+- Below `UnnestExec`, non-volatile projections and exact, non-dynamic Vortex filters.
+- Depth-1 expansion of one list column or nested struct list field, keeping the column count unchanged and leaving any enclosing struct intact.
+- Other input expressions disjoint from the expanded list's field path.
+- No `fetch` on any `FilterExec` directly above or below `UnnestExec`.
 
 Outer filters above `UnnestExec` land in three places:
 
@@ -364,4 +390,10 @@ PositionGather
   ...
 ```
 
-This rewrite requires an `INNER JOIN` on one bare-column equality with no join filter, `fetch`, fused projection, or join runtime filter, where one child is a plain `ScandalExec` projecting its virtual `position` column with no `WHERE`, runtime, or `position` filters, `limit`, `skip`, or `top_n`, and the other child is bounded with a `UInt64` join key. Saved row addresses remain valid only for the same revision checked with `ScandalTable::position_revision` and `ScandalTable::at_revision`.
+This rewrite requires:
+
+- An `INNER JOIN` on one equality between two bare columns, with no join filter, runtime filter, `fetch`, or fused projection.
+- One child that is a plain `ScandalExec` projecting its virtual `position` key, with no `WHERE`, runtime, or `position` filters and no `limit`, `skip`, or `top_n`.
+- A bounded other child supplying `UInt64` addresses.
+
+Saved row addresses remain valid only for the same revision checked with `ScandalTable::position_revision` and `ScandalTable::at_revision`.

@@ -44,7 +44,7 @@ Return [`ReadyTable`](https://github.com/spiraldb/scandal/blob/develop/crates/sc
 
 `count()` must report only facts known before the filter and scan-time lookups. Return `Cardinality::Exact` only for proven counts, such as `Exact(0)` for an empty snapshot, and `Cardinality::Estimate` or `None` for unverified summaries.
 
-To prune manifests inside `plan(filter)`, compile the filter with [`Conditions::compile`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs) and test one-zone summary tables with `row_ends = [1]`. Stop the loop at the first condition where `c.can_fail()` is `true` instead of skipping past it. In `WHERE b != 0 AND a / b > 2 AND day = DATE '2026-03-14'`, continuing past `a / b > 2` to prune on `day` could drop a manifest containing a row where `b = 0` would have failed evaluation. Keep any manifest whose summary cannot rule out a match.
+To prune manifests inside `plan(filter)`, compile the filter with [`Conditions::compile`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/condition.rs) and test one-zone summary tables with `row_ends = [1]`. Stop the loop at the first condition where `c.can_fail()` is `true` instead of skipping past it. In `WHERE 12 / b > 2 AND day = DATE '2026-03-14'`, stop testing manifest summaries at the division. Even a manifest from another day could contain a zero divisor. Skipping it could hide the error. Keep any manifest whose summary cannot rule out a match.
 
 ```rust
 let conditions = Conditions::compile(&self.dtype, filter, &[])?;
@@ -110,6 +110,7 @@ let directory = Directory::lazy(dtype.clone(), files.len(), move |i| {
     let f = &files[i];
     let expected = f.rows;
     let input = format.open(Span::first(f.object, f.size, files.len(), link), &session);
+    let schema = schema.clone();
     let footer = Cell::read(input, move |file| {
         vortex_ensure!(
             expected.is_none_or(|r| r == file.rows()),
@@ -143,14 +144,22 @@ To read auxiliary metadata or deletion files stored in a registered file format,
 
 ```rust
 let plan = formats.named("arrow")?.open(span, session);
-Cell::indexed(plan.clone(), plan, move |plan, mut arrays| {
-    let Some(array) = arrays.next() else {
+let session = session.clone();
+Cell::indexed(plan.clone(), plan, move |plan, arrays| {
+    let arrays: Vec<_> = arrays.collect();
+    if arrays.is_empty() {
         if plan.rows() == 0 {
             return Ok(Step::Ready(RowSet::empty(), 0));
         }
-        return Ok(Step::More(vec![plan.get(0)?.field(0)?.array_value()?]));
-    };
-    decode_offsets(&array, &session) // returns VortexResult<Step<RowSet, _>>
+        let Shape::Concat { row_ends, .. } = plan.shape() else {
+            vortex_bail!("expected Arrow batch directory");
+        };
+        let cells = (0..row_ends.len())
+            .map(|i| plan.get(i)?.field(0)?.array_value())
+            .collect::<VortexResult<Vec<_>>>()?;
+        return Ok(Step::More(cells));
+    }
+    decode_offsets(&arrays, &session) // returns VortexResult<Step<RowSet, _>>
 })
 ```
 
@@ -177,7 +186,15 @@ Build [`TargetField`](https://github.com/spiraldb/scandal/blob/develop/crates/sc
 | Absent required field, no default | Fails `bind_file` and `bind_with` | Yes |
 | Incompatible present field, including narrowing `Nullable` to `NonNullable` | Records `FieldMapping::Incompatible` in `bind_file` and `bind_with` | No in `bind_file` and `bind_with`. Yes in `resolve_fields` |
 
-[`SchemaEvolution::is_safe_promotion(from, to)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/schema_evolution.rs) allows equal types, widening outer nullability from `NonNullable` to `Nullable`, widening unsigned integers to wider signed or unsigned integers, widening signed integers to wider signed integers, widening floats to wider floats, and widening `Decimal(p1, s)` to `Decimal(p2, s)` with `p1 <= p2`. `bind_file` and `bind_with` also recurse into structs, lists, fixed-size lists, and maps to promote children while rejecting nullable-to-required on the container.
+[`SchemaEvolution::is_safe_promotion(from, to)`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/schema_evolution.rs) allows:
+
+- equal types, and widening outer nullability from `NonNullable` to `Nullable`
+- widening unsigned integers to wider signed or unsigned integers
+- widening signed integers to wider signed integers
+- widening floats to wider floats
+- widening `Decimal(p1, s)` to `Decimal(p2, s)` with `p1 <= p2`
+
+`bind_file` and `bind_with` also recurse into structs, lists, fixed-size lists, and maps to promote children while rejecting nullable-to-required on the container.
 
 Supply per-file partition values in one of two ways:
 
@@ -198,7 +215,7 @@ ScanDAL masks physical row positions without renumbering addresses and does not 
 
 **Sidecars and physical coordinates.** Register every delete sidecar or deletion-vector file in the root `Plan::with_objects` table alongside data files. Decode sidecars lazily with `Cell::read` or `Cell::indexed`, and translate their positions into each target data file's local `0..file.rows()` physical range before constructing the flag column. When a delete file serves multiple data files, use `ColumnPlan::selected_flags` so narrowed selections read only delete pages overlapping live rows.
 
-**Trusted manifest delete counts.** `ColumnPlan::checked_flags` checks positions and `set.len() == count` only when the delete mask loads. Because a resident `count == Some(0)` skips loading the delete file and `count == Some(rows)` skips loading the data file, a wrong manifest count silently keeps deleted rows or drops live rows without failing validation. Pass `None` when the manifest count is not guaranteed exact.
+**Trusted manifest delete counts.** `ColumnPlan::checked_flags` checks positions and `set.len() == count` only when the delete mask loads. Because a resident `count == Some(0)` skips loading the delete file and `count == Some(rows)` skips loading the data file, a wrong manifest count silently keeps deleted rows or drops live rows without failing validation. When the manifest count is not guaranteed exact, pass `None` to `checked_flags` and bound live rows with `count.deleting(0, rows)` while leaving physical ends unchanged.
 
 **Overlapping delete masks and row bounds.** Attach per-file row bounds to a lazy concat node with [`Count`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal/src/plan/count.rs) and `plan.with_counts(counts)?`, passing one `Count` per child with `lower <= upper <= physical <= slot_len`.
 

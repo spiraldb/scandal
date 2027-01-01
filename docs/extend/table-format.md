@@ -2,7 +2,7 @@
 
 Implement `TableFormat` to add a table format to ScanDAL. Its `open` method names the metadata files to read and builds a [plan](../reference/glossary.md#plan "The tree with which a format describes a file or a table.") over the table's data files.
 
-You write no file decoders, I/O, or threads. Registered file formats read the data files, and the [host](../reference/glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") executes every listing and byte read. Filter pruning splits across three layers: `Mini` returns a `ReadyTable` whose `plan` ignores the planning filter, attaches per-file bounds so ScanDAL prunes data files during execution, and leaves manifest-level pruning inside `Table::plan(filter)` to deferred formats ([Return a ready or deferred table](../reference/table-format-api.md#return-a-ready-or-deferred-table)). In every case, the host keeps the bound filter on `Query::filter` so ScanDAL evaluates it against surviving rows.
+You write no file decoders, I/O, or threads. Registered file formats read the data files, and the [host](../reference/glossary.md#host "The program that ScanDAL runs inside: a query engine such as DuckDB, or an application such as a training loop.") executes every listing and byte read. `Mini` attaches bounds for each file when it builds the plan. `ReadyTable` returns that plan for any filter. During execution, ScanDAL uses the bounds to skip files. A deferred table can also use the filter in `Table::plan` to skip whole manifests ([Return a ready or deferred table](../reference/table-format-api.md#return-a-ready-or-deferred-table)). In every case, the host keeps the bound filter on `Query::filter` so ScanDAL evaluates it against surviving rows.
 
 The tutorial crate lives in [`examples/table-format`](https://github.com/spiraldb/scandal/blob/develop/examples/table-format) and pairs a small format called `mini` with a local host across four binaries (`files`, `bounds`, `deletes`, `evolution`). Run the first from a clone of the repository:
 
@@ -317,7 +317,7 @@ if let Some(deletes) = &deletes {
 }
 ```
 
-Passing `Some(self.count)` to `ColumnPlan::checked_flags` builds a resident `ZoneTable` from the manifest count, and ScanDAL validates the parsed `RowSet` length and bounds only when the mask actually loads. Count distinct positions because `RowSet::from_indices` deduplicates duplicate entries. Pass `None` if the manifest count is not guaranteed exact.
+Passing `Some(self.count)` to `ColumnPlan::checked_flags` builds a resident `ZoneTable` from the manifest count, and ScanDAL validates the parsed `RowSet` length and bounds only when the mask actually loads. Count distinct positions because `RowSet::from_indices` deduplicates duplicate entries. If the manifest count is not guaranteed exact, pass `None` to `checked_flags` and bound live rows with `count.deleting(0, rows)` in `live_count`, keeping physical `ends` unchanged.
 
 | Manifest delete count | Files ScanDAL may skip | `RowSet` checked? | Risk of a wrong count |
 | --- | --- | --- | --- |
@@ -344,7 +344,7 @@ pub fn apply(&self, file: Arc<Plan>, session: &VortexSession) -> VortexResult<Ar
 }
 ```
 
-A delete mask is a non-nullable boolean `ColumnPlan` where `true` marks a deleted row. `Plan::deletes_over_exact` attaches it to an unopened `Plan::file` with a known physical row count. Because `ends` still advances by `entry.rows`, deleting `"eva"` at file row `1` removes table position `4` and leaves `"fay"` at table position `5`. `count.deleting(self.count, self.count)` narrows live-row bounds to exact `5` before any file opens.
+A delete mask is a non-nullable boolean `ColumnPlan` where `true` marks a deleted row. `Plan::deletes_over_exact` attaches it to an unopened `Plan::file` with a known physical row count. Because `ends` still advances by `entry.rows`, deleting `"eva"` at file row `1` removes table position `4` and leaves `"fay"` at table position `5`. `count.deleting(self.count, self.count)` narrows `part-1.parquet` to 2 live rows and the table total to exact `5` before any file opens.
 
 ```sh
 cargo run -p tutorial-table-format --bin deletes
@@ -410,7 +410,7 @@ In the full scan, `part-0.parquet` produces `null` for `note`. Unlike the `day` 
 
 ScanDAL trusts manifest statistics and delete counts without rechecking them against file data. Keep your format crate free of I/O, clocks, threads, and direct file-format dependencies. The tutorial crate depends on `scandal-parquet` only because it bundles the local host and fixtures in one package.
 
-Check your format against an independent visible-row and position oracle as shown for `Mini` in [Check table positions and trusted delete counts](testing.md#check-table-positions-and-trusted-delete-counts), call `scandal::audit::audit(&plan, &objects, &session)` with the `audit` feature enabled, and add your crate to `.github/scripts/format-dependencies.sh` to confirm no file-format crate enters its dependency tree. See [Table format reference](../reference/table-format-api.md) for the full contract.
+Check your format against an independent visible-row and position oracle as shown for `Mini` in [Check table positions and trusted delete counts](testing.md#check-table-positions-and-trusted-delete-counts), and call `scandal::audit::audit(&plan, &objects, &session)` with the `audit` feature enabled. Add your crate to `.github/scripts/format-dependencies.sh` to confirm no file-format crate enters its dependency tree. See [Table format reference](../reference/table-format-api.md) for the full contract.
 
 ## Register it with an engine
 

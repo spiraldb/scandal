@@ -1,6 +1,20 @@
 # DuckDB pushdown reference
 
-Calling `scandal_duckdb::initialize` registers the ScanDAL table-function hooks and optimizer passes ([ScanDAL in DuckDB](../engines/duckdb.md)). When a rewrite declines, DuckDB executes the operator itself. Inspect plans with `EXPLAIN (FORMAT JSON)`. The plan excerpts below are abbreviated from `physical_plan`.
+Calling `scandal_duckdb::initialize` registers the ScanDAL table-function hooks and optimizer passes ([ScanDAL in DuckDB](../engines/duckdb.md)). When a rewrite declines, DuckDB executes the operator itself. Inspect plans with `EXPLAIN (FORMAT JSON)`. The plan excerpts below are abbreviated from `physical_plan` using this small input and two helper tables:
+
+```sql
+COPY (
+    SELECT 1::BIGINT AS order_id, DATE '2026-03-14' AS day, 'refunded' AS status,
+           'alice' AS customer, 42::BIGINT AS amount, 'rush' AS note,
+           [{'sku': 'A1', 'price': 60::BIGINT}] AS items
+    UNION ALL
+    SELECT 2, DATE '2026-03-14', 'paid', 'bob', 80, 'ok',
+           [{'sku': 'B2', 'price': 20::BIGINT}]
+) TO 'order_details.parquet' (FORMAT parquet);
+
+CREATE TEMP TABLE selected_keys AS SELECT 1::BIGINT AS order_id;
+CREATE TEMP TABLE picked_rows AS SELECT 0::UBIGINT AS pos;
+```
 
 | Query shape | Scan plan clue | Operator above scan | Section |
 | --- | --- | --- | --- |
@@ -22,7 +36,12 @@ Calling `scandal_duckdb::initialize` registers the ScanDAL table-function hooks 
 
 Setting `SET scandal_aggregate_pushdown = false` switches off ungrouped aggregate, grouped aggregate, `DISTINCT`, and grouped Top-N pushdown. Its default is `true`, and the other rewrites have no adapter toggle.
 
-Unless a section notes an exception, optimizer rewrites (`LIMIT`, `Top-N`, aggregates, `DISTINCT`, `UNNEST`, and `SCANDAL_TAKE`) require a `scandal_*` scan without `WITH ORDINALITY`, `SAMPLE`, explicit row-group ordering, or an already pushed aggregate, `DISTINCT`, or `UNNEST`. A residual filter is any predicate left in a `FILTER` operator above the scan for DuckDB to evaluate. Residual filters block `LIMIT`, `Top-N`, aggregates, `DISTINCT`, and `SCANDAL_TAKE`.
+Unless a section notes an exception, optimizer rewrites (`LIMIT`, `Top-N`, aggregates, `DISTINCT`, `UNNEST`, and `SCANDAL_TAKE`) require a `scandal_*` scan without any of these:
+
+- `WITH ORDINALITY`, `SAMPLE`, or explicit row-group ordering
+- an already pushed aggregate, `DISTINCT`, or `UNNEST`
+
+A residual filter is any predicate left in a `FILTER` operator above the scan for DuckDB to evaluate. Residual filters block `LIMIT`, `Top-N`, aggregates, `DISTINCT`, and `SCANDAL_TAKE`.
 
 Natively translated expressions in [Projections](#projections) and [Filters](#filters) support these built-in operations:
 
@@ -41,21 +60,21 @@ DuckDB passes referenced columns and struct subfields to the scan so unreference
 
 ```sql
 SELECT customer, amount > 100
-FROM scandal_parquet('orders/*.parquet');
+FROM scandal_parquet('order_details.parquet');
 ```
 
 ```text
-PROJECTION (expr_4, expr_5)
+PROJECTION (expr_7, expr_8)
 SCANDAL_PARQUET
-  SELECT projections: expr_4: $.customer
-                      expr_5: ($.amount > 100i64)
+  SELECT projections: expr_7: $.customer
+                      expr_8: ($.amount > 100i64)
 ```
 
 `PROJECTION` stays above the scan even on success to preserve column aliases and bindings. Whole-projection pushdown shows `SELECT projections:` with `expr_N` slots starting at the source column count. Per-column pushdown keeps the original column name, such as `customer: cast(byte_length($.customer), i64)` for `strlen(customer)`. Plain column pruning lists needed columns under `Projections:`.
 
 - Column and struct-subfield pruning requires a row-emitting scan.
-- Per-column pushdown requires `strlen` on strings, one-argument `len`, `length`, or `array_length` on `LIST` or `ARRAY`, or an infallible integer-to-integer cast on a physical non-struct column.
-- Whole-projection pushdown requires a `PROJECTION` directly above a row-emitting `scandal_*` scan with no `WITH ORDINALITY`, `UNNEST`, aggregate, or `DISTINCT`, and at least one computed output.
+- Per-column pushdown handles three cases on a physical non-struct column: `strlen` on strings, one-argument `len`, `length`, or `array_length` on `LIST` or `ARRAY`, or an infallible integer-to-integer cast.
+- Whole-projection pushdown requires at least one computed output in a `PROJECTION` directly above a row-emitting `scandal_*` scan. That scan must have no `WITH ORDINALITY`, `UNNEST`, aggregate, or `DISTINCT`.
 - Every whole-projection output must use only [Native operations](#common-rules-and-native-operations) and match ScanDAL's emitted return type.
 
 When any output fails whole-projection pushdown, `SELECT projections:` has no `expr_N` slots and DuckDB evaluates the expressions in `PROJECTION`. Eligible `strlen`, list-length, and integer-cast columns can still push individually under their original names.
@@ -66,7 +85,7 @@ When any output fails whole-projection pushdown, `SELECT projections:` has no `e
 
 ```sql
 SELECT customer, amount
-FROM scandal_parquet('orders/*.parquet')
+FROM scandal_parquet('order_details.parquet')
 WHERE day = DATE '2026-03-14' AND status = 'refunded';
 ```
 
@@ -89,12 +108,12 @@ Two kinds of predicates stay in DuckDB so its optimizer can simplify the plan. A
 
 Hash joins attach a [runtime filter](glossary.md#runtime-filter "A filter that a join or a Top-N produces while the scan is running.") to the probe scan as an optional DuckDB table filter. ScanDAL discards non-matching files, row groups, pages, and rows while DuckDB's `HASH_JOIN` stays in the plan to confirm every match ([Runtime filters](../internals/runtime-filters.md)).
 
-Use `EXPLAIN (ANALYZE, FORMAT JSON)` because DuckDB attaches runtime filters at execution time. Here `selected_keys` has an `order_id` column matching the scan's key type:
+Use `EXPLAIN (ANALYZE, FORMAT JSON)` because DuckDB attaches runtime filters at execution time:
 
 ```sql
 EXPLAIN (ANALYZE, FORMAT JSON)
 SELECT o.customer, o.amount
-FROM scandal_parquet('orders/*.parquet') o
+FROM scandal_parquet('order_details.parquet') o
 JOIN selected_keys k ON o.order_id = k.order_id;
 ```
 
@@ -119,7 +138,7 @@ Deterministic DuckDB scalar expressions without native translation, such as `ILI
 
 ```sql
 SELECT lower(status), sum(amount)
-FROM scandal_parquet('orders/*.parquet')
+FROM scandal_parquet('order_details.parquet')
 GROUP BY 1;
 ```
 
@@ -145,7 +164,7 @@ When a single residual `FILTER` above a scan holds both a throwing predicate and
 
 ```sql
 SELECT *
-FROM scandal_parquet('orders/*.parquet')
+FROM scandal_parquet('order_details.parquet')
 WHERE sign(amount) = 0 AND CAST(note AS TINYINT) = 1;
 ```
 
@@ -166,7 +185,7 @@ A constant `LIMIT` with optional `OFFSET` records `Scan Limit: limit + offset` o
 
 ```sql
 SELECT customer, amount
-FROM scandal_parquet('orders/*.parquet')
+FROM scandal_parquet('order_details.parquet')
 WHERE status = 'refunded'
 LIMIT 100;
 ```
@@ -194,7 +213,7 @@ Conditions beyond [Common rules](#common-rules-and-native-operations):
 
 ```sql
 SELECT customer, amount
-FROM scandal_parquet('orders/*.parquet')
+FROM scandal_parquet('order_details.parquet')
 ORDER BY amount DESC
 LIMIT 10;
 ```
@@ -209,7 +228,7 @@ If only a leading prefix of `ORDER BY` keys pushes, the scan ranks by that prefi
 
 - `LIMIT` and optional `OFFSET` must be constant integers, with no `HAVING` above an aggregate and every pushed key's sort direction and null order resolved before optimization.
 - **Plain Top-N:** only projections may sit between `TOP_N` or `ORDER BY` and a row-emitting scan, and only column-alias projections between `LIMIT` and `ORDER BY`. The leading sort key must translate natively, be infallible and non-dynamic, and have a primitive, `BOOLEAN`, `VARCHAR`, `BLOB`, `DECIMAL`, or integer-backed temporal type (`DATE`, `TIME`, `TIMESTAMP`).
-- **Grouped Top-N:** the aggregate underneath must be rewritten by [Grouped aggregates](#grouped-aggregates) without a row slice below the aggregate or optional runtime filters, with only column-alias projections between the aggregate and `TOP_N`/`ORDER BY`. Every `ORDER BY` key must be a plain column reference leading with a supported grouping key.
+- **Grouped Top-N:** the aggregate underneath must be rewritten by [Grouped aggregates](#grouped-aggregates), with no row slice below it and no optional runtime filters. Only column-alias projections may sit between the aggregate and `TOP_N` or `ORDER BY`. Every `ORDER BY` key must be a plain column reference leading with a supported grouping key.
 
 Cutoff sharing across workers is stricter than ranking eligibility. Plain Top-N still ranks survivors when a pushed `WHERE` predicate can throw, but shares no cutoff. Grouped Top-N withholds its cutoff when any pushed filter, grouping key, or measure input can throw, when the leading key is floating-point, or when a measure cannot merge reordered partials. Checked `TINYINT` and `SMALLINT` `sum` or `avg`, and checked `INTEGER` `sum`, withhold the cutoff. Ordinary unordered `FLOAT` and `DOUBLE` `sum` and `avg` permit reordered partials.
 
@@ -222,7 +241,15 @@ Cutoff sharing across workers is stricter than ranking eligibility. Plain Top-N 
 - Any `FILTER (WHERE ...)` clause and its aggregate argument must be non-throwing. A single-branch non-throwing `CASE` translates natively, and other deterministic `CASE` expressions can push through [Scalar functions](#scalar-functions).
 - Grouping keys, `DISTINCT` keys, and measure arguments must translate natively (adding `minute`, `date_trunc('minute', ...)`, and decimal `+`, `-`, `*`) or as deterministic `scandal.duckdb.scalar` expressions matching ScanDAL's output type.
 
-**Scalar-exportable types** are `SQLNULL`, `BOOLEAN`, signed and unsigned integers up to 64 bits (`TINYINT` through `BIGINT`, `UTINYINT` through `UBIGINT`), `FLOAT`, `DOUBLE`, `DECIMAL`, `VARCHAR`, `BLOB`, temporal types (`DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`), WKB `GEOMETRY`, and `STRUCT`, `LIST`, `ARRAY`, `MAP` whose children are recursively scalar-exportable. `UNION`, `VARIANT`, `UUID`, fixed-size binary, and native Vortex geometry are excluded at any nesting depth. For example, a `STRUCT` containing a `UUID` field is rejected.
+**Scalar-exportable types** include:
+
+- `SQLNULL`, `BOOLEAN`, `VARCHAR`, `BLOB`, and WKB `GEOMETRY`
+- signed and unsigned integers up to 64 bits (`TINYINT` through `BIGINT`, `UTINYINT` through `UBIGINT`)
+- `FLOAT`, `DOUBLE`, and `DECIMAL`
+- temporal types: `DATE`, `TIME`, `TIMESTAMP`, and `TIMESTAMPTZ`
+- `STRUCT`, `LIST`, `ARRAY`, and `MAP` whose children are also scalar-exportable
+
+`UNION`, `VARIANT`, `UUID`, fixed-size binary, and native Vortex geometry are excluded at any nesting depth. For example, a `STRUCT` containing a `UUID` field is rejected.
 
 | Role or function | Ungrouped | Grouped | `DISTINCT` |
 | --- | --- | --- | --- |
@@ -241,7 +268,7 @@ Aggregates with no `GROUP BY` move into the scan and remove DuckDB's `UNGROUPED_
 
 ```sql
 SELECT count(*), max(amount)
-FROM scandal_parquet('orders/*.parquet');
+FROM scandal_parquet('order_details.parquet');
 ```
 
 ```text
@@ -266,7 +293,7 @@ Two ungrouped shapes keep `UNGROUPED_AGGREGATE` above the scan for DuckDB's fina
 
 ```sql
 SELECT status, count(*), avg(amount), count(DISTINCT customer)
-FROM scandal_parquet('orders/*.parquet')
+FROM scandal_parquet('order_details.parquet')
 GROUP BY status;
 ```
 
@@ -292,7 +319,7 @@ Differences from [Shared aggregate and distinct rules](#shared-aggregate-and-dis
 
 ```sql
 SELECT DISTINCT status, customer
-FROM scandal_parquet('orders/*.parquet');
+FROM scandal_parquet('order_details.parquet');
 ```
 
 ```text
@@ -320,7 +347,7 @@ Single-column `UNNEST(list_col)` moves into the scan and removes DuckDB's `UNNES
 SELECT customer, item.sku
 FROM (
     SELECT customer, status, UNNEST(items) AS item
-    FROM scandal_parquet('orders/*.parquet')
+    FROM scandal_parquet('order_details.parquet')
 )
 WHERE item.price > 50 AND status = 'refunded';
 ```
@@ -334,10 +361,12 @@ SCANDAL_PARQUET
 
 Conditions beyond [Common rules](#common-rules-and-native-operations):
 
-- Must expand a single list column directly from a row-emitting scan or through pass-through column-alias projections, with no multi-column table filters, selected virtual row-number column, or pushed projection expression on the list column.
-- Only `UNNEST` may reference the list column and its aliases, and no parent operator may consume child columns by position (such as `UNION` or `POSITIONAL JOIN`).
-- Any table filter on the list column must be absent or a plain `IS NOT NULL`.
-- Pushed element and post filters must use [Native operations](#common-rules-and-native-operations), reference only columns without pushed projection expressions, and contain no subqueries, aggregates, windows, parameters, volatile functions, or throwing expressions.
+- Expands a single list column directly from a row-emitting scan or through pass-through column-alias projections.
+- The scan has no multi-column table filters, no selected virtual row-number column, and no pushed projection expression on the list column.
+- Only `UNNEST` references the list column and its aliases, and no parent operator consumes child columns by position (such as `UNION` or `POSITIONAL JOIN`).
+- Any table filter on the list column is absent or a plain `IS NOT NULL`.
+- Pushed element and post filters use [Native operations](#common-rules-and-native-operations) and reference only columns without pushed projection expressions.
+- Pushed element and post filters contain no subqueries, aggregates, windows, parameters, volatile functions, or throwing expressions.
 
 Unpushed element or post filters stay in a `FILTER` operator above the scan while `UNNEST` still pushes. Struct-element subfield pruning requires accessing the element exclusively through field extracts.
 
@@ -347,7 +376,7 @@ An `INNER JOIN` on equality between a scan's named `position` column and a `UBIG
 
 ```sql
 SELECT o.customer, o.note
-FROM scandal_parquet('orders/*.parquet', position='pos') o
+FROM scandal_parquet('order_details.parquet', position='pos') o
 JOIN picked_rows k ON o.pos = k.pos;
 ```
 
@@ -359,7 +388,8 @@ SCANDAL_TAKE
 Conditions beyond [Common rules](#common-rules-and-native-operations):
 
 - Must be an `INNER JOIN` with one `=` condition between the scan's `position='col'` column and a `UBIGINT` column on the other side, with no extra `ON` predicates.
-- The `scandal_*` scan must sit directly below the join with no `FILTER`, `PROJECTION`, table filters, pushed projections, filter-only column pruning, dynamic filters, struct subfield extracts, or other selected virtual columns.
+- The `scandal_*` scan must sit directly below the join with no `FILTER` or `PROJECTION` in between.
+- The scan must have no table filters, dynamic filters, pushed projections, filter-only column pruning, struct subfield extracts, or other selected virtual columns.
 
 ## Spatial filters and joins
 

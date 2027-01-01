@@ -163,7 +163,7 @@ fn project(plan: &Plan, filter: Expression) -> VortexResult<Query> {
 }
 ```
 
-Bind every `vortex_expr` expression to `plan.dtype()` before `Scan::open`. ScanDAL owns every pushed conjunct in `Query::filter`, so do not recheck it above the scan. Here footer statistics prune the four `2026-03-13` groups, the dictionary settles `status`, and `note` is never decoded. Keep unsupported predicates such as host UDFs above the scan and retain their input columns in `Emit::Project`.
+Bind every `vortex_expr` expression to `plan.dtype()` before `Scan::open`. Transfer ownership to ScanDAL only for exact pushed conjuncts, leaving unsupported predicates and inexact originals above the scan with their input columns in `Emit::Project`. Keep any fallible term, such as division or a checked cast, above the scan whenever an earlier guard stayed unpushed or inexact so it cannot fail on excluded rows. Here footer statistics prune the four `2026-03-13` groups, the dictionary settles `status`, and `note` is never decoded.
 
 ```console
 $ cargo run -p tutorial-engine --bin filter
@@ -371,7 +371,7 @@ while let Some(res) = tasks.join_next().await {
 }
 ```
 
-Keeping `wake_driver` in a `JoinSet` aborts it on every exit, including early worker errors, so it cannot keep `Scan` alive. Periodic `yield_now()` prevents CPU-bound decoding from starving network tasks, and `worker.handoff(None)` excludes async consumption from ScanDAL's host-cost estimate. Sample run, where read count varies with concurrency:
+Aborting the wake driver and in-flight read tasks on every exit, including early worker errors, ensures no background I/O or `Scan` handle outlives the query. Periodic `yield_now()` prevents CPU-bound decoding from starving network tasks, and `worker.handoff(None)` excludes async consumption from ScanDAL's host-cost estimate. Sample run, where read count varies with concurrency:
 
 ```console
 $ cargo run -p tutorial-engine --bin object-store

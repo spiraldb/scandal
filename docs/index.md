@@ -121,7 +121,7 @@ Those times include work that ScanDAL takes over from the engine, such as aggreg
 
 ## What is shared
 
-The same verdicts also answer [aggregates](internals/aggregates.md) from metadata where exact, and [runtime filters](internals/runtime-filters.md) from joins and Top-N tighten a running scan so Top-N visits promising files first. Filters on [list](internals/lists.md) elements run in element space with their own late materialization, and misaligned columns share retained page decodes across overlapping stretches.
+Exact statistics can answer some [aggregates](internals/aggregates.md) without reading rows. For Top-N, ScanDAL uses file bounds to visit likely winners first, and as results arrive a tighter cutoff can rule out more files. A join can also narrow a running scan with a [runtime filter](internals/runtime-filters.md) as it learns which keys can match. Filters on [list](internals/lists.md) elements run in element space with their own late materialization, and misaligned columns share retained page decodes across overlapping stretches.
 
 ScanDAL is young, and its interfaces still change. Its memory limit is a target rather than a hard cap. Remote storage has been measured only in simulation. [Supported engines and formats](support.md) lists current gaps.
 

@@ -168,7 +168,7 @@ ScanDAL answers unfiltered and per-zone aggregates from plan density and [`ZoneT
 | `ZoneColumns::nan_count` | `NAN_COUNT(col)`, NaN-skipping `COUNT(col)`, NaN-propagating float `MIN`/`MAX` | [`scandal-vortex/src/stats/zone_table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/stats/zone_table.rs) |
 | `ZoneColumns::min_exact`, `max_exact` (`Option<Mask>`) | `MIN(col)` and `MAX(col)` | [`scandal-vortex/src/stats/zone_table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/stats/zone_table.rs) |
 | `ZoneColumns::sum`, `sum_skips_nans` | Overflow-safe integer `SUM(col)` and reassociable float `SUM(col)`/`AVG(col)` | [`scandal-vortex/src/stats/zone_table.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-vortex/src/stats/zone_table.rs) |
-| `ZoneColumns::distinct_count` | `SELECT DISTINCT col` over non-null `ColumnPlan::dict` | [`scandal-parquet/src/stats.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/stats.rs) |
+| `ZoneColumns::distinct_count` | `SELECT DISTINCT col` over top-level non-null integer `ColumnPlan::dict` | [`scandal-parquet/src/stats.rs`](https://github.com/spiraldb/scandal/blob/develop/crates/scandal-parquet/src/stats.rs) |
 
 **Floats and exact bounds.** On float columns, `ZoneTable::claim` clears `min_exact` and `max_exact` unless `nan_count == Some(0)` and the bound is nonzero. NaN-skipping `COUNT(col)` requires `nan_count` alongside `null_count`. Setting `min_exact` or `max_exact` on an unattained bound silently returns a wrong `MIN` or `MAX`.
 
@@ -186,7 +186,7 @@ Publishing a `sum` promises a complete per-zone total in its accumulator type th
 
 ScanDAL folds a published float sum only when the host permits reassociation and NaN handling agrees. Float `AVG` also needs `null_count`, plus `nan_count` when counts skip NaNs. A zero sum needs proof that the zone is not all-null, from `null_count < rows`, an attained extremum, or for floats a nonzero `nan_count` or `distinct_count`.
 
-**Constant zones and distinct dictionaries.** A nonempty zone with `min == upper` and zero nulls folds arbitrary aggregates through the accumulator's constant path even without `min_exact` or `max_exact`. Floats also require `nan_count == Some(0)` and a nonzero bound. On a single-key `GROUP BY` with no aggregates over a `ColumnPlan::dict` with `null_count == Some(0)`, ScanDAL emits dictionary entries without reading codes when `distinct_count` equals the entry count. A wrong `distinct_count` emits unused entries.
+**Constant zones and distinct dictionaries.** A nonempty zone with `min == upper` and zero nulls folds arbitrary aggregates through the accumulator's constant path even without `min_exact` or `max_exact`. Floats also require `nan_count == Some(0)` and a nonzero bound. On a single-key `GROUP BY` with no aggregates over a top-level integer `ColumnPlan::dict`, ScanDAL emits available dictionary entries without reading codes when one zone covers the group with `null_count == Some(0)` and `distinct_count` equals the entry count. A wrong `distinct_count` emits unused entries.
 
 ## Share parsed metadata across files and scans
 
