@@ -150,13 +150,8 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
                                 .cloned()
                                 .map(ScandalAggExpr::into_single_mode)
                                 .collect();
-                            let expected_cols: usize = single_aggs
-                                .iter()
-                                .map(|a| match a {
-                                    ScandalAggExpr::AvgPartial { .. } => 2,
-                                    _ => 1,
-                                })
-                                .sum();
+                            let expected_cols: usize =
+                                single_aggs.iter().map(ScandalAggExpr::output_width).sum();
                             if expected_cols == agg_exec.schema().fields().len() {
                                 let collapsed =
                                     scandal_agg.with_aggregate(single_aggs, agg_exec.schema(), 1);

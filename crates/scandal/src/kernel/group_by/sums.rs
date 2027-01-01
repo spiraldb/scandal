@@ -84,7 +84,6 @@ impl SumKind {
             return None;
         };
         let supported = match kind {
-            Self::Legacy => dtype.is_int(),
             Self::Wide => dtype.is_signed_int(),
             _ => {
                 dtype.is_int()
@@ -426,12 +425,14 @@ impl Slots<'_> {
     fn float_nan_flags(kind: SumKind) -> (bool, bool) {
         match kind {
             // A skipped NaN still makes a SumV2 partial nonempty.
-            SumKind::SumV2 { skip_nans } | SumKind::Nullable { skip_nans } => (skip_nans, false),
+            SumKind::Legacy { skip_nans }
+            | SumKind::SumV2 { skip_nans }
+            | SumKind::Nullable { skip_nans } => (skip_nans, false),
             SumKind::Mean {
                 skip_nans,
                 skip_count_nans,
             } => (skip_nans, skip_count_nans),
-            SumKind::Wide | SumKind::Legacy => unreachable!(),
+            SumKind::Wide => unreachable!(),
         }
     }
 
@@ -464,13 +465,13 @@ impl Slots<'_> {
         let active = || self.active.iter().map(|&s| states[s]);
         match kind {
             // Legacy empty sums are zero. Overflow is null, including inside Mean.
-            SumKind::Legacy | SumKind::Mean { .. } => {
+            SumKind::Legacy { .. } | SumKind::Mean { .. } => {
                 let sum = output::nullable(
                     &self.alloc,
                     active().map(|p| (!p.overflow).then_some(p.sum)),
                 )
                 .into_array();
-                if matches!(kind, SumKind::Legacy) {
+                if matches!(kind, SumKind::Legacy { .. }) {
                     Ok(sum)
                 } else {
                     SumKind::mean(
@@ -625,7 +626,7 @@ impl Slots<'_> {
                     BoolArray::new(empties.freeze(), Validity::NonNullable).into_array(),
                 )
             }
-            SumKind::Mean { .. } => {
+            SumKind::Legacy { .. } | SumKind::Mean { .. } => {
                 let sum_arr = output::decimal(
                     &self.alloc,
                     self.active.iter().map(|&s| {
@@ -637,12 +638,15 @@ impl Slots<'_> {
                     Nullability::Nullable,
                 )
                 .into_array();
+                if matches!(kind, SumKind::Legacy { .. }) {
+                    return Ok(sum_arr);
+                }
                 let count_arr =
                     output::primitive(&self.alloc, self.active.iter().map(|&s| states[s].count))
                         .into_array();
                 SumKind::mean(sum_arr, count_arr)
             }
-            SumKind::Wide | SumKind::Legacy => unreachable!(),
+            SumKind::Wide => unreachable!(),
         }
     }
 }

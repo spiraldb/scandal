@@ -18,8 +18,6 @@ use scandal::plan::UnnestSpec;
 use tracing::debug;
 #[cfg(feature = "_extension")]
 use vortex::aggregate_fn::DynAccumulator;
-use vortex::aggregate_fn::combined::Combined;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
 #[cfg(feature = "_extension")]
 use vortex::array::ArrayRef;
 #[cfg(feature = "_extension")]
@@ -46,7 +44,6 @@ use vortex::scalar::Scalar;
 #[cfg(feature = "_extension")]
 use vortex_utils::aliases::hash_map::HashMap;
 
-use crate::convert::integer_mean::IntegerMean;
 use crate::cpp::DUCKDB_TYPE;
 use crate::duckdb::DataChunkRef;
 use crate::duckdb::LogicalTypeRef;
@@ -65,8 +62,6 @@ use super::ColumnAggregate;
 #[cfg(feature = "_extension")]
 use super::GlobalState;
 use super::UnnestPushdown;
-#[cfg(feature = "_extension")]
-use super::aggregate::aggregate_input_dtype;
 use super::optimize_and_bind;
 
 #[cfg(feature = "_extension")]
@@ -136,11 +131,6 @@ pub(crate) fn write_aggregates(
     Ok(true)
 }
 
-pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
-    request.func().is::<Combined<IntegerMean>>()
-        || (request.func().is::<SumV2>() && request.input_dtype().is_boolean())
-}
-
 pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
     if let Some(grouped) = bind_data.grouped_agg() {
         let keys = grouped
@@ -167,8 +157,7 @@ pub(super) fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
                 let column: usize = projection_id.as_();
                 let field = &bind_data.columns[column];
                 let bound = optimize_and_bind(field.expression(), &bind_data.dtype)?;
-                let func = aggregate.to_vortex_fn(bound.dtype());
-                agg_reqs.push(AggRequest::expr(bound, func).with_float_reassociation());
+                agg_reqs.push(aggregate.bind(bound));
             }
         }
     }
@@ -419,9 +408,12 @@ pub fn build_partials(
         let next = seen.len();
         let field_pos = *seen.entry(*projection_id).or_insert(next);
         let column: usize = projection_id.as_();
-        let dtype = aggregate_input_dtype(&fields[column], scope)?;
-        let func = aggregate.to_vortex_fn(&dtype);
-        partials.push((field_pos, func.accumulator(&dtype)?));
+        let input = optimize_and_bind(fields[column].expression(), scope)?;
+        let request = aggregate.bind(input);
+        partials.push((
+            field_pos,
+            request.func().accumulator(&request.input_dtype())?,
+        ));
     }
     Ok(partials)
 }

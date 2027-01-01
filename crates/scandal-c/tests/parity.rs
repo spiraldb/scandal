@@ -15,7 +15,11 @@ use scandal::plan::{AggRequest, Children, ColumnPlan, Emit, Plan, UnnestNullHand
 use scandal::scan::{Batch, Config, Progress, Query, Scan, Wanted};
 use scandal::session::new_scan_session;
 use scandal_c::*;
-use vortex_array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions, fns::first::First};
+use vortex_array::aggregate_fn::combined::PairOptions;
+use vortex_array::aggregate_fn::fns::{count::Count, mean::Mean, sum::Sum};
+use vortex_array::aggregate_fn::{
+    AggregateFnVTableExt, EmptyOptions, NumericalAggregateOpts, fns::first::First,
+};
 use vortex_array::arrays::{FixedSizeListArray, PrimitiveArray};
 use vortex_array::dtype::{DType, FieldPath, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
@@ -113,6 +117,15 @@ fn compare(plan: &scandal_plan, emit: Emit, descriptor: scandal_emit) {
         ..Default::default()
     };
     let mut actual = ResultRows::default();
+    scan_batches(plan, &query, |batch| actual.append(&batch.batch, &mut ctx));
+    assert_eq!(actual, expected);
+}
+
+fn scan_batches(
+    plan: &scandal_plan,
+    query: &scandal_query,
+    mut consume: impl FnMut(&scandal_batch),
+) {
     // SAFETY: the request owns all borrowed messages through open and the
     // test returns each handle once after the last use.
     unsafe {
@@ -124,6 +137,7 @@ fn compare(plan: &scandal_plan, emit: Emit, descriptor: scandal_emit) {
             },
             &mut err,
         );
+        assert!(err.is_null(), "{:?}", get(err));
         let config = scandal_config {
             resources: scandal_resources {
                 host,
@@ -132,9 +146,9 @@ fn compare(plan: &scandal_plan, emit: Emit, descriptor: scandal_emit) {
             batch_rows: 2,
             ..Default::default()
         };
-        let output = scandal_query_dtype(plan, &query, &mut err);
+        let output = scandal_query_dtype(plan, query, &mut err);
         assert!(err.is_null(), "{:?}", get(err));
-        let scan = scandal_scan_open(plan, &query, &config, &mut err);
+        let scan = scandal_scan_open(plan, query, &config, &mut err);
         scandal_host_free(host);
         assert!(err.is_null(), "{:?}", get(err));
         let worker = scandal_scan_worker(scan, &mut err);
@@ -150,7 +164,7 @@ fn compare(plan: &scandal_plan, emit: Emit, descriptor: scandal_emit) {
                         get(output),
                         &encode_dtype(get(batch).batch.array.dtype()).unwrap()
                     );
-                    actual.append(&get(batch).batch, &mut ctx);
+                    consume(get(batch));
                     scandal_batch_free(batch);
                 }
                 _ => panic!("worker failed: {:?}", err.as_ref()),
@@ -160,7 +174,6 @@ fn compare(plan: &scandal_plan, emit: Emit, descriptor: scandal_emit) {
         scandal_worker_free(worker);
         scandal_scan_free(scan);
     }
-    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -265,5 +278,75 @@ fn equal_measures_have_independent_merge_permissions() {
             scandal_merger_free(merger);
             scandal_error_free(err);
         }
+    }
+}
+
+#[test]
+fn reassociated_mean_and_repeated_sum_preserve_merge_slots() {
+    let values = PrimitiveArray::from_option_iter([Some(2.0f64), None, Some(5.0), Some(8.0)]);
+    let column = ColumnPlan::resident(values.into_array());
+    let dtype = DType::struct_([("x", column.dtype().clone())], Nullability::NonNullable);
+    let plan = scandal_plan {
+        session: new_scan_session(),
+        plan: Arc::new(Plan::group(4, dtype, Children::resident(vec![column])).unwrap()),
+    };
+    let input = encode(col("x"));
+    let opts = NumericalAggregateOpts::default();
+    let [mean, sum, count] = [
+        Mean::combined().bind(PairOptions(opts, opts)),
+        Sum.bind(opts),
+        Count.bind(opts),
+    ]
+    .map(|f| f.serialize_proto().unwrap().encode_to_vec());
+    let measures = [&mean, &sum, &count, &sum].map(|function| scandal_agg_request {
+        input: input.as_slice().into(),
+        function: function.as_slice().into(),
+        accept_reordered: 1,
+    });
+    let mut query = scandal_query {
+        emit: scandal_emit {
+            kind: SCANDAL_AGGREGATE,
+            measures: measures.as_ptr(),
+            measures_len: measures.len(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: descriptors live through binding. Each partial is borrowed by merge
+    // before being freed, and finish consumes the merger.
+    unsafe {
+        let mut err = null_mut();
+        let merger = scandal_merger_new(&plan, &query, &mut err);
+        assert!(err.is_null(), "{:?}", get(err));
+        // One non-null row in the first half, two in the second.
+        for start in [0, 2] {
+            let range = scandal_range {
+                start,
+                end: start + 2,
+            };
+            let rows = scandal_rows {
+                ranges: &range,
+                len: 1,
+            };
+            query.rows = &rows;
+            scan_batches(&plan, &query, |batch| {
+                assert!(
+                    scandal_merger_merge(merger, batch, &mut err),
+                    "{:?}",
+                    get(err)
+                );
+            });
+        }
+        let result = scandal_merger_finish(merger, &mut err);
+        assert!(err.is_null(), "{:?}", get(err));
+        let (batch, mut ctx) = take(result).into_parts();
+        let row = batch.array.execute_scalar(0, &mut ctx).unwrap();
+        let fields = row.as_struct();
+        let values = fields.fields_iter().unwrap().collect::<Vec<_>>();
+        assert_eq!(values.len(), 4);
+        for (i, expected) in [(0, 5.0), (1, 15.0), (3, 15.0)] {
+            assert_eq!(values[i].as_primitive().as_::<f64>(), Some(expected));
+        }
+        assert_eq!(values[2].as_primitive().as_::<u64>(), Some(3));
     }
 }

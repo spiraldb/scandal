@@ -1,6 +1,6 @@
 use crate::plan::{AggregateFnVTableExt, ScalarFnVTableExt};
 use crate::plan::{BoundFieldExt, CanonicalFloatExtremum, FieldOrdinal, TotalOrderFloatExtremum};
-use vortex_array::aggregate_fn::combined::Combined;
+use vortex_array::aggregate_fn::combined::{BinaryCombined, Combined, CombinedOptions};
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::aggregate_fn::fns::mean::Mean;
@@ -24,6 +24,7 @@ pub struct AggRequest {
     /// Any Vortex built-in or host custom `AggregateFnVTable`.
     func: AggregateFnRef,
     float_reassociation: bool,
+    children: Option<Box<[AggregateFnRef; 2]>>,
 }
 
 impl AggRequest {
@@ -45,6 +46,7 @@ impl AggRequest {
         Self {
             input: None,
             float_reassociation: false,
+            children: None,
             func: Count.bind(NumericalAggregateOpts::default()),
         }
     }
@@ -91,8 +93,48 @@ impl AggRequest {
         Self {
             input: Some(input),
             float_reassociation: false,
+            children: None,
             func,
         }
+    }
+
+    /// Bind a binary aggregate while retaining its children for state sharing.
+    /// Built-in Mean is also recognized through `expr`. Custom binary aggregates
+    /// must use this typed Rust constructor for decomposition. Their children
+    /// are not serialized, and custom functions are not registered by the C API.
+    #[must_use]
+    pub fn combined<T: BinaryCombined>(
+        input: BoundExpression,
+        combined: T,
+        options: CombinedOptions<T>,
+    ) -> Self {
+        let children = [
+            combined.left().bind(options.0.clone()),
+            combined.right().bind(options.1.clone()),
+        ];
+        let mut request = Self::expr(input, Combined(combined).bind(options));
+        if !request.func.is::<Combined<Mean>>() {
+            request.children = Some(Box::new(children));
+        }
+        request
+    }
+
+    pub(crate) fn components(&self) -> Option<[Self; 2]> {
+        let input = self.input()?;
+        let funcs = if let Some(children) = &self.children {
+            (**children).clone()
+        } else {
+            let options = self.func.as_opt::<Combined<Mean>>()?;
+            [Sum.bind(options.0), Count.bind(options.1)]
+        };
+        Some(funcs.map(|func| {
+            let child = Self::expr(input.clone(), func);
+            if self.allows_float_reassociation() {
+                child.with_float_reassociation()
+            } else {
+                child
+            }
+        }))
     }
 
     /// Returns `true` iff this request is `COUNT(*)` (`self.input.is_none()`).
@@ -141,8 +183,10 @@ impl AggRequest {
                 super::SumWidth::Wrapping => Reduction::Wrapping,
                 super::SumWidth::Wide => Reduction::Sum(SumKind::Wide),
             }
-        } else if f.is::<Sum>() {
-            Reduction::Sum(SumKind::Legacy)
+        } else if let Some(opts) = f.as_opt::<Sum>() {
+            Reduction::Sum(SumKind::Legacy {
+                skip_nans: opts.skip_nans,
+            })
         } else if let Some(opts) = f.as_opt::<SumV2>() {
             Reduction::Sum(SumKind::SumV2 {
                 skip_nans: opts.skip_nans,
@@ -176,7 +220,8 @@ impl AggRequest {
     }
 
     pub(crate) fn with_input(&self, input: BoundExpression) -> Self {
-        let request = Self::expr(input, self.func.clone());
+        let mut request = self.clone();
+        request.input = Some(input);
         if self.allows_float_reassociation() {
             request.with_float_reassociation()
         } else {
@@ -186,16 +231,26 @@ impl AggRequest {
 
     /// Whether this reduction sums floating-point inputs, including for a mean.
     pub fn is_floating_sum(&self) -> bool {
-        self.input().is_some_and(|e| e.dtype().is_float())
-            && matches!(
-                self.reduction(),
+        let Some(input) = self.input().filter(|input| input.dtype().is_float()) else {
+            return false;
+        };
+        let sums = |request: &Self| {
+            matches!(
+                request.reduction(),
                 Reduction::Sum(
-                    SumKind::Legacy
+                    SumKind::Legacy { .. }
                         | SumKind::SumV2 { .. }
                         | SumKind::Nullable { .. }
                         | SumKind::Mean { .. }
                 )
             )
+        };
+        sums(self)
+            || self.children.as_ref().is_some_and(|children| {
+                children
+                    .iter()
+                    .any(|func| sums(&Self::expr(input.clone(), func.clone())))
+            })
     }
 
     /// Every prefix fits, even for a bag of u64::MAX rows. Decimal widening
@@ -204,6 +259,8 @@ impl AggRequest {
         let dt = self.input().unwrap().dtype();
         matches!(kind, SumKind::Wide)
             || dt.is_unsigned_int()
+            // Each true contributes one, so every subset fits the u64 SUM state.
+            || (dt.is_boolean() && matches!(kind, SumKind::SumV2 { .. }))
             || matches!(kind, SumKind::Nullable { .. })
                 && dt.as_decimal_opt().is_some_and(|input| {
                     self.partial_dtype().is_some_and(|state| {
@@ -216,7 +273,9 @@ impl AggRequest {
 
     pub fn permits_reordered_partials(&self) -> bool {
         match self.reduction() {
-            Reduction::Other => false,
+            Reduction::Other => self
+                .components()
+                .is_some_and(|children| children.iter().all(Self::permits_reordered_partials)),
             Reduction::Sum(kind) => {
                 self.allows_float_reassociation()
                     || !matches!(kind, SumKind::Mean { .. }) && self.exact_sum(kind)
@@ -229,6 +288,9 @@ impl AggRequest {
     pub(crate) fn permits_concatenated_partials(&self) -> bool {
         match self.reduction() {
             Reduction::Sum(kind) => self.allows_float_reassociation() || self.exact_sum(kind),
+            Reduction::Other if let Some(children) = self.components() => {
+                children.iter().all(Self::permits_concatenated_partials)
+            }
             _ => self.partial_dtype().is_some(),
         }
     }
@@ -341,7 +403,9 @@ pub(crate) enum NanPolicy {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SumKind {
-    Legacy,
+    Legacy {
+        skip_nans: bool,
+    },
     Nullable {
         skip_nans: bool,
     },
@@ -396,8 +460,27 @@ mod tests {
             assert!(plain.allows_float_reassociation());
             assert!(plain.permits_reordered_partials());
             assert!(plain.permits_concatenated_partials());
-            assert!(zone.partial(&plain, 2, 2, &mut ctx).is_some());
+            if let Some(children) = plain.components() {
+                for child in children {
+                    assert!(zone.partial(&child, 2, 2, &mut ctx).is_some());
+                }
+            } else {
+                assert!(zone.partial(&plain, 2, 2, &mut ctx).is_some());
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_sum_merges_without_host_permission() -> VortexResult<()> {
+        let sum = SumV2.bind(NumericalAggregateOpts::default());
+        for nullability in [Nullable, Nullability::NonNullable] {
+            let request = AggRequest::root(DType::Bool(nullability), sum.clone());
+            assert!(request.permits_concatenated_partials());
+            crate::kernel::AccumulatorSet::new(&[request], |_| false)?;
+        }
+        let checked = AggRequest::root(DType::Primitive(PType::I64, Nullable), sum);
+        assert!(crate::kernel::AccumulatorSet::new(&[checked], |_| false).is_err());
         Ok(())
     }
 

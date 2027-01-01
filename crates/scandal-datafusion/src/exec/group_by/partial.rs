@@ -14,7 +14,7 @@ use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{filter, is_not_null};
 use datafusion::common::{DataFusionError, Result as DFResult};
 
-use crate::exec::aggregate::{ScandalAggExpr, partial_array};
+use crate::exec::aggregate::{Output, ScandalAggExpr, partial_array};
 use crate::exec::reconcile_column_array;
 
 pub fn convert_raw_group_by_record_batch(
@@ -47,27 +47,26 @@ pub fn convert_raw_group_by_record_batch(
 
     // Extra keys precede the measures on the wire. Restore the original
     // aggregate order and hand the final union an empty list for NULL.
-    let mut distinct = num_keys;
-    let mut measure = num_keys
-        + aggs
-            .iter()
-            .filter(|a| matches!(a, ScandalAggExpr::DistinctKey { .. }))
-            .count();
-    for agg in aggs {
-        let target = columns.len();
-        let idx = measure;
-        match agg {
-            ScandalAggExpr::CountStar
-            | ScandalAggExpr::CountCol { .. }
-            | ScandalAggExpr::CountExpr { .. } => {
-                let Some(cnt_col) = raw_batch.columns().get(idx) else {
-                    return Err(DataFusionError::Internal(
-                        "Missing GroupBy count column".to_string(),
-                    ));
-                };
-                let target_field = output_schema.field(target);
+    let num_distinct = aggs
+        .iter()
+        .filter(|a| matches!(a, ScandalAggExpr::DistinctKey { .. }))
+        .count();
+    let (keys, measures) = raw_batch.columns()[num_keys..]
+        .split_at_checked(num_distinct)
+        .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT keys".into()))?;
+    let mut keys = keys.iter();
+    let mut measures = measures.iter();
+    for output in aggs.iter().flat_map(ScandalAggExpr::outputs) {
+        let col = match output {
+            Output::DistinctKey => keys.next(),
+            _ => measures.next(),
+        }
+        .ok_or_else(|| DataFusionError::Internal("Missing GroupBy column".into()))?;
+        let target = output_schema.field(columns.len());
+        match output {
+            Output::Count => {
                 let arr: ArrowArrayRef =
-                    if let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>() {
+                    if let Some(u64_arr) = col.as_any().downcast_ref::<UInt64Array>() {
                         if (u64_arr.values().iter().fold(0u64, |a, &v| a | v) >> 63) != 0 {
                             return Err(DataFusionError::Execution(
                                 "COUNT overflowed i64".to_string(),
@@ -78,39 +77,17 @@ pub fn convert_raw_group_by_record_batch(
                             u64_arr.nulls().cloned(),
                         ))
                     } else {
-                        reconcile_column_array(cnt_col, target_field)?
+                        reconcile_column_array(col, target)?
                     };
                 columns.push(arr);
             }
-            ScandalAggExpr::Min { .. }
-            | ScandalAggExpr::MinExpr { .. }
-            | ScandalAggExpr::Max { .. }
-            | ScandalAggExpr::MaxExpr { .. }
-            | ScandalAggExpr::Sum { .. }
-            | ScandalAggExpr::SumExpr { .. } => {
-                let col = raw_batch.columns().get(idx).ok_or_else(|| {
-                    DataFusionError::Internal("Missing GroupBy aggregate column".to_string())
-                })?;
-                columns.push(partial_array(
-                    Arc::clone(col),
-                    output_schema.field(target).data_type(),
-                )?);
-            }
-            ScandalAggExpr::AvgPartial { .. } => {
-                let (Some(cnt_col), Some(sum_col)) = (
-                    raw_batch.columns().get(idx),
-                    raw_batch.columns().get(idx + 1),
-                ) else {
-                    return Err(DataFusionError::Internal(
-                        "Missing GroupBy AVG partial columns".to_string(),
-                    ));
-                };
-                let cnt_field = output_schema.field(target);
-                let cnt_arr: ArrowArrayRef = if cnt_field.is_nullable()
-                    && let Some(u64_arr) = cnt_col.as_any().downcast_ref::<UInt64Array>()
+            Output::Value => columns.push(partial_array(Arc::clone(col), target.data_type())?),
+            Output::AvgCount => {
+                let cnt_arr: ArrowArrayRef = if target.is_nullable()
+                    && let Some(u64_arr) = col.as_any().downcast_ref::<UInt64Array>()
                 {
                     if u64_arr.values().iter().all(|&c| c > 0) {
-                        Arc::clone(cnt_col)
+                        Arc::clone(col)
                     } else {
                         let valid = NullBuffer::from_iter(u64_arr.values().iter().map(|&c| c > 0));
                         Arc::new(UInt64Array::new(
@@ -119,20 +96,15 @@ pub fn convert_raw_group_by_record_batch(
                         ))
                     }
                 } else {
-                    reconcile_column_array(cnt_col, cnt_field)?
+                    reconcile_column_array(col, target)?
                 };
                 columns.push(cnt_arr);
-                columns.push(partial_array(
-                    Arc::clone(sum_col),
-                    output_schema.field(target + 1).data_type(),
-                )?);
             }
-            ScandalAggExpr::DistinctKey { .. } => {
-                let DataType::List(item) = output_schema.field(target).data_type() else {
+            Output::DistinctKey => {
+                let DataType::List(item) = target.data_type() else {
                     return Err(DataFusionError::Plan("expected DISTINCT list state".into()));
                 };
-                let key = raw_batch.column(distinct);
-                distinct += 1;
+                let key = col;
                 let (offsets, values) = if key.null_count() == 0 {
                     (
                         OffsetBuffer::from_lengths(std::iter::repeat_n(1, num_rows)),
@@ -153,15 +125,13 @@ pub fn convert_raw_group_by_record_batch(
                     values,
                     None,
                 )?));
-                continue;
             }
-            ScandalAggExpr::DistinctInt64 { .. } | ScandalAggExpr::AvgSingle { .. } => {
+            Output::DistinctInt64 | Output::AvgSingle => {
                 return Err(DataFusionError::Internal(
                     "Unexpected scalar state inside ScanEmit::GroupBy".to_string(),
                 ));
             }
         }
-        measure += columns.len() - target;
     }
 
     RecordBatch::try_new_with_options(

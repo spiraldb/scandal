@@ -447,11 +447,14 @@ impl ScanState {
                 Some(Ok(scheduler)) => scheduler,
             };
             match self.totals[driver.seat()].during(|| {
-                let result = scheduler.poll(driver, now);
-                if let Ok(Progress::Output(batch)) = &result {
+                let mut result = scheduler.poll(driver, now)?;
+                if let Progress::Output(batch) = &mut result {
+                    if let Some(layout) = &scheduler.program.query.layout {
+                        batch.array = layout.assemble(&batch.array)?;
+                    }
                     Event::rows_delivered.add(batch.array.len() as u64);
                 }
-                result
+                Ok(result)
             }) {
                 Ok(Progress::Done) => self.close(None),
                 Err(e) => self.cancel(e),
