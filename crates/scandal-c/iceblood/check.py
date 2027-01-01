@@ -57,6 +57,8 @@ def query(binary, sql, key=None, *, options=(), expected_files=files, expression
             raise AssertionError(f"missing filtered Top-N for {key}: {offers}")
         if key == "C17" and offers != [(b"0", b"10")]:
             raise AssertionError(f"missing grouped Top-N for C17: {offers}")
+        if key == "grouped ties" and offers != [(b"0", b"2")]:
+            raise AssertionError(f"missing grouped Top-N for ties: {offers}")
         if key in ("unordered C17", "residual text order") and offers:
             raise AssertionError(f"unsafe row limit for {key}: {offers}")
         totals = re.findall(rb"scandal total_rows=(\d+) file=(.+)", result.stderr)
@@ -201,6 +203,23 @@ def check_weighted_tuples(directory):
         actual, counts = query(args.patched, sql, sql, expected_files=names)
         if actual != expected or counts["weighted_rows"] != weight or counts["distinct_rows"] is not None:
             raise AssertionError(f"{sql}: {actual!r} != {expected!r}, {counts}")
+
+
+def check_grouped_ties(directory):
+    # Both secondary keys at the cutoff must survive across files. Only
+    # Iceblood can choose the winner after merging the partial counts.
+    names = ["ties_0.parquet", "ties_1.parquet"]
+    for name, rows in zip(names, ["(1, 'x'), (2, 'z'), (2, 'a'), (2, 'a')",
+                                  "(2, 'z'), (2, 'z'), (2, 'a'), (2, 'a')"]):
+        query(args.native, f"COPY (SELECT * FROM (VALUES {rows}) t(k, s)) "
+                           f"TO '{directory}/{name}' (FORMAT PARQUET)")
+    sql = (f'SELECT k, s, COUNT(*) FROM "{directory}/ties_*.parquet" '
+           'GROUP BY k, s ORDER BY k, s LIMIT 2')
+    actual, counts = query(args.patched, sql, "grouped ties", expected_files=names)
+    if actual.splitlines()[1:] != [b"1,x,1", b"2,a,4"]:
+        raise AssertionError(f"wrong grouped winners: {actual!r}")
+    if counts["weighted_rows"] != 8 or not 3 <= counts["exported_rows"] < 8:
+        raise AssertionError(f"expected weighted partials for all cutoff ties: {counts}")
 
 
 def check_distinct_tuples(directory):
@@ -393,6 +412,7 @@ with tempfile.TemporaryDirectory() as directory:
     check_distinct_text(directory)
     check_integer_groups(directory)
     check_weighted_tuples(directory)
+    check_grouped_ties(directory)
     check_distinct_tuples(directory)
     check_expressions(directory)
     check_scalar_subqueries(directory)
@@ -439,7 +459,7 @@ with tempfile.TemporaryDirectory() as directory:
         if key == "C17":
             if not 10 <= counts["exported_rows"] <= counts["weighted_rows"] <= input_rows:
                 raise AssertionError(f"expected weighted C17 groups: {counts}")
-            if args.full and counts["exported_rows"] == input_rows:
+            if args.full and counts["weighted_rows"] == input_rows:
                 raise AssertionError(f"missing grouped cutoff: {counts}")
         if actual != expected:
             raise AssertionError(f"{key}: {expected[:300]!r} != {actual[:300]!r}")
