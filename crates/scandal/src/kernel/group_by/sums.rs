@@ -444,7 +444,9 @@ impl Slots<'_> {
         let (skip_sum, skip_count) = Self::float_nan_flags(kind);
         let mut states = vec![SumState::<f64>::default(); self.counts.len()];
         for (row, &slot) in self.rows.iter().enumerate() {
-            if valid.value(row) && let Some(x) = value(row)? {
+            if valid.value(row)
+                && let Some(x) = value(row)?
+            {
                 let state = &mut states[slot as usize];
                 let nan = x.is_nan();
                 state.count += u64::from(!skip_count || !nan);

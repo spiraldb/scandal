@@ -149,6 +149,10 @@ mod tests {
     use crate::plan::AggRequest;
 
     fn check_widened_oracle(col: ArrayRef) -> VortexResult<()> {
+        check_cast_oracle(col, true)
+    }
+
+    fn check_cast_oracle(col: ArrayRef, reassociate: bool) -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let n = col.len();
         let batch = StructArray::try_new(
@@ -162,10 +166,15 @@ mod tests {
         let f64_dt = DType::Primitive(PType::F64, x_expr.dtype().nullability());
         let cast_expr = BoundExpression::try_new(Cast.bind(f64_dt.clone()), [x_expr])?;
         let opts = NumericalAggregateOpts::default();
+        let sum = AggRequest::expr(cast_expr.clone(), SumV2.bind(opts));
         let reqs = [
             AggRequest::expr(cast_expr.clone(), Count.bind(opts)),
-            AggRequest::expr(cast_expr.clone(), NullCount.bind(EmptyOptions)),
-            AggRequest::expr(cast_expr, SumV2.bind(opts)).with_float_reassociation(),
+            AggRequest::expr(cast_expr, NullCount.bind(EmptyOptions)),
+            if reassociate {
+                sum.with_float_reassociation()
+            } else {
+                sum
+            },
         ];
         let mut actual = AccumulatorSet::try_new(&reqs)?;
         actual.accumulate_batch(&reqs, &batch, &mut ctx)?;
@@ -183,6 +192,14 @@ mod tests {
         assert_eq!(actual_out[1], nc_acc.finish()?);
         assert_eq!(actual_out[2], s_acc.finish()?);
         Ok(())
+    }
+
+    #[test]
+    fn strict_widening_preserves_vortex_cancellation_order() -> VortexResult<()> {
+        let mut values = [1_i64; 32];
+        values[0] = 1 << 60;
+        values[2] = -values[0];
+        check_cast_oracle(PrimitiveArray::from_iter(values).into_array(), false)
     }
 
     #[test]

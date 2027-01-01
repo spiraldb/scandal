@@ -956,7 +956,8 @@ mod tests {
             AggRequest::expr(i_e, SumV2.bind(skip)),
             AggRequest::expr(u_e, SumV2.bind(skip)),
             AggRequest::expr(n_e, SumV2.bind(skip)),
-        ];
+        ]
+        .map(AggRequest::with_float_reassociation);
 
         let row_keys = PrimitiveArray::from_iter(0_u32..6).into_array();
         let actual = singleton_groups(&batch, vec![row_keys], &reqs, &mut ctx)?
